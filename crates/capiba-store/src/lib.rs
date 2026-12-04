@@ -17,6 +17,7 @@ pub mod pqc;
 pub mod reputation_repo;
 pub mod routing_repo;
 pub mod territory_repo;
+pub mod vault_repo;
 
 #[cfg(test)]
 mod tests {
@@ -1142,10 +1143,10 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
                 ('br-ma-caxias', NULL, 'municipality', 'Caxias', '2103000', '2026-01-01T00:00:00+00:00');
-             INSERT INTO territory_indicators (territory_id, metric_key, metric_value, unit, reference_year, source_name, updated_at) VALUES
-                ('br-ma-caxias', 'populacao_total', 160000.0, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('br-ma-caxias', 'taxa_mortalidade_infantil', 29.5, 'obitos_por_1000_nv', 2022, 'SIM', '2026-01-01T00:00:00+00:00'),
-                ('br-ma-caxias', 'saneamento_adequado_pct', 35.0, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-ma-caxias', 'populacao_total', 1600000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('br-ma-caxias', 'taxa_mortalidade_infantil', 295000, 'obitos_por_1000_nv', 2022, 'SIM', '2026-01-01T00:00:00+00:00'),
+                ('br-ma-caxias', 'saneamento_adequado_pct', 350000, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00');
              INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, updated_at) VALUES
                 ('br-ma-caxias', 'saude', 2025, '10', 2000000000, 1600000000, 'SICONFI', '2026-01-01T00:00:00+00:00');",
         )
@@ -1225,18 +1226,18 @@ mod tests {
              INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
                 ('sec-educ-salvador', 'br-ba-salvador', 'primary');
 
-             INSERT INTO territory_indicators (territory_id, metric_key, metric_value, unit, reference_year, source_name, updated_at) VALUES
-                ('recife', 'ideb_anos_iniciais', 5.5, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'ideb_anos_finais', 4.9, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'taxa_mortalidade_infantil', 10.93, 'obitos_por_1000_nv', 2022, 'SIM', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'saneamento_adequado_pct', 79.4, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'taxa_alfabetizacao_pct', 94.5, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'renda_domiciliar_per_capita_brl', 2284.77, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('recife', 'pib_per_capita_brl', 36919.58, 'BRL', 2021, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('br-pe-olinda', 'renda_domiciliar_per_capita_brl', 1415.23, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('br-ba-salvador', 'ideb_anos_iniciais', 5.8, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
-                ('br-ba-salvador', 'saneamento_adequado_pct', 88.0, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
-                ('br-ba-salvador', 'renda_domiciliar_per_capita_brl', 1950.0, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('recife', 'ideb_anos_iniciais', 55000, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'ideb_anos_finais', 49000, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'taxa_mortalidade_infantil', 109300, 'obitos_por_1000_nv', 2022, 'SIM', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'saneamento_adequado_pct', 794000, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'taxa_alfabetizacao_pct', 945000, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'renda_domiciliar_per_capita_brl', 22847700, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('recife', 'pib_per_capita_brl', 369195800, 'BRL', 2021, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('br-pe-olinda', 'renda_domiciliar_per_capita_brl', 14152300, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('br-ba-salvador', 'ideb_anos_iniciais', 58000, 'nota_0_10', 2023, 'INEP', '2026-01-01T00:00:00+00:00'),
+                ('br-ba-salvador', 'saneamento_adequado_pct', 880000, '%', 2022, 'IBGE', '2026-01-01T00:00:00+00:00'),
+                ('br-ba-salvador', 'renda_domiciliar_per_capita_brl', 19500000, 'BRL', 2022, 'IBGE', '2026-01-01T00:00:00+00:00');
 
              INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, updated_at) VALUES
                 ('recife', 'educacao', 2025, '12', 100000000, 80000000, 'SICONFI', '2026-01-01T00:00:00+00:00'),
@@ -1342,5 +1343,363 @@ mod tests {
         assert_eq!(pe.avg_renda_per_capita_brl, Some(1850.0));
         assert_eq!(pe.ingested_sources, 1);
         assert_eq!(pe.entity_omissions_verified, 0);
+    }
+
+    #[test]
+    fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
+        use capiba_core::sha256::sha256_hex;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        use crate::vault_repo::{
+            SealVaultInput, seal_temporal_vault_evidence, temporal_vault_sealing_message,
+            verify_temporal_vault_seal,
+        };
+
+        let mut conn = setup_mini_recife();
+        let kp = HybridKeypair::from_seed_material("vault-test-pqc-seed").expect("kp");
+        let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+
+        let evidence_sha256 = sha256_hex(b"gravacao-ameaca-ouvidoria-sem-upload");
+        let nonce = "nonce-vault-001";
+        let msg = temporal_vault_sealing_message(
+            &evidence_sha256,
+            Some("recife-bairro-ibura"),
+            "retaliacao_ameaca",
+            nonce,
+        );
+        let sig_hex = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
+
+        // 1. Rejeita evidence_sha256 inválido (não-64-hex)
+        let bad_sha_err = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: String::from("not-64-hex"),
+                territory_id: Some(String::from("recife-bairro-ibura")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: sig_hex.clone(),
+                nonce: String::from(nonce),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(bad_sha_err, StoreError::BadRequest(_)));
+
+        // 2. Rejeita assinatura Ed25519 inválida
+        let bad_sig_err = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: evidence_sha256.clone(),
+                territory_id: Some(String::from("recife-bairro-ibura")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: hex::encode([0x11u8; 64]),
+                nonce: String::from(nonce),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(bad_sig_err, StoreError::Auth { status: 401, .. }));
+
+        // 3. Selagem válida -> grava em temporal_vault_seals + audit_ledger + recibo PQC
+        let receipt = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: evidence_sha256.clone(),
+                territory_id: Some(String::from("recife-bairro-ibura")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: sig_hex.clone(),
+                nonce: String::from(nonce),
+            },
+        )
+        .expect("seal vault");
+        assert_eq!(receipt.evidence_sha256, evidence_sha256);
+        assert_eq!(receipt.territory_id.as_deref(), Some("recife-bairro-ibura"));
+        assert!(verify_chain(&conn).expect("chain").valid);
+
+        let verified = verify_temporal_vault_seal(&conn, &kp, &receipt.seal_id).expect("verify");
+        assert!(verified.valid);
+        assert!(verified.receipt_hash_valid);
+        assert!(verified.pqc_signature_valid);
+        assert!(verified.ledger_present);
+        assert!(verified.fields_consistent);
+
+        // 4. Rejeita replay do mesmo nonce
+        let replay_err = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: evidence_sha256.clone(),
+                territory_id: Some(String::from("recife-bairro-ibura")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: sig_hex.clone(),
+                nonce: String::from(nonce),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(replay_err, StoreError::Auth { status: 401, .. }));
+
+        // 5. Detecção de adulteração (tamper detection)
+        let saved_receipt_sha = receipt.receipt_sha256.clone();
+        conn.execute(
+            "UPDATE temporal_vault_seals SET receipt_sha256 = ?1 WHERE id = ?2",
+            params![sha256_hex(b"tampered"), receipt.seal_id],
+        )
+        .expect("tamper sha");
+        let tampered_hash =
+            verify_temporal_vault_seal(&conn, &kp, &receipt.seal_id).expect("verify tampered hash");
+        assert!(!tampered_hash.valid);
+        assert!(!tampered_hash.receipt_hash_valid);
+
+        conn.execute(
+            "UPDATE temporal_vault_seals SET receipt_sha256 = ?1, ledger_seq = 999999 WHERE id = ?2",
+            params![saved_receipt_sha, receipt.seal_id],
+        )
+        .expect("tamper ledger seq");
+        let tampered_seq =
+            verify_temporal_vault_seal(&conn, &kp, &receipt.seal_id).expect("verify tampered seq");
+        assert!(!tampered_seq.valid);
+        assert!(!tampered_seq.ledger_present);
+        assert!(!tampered_seq.fields_consistent);
+
+        // Chave PQC errada falha na verificação da assinatura híbrida
+        conn.execute(
+            "UPDATE temporal_vault_seals SET ledger_seq = ?1 WHERE id = ?2",
+            params![receipt.ledger_seq, receipt.seal_id],
+        )
+        .expect("restore seq");
+        let wrong_kp = HybridKeypair::from_seed_material("different-seed").expect("wrong kp");
+        let wrong_sig = verify_temporal_vault_seal(&conn, &wrong_kp, &receipt.seal_id)
+            .expect("verify wrong key");
+        assert!(!wrong_sig.valid);
+        assert!(!wrong_sig.pqc_signature_valid);
+    }
+
+    #[test]
+    fn real_to_integer_migration_is_idempotent_exact_and_preserves_fk_and_ledger() {
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE territories (
+                 id TEXT PRIMARY KEY, parent_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
+                 level TEXT NOT NULL, name TEXT NOT NULL,
+                 ibge_code TEXT, geometry_ref TEXT, centroid_lat REAL, centroid_lon REAL,
+                 metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+             );
+             CREATE TABLE policy_domains (
+                 code TEXT PRIMARY KEY, popular_label TEXT NOT NULL,
+                 loa_function_code TEXT NOT NULL, loa_subfunction_codes TEXT NOT NULL DEFAULT '',
+                 pilot_priority INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE authority_units (
+                 id TEXT PRIMARY KEY, parent_unit_id TEXT, name TEXT NOT NULL,
+                 branch TEXT NOT NULL, unit_kind TEXT NOT NULL, scope_level TEXT NOT NULL,
+                 can_receive_direct_dispatch INTEGER NOT NULL DEFAULT 1,
+                 escalation_target_id TEXT, sla_days INTEGER NOT NULL DEFAULT 15,
+                 official_channels_json TEXT NOT NULL DEFAULT '{}',
+                 active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+             );
+             CREATE TABLE public_facilities (
+                 id TEXT PRIMARY KEY, territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                 facility_type TEXT NOT NULL, managing_sphere TEXT NOT NULL DEFAULT 'municipal',
+                 policy_domain_code TEXT, managing_authority_id TEXT,
+                 name TEXT NOT NULL, address TEXT, lat REAL, lon REAL,
+                 source_name TEXT NOT NULL, external_id TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE mandates (
+                 id TEXT PRIMARY KEY, authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE CASCADE,
+                 legislative_house_id TEXT, holder_name TEXT NOT NULL, role_title TEXT NOT NULL,
+                 tse_candidate_sq TEXT, party_acronym TEXT, term_start TEXT NOT NULL, term_end TEXT,
+                 status TEXT NOT NULL DEFAULT 'active', public_source_url TEXT, created_at TEXT NOT NULL
+             );
+             CREATE TABLE mandate_territory_votes (
+                 mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
+                 territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                 election_year INTEGER NOT NULL,
+                 nominal_votes INTEGER NOT NULL,
+                 vote_share REAL,
+                 source_name TEXT NOT NULL DEFAULT 'TSE Dados Abertos',
+                 PRIMARY KEY (mandate_id, territory_id, election_year)
+             );
+             CREATE TABLE territory_indicators (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                 metric_key TEXT NOT NULL,
+                 metric_value REAL NOT NULL,
+                 unit TEXT NOT NULL DEFAULT 'count',
+                 reference_year INTEGER NOT NULL,
+                 source_name TEXT NOT NULL,
+                 source_url TEXT,
+                 updated_at TEXT NOT NULL,
+                 UNIQUE (territory_id, metric_key, reference_year, source_name)
+             );
+             CREATE TABLE algedonic_signals (
+                 id TEXT PRIMARY KEY, protocol_code TEXT NOT NULL UNIQUE,
+                 territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+                 facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+                 policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+                 demand_nature TEXT NOT NULL, federative_sphere TEXT NOT NULL,
+                 primary_authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+                 current_escalation_stage INTEGER NOT NULL DEFAULT 1,
+                 severity INTEGER NOT NULL, summary TEXT NOT NULL,
+                 reporter_pseudonym_hash TEXT NOT NULL, trust_tier TEXT NOT NULL DEFAULT 'logged',
+                 algedonic_score REAL NOT NULL DEFAULT 0.0,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sla_due_at TEXT
+             );
+             CREATE INDEX idx_signals_score ON algedonic_signals(algedonic_score DESC);
+             CREATE TABLE signal_corroborations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
+                 corroborator_type TEXT NOT NULL, corroborator_ref_hash TEXT NOT NULL,
+                 community_org_id TEXT, note TEXT, created_at TEXT NOT NULL,
+                 UNIQUE (signal_id, corroborator_ref_hash)
+             );
+             CREATE TABLE audit_ledger (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,
+                 entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                 prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+             );
+             CREATE TRIGGER trg_audit_ledger_no_update BEFORE UPDATE ON audit_ledger BEGIN
+                 SELECT RAISE(ABORT, 'immutable');
+             END;
+             CREATE TRIGGER trg_audit_ledger_no_delete BEFORE DELETE ON audit_ledger BEGIN
+                 SELECT RAISE(ABORT, 'immutable');
+             END;
+
+             INSERT INTO policy_domains (code, popular_label, loa_function_code, pilot_priority) VALUES
+                 ('educacao', 'Educação', '12', 1);
+             INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                 ('recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00+00:00');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at) VALUES
+                 ('sec-educ', 'Sec Educ', 'executive', 'secretariat_or_ministry', 'municipal', '2026-01-01T00:00:00+00:00'),
+                 ('parl-1', 'Gabinete 1', 'legislative', 'parliamentary_office', 'municipal', '2026-01-01T00:00:00+00:00');
+             INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, created_at) VALUES
+                 ('m-1', 'parl-1', 'Vereadora Teste', 'Vereador(a)', '2025-01-01', '2026-01-01T00:00:00+00:00'),
+                 ('m-2', 'parl-1', 'Vereador Nulo', 'Vereador(a)', '2025-01-01', '2026-01-01T00:00:00+00:00');
+             INSERT INTO mandate_territory_votes (mandate_id, territory_id, election_year, nominal_votes, vote_share) VALUES
+                 ('m-1', 'recife', 2024, 15234, 0.043215),
+                 ('m-2', 'recife', 2024, 500, NULL);
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value, unit, reference_year, source_name, updated_at) VALUES
+                 ('recife', 'taxa_mortalidade_infantil', 10.93, 'obitos', 2022, 'SIM', '2026-01-01T00:00:00+00:00'),
+                 ('recife', 'ideb_anos_iniciais', 5.5, 'nota', 2023, 'INEP', '2026-01-01T00:00:00+00:00');
+             INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, summary, reporter_pseudonym_hash, trust_tier, algedonic_score, created_at, updated_at) VALUES
+                 ('sig-old', 'CAP-2026-OLD001', 'recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ', 4, 'Goteira legada', 'rep-old', 'corroborated', 12.34, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+             INSERT INTO signal_corroborations (signal_id, corroborator_type, corroborator_ref_hash, created_at) VALUES
+                 ('sig-old', 'citizen', 'cit-1', '2026-01-01T00:00:00+00:00');",
+        )
+        .expect("seed old schema");
+
+        append_event(&conn, "legacy_event", "recife", &json!({"v": 1}), None).expect("ledger");
+
+        // Executa migração duas vezes (idempotência)
+        init_schema(&conn).expect("migrate 1");
+        init_schema(&conn).expect("migrate 2");
+
+        // Ledger intocado e válido
+        let chain = verify_chain(&conn).expect("verify chain");
+        assert!(chain.valid);
+        assert_eq!(chain.checked_entries, 1);
+
+        // Valores exatos escalados em INTEGER
+        let score_x100: i64 = conn
+            .query_row(
+                "SELECT algedonic_score_x100 FROM algedonic_signals WHERE id = 'sig-old'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("score_x100");
+        assert_eq!(score_x100, 1234);
+
+        let mort_x10000: i64 = conn
+            .query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'recife' AND metric_key = 'taxa_mortalidade_infantil'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("mort_x10000");
+        assert_eq!(mort_x10000, 109_300);
+
+        let share_ppm: i64 = conn
+            .query_row(
+                "SELECT vote_share_ppm FROM mandate_territory_votes WHERE mandate_id = 'm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("share_ppm");
+        assert_eq!(share_ppm, 43_215);
+
+        let null_share_ppm: i64 = conn
+            .query_row(
+                "SELECT vote_share_ppm FROM mandate_territory_votes WHERE mandate_id = 'm-2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("null_share_ppm");
+        assert_eq!(null_share_ppm, 0);
+
+        // FK integrity check
+        let fk_count: i64 = conn
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prep")
+            .query_map([], |_| Ok(1_i64))
+            .expect("exec")
+            .count() as i64;
+        assert_eq!(fk_count, 0);
+    }
+
+    #[test]
+    fn list_top_territory_mandates_walks_ancestry_and_handles_empty() {
+        use crate::territory_repo::list_top_territory_mandates;
+
+        let conn = setup_mini_recife();
+
+        // Sem dados TSE ingeridos -> retorna Vec vazio limpo
+        let empty = list_top_territory_mandates(&conn, "recife-bairro-ibura", 3)
+            .expect("empty mandates");
+        assert!(empty.is_empty());
+
+        conn.execute_batch(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at) VALUES
+                ('gab-1', 'Gabinete Vereadora Ana', 'legislative', 'parliamentary_office', 'municipal', 1, 15, 1, '2026-01-01T00:00:00+00:00'),
+                ('gab-2', 'Gabinete Vereador Bruno', 'legislative', 'parliamentary_office', 'municipal', 1, 15, 1, '2026-01-01T00:00:00+00:00'),
+                ('gab-3', 'Gabinete Vereadora Carla', 'legislative', 'parliamentary_office', 'municipal', 1, 15, 1, '2026-01-01T00:00:00+00:00'),
+                ('gab-4', 'Gabinete Vereador Diego', 'legislative', 'parliamentary_office', 'municipal', 1, 15, 1, '2026-01-01T00:00:00+00:00');
+             INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, party_acronym, term_start, status, election_year, term_status, created_at) VALUES
+                ('m-ana', 'gab-1', 'Ana Silva', 'Vereadora', 'PSOL', '2025-01-01', 'active', 2024, 'in_office', '2026-01-01T00:00:00+00:00'),
+                ('m-bruno', 'gab-2', 'Bruno Lima', 'Vereador', 'PT', '2025-01-01', 'active', 2024, 'in_office', '2026-01-01T00:00:00+00:00'),
+                ('m-carla', 'gab-3', 'Carla Souza', 'Vereadora', 'PSB', '2025-01-01', 'active', 2024, 'in_office', '2026-01-01T00:00:00+00:00'),
+                ('m-diego', 'gab-4', 'Diego Costa', 'Vereador', 'REDE', '2025-01-01', 'active', 2024, 'in_office', '2026-01-01T00:00:00+00:00');
+             INSERT INTO mandate_territory_votes (mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm) VALUES
+                ('m-ana', 'recife', 2024, 18500, 32100),
+                ('m-bruno', 'recife', 2024, 14200, 24600),
+                ('m-carla', 'recife', 2024, 12900, 22400),
+                ('m-diego', 'recife', 2024, 9100, 15800),
+                ('m-carla', 'recife-bairro-coelhos', 2024, 2400, 120000);",
+        )
+        .expect("seed mandates");
+
+        // Bairro sem votação própria sobe a ancestralidade até o município ('recife')
+        let ibura_top = list_top_territory_mandates(&conn, "recife-bairro-ibura", 3)
+            .expect("ibura top 3");
+        assert_eq!(ibura_top.len(), 3);
+        assert_eq!(ibura_top[0].mandate_id, "m-ana");
+        assert_eq!(ibura_top[0].votes_received, 18500);
+        assert_eq!(ibura_top[0].vote_share_ppm, 32100);
+        assert_eq!(ibura_top[0].territory_id, "recife");
+        assert_eq!(ibura_top[1].mandate_id, "m-bruno");
+        assert_eq!(ibura_top[2].mandate_id, "m-carla");
+
+        // Bairro com votação própria usa o nível local antes de subir
+        let coelhos_top = list_top_territory_mandates(&conn, "recife-bairro-coelhos", 3)
+            .expect("coelhos top 3");
+        assert_eq!(coelhos_top.len(), 1);
+        assert_eq!(coelhos_top[0].mandate_id, "m-carla");
+        assert_eq!(coelhos_top[0].votes_received, 2400);
+        assert_eq!(coelhos_top[0].territory_id, "recife-bairro-coelhos");
     }
 }

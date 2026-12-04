@@ -145,6 +145,7 @@ pub struct SignalReceiptOut {
     pub protocol_code: String,
     pub trust_tier: String,
     pub algedonic_score: f64,
+    pub algedonic_score_x100: i64,
     pub primary_authority_unit_id: String,
     pub current_escalation_stage: i64,
     pub resolved_targets: Vec<ResolvedTarget>,
@@ -173,6 +174,7 @@ pub struct SignalSummaryOut {
     pub location_verification_status: String,
     pub trust_tier: String,
     pub algedonic_score: f64,
+    pub algedonic_score_x100: i64,
     pub citizen_corroborations: i64,
     pub org_corroborations: i64,
     pub created_at: String,
@@ -253,7 +255,7 @@ SELECT
     s.primary_authority_unit_id, au.name AS primary_authority_name,
     s.current_escalation_stage, s.severity, s.summary,
     s.external_protocol_channel, s.external_protocol_code,
-    s.location_verification_status, s.trust_tier, s.algedonic_score,
+    s.location_verification_status, s.trust_tier, s.algedonic_score_x100,
     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen'), 0) AS citizen_corroborations,
     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
@@ -264,6 +266,7 @@ LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
 
 pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> {
+    let score_x100: i64 = r.get(17)?;
     Ok(SignalSummaryOut {
         id: r.get(0)?,
         protocol_code: r.get(1)?,
@@ -284,7 +287,8 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
             .get::<_, Option<String>>(15)?
             .unwrap_or_else(|| String::from("not_provided")),
         trust_tier: r.get(16)?,
-        algedonic_score: r.get(17)?,
+        algedonic_score: (score_x100 as f64) / 100.0,
+        algedonic_score_x100: score_x100,
         citizen_corroborations: r.get(18)?,
         org_corroborations: r.get(19)?,
         created_at: r.get(20)?,
@@ -431,7 +435,7 @@ pub fn submit_signal(
             primary_authority_unit_id, current_escalation_stage,
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, trust_tier,
-            algedonic_score, created_at, updated_at, sla_due_at
+            algedonic_score_x100, created_at, updated_at, sla_due_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             signal_id,
@@ -449,7 +453,7 @@ pub fn submit_signal(
             input.location_verification_status,
             input.reporter_pseudonym_hash,
             trust_tier,
-            score,
+            score_x100,
             now_str,
             now_str,
             sla_due
@@ -512,6 +516,7 @@ pub fn submit_signal(
             "location_verification_status": input.location_verification_status,
             "trust_tier": trust_tier,
             "algedonic_score": score,
+            "algedonic_score_x100": score_x100,
         }),
         Some(&now_str),
     )?;
@@ -523,6 +528,7 @@ pub fn submit_signal(
         protocol_code,
         trust_tier: String::from(trust_tier),
         algedonic_score: score,
+        algedonic_score_x100: score_x100,
         primary_authority_unit_id: primary_auth_id,
         current_escalation_stage: 1,
         resolved_targets: targets,
@@ -638,8 +644,8 @@ pub fn corroborate_signal(
         evaluate_next_trust_tier(&current_tier, cit_cnt, org_cnt, new_score_x100, cfg);
 
     tx.execute(
-        "UPDATE algedonic_signals SET trust_tier = ?1, algedonic_score = ?2, updated_at = ?3 WHERE id = ?4",
-        params![new_tier, new_score, now_str, signal_id],
+        "UPDATE algedonic_signals SET trust_tier = ?1, algedonic_score_x100 = ?2, updated_at = ?3 WHERE id = ?4",
+        params![new_tier, new_score_x100, now_str, signal_id],
     )?;
 
     let entry = append_event(
@@ -654,6 +660,7 @@ pub fn corroborate_signal(
             "previous_tier": current_tier,
             "trust_tier": new_tier,
             "algedonic_score": new_score,
+            "algedonic_score_x100": new_score_x100,
         }),
         Some(&now_str),
     )?;
@@ -665,6 +672,7 @@ pub fn corroborate_signal(
         protocol_code,
         trust_tier: String::from(new_tier),
         algedonic_score: new_score,
+        algedonic_score_x100: new_score_x100,
         primary_authority_unit_id: primary_auth_id,
         current_escalation_stage: current_stage,
         resolved_targets: Vec::new(),
@@ -685,7 +693,7 @@ struct DossierSignalRow {
     severity: i64,
     summary: String,
     trust_tier: String,
-    algedonic_score: f64,
+    algedonic_score_x100: i64,
     created_at: String,
     sla_due_at: Option<String>,
     ext_channel: Option<String>,
@@ -701,7 +709,7 @@ pub fn generate_verifiable_dossier(
         .query_row(
             "SELECT protocol_code, territory_id, policy_domain_code, demand_nature,
                     federative_sphere, primary_authority_unit_id, current_escalation_stage,
-                    severity, summary, trust_tier, algedonic_score, created_at, sla_due_at,
+                    severity, summary, trust_tier, algedonic_score_x100, created_at, sla_due_at,
                     external_protocol_channel, external_protocol_code
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
@@ -717,7 +725,7 @@ pub fn generate_verifiable_dossier(
                     severity: r.get(7)?,
                     summary: r.get(8)?,
                     trust_tier: r.get(9)?,
-                    algedonic_score: r.get(10)?,
+                    algedonic_score_x100: r.get(10)?,
                     created_at: r.get(11)?,
                     sla_due_at: r.get(12)?,
                     ext_channel: r.get(13)?,
@@ -738,7 +746,7 @@ pub fn generate_verifiable_dossier(
         severity,
         summary,
         trust_tier,
-        algedonic_score,
+        algedonic_score_x100,
         created_at,
         sla_due_at,
         ext_channel,
@@ -820,16 +828,18 @@ pub fn generate_verifiable_dossier(
     }
 
     let mut istmt = conn.prepare(
-        "SELECT metric_key, metric_value, unit, reference_year, source_name
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name
          FROM territory_indicators
          WHERE territory_id = ?1
          ORDER BY metric_key ASC, reference_year DESC",
     )?;
     let indicators: Vec<Value> = istmt
         .query_map([&territory_id], |r| {
+            let val_x10000: i64 = r.get(1)?;
             Ok(json!({
                 "metric_key": r.get::<_, String>(0)?,
-                "metric_value": r.get::<_, f64>(1)?,
+                "metric_value": (val_x10000 as f64) / 10_000.0,
+                "metric_value_x10000": val_x10000,
                 "unit": r.get::<_, String>(2)?,
                 "reference_year": r.get::<_, i64>(3)?,
                 "source_name": r.get::<_, String>(4)?,
@@ -880,7 +890,8 @@ pub fn generate_verifiable_dossier(
             "severity": severity,
             "summary": summary,
             "trust_tier": trust_tier,
-            "algedonic_score": algedonic_score,
+            "algedonic_score": (algedonic_score_x100 as f64) / 100.0,
+            "algedonic_score_x100": algedonic_score_x100,
             "created_at": created_at,
             "sla_due_at": sla_due_at,
         },
@@ -1757,7 +1768,7 @@ pub fn list_signals(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(" ORDER BY s.algedonic_score DESC, s.created_at DESC LIMIT ?");
+    sql.push_str(" ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC LIMIT ?");
     bind.push(rusqlite::types::Value::Integer(limit as i64));
 
     let mut stmt = conn.prepare(&sql)?;

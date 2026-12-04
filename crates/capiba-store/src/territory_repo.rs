@@ -47,6 +47,7 @@ pub struct TerritoryOut {
 pub struct TerritoryIndicatorOut {
     pub metric_key: String,
     pub metric_value: f64,
+    pub metric_value_x10000: i64,
     pub unit: String,
     pub reference_year: i64,
     pub source_name: String,
@@ -240,16 +241,18 @@ pub fn get_territory_dossier(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut istmt = conn.prepare(
-        "SELECT metric_key, metric_value, unit, reference_year, source_name, source_url
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url
          FROM territory_indicators
          WHERE territory_id = ?1
          ORDER BY metric_key ASC, reference_year DESC",
     )?;
     let indicators = istmt
         .query_map([territory_id], |r| {
+            let val_x10000: i64 = r.get(1)?;
             Ok(TerritoryIndicatorOut {
                 metric_key: r.get(0)?,
-                metric_value: r.get(1)?,
+                metric_value: (val_x10000 as f64) / 10_000.0,
+                metric_value_x10000: val_x10000,
                 unit: r.get(2)?,
                 reference_year: r.get(3)?,
                 source_name: r.get(4)?,
@@ -607,7 +610,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
     let mut pop_by_mun: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
-            "SELECT ti.territory_id, CAST(ROUND(ti.metric_value) AS INTEGER)
+            "SELECT ti.territory_id, (ti.metric_value_x10000 + 5000) / 10000
              FROM territory_indicators ti
              JOIN territories t ON t.id = ti.territory_id
              WHERE t.level = 'municipality' AND ti.metric_key = 'populacao_total'
@@ -777,7 +780,7 @@ pub fn search_municipalities_catalog(
                    AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id)
                   THEN t.id
                 END AS active_tid,
-                (SELECT CAST(ROUND(ti.metric_value) AS INTEGER)
+                (SELECT (ti.metric_value_x10000 + 5000) / 10000
                  FROM territory_indicators ti
                  WHERE ti.territory_id = t.id
                    AND ti.metric_key = 'populacao_total'
@@ -1380,4 +1383,102 @@ pub fn vote_osc_rehab_advance(
     )?;
     tx.commit()?;
     Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopMandateOut {
+    pub mandate_id: String,
+    pub authority_unit_id: String,
+    pub holder_name: String,
+    pub role_title: String,
+    pub party_acronym: Option<String>,
+    pub territory_id: String,
+    pub territory_name: String,
+    pub election_year: i64,
+    pub votes_received: i64,
+    pub nominal_votes: i64,
+    pub vote_share_ppm: i64,
+    pub vote_share: f64,
+    pub term_status: String,
+    pub source_name: String,
+}
+
+/// Lista os Top-K mandatos mais votados em um território (subindo a ancestralidade
+/// até o nível municipal se necessário, ordenados por `nominal_votes DESC`).
+/// Retorna `Vec::new()` caso dados de votação do TSE ainda não tenham sido ingeridos.
+pub fn list_top_territory_mandates(
+    conn: &Connection,
+    territory_id: &str,
+    limit: usize,
+) -> StoreResult<Vec<TopMandateOut>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let ancestry = get_territory_ancestry(conn, territory_id)?;
+    for tid in &ancestry {
+        let lvl: Option<String> = conn
+            .query_row("SELECT level FROM territories WHERE id = ?1", [tid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+
+        let max_year: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(v.election_year)
+                 FROM mandate_territory_votes v
+                 JOIN mandates m ON m.id = v.mandate_id
+                 WHERE v.territory_id = ?1
+                   AND m.status = 'active'",
+                [tid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        if let Some(election_year) = max_year {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.authority_unit_id, m.holder_name, m.role_title, m.party_acronym,
+                        v.territory_id, t.name, v.election_year, v.nominal_votes, v.vote_share_ppm,
+                        m.term_status, v.source_name
+                 FROM mandate_territory_votes v
+                 JOIN mandates m ON m.id = v.mandate_id
+                 JOIN territories t ON t.id = v.territory_id
+                 WHERE v.territory_id = ?1
+                   AND v.election_year = ?2
+                   AND m.status = 'active'
+                 ORDER BY v.nominal_votes DESC, m.id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![tid, election_year, limit as i64], |r| {
+                    let votes: i64 = r.get(8)?;
+                    let share_ppm: i64 = r.get(9)?;
+                    Ok(TopMandateOut {
+                        mandate_id: r.get(0)?,
+                        authority_unit_id: r.get(1)?,
+                        holder_name: r.get(2)?,
+                        role_title: r.get(3)?,
+                        party_acronym: r.get(4)?,
+                        territory_id: r.get(5)?,
+                        territory_name: r.get(6)?,
+                        election_year: r.get(7)?,
+                        votes_received: votes,
+                        nominal_votes: votes,
+                        vote_share_ppm: share_ppm,
+                        vote_share: (share_ppm as f64) / 1_000_000.0,
+                        term_status: r.get(10)?,
+                        source_name: r.get(11)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+
+        if lvl.as_deref() == Some("municipality") {
+            break;
+        }
+    }
+    Ok(Vec::new())
 }

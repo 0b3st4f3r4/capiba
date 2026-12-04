@@ -128,10 +128,10 @@ fn resolve_territory_indicator_chain(
 fn load_territory_official_indicators(
     conn: &Connection,
     indicator_chain: &[String],
-) -> StoreResult<BTreeMap<String, f64>> {
-    let mut raw_indicators: BTreeMap<String, f64> = BTreeMap::new();
+) -> StoreResult<BTreeMap<String, i64>> {
+    let mut raw_indicators: BTreeMap<String, i64> = BTreeMap::new();
     let mut ind_stmt = conn.prepare(
-        "SELECT metric_key, metric_value
+        "SELECT metric_key, metric_value_x10000
          FROM territory_indicators
          WHERE territory_id = ?1
            AND metric_key IN (
@@ -147,7 +147,7 @@ fn load_territory_official_indicators(
     )?;
     for tid in indicator_chain {
         let rows = ind_stmt.query_map([tid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         for row in rows {
             let (k, v) = row?;
@@ -244,11 +244,11 @@ fn compute_epistemic_blind_spot(
         (sig_cnt, fac_cnt)
     };
 
-    let mut pop_total: Option<f64> = None;
+    let mut pop_total_x10000: Option<i64> = None;
     for tid in indicator_chain {
-        let p: Option<f64> = conn
+        let p: Option<i64> = conn
             .query_row(
-                "SELECT metric_value FROM territory_indicators
+                "SELECT metric_value_x10000 FROM territory_indicators
                  WHERE territory_id = ?1 AND metric_key = 'populacao_total'
                  ORDER BY reference_year DESC LIMIT 1",
                 [tid],
@@ -256,7 +256,7 @@ fn compute_epistemic_blind_spot(
             )
             .optional()?;
         if p.is_some() {
-            pop_total = p;
+            pop_total_x10000 = p;
             break;
         }
     }
@@ -280,12 +280,13 @@ fn compute_epistemic_blind_spot(
     if prov.entity_omissions_verified > 0 {
         vuln_markers += u64::from(prov.entity_omissions_verified);
     }
-    if let Some(pop) = pop_total
-        && pop >= 5_000.0
-    {
-        let fac_per_100k = (facilities_count as f64 * 100_000.0) / pop;
-        if fac_per_100k < 10.0 {
-            vuln_markers += 1;
+    if let Some(pop_x10000) = pop_total_x10000 {
+        let pop = (pop_x10000 + 5_000) / 10_000;
+        if pop >= 5_000 {
+            let fac_per_100k_x100 = (facilities_count.saturating_mul(10_000_000)) / pop;
+            if fac_per_100k_x100 < 1_000 {
+                vuln_markers += 1;
+            }
         }
     }
 
@@ -360,22 +361,24 @@ pub(crate) fn compute_official_outcome_bundle(
     // Contadores de proveniência oficial (Política Zero Dado Sintético)
     let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
 
-    let ideb_ai = raw_indicators.get("ideb_anos_iniciais").copied();
-    let ideb_af = raw_indicators.get("ideb_anos_finais").copied();
-    let mort_inf = raw_indicators.get("taxa_mortalidade_infantil").copied();
-    let san_pct = raw_indicators.get("saneamento_adequado_pct").copied();
-    let lit_pct = raw_indicators.get("taxa_alfabetizacao_pct").copied();
-    let renda_pc = raw_indicators
+    let ideb_ai_x10000 = raw_indicators.get("ideb_anos_iniciais").copied();
+    let ideb_af_x10000 = raw_indicators.get("ideb_anos_finais").copied();
+    let mort_inf_x10000 = raw_indicators.get("taxa_mortalidade_infantil").copied();
+    let san_pct_x10000 = raw_indicators.get("saneamento_adequado_pct").copied();
+    let lit_pct_x10000 = raw_indicators.get("taxa_alfabetizacao_pct").copied();
+    let renda_pc_x10000 = raw_indicators
         .get("renda_domiciliar_per_capita_brl")
         .copied();
-    let pib_pc = raw_indicators.get("pib_per_capita_brl").copied();
+    let pib_pc_x10000 = raw_indicators.get("pib_per_capita_brl").copied();
+
+    let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
 
     let core_input = OfficialOutcomeInput {
-        ideb_anos_iniciais_x10: ideb_ai.map(|v| (v * 10.0).round() as i64),
-        ideb_anos_finais_x10: ideb_af.map(|v| (v * 10.0).round() as i64),
-        infant_mortality_x100: mort_inf.map(|v| (v * 100.0).round() as i64),
-        sanitation_pct_x10: san_pct.map(|v| (v * 10.0).round() as i64),
-        literacy_pct_x10: lit_pct.map(|v| (v * 10.0).round() as i64),
+        ideb_anos_iniciais_x10: ideb_ai_x10000.map(|v| div_round(v, 1_000)),
+        ideb_anos_finais_x10: ideb_af_x10000.map(|v| div_round(v, 1_000)),
+        infant_mortality_x100: mort_inf_x10000.map(|v| div_round(v, 100)),
+        sanitation_pct_x10: san_pct_x10000.map(|v| div_round(v, 1_000)),
+        literacy_pct_x10: lit_pct_x10000.map(|v| div_round(v, 1_000)),
         loa_execution_ppm,
         ingested_sources: prov.ingested_sources,
         entity_omissions_verified: prov.entity_omissions_verified,
@@ -388,6 +391,7 @@ pub(crate) fn compute_official_outcome_bundle(
     let score = compute_official_outcome_index(&core_input);
     let epistemic_blind_spot =
         compute_epistemic_blind_spot(conn, &prov_and_loa_tid, &indicator_chain, &score, &prov)?;
+    let x10000_to_f64 = |opt: Option<i64>| opt.map(|v| (v as f64) / 10_000.0);
     let index = OfficialOutcomeIndexOut {
         base_outcome_ppm: score.base_outcome_ppm,
         base_outcome_pct: ppm_to_pct_opt(score.base_outcome_ppm),
@@ -417,13 +421,13 @@ pub(crate) fn compute_official_outcome_bundle(
         epistemic_blind_spot,
         zero_synthetic_policy: true,
         indicators: OfficialOutcomeIndicatorsOut {
-            ideb_anos_iniciais: ideb_ai,
-            ideb_anos_finais: ideb_af,
-            taxa_mortalidade_infantil: mort_inf,
-            saneamento_adequado_pct: san_pct,
-            taxa_alfabetizacao_pct: lit_pct,
-            renda_domiciliar_per_capita_brl: renda_pc,
-            pib_per_capita_brl: pib_pc,
+            ideb_anos_iniciais: x10000_to_f64(ideb_ai_x10000),
+            ideb_anos_finais: x10000_to_f64(ideb_af_x10000),
+            taxa_mortalidade_infantil: x10000_to_f64(mort_inf_x10000),
+            saneamento_adequado_pct: x10000_to_f64(san_pct_x10000),
+            taxa_alfabetizacao_pct: x10000_to_f64(lit_pct_x10000),
+            renda_domiciliar_per_capita_brl: x10000_to_f64(renda_pc_x10000),
+            pib_per_capita_brl: x10000_to_f64(pib_pc_x10000),
             loa_execution_ppm,
             loa_execution_pct: ppm_to_pct_opt(loa_execution_ppm),
         },

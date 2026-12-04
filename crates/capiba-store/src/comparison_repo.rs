@@ -341,9 +341,9 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     let mut avg_renda_by_state: HashMap<String, f64> = HashMap::new();
     {
         let mut s = conn.prepare(
-            "SELECT m.parent_id, latest.metric_key, AVG(latest.metric_value)
+            "SELECT m.parent_id, latest.metric_key, AVG(latest.metric_value_x10000)
              FROM (
-                 SELECT territory_id, metric_key, metric_value, MAX(reference_year)
+                 SELECT territory_id, metric_key, metric_value_x10000, MAX(reference_year)
                  FROM territory_indicators
                  WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl')
                  GROUP BY territory_id, metric_key
@@ -357,7 +357,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(2)? / 10_000.0,
                 ))
             })?
             .flatten()

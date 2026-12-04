@@ -236,6 +236,7 @@ pub struct SimilarSignalOut {
     pub summary: String,
     pub trust_tier: String,
     pub algedonic_score: f64,
+    pub algedonic_score_x100: i64,
     pub current_escalation_stage: i64,
     pub external_protocol_channel: Option<String>,
     pub external_protocol_code: Option<String>,
@@ -287,7 +288,7 @@ pub fn evaluate_structural_load(
             }
         }
         let mut stmt = conn.prepare(
-            "SELECT metric_key, metric_value
+            "SELECT metric_key, metric_value_x10000
              FROM territory_indicators
              WHERE territory_id = ?1
                AND metric_key IN (
@@ -298,7 +299,10 @@ pub fn evaluate_structural_load(
                )
              ORDER BY reference_year DESC",
         )?;
-        let rows = stmt.query_map([anc], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        let rows = stmt.query_map([anc], |r| {
+            let val_x10000: i64 = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, (val_x10000 as f64) / 10_000.0))
+        })?;
         for row in rows {
             let (k, v) = row?;
             metrics.entry(k).or_insert(v);
@@ -1400,7 +1404,7 @@ pub fn get_entity_reputation_profile(
                 };
                 let mut vstmt = conn.prepare(
                     "SELECT m.id, m.holder_name, m.role_title, m.party_acronym,
-                            v.nominal_votes, v.election_year
+                            v.nominal_votes, v.vote_share_ppm, v.election_year
                      FROM mandate_territory_votes v
                      JOIN mandates m ON m.id = v.mandate_id
                      WHERE v.territory_id = ?1 AND m.status = 'active'
@@ -1409,13 +1413,16 @@ pub fn get_entity_reputation_profile(
                 )?;
                 let votes: Vec<Value> = vstmt
                     .query_map([entity_id], |r| {
+                        let share_ppm: i64 = r.get(5)?;
                         Ok(json!({
                             "mandate_id": r.get::<_, String>(0)?,
                             "holder_name": r.get::<_, String>(1)?,
                             "role_title": r.get::<_, String>(2)?,
                             "party_acronym": r.get::<_, Option<String>>(3)?,
                             "nominal_votes": r.get::<_, i64>(4)?,
-                            "election_year": r.get::<_, i64>(5)?,
+                            "vote_share_ppm": share_ppm,
+                            "vote_share": (share_ppm as f64) / 1_000_000.0,
+                            "election_year": r.get::<_, i64>(6)?,
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1447,7 +1454,7 @@ pub fn get_entity_reputation_profile(
                     _ => holder,
                 };
                 let mut vstmt = conn.prepare(
-                    "SELECT v.territory_id, t.name, v.election_year, v.nominal_votes
+                    "SELECT v.territory_id, t.name, v.election_year, v.nominal_votes, v.vote_share_ppm
                      FROM mandate_territory_votes v
                      JOIN territories t ON t.id = v.territory_id
                      WHERE v.mandate_id = ?1
@@ -1456,11 +1463,14 @@ pub fn get_entity_reputation_profile(
                 )?;
                 let votes: Vec<Value> = vstmt
                     .query_map([entity_id], |r| {
+                        let share_ppm: i64 = r.get(4)?;
                         Ok(json!({
                             "territory_id": r.get::<_, String>(0)?,
                             "territory_name": r.get::<_, String>(1)?,
                             "election_year": r.get::<_, i64>(2)?,
                             "nominal_votes": r.get::<_, i64>(3)?,
+                            "vote_share_ppm": share_ppm,
+                            "vote_share": (share_ppm as f64) / 1_000_000.0,
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1544,26 +1554,28 @@ pub fn get_entity_reputation_profile(
         let ph = vec!["?"; sids.len()].join(",");
         let sql = format!(
             "SELECT s.id, s.protocol_code, s.summary, s.trust_tier, s.severity,
-                    s.algedonic_score, s.current_escalation_stage, s.created_at,
+                    s.algedonic_score_x100, s.current_escalation_stage, s.created_at,
                     s.external_protocol_channel, s.external_protocol_code,
                     t.name AS territory_name,
                     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc WHERE sc.signal_id = s.id), 0) AS adherents
              FROM algedonic_signals s
              LEFT JOIN territories t ON t.id = s.territory_id
              WHERE s.id IN ({ph})
-             ORDER BY s.algedonic_score DESC, s.created_at DESC
+             ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC
              LIMIT 20"
         );
         let mut stmt = conn.prepare(&sql)?;
         recent_signals = stmt
             .query_map(params_from_iter(sids.iter()), |r| {
+                let score_x100: i64 = r.get(5)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "protocol_code": r.get::<_, String>(1)?,
                     "summary": r.get::<_, String>(2)?,
                     "trust_tier": r.get::<_, String>(3)?,
                     "severity": r.get::<_, i64>(4)?,
-                    "algedonic_score": r.get::<_, f64>(5)?,
+                    "algedonic_score": (score_x100 as f64) / 100.0,
+                    "algedonic_score_x100": score_x100,
                     "current_escalation_stage": r.get::<_, i64>(6)?,
                     "created_at": r.get::<_, String>(7)?,
                     "external_protocol_channel": r.get::<_, Option<String>>(8)?,
@@ -1650,7 +1662,7 @@ pub fn find_similar_open_signals(
         "SELECT
             s.id, s.protocol_code, s.territory_id, t.name,
             s.facility_id, f.name, s.policy_domain_code, s.demand_nature,
-            s.severity, s.summary, s.trust_tier, s.algedonic_score,
+            s.severity, s.summary, s.trust_tier, s.algedonic_score_x100,
             s.current_escalation_stage, s.external_protocol_channel,
             s.external_protocol_code, s.created_at,
             COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
@@ -1661,7 +1673,7 @@ pub fn find_similar_open_signals(
          LEFT JOIN territories t ON t.id = s.territory_id
          LEFT JOIN public_facilities f ON f.id = s.facility_id
          WHERE {}
-         ORDER BY {order_fac} s.algedonic_score DESC, s.created_at DESC
+         ORDER BY {order_fac} s.algedonic_score_x100 DESC, s.created_at DESC
          LIMIT ?",
         clauses.join(" AND ")
     );
@@ -1671,6 +1683,7 @@ pub fn find_similar_open_signals(
         .query_map(params_from_iter(bind.iter()), |r| {
             let cit: i64 = r.get(16)?;
             let org: i64 = r.get(17)?;
+            let score_x100: i64 = r.get(11)?;
             Ok(SimilarSignalOut {
                 id: r.get(0)?,
                 protocol_code: r.get(1)?,
@@ -1683,7 +1696,8 @@ pub fn find_similar_open_signals(
                 severity: r.get(8)?,
                 summary: r.get(9)?,
                 trust_tier: r.get(10)?,
-                algedonic_score: r.get(11)?,
+                algedonic_score: (score_x100 as f64) / 100.0,
+                algedonic_score_x100: score_x100,
                 current_escalation_stage: r.get(12)?,
                 external_protocol_channel: r.get(13)?,
                 external_protocol_code: r.get(14)?,

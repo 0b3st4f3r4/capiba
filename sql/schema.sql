@@ -140,7 +140,7 @@ CREATE TABLE IF NOT EXISTS mandate_territory_votes (
     territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
     election_year INTEGER NOT NULL,
     nominal_votes INTEGER NOT NULL CHECK (nominal_votes >= 0),
-    vote_share REAL,
+    vote_share_ppm INTEGER NOT NULL DEFAULT 0,
     source_name TEXT NOT NULL DEFAULT 'TSE Dados Abertos',
     PRIMARY KEY (mandate_id, territory_id, election_year)
 );
@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS territory_indicators (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
     metric_key TEXT NOT NULL,
-    metric_value REAL NOT NULL,
+    metric_value_x10000 INTEGER NOT NULL DEFAULT 0,
     unit TEXT NOT NULL DEFAULT 'count',
     reference_year INTEGER NOT NULL,
     source_name TEXT NOT NULL,
@@ -303,7 +303,7 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
             'escalated'
         )
     ),
-    algedonic_score REAL NOT NULL DEFAULT 0.0,
+    algedonic_score_x100 INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     sla_due_at TEXT
@@ -313,7 +313,7 @@ CREATE INDEX IF NOT EXISTS idx_signals_territory_domain
     ON algedonic_signals(territory_id, policy_domain_code, created_at);
 CREATE INDEX IF NOT EXISTS idx_signals_primary_tier
     ON algedonic_signals(primary_authority_unit_id, trust_tier);
-CREATE INDEX IF NOT EXISTS idx_signals_score ON algedonic_signals(algedonic_score DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_score ON algedonic_signals(algedonic_score_x100 DESC);
 
 -- 12. Destinatários RACI Cívicos por Sinal e Estágio (com trava anti-captura)
 CREATE TABLE IF NOT EXISTS signal_authority_targets (
@@ -697,3 +697,22 @@ CREATE TABLE IF NOT EXISTS territory_data_provenance (
 
 CREATE INDEX IF NOT EXISTS idx_provenance_territory_axis
     ON territory_data_provenance(territory_id, axis_code, status);
+
+-- 29. Cofre Temporal Anti-Retaliação (hash SHA-256 + assinatura Ed25519 + recibo PQC bitemporal; ZERO PII)
+CREATE TABLE IF NOT EXISTS temporal_vault_seals (
+    id TEXT PRIMARY KEY,
+    evidence_sha256 TEXT NOT NULL,
+    territory_id TEXT REFERENCES territories(id) ON DELETE SET NULL,
+    category TEXT NOT NULL,
+    sealing_pubkey_hex TEXT NOT NULL,
+    sealing_signature_hex TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    receipt_sha256 TEXT NOT NULL,
+    ledger_seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_seals_pubkey
+    ON temporal_vault_seals(sealing_pubkey_hex);
+CREATE INDEX IF NOT EXISTS idx_vault_seals_evidence
+    ON temporal_vault_seals(evidence_sha256);

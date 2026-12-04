@@ -133,12 +133,39 @@ pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
 }
 
 pub fn init_schema(conn: &Connection) -> StoreResult<()> {
+    migrate_table_rebuilds(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS temporal_vault_seals (
+            id TEXT PRIMARY KEY,
+            evidence_sha256 TEXT NOT NULL,
+            territory_id TEXT REFERENCES territories(id) ON DELETE SET NULL,
+            category TEXT NOT NULL,
+            sealing_pubkey_hex TEXT NOT NULL,
+            sealing_signature_hex TEXT NOT NULL,
+            receipt_json TEXT NOT NULL,
+            receipt_sha256 TEXT NOT NULL,
+            ledger_seq INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vault_seals_pubkey
+            ON temporal_vault_seals(sealing_pubkey_hex);
+        CREATE INDEX IF NOT EXISTS idx_vault_seals_evidence
+            ON temporal_vault_seals(evidence_sha256);
+        PRAGMA foreign_keys = ON;",
+    )?;
     ensure_idempotent_columns(conn)?;
     migrate_table_rebuilds(conn)?;
     seed_policy_domains(conn)?;
     Ok(())
+}
+
+fn table_column_names(conn: &Connection, table: &str) -> StoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols)
 }
 
 fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
@@ -169,7 +196,27 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
     let needs_s3star_rebuild = !s3_cols.is_empty()
         && (org_col_notnull || !has_actor_pk || !has_actor_sig || !has_quorum);
 
-    if !needs_prov_rebuild && !needs_s3star_rebuild {
+    let sig_cols = table_column_names(conn, "algedonic_signals")?;
+    let needs_signals_rebuild = sig_cols.iter().any(|c| c == "algedonic_score")
+        && !sig_cols.iter().any(|c| c == "algedonic_score_x100");
+    let sig_has_ext_ch = sig_cols.iter().any(|c| c == "external_protocol_channel");
+    let sig_has_ext_code = sig_cols.iter().any(|c| c == "external_protocol_code");
+    let sig_has_loc_status = sig_cols.iter().any(|c| c == "location_verification_status");
+
+    let ind_cols = table_column_names(conn, "territory_indicators")?;
+    let needs_indicators_rebuild = ind_cols.iter().any(|c| c == "metric_value")
+        && !ind_cols.iter().any(|c| c == "metric_value_x10000");
+
+    let vote_cols = table_column_names(conn, "mandate_territory_votes")?;
+    let needs_votes_rebuild = vote_cols.iter().any(|c| c == "vote_share")
+        && !vote_cols.iter().any(|c| c == "vote_share_ppm");
+
+    if !needs_prov_rebuild
+        && !needs_s3star_rebuild
+        && !needs_signals_rebuild
+        && !needs_indicators_rebuild
+        && !needs_votes_rebuild
+    {
         return Ok(());
     }
 
@@ -262,14 +309,177 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
             tx.execute_batch(&rebuild_sql)?;
         }
 
+        if needs_signals_rebuild {
+            let ext_ch_expr = if sig_has_ext_ch {
+                "external_protocol_channel"
+            } else {
+                "NULL"
+            };
+            let ext_code_expr = if sig_has_ext_code {
+                "external_protocol_code"
+            } else {
+                "NULL"
+            };
+            let loc_expr = if sig_has_loc_status {
+                "COALESCE(location_verification_status, 'not_provided')"
+            } else {
+                "'not_provided'"
+            };
+            let rebuild_sql = format!(
+                "CREATE TABLE algedonic_signals_new (
+                    id TEXT PRIMARY KEY,
+                    protocol_code TEXT NOT NULL UNIQUE,
+                    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+                    facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+                    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+                    demand_nature TEXT NOT NULL CHECK (
+                        demand_nature IN (
+                            'service_or_infrastructure_gap',
+                            'rights_omission_or_denial',
+                            'normative_or_budget_need',
+                            'institutional_misconduct',
+                            'judicial_order_noncompliance',
+                            'community_partnership'
+                        )
+                    ),
+                    federative_sphere TEXT NOT NULL CHECK (
+                        federative_sphere IN ('sub_municipal', 'municipal', 'state', 'federal')
+                    ),
+                    primary_authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+                    current_escalation_stage INTEGER NOT NULL DEFAULT 1 CHECK (current_escalation_stage BETWEEN 1 AND 4),
+                    severity INTEGER NOT NULL CHECK (severity BETWEEN 1 AND 5),
+                    summary TEXT NOT NULL,
+                    external_protocol_channel TEXT,
+                    external_protocol_code TEXT,
+                    location_verification_status TEXT NOT NULL DEFAULT 'not_provided' CHECK (
+                        location_verification_status IN ('not_provided', 'gps_matched', 'gps_outside_target')
+                    ),
+                    reporter_pseudonym_hash TEXT NOT NULL,
+                    trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
+                        trust_tier IN (
+                            'logged',
+                            'flagged_anomaly',
+                            'corroborated',
+                            'alert_ready',
+                            'dispatched',
+                            'response_under_review',
+                            'resolved_confirmed',
+                            'escalated'
+                        )
+                    ),
+                    algedonic_score_x100 INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    sla_due_at TEXT
+                );
+                INSERT INTO algedonic_signals_new (
+                    id, protocol_code, territory_id, facility_id,
+                    policy_domain_code, demand_nature, federative_sphere,
+                    primary_authority_unit_id, current_escalation_stage,
+                    severity, summary, external_protocol_channel, external_protocol_code,
+                    location_verification_status, reporter_pseudonym_hash, trust_tier,
+                    algedonic_score_x100, created_at, updated_at, sla_due_at
+                )
+                SELECT
+                    id, protocol_code, territory_id, facility_id,
+                    policy_domain_code, demand_nature, federative_sphere,
+                    primary_authority_unit_id, current_escalation_stage,
+                    severity, summary, {ext_ch_expr}, {ext_code_expr},
+                    {loc_expr}, reporter_pseudonym_hash, trust_tier,
+                    COALESCE(CAST(ROUND(algedonic_score * 100.0) AS INTEGER), 0),
+                    created_at, updated_at, sla_due_at
+                FROM algedonic_signals;
+                DROP TABLE algedonic_signals;
+                ALTER TABLE algedonic_signals_new RENAME TO algedonic_signals;
+                CREATE INDEX IF NOT EXISTS idx_signals_territory_domain
+                    ON algedonic_signals(territory_id, policy_domain_code, created_at);
+                CREATE INDEX IF NOT EXISTS idx_signals_primary_tier
+                    ON algedonic_signals(primary_authority_unit_id, trust_tier);
+                CREATE INDEX IF NOT EXISTS idx_signals_score
+                    ON algedonic_signals(algedonic_score_x100 DESC);"
+            );
+            tx.execute_batch(&rebuild_sql)?;
+        }
+
+        if needs_indicators_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE territory_indicators_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                    metric_key TEXT NOT NULL,
+                    metric_value_x10000 INTEGER NOT NULL DEFAULT 0,
+                    unit TEXT NOT NULL DEFAULT 'count',
+                    reference_year INTEGER NOT NULL,
+                    source_name TEXT NOT NULL,
+                    source_url TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (territory_id, metric_key, reference_year, source_name)
+                );
+                INSERT INTO territory_indicators_new (
+                    id, territory_id, metric_key, metric_value_x10000, unit,
+                    reference_year, source_name, source_url, updated_at
+                )
+                SELECT
+                    id, territory_id, metric_key,
+                    COALESCE(CAST(ROUND(metric_value * 10000.0) AS INTEGER), 0),
+                    unit, reference_year, source_name, source_url, updated_at
+                FROM territory_indicators;
+                DROP TABLE territory_indicators;
+                ALTER TABLE territory_indicators_new RENAME TO territory_indicators;
+                CREATE INDEX IF NOT EXISTS idx_indicators_territory ON territory_indicators(territory_id);
+                CREATE INDEX IF NOT EXISTS idx_indicators_metric ON territory_indicators(metric_key, reference_year);",
+            )?;
+        }
+
+        if needs_votes_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE mandate_territory_votes_new (
+                    mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
+                    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                    election_year INTEGER NOT NULL,
+                    nominal_votes INTEGER NOT NULL CHECK (nominal_votes >= 0),
+                    vote_share_ppm INTEGER NOT NULL DEFAULT 0,
+                    source_name TEXT NOT NULL DEFAULT 'TSE Dados Abertos',
+                    PRIMARY KEY (mandate_id, territory_id, election_year)
+                );
+                INSERT INTO mandate_territory_votes_new (
+                    mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+                )
+                SELECT
+                    mandate_id, territory_id, election_year, nominal_votes,
+                    COALESCE(CAST(ROUND(vote_share * 1000000.0) AS INTEGER), 0),
+                    source_name
+                FROM mandate_territory_votes;
+                DROP TABLE mandate_territory_votes;
+                ALTER TABLE mandate_territory_votes_new RENAME TO mandate_territory_votes;
+                CREATE INDEX IF NOT EXISTS idx_mandate_votes_lookup
+                    ON mandate_territory_votes(territory_id, election_year, nominal_votes DESC);",
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
     })();
 
     if conn.is_autocommit() && prev_fk != 0 {
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     }
-    res
+    res?;
+
+    if conn.is_autocommit() {
+        let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let fk_violations: Vec<(String, i64, String, i64)> = fk_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !fk_violations.is_empty() {
+            return Err(crate::error::StoreError::Conflict(format!(
+                "Violação de integridade referencial após migração: {:?}",
+                fk_violations
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
