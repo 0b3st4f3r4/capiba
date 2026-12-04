@@ -1,0 +1,6 @@
+apiVersion: v2
+name: capiba-api
+description: Subchart do servidor HTTP Axum + PWA Zero-Build + Hardening + Litestream opcional do Capiba.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

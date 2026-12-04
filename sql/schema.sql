@@ -1,0 +1,691 @@
+-- Capiba: Schema Universal (SQLite / WAL)
+-- Projetado para escalar do Conselho Tutelar (submunicipal) até a Presidência
+-- (Executivo, Legislativo, Judiciário, MP, Defensoria, Controle e Conselhos),
+-- com Matriz 3D de Competências (LOA/Portaria MOG 42/1999), vínculo territorial TSE,
+-- RACI cívico anti-captura e log criptográfico append-only.
+
+PRAGMA foreign_keys = ON;
+
+-- 1. Hierarquia Territorial (País -> UF -> Município -> Comarca/RPA -> Bairro -> Setor)
+CREATE TABLE IF NOT EXISTS territories (
+    id TEXT PRIMARY KEY,
+    parent_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
+    level TEXT NOT NULL CHECK (
+        level IN (
+            'country',
+            'state',
+            'municipality',
+            'judicial_district',
+            'rpa_or_district',
+            'neighborhood',
+            'census_tract',
+            'electoral_zone',
+            'custom_zone'
+        )
+    ),
+    name TEXT NOT NULL,
+    ibge_code TEXT,
+    geometry_ref TEXT,
+    centroid_lat REAL,
+    centroid_lon REAL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
+CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
+CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
+
+-- 2. Macrocampos de Política Pública alinhados às Funções Orçamentárias (Portaria MOG 42/1999)
+CREATE TABLE IF NOT EXISTS policy_domains (
+    code TEXT PRIMARY KEY,
+    popular_label TEXT NOT NULL,
+    loa_function_code TEXT NOT NULL,
+    loa_subfunction_codes TEXT NOT NULL DEFAULT '',
+    pilot_priority INTEGER NOT NULL DEFAULT 0 CHECK (pilot_priority IN (0, 1)),
+    description TEXT NOT NULL DEFAULT ''
+);
+
+-- 3. Unidades de Autoridade / Jurisdição Especializada (Três Poderes + Justiça + Controle + Conselhos)
+CREATE TABLE IF NOT EXISTS authority_units (
+    id TEXT PRIMARY KEY,
+    parent_unit_id TEXT REFERENCES authority_units(id) ON DELETE RESTRICT,
+    name TEXT NOT NULL,
+    branch TEXT NOT NULL CHECK (
+        branch IN (
+            'executive',
+            'legislative',
+            'judiciary',
+            'public_prosecutor',
+            'public_defender',
+            'audit_and_control',
+            'participatory_council'
+        )
+    ),
+    unit_kind TEXT NOT NULL CHECK (
+        unit_kind IN (
+            'executive_head',
+            'secretariat_or_ministry',
+            'autarchy_or_agency',
+            'regional_office',
+            'legislative_house',
+            'legislative_committee',
+            'parliamentary_office',
+            'judicial_court_or_vara',
+            'judicial_corregedoria_or_cnj',
+            'prosecutor_office',
+            'defender_nucleus',
+            'comptroller_or_ombudsman',
+            'audit_court',
+            'tutelary_council',
+            'rights_or_policy_council'
+        )
+    ),
+    scope_level TEXT NOT NULL CHECK (
+        scope_level IN ('sub_municipal', 'municipal', 'state', 'federal')
+    ),
+    can_receive_direct_dispatch INTEGER NOT NULL DEFAULT 1 CHECK (
+        can_receive_direct_dispatch IN (0, 1)
+    ),
+    escalation_target_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
+    sla_days INTEGER NOT NULL DEFAULT 15 CHECK (sla_days > 0),
+    policy_domain_code TEXT,
+    official_channels_json TEXT NOT NULL DEFAULT '{}',
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_authority_units_parent ON authority_units(parent_unit_id);
+CREATE INDEX IF NOT EXISTS idx_authority_units_branch ON authority_units(branch, unit_kind);
+CREATE INDEX IF NOT EXISTS idx_authority_units_scope ON authority_units(scope_level);
+
+-- 4. Vinculação N:N entre Autoridades e Territórios de Abrangência
+CREATE TABLE IF NOT EXISTS authority_territories (
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    coverage_role TEXT NOT NULL DEFAULT 'primary',
+    PRIMARY KEY (authority_unit_id, territory_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_authority_territories_territory ON authority_territories(territory_id);
+
+-- 5. Mandatos e Agentes Públicos (conselheiros, vereadores, deputados, senadores, prefeitos, etc.)
+CREATE TABLE IF NOT EXISTS mandates (
+    id TEXT PRIMARY KEY,
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE CASCADE,
+    legislative_house_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
+    holder_name TEXT NOT NULL,
+    role_title TEXT NOT NULL,
+    tse_candidate_sq TEXT,
+    party_acronym TEXT,
+    term_start TEXT NOT NULL,
+    term_end TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'ended', 'suspended')),
+    election_year INTEGER,
+    term_status TEXT NOT NULL DEFAULT 'in_office' CHECK (
+        term_status IN ('in_office', 'elected_transition_2027', 'ended', 'suspended')
+    ),
+    public_source_url TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mandates_authority ON mandates(authority_unit_id);
+CREATE INDEX IF NOT EXISTS idx_mandates_house ON mandates(legislative_house_id);
+
+-- 6. Votação Nominal por Território (TSE: seções agregadas por bairro/RPA/município)
+-- Usada para selecionar objetivamente os Top-K parlamentares com maior base no território.
+CREATE TABLE IF NOT EXISTS mandate_territory_votes (
+    mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    election_year INTEGER NOT NULL,
+    nominal_votes INTEGER NOT NULL CHECK (nominal_votes >= 0),
+    vote_share REAL,
+    source_name TEXT NOT NULL DEFAULT 'TSE Dados Abertos',
+    PRIMARY KEY (mandate_id, territory_id, election_year)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mandate_votes_lookup
+    ON mandate_territory_votes(territory_id, election_year, nominal_votes DESC);
+
+-- 7. Matriz 3D de Regras de Roteamento (Macrocampo × Natureza da Demanda × Esfera Federativa)
+CREATE TABLE IF NOT EXISTS competence_routing_rules (
+    id TEXT PRIMARY KEY,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE CASCADE,
+    demand_nature TEXT NOT NULL CHECK (
+        demand_nature IN (
+            'service_or_infrastructure_gap',
+            'rights_omission_or_denial',
+            'normative_or_budget_need',
+            'institutional_misconduct',
+            'judicial_order_noncompliance',
+            'community_partnership'
+        )
+    ),
+    federative_sphere TEXT NOT NULL CHECK (
+        federative_sphere IN ('sub_municipal', 'municipal', 'state', 'federal')
+    ),
+    target_unit_kind TEXT NOT NULL,
+    target_scope_level TEXT NOT NULL CHECK (
+        target_scope_level IN ('sub_municipal', 'municipal', 'state', 'federal')
+    ),
+    authority_unit_id TEXT REFERENCES authority_units(id) ON DELETE CASCADE,
+    raci_role TEXT NOT NULL CHECK (
+        raci_role IN (
+            'primary_executor',
+            'articulator_requester',
+            'legislative_oversight',
+            'legal_guarantor',
+            'audit_control',
+            'judicial_forum_ref'
+        )
+    ),
+    activation_stage INTEGER NOT NULL CHECK (activation_stage BETWEEN 1 AND 4),
+    include_top_k_legislators INTEGER NOT NULL DEFAULT 0 CHECK (include_top_k_legislators >= 0),
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_rules_matrix
+    ON competence_routing_rules(policy_domain_code, demand_nature, federative_sphere, activation_stage);
+
+-- 8. Indicadores Públicos Territoriais (IBGE Censo 2022, LOA, índices compostos, etc.)
+CREATE TABLE IF NOT EXISTS territory_indicators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    metric_key TEXT NOT NULL,
+    metric_value REAL NOT NULL,
+    unit TEXT NOT NULL DEFAULT 'count',
+    reference_year INTEGER NOT NULL,
+    source_name TEXT NOT NULL,
+    source_url TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (territory_id, metric_key, reference_year, source_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_indicators_territory ON territory_indicators(territory_id);
+CREATE INDEX IF NOT EXISTS idx_indicators_metric ON territory_indicators(metric_key, reference_year);
+
+-- 9. Equipamentos Públicos, Cultura e OSCs no Território (com esfera gestora para inferência 3D)
+CREATE TABLE IF NOT EXISTS public_facilities (
+    id TEXT PRIMARY KEY,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    facility_type TEXT NOT NULL CHECK (
+        facility_type IN (
+            'ct_headquarters',
+            'school',
+            'daycare',
+            'cras',
+            'creas',
+            'ubs',
+            'caps',
+            'hospital_or_upa',
+            'cultural_space',
+            'sports_space',
+            'security_unit',
+            'osc',
+            'other'
+        )
+    ),
+    managing_sphere TEXT NOT NULL DEFAULT 'municipal' CHECK (
+        managing_sphere IN ('sub_municipal', 'municipal', 'state', 'federal', 'community_nonprofit')
+    ),
+    policy_domain_code TEXT REFERENCES policy_domains(code) ON DELETE SET NULL,
+    managing_authority_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    address TEXT,
+    lat REAL,
+    lon REAL,
+    source_name TEXT NOT NULL,
+    external_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_facilities_territory ON public_facilities(territory_id);
+CREATE INDEX IF NOT EXISTS idx_facilities_type ON public_facilities(facility_type);
+
+-- 10. Organizações Populares (nós comunitários de articulação e curadoria territorial)
+CREATE TABLE IF NOT EXISTS community_orgs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    org_type TEXT NOT NULL DEFAULT 'associacao_comunitaria',
+    verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (
+        verification_status IN ('pending', 'verified', 'suspended')
+    ),
+    public_key_pem TEXT,
+    contact_public_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_community_orgs_territory ON community_orgs(territory_id);
+CREATE INDEX IF NOT EXISTS idx_community_orgs_status ON community_orgs(verification_status);
+
+-- 11. Sinais Algedônicos Coletivos (sem dados identificáveis de menores — ECA/LGPD)
+CREATE TABLE IF NOT EXISTS algedonic_signals (
+    id TEXT PRIMARY KEY,
+    protocol_code TEXT NOT NULL UNIQUE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+    demand_nature TEXT NOT NULL CHECK (
+        demand_nature IN (
+            'service_or_infrastructure_gap',
+            'rights_omission_or_denial',
+            'normative_or_budget_need',
+            'institutional_misconduct',
+            'judicial_order_noncompliance',
+            'community_partnership'
+        )
+    ),
+    federative_sphere TEXT NOT NULL CHECK (
+        federative_sphere IN ('sub_municipal', 'municipal', 'state', 'federal')
+    ),
+    primary_authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    current_escalation_stage INTEGER NOT NULL DEFAULT 1 CHECK (current_escalation_stage BETWEEN 1 AND 4),
+    severity INTEGER NOT NULL CHECK (severity BETWEEN 1 AND 5),
+    summary TEXT NOT NULL,
+    external_protocol_channel TEXT,
+    external_protocol_code TEXT,
+    location_verification_status TEXT NOT NULL DEFAULT 'not_provided' CHECK (
+        location_verification_status IN ('not_provided', 'gps_matched', 'gps_outside_target')
+    ),
+    reporter_pseudonym_hash TEXT NOT NULL,
+    trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
+        trust_tier IN (
+            'logged',
+            'flagged_anomaly',
+            'corroborated',
+            'alert_ready',
+            'dispatched',
+            'response_under_review',
+            'resolved_confirmed',
+            'escalated'
+        )
+    ),
+    algedonic_score REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sla_due_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_signals_territory_domain
+    ON algedonic_signals(territory_id, policy_domain_code, created_at);
+CREATE INDEX IF NOT EXISTS idx_signals_primary_tier
+    ON algedonic_signals(primary_authority_unit_id, trust_tier);
+CREATE INDEX IF NOT EXISTS idx_signals_score ON algedonic_signals(algedonic_score DESC);
+
+-- 12. Destinatários RACI Cívicos por Sinal e Estágio (com trava anti-captura)
+CREATE TABLE IF NOT EXISTS signal_authority_targets (
+    id TEXT PRIMARY KEY,
+    signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL,
+    raci_role TEXT NOT NULL CHECK (
+        raci_role IN (
+            'primary_executor',
+            'articulator_requester',
+            'legislative_oversight',
+            'legal_guarantor',
+            'audit_control',
+            'judicial_forum_ref'
+        )
+    ),
+    activation_stage INTEGER NOT NULL CHECK (activation_stage BETWEEN 1 AND 4),
+    assignment_origin TEXT NOT NULL CHECK (
+        assignment_origin IN ('matrix_rule', 'tse_territorial_rule', 'community_org_addition')
+    ),
+    added_by_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    justification TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'planned' CHECK (
+        status IN (
+            'planned',
+            'active',
+            'notified',
+            'responded',
+            'contested',
+            'overdue',
+            'reference_only',
+            'superseded_by_reclassification'
+        )
+    ),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (signal_id, authority_unit_id, raci_role, activation_stage)
+);
+
+CREATE INDEX IF NOT EXISTS idx_signal_targets_signal_stage
+    ON signal_authority_targets(signal_id, activation_stage, status);
+
+-- Trava anti-captura: autoridades determinadas por regra legal ou votação TSE jamais podem ser deletadas
+CREATE TRIGGER IF NOT EXISTS trg_no_delete_legal_authority_target
+BEFORE DELETE ON signal_authority_targets
+WHEN OLD.assignment_origin IN ('matrix_rule', 'tse_territorial_rule')
+BEGIN
+    SELECT RAISE(ABORT, 'Anti-capture protection: legal/TSE authority targets cannot be deleted');
+END;
+
+-- 13. Corroborações (1 organização popular OU N cidadãos distintos)
+CREATE TABLE IF NOT EXISTS signal_corroborations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
+    corroborator_type TEXT NOT NULL CHECK (corroborator_type IN ('citizen', 'community_org')),
+    corroborator_ref_hash TEXT NOT NULL,
+    community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (signal_id, corroborator_ref_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_corroborations_signal ON signal_corroborations(signal_id);
+
+-- 14. Eventos Institucionais e de Campo (Dossiê, envio, resposta oficial, contestação, confirmação, escalonamento)
+CREATE TABLE IF NOT EXISTS authority_events (
+    id TEXT PRIMARY KEY,
+    signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    event_kind TEXT NOT NULL CHECK (
+        event_kind IN (
+            'dossier_generated',
+            'dispatched_external',
+            'authority_response',
+            'response_contested_by_community',
+            'community_resolution_confirmed',
+            'escalated'
+        )
+    ),
+    stage INTEGER NOT NULL DEFAULT 1 CHECK (stage BETWEEN 1 AND 4),
+    summary TEXT NOT NULL,
+    evidence_hash TEXT,
+    verified_by_authority INTEGER NOT NULL DEFAULT 0 CHECK (verified_by_authority IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_authority_events_signal ON authority_events(signal_id);
+
+-- 15. Log Criptográfico Append-Only (Hash-Chain SHA-256)
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_entity ON audit_ledger(entity_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_event_type ON audit_ledger(event_type);
+
+-- Triggers de imutabilidade: impedem adulteração ou apagamento de registros do ledger
+CREATE TRIGGER IF NOT EXISTS trg_audit_ledger_no_update
+BEFORE UPDATE ON audit_ledger
+BEGIN
+    SELECT RAISE(ABORT, 'audit_ledger is append-only: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_ledger_no_delete
+BEFORE DELETE ON audit_ledger
+BEGIN
+    SELECT RAISE(ABORT, 'audit_ledger is append-only: DELETE is forbidden');
+END;
+
+-- 16. Checkpoints Merkle para ancoragem pública periódica (custo energético mínimo)
+CREATE TABLE IF NOT EXISTS ledger_checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq_start INTEGER NOT NULL,
+    seq_end INTEGER NOT NULL,
+    entry_count INTEGER NOT NULL CHECK (entry_count > 0),
+    merkle_root TEXT NOT NULL,
+    last_entry_hash TEXT NOT NULL,
+    external_anchor_ref TEXT,
+    signature_scheme TEXT,
+    signature_hex TEXT,
+    created_at TEXT NOT NULL,
+    CHECK (seq_end >= seq_start)
+);
+
+-- 17. Contas Cidadãs (CPF único via HMAC-SHA256 + Vínculo Territorial / Moradia — LGPD)
+CREATE TABLE IF NOT EXISTS citizen_accounts (
+    id TEXT PRIMARY KEY,
+    cpf_hash TEXT NOT NULL UNIQUE,
+    cpf_masked TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    housing_status TEXT NOT NULL DEFAULT 'fixed_residence' CHECK (
+        housing_status IN (
+            'fixed_residence',
+            'unhoused_vulnerability',
+            'unhoused_nomadic_choice'
+        )
+    ),
+    cep TEXT,
+    address_neighborhood TEXT NOT NULL,
+    address_city TEXT NOT NULL DEFAULT 'Recife',
+    address_state TEXT NOT NULL DEFAULT 'PE',
+    address_hash TEXT,
+    reference_facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+    home_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    home_rpa_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_citizen_accounts_home ON citizen_accounts(home_territory_id);
+CREATE INDEX IF NOT EXISTS idx_citizen_accounts_rpa ON citizen_accounts(home_rpa_id);
+
+-- 18. Sessões autenticadas (Bearer token armazenado apenas como SHA-256)
+CREATE TABLE IF NOT EXISTS citizen_sessions (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
+
+-- 19. Estadias Temporárias / Viagens / Deslocamentos (direito de sinalização fora da região base)
+CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    rpa_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
+    stay_reason TEXT NOT NULL CHECK (
+        stay_reason IN (
+            'travel',
+            'work_or_study',
+            'family_care',
+            'medical_treatment',
+            'temporary_residence',
+            'unhoused_mobility'
+        )
+    ),
+    cep TEXT,
+    starts_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_temp_stays_account_active
+    ON citizen_temporary_stays(account_id, active, expires_at);
+
+-- 19b. Histórico de Atualizações Cadastrais (controle de cota por janela configurável — zero PII)
+CREATE TABLE IF NOT EXISTS citizen_profile_updates (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    changed_fields_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_updates_account_created
+    ON citizen_profile_updates(account_id, created_at DESC);
+
+-- 20. Fornecedores / Contratadas / OSs / Concessionárias (5º Perfil Público Factual — CNPJ)
+CREATE TABLE IF NOT EXISTS contractors (
+    id TEXT PRIMARY KEY,
+    cnpj TEXT NOT NULL UNIQUE,
+    legal_name TEXT NOT NULL,
+    trade_name TEXT,
+    entity_kind TEXT NOT NULL DEFAULT 'empresa_privada' CHECK (
+        entity_kind IN (
+            'empresa_privada',
+            'os_oscip',
+            'concessionaria',
+            'consorcio',
+            'cooperativa'
+        )
+    ),
+    source_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contractors_name ON contractors(legal_name);
+
+-- 21. Quadro Societário (QSA / Receita Federal) — schema pronto p/ detectar grupos que trocam de CNPJ
+CREATE TABLE IF NOT EXISTS contractor_partners_qsa (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contractor_id TEXT NOT NULL REFERENCES contractors(id) ON DELETE CASCADE,
+    partner_name TEXT NOT NULL,
+    partner_doc_hash TEXT NOT NULL,
+    role_description TEXT NOT NULL DEFAULT 'Sócio-Administrador',
+    reference_year INTEGER NOT NULL,
+    source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA'
+);
+
+CREATE INDEX IF NOT EXISTS idx_qsa_contractor ON contractor_partners_qsa(contractor_id);
+CREATE INDEX IF NOT EXISTS idx_qsa_partner_hash ON contractor_partners_qsa(partner_doc_hash);
+
+-- 22. Contratos Públicos (valores em centavos inteiros — zero ponto flutuante)
+CREATE TABLE IF NOT EXISTS public_contracts (
+    id TEXT PRIMARY KEY,
+    contract_number TEXT NOT NULL,
+    contractor_id TEXT NOT NULL REFERENCES contractors(id) ON DELETE RESTRICT,
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+    object_summary TEXT NOT NULL,
+    initial_value_cents INTEGER NOT NULL CHECK (initial_value_cents >= 0),
+    amendments_value_cents INTEGER NOT NULL DEFAULT 0 CHECK (amendments_value_cents >= 0),
+    paid_value_cents INTEGER NOT NULL DEFAULT 0 CHECK (paid_value_cents >= 0),
+    start_date TEXT NOT NULL,
+    end_date TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (
+        status IN ('active', 'completed', 'suspended', 'terminated')
+    ),
+    source_name TEXT NOT NULL,
+    source_url TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contracts_contractor ON public_contracts(contractor_id);
+CREATE INDEX IF NOT EXISTS idx_contracts_authority ON public_contracts(authority_unit_id);
+CREATE INDEX IF NOT EXISTS idx_contracts_domain ON public_contracts(policy_domain_code);
+
+-- 23. Vinculação N:N entre Contratos Públicos e Equipamentos Atendidos
+CREATE TABLE IF NOT EXISTS contract_facilities (
+    contract_id TEXT NOT NULL REFERENCES public_contracts(id) ON DELETE CASCADE,
+    facility_id TEXT NOT NULL REFERENCES public_facilities(id) ON DELETE CASCADE,
+    PRIMARY KEY (contract_id, facility_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contract_facilities_facility ON contract_facilities(facility_id);
+
+-- 24. Execução Orçamentária da LOA por Função/Território (em centavos inteiros)
+CREATE TABLE IF NOT EXISTS budget_execution_loa (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    authority_unit_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE CASCADE,
+    fiscal_year INTEGER NOT NULL,
+    loa_function_code TEXT NOT NULL,
+    authorized_cents INTEGER NOT NULL CHECK (authorized_cents >= 0),
+    committed_cents INTEGER NOT NULL DEFAULT 0 CHECK (committed_cents >= 0),
+    liquidated_cents INTEGER NOT NULL DEFAULT 0 CHECK (liquidated_cents >= 0),
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK (paid_cents >= 0),
+    source_name TEXT NOT NULL,
+    source_url TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (territory_id, policy_domain_code, fiscal_year, source_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_loa_territory_domain ON budget_execution_loa(territory_id, policy_domain_code, fiscal_year);
+
+-- 25. Emendas Parlamentares (schema pronto para cruzar mandatos TSE -> entregas territoriais)
+CREATE TABLE IF NOT EXISTS parliamentary_amendments (
+    id TEXT PRIMARY KEY,
+    mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+    facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+    fiscal_year INTEGER NOT NULL,
+    allocated_cents INTEGER NOT NULL CHECK (allocated_cents >= 0),
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK (paid_cents >= 0),
+    purpose TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_amendments_mandate ON parliamentary_amendments(mandate_id);
+CREATE INDEX IF NOT EXISTS idx_amendments_territory ON parliamentary_amendments(territory_id);
+
+-- 26. Canal Sistema 3*: Vistorias Comunitárias Proativas em Contratos/Equipamentos Silenciosos
+CREATE TABLE IF NOT EXISTS field_audits_s3star (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT REFERENCES public_contracts(id) ON DELETE SET NULL,
+    facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    community_org_id TEXT NOT NULL REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    finding_status TEXT NOT NULL CHECK (
+        finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')
+    ),
+    summary TEXT NOT NULL,
+    evidence_hash TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_s3star_contract ON field_audits_s3star(contract_id);
+CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);
+
+-- 27. Catálogo Nacional IBGE (5.570 municípios brasileiros para busca e ativação instantânea)
+CREATE TABLE IF NOT EXISTS municipalities_catalog (
+    ibge_code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    uf TEXT NOT NULL,
+    state_name TEXT NOT NULL,
+    region_name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL,
+    centroid_lat REAL,
+    centroid_lon REAL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mun_catalog_norm ON municipalities_catalog(normalized_name, uf);
+CREATE INDEX IF NOT EXISTS idx_mun_catalog_uf ON municipalities_catalog(uf, name);
+
+-- 28. Proveniência Oficial e Auditoria de Lacunas por Território e Eixo (Zero Dado Sintético)
+CREATE TABLE IF NOT EXISTS territory_data_provenance (
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    axis_code TEXT NOT NULL CHECK (axis_code IN ('A', 'B', 'C', 'D', 'E', 'F')),
+    source_code TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'ingested',
+            'entity_omission_verified',
+            'connector_pending',
+            'source_unavailable'
+        )
+    ),
+    reference_year INTEGER,
+    records_count INTEGER NOT NULL DEFAULT 0 CHECK (records_count >= 0),
+    source_url TEXT,
+    payload_sha256 TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (territory_id, source_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_provenance_territory_axis
+    ON territory_data_provenance(territory_id, axis_code, status);

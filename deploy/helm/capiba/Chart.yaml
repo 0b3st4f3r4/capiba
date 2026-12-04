@@ -1,0 +1,27 @@
+apiVersion: v2
+name: capiba
+description: Umbrella Helm chart do Capiba — API Rust + PWA Zero-Build, ETL Nacional e Auditoria Contínua PQC sobre Kubernetes/k3s.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/silvanoneto/capiba
+keywords:
+  - civic-tech
+  - rust
+  - sqlite-wal
+  - pqc
+  - kubernetes
+  - k3s
+dependencies:
+  - name: capiba-api
+    version: 0.1.0
+    repository: "file://charts/capiba-api"
+    condition: capiba-api.enabled
+  - name: capiba-etl
+    version: 0.1.0
+    repository: "file://charts/capiba-etl"
+    condition: capiba-etl.enabled
+  - name: capiba-backup
+    version: 0.1.0
+    repository: "file://charts/capiba-backup"
+    condition: capiba-backup.enabled

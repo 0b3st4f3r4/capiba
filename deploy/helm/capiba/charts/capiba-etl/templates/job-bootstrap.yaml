@@ -1,0 +1,93 @@
+{{- if .Values.bootstrapJob.enabled }}
+{{- $global := .Values.global | default dict -}}
+{{- $env := $global.env | default dict -}}
+{{- $envFile := $global.envFile | default dict -}}
+{{- $envFileSecret := $envFile.secretName | default "" -}}
+{{- $envFileMount := $envFile.mountPath | default "/etc/capiba-env" -}}
+{{- $pers := $global.persistence | default dict -}}
+{{- $persEnabled := true -}}
+{{- if hasKey $pers "enabled" -}}
+{{- $persEnabled = $pers.enabled -}}
+{{- end -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "capiba-etl.fullname" . }}-bootstrap
+  labels:
+    {{- include "capiba-etl.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        {{- include "capiba-etl.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: capiba-api
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: etl-bootstrap
+          image: {{ include "capiba-etl.image" . | quote }}
+          imagePullPolicy: {{ include "capiba-etl.pullPolicy" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          args:
+            - capiba-etl
+            {{- range .Values.bootstrapJob.args }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: CAPIBA_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "capiba-etl.secretName" . }}
+                  key: CAPIBA_SALT
+            - name: RUST_LOG
+              value: {{ $env.rustLog | default "info" | quote }}
+            {{- if $envFileSecret }}
+            - name: CAPIBA_ENV_FILE
+              value: {{ printf "%s/.env" $envFileMount | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            {{- if $envFileSecret }}
+            - name: dotenv-secret
+              mountPath: {{ $envFileMount | quote }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if $persEnabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "capiba-etl.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if $envFileSecret }}
+        - name: dotenv-secret
+          secret:
+            secretName: {{ $envFileSecret | quote }}
+            optional: true
+        {{- end }}
+{{- end }}

@@ -1,0 +1,29 @@
+[package]
+name = "capiba-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Capiba Axum HTTP server serving REST API, PQC public key, static data, and mobile-first PWA."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+capiba-core = { path = "../capiba-core" }
+capiba-etl = { path = "../capiba-etl" }
+capiba-store = { path = "../capiba-store" }
+chrono.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

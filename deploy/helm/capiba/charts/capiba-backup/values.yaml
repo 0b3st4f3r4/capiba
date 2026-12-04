@@ -1,0 +1,16 @@
+apiServiceName: ""
+apiServicePort: 80
+
+verifyLedger:
+  enabled: true
+  schedule: "0 */6 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

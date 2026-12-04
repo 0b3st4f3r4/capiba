@@ -1,0 +1,165 @@
+//! Cliente HTTP/TLS oficial (`reqwest` + CA bundle institucional), encoding de query
+//! e download streaming com escrita atômica e hash SHA-256 simultâneo.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use capiba_core::sha256::{Sha256, hex_encode};
+use serde_json::Value;
+
+/// Constrói um `reqwest::Client` respeitando certificados CA institucionais/proxy padrão
+/// (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) sem nunca
+/// desabilitar validação TLS.
+pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)");
+    for var in [
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        if let Some(path) = capiba_store::env_file::get_env_var(var)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            } else if let Ok(cert) = reqwest::Certificate::from_pem(&bytes) {
+                builder = builder.add_root_certificate(cert);
+            }
+            break;
+        }
+    }
+    builder.build()
+}
+
+pub async fn safe_get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let resp = resp.error_for_status().map_err(|e| e.to_string())?;
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+pub fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn source_cache_dir(raw_cache_dir: &Path, subdir: &str) -> PathBuf {
+    if raw_cache_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(subdir))
+    {
+        raw_cache_dir.to_path_buf()
+    } else {
+        raw_cache_dir.join(subdir)
+    }
+}
+
+pub async fn stream_download_to_cache(
+    client: &reqwest::Client,
+    urls: &[&str],
+    dest_path: &Path,
+) -> Result<(String, String), String> {
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Falha ao criar diretório de cache {}: {e}", parent.display()))?;
+    }
+    let part_path = dest_path.with_extension("part");
+    let mut last_err = String::from("Nenhuma URL oficial respondeu.");
+
+    for &url in urls {
+        for attempt in 1..=3 {
+            let _ = std::fs::remove_file(&part_path);
+            let resp = match client.get(url).send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    last_err = format!("HTTP {} em {url} (tentativa {attempt})", r.status());
+                    continue;
+                }
+                Err(e) => {
+                    last_err = format!("Erro HTTP em {url} (tentativa {attempt}): {e}");
+                    continue;
+                }
+            };
+            let expected_len = resp.content_length();
+            let mut file = match File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => return Err(format!("Erro ao criar {}: {e}", part_path.display())),
+            };
+            let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+            let mut resp = resp;
+            let mut stream_ok = true;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Err(e) = file.write_all(&chunk) {
+                            last_err = format!("Erro ao gravar cache: {e}");
+                            stream_ok = false;
+                            break;
+                        }
+                        hasher.update(&chunk);
+                        written += chunk.len() as u64;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        last_err =
+                            format!("Interrupção de stream em {url} (tentativa {attempt}): {e}");
+                        stream_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !stream_ok || written == 0 {
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            if let Some(exp) = expected_len
+                && exp > 0
+                && written < exp
+            {
+                last_err = format!(
+                    "Download incompleto em {url} ({written}/{exp} bytes, tentativa {attempt})"
+                );
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            if let Err(e) = file.flush() {
+                last_err = format!("Erro ao finalizar arquivo {}: {e}", part_path.display());
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            drop(file);
+            std::fs::rename(&part_path, dest_path).map_err(|e| {
+                format!(
+                    "Erro ao mover cache {} -> {}: {e}",
+                    part_path.display(),
+                    dest_path.display()
+                )
+            })?;
+            return Ok((url.to_owned(), hex_encode(&hasher.finalize())));
+        }
+    }
+    Err(last_err)
+}

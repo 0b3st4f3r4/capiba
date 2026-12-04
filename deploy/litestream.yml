@@ -1,0 +1,21 @@
+# Configuração Litestream v0.3 — Replicação contínua de SQLite WAL do Capiba
+#
+# Destinos suportados em CAPIBA_LITESTREAM_REPLICA_URL:
+#   - Google Cloud Storage: gcs://<bucket>/capiba/capiba_brasil.db
+#     (Autenticação: Workload Identity / Service Account ou GOOGLE_APPLICATION_CREDENTIALS)
+#   - S3 / Cloudflare R2 / MinIO: s3://<bucket>/capiba/capiba_brasil.db
+#     (Autenticação: LITESTREAM_ACCESS_KEY_ID + LITESTREAM_SECRET_ACCESS_KEY)
+#
+# IMPORTANTE: nunca execute dois processos Litestream replicando o mesmo banco
+# simultaneamente (o modo embutido no entrypoint.sh envolve o processo capiba-api
+# automaticamente quando global.litestream.enabled=true e CAPIBA_LITESTREAM_REPLICA_URL está definido).
+
+dbs:
+  - path: ${CAPIBA_DB_PATH}
+    replicas:
+      - url: ${CAPIBA_LITESTREAM_REPLICA_URL}
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h
+        retention-check-interval: 1h
+        validation-interval: 12h

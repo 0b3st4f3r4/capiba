@@ -1,0 +1,508 @@
+#![forbid(unsafe_code)]
+
+//! Rotas territoriais e institucionais: 27 UFs, 5.570 municípios IBGE, ativação sob demanda,
+//! comparador intermunicipal, dossiê territorial, proveniência dos 6 eixos, GeoJSON,
+//! equipamentos públicos, autoridades, canais oficiais (.gov.br) e organizações populares.
+
+use axum::Json;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use capiba_etl::brazil::{
+    ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality,
+    extract_municipality_geojson_from_state, sync_ibge_national_catalog,
+};
+use capiba_store::error::StoreError;
+use capiba_store::ledger_repo::{append_event, utc_now_iso};
+use capiba_store::reputation_repo::{
+    MunicipalityComparisonItem, StateOverviewOut, compare_municipalities, get_states_overview,
+};
+use capiba_store::territory_repo::{
+    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
+    PublicFacilityOut, TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut,
+    count_municipalities_catalog, get_territory_dossier, get_territory_provenance,
+    list_active_municipalities, list_authorities, list_community_orgs, list_facilities,
+    list_territories, list_territories_in_subtree, search_municipalities_catalog,
+    upsert_data_provenance,
+};
+use serde_json::{Value, json};
+
+use crate::dto::{
+    ActivateMunicipalityReq, AuthorityQuery, CommunityOrgQuery, CompareMunicipalitiesQuery,
+    FacilityQuery, MunicipalitySearchQuery, OfficialChannelReq, TerritoryQuery,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::state::{AppState, run_db};
+
+pub async fn list_states_handler() -> Json<Vec<Value>> {
+    let states: Vec<Value> = BRAZIL_STATES
+        .iter()
+        .map(|s| {
+            json!({
+                "uf": s.uf,
+                "ibge_code": s.ibge_code,
+                "name": s.name,
+                "region": s.region,
+                "capital": s.capital,
+                "capital_ibge": s.capital_ibge,
+            })
+        })
+        .collect();
+    Json(states)
+}
+
+pub async fn states_overview_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<StateOverviewOut>>> {
+    let mut items = run_db(&state, |conn| get_states_overview(conn)).await?;
+    if items.len() < BRAZIL_STATES.len() {
+        for st in BRAZIL_STATES {
+            if !items
+                .iter()
+                .any(|existing| existing.uf.eq_ignore_ascii_case(st.uf))
+            {
+                items.push(StateOverviewOut {
+                    state_id: format!("br-{}", st.uf.to_lowercase()),
+                    uf: String::from(st.uf),
+                    name: String::from(st.name),
+                    total_municipalities: 0,
+                    active_municipalities: 0,
+                    facilities_count: 0,
+                    avg_ideb_iniciais: None,
+                    avg_renda_per_capita_brl: None,
+                    ingested_sources: 0,
+                    entity_omissions_verified: 0,
+                });
+            }
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(Json(items))
+}
+
+pub async fn list_municipalities_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<MunicipalitySummaryOut>>> {
+    let items = run_db(&state, |conn| list_active_municipalities(conn)).await?;
+    Ok(Json(items))
+}
+
+pub async fn compare_municipalities_handler(
+    State(state): State<AppState>,
+    Query(q): Query<CompareMunicipalitiesQuery>,
+) -> ApiResult<Json<Vec<MunicipalityComparisonItem>>> {
+    let mut ids: Vec<String> = Vec::new();
+    for raw in q.ids.split(',') {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+            ids.push(trimmed.to_owned());
+        }
+    }
+    if ids.is_empty() || ids.len() > 6 {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "Informe entre 1 e 6 IDs de municípios separados por vírgula em ?ids=...",
+        ))));
+    }
+    let items = run_db(&state, move |conn| compare_municipalities(conn, &ids)).await?;
+    Ok(Json(items))
+}
+
+pub async fn search_municipalities_handler(
+    State(state): State<AppState>,
+    Query(q): Query<MunicipalitySearchQuery>,
+) -> ApiResult<Json<Vec<CatalogMunicipalityOut>>> {
+    let max_limit = if q
+        .uf
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        1_000
+    } else {
+        100
+    };
+    let limit = q.limit.clamp(1, max_limit);
+    if q.sync {
+        let existing = run_db(&state, |conn| count_municipalities_catalog(conn)).await?;
+        if existing < 5_500 {
+            let _ = sync_ibge_national_catalog(&state.db_path, true).await;
+        }
+    }
+    let items = run_db(&state, move |conn| {
+        search_municipalities_catalog(conn, q.q.as_deref(), q.uf.as_deref(), limit)
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+pub async fn activate_municipality_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ActivateMunicipalityReq>,
+) -> ApiResult<(StatusCode, Json<ActivateMunicipalityReport>)> {
+    let report = activate_municipality(
+        &state.db_path,
+        &state.static_data_dir,
+        &ActivateMunicipalityInput {
+            ibge_code: body.ibge_code,
+            name: body.name,
+            uf: body.uf,
+            online: body.online,
+        },
+    )
+    .await?;
+    let code = if report.already_active {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((code, Json(report)))
+}
+
+pub async fn territory_geojson_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    // 1. Malha GeoJSON do município (bairros, subdistritos, distritos ou setores oficiais IBGE)
+    let safe_id = territory_id.replace(['/', '\\', '.'], "");
+    let p = state
+        .static_data_dir
+        .join("municipalities")
+        .join(format!("{safe_id}.geojson"));
+    if let Ok(raw) = std::fs::read_to_string(&p)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        return Ok(Json(v));
+    }
+
+    // 2.5. Extrai o polígono oficial IBGE direto da malha estadual (data/static/states/br-{uf}.geojson)
+    let tid_lookup = territory_id.clone();
+    let state_geo_meta: Option<(String, String, String)> = run_db(&state, move |conn| {
+        struct TerrGeoRow {
+            name: String,
+            ibge: Option<String>,
+            parent_id: Option<String>,
+            meta_raw: Option<String>,
+        }
+        let row: Option<TerrGeoRow> = conn
+            .query_row(
+                "SELECT name, ibge_code, parent_id, metadata_json
+                 FROM territories WHERE id = ?1",
+                [&tid_lookup],
+                |r| {
+                    Ok(TerrGeoRow {
+                        name: r.get(0)?,
+                        ibge: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        meta_raw: r.get(3)?,
+                    })
+                },
+            )
+            .ok();
+        if let Some(TerrGeoRow {
+            name,
+            ibge: Some(ibge),
+            parent_id,
+            meta_raw,
+        }) = row
+        {
+            let uf = meta_raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("uf").and_then(Value::as_str).map(str::to_uppercase))
+                .or_else(|| {
+                    parent_id
+                        .as_deref()
+                        .and_then(|p| p.strip_prefix("br-"))
+                        .filter(|s| s.len() == 2)
+                        .map(str::to_uppercase)
+                });
+            if let Some(u) = uf {
+                return Ok(Some((u, ibge, name)));
+            }
+        }
+        Ok(None)
+    })
+    .await?;
+
+    if let Some((uf, ibge, name)) = state_geo_meta
+        && let Some(v) = extract_municipality_geojson_from_state(
+            &state.static_data_dir,
+            &uf,
+            &ibge,
+            &territory_id,
+            &name,
+        )
+    {
+        return Ok(Json(v));
+    }
+
+    // 3. Fallback dinâmico a partir dos centroides cadastrados no SQLite
+    let geo = run_db(&state, move |conn| {
+        let children = list_territories(conn, Some("rpa_or_district"), Some(&territory_id))?;
+        let items = if !children.is_empty() {
+            children
+        } else {
+            let mut stmt = conn.prepare("SELECT * FROM territories WHERE id = ?1")?;
+            let mut one = Vec::new();
+            let found = stmt
+                .query_map([&territory_id], |r| {
+                    Ok((
+                        r.get::<_, String>("id")?,
+                        r.get::<_, String>("name")?,
+                        r.get::<_, Option<f64>>("centroid_lat")?,
+                        r.get::<_, Option<f64>>("centroid_lon")?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, name, lat, lon) in found {
+                one.push(TerritoryOut {
+                    id,
+                    parent_id: None,
+                    level: String::from("municipality"),
+                    name,
+                    ibge_code: None,
+                    geometry_ref: None,
+                    centroid_lat: lat,
+                    centroid_lon: lon,
+                    metadata: json!({}),
+                });
+            }
+            one
+        };
+
+        if items.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "Território inexistente: {territory_id}"
+            )));
+        }
+
+        let features: Vec<Value> = items
+            .iter()
+            .filter_map(|t| {
+                let (lat, lon) = (t.centroid_lat?, t.centroid_lon?);
+                let r = 0.04_f64;
+                let ring: Vec<[f64; 2]> = [0.0_f64, 60.0, 120.0, 180.0, 240.0, 300.0, 0.0]
+                    .into_iter()
+                    .map(|deg| {
+                        let rad = deg.to_radians();
+                        [lon + r * rad.cos(), lat + r * rad.sin()]
+                    })
+                    .collect();
+                Some(json!({
+                    "type": "Feature",
+                    "id": t.id,
+                    "properties": {
+                        "id": t.id,
+                        "name": t.name,
+                        "short_name": t.name,
+                        "centroid_lat": lat,
+                        "centroid_lon": lon,
+                    },
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [ring],
+                    }
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "type": "FeatureCollection",
+            "name": territory_id,
+            "features": features,
+        }))
+    })
+    .await?;
+    Ok(Json(geo))
+}
+
+pub async fn list_territories_handler(
+    State(state): State<AppState>,
+    Query(q): Query<TerritoryQuery>,
+) -> ApiResult<Json<Vec<TerritoryOut>>> {
+    let items = run_db(&state, move |conn| {
+        if let Some(root_id) = q.root_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            list_territories_in_subtree(conn, root_id, q.level.as_deref())
+        } else {
+            list_territories(conn, q.level.as_deref(), q.parent_id.as_deref())
+        }
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+pub async fn territory_dossier_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+) -> ApiResult<Json<TerritoryDossierOut>> {
+    let dossier =
+        run_db(&state, move |conn| get_territory_dossier(conn, &territory_id)).await?;
+    Ok(Json(dossier))
+}
+
+pub async fn territory_provenance_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+) -> ApiResult<Json<TerritoryProvenanceReportOut>> {
+    let report =
+        run_db(&state, move |conn| get_territory_provenance(conn, &territory_id)).await?;
+    Ok(Json(report))
+}
+
+pub async fn list_facilities_handler(
+    State(state): State<AppState>,
+    Query(q): Query<FacilityQuery>,
+) -> ApiResult<Json<Vec<PublicFacilityOut>>> {
+    let items = run_db(&state, move |conn| {
+        list_facilities(
+            conn,
+            q.territory_id.as_deref(),
+            q.facility_type.as_deref(),
+            q.policy_domain_code.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+pub async fn list_authorities_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AuthorityQuery>,
+) -> ApiResult<Json<Vec<AuthorityUnitOut>>> {
+    let items = run_db(&state, move |conn| {
+        list_authorities(
+            conn,
+            q.branch.as_deref(),
+            q.scope_level.as_deref(),
+            q.unit_kind.as_deref(),
+            q.territory_id.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+pub async fn list_community_orgs_handler(
+    State(state): State<AppState>,
+    Query(q): Query<CommunityOrgQuery>,
+) -> ApiResult<Json<Vec<CommunityOrgOut>>> {
+    let items = run_db(&state, move |conn| {
+        list_community_orgs(conn, q.territory_id.as_deref(), q.verified_only)
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+/// Curadoria auditada do Eixo F: registra canal oficial (.gov.br / .leg.br / .mp.br / .jus.br /
+/// .def.br / .tc.br) mediante organização comunitária verificada e grava prova no `audit_ledger`.
+pub async fn register_official_channel_handler(
+    State(state): State<AppState>,
+    AxumPath(authority_id): AxumPath<String>,
+    Json(body): Json<OfficialChannelReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let channel_type = body.channel_type.trim().to_lowercase();
+    let channel_value = body.channel_value.trim().to_owned();
+    if channel_type.is_empty() || channel_type.len() > 40 {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "channel_type inválido (ex.: falabr, ouvidoria, email_oficial, esic).",
+        ))));
+    }
+    if !capiba_etl::fase2::is_official_brazilian_domain(&channel_value) {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "Domínio rejeitado pelo Eixo F: apenas canais oficiais terminados em .gov.br, .leg.br, .mp.br, .jus.br, .def.br ou .tc.br são aceitos.",
+        ))));
+    }
+
+    let out = run_db(&state, move |conn| {
+        let org_status: Option<String> = conn
+            .query_row(
+                "SELECT verification_status FROM community_orgs WHERE id = ?1",
+                [&body.community_org_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if org_status.as_deref() != Some("verified") {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Apenas organizações comunitárias verificadas podem registrar canais oficiais.",
+                ),
+            });
+        }
+
+        let current_raw: String = conn
+            .query_row(
+                "SELECT official_channels_json FROM authority_units WHERE id = ?1",
+                [&authority_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| StoreError::NotFound(format!("Autoridade inexistente: {authority_id}")))?;
+
+        let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(&current_raw)
+            .unwrap_or_default();
+        let now = utc_now_iso();
+        map.insert(channel_type.clone(), Value::String(channel_value.clone()));
+        map.insert(String::from("dominio_validado"), Value::Bool(true));
+        map.insert(
+            String::from("verified_by_org"),
+            Value::String(body.community_org_id.clone()),
+        );
+        map.insert(String::from("verified_at"), Value::String(now.clone()));
+        let new_json = Value::Object(map).to_string();
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE authority_units SET official_channels_json = ?1 WHERE id = ?2",
+            rusqlite::params![new_json, authority_id],
+        )?;
+
+        let primary_terr: Option<String> = tx
+            .query_row(
+                "SELECT territory_id FROM authority_territories WHERE authority_unit_id = ?1 LIMIT 1",
+                [&authority_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ref tid) = primary_terr {
+            upsert_data_provenance(
+                &tx,
+                tid,
+                "F",
+                "canais_institucionais_verificados",
+                "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
+                "ingested",
+                Some(2026),
+                1,
+                Some(&channel_value),
+                None,
+                &format!(
+                    "Canal '{channel_type}' validado para {authority_id} por {}.",
+                    body.community_org_id
+                ),
+                &now,
+            )?;
+        }
+
+        let entry = append_event(
+            &tx,
+            "official_channel_verified",
+            &authority_id,
+            &json!({
+                "authority_unit_id": authority_id,
+                "channel_type": channel_type,
+                "channel_value": channel_value,
+                "verified_by_org": body.community_org_id,
+                "justification": body.justification,
+            }),
+            Some(&now),
+        )?;
+        tx.commit()?;
+
+        Ok(json!({
+            "authority_unit_id": authority_id,
+            "official_channels": serde_json::from_str::<Value>(&new_json).unwrap_or_else(|_| json!({})),
+            "ledger_seq": entry.seq,
+            "entry_hash": entry.entry_hash,
+        }))
+    })
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(out)))
+}

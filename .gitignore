@@ -1,0 +1,19 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Dados locais e bancos de desenvolvimento
+data/raw/
+data/processed/
+data/static/
+data/merkle_anchors.jsonl
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Segredos / ambiente
+.env
+.env.*
+!.env.example

@@ -1,0 +1,17 @@
+{{- if and .Values.global.persistence.enabled (not .Values.global.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "capiba.pvcName" . }}
+  labels:
+    {{- include "capiba.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.global.persistence.accessModes | nindent 4 }}
+  {{- if .Values.global.persistence.storageClassName }}
+  storageClassName: {{ .Values.global.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.global.persistence.size | quote }}
+{{- end }}

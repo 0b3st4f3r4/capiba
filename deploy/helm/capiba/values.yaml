@@ -1,0 +1,142 @@
+# Valores padrão (produção enxuta Kubernetes) do Umbrella Chart Capiba.
+# Para testes locais em k3s, utilize também: -f deploy/helm/capiba/values-k3s.yaml
+
+global:
+  image:
+    repository: capiba
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+  imagePullSecrets: []
+
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 5Gi
+
+  secrets:
+    # Defina existingSecret para apontar para um Secret gerenciado externamente (SealedSecrets / ExternalSecrets)
+    existingSecret: ""
+    # Em produção, gere valores com `openssl rand -hex 32`
+    salt: "change-me-in-production-replace-with-64-hex-chars-salt"
+    signingSeed: "change-me-in-production-replace-with-64-hex-chars-seed"
+    litestreamReplicaUrl: ""
+    litestreamAccessKeyId: ""
+    litestreamSecretAccessKey: ""
+    govbrClientId: ""
+    govbrRedirectUri: ""
+
+  env:
+    dbPath: "/app/data/capiba_brasil.db"
+    staticDataDir: "/app/data/static"
+    webDir: "/app/web"
+    merkleAnchorPath: "/app/data/merkle_anchors.jsonl"
+    rustLog: "info"
+    hstsEnabled: "true"
+    trustProxy: "true"
+    rateLimitWritePerMin: "60"
+    rateLimitReadPerMin: "600"
+    etlCronHours: "0"
+    merkleAnchorHours: "24"
+    govbrAuthorizeUrl: "https://sso.acesso.gov.br/authorize"
+    # Limite de atualizações cadastrais por janela (deixe vazio para ler do .env / padrão 2 a cada 30 dias)
+    profileUpdatesMax: ""
+    profileUpdatesWindowDays: ""
+
+  envFile:
+    # Secret Kubernetes opcional contendo a chave `.env` (sincronizado a partir do `.env` da raiz).
+    # Montado com `optional: true`: se não existir no namespace, os Pods sobem normalmente.
+    secretName: "capiba-dotenv"
+    mountPath: "/etc/capiba-env"
+
+  litestream:
+    # Quando true e global.secrets.litestreamReplicaUrl definido, entrypoint.sh
+    # restaura o SQLite (se ausente) e envolve capiba-api com replicação contínua WAL.
+    enabled: false
+    syncInterval: "10s"
+    snapshotInterval: "24h"
+    retention: "168h"
+    retentionCheckInterval: "1h"
+    validationInterval: "12h"
+
+  serviceAccount:
+    annotations: {}
+
+capiba-api:
+  enabled: true
+  # Obrigatório manter replicas=1 + Recreate para SQLite WAL em PVC ReadWriteOnce
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  bootstrapInit:
+    # Quando true, initContainer roda `capiba-etl --offline` caso o .db não exista no PVC
+    enabled: false
+    mode: "offline"
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 8000
+    nodePort: null
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: capiba.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+  networkPolicy:
+    enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+capiba-etl:
+  enabled: true
+  cronjobs:
+    outcomes:
+      enabled: false
+      schedule: "30 4 * * 0"
+      allMunicipalities: true
+    pncp:
+      enabled: false
+      schedule: "0 3 * * *"
+      uf: ""
+  bootstrapJob:
+    enabled: false
+    args:
+      - "--brasil"
+      - "--db-path"
+      - "/app/data/capiba_brasil.db"
+      - "--static-dir"
+      - "/app/data/static"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+capiba-backup:
+  enabled: true
+  verifyLedger:
+    enabled: true
+    schedule: "0 */6 * * *"
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 3
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

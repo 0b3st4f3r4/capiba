@@ -1,0 +1,12 @@
+dependencies:
+- name: capiba-api
+  repository: file://charts/capiba-api
+  version: 0.1.0
+- name: capiba-etl
+  repository: file://charts/capiba-etl
+  version: 0.1.0
+- name: capiba-backup
+  repository: file://charts/capiba-backup
+  version: 0.1.0
+digest: sha256:4e885e47fc9b65ef845a8760b1f3081f52f70031eaa3fa3f2e4c1e59bf4f71e5
+generated: "2026-12-04T07:27:05.580813985-03:00"

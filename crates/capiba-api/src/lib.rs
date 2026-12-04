@@ -1,0 +1,202 @@
+#![forbid(unsafe_code)]
+
+//! Servidor HTTP Axum do Capiba: REST API completa, chave pública PQC híbrida
+//! (`ed25519+ml-dsa-65`), hardening HTTP, agendador interno, artefatos GeoJSON estáticos e PWA.
+
+pub mod dto;
+pub mod error;
+pub mod harness;
+pub mod routes;
+pub mod scheduler;
+pub mod security;
+pub mod state;
+
+use axum::Router;
+use axum::middleware;
+use axum::routing::{delete, get, post};
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+
+pub use crate::error::{ApiError, ApiResult};
+pub use crate::state::AppState;
+
+use crate::routes::{auth, capital, health, ledger, reputation, search, signals, territories};
+use crate::security::{
+    RateLimiter, SecurityConfig, rate_limit_middleware, security_headers_middleware,
+};
+
+pub fn create_router(state: AppState) -> Router {
+    let sec = state.security.clone();
+    create_router_with_security(state, sec)
+}
+
+pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig) -> Router {
+    let static_dir = state.static_data_dir.clone();
+    let web_dir = state.web_dir.clone();
+    let limiter = RateLimiter::new(security_cfg.clone());
+
+    let mut router = Router::new()
+        // Saúde & Criptografia Pós-Quântica
+        .route("/api/health", get(health::health_handler))
+        .route("/api/crypto/public-key", get(health::crypto_public_key_handler))
+        // Buscador Web (DuckDuckGo) & Assistente IA (DeepSeek)
+        .route("/api/search/web", get(search::web_search_handler))
+        .route("/api/assistant/config", get(search::assistant_config_handler))
+        .route("/api/assistant/ask", post(search::assistant_ask_handler))
+        // Autenticação cidadã soberana (CPF + Argon2id + Inclusão Habitacional + Estadias + Gov.br)
+        .route("/api/auth/register", post(auth::auth_register_handler))
+        .route("/api/auth/login", post(auth::auth_login_handler))
+        .route(
+            "/api/auth/me",
+            get(auth::auth_me_handler)
+                .patch(auth::auth_update_profile_handler)
+                .put(auth::auth_update_profile_handler),
+        )
+        .route("/api/auth/logout", post(auth::auth_logout_handler))
+        .route("/api/auth/temporary-stays", post(auth::auth_create_stay_handler))
+        .route(
+            "/api/auth/temporary-stays/{stay_id}",
+            delete(auth::auth_cancel_stay_handler),
+        )
+        .route("/api/auth/govbr/status", get(auth::auth_govbr_status_handler))
+        .route("/api/auth/govbr/config", get(auth::auth_govbr_config_handler))
+        // Localização em memória (zero gravação de GPS)
+        .route("/api/location/resolve", post(auth::resolve_location_handler))
+        .route("/api/location/auto-city", post(auth::auto_city_location_handler))
+        // Catálogo Nacional (27 UFs + 5.570 municípios IBGE + ativação sob demanda)
+        .route("/api/states", get(territories::list_states_handler))
+        .route("/api/states/overview", get(territories::states_overview_handler))
+        .route("/api/municipalities", get(territories::list_municipalities_handler))
+        .route(
+            "/api/municipalities/compare",
+            get(territories::compare_municipalities_handler),
+        )
+        .route(
+            "/api/municipalities/search",
+            get(territories::search_municipalities_handler),
+        )
+        .route(
+            "/api/municipalities/activate",
+            post(territories::activate_municipality_handler),
+        )
+        // Inteligência Territorial & Catálogo Institucional
+        .route("/api/domains", get(health::list_domains_handler))
+        .route("/api/territories", get(territories::list_territories_handler))
+        .route(
+            "/api/territories/{territory_id}/dossier",
+            get(territories::territory_dossier_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/provenance",
+            get(territories::territory_provenance_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/geojson",
+            get(territories::territory_geojson_handler),
+        )
+        .route("/api/facilities", get(territories::list_facilities_handler))
+        .route("/api/authorities", get(territories::list_authorities_handler))
+        .route(
+            "/api/authorities/{authority_id}/official-channels",
+            post(territories::register_official_channel_handler),
+        )
+        .route(
+            "/api/community-orgs",
+            get(territories::list_community_orgs_handler),
+        )
+        // Motor Algedônico + Matriz 3D + Anti-Maquiagem
+        .route(
+            "/api/signals/preview-routing",
+            post(signals::preview_routing_handler),
+        )
+        .route("/api/signals/similar", get(signals::similar_signals_handler))
+        .route(
+            "/api/signals",
+            post(signals::create_signal_handler).get(signals::list_signals_handler),
+        )
+        .route("/api/signals/{signal_id}", get(signals::get_signal_detail_handler))
+        .route(
+            "/api/signals/{signal_id}/corroborate",
+            post(signals::corroborate_handler),
+        )
+        .route("/api/signals/{signal_id}/me-too", post(signals::me_too_handler))
+        .route(
+            "/api/signals/{signal_id}/authorities",
+            post(signals::add_authority_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/dossier",
+            post(signals::issue_dossier_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/dispatch-pack",
+            get(signals::signal_dispatch_pack_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/respond",
+            post(signals::respond_signal_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/contest",
+            post(signals::contest_signal_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/escalate",
+            post(signals::escalate_signal_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/confirm-resolution",
+            post(signals::confirm_resolution_handler),
+        )
+        // Reputação 4D Anti-Sombra (5 perfis: authority, facility, territory, mandate, contractor)
+        .route(
+            "/api/reputation/rankings",
+            get(reputation::reputation_rankings_handler),
+        )
+        .route(
+            "/api/reputation/{entity_type}/{entity_id}",
+            get(reputation::reputation_profile_handler),
+        )
+        // Rastreabilidade do Capital & Sistema 3*
+        .route("/api/capital/contracts", get(capital::capital_contracts_handler))
+        .route("/api/capital/loa", get(capital::capital_loa_handler))
+        .route(
+            "/api/capital/amendments",
+            get(capital::capital_amendments_handler),
+        )
+        .route(
+            "/api/capital/qsa-alerts",
+            get(capital::capital_qsa_alerts_handler),
+        )
+        .route(
+            "/api/audit/silent-high-value",
+            get(capital::audit_silent_queue_handler),
+        )
+        .route(
+            "/api/audit/field-audits",
+            post(capital::create_field_audit_handler),
+        )
+        // Audit Ledger SHA-256 + Checkpoints Merkle Assinados (PQC)
+        .route("/api/ledger/verify", get(ledger::ledger_verify_handler))
+        .route(
+            "/api/ledger/checkpoints",
+            post(ledger::ledger_checkpoint_handler),
+        )
+        .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
+        .with_state(state)
+        .layer(CorsLayer::permissive());
+
+    if static_dir.is_dir() {
+        router = router.nest_service("/static-data", ServeDir::new(static_dir));
+    }
+    if web_dir.is_dir() {
+        router = router.fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true));
+    }
+
+    router
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .layer(middleware::from_fn_with_state(
+            security_cfg,
+            security_headers_middleware,
+        ))
+}

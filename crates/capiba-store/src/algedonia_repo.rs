@@ -1,0 +1,1303 @@
+//! Motor algedônico completo: submissão, corroboração, dossiê assinado (PQC), anti-maquiagem e escalonamento.
+
+use capiba_core::algedonia::{
+    AlgedoniaConfig, compute_algedonic_score_x100, evaluate_next_trust_tier,
+};
+use capiba_core::privacy::sanitize_signal_text;
+use capiba_core::sha256::sha256_hex;
+use chrono::{DateTime, Datelike, Duration, Utc};
+use rand::RngCore;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::capital_repo::get_signal_capital_context;
+use crate::error::{StoreError, StoreResult};
+use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_iso};
+use crate::pqc::HybridKeypair;
+use crate::reputation_repo::render_formal_letter_text;
+use crate::routing_repo::{
+    ResolvedTarget, get_territory_descendants, infer_dimensions_from_facility,
+    initial_target_status, resolve_matrix_targets,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalReceiptOut {
+    pub signal_id: String,
+    pub protocol_code: String,
+    pub trust_tier: String,
+    pub algedonic_score: f64,
+    pub primary_authority_unit_id: String,
+    pub current_escalation_stage: i64,
+    pub resolved_targets: Vec<ResolvedTarget>,
+    pub ledger_seq: i64,
+    pub entry_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalSummaryOut {
+    pub id: String,
+    pub protocol_code: String,
+    pub territory_id: String,
+    pub territory_name: Option<String>,
+    pub facility_id: Option<String>,
+    pub policy_domain_code: String,
+    pub demand_nature: String,
+    pub federative_sphere: String,
+    pub primary_authority_unit_id: String,
+    pub primary_authority_name: Option<String>,
+    pub current_escalation_stage: i64,
+    pub severity: i64,
+    pub summary: String,
+    pub external_protocol_channel: Option<String>,
+    pub external_protocol_code: Option<String>,
+    pub location_verification_status: String,
+    pub trust_tier: String,
+    pub algedonic_score: f64,
+    pub citizen_corroborations: i64,
+    pub org_corroborations: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub sla_due_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalTargetOut {
+    pub id: String,
+    pub authority_unit_id: String,
+    pub authority_name: String,
+    pub branch: String,
+    pub unit_kind: String,
+    pub scope_level: String,
+    pub mandate_id: Option<String>,
+    pub raci_role: String,
+    pub activation_stage: i64,
+    pub assignment_origin: String,
+    pub added_by_org_id: Option<String>,
+    pub can_receive_direct_dispatch: bool,
+    pub status: String,
+    pub justification: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorityEventOut {
+    pub id: String,
+    pub signal_id: String,
+    pub authority_unit_id: String,
+    pub authority_name: Option<String>,
+    pub community_org_id: Option<String>,
+    pub event_kind: String,
+    pub stage: i64,
+    pub summary: String,
+    pub evidence_hash: Option<String>,
+    pub verified_by_authority: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorroborationCountsOut {
+    pub citizens: i64,
+    pub community_orgs: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalDetailOut {
+    #[serde(flatten)]
+    pub signal: SignalSummaryOut,
+    pub targets: Vec<SignalTargetOut>,
+    pub corroborations: CorroborationCountsOut,
+    pub events: Vec<AuthorityEventOut>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmitSignalInput {
+    pub territory_id: String,
+    pub summary: String,
+    pub severity: i64,
+    pub reporter_pseudonym_hash: String,
+    pub policy_domain_code: Option<String>,
+    pub demand_nature: String,
+    pub federative_sphere: Option<String>,
+    pub facility_id: Option<String>,
+    pub external_protocol_channel: Option<String>,
+    pub external_protocol_code: Option<String>,
+    pub location_verification_status: String,
+}
+
+const SIGNAL_SUMMARY_SELECT: &str = "
+SELECT
+    s.id, s.protocol_code, s.territory_id, t.name AS territory_name,
+    s.facility_id, s.policy_domain_code, s.demand_nature, s.federative_sphere,
+    s.primary_authority_unit_id, au.name AS primary_authority_name,
+    s.current_escalation_stage, s.severity, s.summary,
+    s.external_protocol_channel, s.external_protocol_code,
+    s.location_verification_status, s.trust_tier, s.algedonic_score,
+    COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
+              WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen'), 0) AS citizen_corroborations,
+    COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
+              WHERE sc.signal_id = s.id AND sc.corroborator_type = 'community_org'), 0) AS org_corroborations,
+    s.created_at, s.updated_at, s.sla_due_at
+FROM algedonic_signals s
+LEFT JOIN territories t ON t.id = s.territory_id
+LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
+
+pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> {
+    Ok(SignalSummaryOut {
+        id: r.get(0)?,
+        protocol_code: r.get(1)?,
+        territory_id: r.get(2)?,
+        territory_name: r.get(3)?,
+        facility_id: r.get(4)?,
+        policy_domain_code: r.get(5)?,
+        demand_nature: r.get(6)?,
+        federative_sphere: r.get(7)?,
+        primary_authority_unit_id: r.get(8)?,
+        primary_authority_name: r.get(9)?,
+        current_escalation_stage: r.get(10)?,
+        severity: r.get(11)?,
+        summary: r.get(12)?,
+        external_protocol_channel: r.get(13)?,
+        external_protocol_code: r.get(14)?,
+        location_verification_status: r
+            .get::<_, Option<String>>(15)?
+            .unwrap_or_else(|| String::from("not_provided")),
+        trust_tier: r.get(16)?,
+        algedonic_score: r.get(17)?,
+        citizen_corroborations: r.get(18)?,
+        org_corroborations: r.get(19)?,
+        created_at: r.get(20)?,
+        updated_at: r.get(21)?,
+        sla_due_at: r.get(22)?,
+    })
+}
+
+fn generate_protocol_code(now: DateTime<Utc>) -> String {
+    let mut bytes = [0u8; 3];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("CAP-{}-{}", now.year(), hex::encode(bytes).to_uppercase())
+}
+
+fn select_primary_authority(targets: &[ResolvedTarget]) -> String {
+    for role_pref in [
+        "primary_executor",
+        "legislative_oversight",
+        "audit_control",
+        "legal_guarantor",
+        "articulator_requester",
+    ] {
+        for t in targets {
+            if t.activation_stage == 1 && t.raci_role == role_pref && t.can_receive_direct_dispatch
+            {
+                return t.authority_unit_id.clone();
+            }
+        }
+    }
+    for t in targets {
+        if t.can_receive_direct_dispatch {
+            return t.authority_unit_id.clone();
+        }
+    }
+    targets[0].authority_unit_id.clone()
+}
+
+fn is_burst_anomaly(
+    conn: &Connection,
+    territory_id: &str,
+    policy_domain_code: &str,
+    now: DateTime<Utc>,
+    cfg: AlgedoniaConfig,
+) -> StoreResult<bool> {
+    let window_start = (now - Duration::minutes(cfg.burst_window_minutes))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+    let cnt: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM algedonic_signals
+         WHERE territory_id = ?1
+           AND policy_domain_code = ?2
+           AND trust_tier IN ('logged', 'flagged_anomaly')
+           AND created_at >= ?3",
+        params![territory_id, policy_domain_code, window_start],
+        |r| r.get(0),
+    )?;
+    Ok(cnt >= cfg.burst_max_unverified_signals)
+}
+
+pub fn submit_signal(
+    conn: &Connection,
+    input: &SubmitSignalInput,
+    cfg: Option<AlgedoniaConfig>,
+) -> StoreResult<SignalReceiptOut> {
+    let cfg = cfg.unwrap_or_default();
+    let clean_summary = sanitize_signal_text(&input.summary)?;
+
+    if !(1..=5).contains(&input.severity) {
+        return Err(StoreError::BadRequest(String::from(
+            "severity deve estar entre 1 e 5.",
+        )));
+    }
+    if !matches!(
+        input.location_verification_status.as_str(),
+        "not_provided" | "gps_matched" | "gps_outside_target"
+    ) {
+        return Err(StoreError::BadRequest(String::from(
+            "location_verification_status inválido.",
+        )));
+    }
+
+    let (domain_code, sphere, managing_auth_id) = infer_dimensions_from_facility(
+        conn,
+        input.facility_id.as_deref(),
+        input.policy_domain_code.as_deref(),
+        input.federative_sphere.as_deref(),
+    )?;
+
+    let targets = resolve_matrix_targets(
+        conn,
+        &input.territory_id,
+        &domain_code,
+        &input.demand_nature,
+        &sphere,
+        managing_auth_id.as_deref(),
+    )?;
+    let primary_auth_id = select_primary_authority(&targets);
+
+    let sla_days: i64 = conn
+        .query_row(
+            "SELECT sla_days FROM authority_units WHERE id = ?1",
+            [&primary_auth_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(15);
+
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let sla_due = (now + Duration::days(sla_days))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    let burst = is_burst_anomaly(conn, &input.territory_id, &domain_code, now, cfg)?;
+    let trust_tier = if burst { "flagged_anomaly" } else { "logged" };
+    let score_x100 = compute_algedonic_score_x100(input.severity, 0, 0, 0, cfg.citizen_score_cap);
+    let score = (score_x100 as f64) / 100.0;
+
+    let signal_id = Uuid::new_v4().to_string();
+    let protocol_code = generate_protocol_code(now);
+
+    let ext_code = input
+        .external_protocol_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut ext_channel = input
+        .external_protocol_channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if ext_code.is_some() && ext_channel.is_none() {
+        ext_channel = Some(String::from("outro"));
+    }
+
+    conn.execute(
+        "INSERT INTO algedonic_signals (
+            id, protocol_code, territory_id, facility_id,
+            policy_domain_code, demand_nature, federative_sphere,
+            primary_authority_unit_id, current_escalation_stage,
+            severity, summary, external_protocol_channel, external_protocol_code,
+            location_verification_status, reporter_pseudonym_hash, trust_tier,
+            algedonic_score, created_at, updated_at, sla_due_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            signal_id,
+            protocol_code,
+            input.territory_id,
+            input.facility_id,
+            domain_code,
+            input.demand_nature,
+            sphere,
+            primary_auth_id,
+            input.severity,
+            clean_summary.as_str(),
+            ext_channel,
+            ext_code,
+            input.location_verification_status,
+            input.reporter_pseudonym_hash,
+            trust_tier,
+            score,
+            now_str,
+            now_str,
+            sla_due
+        ],
+    )?;
+
+    for t in &targets {
+        let st = initial_target_status(&t.raci_role, t.can_receive_direct_dispatch, t.activation_stage, 1);
+        conn.execute(
+            "INSERT INTO signal_authority_targets (
+                id, signal_id, authority_unit_id, mandate_id, raci_role,
+                activation_stage, assignment_origin, added_by_org_id,
+                justification, status, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11)",
+            params![
+                Uuid::new_v4().to_string(),
+                signal_id,
+                t.authority_unit_id,
+                t.mandate_id,
+                t.raci_role,
+                t.activation_stage,
+                t.assignment_origin,
+                t.justification,
+                st,
+                now_str,
+                now_str
+            ],
+        )?;
+    }
+
+    let raci_targets_json: Vec<Value> = targets
+        .iter()
+        .map(|t| {
+            json!({
+                "authority_unit_id": t.authority_unit_id,
+                "raci_role": t.raci_role,
+                "stage": t.activation_stage,
+                "origin": t.assignment_origin,
+            })
+        })
+        .collect();
+
+    let entry = append_event(
+        conn,
+        "signal_created",
+        &signal_id,
+        &json!({
+            "protocol_code": protocol_code,
+            "territory_id": input.territory_id,
+            "facility_id": input.facility_id,
+            "policy_domain_code": domain_code,
+            "demand_nature": input.demand_nature,
+            "federative_sphere": sphere,
+            "primary_authority_unit_id": primary_auth_id,
+            "raci_targets": raci_targets_json,
+            "severity": input.severity,
+            "summary_hash": sha256_hex(clean_summary.as_str().as_bytes()),
+            "external_protocol_channel": ext_channel,
+            "external_protocol_code": ext_code,
+            "location_verification_status": input.location_verification_status,
+            "trust_tier": trust_tier,
+            "algedonic_score": score,
+        }),
+        Some(&now_str),
+    )?;
+
+    Ok(SignalReceiptOut {
+        signal_id,
+        protocol_code,
+        trust_tier: String::from(trust_tier),
+        algedonic_score: score,
+        primary_authority_unit_id: primary_auth_id,
+        current_escalation_stage: 1,
+        resolved_targets: targets,
+        ledger_seq: entry.seq,
+        entry_hash: entry.entry_hash,
+        created_at: entry.created_at,
+    })
+}
+
+pub fn corroborate_signal(
+    conn: &Connection,
+    signal_id: &str,
+    corroborator_type: &str,
+    corroborator_ref_hash: &str,
+    community_org_id: Option<&str>,
+    note: Option<&str>,
+    cfg: Option<AlgedoniaConfig>,
+) -> StoreResult<SignalReceiptOut> {
+    let cfg = cfg.unwrap_or_default();
+    if !matches!(corroborator_type, "citizen" | "community_org") {
+        return Err(StoreError::BadRequest(String::from(
+            "corroborator_type deve ser 'citizen' ou 'community_org'.",
+        )));
+    }
+
+    let clean_note = if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
+        Some(sanitize_signal_text(n)?.as_str().to_owned())
+    } else {
+        None
+    };
+
+    let sig: Option<(String, i64, String, String, i64)> = conn
+        .query_row(
+            "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id, current_escalation_stage
+             FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((protocol_code, severity, current_tier, primary_auth_id, current_stage)) = sig else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    if corroborator_type == "community_org" {
+        let Some(oid) = community_org_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(StoreError::BadRequest(String::from(
+                "community_org_id é obrigatório para corroborator_type='community_org'.",
+            )));
+        };
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT verification_status FROM community_orgs WHERE id = ?1",
+                [oid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if status.as_deref() != Some("verified") {
+            return Err(StoreError::BadRequest(String::from(
+                "Apenas organizações populares verificadas podem corroborar sinais.",
+            )));
+        }
+    }
+
+    let now_str = utc_now_iso();
+    conn.execute(
+        "INSERT INTO signal_corroborations (
+            signal_id, corroborator_type, corroborator_ref_hash,
+            community_org_id, note, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            signal_id,
+            corroborator_type,
+            corroborator_ref_hash,
+            community_org_id,
+            clean_note,
+            now_str
+        ],
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::Conflict(String::from("Este ator já corroborou este sinal."))
+        }
+        other => StoreError::Db(other),
+    })?;
+
+    let (cit_cnt, org_cnt): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN corroborator_type = 'citizen' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN corroborator_type = 'community_org' THEN 1 ELSE 0 END), 0)
+         FROM signal_corroborations
+         WHERE signal_id = ?1",
+        [signal_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let new_score_x100 =
+        compute_algedonic_score_x100(severity, cit_cnt, org_cnt, 0, cfg.citizen_score_cap);
+    let new_score = (new_score_x100 as f64) / 100.0;
+    let new_tier =
+        evaluate_next_trust_tier(&current_tier, cit_cnt, org_cnt, new_score_x100, cfg);
+
+    conn.execute(
+        "UPDATE algedonic_signals SET trust_tier = ?1, algedonic_score = ?2, updated_at = ?3 WHERE id = ?4",
+        params![new_tier, new_score, now_str, signal_id],
+    )?;
+
+    let entry = append_event(
+        conn,
+        "signal_corroborated",
+        signal_id,
+        &json!({
+            "corroborator_type": corroborator_type,
+            "community_org_id": community_org_id,
+            "citizen_corroborations": cit_cnt,
+            "org_corroborations": org_cnt,
+            "previous_tier": current_tier,
+            "trust_tier": new_tier,
+            "algedonic_score": new_score,
+        }),
+        Some(&now_str),
+    )?;
+
+    Ok(SignalReceiptOut {
+        signal_id: String::from(signal_id),
+        protocol_code,
+        trust_tier: String::from(new_tier),
+        algedonic_score: new_score,
+        primary_authority_unit_id: primary_auth_id,
+        current_escalation_stage: current_stage,
+        resolved_targets: Vec::new(),
+        ledger_seq: entry.seq,
+        entry_hash: entry.entry_hash,
+        created_at: entry.created_at,
+    })
+}
+
+struct DossierSignalRow {
+    protocol_code: String,
+    territory_id: String,
+    policy_domain_code: String,
+    demand_nature: String,
+    federative_sphere: String,
+    primary_auth_id: String,
+    stage: i64,
+    severity: i64,
+    summary: String,
+    trust_tier: String,
+    algedonic_score: f64,
+    created_at: String,
+    sla_due_at: Option<String>,
+    ext_channel: Option<String>,
+    ext_code: Option<String>,
+}
+
+pub fn generate_verifiable_dossier(
+    conn: &Connection,
+    signal_id: &str,
+    keypair: Option<&HybridKeypair>,
+) -> StoreResult<Value> {
+    let sig_row: Option<DossierSignalRow> = conn
+        .query_row(
+            "SELECT protocol_code, territory_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, current_escalation_stage,
+                    severity, summary, trust_tier, algedonic_score, created_at, sla_due_at,
+                    external_protocol_channel, external_protocol_code
+             FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| {
+                Ok(DossierSignalRow {
+                    protocol_code: r.get(0)?,
+                    territory_id: r.get(1)?,
+                    policy_domain_code: r.get(2)?,
+                    demand_nature: r.get(3)?,
+                    federative_sphere: r.get(4)?,
+                    primary_auth_id: r.get(5)?,
+                    stage: r.get(6)?,
+                    severity: r.get(7)?,
+                    summary: r.get(8)?,
+                    trust_tier: r.get(9)?,
+                    algedonic_score: r.get(10)?,
+                    created_at: r.get(11)?,
+                    sla_due_at: r.get(12)?,
+                    ext_channel: r.get(13)?,
+                    ext_code: r.get(14)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(DossierSignalRow {
+        protocol_code,
+        territory_id,
+        policy_domain_code,
+        demand_nature,
+        federative_sphere,
+        primary_auth_id,
+        stage,
+        severity,
+        summary,
+        trust_tier,
+        algedonic_score,
+        created_at,
+        sla_due_at,
+        ext_channel,
+        ext_code,
+    }) = sig_row
+    else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let domain: Option<Value> = conn
+        .query_row(
+            "SELECT code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
+             FROM policy_domains WHERE code = ?1",
+            [&policy_domain_code],
+            |r| {
+                Ok(json!({
+                    "code": r.get::<_, String>(0)?,
+                    "popular_label": r.get::<_, String>(1)?,
+                    "loa_function_code": r.get::<_, String>(2)?,
+                    "loa_subfunction_codes": r.get::<_, String>(3)?,
+                    "pilot_priority": r.get::<_, i64>(4)? != 0,
+                    "description": r.get::<_, String>(5)?,
+                }))
+            },
+        )
+        .optional()?;
+
+    let territory: Option<Value> = conn
+        .query_row(
+            "SELECT id, name, level, ibge_code FROM territories WHERE id = ?1",
+            [&territory_id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "level": r.get::<_, String>(2)?,
+                    "ibge_code": r.get::<_, Option<String>>(3)?,
+                }))
+            },
+        )
+        .optional()?;
+
+    let mut tstmt = conn.prepare(
+        "SELECT sat.authority_unit_id, au.name, au.branch, au.unit_kind,
+                sat.raci_role, sat.activation_stage, sat.assignment_origin,
+                sat.status, sat.justification
+         FROM signal_authority_targets sat
+         JOIN authority_units au ON au.id = sat.authority_unit_id
+         WHERE sat.signal_id = ?1
+           AND (sat.activation_stage <= ?2 OR sat.status = 'reference_only')
+         ORDER BY sat.activation_stage ASC, sat.raci_role ASC",
+    )?;
+    let mut active_recipients = Vec::new();
+    let mut judicial_refs = Vec::new();
+    let trows = tstmt.query_map(params![signal_id, stage], |r| {
+        let status: String = r.get(7)?;
+        let v = json!({
+            "authority_unit_id": r.get::<_, String>(0)?,
+            "authority_name": r.get::<_, String>(1)?,
+            "branch": r.get::<_, String>(2)?,
+            "unit_kind": r.get::<_, String>(3)?,
+            "raci_role": r.get::<_, String>(4)?,
+            "activation_stage": r.get::<_, i64>(5)?,
+            "assignment_origin": r.get::<_, String>(6)?,
+            "status": status,
+            "justification": r.get::<_, String>(8)?,
+        });
+        Ok((status, v))
+    })?;
+    for row in trows {
+        let (st, v) = row?;
+        if st == "reference_only" {
+            judicial_refs.push(v);
+        } else {
+            active_recipients.push(v);
+        }
+    }
+
+    let mut istmt = conn.prepare(
+        "SELECT metric_key, metric_value, unit, reference_year, source_name
+         FROM territory_indicators
+         WHERE territory_id = ?1
+         ORDER BY metric_key ASC, reference_year DESC",
+    )?;
+    let indicators: Vec<Value> = istmt
+        .query_map([&territory_id], |r| {
+            Ok(json!({
+                "metric_key": r.get::<_, String>(0)?,
+                "metric_value": r.get::<_, f64>(1)?,
+                "unit": r.get::<_, String>(2)?,
+                "reference_year": r.get::<_, i64>(3)?,
+                "source_name": r.get::<_, String>(4)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut fstmt = conn.prepare(
+        "SELECT facility_type, COUNT(*) FROM public_facilities
+         WHERE territory_id = ?1
+         GROUP BY facility_type ORDER BY facility_type ASC",
+    )?;
+    let facilities_summary: Vec<Value> = fstmt
+        .query_map([&territory_id], |r| {
+            Ok(json!({
+                "facility_type": r.get::<_, String>(0)?,
+                "total": r.get::<_, i64>(1)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let (cit_cnt, org_cnt): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN corroborator_type = 'citizen' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN corroborator_type = 'community_org' THEN 1 ELSE 0 END), 0)
+         FROM signal_corroborations WHERE signal_id = ?1",
+        [signal_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let now_str = utc_now_iso();
+    let ext_proto = ext_code.as_ref().map(|c| {
+        json!({
+            "channel": ext_channel,
+            "code": c,
+        })
+    });
+
+    let mut dossier_body = json!({
+        "protocol_code": protocol_code,
+        "generated_at": now_str,
+        "escalation_stage": stage,
+        "policy_domain": domain,
+        "signal": {
+            "id": signal_id,
+            "demand_nature": demand_nature,
+            "federative_sphere": federative_sphere,
+            "severity": severity,
+            "summary": summary,
+            "trust_tier": trust_tier,
+            "algedonic_score": algedonic_score,
+            "created_at": created_at,
+            "sla_due_at": sla_due_at,
+        },
+        "corroborations": {
+            "citizens": cit_cnt,
+            "community_orgs": org_cnt,
+        },
+        "external_protocol": ext_proto,
+        "territory": territory,
+        "active_recipients": active_recipients,
+        "judicial_forum_references": judicial_refs,
+        "territory_indicators": indicators,
+        "facilities_summary": facilities_summary,
+    });
+
+    let dossier_hash = sha256_hex(canonical_json(&dossier_body).as_bytes());
+    let event_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, NULL, 'dossier_generated', ?4, ?5, ?6, 0, ?7)",
+        params![
+            event_id,
+            signal_id,
+            primary_auth_id,
+            stage,
+            format!("Dossiê verificável (estágio {stage}) gerado para {protocol_code}"),
+            dossier_hash,
+            now_str
+        ],
+    )?;
+
+    let ledger_entry = append_event(
+        conn,
+        "dossier_issued",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "protocol_code": protocol_code,
+            "stage": stage,
+            "dossier_hash": dossier_hash,
+        }),
+        Some(&now_str),
+    )?;
+
+    let mut verification = json!({
+        "dossier_hash": dossier_hash,
+        "ledger_seq": ledger_entry.seq,
+        "ledger_entry_hash": ledger_entry.entry_hash,
+    });
+
+    if let Some(kp) = keypair {
+        let sign_msg = format!(
+            "dossier|{protocol_code}|{dossier_hash}|{}",
+            ledger_entry.entry_hash
+        );
+        let sig = kp.sign(sign_msg.as_bytes())?;
+        if let Some(vobj) = verification.as_object_mut() {
+            vobj.insert(
+                String::from("signature_scheme"),
+                Value::String(sig.signature_scheme),
+            );
+            vobj.insert(
+                String::from("ed25519_signature_hex"),
+                Value::String(sig.ed25519_signature_hex),
+            );
+            vobj.insert(
+                String::from("ml_dsa_65_signature_hex"),
+                Value::String(sig.ml_dsa_65_signature_hex),
+            );
+            vobj.insert(
+                String::from("combined_signature_hex"),
+                Value::String(sig.combined_signature_hex),
+            );
+            vobj.insert(
+                String::from("signed_message"),
+                Value::String(sign_msg),
+            );
+        }
+    }
+
+    let cap_ctx = get_signal_capital_context(conn, signal_id)?;
+    if let Some(obj) = dossier_body.as_object_mut() {
+        obj.insert(String::from("verification"), verification);
+        obj.insert(String::from("capital_context"), json!(cap_ctx));
+    }
+    let letter = render_formal_letter_text(&dossier_body);
+    if let Some(obj) = dossier_body.as_object_mut() {
+        obj.insert(String::from("formal_letter_text"), Value::String(letter));
+    }
+
+    Ok(dossier_body)
+}
+
+fn activate_escalation_stage(
+    conn: &Connection,
+    signal_id: &str,
+    new_stage: i64,
+    now_str: &str,
+) -> StoreResult<Vec<String>> {
+    conn.execute(
+        "UPDATE signal_authority_targets
+         SET status = 'active', updated_at = ?1
+         WHERE signal_id = ?2 AND activation_stage <= ?3 AND status = 'planned'",
+        params![now_str, signal_id, new_stage],
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT authority_unit_id
+         FROM signal_authority_targets
+         WHERE signal_id = ?1
+           AND activation_stage = ?2
+           AND status IN ('active', 'reference_only')
+         ORDER BY authority_unit_id ASC",
+    )?;
+    let units = stmt
+        .query_map(params![signal_id, new_stage], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(units)
+}
+
+pub fn record_authority_response(
+    conn: &Connection,
+    signal_id: &str,
+    authority_unit_id: &str,
+    summary_raw: &str,
+    evidence_hash: Option<&str>,
+    verified_by_authority: bool,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary_raw)?;
+    let stage: Option<i64> = conn
+        .query_row(
+            "SELECT current_escalation_stage FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stage) = stage else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let now_str = utc_now_iso();
+    let event_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, NULL, 'authority_response', ?4, ?5, ?6, ?7, ?8)",
+        params![
+            event_id,
+            signal_id,
+            authority_unit_id,
+            stage,
+            clean_summary.as_str(),
+            evidence_hash,
+            if verified_by_authority { 1 } else { 0 },
+            now_str
+        ],
+    )?;
+
+    conn.execute(
+        "UPDATE signal_authority_targets
+         SET status = 'responded', updated_at = ?1
+         WHERE signal_id = ?2 AND authority_unit_id = ?3 AND status IN ('active', 'notified')",
+        params![now_str, signal_id, authority_unit_id],
+    )?;
+
+    conn.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'response_under_review', updated_at = ?1 WHERE id = ?2",
+        params![now_str, signal_id],
+    )?;
+
+    append_event(
+        conn,
+        "authority_response_recorded",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "authority_unit_id": authority_unit_id,
+            "stage": stage,
+            "evidence_hash": evidence_hash,
+            "verified_by_authority": verified_by_authority,
+            "trust_tier": "response_under_review",
+        }),
+        Some(&now_str),
+    )
+}
+
+pub fn contest_authority_response(
+    conn: &Connection,
+    signal_id: &str,
+    community_org_id: &str,
+    contested_authority_id: &str,
+    summary_raw: &str,
+    evidence_hash: Option<&str>,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary_raw)?;
+
+    let org_status: Option<String> = conn
+        .query_row(
+            "SELECT verification_status FROM community_orgs WHERE id = ?1",
+            [community_org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if org_status.as_deref() != Some("verified") {
+        return Err(StoreError::BadRequest(String::from(
+            "Apenas organizações populares verificadas podem contestar respostas.",
+        )));
+    }
+
+    let current_stage: Option<i64> = conn
+        .query_row(
+            "SELECT current_escalation_stage FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(current_stage) = current_stage else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let next_stage = (current_stage + 1).min(4);
+    let now_str = utc_now_iso();
+    let event_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "UPDATE signal_authority_targets SET status = 'contested', updated_at = ?1
+         WHERE signal_id = ?2 AND authority_unit_id = ?3",
+        params![now_str, signal_id, contested_authority_id],
+    )?;
+
+    let activated_units = activate_escalation_stage(conn, signal_id, next_stage, &now_str)?;
+
+    conn.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 'response_contested_by_community', ?5, ?6, ?7, 0, ?8)",
+        params![
+            event_id,
+            signal_id,
+            contested_authority_id,
+            community_org_id,
+            next_stage,
+            clean_summary.as_str(),
+            evidence_hash,
+            now_str
+        ],
+    )?;
+
+    conn.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = ?1, updated_at = ?2 WHERE id = ?3",
+        params![next_stage, now_str, signal_id],
+    )?;
+
+    append_event(
+        conn,
+        "response_contested_and_escalated",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "community_org_id": community_org_id,
+            "contested_authority_id": contested_authority_id,
+            "previous_stage": current_stage,
+            "new_stage": next_stage,
+            "activated_authority_units": activated_units,
+            "evidence_hash": evidence_hash,
+        }),
+        Some(&now_str),
+    )
+}
+
+pub fn escalate_overdue_signal(
+    conn: &Connection,
+    signal_id: &str,
+    summary_raw: &str,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary_raw)?;
+    let sig: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT current_escalation_stage, primary_authority_unit_id FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((current_stage, primary_auth_id)) = sig else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let next_stage = (current_stage + 1).min(4);
+    let now_str = utc_now_iso();
+    let event_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "UPDATE signal_authority_targets SET status = 'overdue', updated_at = ?1
+         WHERE signal_id = ?2 AND activation_stage = ?3 AND status IN ('active', 'notified')",
+        params![now_str, signal_id, current_stage],
+    )?;
+
+    let activated_units = activate_escalation_stage(conn, signal_id, next_stage, &now_str)?;
+
+    conn.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, NULL, 'escalated', ?4, ?5, NULL, 0, ?6)",
+        params![
+            event_id,
+            signal_id,
+            primary_auth_id,
+            next_stage,
+            clean_summary.as_str(),
+            now_str
+        ],
+    )?;
+
+    conn.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = ?1, updated_at = ?2 WHERE id = ?3",
+        params![next_stage, now_str, signal_id],
+    )?;
+
+    append_event(
+        conn,
+        "signal_escalated",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "previous_stage": current_stage,
+            "new_stage": next_stage,
+            "activated_authority_units": activated_units,
+        }),
+        Some(&now_str),
+    )
+}
+
+pub fn confirm_community_resolution(
+    conn: &Connection,
+    signal_id: &str,
+    community_org_id: &str,
+    summary_raw: &str,
+    evidence_hash: Option<&str>,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary_raw)?;
+    let org_status: Option<String> = conn
+        .query_row(
+            "SELECT verification_status FROM community_orgs WHERE id = ?1",
+            [community_org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if org_status.as_deref() != Some("verified") {
+        return Err(StoreError::BadRequest(String::from(
+            "Apenas organizações populares verificadas podem confirmar resolução.",
+        )));
+    }
+
+    let sig: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT current_escalation_stage, primary_authority_unit_id FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stage, primary_auth_id)) = sig else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let now_str = utc_now_iso();
+    let event_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 'community_resolution_confirmed', ?5, ?6, ?7, 0, ?8)",
+        params![
+            event_id,
+            signal_id,
+            primary_auth_id,
+            community_org_id,
+            stage,
+            clean_summary.as_str(),
+            evidence_hash,
+            now_str
+        ],
+    )?;
+
+    conn.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'resolved_confirmed', updated_at = ?1 WHERE id = ?2",
+        params![now_str, signal_id],
+    )?;
+
+    append_event(
+        conn,
+        "community_resolution_confirmed",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "community_org_id": community_org_id,
+            "stage": stage,
+            "evidence_hash": evidence_hash,
+            "trust_tier": "resolved_confirmed",
+        }),
+        Some(&now_str),
+    )
+}
+
+pub fn list_signals(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    trust_tier: Option<&str>,
+    min_stage: Option<i64>,
+    limit: usize,
+) -> StoreResult<Vec<SignalSummaryOut>> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        let desc = get_territory_descendants(conn, tid)?;
+        if desc.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = vec!["?"; desc.len()].join(",");
+        clauses.push(format!("s.territory_id IN ({ph})"));
+        for d in desc {
+            bind.push(rusqlite::types::Value::Text(d));
+        }
+    }
+    if let Some(dom) = policy_domain_code.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("s.policy_domain_code = ?"));
+        bind.push(rusqlite::types::Value::Text(String::from(dom)));
+    }
+    if let Some(tier) = trust_tier.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("s.trust_tier = ?"));
+        bind.push(rusqlite::types::Value::Text(String::from(tier)));
+    }
+    if let Some(ms) = min_stage {
+        clauses.push(String::from("s.current_escalation_stage >= ?"));
+        bind.push(rusqlite::types::Value::Integer(ms));
+    }
+
+    let mut sql = String::from(SIGNAL_SUMMARY_SELECT);
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY s.algedonic_score DESC, s.created_at DESC LIMIT ?");
+    bind.push(rusqlite::types::Value::Integer(limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_signal_summary)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn get_signal_detail(conn: &Connection, signal_id: &str) -> StoreResult<SignalDetailOut> {
+    let sql = format!("{SIGNAL_SUMMARY_SELECT} WHERE s.id = ?1");
+    let signal: Option<SignalSummaryOut> = conn
+        .query_row(&sql, [signal_id], row_to_signal_summary)
+        .optional()?;
+    let Some(signal) = signal else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let mut tstmt = conn.prepare(
+        "SELECT sat.id, sat.authority_unit_id, au.name, au.branch, au.unit_kind, au.scope_level,
+                sat.mandate_id, sat.raci_role, sat.activation_stage, sat.assignment_origin,
+                sat.added_by_org_id, au.can_receive_direct_dispatch, sat.status,
+                sat.justification, sat.created_at, sat.updated_at
+         FROM signal_authority_targets sat
+         JOIN authority_units au ON au.id = sat.authority_unit_id
+         WHERE sat.signal_id = ?1
+         ORDER BY sat.activation_stage ASC, sat.raci_role ASC, au.name ASC",
+    )?;
+    let targets = tstmt
+        .query_map([signal_id], |r| {
+            Ok(SignalTargetOut {
+                id: r.get(0)?,
+                authority_unit_id: r.get(1)?,
+                authority_name: r.get(2)?,
+                branch: r.get(3)?,
+                unit_kind: r.get(4)?,
+                scope_level: r.get(5)?,
+                mandate_id: r.get(6)?,
+                raci_role: r.get(7)?,
+                activation_stage: r.get(8)?,
+                assignment_origin: r.get(9)?,
+                added_by_org_id: r.get(10)?,
+                can_receive_direct_dispatch: r.get::<_, i64>(11)? != 0,
+                status: r.get(12)?,
+                justification: r.get(13)?,
+                created_at: r.get(14)?,
+                updated_at: r.get(15)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut estmt = conn.prepare(
+        "SELECT ae.id, ae.signal_id, ae.authority_unit_id, au.name, ae.community_org_id,
+                ae.event_kind, ae.stage, ae.summary, ae.evidence_hash,
+                ae.verified_by_authority, ae.created_at
+         FROM authority_events ae
+         LEFT JOIN authority_units au ON au.id = ae.authority_unit_id
+         WHERE ae.signal_id = ?1
+         ORDER BY ae.created_at ASC, ae.id ASC",
+    )?;
+    let authority_events = estmt
+        .query_map([signal_id], |r| {
+            Ok(AuthorityEventOut {
+                id: r.get(0)?,
+                signal_id: r.get(1)?,
+                authority_unit_id: r.get(2)?,
+                authority_name: r.get(3)?,
+                community_org_id: r.get(4)?,
+                event_kind: r.get(5)?,
+                stage: r.get(6)?,
+                summary: r.get(7)?,
+                evidence_hash: r.get(8)?,
+                verified_by_authority: r.get::<_, i64>(9)? != 0,
+                created_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let corroborations = CorroborationCountsOut {
+        citizens: signal.citizen_corroborations,
+        community_orgs: signal.org_corroborations,
+        total: signal.citizen_corroborations + signal.org_corroborations,
+    };
+
+    Ok(SignalDetailOut {
+        signal,
+        targets,
+        corroborations,
+        events: authority_events,
+    })
+}

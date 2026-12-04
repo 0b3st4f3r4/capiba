@@ -1,0 +1,521 @@
+//! Conectores Oficiais do IBGE (Localidades, Divisões Distritais/Subdistritais,
+//! Censo Demográfico 2022, 17.576 Bairros Oficiais ZIP e Snapshot Recife + CKAN).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+use capiba_store::db::{init_schema, open_connection};
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::territory_repo::upsert_data_provenance;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::common::csv::{decode_latin1_or_utf8 as decode_latin1, parse_csv_line_semicolon};
+use crate::common::hash::sha256_hex;
+use crate::common::http::build_http_client;
+use crate::common::provenance::OfficialFetchOutcome;
+
+pub const IBGE_DIVISIONS_FILE: &str = "ibge_divisions.json";
+const IBGE_BAIRROS_ZIP_URL: &str = "https://ftp.ibge.gov.br/Censos/Censo_Demografico_2022/Agregados_por_Setores_Censitarios/Agregados_por_Bairro_csv/Agregados_por_bairros_basico_BR_20260520.zip";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MunDivisions {
+    pub subdistricts: Vec<(String, String)>, // (ibge_code, name)
+    pub districts: Vec<(String, String)>,    // (ibge_code, name)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IbgeDivisionsIndex {
+    pub by_mun: HashMap<String, MunDivisions>,
+}
+
+impl IbgeDivisionsIndex {
+    pub fn load(static_dir: &Path) -> Option<Self> {
+        let p = static_dir.join(IBGE_DIVISIONS_FILE);
+        let raw = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save(&self, static_dir: &Path) -> StoreResult<()> {
+        let p = static_dir.join(IBGE_DIVISIONS_FILE);
+        let text = serde_json::to_string(self)
+            .map_err(|e| StoreError::BadRequest(format!("Erro JSON divisões IBGE: {e}")))?;
+        std::fs::write(&p, text)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao salvar {}: {e}", p.display())))
+    }
+}
+
+/// Baixa todos os 10.751 distritos e 646 subdistritos oficiais do IBGE em 2 chamadas únicas.
+pub async fn fetch_all_ibge_divisions(online: bool) -> IbgeDivisionsIndex {
+    let mut index = IbgeDivisionsIndex::default();
+    if !online {
+        return index;
+    }
+    let Ok(client) = build_http_client(30) else {
+        return index;
+    };
+
+    if let Ok(resp) = client
+        .get("https://servicodados.ibge.gov.br/api/v1/localidades/subdistritos")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(Value::Array(items)) = resp.json::<Value>().await
+    {
+        for it in items {
+            let sid = match it.get("id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            let Some(name) = it.get("nome").and_then(Value::as_str) else {
+                continue;
+            };
+            let mun_id = match it.pointer("/distrito/municipio/id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            index
+                .by_mun
+                .entry(mun_id)
+                .or_default()
+                .subdistricts
+                .push((sid, name.to_owned()));
+        }
+    }
+
+    if let Ok(resp) = client
+        .get("https://servicodados.ibge.gov.br/api/v1/localidades/distritos")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(Value::Array(items)) = resp.json::<Value>().await
+    {
+        for it in items {
+            let did = match it.get("id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            let Some(name) = it.get("nome").and_then(Value::as_str) else {
+                continue;
+            };
+            let mun_id = match it.pointer("/municipio/id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            index
+                .by_mun
+                .entry(mun_id)
+                .or_default()
+                .districts
+                .push((did, name.to_owned()));
+        }
+    }
+
+    index
+}
+
+/// Busca distritos/subdistritos oficiais de um único município (cache local primeiro, API IBGE se online).
+pub async fn load_or_fetch_city_divisions(
+    static_dir: &Path,
+    ibge_code: &str,
+    online: bool,
+) -> MunDivisions {
+    if let Some(idx) = IbgeDivisionsIndex::load(static_dir)
+        && let Some(d) = idx.by_mun.get(ibge_code)
+    {
+        return d.clone();
+    }
+    let mut div = MunDivisions::default();
+    if !online || ibge_code.len() != 7 {
+        return div;
+    }
+    let Ok(client) = build_http_client(8) else {
+        return div;
+    };
+
+    for (kind, url) in [
+        (
+            "sub",
+            format!(
+                "https://servicodados.ibge.gov.br/api/v1/localidades/municipios/{ibge_code}/subdistritos"
+            ),
+        ),
+        (
+            "dist",
+            format!(
+                "https://servicodados.ibge.gov.br/api/v1/localidades/municipios/{ibge_code}/distritos"
+            ),
+        ),
+    ] {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(Value::Array(items)) = resp.json::<Value>().await
+        {
+            for it in items {
+                let id = match it.get("id") {
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => continue,
+                };
+                if let Some(name) = it.get("nome").and_then(Value::as_str) {
+                    if kind == "sub" {
+                        div.subdistricts.push((id, name.to_owned()));
+                    } else {
+                        div.districts.push((id, name.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    div
+}
+
+#[derive(Debug, Clone)]
+pub struct Censo2022Ages {
+    pub pop_0_17: f64,
+    pub pop_0_3: f64,
+}
+
+/// Consulta faixas etárias reais do Censo 2022 (`agregados/9514`):
+/// - `populacao_0_17` = 0..4 (`93070`) + 5..9 (`93084`) + 10..14 (`93085`) + 15 (`6572`) + 16 (`6573`) + 17 (`6574`)
+/// - `populacao_0_3`  = <1 (`6557`) + 1 (`6558`) + 2 (`6559`) + 3 (`6560`)
+pub async fn fetch_ibge_censo2022_ages(
+    ibge_code: &str,
+    online: bool,
+) -> OfficialFetchOutcome<Censo2022Ages> {
+    let url = format!(
+        "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos/2022/variaveis/93?localidades=N6[{ibge_code}]&classificacao=2[6794]|287[93070,93084,93085,6572,6573,6574,6557,6558,6559,6560]|286[113635]"
+    );
+    if !online || ibge_code.len() != 7 {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from("Modo offline ou código IBGE inválido."),
+        };
+    }
+    let Ok(client) = build_http_client(12) else {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from("Falha ao inicializar cliente HTTP."),
+        };
+    };
+    let Ok(resp) = client.get(&url).send().await else {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from("Timeout ou erro de rede na API IBGE Censo 2022 (9514)."),
+        };
+    };
+    if !resp.status().is_success() {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: format!("IBGE 9514 respondeu HTTP {}.", resp.status()),
+        };
+    }
+    let Ok(raw_bytes) = resp.bytes().await else {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from("Erro ao ler resposta IBGE 9514."),
+        };
+    };
+    let hash = sha256_hex(&raw_bytes);
+    let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) else {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from("JSON inválido na resposta IBGE 9514."),
+        };
+    };
+    let Some(resultados) = val.pointer("/0/resultados").and_then(Value::as_array) else {
+        return OfficialFetchOutcome::EntityOmissionVerified {
+            reference_year: Some(2022),
+            source_url: url,
+            payload_sha256: hash,
+            detail: String::from("IBGE 9514 sem dados etários publicados para este município."),
+        };
+    };
+
+    let mut pop_0_17 = 0.0_f64;
+    let mut pop_0_3 = 0.0_f64;
+    let mut matched = 0_usize;
+
+    for r in resultados {
+        let Some(cls) = r.get("classificacoes").and_then(Value::as_array) else {
+            continue;
+        };
+        let age_cat_id: Option<&str> = cls.iter().find_map(|c| {
+            if c.get("id").and_then(Value::as_str) == Some("287") {
+                c.get("categoria")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.keys().next().map(String::as_str))
+            } else {
+                None
+            }
+        });
+        let val_num = r
+            .pointer("/series/0/serie/2022")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        if let Some(cid) = age_cat_id {
+            match cid {
+                "93070" | "93084" | "93085" | "6572" | "6573" | "6574" => {
+                    pop_0_17 += val_num;
+                    matched += 1;
+                }
+                "6557" | "6558" | "6559" | "6560" => {
+                    pop_0_3 += val_num;
+                    matched += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if matched == 0 || pop_0_17 <= 0.0 {
+        return OfficialFetchOutcome::EntityOmissionVerified {
+            reference_year: Some(2022),
+            source_url: url,
+            payload_sha256: hash,
+            detail: String::from("Município sem faixas etárias 0–17 publicadas no Censo 2022 (9514)."),
+        };
+    }
+
+    OfficialFetchOutcome::Ingested {
+        items: Censo2022Ages { pop_0_17, pop_0_3 },
+        reference_year: Some(2022),
+        source_url: url,
+        payload_sha256: hash,
+        detail: format!(
+            "IBGE Censo 2022 (tabela 9514): 0–17 = {}, 0–3 = {}.",
+            pop_0_17 as i64, pop_0_3 as i64
+        ),
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IbgeBairrosReport {
+    pub bairros_inserted: usize,
+    pub municipalities_covered: usize,
+    pub payload_sha256: Option<String>,
+}
+
+pub async fn ingest_ibge_official_bairros(
+    db_path: &Path,
+    online: bool,
+) -> StoreResult<IbgeBairrosReport> {
+    if !online {
+        return Ok(IbgeBairrosReport {
+            bairros_inserted: 0,
+            municipalities_covered: 0,
+            payload_sha256: None,
+        });
+    }
+    let client = build_http_client(30)
+        .map_err(|e| StoreError::BadRequest(format!("Erro HTTP IBGE Bairros: {e}")))?;
+    let resp = match client.get(IBGE_BAIRROS_ZIP_URL).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            return Ok(IbgeBairrosReport {
+                bairros_inserted: 0,
+                municipalities_covered: 0,
+                payload_sha256: None,
+            });
+        }
+    };
+    let zip_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ZIP IBGE Bairros: {e}")))?;
+    let payload_hash = sha256_hex(&zip_bytes);
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes.as_ref()))
+        .map_err(|e| StoreError::BadRequest(format!("ZIP IBGE Bairros inválido: {e}")))?;
+    if archive.is_empty() {
+        return Ok(IbgeBairrosReport {
+            bairros_inserted: 0,
+            municipalities_covered: 0,
+            payload_sha256: Some(payload_hash),
+        });
+    }
+    let mut csv_bytes = Vec::new();
+    archive
+        .by_index(0)
+        .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP IBGE: {e}")))?
+        .read_to_end(&mut csv_bytes)
+        .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV IBGE: {e}")))?;
+    let csv_text = decode_latin1(&csv_bytes);
+
+    let mut conn = open_connection(db_path)?;
+    init_schema(&conn)?;
+
+    // Mapeia ibge_code (7 dígitos) -> (territory_id, centroid_lat, centroid_lon)
+    let mut mun_by_ibge: HashMap<String, (String, Option<f64>, Option<f64>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ibge_code, id, centroid_lat, centroid_lon
+             FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            mun_by_ibge.insert(r.0, (r.1, r.2, r.3));
+        }
+    }
+
+    let now = utc_now_iso();
+    let tx = conn.transaction()?;
+    let mut bairros_inserted = 0_usize;
+    let mut covered_muns: HashSet<String> = HashSet::new();
+
+    {
+        let mut tstmt = tx.prepare(
+            "INSERT INTO territories (
+                id, parent_id, level, name, ibge_code, geometry_ref,
+                centroid_lat, centroid_lon, metadata_json, created_at
+             ) VALUES (?1, ?2, 'neighborhood', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                ibge_code = excluded.ibge_code,
+                metadata_json = excluded.metadata_json",
+        )?;
+        let mut istmt = tx.prepare(
+            "INSERT INTO territory_indicators (
+                territory_id, metric_key, metric_value, unit, reference_year,
+                source_name, source_url, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 2022, 'IBGE Censo 2022 — Agregados por Bairro (Oficial)', ?5, ?6)
+             ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                metric_value = excluded.metric_value,
+                updated_at = excluded.updated_at",
+        )?;
+
+        let mut lines = csv_text.lines();
+        let header_line = lines.next().unwrap_or("");
+        let headers: HashMap<String, usize> = parse_csv_line_semicolon(header_line)
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (h.trim().trim_start_matches('\u{feff}').to_owned(), i))
+            .collect();
+
+        let idx = |k: &str| headers.get(k).copied();
+        let (Some(i_cd_b), Some(i_nm_b), Some(i_cd_m), Some(i_v1), Some(i_v7)) = (
+            idx("CD_BAIRRO"),
+            idx("NM_BAIRRO"),
+            idx("CD_MUN"),
+            idx("v0001"),
+            idx("v0007"),
+        ) else {
+            return Err(StoreError::BadRequest(String::from(
+                "Colunas esperadas ausentes no CSV IBGE Agregados por Bairro.",
+            )));
+        };
+        let i_area = idx("AREA_KM2");
+        let i_nm_dist = idx("NM_DIST");
+
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cols = parse_csv_line_semicolon(line);
+            let cd_mun = cols.get(i_cd_m).map(String::as_str).unwrap_or("").trim();
+            let cd_bairro = cols.get(i_cd_b).map(String::as_str).unwrap_or("").trim();
+            let nm_bairro = cols.get(i_nm_b).map(String::as_str).unwrap_or("").trim();
+            if cd_mun.len() != 7 || cd_bairro.is_empty() || nm_bairro.is_empty() {
+                continue;
+            }
+            let Some((mun_tid, mlat, mlon)) = mun_by_ibge.get(cd_mun) else {
+                continue;
+            };
+
+            let tid = format!("{mun_tid}-ibgeb-{cd_bairro}");
+            let area_km2 = i_area
+                .and_then(|i| cols.get(i))
+                .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok());
+            let dist_name = i_nm_dist
+                .and_then(|i| cols.get(i))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
+            tstmt.execute(params![
+                tid,
+                mun_tid,
+                nm_bairro,
+                cd_bairro,
+                format!("ibge:censo2022:bairro:{cd_bairro}"),
+                mlat,
+                mlon,
+                json!({
+                    "cd_bairro": cd_bairro,
+                    "distrito": dist_name,
+                    "area_km2": area_km2,
+                    "source": "IBGE Censo 2022 — Agregados por Bairro"
+                })
+                .to_string(),
+                now
+            ])?;
+            bairros_inserted += 1;
+            covered_muns.insert(mun_tid.clone());
+
+            if let Some(pop) = cols.get(i_v1).and_then(|s| s.trim().parse::<f64>().ok())
+                && pop >= 0.0
+            {
+                istmt.execute(params![tid, "populacao_total", pop, "hab", IBGE_BAIRROS_ZIP_URL, now])?;
+            }
+            if let Some(dom) = cols.get(i_v7).and_then(|s| s.trim().parse::<f64>().ok())
+                && dom >= 0.0
+            {
+                istmt.execute(params![
+                    tid,
+                    "domicilios_ocupados",
+                    dom,
+                    "domicilios",
+                    IBGE_BAIRROS_ZIP_URL,
+                    now
+                ])?;
+            }
+        }
+    }
+
+    // Registra proveniência Eixo E (`ibge_malhas_bairros_setores`) nos municípios cobertos pelo Censo 2022 Bairros
+    for mun_tid in &covered_muns {
+        let nb_cnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'neighborhood'",
+            [mun_tid],
+            |r| r.get(0),
+        )?;
+        upsert_data_provenance(
+            &tx,
+            mun_tid,
+            "E",
+            "ibge_malhas_bairros_setores",
+            "IBGE Censo 2022 — Bairros Oficiais (População e Domicílios por Bairro)",
+            "ingested",
+            Some(2022),
+            nb_cnt,
+            Some(IBGE_BAIRROS_ZIP_URL),
+            Some(&payload_hash),
+            &format!("{nb_cnt} bairros oficiais do Censo 2022 com população e domicílios reais."),
+            &now,
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(IbgeBairrosReport {
+        bairros_inserted,
+        municipalities_covered: covered_muns.len(),
+        payload_sha256: Some(payload_hash),
+    })
+}
+

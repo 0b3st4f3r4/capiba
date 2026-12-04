@@ -1,0 +1,1088 @@
+/* Capiba — Esquemas de Cores Diferenciáveis pelas Bandeiras dos 27 Estados (Claro & Escuro)
+ * Todas as combinações garantem contraste WCAG AA (>= 4.5:1) em modo Claro e Escuro,
+ * mantendo intactas as variáveis semânticas de erro, sucesso e esfera judicial.
+ */
+
+/* === MODO CLARO (27 UFs) === */
+
+/* AC — Acre: verde amazônico diagonal, ouro solar e estrela vermelha */
+:root[data-uf="AC"] {
+  --primary: #135d2c;
+  --primary-dark: #0a3c1b;
+  --primary-ink: #0a3c1b;
+  --header-end: #6b5300;
+  --primary-soft: #e6f4ea;
+  --accent: #a61e22;
+  --accent-dark: #7a1216;
+  --accent-ink: #7a1216;
+  --accent-soft: #fdeaea;
+  --bg: #f6f7f1;
+  --surface-alt: #edf2e6;
+  --border: #d0dec8;
+  --map-bg: #e7f2e4;
+  --map-fill: #c7e3bf;
+  --map-fill-dense: #d6ecd0;
+  --map-hover: #96cd8a;
+  --map-active-stroke: #d62828;
+  --icon-wave: #ffdf00;
+  --icon-dot: #ef4444;
+  --flag-stripe: linear-gradient(90deg, #ffdf00 0% 44%, #007a33 44% 88%, #d62828 88% 100%);
+}
+
+/* AL — Alagoas: vermelho carmesim, branco pérola e azul marítimo */
+:root[data-uf="AL"] {
+  --primary: #991b2b;
+  --primary-dark: #68101c;
+  --primary-ink: #68101c;
+  --header-end: #14437a;
+  --primary-soft: #fcebef;
+  --accent: #0f4c81;
+  --accent-dark: #093257;
+  --accent-ink: #093257;
+  --accent-soft: #e8f1fa;
+  --bg: #f6f4f6;
+  --surface-alt: #eef0f5;
+  --border: #d8d4de;
+  --map-bg: #eaeef6;
+  --map-fill: #cdd8eb;
+  --map-fill-dense: #dce4f2;
+  --map-hover: #9ab3dc;
+  --map-active-stroke: #c8102e;
+  --icon-wave: #60a5fa;
+  --icon-dot: #fb7185;
+  --flag-stripe: linear-gradient(90deg, #c8102e 0% 34%, #ffffff 34% 66%, #0038a8 66% 100%);
+}
+
+/* AM — Amazonas: azul noite estrelado, vermelho rubro e branco */
+:root[data-uf="AM"] {
+  --primary: #14366b;
+  --primary-dark: #0b2146;
+  --primary-ink: #0b2146;
+  --header-end: #8c1921;
+  --primary-soft: #e8eff9;
+  --accent: #a81c24;
+  --accent-dark: #781016;
+  --accent-ink: #781016;
+  --accent-soft: #fdeaea;
+  --bg: #f4f5f8;
+  --surface-alt: #ebedf4;
+  --border: #d0d5e2;
+  --map-bg: #e6ecf6;
+  --map-fill: #c5d4ec;
+  --map-fill-dense: #d4e0f2;
+  --map-hover: #8fadde;
+  --map-active-stroke: #d62828;
+  --icon-wave: #f87171;
+  --icon-dot: #93c5fd;
+  --flag-stripe: linear-gradient(90deg, #002776 0% 28%, #ffffff 28% 58%, #c8102e 58% 100%);
+}
+
+/* AP — Amapá: azul cobalto atlântico, verde floresta, ouro equatorial e traço negro */
+:root[data-uf="AP"] {
+  --primary: #0f4d87;
+  --primary-dark: #08325c;
+  --primary-ink: #08325c;
+  --header-end: #0f5c36;
+  --primary-soft: #e6f1fa;
+  --accent: #7a5800;
+  --accent-dark: #543b00;
+  --accent-ink: #543b00;
+  --accent-soft: #fcf5df;
+  --bg: #f4f7f5;
+  --surface-alt: #e9f0ec;
+  --border: #ccd8d2;
+  --map-bg: #e4eff4;
+  --map-fill: #bfdbe7;
+  --map-fill-dense: #d0e6ef;
+  --map-hover: #89bfd6;
+  --map-active-stroke: #f2c300;
+  --icon-wave: #ffd100;
+  --icon-dot: #34d399;
+  --flag-stripe: linear-gradient(90deg, #004ea2 0% 34%, #008b47 34% 64%, #ffd100 64% 88%, #1c1c1c 88% 100%);
+}
+
+/* BA — Bahia: azul baiano profundo, vermelho carmim e branco com triângulo */
+:root[data-uf="BA"] {
+  --primary: #133b7a;
+  --primary-dark: #0a244f;
+  --primary-ink: #0a244f;
+  --header-end: #9e1b24;
+  --primary-soft: #e8effa;
+  --accent: #a81d26;
+  --accent-dark: #781118;
+  --accent-ink: #781118;
+  --accent-soft: #fdebed;
+  --bg: #f5f5f9;
+  --surface-alt: #eceef6;
+  --border: #d1d5e3;
+  --map-bg: #e8edf8;
+  --map-fill: #c7d4ee;
+  --map-fill-dense: #d6dff3;
+  --map-hover: #90aadf;
+  --map-active-stroke: #d62828;
+  --icon-wave: #fca5a5;
+  --icon-dot: #f87171;
+  --flag-stripe: linear-gradient(90deg, #0038a8 0% 35%, #d62828 35% 70%, #ffffff 70% 100%);
+}
+
+/* CE — Ceará: verde esmeralda sertanejo, losango ouro e jangada azul */
+:root[data-uf="CE"] {
+  --primary: #0e6339;
+  --primary-dark: #074124;
+  --primary-ink: #074124;
+  --header-end: #16528e;
+  --primary-soft: #e5f5ec;
+  --accent: #755300;
+  --accent-dark: #523a00;
+  --accent-ink: #523a00;
+  --accent-soft: #fdf6df;
+  --bg: #f5f7f3;
+  --surface-alt: #ecf2e9;
+  --border: #cddace;
+  --map-bg: #e6f2ec;
+  --map-fill: #c2e2d2;
+  --map-fill-dense: #d2ebde;
+  --map-hover: #8dc9ac;
+  --map-active-stroke: #f2c300;
+  --icon-wave: #ffdf00;
+  --icon-dot: #60a5fa;
+  --flag-stripe: linear-gradient(90deg, #008c45 0% 45%, #ffdf00 45% 80%, #1d5fa7 80% 100%);
+}
+
+/* DF — Distrito Federal: verde cerrado, branco monumental e cruz ouro */
+:root[data-uf="DF"] {
+  --primary: #116136;
+  --primary-dark: #093e21;
+  --primary-ink: #093e21;
+  --header-end: #5d5c00;
+  --primary-soft: #e6f5ec;
+  --accent: #745b00;
+  --accent-dark: #513f00;
+  --accent-ink: #513f00;
+  --accent-soft: #fcf7df;
+  --bg: #f7f7f2;
+  --surface-alt: #eef1e8;
+  --border: #d5dcce;
+  --map-bg: #ebf2ea;
+  --map-fill: #cce2c9;
+  --map-fill-dense: #d9ead7;
+  --map-hover: #99c993;
+  --map-active-stroke: #ffd100;
+  --icon-wave: #ffd100;
+  --icon-dot: #fde047;
+  --flag-stripe: linear-gradient(90deg, #007a3d 0% 36%, #ffffff 36% 68%, #ffd100 68% 100%);
+}
+
+/* ES — Espírito Santo: azul-celeste capixaba, rosa-flor e branco */
+:root[data-uf="ES"] {
+  --primary: #105d8c;
+  --primary-dark: #093c5c;
+  --primary-ink: #093c5c;
+  --header-end: #8c2653;
+  --primary-soft: #e6f3fb;
+  --accent: #942958;
+  --accent-dark: #68193c;
+  --accent-ink: #68193c;
+  --accent-soft: #fcebf2;
+  --bg: #f5f6f9;
+  --surface-alt: #eceff5;
+  --border: #d2d7e4;
+  --map-bg: #e7f1f8;
+  --map-fill: #c3dfee;
+  --map-fill-dense: #d3e7f3;
+  --map-hover: #8ec1de;
+  --map-active-stroke: #e877a8;
+  --icon-wave: #f9a8d4;
+  --icon-dot: #7dd3fc;
+  --flag-stripe: linear-gradient(90deg, #4ea5db 0% 36%, #ffffff 36% 64%, #f29fc5 64% 100%);
+}
+
+/* GO — Goiás: listras verde-ouro do cerrado e cantão azul estrelado */
+:root[data-uf="GO"] {
+  --primary: #165e2d;
+  --primary-dark: #0c3d1c;
+  --primary-ink: #0c3d1c;
+  --header-end: #143f82;
+  --primary-soft: #e7f4eb;
+  --accent: #7a5600;
+  --accent-dark: #543b00;
+  --accent-ink: #543b00;
+  --accent-soft: #fdf6df;
+  --bg: #f6f7f1;
+  --surface-alt: #eef2e5;
+  --border: #d4dcc8;
+  --map-bg: #e9f2e6;
+  --map-fill: #cae2c2;
+  --map-fill-dense: #d7ebd1;
+  --map-hover: #98ca89;
+  --map-active-stroke: #f5c400;
+  --icon-wave: #ffdf00;
+  --icon-dot: #93c5fd;
+  --flag-stripe: linear-gradient(90deg, #007f3d 0% 34%, #ffdf00 34% 72%, #003399 72% 100%);
+}
+
+/* MA — Maranhão: tricolor maranhense em listras vermelho, branco e preto + azul */
+:root[data-uf="MA"] {
+  --primary: #9b1c20;
+  --primary-dark: #681013;
+  --primary-ink: #681013;
+  --header-end: #1f2937;
+  --primary-soft: #fcebec;
+  --accent: #144382;
+  --accent-dark: #0c2c57;
+  --accent-ink: #0c2c57;
+  --accent-soft: #e8f0fa;
+  --bg: #f6f4f4;
+  --surface-alt: #efecec;
+  --border: #dcd5d6;
+  --map-bg: #f2ebec;
+  --map-fill: #e2c7ca;
+  --map-fill-dense: #ebd6d8;
+  --map-hover: #cc949a;
+  --map-active-stroke: #0038a8;
+  --icon-wave: #93c5fd;
+  --icon-dot: #fca5a5;
+  --flag-stripe: linear-gradient(90deg, #c8102e 0% 30%, #ffffff 30% 52%, #111827 52% 78%, #0038a8 78% 100%);
+}
+
+/* MG — Minas Gerais: vermelho inconfidente sobre branco e grafite tipográfico */
+:root[data-uf="MG"] {
+  --primary: #a61c24;
+  --primary-dark: #701016;
+  --primary-ink: #701016;
+  --header-end: #333842;
+  --primary-soft: #fdebeb;
+  --accent: #374151;
+  --accent-dark: #1f2937;
+  --accent-ink: #1f2937;
+  --accent-soft: #edf0f3;
+  --bg: #f8f5f5;
+  --surface-alt: #f1ebeb;
+  --border: #dfd5d5;
+  --map-bg: #f5ebeb;
+  --map-fill: #e9c9cb;
+  --map-fill-dense: #f0d7d8;
+  --map-hover: #d8969a;
+  --map-active-stroke: #d61f2c;
+  --icon-wave: #fca5a5;
+  --icon-dot: #e2e8f0;
+  --flag-stripe: linear-gradient(90deg, #d61f2c 0% 42%, #ffffff 42% 76%, #22262e 76% 100%);
+}
+
+/* MS — Mato Grosso do Sul: pantanal azul-turquesa, verde campo e estrela ouro */
+:root[data-uf="MS"] {
+  --primary: #0f5f7a;
+  --primary-dark: #083e51;
+  --primary-ink: #083e51;
+  --header-end: #146338;
+  --primary-soft: #e5f4f9;
+  --accent: #735400;
+  --accent-dark: #4f3a00;
+  --accent-ink: #4f3a00;
+  --accent-soft: #fcf6df;
+  --bg: #f3f7f8;
+  --surface-alt: #e8f1f3;
+  --border: #cbdbe0;
+  --map-bg: #e5f3f7;
+  --map-fill: #bee1ec;
+  --map-fill-dense: #cfeaf2;
+  --map-hover: #86c7da;
+  --map-active-stroke: #f5c400;
+  --icon-wave: #ffd100;
+  --icon-dot: #4ade80;
+  --flag-stripe: linear-gradient(90deg, #0080c8 0% 38%, #00923f 38% 72%, #ffd100 72% 100%);
+}
+
+/* MT — Mato Grosso: azul chapadão, losango branco, círculo verde e estrela ouro */
+:root[data-uf="MT"] {
+  --primary: #133c82;
+  --primary-dark: #0a2554;
+  --primary-ink: #0a2554;
+  --header-end: #145e36;
+  --primary-soft: #e8effa;
+  --accent: #735600;
+  --accent-dark: #4f3b00;
+  --accent-ink: #4f3b00;
+  --accent-soft: #fcf6df;
+  --bg: #f4f6f9;
+  --surface-alt: #eaeff5;
+  --border: #ced7e4;
+  --map-bg: #e6edf7;
+  --map-fill: #c2d3ec;
+  --map-fill-dense: #d2dff2;
+  --map-hover: #8aaade;
+  --map-active-stroke: #f5c400;
+  --icon-wave: #4ade80;
+  --icon-dot: #ffdf00;
+  --flag-stripe: linear-gradient(90deg, #002776 0% 38%, #ffffff 38% 60%, #007a3d 60% 82%, #ffdf00 82% 100%);
+}
+
+/* PA — Pará: vermelho tapajós, faixa branca diagonal e estrela azul */
+:root[data-uf="PA"] {
+  --primary: #a31b24;
+  --primary-dark: #6d1016;
+  --primary-ink: #6d1016;
+  --header-end: #11447e;
+  --primary-soft: #fdebec;
+  --accent: #0d4b8c;
+  --accent-dark: #073361;
+  --accent-ink: #073361;
+  --accent-soft: #e7f0fb;
+  --bg: #f7f4f5;
+  --surface-alt: #f0eaec;
+  --border: #ded3d7;
+  --map-bg: #f4eaec;
+  --map-fill: #e7c5ca;
+  --map-fill-dense: #efd5d9;
+  --map-hover: #d2909a;
+  --map-active-stroke: #0047a0;
+  --icon-wave: #60a5fa;
+  --icon-dot: #93c5fd;
+  --flag-stripe: linear-gradient(90deg, #d61c24 0% 42%, #ffffff 42% 72%, #0047a0 72% 100%);
+}
+
+/* PB — Paraíba: preto "Nego" e vermelho sangue em contraste forte */
+:root[data-uf="PB"] {
+  --primary: #1f242b;
+  --primary-dark: #101318;
+  --primary-ink: #101318;
+  --header-end: #9c1b22;
+  --primary-soft: #eceef1;
+  --accent: #a61d24;
+  --accent-dark: #751116;
+  --accent-ink: #751116;
+  --accent-soft: #fdebec;
+  --bg: #f5f4f4;
+  --surface-alt: #eceaeb;
+  --border: #d8d4d6;
+  --map-bg: #efeaea;
+  --map-fill: #dec8c9;
+  --map-fill-dense: #e8d8d9;
+  --map-hover: #c59799;
+  --map-active-stroke: #d61c24;
+  --icon-wave: #f87171;
+  --icon-dot: #ef4444;
+  --flag-stripe: linear-gradient(90deg, #16181d 0% 35%, #d61c24 35% 84%, #ffffff 84% 100%);
+}
+
+/* PE — Pernambuco: azul recifense, arco-íris (vermelho-amarelo-verde) e sol ouro */
+:root[data-uf="PE"] {
+  --primary: #0f4788;
+  --primary-dark: #082d59;
+  --primary-ink: #082d59;
+  --header-end: #126141;
+  --primary-soft: #e7f0fa;
+  --accent: #a3261d;
+  --accent-dark: #731811;
+  --accent-ink: #731811;
+  --accent-soft: #fdece9;
+  --bg: #f5f6f7;
+  --surface-alt: #ebf0f4;
+  --border: #d0dae3;
+  --map-bg: #e7f0f6;
+  --map-fill: #c5dbeb;
+  --map-fill-dense: #d4e4f1;
+  --map-hover: #8cb8da;
+  --map-active-stroke: #f5b700;
+  --icon-wave: #ffd100;
+  --icon-dot: #f87171;
+  --flag-stripe: linear-gradient(90deg, #003893 0% 34%, #d62828 34% 52%, #ffd100 52% 70%, #008c45 70% 88%, #ffffff 88% 100%);
+}
+
+/* PI — Piauí: verde-ouro em listras horizontais e azul cobalto */
+:root[data-uf="PI"] {
+  --primary: #145b2f;
+  --primary-dark: #0b3a1d;
+  --primary-ink: #0b3a1d;
+  --header-end: #143b7a;
+  --primary-soft: #e6f4ea;
+  --accent: #785400;
+  --accent-dark: #523900;
+  --accent-ink: #523900;
+  --accent-soft: #fdf5df;
+  --bg: #f6f7f1;
+  --surface-alt: #edf2e6;
+  --border: #d3dcc9;
+  --map-bg: #eaf2e7;
+  --map-fill: #c7dfc1;
+  --map-fill-dense: #d6e8d2;
+  --map-hover: #94c589;
+  --map-active-stroke: #ffdf00;
+  --icon-wave: #ffdf00;
+  --icon-dot: #60a5fa;
+  --flag-stripe: linear-gradient(90deg, #007a3d 0% 36%, #ffdf00 36% 68%, #002776 68% 100%);
+}
+
+/* PR — Paraná: verde pinhal paranaense, faixa branca diagonal e esfera azul */
+:root[data-uf="PR"] {
+  --primary: #0d5e37;
+  --primary-dark: #073e23;
+  --primary-ink: #073e23;
+  --header-end: #1a4d2e;
+  --primary-soft: #e5f4ec;
+  --accent: #14498a;
+  --accent-dark: #0c315e;
+  --accent-ink: #0c315e;
+  --accent-soft: #e7f0fb;
+  --bg: #f4f7f5;
+  --surface-alt: #eaf1ec;
+  --border: #cedcd3;
+  --map-bg: #e7f2ec;
+  --map-fill: #c4e1d1;
+  --map-fill-dense: #d4e9de;
+  --map-hover: #8fc7a8;
+  --map-active-stroke: #003893;
+  --icon-wave: #60a5fa;
+  --icon-dot: #93c5fd;
+  --flag-stripe: linear-gradient(90deg, #007a3d 0% 42%, #ffffff 42% 68%, #003893 68% 100%);
+}
+
+/* RJ — Rio de Janeiro: azul-celeste fluminense e branco com ouro heráldico */
+:root[data-uf="RJ"] {
+  --primary: #11538a;
+  --primary-dark: #0a355c;
+  --primary-ink: #0a355c;
+  --header-end: #1d6496;
+  --primary-soft: #e6f2fb;
+  --accent: #825300;
+  --accent-dark: #5c3a00;
+  --accent-ink: #5c3a00;
+  --accent-soft: #fcf4df;
+  --bg: #f4f6f9;
+  --surface-alt: #e9eff6;
+  --border: #cedae6;
+  --map-bg: #e6f0f9;
+  --map-fill: #c2daf0;
+  --map-fill-dense: #d2e4f4;
+  --map-hover: #8ab8e2;
+  --map-active-stroke: #f0b429;
+  --icon-wave: #7dd3fc;
+  --icon-dot: #fbbf24;
+  --flag-stripe: linear-gradient(90deg, #4b9cd3 0% 48%, #ffffff 48% 82%, #d4af37 82% 100%);
+}
+
+/* RN — Rio Grande do Norte: verde potiguar, ouro e azul atlântico */
+:root[data-uf="RN"] {
+  --primary: #10603b;
+  --primary-dark: #093e25;
+  --primary-ink: #093e25;
+  --header-end: #6b5300;
+  --primary-soft: #e5f5ed;
+  --accent: #134a85;
+  --accent-dark: #0b325c;
+  --accent-ink: #0b325c;
+  --accent-soft: #e7f0fa;
+  --bg: #f5f7f3;
+  --surface-alt: #ebf1e9;
+  --border: #cfddd0;
+  --map-bg: #e7f2ec;
+  --map-fill: #c5e2d3;
+  --map-fill-dense: #d5eae0;
+  --map-hover: #90c8ab;
+  --map-active-stroke: #ffd100;
+  --icon-wave: #ffd100;
+  --icon-dot: #60a5fa;
+  --flag-stripe: linear-gradient(90deg, #008c45 0% 34%, #ffffff 34% 66%, #f2c300 66% 84%, #1d5fa7 84% 100%);
+}
+
+/* RO — Rondônia: azul celeste amazônico, verde e ouro em ângulos convergentes */
+:root[data-uf="RO"] {
+  --primary: #12468c;
+  --primary-dark: #0a2d5e;
+  --primary-ink: #0a2d5e;
+  --header-end: #126139;
+  --primary-soft: #e7effb;
+  --accent: #7a5500;
+  --accent-dark: #543a00;
+  --accent-ink: #543a00;
+  --accent-soft: #fdf6df;
+  --bg: #f4f7f8;
+  --surface-alt: #eaeff2;
+  --border: #ced9e2;
+  --map-bg: #e6eff8;
+  --map-fill: #c3d8ef;
+  --map-fill-dense: #d3e2f3;
+  --map-hover: #8bb5e2;
+  --map-active-stroke: #ffdf00;
+  --icon-wave: #ffdf00;
+  --icon-dot: #4ade80;
+  --flag-stripe: linear-gradient(90deg, #00469b 0% 34%, #ffdf00 34% 66%, #008c45 66% 100%);
+}
+
+/* RR — Roraima: turquesa Monte Roraima, verde savana, ouro e linha vermelha */
+:root[data-uf="RR"] {
+  --primary: #0d5a73;
+  --primary-dark: #063a4b;
+  --primary-ink: #063a4b;
+  --header-end: #175c34;
+  --primary-soft: #e4f4f8;
+  --accent: #9c1d24;
+  --accent-dark: #6e1116;
+  --accent-ink: #6e1116;
+  --accent-soft: #fdebec;
+  --bg: #f4f7f7;
+  --surface-alt: #e9f1f1;
+  --border: #ccdbdc;
+  --map-bg: #e5f3f5;
+  --map-fill: #bfe0e6;
+  --map-fill-dense: #cfe8ec;
+  --map-hover: #88c4cf;
+  --map-active-stroke: #d62828;
+  --icon-wave: #ffdf00;
+  --icon-dot: #ef4444;
+  --flag-stripe: linear-gradient(90deg, #0091c8 0% 32%, #ffffff 32% 48%, #d62828 48% 58%, #ffdf00 58% 78%, #008c45 78% 100%);
+}
+
+/* RS — Rio Grande do Sul: tricolor gaúcho verde, vermelho e amarelo */
+:root[data-uf="RS"] {
+  --primary: #0f5c35;
+  --primary-dark: #083c21;
+  --primary-ink: #083c21;
+  --header-end: #941c24;
+  --primary-soft: #e6f4ec;
+  --accent: #9e1e26;
+  --accent-dark: #6f1218;
+  --accent-ink: #6f1218;
+  --accent-soft: #fdebec;
+  --bg: #f7f5f2;
+  --surface-alt: #efece6;
+  --border: #dcd6ce;
+  --map-bg: #eef2eb;
+  --map-fill: #cde0cb;
+  --map-fill-dense: #dae8d8;
+  --map-hover: #9bc497;
+  --map-active-stroke: #f5b700;
+  --icon-wave: #ffdf00;
+  --icon-dot: #f87171;
+  --flag-stripe: linear-gradient(90deg, #007a3d 0% 34%, #c8102e 34% 68%, #ffdf00 68% 100%);
+}
+
+/* SC — Santa Catarina: vermelho barrigão, branco, verde e ouro heráldico */
+:root[data-uf="SC"] {
+  --primary: #a31c24;
+  --primary-dark: #6e1016;
+  --primary-ink: #6e1016;
+  --header-end: #125d38;
+  --primary-soft: #fdebec;
+  --accent: #0f5c37;
+  --accent-dark: #083e24;
+  --accent-ink: #083e24;
+  --accent-soft: #e5f4ec;
+  --bg: #f6f4f4;
+  --surface-alt: #efeaea;
+  --border: #ddd3d4;
+  --map-bg: #f4ecec;
+  --map-fill: #e6c6c8;
+  --map-fill-dense: #eed5d7;
+  --map-hover: #cf9397;
+  --map-active-stroke: #007a3d;
+  --icon-wave: #4ade80;
+  --icon-dot: #ffd100;
+  --flag-stripe: linear-gradient(90deg, #d61c24 0% 34%, #ffffff 34% 64%, #007a3d 64% 88%, #ffd100 88% 100%);
+}
+
+/* SE — Sergipe: verde-amarelo sergipano e cantão azul estrelado */
+:root[data-uf="SE"] {
+  --primary: #145d32;
+  --primary-dark: #0b3c1f;
+  --primary-ink: #0b3c1f;
+  --header-end: #0f4788;
+  --primary-soft: #e6f4eb;
+  --accent: #7a5600;
+  --accent-dark: #543b00;
+  --accent-ink: #543b00;
+  --accent-soft: #fdf6df;
+  --bg: #f6f7f2;
+  --surface-alt: #edf2e7;
+  --border: #d3dcca;
+  --map-bg: #eaf2eb;
+  --map-fill: #c8e0cc;
+  --map-fill-dense: #d7e9da;
+  --map-hover: #96c79e;
+  --map-active-stroke: #ffdf00;
+  --icon-wave: #ffdf00;
+  --icon-dot: #93c5fd;
+  --flag-stripe: linear-gradient(90deg, #007a3d 0% 34%, #ffdf00 34% 66%, #003893 66% 100%);
+}
+
+/* SP — São Paulo: bandeira paulista em listras preto-branco e cantão vermelho */
+:root[data-uf="SP"] {
+  --primary: #1f2329;
+  --primary-dark: #101216;
+  --primary-ink: #101216;
+  --header-end: #8c191f;
+  --primary-soft: #eceef1;
+  --accent: #a61c24;
+  --accent-dark: #751016;
+  --accent-ink: #751016;
+  --accent-soft: #fdebec;
+  --bg: #f5f5f5;
+  --surface-alt: #ebebec;
+  --border: #d4d6db;
+  --map-bg: #efeff1;
+  --map-fill: #d4d7de;
+  --map-fill-dense: #dfe1e6;
+  --map-hover: #a6aebc;
+  --map-active-stroke: #d61c24;
+  --icon-wave: #f87171;
+  --icon-dot: #f5b700;
+  --flag-stripe: linear-gradient(90deg, #111317 0% 34%, #ffffff 34% 58%, #d61c24 58% 88%, #f5b700 88% 100%);
+}
+
+/* TO — Tocantins: azul arroio tocantino e sol dourado sobre diagonal branca */
+:root[data-uf="TO"] {
+  --primary: #0f4c85;
+  --primary-dark: #083057;
+  --primary-ink: #083057;
+  --header-end: #755200;
+  --primary-soft: #e6f1fa;
+  --accent: #7c5600;
+  --accent-dark: #543a00;
+  --accent-ink: #543a00;
+  --accent-soft: #fdf5df;
+  --bg: #f5f7f9;
+  --surface-alt: #ebf0f5;
+  --border: #d0dae6;
+  --map-bg: #e7f1fa;
+  --map-fill: #c4dbf0;
+  --map-fill-dense: #d3e4f4;
+  --map-hover: #8cbbe4;
+  --map-active-stroke: #f5b700;
+  --icon-wave: #ffcf00;
+  --icon-dot: #fde047;
+  --flag-stripe: linear-gradient(90deg, #0056a3 0% 38%, #ffffff 38% 66%, #ffcf00 66% 100%);
+}
+
+/* === MODO ESCURO (adapta base e todas as 27 UFs mantendo contraste >= 4.5:1) === */
+
+:root[data-theme="dark"] {
+  --bg: #0c1117;
+  --surface: #131a23;
+  --surface-alt: #1b2430;
+  --ink: #edf2f7;
+  --ink-muted: #9aa8ba;
+  --border: #263344;
+  --primary-ink: #6ee7b7;
+  --primary-soft: #12332a;
+  --accent-ink: #fdba74;
+  --accent-soft: #362112;
+  --gold: #fbbf24;
+  --gold-soft: #33270d;
+  --danger: #f87171;
+  --danger-bg: #321619;
+  --danger-border: #6e2930;
+  --success: #4ade80;
+  --success-bg: #112d1d;
+  --judicial: #c4b5fd;
+  --judicial-bg: #241f3d;
+  --map-bg: #101921;
+  --map-fill: #1b3b34;
+  --map-fill-dense: #17332d;
+  --map-hover: #25594d;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.34);
+}
+
+:root[data-theme="dark"][data-uf="AC"] {
+  --bg: #0b110d;
+  --surface: #121b15;
+  --surface-alt: #1a261e;
+  --border: #26382c;
+  --primary-ink: #6ee79b;
+  --primary-soft: #13311d;
+  --accent-ink: #fda4af;
+  --accent-soft: #36171a;
+  --map-bg: #0e1811;
+  --map-fill: #1b3d26;
+  --map-fill-dense: #163320;
+  --map-hover: #285c39;
+}
+
+:root[data-theme="dark"][data-uf="AL"] {
+  --bg: #100d12;
+  --surface: #18131b;
+  --surface-alt: #221c27;
+  --border: #33293a;
+  --primary-ink: #fda4af;
+  --primary-soft: #35161f;
+  --accent-ink: #93c5fd;
+  --accent-soft: #152842;
+  --map-bg: #12151f;
+  --map-fill: #24324d;
+  --map-fill-dense: #1e2a40;
+  --map-hover: #354970;
+}
+
+:root[data-theme="dark"][data-uf="AM"] {
+  --bg: #0c1018;
+  --surface: #131926;
+  --surface-alt: #1b2334;
+  --border: #27334c;
+  --primary-ink: #93c5fd;
+  --primary-soft: #142542;
+  --accent-ink: #fda4af;
+  --accent-soft: #36171a;
+  --map-bg: #0e1420;
+  --map-fill: #1c2f4f;
+  --map-fill-dense: #172742;
+  --map-hover: #294473;
+}
+
+:root[data-theme="dark"][data-uf="AP"] {
+  --bg: #0b1116;
+  --surface: #121b22;
+  --surface-alt: #19252e;
+  --border: #253643;
+  --primary-ink: #7dd3fc;
+  --primary-soft: #122a40;
+  --accent-ink: #fde047;
+  --accent-soft: #332a0d;
+  --map-bg: #0e181f;
+  --map-fill: #183649;
+  --map-fill-dense: #142d3d;
+  --map-hover: #234f6b;
+}
+
+:root[data-theme="dark"][data-uf="BA"] {
+  --bg: #0d1018;
+  --surface: #141925;
+  --surface-alt: #1c2333;
+  --border: #29334a;
+  --primary-ink: #93c5fd;
+  --primary-soft: #152544;
+  --accent-ink: #fda4af;
+  --accent-soft: #37171b;
+  --map-bg: #101521;
+  --map-fill: #1f3154;
+  --map-fill-dense: #1a2947;
+  --map-hover: #2d477a;
+}
+
+:root[data-theme="dark"][data-uf="CE"] {
+  --bg: #0b110e;
+  --surface: #121b17;
+  --surface-alt: #1a2620;
+  --border: #263930;
+  --primary-ink: #6ee7b7;
+  --primary-soft: #113222;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0e1914;
+  --map-fill: #173d2b;
+  --map-fill-dense: #133324;
+  --map-hover: #21593f;
+}
+
+:root[data-theme="dark"][data-uf="DF"] {
+  --bg: #0c110d;
+  --surface: #131c15;
+  --surface-alt: #1b271e;
+  --border: #293a2d;
+  --primary-ink: #6ee79f;
+  --primary-soft: #133220;
+  --accent-ink: #fde047;
+  --accent-soft: #332b0d;
+  --map-bg: #0f1912;
+  --map-fill: #1b3d27;
+  --map-fill-dense: #173321;
+  --map-hover: #275939;
+}
+
+:root[data-theme="dark"][data-uf="ES"] {
+  --bg: #0d1017;
+  --surface: #141a24;
+  --surface-alt: #1c2432;
+  --border: #2a364b;
+  --primary-ink: #7dd3fc;
+  --primary-soft: #132b40;
+  --accent-ink: #f9a8d4;
+  --accent-soft: #381729;
+  --map-bg: #101822;
+  --map-fill: #1b374d;
+  --map-fill-dense: #172e40;
+  --map-hover: #264f70;
+}
+
+:root[data-theme="dark"][data-uf="GO"] {
+  --bg: #0c110d;
+  --surface: #131b15;
+  --surface-alt: #1b261d;
+  --border: #28392c;
+  --primary-ink: #86efac;
+  --primary-soft: #14321e;
+  --accent-ink: #fde047;
+  --accent-soft: #33290d;
+  --map-bg: #0f1911;
+  --map-fill: #1d3d25;
+  --map-fill-dense: #18331f;
+  --map-hover: #2a5936;
+}
+
+:root[data-theme="dark"][data-uf="MA"] {
+  --bg: #110e10;
+  --surface: #191518;
+  --surface-alt: #231d21;
+  --border: #362c32;
+  --primary-ink: #fda4af;
+  --primary-soft: #36171a;
+  --accent-ink: #93c5fd;
+  --accent-soft: #152742;
+  --map-bg: #171215;
+  --map-fill: #3e2226;
+  --map-fill-dense: #331c1f;
+  --map-hover: #5c3137;
+}
+
+:root[data-theme="dark"][data-uf="MG"] {
+  --bg: #120e0f;
+  --surface: #1a1516;
+  --surface-alt: #241d1e;
+  --border: #382c2e;
+  --primary-ink: #fda4af;
+  --primary-soft: #38171b;
+  --accent-ink: #cbd5e1;
+  --accent-soft: #222831;
+  --map-bg: #181213;
+  --map-fill: #422225;
+  --map-fill-dense: #361c1f;
+  --map-hover: #613036;
+}
+
+:root[data-theme="dark"][data-uf="MS"] {
+  --bg: #0b1114;
+  --surface: #121b20;
+  --surface-alt: #19262c;
+  --border: #253841;
+  --primary-ink: #67e8f9;
+  --primary-soft: #112f3b;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0e191e;
+  --map-fill: #173a47;
+  --map-fill-dense: #13303b;
+  --map-hover: #215469;
+}
+
+:root[data-theme="dark"][data-uf="MT"] {
+  --bg: #0c1018;
+  --surface: #131925;
+  --surface-alt: #1b2333;
+  --border: #28344b;
+  --primary-ink: #93c5fd;
+  --primary-soft: #152645;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0f1622;
+  --map-fill: #1d3154;
+  --map-fill-dense: #182947;
+  --map-hover: #294678;
+}
+
+:root[data-theme="dark"][data-uf="PA"] {
+  --bg: #110d0f;
+  --surface: #1a1417;
+  --surface-alt: #241c20;
+  --border: #382a30;
+  --primary-ink: #fda4af;
+  --primary-soft: #38171b;
+  --accent-ink: #93c5fd;
+  --accent-soft: #142845;
+  --map-bg: #181215;
+  --map-fill: #402126;
+  --map-fill-dense: #361b20;
+  --map-hover: #5e3037;
+}
+
+:root[data-theme="dark"][data-uf="PB"] {
+  --bg: #0f0f12;
+  --surface: #17181c;
+  --surface-alt: #202228;
+  --border: #31343d;
+  --primary-ink: #e2e8f0;
+  --primary-soft: #252932;
+  --accent-ink: #fda4af;
+  --accent-soft: #38171b;
+  --map-bg: #151417;
+  --map-fill: #382326;
+  --map-fill-dense: #2e1d1f;
+  --map-hover: #543237;
+}
+
+:root[data-theme="dark"][data-uf="PE"] {
+  --bg: #0c1017;
+  --surface: #131923;
+  --surface-alt: #1b2432;
+  --border: #283549;
+  --primary-ink: #93c5fd;
+  --primary-soft: #142845;
+  --accent-ink: #fca5a5;
+  --accent-soft: #381917;
+  --map-bg: #0f1620;
+  --map-fill: #1c3452;
+  --map-fill-dense: #172b45;
+  --map-hover: #284b78;
+}
+
+:root[data-theme="dark"][data-uf="PI"] {
+  --bg: #0c110d;
+  --surface: #131b15;
+  --surface-alt: #1b261e;
+  --border: #27382b;
+  --primary-ink: #6ee79f;
+  --primary-soft: #13311f;
+  --accent-ink: #fde047;
+  --accent-soft: #33290d;
+  --map-bg: #0f1811;
+  --map-fill: #1b3c25;
+  --map-fill-dense: #17331f;
+  --map-hover: #285937;
+}
+
+:root[data-theme="dark"][data-uf="PR"] {
+  --bg: #0b110e;
+  --surface: #121b17;
+  --surface-alt: #192620;
+  --border: #25382f;
+  --primary-ink: #6ee7b7;
+  --primary-soft: #113122;
+  --accent-ink: #93c5fd;
+  --accent-soft: #152845;
+  --map-bg: #0e1813;
+  --map-fill: #173c2a;
+  --map-fill-dense: #133323;
+  --map-hover: #21593d;
+}
+
+:root[data-theme="dark"][data-uf="RJ"] {
+  --bg: #0c1117;
+  --surface: #131a24;
+  --surface-alt: #1b2432;
+  --border: #283548;
+  --primary-ink: #7dd3fc;
+  --primary-soft: #142a42;
+  --accent-ink: #fcd34d;
+  --accent-soft: #33260e;
+  --map-bg: #0f1721;
+  --map-fill: #1c3652;
+  --map-fill-dense: #172d45;
+  --map-hover: #274d75;
+}
+
+:root[data-theme="dark"][data-uf="RN"] {
+  --bg: #0b110e;
+  --surface: #121b17;
+  --surface-alt: #1a2620;
+  --border: #263930;
+  --primary-ink: #6ee7b7;
+  --primary-soft: #123123;
+  --accent-ink: #93c5fd;
+  --accent-soft: #142842;
+  --map-bg: #0e1813;
+  --map-fill: #183d2c;
+  --map-fill-dense: #143325;
+  --map-hover: #225940;
+}
+
+:root[data-theme="dark"][data-uf="RO"] {
+  --bg: #0c1017;
+  --surface: #131a25;
+  --surface-alt: #1b2433;
+  --border: #28354a;
+  --primary-ink: #93c5fd;
+  --primary-soft: #142847;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0f1722;
+  --map-fill: #1b3454;
+  --map-fill-dense: #172b47;
+  --map-hover: #274b7a;
+}
+
+:root[data-theme="dark"][data-uf="RR"] {
+  --bg: #0b1113;
+  --surface: #121b1e;
+  --surface-alt: #19262a;
+  --border: #25383e;
+  --primary-ink: #67e8f9;
+  --primary-soft: #112e38;
+  --accent-ink: #fda4af;
+  --accent-soft: #36171a;
+  --map-bg: #0e181b;
+  --map-fill: #163942;
+  --map-fill-dense: #123038;
+  --map-hover: #20525e;
+}
+
+:root[data-theme="dark"][data-uf="RS"] {
+  --bg: #0e100d;
+  --surface: #161915;
+  --surface-alt: #1f241d;
+  --border: #2f372c;
+  --primary-ink: #6ee7b7;
+  --primary-soft: #123122;
+  --accent-ink: #fda4af;
+  --accent-soft: #36171a;
+  --map-bg: #111812;
+  --map-fill: #1d3c27;
+  --map-fill-dense: #183321;
+  --map-hover: #2a5939;
+}
+
+:root[data-theme="dark"][data-uf="SC"] {
+  --bg: #110e0f;
+  --surface: #191416;
+  --surface-alt: #231c1e;
+  --border: #362b2e;
+  --primary-ink: #fda4af;
+  --primary-soft: #38171b;
+  --accent-ink: #6ee7b7;
+  --accent-soft: #123122;
+  --map-bg: #171213;
+  --map-fill: #402124;
+  --map-fill-dense: #361c1e;
+  --map-hover: #5e3034;
+}
+
+:root[data-theme="dark"][data-uf="SE"] {
+  --bg: #0c110e;
+  --surface: #131b16;
+  --surface-alt: #1b261f;
+  --border: #27382d;
+  --primary-ink: #6ee7a8;
+  --primary-soft: #133221;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0f1912;
+  --map-fill: #1b3d28;
+  --map-fill-dense: #173321;
+  --map-hover: #27593a;
+}
+
+:root[data-theme="dark"][data-uf="SP"] {
+  --bg: #0e0f12;
+  --surface: #16181c;
+  --surface-alt: #1f2228;
+  --border: #2f333d;
+  --primary-ink: #e2e8f0;
+  --primary-soft: #242830;
+  --accent-ink: #fda4af;
+  --accent-soft: #38171a;
+  --map-bg: #13151a;
+  --map-fill: #292e38;
+  --map-fill-dense: #22262e;
+  --map-hover: #3d4454;
+}
+
+:root[data-theme="dark"][data-uf="TO"] {
+  --bg: #0c1117;
+  --surface: #131a23;
+  --surface-alt: #1b2431;
+  --border: #273447;
+  --primary-ink: #7dd3fc;
+  --primary-soft: #142a42;
+  --accent-ink: #fde047;
+  --accent-soft: #33290e;
+  --map-bg: #0f1720;
+  --map-fill: #1c3652;
+  --map-fill-dense: #172d45;
+  --map-hover: #284e75;
+}

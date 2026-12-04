@@ -1,0 +1,6 @@
+apiVersion: v2
+name: capiba-backup
+description: Subchart de verificação periódica do ledger SHA-256 e âncoras Merkle pós-quânticas (ed25519+ml-dsa-65).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

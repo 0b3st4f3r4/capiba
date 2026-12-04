@@ -1,0 +1,30 @@
+cronjobs:
+  outcomes:
+    enabled: false
+    schedule: "30 4 * * 0"
+    allMunicipalities: true
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 3
+  pncp:
+    enabled: false
+    schedule: "0 3 * * *"
+    uf: ""
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 3
+
+bootstrapJob:
+  enabled: false
+  args:
+    - "--brasil"
+    - "--db-path"
+    - "/app/data/capiba_brasil.db"
+    - "--static-dir"
+    - "/app/data/static"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi

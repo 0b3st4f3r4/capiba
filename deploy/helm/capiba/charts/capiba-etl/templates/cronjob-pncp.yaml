@@ -1,0 +1,103 @@
+{{- if .Values.cronjobs.pncp.enabled }}
+{{- $global := .Values.global | default dict -}}
+{{- $env := $global.env | default dict -}}
+{{- $envFile := $global.envFile | default dict -}}
+{{- $envFileSecret := $envFile.secretName | default "" -}}
+{{- $envFileMount := $envFile.mountPath | default "/etc/capiba-env" -}}
+{{- $pers := $global.persistence | default dict -}}
+{{- $dbPath := $env.dbPath | default "/app/data/capiba_brasil.db" -}}
+{{- $persEnabled := true -}}
+{{- if hasKey $pers "enabled" -}}
+{{- $persEnabled = $pers.enabled -}}
+{{- end -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "capiba-etl.fullname" . }}-pncp
+  labels:
+    {{- include "capiba-etl.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.cronjobs.pncp.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.cronjobs.pncp.successfulJobsHistoryLimit | default 3 }}
+  failedJobsHistoryLimit: {{ .Values.cronjobs.pncp.failedJobsHistoryLimit | default 3 }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "capiba-etl.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          affinity:
+            podAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: capiba-api
+                        app.kubernetes.io/instance: {{ .Release.Name }}
+                    topologyKey: kubernetes.io/hostname
+          containers:
+            - name: etl-pncp
+              image: {{ include "capiba-etl.image" . | quote }}
+              imagePullPolicy: {{ include "capiba-etl.pullPolicy" . }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              args:
+                - capiba-etl
+                - --sync-pncp
+                {{- if .Values.cronjobs.pncp.uf }}
+                - --uf
+                - {{ .Values.cronjobs.pncp.uf | quote }}
+                {{- end }}
+                - --db-path
+                - {{ $dbPath | quote }}
+              env:
+                - name: CAPIBA_SALT
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "capiba-etl.secretName" . }}
+                      key: CAPIBA_SALT
+                - name: RUST_LOG
+                  value: {{ $env.rustLog | default "info" | quote }}
+                {{- if $envFileSecret }}
+                - name: CAPIBA_ENV_FILE
+                  value: {{ printf "%s/.env" $envFileMount | quote }}
+                {{- end }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              volumeMounts:
+                - name: data
+                  mountPath: /app/data
+                {{- if $envFileSecret }}
+                - name: dotenv-secret
+                  mountPath: {{ $envFileMount | quote }}
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: data
+              {{- if $persEnabled }}
+              persistentVolumeClaim:
+                claimName: {{ include "capiba-etl.pvcName" . }}
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+            {{- if $envFileSecret }}
+            - name: dotenv-secret
+              secret:
+                secretName: {{ $envFileSecret | quote }}
+                optional: true
+            {{- end }}
+{{- end }}

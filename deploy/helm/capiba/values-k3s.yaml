@@ -1,0 +1,62 @@
+# Perfil de integração local para k3s (Traefik + local-path + bootstrap offline automático)
+# Uso: helm upgrade --install capiba deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
+
+global:
+  image:
+    repository: capiba
+    tag: "k3s-test"
+    pullPolicy: IfNotPresent
+
+  persistence:
+    enabled: true
+    storageClassName: "local-path"
+    size: 1Gi
+
+  env:
+    hstsEnabled: "false"
+    trustProxy: "true"
+    merkleAnchorHours: "0"
+    rateLimitReadPerMin: "1200"
+    rateLimitWritePerMin: "120"
+
+  litestream:
+    enabled: false
+
+capiba-api:
+  enabled: true
+  bootstrapInit:
+    enabled: true
+    mode: "offline"
+  ingress:
+    enabled: true
+    className: "traefik"
+    hosts:
+      - host: capiba.local
+        paths:
+          - path: /
+            pathType: Prefix
+  networkPolicy:
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+capiba-etl:
+  enabled: true
+  cronjobs:
+    outcomes:
+      enabled: false
+    pncp:
+      enabled: false
+  bootstrapJob:
+    enabled: false
+
+capiba-backup:
+  enabled: true
+  verifyLedger:
+    enabled: true
+    schedule: "0 */6 * * *"

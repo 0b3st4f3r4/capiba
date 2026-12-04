@@ -1,0 +1,385 @@
+#![forbid(unsafe_code)]
+
+//! DTOs de requisição, consulta (query params) e resposta da REST API Capiba.
+
+use capiba_store::ledger_repo::LedgerEntryOut;
+use capiba_store::routing_repo::ResolvedTarget;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Serialize)]
+pub struct LedgerEventApiOut {
+    pub signal_id: String,
+    pub event_type: String,
+    pub ledger_seq: i64,
+    pub entry_hash: String,
+    pub created_at: String,
+    pub payload: Value,
+}
+
+impl From<LedgerEntryOut> for LedgerEventApiOut {
+    fn from(e: LedgerEntryOut) -> Self {
+        let payload = serde_json::from_str::<Value>(&e.payload_json).unwrap_or_else(|_| json!({}));
+        Self {
+            signal_id: e.entity_id,
+            event_type: e.event_type,
+            ledger_seq: e.seq,
+            entry_hash: e.entry_hash,
+            created_at: e.created_at,
+            payload,
+        }
+    }
+}
+
+fn default_housing() -> String {
+    String::from("fixed_residence")
+}
+fn default_empty() -> String {
+    String::new()
+}
+fn default_demand_nature() -> String {
+    String::from("service_or_infrastructure_gap")
+}
+fn default_stay_reason() -> String {
+    String::from("travel")
+}
+fn default_duration_days() -> i64 {
+    15
+}
+fn default_true() -> bool {
+    true
+}
+fn default_entity_type() -> String {
+    String::from("authority")
+}
+fn default_ranking_limit() -> usize {
+    50
+}
+fn default_similar_limit() -> usize {
+    5
+}
+fn default_audit_limit() -> usize {
+    20
+}
+fn default_search_limit() -> usize {
+    30
+}
+
+#[derive(Deserialize)]
+pub struct RegisterReq {
+    pub cpf: String,
+    pub password: String,
+    pub display_name: String,
+    #[serde(default = "default_housing")]
+    pub housing_status: String,
+    pub cep: Option<String>,
+    pub address_street: Option<String>,
+    #[serde(default)]
+    pub address_neighborhood: String,
+    #[serde(default = "default_empty")]
+    pub address_city: String,
+    #[serde(default = "default_empty")]
+    pub address_state: String,
+    pub territory_id: Option<String>,
+    pub reference_facility_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct UpdateProfileReq {
+    pub display_name: Option<String>,
+    pub housing_status: Option<String>,
+    pub cep: Option<String>,
+    pub address_street: Option<String>,
+    pub address_neighborhood: Option<String>,
+    pub address_city: Option<String>,
+    pub address_state: Option<String>,
+    pub territory_id: Option<String>,
+    pub reference_facility_id: Option<String>,
+    #[serde(default)]
+    pub clear_reference_facility: bool,
+    pub current_password: Option<String>,
+    pub new_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginReq {
+    pub cpf: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct CreateStayReq {
+    pub territory_id: String,
+    #[serde(default = "default_stay_reason")]
+    pub stay_reason: String,
+    pub cep: Option<String>,
+    #[serde(default = "default_duration_days")]
+    pub duration_days: i64,
+}
+
+#[derive(Deserialize)]
+pub struct ResolveLocationReq {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct AutoCityLocationReq {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: Option<f64>,
+    #[serde(default = "default_true")]
+    pub online: bool,
+}
+
+#[derive(Serialize)]
+pub struct AutoCityLocationResp {
+    pub detected: bool,
+    pub auto_activated: bool,
+    pub municipality_id: Option<String>,
+    pub municipality_name: Option<String>,
+    pub uf: Option<String>,
+    pub preferred_territory_id: Option<String>,
+    pub preferred_territory_name: Option<String>,
+    pub distance_km: Option<f64>,
+    pub detail: String,
+}
+
+#[derive(Deserialize)]
+pub struct TerritoryQuery {
+    pub level: Option<String>,
+    pub parent_id: Option<String>,
+    pub root_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MunicipalitySearchQuery {
+    pub q: Option<String>,
+    pub uf: Option<String>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default = "default_true")]
+    pub sync: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ActivateMunicipalityReq {
+    pub ibge_code: Option<String>,
+    pub name: Option<String>,
+    pub uf: Option<String>,
+    #[serde(default = "default_true")]
+    pub online: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CompareMunicipalitiesQuery {
+    pub ids: String,
+}
+
+#[derive(Deserialize)]
+pub struct FacilityQuery {
+    pub territory_id: Option<String>,
+    pub facility_type: Option<String>,
+    pub policy_domain_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AuthorityQuery {
+    pub territory_id: Option<String>,
+    pub branch: Option<String>,
+    pub scope_level: Option<String>,
+    pub unit_kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CommunityOrgQuery {
+    pub territory_id: Option<String>,
+    #[serde(default)]
+    pub verified_only: bool,
+}
+
+#[derive(Deserialize)]
+pub struct PreviewRoutingReq {
+    pub territory_id: String,
+    pub policy_domain_code: Option<String>,
+    #[serde(default = "default_demand_nature")]
+    pub demand_nature: String,
+    pub federative_sphere: Option<String>,
+    pub facility_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PreviewRoutingResp {
+    pub territory_id: String,
+    pub facility_id: Option<String>,
+    pub policy_domain_code: String,
+    pub demand_nature: String,
+    pub federative_sphere: String,
+    pub managing_authority_id: Option<String>,
+    pub targets: Vec<ResolvedTarget>,
+}
+
+#[derive(Deserialize)]
+pub struct SubmitSignalReq {
+    pub territory_id: String,
+    pub summary: String,
+    pub severity: i64,
+    pub policy_domain_code: Option<String>,
+    #[serde(default = "default_demand_nature")]
+    pub demand_nature: String,
+    pub federative_sphere: Option<String>,
+    pub facility_id: Option<String>,
+    pub external_protocol_channel: Option<String>,
+    pub external_protocol_code: Option<String>,
+    pub device_lat: Option<f64>,
+    pub device_lon: Option<f64>,
+    pub device_accuracy_m: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct ListSignalsQuery {
+    pub territory_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub trust_tier: Option<String>,
+    pub min_stage: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct SimilarQuery {
+    pub territory_id: String,
+    pub policy_domain_code: Option<String>,
+    pub facility_id: Option<String>,
+    #[serde(default = "default_similar_limit")]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+pub struct CorroborateReq {
+    pub corroborator_type: String,
+    pub corroborator_id: Option<String>,
+    pub community_org_id: Option<String>,
+    pub note: Option<String>,
+    pub device_lat: Option<f64>,
+    pub device_lon: Option<f64>,
+    pub device_accuracy_m: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct MeTooReq {
+    pub note: Option<String>,
+    pub device_lat: Option<f64>,
+    pub device_lon: Option<f64>,
+    pub device_accuracy_m: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct AddAuthorityReq {
+    pub authority_unit_id: String,
+    pub raci_role: String,
+    pub activation_stage: i64,
+    pub added_by_org_id: String,
+    pub justification: String,
+}
+
+#[derive(Deserialize)]
+pub struct AuthorityResponseReq {
+    pub authority_unit_id: String,
+    pub summary: String,
+    pub evidence_hash: Option<String>,
+    #[serde(default = "default_true")]
+    pub verified_by_authority: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ContestResponseReq {
+    pub community_org_id: String,
+    pub contested_authority_id: String,
+    pub summary: String,
+    pub evidence_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct EscalateReq {
+    pub summary: String,
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmResolutionReq {
+    pub community_org_id: String,
+    pub summary: String,
+    pub evidence_hash: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CreateCheckpointReq {
+    pub external_anchor_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RankingQuery {
+    #[serde(default = "default_entity_type")]
+    pub entity_type: String,
+    pub q: Option<String>,
+    pub territory_id: Option<String>,
+    #[serde(default = "default_ranking_limit")]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+pub struct ContractsQuery {
+    pub contractor_id: Option<String>,
+    pub authority_unit_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub territory_id: Option<String>,
+    #[serde(default)]
+    pub divergence_only: bool,
+}
+
+#[derive(Deserialize)]
+pub struct LoaQuery {
+    pub territory_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub fiscal_year: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct AmendmentsQuery {
+    pub territory_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub fiscal_year: Option<i64>,
+    #[serde(default = "default_ranking_limit")]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+pub struct QsaAlertsQuery {
+    pub territory_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AuditQueueQuery {
+    pub territory_id: Option<String>,
+    #[serde(default = "default_audit_limit")]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+pub struct FieldAuditReq {
+    pub community_org_id: String,
+    pub territory_id: String,
+    pub finding_status: String,
+    pub summary: String,
+    pub contract_id: Option<String>,
+    pub facility_id: Option<String>,
+    pub evidence_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OfficialChannelReq {
+    pub community_org_id: String,
+    pub channel_type: String,
+    pub channel_value: String,
+    #[serde(default = "default_empty")]
+    pub justification: String,
+}

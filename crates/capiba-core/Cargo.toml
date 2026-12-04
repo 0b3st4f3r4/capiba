@@ -1,0 +1,12 @@
+[package]
+name = "capiba-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-TCB #![no_std] zero-dependency civic anti-fraud core for Capiba."
+
+[lints]
+workspace = true
+
+# ZERO external dependencies by design (Pure-TCB, wasm32-ready, zero supply-chain surface).
+[dependencies]

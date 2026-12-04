@@ -1,0 +1,49 @@
+{{- if .Values.verifyLedger.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "capiba-backup.fullname" . }}-verify-ledger
+  labels:
+    {{- include "capiba-backup.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.verifyLedger.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.verifyLedger.successfulJobsHistoryLimit | default 3 }}
+  failedJobsHistoryLimit: {{ .Values.verifyLedger.failedJobsHistoryLimit | default 3 }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "capiba-backup.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: verify-ledger
+              image: {{ include "capiba-backup.image" . | quote }}
+              imagePullPolicy: {{ include "capiba-backup.pullPolicy" . }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  BASE_URL="http://{{ include "capiba-backup.apiServiceName" . }}:{{ .Values.apiServicePort | default 80 }}"
+                  echo "[capiba-backup] Auditando ledger SHA-256 em ${BASE_URL}..."
+                  VERIFY="$(curl -fsS "${BASE_URL}/api/ledger/verify")"
+                  echo "${VERIFY}" | grep -q '"valid":true'
+                  ANCHORS="$(curl -fsS "${BASE_URL}/api/ledger/anchors")"
+                  echo "${ANCHORS}" | grep -q 'ed25519+ml-dsa-65'
+                  echo "[capiba-backup] Auditoria periódica OK!"
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+{{- end }}

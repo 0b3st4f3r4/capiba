@@ -1,0 +1,751 @@
+//! Conector Oficial INEP / MEC — Censo Escolar (Eixo B: Escolas e Creches Públicas
+//! via ZIP streaming + importador CSV batch).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use capiba_core::cpf::normalize_pt_ascii;
+use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::territory_repo::upsert_data_provenance;
+use rusqlite::params;
+use serde_json::json;
+
+use crate::common::bairro_match::{
+    BairroIndex, TargetMunicipalities, find_managing_authority_for_domain,
+    resolve_target_municipalities,
+};
+use crate::common::csv::{
+    decode_latin1_or_utf8, detect_csv_delimiter, is_valid_zip_file, parse_csv_line_semicolon,
+    parse_delimited_line,
+};
+use crate::common::hash::{sha256_file, sha256_hex};
+use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::provenance::{AxisBSyncReport, BatchImportReport};
+
+pub const INEP_CENSO_ESCOLAR_2024_ZIP_URL: &str =
+    "http://download.inep.gov.br/dados_abertos/microdados_censo_escolar_2024.zip";
+pub const INEP_CENSO_ESCOLAR_2024_HTTPS_URL: &str =
+    "https://download.inep.gov.br/dados_abertos/microdados_censo_escolar_2024.zip";
+pub const INEP_PORTAL_URL: &str =
+    "https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/censo-escolar";
+
+
+fn classify_inep_facility_type(name: &str, has_creche_flag: bool) -> &'static str {
+    if !has_creche_flag {
+        return "school";
+    }
+    let norm = normalize_pt_ascii(name);
+    if norm.contains("creche")
+        || norm.contains("cmei")
+        || norm.contains("cei ")
+        || norm.starts_with("cei ")
+        || norm.contains("bercario")
+        || norm.contains("educacao infantil")
+    {
+        "daycare"
+    } else {
+        "school"
+    }
+}
+
+struct InepStreamResult {
+    rows_read: usize,
+    upserted: usize,
+    bairro_matches: usize,
+    ref_year: i64,
+    count_by_mun: HashMap<String, usize>,
+}
+
+fn ingest_inep_csv_stream<R: Read>(
+    reader: R,
+    tx: &Connection,
+    targets: &TargetMunicipalities,
+    bairro_index: &BairroIndex,
+    auth_by_mun: &HashMap<String, Option<String>>,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<InepStreamResult> {
+    let mut buf_reader = BufReader::with_capacity(131_072, reader);
+    let mut header_bytes = Vec::new();
+    buf_reader
+        .read_until(b'\n', &mut header_bytes)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler cabeçalho CSV INEP: {e}")))?;
+    let header_line = decode_latin1_or_utf8(&header_bytes);
+    let delim = detect_csv_delimiter(&header_line);
+    let headers: HashMap<String, usize> = parse_delimited_line(header_line.trim_end(), delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            (
+                h.trim()
+                    .trim_start_matches('\u{feff}')
+                    .to_uppercase(),
+                i,
+            )
+        })
+        .collect();
+
+    let req_col = |name: &str| -> StoreResult<usize> {
+        headers
+            .get(name)
+            .copied()
+            .ok_or_else(|| StoreError::BadRequest(format!("Coluna INEP ausente: {name}")))
+    };
+
+    let i_cod = req_col("CO_ENTIDADE")?;
+    let i_nome = req_col("NO_ENTIDADE")?;
+    let i_mun = req_col("CO_MUNICIPIO")?;
+    let i_dep = req_col("TP_DEPENDENCIA")?;
+    let i_ano = headers.get("NU_ANO_CENSO").copied();
+    let i_sit = headers.get("TP_SITUACAO_FUNCIONAMENTO").copied();
+    let i_end = headers.get("DS_ENDERECO").copied();
+    let i_num = headers.get("NU_ENDERECO").copied();
+    let i_bai = headers.get("NO_BAIRRO").copied();
+    let i_cep = headers.get("CO_CEP").copied();
+    let i_ddd = headers.get("NU_DDD").copied();
+    let i_tel = headers.get("NU_TELEFONE").copied();
+    let i_loc = headers.get("TP_LOCALIZACAO").copied();
+    let i_mat = headers.get("QT_MAT_BAS").copied();
+    let i_creche = headers
+        .get("IN_INF_CRE")
+        .or_else(|| headers.get("IN_COMUM_CRECHE"))
+        .copied();
+
+    let mut fstmt = tx.prepare(
+        "INSERT INTO public_facilities (
+            id, territory_id, facility_type, managing_sphere, policy_domain_code,
+            managing_authority_id, name, address, lat, lon, source_name, external_id,
+            metadata_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 'educacao', ?5, ?6, ?7, NULL, NULL,
+                   'INEP/MEC — Censo Escolar (Oficial)', ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            territory_id = excluded.territory_id,
+            facility_type = excluded.facility_type,
+            managing_sphere = excluded.managing_sphere,
+            managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
+            name = excluded.name,
+            address = excluded.address,
+            source_name = excluded.source_name,
+            external_id = excluded.external_id,
+            metadata_json = excluded.metadata_json,
+            updated_at = excluded.updated_at",
+    )?;
+
+    let mut rows_read = 0_usize;
+    let mut upserted = 0_usize;
+    let mut bairro_matches = 0_usize;
+    let mut ref_year: i64 = 2024;
+    let mut count_by_mun: HashMap<String, usize> = HashMap::new();
+
+    let mut line_bytes = Vec::with_capacity(2048);
+    loop {
+        line_bytes.clear();
+        let n = buf_reader
+            .read_until(b'\n', &mut line_bytes)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler linha CSV INEP: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let line = decode_latin1_or_utf8(&line_bytes);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        rows_read += 1;
+        let cols = parse_delimited_line(trimmed, delim);
+
+        if rows_read == 1
+            && let Some(ia) = i_ano
+            && let Some(yr) = cols.get(ia).and_then(|s| s.trim().parse::<i64>().ok())
+            && (2020..=2030).contains(&yr)
+        {
+            ref_year = yr;
+        }
+
+        if let Some(is) = i_sit
+            && cols.get(is).map(String::as_str).unwrap_or("1").trim() != "1"
+        {
+            continue;
+        }
+        let dep = cols.get(i_dep).map(String::as_str).unwrap_or("").trim();
+        let sphere = match dep {
+            "1" => "federal",
+            "2" => "state",
+            "3" => "municipal",
+            _ => continue, // exclui escolas privadas (4)
+        };
+        let co_mun = cols.get(i_mun).map(String::as_str).unwrap_or("").trim();
+        let Some(mun) = targets.get_by_ibge(co_mun) else {
+            continue;
+        };
+        let co_ent = cols.get(i_cod).map(String::as_str).unwrap_or("").trim();
+        let nome = cols.get(i_nome).map(String::as_str).unwrap_or("").trim();
+        if co_ent.is_empty() || nome.is_empty() {
+            continue;
+        }
+
+        let has_creche = i_creche
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            == Some("1");
+        let ftype = classify_inep_facility_type(nome, has_creche);
+
+        let raw_bairro = i_bai
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let resolved_tid = bairro_index.resolve(&mun.id, raw_bairro);
+        if resolved_tid != mun.id {
+            bairro_matches += 1;
+        }
+
+        let raw_end = i_end
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let raw_num = i_num
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let addr = match (raw_end, raw_num, raw_bairro) {
+            (Some(e), Some(num), Some(b)) => format!("{e}, {num} — {b}"),
+            (Some(e), None, Some(b)) => format!("{e} — {b}"),
+            (Some(e), Some(num), None) => format!("{e}, {num}"),
+            (Some(e), None, None) => e.to_owned(),
+            (None, _, Some(b)) => format!("{b} — {}/{}", mun.name, mun.uf),
+            (None, _, None) => format!("{}/{} (Censo Escolar INEP)", mun.name, mun.uf),
+        };
+
+        let phone = match (
+            i_ddd.and_then(|i| cols.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
+            i_tel.and_then(|i| cols.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
+        ) {
+            (Some(d), Some(t)) => Some(format!("({d}) {t}")),
+            (None, Some(t)) => Some(t.to_owned()),
+            _ => None,
+        };
+        let cep = i_cep
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() >= 8);
+        let enrollments = i_mat
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let location_kind = match i_loc.and_then(|i| cols.get(i)).map(|s| s.trim()) {
+            Some("1") => "urbana",
+            Some("2") => "rural",
+            _ => "nao_informada",
+        };
+        let managing_auth = if sphere == "municipal" {
+            auth_by_mun.get(&mun.id).and_then(|o| o.as_deref())
+        } else {
+            None
+        };
+
+        let fid = format!("fac-inep-{co_ent}");
+        let meta = json!({
+            "inep_code": co_ent,
+            "reference_year": ref_year,
+            "tp_dependencia": dep,
+            "localizacao": location_kind,
+            "oferece_creche": has_creche,
+            "matriculas_basica": enrollments,
+            "bairro_raw": raw_bairro,
+            "cep": cep,
+            "telefone": phone,
+            "source_url": source_url,
+        })
+        .to_string();
+
+        fstmt.execute(params![
+            fid,
+            resolved_tid,
+            ftype,
+            sphere,
+            managing_auth,
+            nome,
+            addr,
+            co_ent,
+            meta,
+            now
+        ])?;
+        upserted += 1;
+        *count_by_mun.entry(mun.id.clone()).or_insert(0) += 1;
+    }
+
+    Ok(InepStreamResult {
+        rows_read,
+        upserted,
+        bairro_matches,
+        ref_year,
+        count_by_mun,
+    })
+}
+
+/// Sincroniza escolas e creches públicas reais do Censo Escolar INEP (`public_facilities`
+/// `school` | `daycare`), com download streaming + cache ZIP/CSV em `data/raw/inep/` e match
+/// automático ao bairro oficial IBGE.
+pub async fn sync_inep_schools(
+    db_path: &Path,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<AxisBSyncReport> {
+    let cache_dir = source_cache_dir(raw_cache_dir, "inep");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache INEP: {e}")))?;
+
+    let targets = {
+        let conn = open_connection(db_path)?;
+        init_schema(&conn)?;
+        resolve_target_municipalities(&conn, uf_filter)?
+    };
+
+    let source_label = "INEP/MEC — Censo Escolar (Escolas e Creches Públicas)";
+
+    // 1. Verifica se existe ZIP válido ou CSV já em cache em data/raw/inep/
+    let mut cached_file: Option<PathBuf> = std::fs::read_dir(&cache_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            match p.extension().and_then(|s| s.to_str()).map(str::to_lowercase).as_deref() {
+                Some("zip") => is_valid_zip_file(p),
+                Some("csv") => p.metadata().map(|m| m.len() > 0).unwrap_or(false),
+                _ => false,
+            }
+        })
+        .max_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0));
+
+    let mut used_url = String::from(INEP_CENSO_ESCOLAR_2024_ZIP_URL);
+    let mut payload_hash: Option<String> = None;
+
+    if let Some(ref p) = cached_file {
+        payload_hash = Some(sha256_file(p)?);
+    } else if online
+        && let Ok(client) = build_http_client(90)
+    {
+        let dest = cache_dir.join("microdados_censo_escolar_2024.zip");
+        if let Ok((actual_url, hash)) = stream_download_to_cache(
+            &client,
+            &[INEP_CENSO_ESCOLAR_2024_ZIP_URL, INEP_CENSO_ESCOLAR_2024_HTTPS_URL],
+            &dest,
+        )
+        .await
+            && is_valid_zip_file(&dest)
+        {
+            used_url = actual_url;
+            payload_hash = Some(hash);
+            cached_file = Some(dest);
+        } else {
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+
+    let now = utc_now_iso();
+    let mut conn = open_connection(db_path)?;
+    init_schema(&conn)?;
+
+    let Some(ref data_path) = cached_file else {
+        let tx = conn.transaction()?;
+        for m in &targets.list {
+            upsert_data_provenance(
+                &tx,
+                &m.id,
+                "B",
+                "inep_censo_escolar",
+                source_label,
+                "source_unavailable",
+                None,
+                0,
+                Some(INEP_PORTAL_URL),
+                None,
+                "Modo offline sem microdados em data/raw/inep/ ou download.inep.gov.br temporariamente indisponível.",
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        return Ok(AxisBSyncReport {
+            source_code: String::from("inep_censo_escolar"),
+            source_label: String::from(source_label),
+            status: String::from("source_unavailable"),
+            source_url: String::from(INEP_PORTAL_URL),
+            cache_path: None,
+            payload_sha256: None,
+            reference_year: None,
+            uf_filter: uf_filter.map(|s| s.trim().to_uppercase()),
+            records_read: 0,
+            facilities_upserted: 0,
+            authorities_upserted: 0,
+            community_orgs_upserted: 0,
+            bairro_matches: 0,
+            municipalities_ingested: 0,
+            municipalities_omission_verified: 0,
+            municipalities_unavailable: targets.list.len(),
+            detail: format!(
+                "Microdados INEP não encontrados em {} e download indisponível.",
+                cache_dir.display()
+            ),
+        });
+    };
+
+    let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
+    let bairro_index = BairroIndex::load_for_municipalities(&conn, &mun_id_refs)?;
+    let mut auth_by_mun: HashMap<String, Option<String>> = HashMap::new();
+    for m in &targets.list {
+        auth_by_mun.insert(
+            m.id.clone(),
+            find_managing_authority_for_domain(&conn, &m.id, "educacao"),
+        );
+    }
+
+    let tx = conn.transaction()?;
+    let is_zip = data_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+
+    let stream_res = if is_zip {
+        let zf = File::open(data_path)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP INEP: {e}")))?;
+        let mut archive = zip::ZipArchive::new(zf)
+            .map_err(|e| StoreError::BadRequest(format!("ZIP INEP inválido: {e}")))?;
+        let csv_idx = (0..archive.len())
+            .filter_map(|i| {
+                let entry = archive.by_index(i).ok()?;
+                let name_low = entry.name().to_lowercase();
+                if !name_low.ends_with(".csv") {
+                    return None;
+                }
+                let prio = if name_low.contains("ed_basica") { 2 } else { 1 };
+                Some((i, prio, entry.size()))
+            })
+            .max_by_key(|&(_, prio, sz)| (prio, sz))
+            .map(|(i, _, _)| i)
+            .ok_or_else(|| StoreError::BadRequest(String::from("Nenhum CSV encontrado no ZIP do INEP.")))?;
+        let entry = archive
+            .by_index(csv_idx)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir CSV no ZIP INEP: {e}")))?;
+        ingest_inep_csv_stream(
+            entry,
+            &tx,
+            &targets,
+            &bairro_index,
+            &auth_by_mun,
+            &used_url,
+            &now,
+        )?
+    } else {
+        let f = File::open(data_path)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir CSV INEP: {e}")))?;
+        ingest_inep_csv_stream(
+            f,
+            &tx,
+            &targets,
+            &bairro_index,
+            &auth_by_mun,
+            &used_url,
+            &now,
+        )?
+    };
+    let records_read = stream_res.rows_read;
+    let facilities_upserted = stream_res.upserted;
+    let bairro_matches = stream_res.bairro_matches;
+    let ref_year = stream_res.ref_year;
+    let count_by_mun = stream_res.count_by_mun;
+
+    let mut muns_ingested = 0_usize;
+    let mut muns_omission = 0_usize;
+
+    for m in &targets.list {
+        let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
+        if cnt > 0 {
+            muns_ingested += 1;
+            upsert_data_provenance(
+                &tx,
+                &m.id,
+                "B",
+                "inep_censo_escolar",
+                source_label,
+                "ingested",
+                Some(ref_year),
+                cnt as i64,
+                Some(&used_url),
+                payload_hash.as_deref(),
+                &format!(
+                    "{cnt} escolas e creches públicas reais (Censo Escolar INEP {ref_year}) ingeridas em streaming."
+                ),
+                &now,
+            )?;
+        } else {
+            muns_omission += 1;
+            upsert_data_provenance(
+                &tx,
+                &m.id,
+                "B",
+                "inep_censo_escolar",
+                source_label,
+                "entity_omission_verified",
+                Some(ref_year),
+                0,
+                Some(&used_url),
+                payload_hash.as_deref(),
+                &format!(
+                    "Microdados oficiais do Censo Escolar INEP {ref_year} processados sem escolas públicas ativas registradas para este município."
+                ),
+                &now,
+            )?;
+        }
+    }
+
+    tx.commit()?;
+
+    let status = if muns_ingested > 0 {
+        "ingested"
+    } else {
+        "entity_omission_verified"
+    };
+
+    Ok(AxisBSyncReport {
+        source_code: String::from("inep_censo_escolar"),
+        source_label: String::from(source_label),
+        status: String::from(status),
+        source_url: used_url,
+        cache_path: Some(data_path.display().to_string()),
+        payload_sha256: payload_hash,
+        reference_year: Some(ref_year),
+        uf_filter: uf_filter.map(|s| s.trim().to_uppercase()),
+        records_read,
+        facilities_upserted,
+        authorities_upserted: 0,
+        community_orgs_upserted: 0,
+        bairro_matches,
+        municipalities_ingested: muns_ingested,
+        municipalities_omission_verified: muns_omission,
+        municipalities_unavailable: 0,
+        detail: format!(
+            "{facilities_upserted} escolas/creches públicas reais do INEP {ref_year} sincronizadas em {muns_ingested} municípios ({bairro_matches} vinculadas a bairros oficiais IBGE)."
+        ),
+    })
+}
+
+
+
+/// Importa arquivo CSV oficial do INEP Censo Escolar (`microdados_ed_basica_*.csv`) — escolas/creches públicas reais.
+pub fn import_inep_schools_csv(db_path: &Path, csv_path: &Path) -> StoreResult<BatchImportReport> {
+    let raw = std::fs::read(csv_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV INEP {}: {e}", csv_path.display())))?;
+    let file_hash = sha256_hex(&raw);
+    let text = decode_latin1_or_utf8(&raw);
+    let mut lines = text.lines();
+    let header_line = lines.next().unwrap_or("");
+    let headers: HashMap<String, usize> = parse_csv_line_semicolon(header_line)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (h.trim().trim_start_matches('\u{feff}').to_uppercase(), i))
+        .collect();
+
+    let col = |name: &str| -> StoreResult<usize> {
+        headers
+            .get(name)
+            .copied()
+            .ok_or_else(|| StoreError::BadRequest(format!("Coluna INEP ausente: {name}")))
+    };
+    let i_cod = col("CO_ENTIDADE")?;
+    let i_nome = col("NO_ENTIDADE")?;
+    let i_mun = col("CO_MUNICIPIO")?;
+    let i_dep = col("TP_DEPENDENCIA")?; // 1=Federal, 2=Estadual, 3=Municipal, 4=Privada
+    let i_sit = headers.get("TP_SITUACAO_FUNCIONAMENTO").copied();
+    let i_end = headers.get("DS_ENDERECO").copied();
+    let i_bai = headers.get("NO_BAIRRO").copied();
+    let i_creche = headers.get("IN_COMUM_CRECHE").copied();
+
+    let mut conn = open_connection(db_path)?;
+    init_schema(&conn)?;
+    let mut mun_by_ibge: HashMap<String, (String, String)> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT ibge_code, id, parent_id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+        )?;
+        for r in s
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            })?
+            .flatten()
+        {
+            mun_by_ibge.insert(r.0, (r.1, r.2));
+        }
+    }
+
+    let now = utc_now_iso();
+    let tx = conn.transaction()?;
+    let mut rows_read = 0_usize;
+    let mut rows_imported = 0_usize;
+    let mut touched: HashSet<String> = HashSet::new();
+
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows_read += 1;
+        let fields = parse_csv_line_semicolon(line);
+        if let Some(is) = i_sit
+            && fields.get(is).map(String::as_str).unwrap_or("1").trim() != "1"
+        {
+            continue; // apenas escolas em atividade
+        }
+        let dep = fields.get(i_dep).map(String::as_str).unwrap_or("").trim();
+        let sphere = match dep {
+            "1" => "federal",
+            "2" => "state",
+            "3" => "municipal",
+            _ => continue, // pula escolas privadas
+        };
+        let co_mun = fields.get(i_mun).map(String::as_str).unwrap_or("").trim();
+        let Some((mun_tid, _state_tid)) = mun_by_ibge.get(co_mun) else {
+            continue;
+        };
+        let co_ent = fields.get(i_cod).map(String::as_str).unwrap_or("").trim();
+        let nome = fields.get(i_nome).map(String::as_str).unwrap_or("").trim();
+        if co_ent.is_empty() || nome.is_empty() {
+            continue;
+        }
+        let ftype = if i_creche.and_then(|i| fields.get(i)).map(String::as_str) == Some("1")
+            && normalize_pt_ascii(nome).contains("creche")
+        {
+            "daycare"
+        } else {
+            "school"
+        };
+        let addr = match (
+            i_end.and_then(|i| fields.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
+            i_bai.and_then(|i| fields.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
+        ) {
+            (Some(e), Some(b)) => format!("{e} — {b}"),
+            (Some(e), None) => e.to_owned(),
+            (None, Some(b)) => b.to_owned(),
+            (None, None) => String::from("Censo Escolar INEP"),
+        };
+        let fid = format!("fac-inep-{co_ent}");
+        tx.execute(
+            "INSERT INTO public_facilities (
+                id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                managing_authority_id, name, address, lat, lon, source_name, external_id,
+                metadata_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'educacao', NULL, ?5, ?6, NULL, NULL,
+                       'INEP/MEC — Censo Escolar (Oficial)', ?7, '{}', ?8)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, updated_at = excluded.updated_at",
+            params![fid, mun_tid, ftype, sphere, nome, addr, co_ent, now],
+        )?;
+        rows_imported += 1;
+        touched.insert(mun_tid.clone());
+    }
+
+    for tid in &touched {
+        upsert_data_provenance(
+            &tx,
+            tid,
+            "B",
+            "inep_censo_escolar",
+            "INEP/MEC — Censo Escolar (Escolas e Creches Públicas)",
+            "ingested",
+            Some(2024),
+            rows_imported as i64,
+            Some("https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/censo-escolar"),
+            Some(&file_hash),
+            "Escolas e creches públicas reais importadas do Censo Escolar INEP.",
+            &now,
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(BatchImportReport {
+        source_code: String::from("inep_censo_escolar"),
+        rows_read,
+        rows_imported,
+        territories_touched: touched.len(),
+        file_sha256: file_hash,
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+    use crate::connectors::test_helpers::setup_axis_b_test_db;
+
+    #[tokio::test]
+    async fn sync_inep_schools_streams_zip_and_matches_official_bairros() {
+        let (base, db) = setup_axis_b_test_db("inep");
+        let raw_dir = base.join("raw");
+        let inep_dir = raw_dir.join("inep");
+        std::fs::create_dir_all(&inep_dir).expect("mkdir inep");
+
+        let zip_path = inep_dir.join("microdados_censo_escolar_2024.zip");
+        {
+            let f = File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("dados/microdados_ed_basica_2024.csv", opts)
+                .expect("start entry");
+            zw.write_all(
+                b"NU_ANO_CENSO;SG_UF;CO_MUNICIPIO;CO_ENTIDADE;NO_ENTIDADE;TP_DEPENDENCIA;TP_SITUACAO_FUNCIONAMENTO;DS_ENDERECO;NU_ENDERECO;NO_BAIRRO;CO_CEP;NU_DDD;NU_TELEFONE;TP_LOCALIZACAO;IN_INF_CRE;QT_MAT_BAS\n\
+                  2024;PE;2611606;26199101;CMEI CRECHE MUNICIPAL BOA VISTA;3;1;RUA DO HOSPICIO;200;BOA VISTA;50060080;81;33551000;1;1;140\n\
+                  2024;SP;3509502;35199202;EE PROF CAMBUI;2;1;AV JULIO DE MESQUITA;50;CAMBUI;13025060;19;32510000;1;0;620\n\
+                  2024;PE;2611606;26199303;COLEGIO PRIVADO IGNORADO;4;1;AV BOA VIAGEM;10;BOA VIAGEM;51011000;81;33260000;1;0;800\n\
+                  2024;PE;2611606;26199404;ESCOLA PARALISADA;3;2;RUA X;1;CENTRO;50000000;81;00000000;1;0;0\n",
+            )
+            .expect("write csv");
+            zw.finish().expect("finish zip");
+        }
+
+        let rep = sync_inep_schools(&db, &raw_dir, None, false)
+            .await
+            .expect("sync inep");
+        assert_eq!(rep.status, "ingested");
+        assert_eq!(rep.records_read, 4);
+        assert_eq!(rep.facilities_upserted, 2);
+        assert_eq!(rep.bairro_matches, 2);
+        assert_eq!(rep.reference_year, Some(2024));
+
+        let conn = open_connection(&db).expect("open");
+        let (ft1, tid1): (String, String) = conn
+            .query_row(
+                "SELECT facility_type, territory_id FROM public_facilities WHERE id = 'fac-inep-26199101'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("cmei");
+        assert_eq!(ft1, "daycare");
+        assert_eq!(tid1, "br-pe-recife-boa-vista");
+
+        let (ft2, sph2, tid2): (String, String, String) = conn
+            .query_row(
+                "SELECT facility_type, managing_sphere, territory_id FROM public_facilities WHERE id = 'fac-inep-35199202'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("ee campinas");
+        assert_eq!(ft2, "school");
+        assert_eq!(sph2, "state");
+        assert_eq!(tid2, "br-sp-campinas-ibgeb-3509502001");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+}

@@ -1,0 +1,30 @@
+# Build artifacts and VCS
+target/
+.git/
+.gitignore
+.github/
+**/*.rs.bk
+*.log
+
+# Local databases, WAL files, raw dumps, and runtime anchors
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.sqlite
+data/*.sqlite3
+data/merkle_anchors.jsonl
+data/raw/
+data/processed/
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+
+# Documentation, Kubernetes manifests, and local leftovers
+docs/
+deploy/helm/
+deploy/k3s/
+__pycache__/
+.venv/
+*.pyc

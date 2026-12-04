@@ -1,0 +1,83 @@
+name: Capiba CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: capiba-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Rust, WASM, PWA & Helm Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32 + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js (PWA syntax check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Helm (Umbrella chart lint & template check)
+        uses: azure/setup-helm@v4
+        with:
+          version: "v3.16.4"
+
+      - name: Check capiba-core for wasm32-unknown-unknown (#![no_std])
+        run: cargo check -p capiba-core --target wasm32-unknown-unknown
+
+      - name: Run Clippy across workspace (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Validate PWA JavaScript syntax
+        run: |
+          for f in web/app.js web/sw.js web/offline-queue.js web/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Validate deploy and k3s shell scripts
+        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh
+
+      - name: Lint and template Kubernetes Umbrella Helm chart
+        run: |
+          helm dependency build deploy/helm/capiba
+          helm lint deploy/helm/capiba
+          helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
+
+          python3 - <<'EOF'
+          import subprocess, yaml
+
+          for args in [
+              ["helm", "template", "capiba", "deploy/helm/capiba"],
+              ["helm", "template", "capiba", "deploy/helm/capiba", "-f", "deploy/helm/capiba/values-k3s.yaml"],
+          ]:
+              rendered = subprocess.check_output(args, text=True)
+              docs = [d for d in yaml.safe_load_all(rendered) if d is not None]
+              assert len(docs) > 0, f"Nenhum manifesto renderizado para {args}"
+              print(f"OK ({len(docs)} manifestos): {' '.join(args)}")
+
+          for path in ["deploy/litestream.yml", ".github/workflows/ci.yml"]:
+              with open(path, "r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"OK: {path}")
+          EOF

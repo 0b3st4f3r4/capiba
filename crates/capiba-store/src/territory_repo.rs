@@ -1,0 +1,1013 @@
+//! Consultas de territórios, dossiê territorial, domínios LOA, equipamentos, autoridades e OSCs.
+
+use std::collections::BTreeMap;
+
+use capiba_core::cpf::normalize_pt_ascii;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::algedonia_repo::{SignalSummaryOut, list_signals};
+use crate::error::{StoreError, StoreResult};
+use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
+
+fn parse_json_obj(raw: Option<String>) -> Value {
+    raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyDomainOut {
+    pub code: String,
+    pub popular_label: String,
+    pub loa_function_code: String,
+    pub loa_subfunction_codes: String,
+    pub pilot_priority: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryOut {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub level: String,
+    pub name: String,
+    pub ibge_code: Option<String>,
+    pub geometry_ref: Option<String>,
+    pub centroid_lat: Option<f64>,
+    pub centroid_lon: Option<f64>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryIndicatorOut {
+    pub metric_key: String,
+    pub metric_value: f64,
+    pub unit: String,
+    pub reference_year: i64,
+    pub source_name: String,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicFacilityOut {
+    pub id: String,
+    pub territory_id: String,
+    pub facility_type: String,
+    pub managing_sphere: String,
+    pub policy_domain_code: Option<String>,
+    pub managing_authority_id: Option<String>,
+    pub name: String,
+    pub address: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub source_name: String,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorityUnitOut {
+    pub id: String,
+    pub parent_unit_id: Option<String>,
+    pub name: String,
+    pub branch: String,
+    pub unit_kind: String,
+    pub scope_level: String,
+    pub can_receive_direct_dispatch: bool,
+    pub escalation_target_id: Option<String>,
+    pub sla_days: i64,
+    pub official_channels: Value,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityOrgOut {
+    pub id: String,
+    pub name: String,
+    pub territory_id: String,
+    pub org_type: String,
+    pub verification_status: String,
+    pub contact_public: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryDossierOut {
+    pub territory: TerritoryOut,
+    pub children: Vec<TerritoryOut>,
+    pub indicators: Vec<TerritoryIndicatorOut>,
+    pub facilities_by_type: BTreeMap<String, i64>,
+    pub facilities: Vec<PublicFacilityOut>,
+    pub authorities: Vec<AuthorityUnitOut>,
+    pub community_orgs: Vec<CommunityOrgOut>,
+    pub signals: Vec<SignalSummaryOut>,
+}
+
+fn row_to_territory(r: &Row<'_>) -> rusqlite::Result<TerritoryOut> {
+    Ok(TerritoryOut {
+        id: r.get("id")?,
+        parent_id: r.get("parent_id")?,
+        level: r.get("level")?,
+        name: r.get("name")?,
+        ibge_code: r.get("ibge_code")?,
+        geometry_ref: r.get("geometry_ref")?,
+        centroid_lat: r.get("centroid_lat")?,
+        centroid_lon: r.get("centroid_lon")?,
+        metadata: parse_json_obj(r.get("metadata_json")?),
+    })
+}
+
+fn row_to_facility(r: &Row<'_>) -> rusqlite::Result<PublicFacilityOut> {
+    Ok(PublicFacilityOut {
+        id: r.get("id")?,
+        territory_id: r.get("territory_id")?,
+        facility_type: r.get("facility_type")?,
+        managing_sphere: r.get("managing_sphere")?,
+        policy_domain_code: r.get("policy_domain_code")?,
+        managing_authority_id: r.get("managing_authority_id")?,
+        name: r.get("name")?,
+        address: r.get("address")?,
+        lat: r.get("lat")?,
+        lon: r.get("lon")?,
+        source_name: r.get("source_name")?,
+        metadata: parse_json_obj(r.get("metadata_json")?),
+    })
+}
+
+fn row_to_authority(r: &Row<'_>) -> rusqlite::Result<AuthorityUnitOut> {
+    Ok(AuthorityUnitOut {
+        id: r.get("id")?,
+        parent_unit_id: r.get("parent_unit_id")?,
+        name: r.get("name")?,
+        branch: r.get("branch")?,
+        unit_kind: r.get("unit_kind")?,
+        scope_level: r.get("scope_level")?,
+        can_receive_direct_dispatch: r.get::<_, i64>("can_receive_direct_dispatch")? != 0,
+        escalation_target_id: r.get("escalation_target_id")?,
+        sla_days: r.get("sla_days")?,
+        official_channels: parse_json_obj(r.get("official_channels_json")?),
+        active: r.get::<_, i64>("active")? != 0,
+    })
+}
+
+fn row_to_org(r: &Row<'_>) -> rusqlite::Result<CommunityOrgOut> {
+    Ok(CommunityOrgOut {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        territory_id: r.get("territory_id")?,
+        org_type: r.get("org_type")?,
+        verification_status: r.get("verification_status")?,
+        contact_public: parse_json_obj(r.get("contact_public_json")?),
+        created_at: r.get("created_at")?,
+    })
+}
+
+pub fn list_domains(conn: &Connection) -> StoreResult<Vec<PolicyDomainOut>> {
+    let mut stmt = conn.prepare(
+        "SELECT code, popular_label, loa_function_code, loa_subfunction_codes,
+                pilot_priority, description
+         FROM policy_domains
+         ORDER BY pilot_priority DESC, loa_function_code ASC, code ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PolicyDomainOut {
+                code: r.get(0)?,
+                popular_label: r.get(1)?,
+                loa_function_code: r.get(2)?,
+                loa_subfunction_codes: r.get(3)?,
+                pilot_priority: r.get::<_, i64>(4)? != 0,
+                description: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_territories(
+    conn: &Connection,
+    level: Option<&str>,
+    parent_id: Option<&str>,
+) -> StoreResult<Vec<TerritoryOut>> {
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bind: Vec<String> = Vec::new();
+    if let Some(lvl) = level.filter(|s| !s.trim().is_empty()) {
+        clauses.push("level = ?");
+        bind.push(String::from(lvl));
+    }
+    if let Some(pid) = parent_id.filter(|s| !s.trim().is_empty()) {
+        clauses.push("parent_id = ?");
+        bind.push(String::from(pid));
+    }
+    let mut sql = String::from("SELECT * FROM territories");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY level ASC, name ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_territory)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn get_territory_dossier(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<TerritoryDossierOut> {
+    let territory: Option<TerritoryOut> = conn
+        .query_row(
+            "SELECT * FROM territories WHERE id = ?1",
+            [territory_id],
+            row_to_territory,
+        )
+        .optional()?;
+    let Some(territory) = territory else {
+        return Err(StoreError::NotFound(format!(
+            "Território inexistente: {territory_id}"
+        )));
+    };
+
+    let mut cstmt =
+        conn.prepare("SELECT * FROM territories WHERE parent_id = ?1 ORDER BY name ASC")?;
+    let children = cstmt
+        .query_map([territory_id], row_to_territory)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut istmt = conn.prepare(
+        "SELECT metric_key, metric_value, unit, reference_year, source_name, source_url
+         FROM territory_indicators
+         WHERE territory_id = ?1
+         ORDER BY metric_key ASC, reference_year DESC",
+    )?;
+    let indicators = istmt
+        .query_map([territory_id], |r| {
+            Ok(TerritoryIndicatorOut {
+                metric_key: r.get(0)?,
+                metric_value: r.get(1)?,
+                unit: r.get(2)?,
+                reference_year: r.get(3)?,
+                source_name: r.get(4)?,
+                source_url: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let descendants = get_territory_descendants(conn, territory_id)?;
+    let desc_ph = vec!["?"; descendants.len()].join(",");
+
+    let fac_sql = format!(
+        "SELECT * FROM public_facilities WHERE territory_id IN ({desc_ph})
+         ORDER BY facility_type ASC, name ASC"
+    );
+    let mut fstmt = conn.prepare(&fac_sql)?;
+    let facilities = fstmt
+        .query_map(params_from_iter(descendants.iter()), row_to_facility)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut facilities_by_type = BTreeMap::new();
+    for f in &facilities {
+        *facilities_by_type.entry(f.facility_type.clone()).or_insert(0) += 1;
+    }
+
+    let ancestry = get_territory_ancestry(conn, territory_id)?;
+    let anc_ph = vec!["?"; ancestry.len()].join(",");
+    let auth_sql = format!(
+        "SELECT DISTINCT u.*
+         FROM authority_units u
+         JOIN authority_territories at ON at.authority_unit_id = u.id
+         WHERE at.territory_id IN ({anc_ph}) AND u.active = 1
+         ORDER BY CASE u.scope_level
+             WHEN 'sub_municipal' THEN 1
+             WHEN 'municipal' THEN 2
+             WHEN 'state' THEN 3
+             ELSE 4
+         END, u.name ASC"
+    );
+    let mut astmt = conn.prepare(&auth_sql)?;
+    let authorities = astmt
+        .query_map(params_from_iter(ancestry.iter()), row_to_authority)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let org_sql = format!(
+        "SELECT * FROM community_orgs WHERE territory_id IN ({desc_ph})
+         ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC"
+    );
+    let mut ostmt = conn.prepare(&org_sql)?;
+    let community_orgs = ostmt
+        .query_map(params_from_iter(descendants.iter()), row_to_org)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let signals: Vec<SignalSummaryOut> = list_signals(conn, Some(territory_id), None, None, None, 50)?
+        .into_iter()
+        .filter(|s| s.trust_tier != "flagged_anomaly")
+        .collect();
+
+    Ok(TerritoryDossierOut {
+        territory,
+        children,
+        indicators,
+        facilities_by_type,
+        facilities,
+        authorities,
+        community_orgs,
+        signals,
+    })
+}
+
+pub fn list_facilities(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    facility_type: Option<&str>,
+    policy_domain_code: Option<&str>,
+) -> StoreResult<Vec<PublicFacilityOut>> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<String> = Vec::new();
+
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        let desc = get_territory_descendants(conn, tid)?;
+        if desc.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = vec!["?"; desc.len()].join(",");
+        clauses.push(format!("territory_id IN ({ph})"));
+        bind.extend(desc);
+    }
+    if let Some(ft) = facility_type.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("facility_type = ?"));
+        bind.push(String::from(ft));
+    }
+    if let Some(dom) = policy_domain_code.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("policy_domain_code = ?"));
+        bind.push(String::from(dom));
+    }
+
+    let mut sql = String::from("SELECT * FROM public_facilities");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY facility_type ASC, name ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_facility)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_authorities(
+    conn: &Connection,
+    branch: Option<&str>,
+    scope_level: Option<&str>,
+    unit_kind: Option<&str>,
+    territory_id: Option<&str>,
+) -> StoreResult<Vec<AuthorityUnitOut>> {
+    let mut clauses = vec![String::from("u.active = 1")];
+    let mut bind: Vec<String> = Vec::new();
+    let mut join_terr = false;
+
+    if let Some(b) = branch.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("u.branch = ?"));
+        bind.push(String::from(b));
+    }
+    if let Some(s) = scope_level.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("u.scope_level = ?"));
+        bind.push(String::from(s));
+    }
+    if let Some(k) = unit_kind.filter(|s| !s.trim().is_empty()) {
+        clauses.push(String::from("u.unit_kind = ?"));
+        bind.push(String::from(k));
+    }
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        join_terr = true;
+        let anc = get_territory_ancestry(conn, tid)?;
+        let ph = vec!["?"; anc.len()].join(",");
+        clauses.push(format!("at.territory_id IN ({ph})"));
+        bind.extend(anc);
+    }
+
+    let mut sql = String::from("SELECT DISTINCT u.* FROM authority_units u");
+    if join_terr {
+        sql.push_str(" JOIN authority_territories at ON at.authority_unit_id = u.id");
+    }
+    sql.push_str(" WHERE ");
+    sql.push_str(&clauses.join(" AND "));
+    sql.push_str(" ORDER BY u.branch ASC, u.scope_level ASC, u.name ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_authority)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_community_orgs(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    verified_only: bool,
+) -> StoreResult<Vec<CommunityOrgOut>> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<String> = Vec::new();
+
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        let desc = get_territory_descendants(conn, tid)?;
+        if desc.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = vec!["?"; desc.len()].join(",");
+        clauses.push(format!("territory_id IN ({ph})"));
+        bind.extend(desc);
+    }
+    if verified_only {
+        clauses.push(String::from("verification_status = 'verified'"));
+    }
+
+    let mut sql = String::from("SELECT * FROM community_orgs");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_org)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MunicipalitySummaryOut {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub uf: String,
+    pub ibge_code: Option<String>,
+    pub centroid_lat: Option<f64>,
+    pub centroid_lon: Option<f64>,
+    pub population: Option<i64>,
+    pub subregions_count: i64,
+    pub neighborhoods_count: i64,
+    pub facilities_count: i64,
+    pub signals_count: i64,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogMunicipalityOut {
+    pub ibge_code: String,
+    pub name: String,
+    pub uf: String,
+    pub state_name: String,
+    pub region_name: String,
+    pub centroid_lat: Option<f64>,
+    pub centroid_lon: Option<f64>,
+    pub population: Option<i64>,
+    pub active_territory_id: Option<String>,
+}
+
+pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<MunicipalitySummaryOut>> {
+    use std::collections::HashMap;
+
+    // 1. Apenas municípios com rede institucional municipal provisionada (~4ms)
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT
+            m.id, m.parent_id, m.name, m.ibge_code, m.centroid_lat, m.centroid_lon, m.metadata_json
+         FROM authority_territories at
+         JOIN territories m ON m.id = at.territory_id
+         WHERE m.level = 'municipality'
+         ORDER BY m.name ASC",
+    )?;
+    struct MunBaseRow {
+        id: String,
+        parent_id: Option<String>,
+        name: String,
+        ibge_code: Option<String>,
+        clat: Option<f64>,
+        clon: Option<f64>,
+        meta_raw: Option<String>,
+    }
+    let base: Vec<MunBaseRow> = stmt
+        .query_map([], |r| {
+            Ok(MunBaseRow {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                ibge_code: r.get(3)?,
+                clat: r.get(4)?,
+                clon: r.get(5)?,
+                meta_raw: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. Mapa subregião (`rpa_or_district`) -> município (~0.3ms)
+    let mut sub_to_mun: HashMap<String, String> = HashMap::new();
+    let mut sub_cnt_by_mun: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT id, parent_id FROM territories WHERE level = 'rpa_or_district' AND parent_id IS NOT NULL",
+        )?;
+        for r in s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            *sub_cnt_by_mun.entry(r.1.clone()).or_insert(0) += 1;
+            sub_to_mun.insert(r.0, r.1);
+        }
+    }
+
+    // 3. Contagem de bairros agrupados por parent_id, somando para o município (~11ms)
+    let mut nb_cnt_by_mun: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT parent_id, COUNT(*) FROM territories WHERE level = 'neighborhood' AND parent_id IS NOT NULL GROUP BY parent_id",
+        )?;
+        for r in s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            let mun = sub_to_mun.get(&r.0).cloned().unwrap_or(r.0);
+            *nb_cnt_by_mun.entry(mun).or_insert(0) += r.1;
+        }
+    }
+
+    // 4. Equipamentos públicos agrupados por (territory_id, parent_id) -> município (~10ms)
+    let mut fac_cnt_by_mun: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT t.id, t.level, t.parent_id, COUNT(*)
+             FROM public_facilities f
+             JOIN territories t ON t.id = f.territory_id
+             GROUP BY t.id, t.level, t.parent_id",
+        )?;
+        for r in s
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .flatten()
+        {
+            let mun = if r.1 == "municipality" {
+                r.0
+            } else if let Some(pid) = r.2 {
+                sub_to_mun.get(&pid).cloned().unwrap_or(pid)
+            } else {
+                r.0
+            };
+            *fac_cnt_by_mun.entry(mun).or_insert(0) += r.3;
+        }
+    }
+
+    // 5. Sinais algedônicos agrupados por território -> município (~0.1ms)
+    let mut sig_cnt_by_mun: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT t.id, t.level, t.parent_id, COUNT(*)
+             FROM algedonic_signals s
+             JOIN territories t ON t.id = s.territory_id
+             GROUP BY t.id, t.level, t.parent_id",
+        )?;
+        for r in s
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .flatten()
+        {
+            let mun = if r.1 == "municipality" {
+                r.0
+            } else if let Some(pid) = r.2 {
+                sub_to_mun.get(&pid).cloned().unwrap_or(pid)
+            } else {
+                r.0
+            };
+            *sig_cnt_by_mun.entry(mun).or_insert(0) += r.3;
+        }
+    }
+
+    // 6. População total oficial (IBGE Censo 2022) por município para ordenação decrescente (~5ms)
+    let mut pop_by_mun: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT ti.territory_id, CAST(ROUND(ti.metric_value) AS INTEGER)
+             FROM territory_indicators ti
+             JOIN territories t ON t.id = ti.territory_id
+             WHERE t.level = 'municipality' AND ti.metric_key = 'populacao_total'
+             ORDER BY ti.reference_year ASC, ti.updated_at ASC",
+        )?;
+        for r in s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            pop_by_mun.insert(r.0, r.1);
+        }
+    }
+
+    let mut out = Vec::with_capacity(base.len());
+    for MunBaseRow {
+        id,
+        parent_id,
+        name,
+        ibge_code,
+        clat,
+        clon,
+        meta_raw,
+    } in base
+    {
+        let meta = parse_json_obj(meta_raw);
+        let uf = meta
+            .get("uf")
+            .and_then(Value::as_str)
+            .map(str::to_uppercase)
+            .or_else(|| {
+                parent_id
+                    .as_deref()
+                    .and_then(|p| p.strip_prefix("br-"))
+                    .map(str::to_uppercase)
+            })
+            .unwrap_or_else(|| String::from("BR"));
+
+        let sub_cnt = sub_cnt_by_mun.get(&id).copied().unwrap_or(0);
+        let nb_cnt = nb_cnt_by_mun.get(&id).copied().unwrap_or(0);
+        let facilities_count = fac_cnt_by_mun.get(&id).copied().unwrap_or(0);
+        let signals_count = sig_cnt_by_mun.get(&id).copied().unwrap_or(0);
+        let population = pop_by_mun.get(&id).copied();
+
+        out.push(MunicipalitySummaryOut {
+            id,
+            parent_id,
+            name,
+            uf,
+            ibge_code,
+            centroid_lat: clat,
+            centroid_lon: clon,
+            population,
+            subregions_count: sub_cnt,
+            neighborhoods_count: nb_cnt,
+            facilities_count,
+            signals_count,
+            metadata: meta,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.population
+            .cmp(&a.population)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(out)
+}
+
+pub fn list_territories_in_subtree(
+    conn: &Connection,
+    root_territory_id: &str,
+    level: Option<&str>,
+) -> StoreResult<Vec<TerritoryOut>> {
+    let desc = get_territory_descendants(conn, root_territory_id)?;
+    if desc.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = vec!["?"; desc.len()].join(",");
+    let mut bind: Vec<String> = desc;
+    let mut sql = format!("SELECT * FROM territories WHERE id IN ({ph})");
+    if let Some(lvl) = level.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND level = ?");
+        bind.push(String::from(lvl));
+    }
+    sql.push_str(" ORDER BY level ASC, name ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), row_to_territory)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn count_municipalities_catalog(conn: &Connection) -> StoreResult<i64> {
+    let cnt: i64 =
+        conn.query_row("SELECT COUNT(*) FROM municipalities_catalog", [], |r| r.get(0))?;
+    Ok(cnt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_catalog_entry(
+    conn: &Connection,
+    ibge_code: &str,
+    name: &str,
+    uf: &str,
+    state_name: &str,
+    region_name: &str,
+    centroid_lat: Option<f64>,
+    centroid_lon: Option<f64>,
+    updated_at: &str,
+) -> StoreResult<()> {
+    let norm = normalize_pt_ascii(name);
+    conn.execute(
+        "INSERT INTO municipalities_catalog (
+            ibge_code, name, uf, state_name, region_name, normalized_name,
+            centroid_lat, centroid_lon, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(ibge_code) DO UPDATE SET
+            name = excluded.name,
+            uf = excluded.uf,
+            state_name = excluded.state_name,
+            region_name = excluded.region_name,
+            normalized_name = excluded.normalized_name,
+            centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
+            centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
+            updated_at = excluded.updated_at",
+        params![
+            ibge_code,
+            name,
+            uf.to_uppercase(),
+            state_name,
+            region_name,
+            norm,
+            centroid_lat,
+            centroid_lon,
+            updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn search_municipalities_catalog(
+    conn: &Connection,
+    query: Option<&str>,
+    uf: Option<&str>,
+    limit: usize,
+) -> StoreResult<Vec<CatalogMunicipalityOut>> {
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(u) = uf.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push("c.uf = ?");
+        bind.push(rusqlite::types::Value::Text(u.to_uppercase()));
+    }
+    let norm_q = query
+        .map(normalize_pt_ascii)
+        .filter(|s| !s.is_empty());
+    if let Some(ref q) = norm_q {
+        clauses.push("(c.normalized_name LIKE ? OR c.ibge_code = ?)");
+        bind.push(rusqlite::types::Value::Text(format!("%{q}%")));
+        bind.push(rusqlite::types::Value::Text(q.clone()));
+    }
+
+    let mut sql = String::from(
+        "SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
+                c.centroid_lat, c.centroid_lon,
+                CASE
+                  WHEN t.id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id)
+                  THEN t.id
+                END AS active_tid,
+                (SELECT CAST(ROUND(ti.metric_value) AS INTEGER)
+                 FROM territory_indicators ti
+                 WHERE ti.territory_id = t.id
+                   AND ti.metric_key = 'populacao_total'
+                 ORDER BY ti.reference_year DESC, ti.updated_at DESC
+                 LIMIT 1) AS population
+         FROM municipalities_catalog c
+         LEFT JOIN territories t
+           ON t.id = (
+             SELECT t2.id FROM territories t2
+             WHERE t2.ibge_code = c.ibge_code AND t2.level = 'municipality'
+             LIMIT 1
+           )",
+    );
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    if let Some(ref q) = norm_q {
+        sql.push_str(
+            " ORDER BY CASE WHEN c.normalized_name = ? THEN 0 WHEN c.normalized_name LIKE ? THEN 1 ELSE 2 END,
+              COALESCE(population, -1) DESC,
+              c.name ASC LIMIT ?",
+        );
+        bind.push(rusqlite::types::Value::Text(q.clone()));
+        bind.push(rusqlite::types::Value::Text(format!("{q}%")));
+    } else {
+        sql.push_str(
+            " ORDER BY COALESCE(population, -1) DESC, c.name ASC LIMIT ?",
+        );
+    }
+    bind.push(rusqlite::types::Value::Integer(limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok(CatalogMunicipalityOut {
+                ibge_code: r.get(0)?,
+                name: r.get(1)?,
+                uf: r.get(2)?,
+                state_name: r.get(3)?,
+                region_name: r.get(4)?,
+                centroid_lat: r.get(5)?,
+                centroid_lon: r.get(6)?,
+                active_territory_id: r.get(7)?,
+                population: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataProvenanceEntryOut {
+    pub territory_id: String,
+    pub axis_code: String,
+    pub source_code: String,
+    pub source_label: String,
+    pub status: String,
+    pub reference_year: Option<i64>,
+    pub records_count: i64,
+    pub source_url: Option<String>,
+    pub payload_sha256: Option<String>,
+    pub detail: String,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxisProvenanceSummary {
+    pub axis_code: String,
+    pub axis_label: String,
+    pub ingested: usize,
+    pub entity_omissions_verified: usize,
+    pub pending_connectors: usize,
+    pub unavailable: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryProvenanceReportOut {
+    pub territory_id: String,
+    pub territory_name: String,
+    pub zero_synthetic_policy: bool,
+    pub total_sources: usize,
+    pub ingested_sources: usize,
+    pub entity_omissions_verified: usize,
+    pub pending_connectors: usize,
+    pub unavailable_sources: usize,
+    pub axes_summary: Vec<AxisProvenanceSummary>,
+    pub sources: Vec<DataProvenanceEntryOut>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_data_provenance(
+    conn: &Connection,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    status: &str,
+    reference_year: Option<i64>,
+    records_count: i64,
+    source_url: Option<&str>,
+    payload_sha256: Option<&str>,
+    detail: &str,
+    checked_at: &str,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO territory_data_provenance (
+            territory_id, axis_code, source_code, source_label, status,
+            reference_year, records_count, source_url, payload_sha256, detail, checked_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(territory_id, source_code) DO UPDATE SET
+            axis_code = excluded.axis_code,
+            source_label = excluded.source_label,
+            status = excluded.status,
+            reference_year = excluded.reference_year,
+            records_count = excluded.records_count,
+            source_url = excluded.source_url,
+            payload_sha256 = excluded.payload_sha256,
+            detail = excluded.detail,
+            checked_at = excluded.checked_at",
+        rusqlite::params![
+            territory_id,
+            axis_code,
+            source_code,
+            source_label,
+            status,
+            reference_year,
+            records_count.max(0),
+            source_url,
+            payload_sha256,
+            detail,
+            checked_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_territory_provenance(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<TerritoryProvenanceReportOut> {
+    let terr_name: String = conn
+        .query_row(
+            "SELECT name FROM territories WHERE id = ?1",
+            [territory_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("Território inexistente: {territory_id}")))?;
+
+    let mut stmt = conn.prepare(
+        "SELECT territory_id, axis_code, source_code, source_label, status,
+                reference_year, records_count, source_url, payload_sha256, detail, checked_at
+         FROM territory_data_provenance
+         WHERE territory_id = ?1
+         ORDER BY axis_code ASC, source_code ASC",
+    )?;
+    let sources: Vec<DataProvenanceEntryOut> = stmt
+        .query_map([territory_id], |r| {
+            Ok(DataProvenanceEntryOut {
+                territory_id: r.get(0)?,
+                axis_code: r.get(1)?,
+                source_code: r.get(2)?,
+                source_label: r.get(3)?,
+                status: r.get(4)?,
+                reference_year: r.get(5)?,
+                records_count: r.get(6)?,
+                source_url: r.get(7)?,
+                payload_sha256: r.get(8)?,
+                detail: r.get(9)?,
+                checked_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let axis_defs: &[(&str, &str)] = &[
+        ("A", "Eixo A — Dinheiro Público Real (SICONFI, PNCP, QSA, Emendas)"),
+        ("B", "Eixo B — Rede Física Real (CNES, INEP, SUAS, SIPIA, OSCs)"),
+        ("C", "Eixo C — Socioeconômico e Resultados Reais (Censo 2022, IDEB, SNIS, SIM)"),
+        ("D", "Eixo D — Representação Política Real (TSE 2022/2024 — 3 Esferas)"),
+        ("E", "Eixo E — Geometria Oficial Intrabairro (IBGE Malhas/Bairros/Setores)"),
+        ("F", "Eixo F — Canais Oficiais de Protocolo (Fala.BR/CGU, SIPIA, .gov.br)"),
+    ];
+
+    let mut axes_summary = Vec::with_capacity(axis_defs.len());
+    for &(code, label) in axis_defs {
+        let mut ingested = 0;
+        let mut omissions = 0;
+        let mut pending = 0;
+        let mut unavailable = 0;
+        for s in sources.iter().filter(|x| x.axis_code == code) {
+            match s.status.as_str() {
+                "ingested" => ingested += 1,
+                "entity_omission_verified" => omissions += 1,
+                "connector_pending" => pending += 1,
+                "source_unavailable" => unavailable += 1,
+                _ => {}
+            }
+        }
+        axes_summary.push(AxisProvenanceSummary {
+            axis_code: String::from(code),
+            axis_label: String::from(label),
+            ingested,
+            entity_omissions_verified: omissions,
+            pending_connectors: pending,
+            unavailable,
+        });
+    }
+
+    let ingested_sources = sources.iter().filter(|s| s.status == "ingested").count();
+    let entity_omissions_verified = sources
+        .iter()
+        .filter(|s| s.status == "entity_omission_verified")
+        .count();
+    let pending_connectors = sources
+        .iter()
+        .filter(|s| s.status == "connector_pending")
+        .count();
+    let unavailable_sources = sources
+        .iter()
+        .filter(|s| s.status == "source_unavailable")
+        .count();
+
+    Ok(TerritoryProvenanceReportOut {
+        territory_id: territory_id.to_owned(),
+        territory_name: terr_name,
+        zero_synthetic_policy: true,
+        total_sources: sources.len(),
+        ingested_sources,
+        entity_omissions_verified,
+        pending_connectors,
+        unavailable_sources,
+        axes_summary,
+        sources,
+    })
+}

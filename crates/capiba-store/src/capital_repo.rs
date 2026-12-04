@@ -1,0 +1,809 @@
+//! Repositório de Rastreabilidade do Capital, Execução LOA e Auditoria Proativa Sistema 3*.
+
+use capiba_core::capital::{
+    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, evaluate_contract_audit,
+};
+use capiba_core::privacy::sanitize_signal_text;
+use capiba_core::reputation::SCALE;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::error::{StoreError, StoreResult};
+use crate::ledger_repo::{LedgerEntryOut, append_event, utc_now_iso};
+
+const CORROBORATED_TIERS: &[&str] = &[
+    "corroborated",
+    "alert_ready",
+    "dispatched",
+    "response_under_review",
+    "escalated",
+];
+
+fn ppm_to_pct(ppm: i64) -> f64 {
+    ((ppm as f64) / 10_000.0 * 10.0).round() / 10.0
+}
+
+fn cents_to_brl(cents: i64) -> f64 {
+    ((cents as f64) / 100.0 * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractFacilityRef {
+    pub id: String,
+    pub name: String,
+    pub facility_type: String,
+    pub territory_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractAuditOut {
+    pub id: String,
+    pub contract_number: String,
+    pub contractor_id: String,
+    pub contractor_name: String,
+    pub contractor_cnpj: String,
+    pub authority_unit_id: String,
+    pub authority_name: String,
+    pub territory_id: String,
+    pub policy_domain_code: String,
+    pub object_summary: String,
+    pub initial_value_cents: i64,
+    pub amendments_value_cents: i64,
+    pub total_value_cents: i64,
+    pub paid_value_cents: i64,
+    pub total_value_brl: f64,
+    pub paid_value_brl: f64,
+    pub paid_ratio_ppm: i64,
+    pub paid_pct: f64,
+    pub amendment_ratio_ppm: i64,
+    pub amendment_pct: f64,
+    pub facilities: Vec<ContractFacilityRef>,
+    pub total_signals: i64,
+    pub corroborated_signals: i64,
+    pub affected_facilities: i64,
+    pub field_audits_count: i64,
+    pub field_audit_irregularities: i64,
+    pub capital_divergence_alert: bool,
+    pub divergence_reasons: Vec<String>,
+    pub observability_status: String,
+    pub observability_label: String,
+    pub start_date: String,
+    pub end_date: Option<String>,
+    pub status: String,
+    pub source_name: String,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoaExecutionOut {
+    pub id: i64,
+    pub territory_id: String,
+    pub territory_name: String,
+    pub authority_unit_id: Option<String>,
+    pub policy_domain_code: String,
+    pub domain_label: String,
+    pub fiscal_year: i64,
+    pub loa_function_code: String,
+    pub authorized_cents: i64,
+    pub committed_cents: i64,
+    pub liquidated_cents: i64,
+    pub paid_cents: i64,
+    pub authorized_brl: f64,
+    pub paid_brl: f64,
+    pub execution_ppm: i64,
+    pub execution_pct: f64,
+    pub source_name: String,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OversightUnitRef {
+    pub id: String,
+    pub name: String,
+    pub branch: String,
+    pub unit_kind: String,
+    pub scope_level: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalCapitalContext {
+    pub linked_contracts: Vec<ContractAuditOut>,
+    pub loa_execution: Vec<LoaExecutionOut>,
+    pub financial_oversight_triggered: bool,
+    pub financial_oversight_units: Vec<OversightUnitRef>,
+}
+
+struct RawContractRow {
+    id: String,
+    contract_number: String,
+    contractor_id: String,
+    contractor_name: String,
+    contractor_cnpj: String,
+    authority_unit_id: String,
+    authority_name: String,
+    territory_id: String,
+    policy_domain_code: String,
+    object_summary: String,
+    initial_value_cents: i64,
+    amendments_value_cents: i64,
+    paid_value_cents: i64,
+    start_date: String,
+    end_date: Option<String>,
+    status: String,
+    source_name: String,
+    source_url: Option<String>,
+}
+
+fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
+    Ok(RawContractRow {
+        id: r.get("id")?,
+        contract_number: r.get("contract_number")?,
+        contractor_id: r.get("contractor_id")?,
+        contractor_name: r.get("contractor_name")?,
+        contractor_cnpj: r.get("contractor_cnpj")?,
+        authority_unit_id: r.get("authority_unit_id")?,
+        authority_name: r.get("authority_name")?,
+        territory_id: r.get("territory_id")?,
+        policy_domain_code: r.get("policy_domain_code")?,
+        object_summary: r.get("object_summary")?,
+        initial_value_cents: r.get("initial_value_cents")?,
+        amendments_value_cents: r.get("amendments_value_cents")?,
+        paid_value_cents: r.get("paid_value_cents")?,
+        start_date: r.get("start_date")?,
+        end_date: r.get("end_date")?,
+        status: r.get("status")?,
+        source_name: r.get("source_name")?,
+        source_url: r.get("source_url")?,
+    })
+}
+
+fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
+    let mut fac_stmt = conn.prepare(
+        "SELECT f.id, f.name, f.facility_type, f.territory_id
+         FROM contract_facilities cf
+         JOIN public_facilities f ON f.id = cf.facility_id
+         WHERE cf.contract_id = ?1",
+    )?;
+    let facilities: Vec<ContractFacilityRef> = fac_stmt
+        .query_map([&raw.id], |r| {
+            Ok(ContractFacilityRef {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                facility_type: r.get(2)?,
+                territory_id: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut total_signals = 0_i64;
+    let mut corroborated_signals = 0_i64;
+    let mut affected_facilities = 0_i64;
+
+    if !facilities.is_empty() {
+        let f_ph = vec!["?"; facilities.len()].join(",");
+        let c_ph = vec!["?"; CORROBORATED_TIERS.len()].join(",");
+        let sql = format!(
+            "SELECT
+                COUNT(*) AS total_cnt,
+                COALESCE(SUM(CASE WHEN trust_tier IN ({c_ph}) THEN 1 ELSE 0 END), 0) AS corr_cnt,
+                COUNT(DISTINCT CASE WHEN trust_tier IN ({c_ph}) THEN facility_id END) AS aff_fac_cnt
+             FROM algedonic_signals
+             WHERE facility_id IN ({f_ph})"
+        );
+        let mut bind: Vec<String> = Vec::with_capacity(CORROBORATED_TIERS.len() * 2 + facilities.len());
+        for &t in CORROBORATED_TIERS {
+            bind.push(String::from(t));
+        }
+        for &t in CORROBORATED_TIERS {
+            bind.push(String::from(t));
+        }
+        for f in &facilities {
+            bind.push(f.id.clone());
+        }
+        let stats: (i64, i64, i64) =
+            conn.query_row(&sql, params_from_iter(bind.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        total_signals = stats.0;
+        corroborated_signals = stats.1;
+        affected_facilities = stats.2;
+    }
+
+    let (audits_total, audits_irreg): (i64, i64) = conn.query_row(
+        "SELECT
+            COUNT(*) AS total_audits,
+            COALESCE(SUM(CASE WHEN finding_status IN ('irregularity_found', 'access_denied') THEN 1 ELSE 0 END), 0) AS irreg_cnt
+         FROM field_audits_s3star
+         WHERE contract_id = ?1",
+        [&raw.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let res = evaluate_contract_audit(ContractAuditInput {
+        initial_value_cents: raw.initial_value_cents,
+        amendments_value_cents: raw.amendments_value_cents,
+        paid_value_cents: raw.paid_value_cents,
+        total_signals,
+        corroborated_signals,
+        affected_facilities,
+        field_audits_count: audits_total,
+        field_audit_irregularities: audits_irreg,
+    });
+
+    Ok(ContractAuditOut {
+        id: raw.id,
+        contract_number: raw.contract_number,
+        contractor_id: raw.contractor_id,
+        contractor_name: raw.contractor_name,
+        contractor_cnpj: raw.contractor_cnpj,
+        authority_unit_id: raw.authority_unit_id,
+        authority_name: raw.authority_name,
+        territory_id: raw.territory_id,
+        policy_domain_code: raw.policy_domain_code,
+        object_summary: raw.object_summary,
+        initial_value_cents: raw.initial_value_cents,
+        amendments_value_cents: raw.amendments_value_cents,
+        total_value_cents: res.total_value_cents,
+        paid_value_cents: raw.paid_value_cents,
+        total_value_brl: cents_to_brl(res.total_value_cents),
+        paid_value_brl: cents_to_brl(raw.paid_value_cents),
+        paid_ratio_ppm: res.paid_ratio_ppm,
+        paid_pct: ppm_to_pct(res.paid_ratio_ppm),
+        amendment_ratio_ppm: res.amendment_ratio_ppm,
+        amendment_pct: ppm_to_pct(res.amendment_ratio_ppm),
+        facilities,
+        total_signals,
+        corroborated_signals,
+        affected_facilities,
+        field_audits_count: audits_total,
+        field_audit_irregularities: audits_irreg,
+        capital_divergence_alert: res.capital_divergence_alert,
+        divergence_reasons: res.divergence_reasons,
+        observability_status: String::from(res.observability_status.as_code()),
+        observability_label: String::from(res.observability_status.label_pt()),
+        start_date: raw.start_date,
+        end_date: raw.end_date,
+        status: raw.status,
+        source_name: raw.source_name,
+        source_url: raw.source_url,
+    })
+}
+
+pub fn list_contracts_with_audit(
+    conn: &Connection,
+    contractor_id: Option<&str>,
+    authority_unit_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    divergence_only: bool,
+) -> StoreResult<Vec<ContractAuditOut>> {
+    list_contracts_with_audit_scoped(
+        conn,
+        contractor_id,
+        authority_unit_id,
+        policy_domain_code,
+        None,
+        divergence_only,
+    )
+}
+
+pub fn list_contracts_with_audit_scoped(
+    conn: &Connection,
+    contractor_id: Option<&str>,
+    authority_unit_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    territory_id: Option<&str>,
+    divergence_only: bool,
+) -> StoreResult<Vec<ContractAuditOut>> {
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bind: Vec<String> = Vec::new();
+    if let Some(cid) = contractor_id {
+        clauses.push("pc.contractor_id = ?");
+        bind.push(String::from(cid));
+    }
+    if let Some(aid) = authority_unit_id {
+        clauses.push("pc.authority_unit_id = ?");
+        bind.push(String::from(aid));
+    }
+    if let Some(dom) = policy_domain_code {
+        clauses.push("pc.policy_domain_code = ?");
+        bind.push(String::from(dom));
+    }
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        clauses.push(
+            "(pc.territory_id = ? OR pc.territory_id IN (SELECT parent_id FROM territories WHERE id = ?))",
+        );
+        bind.push(String::from(tid));
+        bind.push(String::from(tid));
+    }
+
+    let mut sql = String::from(
+        "SELECT pc.*, c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name
+         FROM public_contracts pc
+         JOIN contractors c ON c.id = pc.contractor_id
+         JOIN authority_units au ON au.id = pc.authority_unit_id",
+    );
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY (pc.initial_value_cents + pc.amendments_value_cents) DESC, pc.id ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw_rows: Vec<RawContractRow> = stmt
+        .query_map(params_from_iter(bind.iter()), parse_raw_contract_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for raw in raw_rows {
+        let ev = evaluate_raw_contract(conn, raw)?;
+        if !divergence_only || ev.capital_divergence_alert {
+            out.push(ev);
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_silent_high_value_audit_queue(
+    conn: &Connection,
+    min_value_cents: Option<i64>,
+    limit: usize,
+) -> StoreResult<Vec<ContractAuditOut>> {
+    get_silent_high_value_audit_queue_scoped(conn, min_value_cents, None, limit)
+}
+
+pub fn get_silent_high_value_audit_queue_scoped(
+    conn: &Connection,
+    min_value_cents: Option<i64>,
+    territory_id: Option<&str>,
+    limit: usize,
+) -> StoreResult<Vec<ContractAuditOut>> {
+    let threshold = min_value_cents.unwrap_or(HIGH_VALUE_SILENCE_CENTS);
+    let mut silent: Vec<ContractAuditOut> =
+        list_contracts_with_audit_scoped(conn, None, None, None, territory_id, false)?
+            .into_iter()
+            .filter(|c| {
+                c.total_value_cents >= threshold
+                    && c.total_signals == 0
+                    && c.field_audits_count == 0
+            })
+            .collect();
+    silent.sort_by(|a, b| {
+        b.paid_value_cents
+            .cmp(&a.paid_value_cents)
+            .then_with(|| b.total_value_cents.cmp(&a.total_value_cents))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    silent.truncate(limit);
+    Ok(silent)
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordFieldAuditInput {
+    pub community_org_id: String,
+    pub territory_id: String,
+    pub finding_status: String,
+    pub summary: String,
+    pub contract_id: Option<String>,
+    pub facility_id: Option<String>,
+    pub evidence_hash: Option<String>,
+}
+
+pub fn record_s3star_field_audit(
+    conn: &Connection,
+    input: &RecordFieldAuditInput,
+) -> StoreResult<(String, LedgerEntryOut)> {
+    if !matches!(
+        input.finding_status.as_str(),
+        "regular_verified" | "irregularity_found" | "access_denied"
+    ) {
+        return Err(StoreError::BadRequest(String::from("finding_status inválido.")));
+    }
+    if input.contract_id.is_none() && input.facility_id.is_none() {
+        return Err(StoreError::BadRequest(String::from(
+            "Informe ao menos contract_id ou facility_id para a vistoria Sistema 3*.",
+        )));
+    }
+
+    let clean_summary = sanitize_signal_text(&input.summary)?;
+
+    let org_status: Option<String> = conn
+        .query_row(
+            "SELECT verification_status FROM community_orgs WHERE id = ?1",
+            [&input.community_org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if org_status.as_deref() != Some("verified") {
+        return Err(StoreError::BadRequest(String::from(
+            "Apenas organizações populares verificadas podem registrar vistorias Sistema 3*.",
+        )));
+    }
+
+    let now_str = utc_now_iso();
+    let audit_id = Uuid::new_v4().to_string();
+
+    conn.execute(
+        "INSERT INTO field_audits_s3star (
+            id, contract_id, facility_id, territory_id, community_org_id,
+            finding_status, summary, evidence_hash, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            audit_id,
+            input.contract_id,
+            input.facility_id,
+            input.territory_id,
+            input.community_org_id,
+            input.finding_status,
+            clean_summary.as_str(),
+            input.evidence_hash,
+            now_str
+        ],
+    )?;
+
+    let entity_id = input
+        .contract_id
+        .as_deref()
+        .or(input.facility_id.as_deref())
+        .unwrap_or(&audit_id);
+
+    let entry = append_event(
+        conn,
+        "s3star_field_audit_recorded",
+        entity_id,
+        &json!({
+            "audit_id": audit_id,
+            "contract_id": input.contract_id,
+            "facility_id": input.facility_id,
+            "territory_id": input.territory_id,
+            "community_org_id": input.community_org_id,
+            "finding_status": input.finding_status,
+            "evidence_hash": input.evidence_hash,
+        }),
+        Some(&now_str),
+    )?;
+
+    Ok((audit_id, entry))
+}
+
+pub fn get_loa_execution(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    fiscal_year: Option<i64>,
+) -> StoreResult<Vec<LoaExecutionOut>> {
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(tid) = territory_id {
+        clauses.push("b.territory_id = ?");
+        bind.push(rusqlite::types::Value::Text(String::from(tid)));
+    }
+    if let Some(dom) = policy_domain_code {
+        clauses.push("b.policy_domain_code = ?");
+        bind.push(rusqlite::types::Value::Text(String::from(dom)));
+    }
+    if let Some(fy) = fiscal_year {
+        clauses.push("b.fiscal_year = ?");
+        bind.push(rusqlite::types::Value::Integer(fy));
+    }
+
+    let mut sql = String::from(
+        "SELECT b.id, b.territory_id, t.name AS territory_name, b.authority_unit_id,
+                b.policy_domain_code, pd.popular_label AS domain_label,
+                b.fiscal_year, b.loa_function_code,
+                b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
+                b.source_name, b.source_url
+         FROM budget_execution_loa b
+         JOIN policy_domains pd ON pd.code = b.policy_domain_code
+         JOIN territories t ON t.id = b.territory_id",
+    );
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY b.fiscal_year DESC, b.authorized_cents DESC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            let auth_c: i64 = r.get(8)?;
+            let paid_c: i64 = r.get(11)?;
+            let exec_ppm = if auth_c > 0 {
+                paid_c.saturating_mul(SCALE) / auth_c
+            } else {
+                0
+            };
+            Ok(LoaExecutionOut {
+                id: r.get(0)?,
+                territory_id: r.get(1)?,
+                territory_name: r.get(2)?,
+                authority_unit_id: r.get(3)?,
+                policy_domain_code: r.get(4)?,
+                domain_label: r.get(5)?,
+                fiscal_year: r.get(6)?,
+                loa_function_code: r.get(7)?,
+                authorized_cents: auth_c,
+                committed_cents: r.get(9)?,
+                liquidated_cents: r.get(10)?,
+                paid_cents: paid_c,
+                authorized_brl: cents_to_brl(auth_c),
+                paid_brl: cents_to_brl(paid_c),
+                execution_ppm: exec_ppm,
+                execution_pct: ppm_to_pct(exec_ppm),
+                source_name: r.get(12)?,
+                source_url: r.get(13)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn get_signal_capital_context(
+    conn: &Connection,
+    signal_id: &str,
+) -> StoreResult<SignalCapitalContext> {
+    let sig: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT facility_id, policy_domain_code FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((facility_id, policy_domain_code)) = sig else {
+        return Ok(SignalCapitalContext {
+            linked_contracts: Vec::new(),
+            loa_execution: Vec::new(),
+            financial_oversight_triggered: false,
+            financial_oversight_units: Vec::new(),
+        });
+    };
+
+    let mut linked_contracts = Vec::new();
+    if let Some(fid) = facility_id {
+        let mut stmt = conn.prepare(
+            "SELECT pc.*, c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name
+             FROM contract_facilities cf
+             JOIN public_contracts pc ON pc.id = cf.contract_id
+             JOIN contractors c ON c.id = pc.contractor_id
+             JOIN authority_units au ON au.id = pc.authority_unit_id
+             WHERE cf.facility_id = ?1",
+        )?;
+        let raw_rows: Vec<RawContractRow> = stmt
+            .query_map([fid], parse_raw_contract_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in raw_rows {
+            linked_contracts.push(evaluate_raw_contract(conn, raw)?);
+        }
+    }
+
+    let mut loa_execution = get_loa_execution(conn, None, Some(&policy_domain_code), None)?;
+    loa_execution.truncate(3);
+
+    let divergence_triggered = linked_contracts.iter().any(|c| c.capital_divergence_alert);
+    let mut oversight_units = Vec::new();
+    if divergence_triggered {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, branch, unit_kind, scope_level
+             FROM authority_units
+             WHERE active = 1
+               AND unit_kind IN ('comptroller_or_ombudsman', 'audit_court', 'prosecutor_office')
+             ORDER BY CASE unit_kind
+                 WHEN 'comptroller_or_ombudsman' THEN 0
+                 WHEN 'audit_court' THEN 1
+                 ELSE 2
+             END, id ASC
+             LIMIT 5",
+        )?;
+        oversight_units = stmt
+            .query_map([], |r| {
+                Ok(OversightUnitRef {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    branch: r.get(2)?,
+                    unit_kind: r.get(3)?,
+                    scope_level: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
+    Ok(SignalCapitalContext {
+        linked_contracts,
+        loa_execution,
+        financial_oversight_triggered: divergence_triggered,
+        financial_oversight_units: oversight_units,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParliamentaryAmendmentOut {
+    pub id: String,
+    pub mandate_id: String,
+    pub parliamentarian_name: String,
+    pub party_acronym: Option<String>,
+    pub territory_id: String,
+    pub territory_name: String,
+    pub policy_domain_code: String,
+    pub domain_label: String,
+    pub fiscal_year: i64,
+    pub allocated_cents: i64,
+    pub paid_cents: i64,
+    pub allocated_brl: f64,
+    pub paid_brl: f64,
+    pub purpose: String,
+    pub source_name: String,
+}
+
+pub fn list_parliamentary_amendments(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    fiscal_year: Option<i64>,
+    limit: usize,
+) -> StoreResult<Vec<ParliamentaryAmendmentOut>> {
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
+        clauses.push("pa.territory_id = ?");
+        bind.push(rusqlite::types::Value::Text(String::from(tid)));
+    }
+    if let Some(dom) = policy_domain_code.filter(|s| !s.trim().is_empty()) {
+        clauses.push("pa.policy_domain_code = ?");
+        bind.push(rusqlite::types::Value::Text(String::from(dom)));
+    }
+    if let Some(yr) = fiscal_year {
+        clauses.push("pa.fiscal_year = ?");
+        bind.push(rusqlite::types::Value::Integer(yr));
+    }
+    let mut sql = String::from(
+        "SELECT pa.id, pa.mandate_id, m.holder_name, m.party_acronym,
+                pa.territory_id, t.name, pa.policy_domain_code, pd.popular_label,
+                pa.fiscal_year, pa.allocated_cents, pa.paid_cents, pa.purpose, pa.source_name
+         FROM parliamentary_amendments pa
+         JOIN mandates m ON m.id = pa.mandate_id
+         JOIN territories t ON t.id = pa.territory_id
+         JOIN policy_domains pd ON pd.code = pa.policy_domain_code",
+    );
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY pa.fiscal_year DESC, pa.allocated_cents DESC LIMIT ?");
+    bind.push(rusqlite::types::Value::Integer(limit.clamp(1, 200) as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            let alloc: i64 = r.get(9)?;
+            let paid: i64 = r.get(10)?;
+            Ok(ParliamentaryAmendmentOut {
+                id: r.get(0)?,
+                mandate_id: r.get(1)?,
+                parliamentarian_name: r.get(2)?,
+                party_acronym: r.get(3)?,
+                territory_id: r.get(4)?,
+                territory_name: r.get(5)?,
+                policy_domain_code: r.get(6)?,
+                domain_label: r.get(7)?,
+                fiscal_year: r.get(8)?,
+                allocated_cents: alloc,
+                paid_cents: paid,
+                allocated_brl: cents_to_brl(alloc),
+                paid_brl: cents_to_brl(paid),
+                purpose: r.get(11)?,
+                source_name: r.get(12)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QsaRiskAlertOut {
+    pub alert_kind: String,
+    pub severity: String,
+    pub contractor_ids: Vec<String>,
+    pub partner_name: String,
+    pub partner_doc_hash: String,
+    pub detail: String,
+}
+
+/// Motor determinístico de alertas QSA (Receita Federal):
+/// 1. `shared_partner_across_contractors`: mesma pessoa/hash figurando no QSA de 2+ contratadas.
+/// 2. `potential_mandate_homonymy_review`: coincidência nominal exata (normalizada) entre sócio
+///    no QSA e titular em `mandates` — sinalizada explicitamente para verificação documental (homonímia).
+pub fn evaluate_qsa_risk_alerts(
+    conn: &Connection,
+    territory_id: Option<&str>,
+) -> StoreResult<Vec<QsaRiskAlertOut>> {
+    use capiba_core::cpf::normalize_pt_ascii;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let sql = if territory_id.is_some() {
+        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+         FROM contractor_partners_qsa q
+         JOIN contractors c ON c.id = q.contractor_id
+         JOIN public_contracts pc ON pc.contractor_id = c.id
+         WHERE pc.territory_id = ?1"
+    } else {
+        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+         FROM contractor_partners_qsa q
+         JOIN contractors c ON c.id = q.contractor_id"
+    };
+
+    let mut stmt = conn.prepare(sql)?;
+    let rows: Vec<(String, String, String, String)> = if let Some(tid) = territory_id {
+        stmt.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut by_partner: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
+    for (cid, _cname, pname, pdoc) in &rows {
+        let norm = normalize_pt_ascii(pname);
+        if norm.len() < 4 {
+            continue;
+        }
+        let e = by_partner
+            .entry(norm)
+            .or_insert_with(|| (pname.clone(), pdoc.clone(), BTreeSet::new()));
+        e.2.insert(cid.clone());
+    }
+
+    let mut alerts = Vec::new();
+    for (pname, pdoc, cids) in by_partner.values() {
+        if cids.len() >= 2 {
+            alerts.push(QsaRiskAlertOut {
+                alert_kind: String::from("shared_partner_across_contractors"),
+                severity: String::from("high"),
+                contractor_ids: cids.iter().cloned().collect(),
+                partner_name: pname.clone(),
+                partner_doc_hash: pdoc.clone(),
+                detail: format!(
+                    "Sócio '{pname}' aparece simultaneamente no QSA de {} contratadas públicas distintas — requer verificação de concentração/conluio.",
+                    cids.len()
+                ),
+            });
+        }
+    }
+
+    // Cruzamento nominal normalizado com `mandates` nos 3 ciclos TSE (2022/2024/2026) + ativos
+    // (sempre rotulado para verificação documental de homonímia/conflito de interesse)
+    let mut mstmt = conn.prepare(
+        "SELECT id, holder_name, role_title, election_year, term_status
+         FROM mandates
+         WHERE status = 'active'
+            OR election_year IN (2022, 2024, 2026)
+            OR term_status IN ('in_office', 'elected_transition_2027')",
+    )?;
+    let mandates: Vec<(String, String, String, Option<i64>, String)> = mstmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (mid, mname, mrole, melection_year, mterm_status) in mandates {
+        let mnorm = normalize_pt_ascii(&mname);
+        if mnorm.split_whitespace().count() < 2 {
+            continue;
+        }
+        if let Some((pname, pdoc, cids)) = by_partner.get(&mnorm) {
+            let cycle_info = match melection_year {
+                Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
+                None => mterm_status.clone(),
+            };
+            alerts.push(QsaRiskAlertOut {
+                alert_kind: String::from("potential_mandate_homonymy_review"),
+                severity: String::from("medium"),
+                contractor_ids: cids.iter().cloned().collect(),
+                partner_name: pname.clone(),
+                partner_doc_hash: pdoc.clone(),
+                detail: format!(
+                    "Coincidência nominal entre sócio QSA '{pname}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente."
+                ),
+            });
+        }
+    }
+
+    Ok(alerts)
+}

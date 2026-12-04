@@ -1,0 +1,497 @@
+/* Capiba PWA — Envio de Sinal Algedônico, Preview Matriz 3D, Similares/Me-Too e Fila Offline IndexedDB */
+
+import {
+  countPendingSignals,
+  enqueueSignal,
+  syncPendingSignals
+} from "../offline-queue.js";
+import {
+  FACILITY_TYPE_LABELS,
+  SPHERE_LABELS,
+  TIER_LABELS,
+  $,
+  nav,
+  showToast,
+  state
+} from "./state.js";
+import { escapeHtml, renderTargetsByStage, tierBadgeClass } from "./format.js";
+import { apiRequest } from "./api.js";
+import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
+
+export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
+  const select = $("#signal-facility");
+  if (!select) return;
+  if (!territoryId) {
+    select.innerHTML = `<option value="">Nenhum equipamento específico</option>`;
+    return;
+  }
+  try {
+    const facilities = await apiRequest(`/api/facilities?territory_id=${encodeURIComponent(territoryId)}`);
+    select.innerHTML =
+      `<option value="">Nenhum equipamento específico</option>` +
+      facilities
+        .map(
+          (f) =>
+            `<option value="${escapeHtml(f.id)}" data-domain="${escapeHtml(f.policy_domain_code || "")}">${escapeHtml(f.name)} (${escapeHtml(FACILITY_TYPE_LABELS[f.facility_type] || f.facility_type)} · ${escapeHtml(SPHERE_LABELS[f.managing_sphere] || f.managing_sphere)})</option>`
+        )
+        .join("");
+    if (preselectFacilityId) {
+      select.value = preselectFacilityId;
+    }
+  } catch {
+    select.innerHTML = `<option value="">Nenhum equipamento específico</option>`;
+  }
+}
+
+export async function prefillSignalForm({ territoryId, facilityId = "", domainCode = "" }) {
+  const terrSelect = $("#signal-territory");
+  if (terrSelect && territoryId) {
+    terrSelect.value = territoryId;
+    await populateSignalFacilities(territoryId, facilityId);
+  }
+  if (domainCode && $("#signal-domain")) {
+    $("#signal-domain").value = domainCode;
+  }
+}
+
+export function collectSignalFormPayload() {
+  const territory_id = $("#signal-territory").value;
+  const facility_id = $("#signal-facility").value || null;
+  const policy_domain_code = $("#signal-domain").value || null;
+  const demand_nature = $("#signal-nature").value;
+  const federative_sphere = $("#signal-sphere").value || null;
+  const severityInput = document.querySelector('input[name="severity"]:checked');
+  const severity = severityInput ? Number(severityInput.value) : 3;
+  const summary = $("#signal-summary").value.trim();
+  const external_protocol_channel = $("#signal-ext-channel")?.value || null;
+  const external_protocol_code = $("#signal-ext-code")?.value.trim() || null;
+
+  return {
+    territory_id,
+    facility_id,
+    policy_domain_code,
+    demand_nature,
+    federative_sphere,
+    severity,
+    summary,
+    external_protocol_channel,
+    external_protocol_code
+  };
+}
+
+export async function handlePreviewRouting() {
+  const previewEl = $("#routing-preview-content");
+  const payload = collectSignalFormPayload();
+  if (!payload.territory_id) {
+    showToast("Selecione um território primeiro.");
+    return;
+  }
+  if (!payload.policy_domain_code && !payload.facility_id) {
+    showToast("Selecione um macrocampo LOA ou um equipamento público.");
+    return;
+  }
+
+  previewEl.innerHTML = `<p class="empty-state">Calculando Matriz 3D RACI e Top-3 TSE…</p>`;
+
+  try {
+    const res = await apiRequest("/api/signals/preview-routing", {
+      method: "POST",
+      body: {
+        territory_id: payload.territory_id,
+        facility_id: payload.facility_id,
+        policy_domain_code: payload.policy_domain_code,
+        demand_nature: payload.demand_nature,
+        federative_sphere: payload.federative_sphere
+      }
+    });
+
+    const domainObj = state.domains.find((d) => d.code === res.policy_domain_code);
+    previewEl.innerHTML = `
+      <div class="chip-list" style="margin-top:0;">
+        <span class="badge badge-primary">Macrocampo: ${escapeHtml(domainObj ? domainObj.popular_label : res.policy_domain_code)}</span>
+        ${domainObj ? `<span class="badge badge-muted">LOA ${escapeHtml(domainObj.loa_function_code)}</span>` : ""}
+        <span class="badge badge-accent">Esfera inferida: ${escapeHtml(SPHERE_LABELS[res.federative_sphere] || res.federative_sphere)}</span>
+      </div>
+      ${renderTargetsByStage(res.targets, 1)}
+    `;
+  } catch (err) {
+    previewEl.innerHTML = `<div class="error-box"><h3>Não foi possível calcular a prévia</h3><p>${escapeHtml(err.message)}</p></div>`;
+  }
+}
+
+export async function handleSubmitSignal(event) {
+  event.preventDefault();
+  const errorBox = $("#signal-privacy-error");
+  const receiptBox = $("#signal-receipt");
+  errorBox.hidden = true;
+  receiptBox.hidden = true;
+
+  const t = getSignalTerm();
+  const payload = collectSignalFormPayload();
+  if (!payload.territory_id || !payload.summary) {
+    errorBox.hidden = false;
+    errorBox.innerHTML = `<h3>Campos obrigatórios</h3><p>Selecione o território e escreva o resumo coletivo ${escapeHtml(t.do)} ${escapeHtml(t.singular)}.</p>`;
+    return;
+  }
+
+  const submitBtn = $("#btn-submit-signal");
+  submitBtn.disabled = true;
+
+  const baseBody = {
+    territory_id: payload.territory_id,
+    facility_id: payload.facility_id,
+    policy_domain_code: payload.policy_domain_code,
+    demand_nature: payload.demand_nature,
+    federative_sphere: payload.federative_sphere,
+    severity: payload.severity,
+    summary: payload.summary,
+    external_protocol_channel: payload.external_protocol_channel,
+    external_protocol_code: payload.external_protocol_code
+  };
+
+  if (navigator.onLine === false) {
+    try {
+      await enqueueSignal(baseBody);
+      receiptBox.hidden = false;
+      receiptBox.innerHTML = `
+        <h3>Sem conexão — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline (IndexedDB)</h3>
+        <p style="margin:0.25rem 0;">
+          Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF) e será enviado automaticamente ao ledger assim que a conexão voltar.
+        </p>
+      `;
+      $("#signal-summary").value = "";
+      if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+      await refreshOfflineQueueBar();
+      showToast(`Modo offline: ${t.singular} ${t.salvo} na fila local.`);
+    } catch (qErr) {
+      errorBox.hidden = false;
+      errorBox.innerHTML = `<h3>Erro ao salvar offline</h3><p>${escapeHtml(qErr.message)}</p>`;
+    } finally {
+      submitBtn.disabled = false;
+    }
+    return;
+  }
+
+  try {
+    const receipt = await apiRequest("/api/signals", {
+      method: "POST",
+      body: {
+        ...baseBody,
+        ...(state.deviceLocation
+          ? {
+              device_lat: state.deviceLocation.lat,
+              device_lon: state.deviceLocation.lon,
+              device_accuracy_m: state.deviceLocation.accuracy_m
+            }
+          : {})
+      }
+    });
+
+    receiptBox.hidden = false;
+    receiptBox.innerHTML = `
+      <h3>${escapeHtml(t.Singular)} ${escapeHtml(t.registrado)} no Ledger Criptográfico</h3>
+      <p style="margin:0.25rem 0 0.5rem;">
+        Protocolo: <strong class="mono">${escapeHtml(receipt.protocol_code)}</strong> ·
+        Camada: <span class="badge ${tierBadgeClass(receipt.trust_tier)}">${escapeHtml(TIER_LABELS[receipt.trust_tier] || receipt.trust_tier)}</span> ·
+        Score: <strong>${escapeHtml(receipt.algedonic_score)}</strong>
+      </p>
+      <p class="mono" style="margin:0 0 0.6rem;">
+        SHA-256 (seq #${escapeHtml(receipt.ledger_seq)}): ${escapeHtml(receipt.entry_hash)}
+      </p>
+      <div class="btn-row" style="margin-top:0.5rem;">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-receipt-signal">
+          Acompanhar na Curadoria &amp; Auditoria
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-receipt-hash">
+          Copiar protocolo e hash
+        </button>
+      </div>
+    `;
+
+    $("#btn-open-receipt-signal")?.addEventListener("click", () => {
+      state.selectedSignalId = receipt.signal_id;
+      nav.switchTab("curadoria");
+      nav.loadSignalDetail(receipt.signal_id);
+    });
+    $("#btn-copy-receipt-hash")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(`${receipt.protocol_code} | SHA-256: ${receipt.entry_hash}`);
+        showToast("Protocolo e hash copiados!");
+      } catch {
+        showToast("Copie manualmente o protocolo exibido.");
+      }
+    });
+
+    if (receipt.resolved_targets) {
+      $("#routing-preview-content").innerHTML = renderTargetsByStage(
+        receipt.resolved_targets,
+        receipt.current_escalation_stage
+      );
+    }
+
+    $("#signal-summary").value = "";
+    if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+    nav.refreshLedgerAudit();
+    loadSimilarSignals();
+    showToast(`${t.Singular} ${receipt.protocol_code} ${t.registrado} com sucesso.`);
+  } catch (err) {
+    errorBox.hidden = false;
+    if (err.status === 401) {
+      errorBox.innerHTML = `
+        <h3>Login com CPF único obrigatório</h3>
+        <p>${escapeHtml(err.message)}</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-open-auth-from-err">Entrar ou criar conta com CPF</button>
+        </div>
+      `;
+      $("#btn-open-auth-from-err")?.addEventListener("click", () => nav.openAuthDrawer("login"));
+    } else if (err.status === 403 && err.payload && err.payload.code === "territory_not_eligible") {
+      errorBox.innerHTML = `
+        <h3>Fora da sua região residencial</h3>
+        <p>${escapeHtml(err.payload.detail || err.message)}</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-declare-stay-from-err">Declarar viagem / estadia temporária nesta região</button>
+        </div>
+      `;
+      $("#btn-declare-stay-from-err")?.addEventListener("click", () => {
+        nav.openAuthDrawer("stay", payload.territory_id);
+      });
+    } else if (err.status === 422 && err.payload && typeof err.payload === "object") {
+      const p = err.payload;
+      const reasons = Array.isArray(p.reasons) ? p.reasons : [];
+      errorBox.innerHTML = `
+        <h3>Bloqueio de Privacidade (ECA / LGPD)</h3>
+        <p>${escapeHtml(p.detail || "O texto contém dados pessoais identificáveis ou relato individual.")}</p>
+        ${
+          reasons.length
+            ? `<ul>${reasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>`
+            : ""
+        }
+        ${p.guidance ? `<p><strong>Orientação oficial:</strong> ${escapeHtml(p.guidance)}</p>` : ""}
+        <div class="emergency-actions">
+          <a class="btn btn-danger btn-sm" href="tel:100">Ligar Disque 100 (Direitos Humanos)</a>
+          <a class="btn btn-secondary btn-sm" href="tel:190">Ligar 190 (Polícia Militar)</a>
+        </div>
+      `;
+    } else if (!err.status || err.status === 503) {
+      try {
+        await enqueueSignal(baseBody);
+        errorBox.hidden = true;
+        receiptBox.hidden = false;
+        receiptBox.innerHTML = `
+          <h3>Conexão instável — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline (IndexedDB)</h3>
+          <p style="margin:0.25rem 0;">
+            Não foi possível alcançar o servidor agora. O relato sanitizado foi salvo localmente (sem GPS bruto nem CPF) para sincronização automática.
+          </p>
+        `;
+        $("#signal-summary").value = "";
+        if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+        await refreshOfflineQueueBar();
+        showToast(`Falha de rede: ${t.singular} ${t.salvo} na fila offline.`);
+      } catch (qErr) {
+        errorBox.innerHTML = `<h3>Erro de rede ao registrar ${escapeHtml(t.singular)}</h3><p>${escapeHtml(err.message)} (${escapeHtml(qErr.message)})</p>`;
+      }
+    } else {
+      errorBox.innerHTML = `<h3>Erro ao registrar ${escapeHtml(t.singular)}</h3><p>${escapeHtml(err.message)}</p>`;
+    }
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+export async function loadSimilarSignals() {
+  const box = $("#similar-signals-box");
+  if (!box) return;
+  const territory_id = $("#signal-territory")?.value;
+  if (!territory_id) {
+    box.hidden = true;
+    return;
+  }
+  const params = new URLSearchParams({ territory_id, limit: "4" });
+  const domain = $("#signal-domain")?.value;
+  const facility = $("#signal-facility")?.value;
+  if (domain) params.set("policy_domain_code", domain);
+  if (facility) params.set("facility_id", facility);
+
+  try {
+    const list = await apiRequest(`/api/signals/similar?${params.toString()}`);
+    if (!list.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `
+      <h3>Já existem chamados abertos parecidos aqui — some força coletiva!</h3>
+      <p class="item-meta" style="margin:0 0 0.5rem;">
+        Antes de abrir um relato duplicado, clique em <strong>"Eu também passo por isso!"</strong> para aumentar o score algedônico e acelerar o acionamento das autoridades:
+      </p>
+      <ul class="item-list" style="margin-top:0;">
+        ${list
+          .map(
+            (s) => `
+          <li class="item-row">
+            <div class="item-head">
+              <strong>${escapeHtml(s.protocol_code)} · ${escapeHtml(s.facility_name || s.territory_name || "")}</strong>
+              <span class="badge badge-primary">${escapeHtml(s.adherents_count)} pessoa(s) afetada(s)</span>
+            </div>
+            <div class="item-meta">${escapeHtml(s.summary)}</div>
+            <div class="btn-row" style="margin-top:0.45rem;">
+              <button type="button" class="btn btn-primary btn-sm js-me-too" data-signal-id="${escapeHtml(s.id)}">
+                Eu também passo por isso! (+1)
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm js-inspect-similar" data-signal-id="${escapeHtml(s.id)}">
+                Ver detalhes
+              </button>
+            </div>
+          </li>
+        `
+          )
+          .join("")}
+      </ul>
+    `;
+
+    box.querySelectorAll(".js-me-too").forEach((btn) => {
+      btn.addEventListener("click", () => handleMeToo(btn.dataset.signalId));
+    });
+    box.querySelectorAll(".js-inspect-similar").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedSignalId = btn.dataset.signalId;
+        nav.switchTab("curadoria");
+        nav.loadSignalDetail(btn.dataset.signalId);
+      });
+    });
+  } catch {
+    box.hidden = true;
+  }
+}
+
+export async function handleMeToo(signalId) {
+  if (!state.authToken) {
+    showToast("Entre com seu CPF único para clicar em 'Eu também passo por isso!'.");
+    nav.openAuthDrawer("login");
+    return;
+  }
+  try {
+    const res = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/me-too`, {
+      method: "POST",
+      body: state.deviceLocation
+        ? {
+            device_lat: state.deviceLocation.lat,
+            device_lon: state.deviceLocation.lon,
+            device_accuracy_m: state.deviceLocation.accuracy_m
+          }
+        : {}
+    });
+    showToast(
+      `Adesão registrada! Novo score algedônico: ${res.algedonic_score} (${TIER_LABELS[res.trust_tier] || res.trust_tier}).`
+    );
+    await Promise.all([loadSimilarSignals(), nav.refreshLedgerAudit()]);
+  } catch (err) {
+    if (err.status === 403 && err.payload?.code === "territory_not_eligible") {
+      showToast("Fora da sua região base: declare uma estadia temporária para aderir.");
+      nav.openAuthDrawer("stay", err.payload.target_territory_id);
+    } else {
+      showToast(err.message);
+    }
+  }
+}
+
+export async function refreshOfflineQueueBar() {
+  const bar = $("#offline-queue-bar");
+  const titleEl = $("#offline-queue-title");
+  const summaryEl = $("#offline-queue-summary");
+  const syncBtn = $("#btn-sync-offline-queue");
+  if (!bar || !titleEl || !summaryEl) return;
+
+  const count = await countPendingSignals();
+  const offline = navigator.onLine === false;
+
+  if (!offline && count === 0) {
+    bar.hidden = true;
+    return;
+  }
+
+  bar.hidden = false;
+  bar.classList.toggle("is-offline", offline);
+  const t = getSignalTerm();
+  if (offline) {
+    titleEl.textContent = "Modo Offline Ativo";
+    summaryEl.textContent =
+      count > 0
+        ? `${formatSignalCount(count)} ${count === 1 ? "pendente" : "pendentes"} no IndexedDB (sem GPS/CPF) aguardando reconexão.`
+        : `${t.novos} ${t.plural} serão ${t.salvos} localmente no IndexedDB e ${t.sincronizados} quando a rede voltar.`;
+    if (syncBtn) syncBtn.hidden = true;
+  } else {
+    titleEl.textContent = "Fila Offline Local (IndexedDB)";
+    summaryEl.textContent = `${formatSignalCount(count)} aguardando envio ao ledger.`;
+    if (syncBtn) syncBtn.hidden = false;
+  }
+}
+
+export async function handleSyncOfflineQueue({ manual = false } = {}) {
+  if (navigator.onLine === false) {
+    if (manual) {
+      showToast("Sem conexão no momento. A sincronização ocorrerá automaticamente ao reconectar.");
+    }
+    return;
+  }
+  const pendingCount = await countPendingSignals();
+  if (pendingCount === 0) {
+    await refreshOfflineQueueBar();
+    return;
+  }
+
+  const btn = $("#btn-sync-offline-queue");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await syncPendingSignals((payload) =>
+      apiRequest("/api/signals", { method: "POST", body: payload })
+    );
+    await refreshOfflineQueueBar();
+    const t = getSignalTerm();
+    if (res.synced > 0) {
+      nav.refreshLedgerAudit();
+      nav.loadSignalsList();
+      showToast(`Fila offline sincronizada: ${formatSignalCount(res.synced)} ${res.synced === 1 ? t.enviado : t.enviados} ao ledger.`);
+    } else if (res.blocked > 0) {
+      showToast(`${formatSignalCount(res.blocked)} ${res.blocked === 1 ? t.bloqueado : t.bloqueados} por privacidade ECA/LGPD.`);
+    } else if (manual && res.failed > 0) {
+      showToast(
+        `Não foi possível sincronizar ${formatSignalCount(res.failed)}: ${res.errors[0] || "verifique login/rede"}`
+      );
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+export function bindSignalEvents() {
+  $("#btn-gps-signal")?.addEventListener("click", () =>
+    nav.detectDeviceLocation("#signal-territory", "#signal-gps-status")
+  );
+  $("#signal-territory")?.addEventListener("change", async (ev) => {
+    await populateSignalFacilities(ev.target.value);
+    loadSimilarSignals();
+  });
+  $("#signal-facility")?.addEventListener("change", (ev) => {
+    const opt = ev.target.selectedOptions?.[0];
+    const inferredDomain = opt?.dataset?.domain;
+    if (inferredDomain && $("#signal-domain")) {
+      $("#signal-domain").value = inferredDomain;
+    }
+    loadSimilarSignals();
+  });
+  $("#signal-domain")?.addEventListener("change", loadSimilarSignals);
+  $("#btn-preview-routing")?.addEventListener("click", handlePreviewRouting);
+  $("#signal-form")?.addEventListener("submit", handleSubmitSignal);
+  $("#btn-sync-offline-queue")?.addEventListener("click", () =>
+    handleSyncOfflineQueue({ manual: true })
+  );
+  window.addEventListener("online", () => {
+    refreshOfflineQueueBar();
+    handleSyncOfflineQueue({ manual: false });
+  });
+  window.addEventListener("offline", () => {
+    refreshOfflineQueueBar();
+  });
+}

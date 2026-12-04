@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ include "capiba.fullname" . }}-smoke-test"
+  labels:
+    {{- include "capiba.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: smoke
+      image: "{{ .Values.global.image.repository }}:{{ .Values.global.image.tag }}"
+      imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          BASE_URL="http://{{ include "capiba.apiServiceName" . }}:{{ (index .Values "capiba-api").service.port | default 80 }}"
+          echo "[helm-test] Verificando API Capiba em ${BASE_URL}..."
+
+          HEALTH="$(curl -fsS "${BASE_URL}/api/health")"
+          echo "[helm-test] /api/health -> ${HEALTH}"
+          echo "${HEALTH}" | grep -q '"status":"ok"'
+          echo "${HEALTH}" | grep -q '"ledger_valid":true'
+          echo "${HEALTH}" | grep -q 'ed25519+ml-dsa-65'
+
+          VERIFY="$(curl -fsS "${BASE_URL}/api/ledger/verify")"
+          echo "${VERIFY}" | grep -q '"valid":true'
+
+          ANCHORS="$(curl -fsS "${BASE_URL}/api/ledger/anchors")"
+          echo "${ANCHORS}" | grep -q 'ed25519+ml-dsa-65'
+
+          GOVBR="$(curl -fsS "${BASE_URL}/api/auth/govbr/config")"
+          echo "${GOVBR}" | grep -q '"sovereign_cpf_always_enabled":true'
+
+          curl -fsS "${BASE_URL}/api/states/overview" >/dev/null
+          curl -fsS "${BASE_URL}/app.js" >/dev/null
+          curl -fsS "${BASE_URL}/sw.js" | grep -q 'capiba-shell-v27'
+          curl -fsS "${BASE_URL}/offline-queue.js" >/dev/null
+          curl -fsS "${BASE_URL}/js/state.js" >/dev/null
+
+          HEADERS="$(curl -fsSI "${BASE_URL}/api/health" | tr -d '\r')"
+          echo "${HEADERS}" | grep -iq '^content-security-policy:'
+          echo "${HEADERS}" | grep -iq '^x-content-type-options: nosniff'
+          echo "${HEADERS}" | grep -iq '^x-frame-options: DENY'
+
+          echo "[helm-test] Todos os checks passaram com sucesso!"
