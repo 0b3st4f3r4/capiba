@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use capiba_api::scheduler::{checkpoint_wal_on_shutdown, spawn_background_jobs};
+use capiba_api::security::validate_startup_secrets;
 use capiba_api::{AppState, create_router};
 use capiba_store::env_file::EnvSource;
 use tracing_subscriber::EnvFilter;
@@ -70,6 +71,11 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(log_filter)
         .init();
+
+    if let Err(msg) = validate_startup_secrets(&bind_addr, &env) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
 
     let state = match AppState::from_env_source(&env) {
         Ok(s) => s,

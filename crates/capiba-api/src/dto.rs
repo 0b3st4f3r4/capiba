@@ -2,6 +2,8 @@
 
 //! DTOs de requisição, consulta (query params) e resposta da REST API Capiba.
 
+use capiba_store::auth_repo::TerritorialEligibilityPass;
+use capiba_store::capital_repo::CitizenAuditWitness;
 use capiba_store::ledger_repo::LedgerEntryOut;
 use capiba_store::routing_repo::ResolvedTarget;
 use serde::{Deserialize, Serialize};
@@ -118,6 +120,13 @@ pub struct CreateStayReq {
 }
 
 #[derive(Deserialize)]
+pub struct IssueEligibilityPassReq {
+    pub territory_id: String,
+    pub ephemeral_pubkey_hex: String,
+    pub epoch_day: Option<i64>,
+}
+
+#[derive(Deserialize)]
 pub struct ResolveLocationReq {
     pub lat: f64,
     pub lon: f64,
@@ -159,7 +168,7 @@ pub struct MunicipalitySearchQuery {
     pub uf: Option<String>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sync: bool,
 }
 
@@ -235,6 +244,9 @@ pub struct SubmitSignalReq {
     pub device_lat: Option<f64>,
     pub device_lon: Option<f64>,
     pub device_accuracy_m: Option<f64>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +275,9 @@ pub struct CorroborateReq {
     pub device_lat: Option<f64>,
     pub device_lon: Option<f64>,
     pub device_accuracy_m: Option<f64>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -271,6 +286,9 @@ pub struct MeTooReq {
     pub device_lat: Option<f64>,
     pub device_lon: Option<f64>,
     pub device_accuracy_m: Option<f64>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,26 +307,45 @@ pub struct AuthorityResponseReq {
     pub evidence_hash: Option<String>,
     #[serde(default = "default_true")]
     pub verified_by_authority: bool,
+    pub official_protocol_ref: Option<String>,
+    pub official_protocol_url: Option<String>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ContestResponseReq {
-    pub community_org_id: String,
-    pub contested_authority_id: String,
+    pub community_org_id: Option<String>,
+    pub contested_authority_id: Option<String>,
     pub summary: String,
     pub evidence_hash: Option<String>,
+    #[serde(alias = "ephemeral_pubkey_hex")]
+    pub actor_pubkey_hex: Option<String>,
+    #[serde(alias = "signature_hex")]
+    pub actor_signature_hex: Option<String>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct EscalateReq {
     pub summary: String,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ConfirmResolutionReq {
-    pub community_org_id: String,
+    pub community_org_id: Option<String>,
     pub summary: String,
     pub evidence_hash: Option<String>,
+    #[serde(alias = "ephemeral_pubkey_hex")]
+    pub actor_pubkey_hex: Option<String>,
+    #[serde(alias = "signature_hex")]
+    pub actor_signature_hex: Option<String>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -366,13 +403,28 @@ pub struct AuditQueueQuery {
 
 #[derive(Deserialize)]
 pub struct FieldAuditReq {
-    pub community_org_id: String,
+    pub community_org_id: Option<String>,
     pub territory_id: String,
     pub finding_status: String,
     pub summary: String,
     pub contract_id: Option<String>,
     pub facility_id: Option<String>,
     pub evidence_hash: Option<String>,
+    #[serde(alias = "ephemeral_pubkey_hex")]
+    pub actor_pubkey_hex: Option<String>,
+    #[serde(alias = "signature_hex")]
+    pub actor_signature_hex: Option<String>,
+    #[serde(default)]
+    pub quorum_witnesses: Vec<CitizenAuditWitness>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct EquivocationsQuery {
+    pub entity_type: Option<String>,
+    pub entity_id: Option<String>,
+    pub territory_id: Option<String>,
 }
 
 #[derive(Deserialize)]

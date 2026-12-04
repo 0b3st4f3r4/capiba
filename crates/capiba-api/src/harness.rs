@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 
+use capiba_core::algedonia::evaluate_vital_halt;
 use capiba_core::harness::{
     Bounds, Budget, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause,
     Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript, Thresholds,
@@ -16,13 +17,18 @@ use capiba_core::harness::{
 use capiba_core::privacy::OFFICIAL_REDIRECT_MESSAGE;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::capital_repo::{
-    evaluate_qsa_risk_alerts, get_silent_high_value_audit_queue_scoped,
-    list_contracts_with_audit_scoped,
+    EquivocationCertificateOut, evaluate_qsa_risk_alerts,
+    get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
+    list_equivocation_certificates,
 };
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
+use capiba_store::official_index::{EpistemicBlindSpotOut, evaluate_official_outcome_index};
 use capiba_store::reputation_repo::get_reputation_rankings_scoped;
+use capiba_store::routing_repo::get_territory_descendants;
 use capiba_store::territory_repo::{get_territory_dossier, get_territory_provenance};
+use chrono::{DateTime, Utc};
+use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -84,6 +90,11 @@ pub struct HarnessReport {
     pub unverified_citations_blocked: usize,
     pub requires_official_redirect: bool,
     pub official_redirect_message: Option<String>,
+    pub tts_seconds: i64,
+    pub ttr_seconds: i64,
+    pub vital_halt_triggered: bool,
+    pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
+    pub equivocation_certificates: Vec<EquivocationCertificateOut>,
     pub receipt_sha256: String,
 }
 
@@ -103,7 +114,188 @@ pub struct EvidenceBundle {
     pub gov_channel_ok: bool,
     pub tools_used: u8,
     pub evidence_hashes: Vec<String>,
+    pub tts_seconds: i64,
+    pub ttr_seconds: i64,
+    pub vital_halt_triggered: bool,
+    pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
+    pub equivocation_certificates: Vec<EquivocationCertificateOut>,
     pub regime: Regime,
+}
+
+fn map_domain_for_vital_clock(domain_code: &str) -> &str {
+    match domain_code.trim() {
+        "infraestrutura_saneamento_habitacao" => "saneamento",
+        "meio_ambiente_defesa_civil" => "defesa_civil",
+        "infancia_juventude" => "eca",
+        other => other,
+    }
+}
+
+fn compute_territory_survival_clocks(
+    conn: &Connection,
+    territory_id: Option<&str>,
+) -> (i64, i64, bool) {
+    let descendants: Vec<String> = if let Some(tid) = territory_id {
+        get_territory_descendants(conn, tid).unwrap_or_else(|_| vec![tid.to_owned()])
+    } else {
+        Vec::new()
+    };
+
+    let now = Utc::now();
+
+    // 1. TTR (latência mediana de resposta institucional em segundos)
+    let mut response_latencies: Vec<i64> = Vec::new();
+    let lat_rows: Vec<(String, String)> = if descendants.is_empty() {
+        conn.prepare(
+            "SELECT s.created_at, ae.created_at
+             FROM authority_events ae
+             JOIN algedonic_signals s ON s.id = ae.signal_id
+             WHERE ae.event_kind = 'authority_response'
+             ORDER BY ae.created_at DESC LIMIT 200",
+        )
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+    } else {
+        let ph = vec!["?"; descendants.len()].join(",");
+        let sql = format!(
+            "SELECT s.created_at, ae.created_at
+             FROM authority_events ae
+             JOIN algedonic_signals s ON s.id = ae.signal_id
+             WHERE ae.event_kind = 'authority_response'
+               AND s.territory_id IN ({ph})
+             ORDER BY ae.created_at DESC LIMIT 200"
+        );
+        conn.prepare(&sql)
+            .and_then(|mut st| {
+                st.query_map(params_from_iter(descendants.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    };
+
+    for (sig_at, resp_at) in lat_rows {
+        if let (Ok(s_dt), Ok(r_dt)) = (
+            DateTime::parse_from_rfc3339(&sig_at),
+            DateTime::parse_from_rfc3339(&resp_at),
+        ) {
+            let secs = (r_dt - s_dt).num_seconds().max(60);
+            response_latencies.push(secs);
+        }
+    }
+
+    let ttr_seconds = if !response_latencies.is_empty() {
+        response_latencies.sort_unstable();
+        response_latencies[response_latencies.len() / 2]
+    } else {
+        let mut sla_days_list: Vec<i64> = if descendants.is_empty() {
+            conn.prepare("SELECT sla_days FROM authority_units WHERE active = 1")
+                .and_then(|mut st| {
+                    st.query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default()
+        } else {
+            let ph = vec!["?"; descendants.len()].join(",");
+            let sql = format!(
+                "SELECT DISTINCT u.sla_days
+                 FROM authority_units u
+                 JOIN authority_territories at ON at.authority_unit_id = u.id
+                 WHERE u.active = 1 AND at.territory_id IN ({ph})"
+            );
+            conn.prepare(&sql)
+                .and_then(|mut st| {
+                    st.query_map(params_from_iter(descendants.iter()), |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default()
+        };
+        if sla_days_list.is_empty() {
+            15 * 86_400
+        } else {
+            sla_days_list.sort_unstable();
+            sla_days_list[sla_days_list.len() / 2].max(1) * 86_400
+        }
+    };
+
+    // 2. TTS (janela crítica de sobrevivência dos sinais abertos)
+    let open_signals: Vec<(i64, String, Option<String>)> = if descendants.is_empty() {
+        conn.prepare(
+            "SELECT severity, policy_domain_code, sla_due_at
+             FROM algedonic_signals
+             WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
+        )
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+    } else {
+        let ph = vec!["?"; descendants.len()].join(",");
+        let sql = format!(
+            "SELECT severity, policy_domain_code, sla_due_at
+             FROM algedonic_signals
+             WHERE territory_id IN ({ph})
+               AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
+        );
+        conn.prepare(&sql)
+            .and_then(|mut st| {
+                st.query_map(params_from_iter(descendants.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut worst_tts: Option<(i64, i64, String)> = None;
+    for (sev, domain_code, sla_due_at) in open_signals {
+        let mapped = map_domain_for_vital_clock(&domain_code);
+        let probe = evaluate_vital_halt(3_600, 7_200, sev, mapped);
+        let mut sig_tts = if probe.domain_code_is_vital {
+            match sev {
+                5.. => 3_600,
+                4 => 86_400,
+                3 => 7 * 86_400,
+                _ => 30 * 86_400,
+            }
+        } else {
+            match sev {
+                5.. => 3 * 86_400,
+                4 => 7 * 86_400,
+                _ => 30 * 86_400,
+            }
+        };
+        if let Some(sla_str) = sla_due_at
+            && let Ok(sla_dt) = DateTime::parse_from_rfc3339(&sla_str)
+        {
+            let remaining = (sla_dt.with_timezone(&Utc) - now).num_seconds();
+            if remaining < 0 {
+                sig_tts = 0;
+            } else {
+                sig_tts = sig_tts.min(remaining);
+            }
+        }
+
+        let replace = match &worst_tts {
+            None => true,
+            Some((cur_tts, cur_sev, _)) => {
+                sig_tts < *cur_tts || (sig_tts == *cur_tts && sev > *cur_sev)
+            }
+        };
+        if replace {
+            worst_tts = Some((sig_tts, sev, mapped.to_owned()));
+        }
+    }
+
+    let (tts_seconds, max_sev, worst_domain) =
+        worst_tts.unwrap_or_else(|| (ttr_seconds.max(30 * 86_400), 1, String::from("geral")));
+    let assessment = evaluate_vital_halt(tts_seconds, ttr_seconds, max_sev, &worst_domain);
+    (tts_seconds, ttr_seconds, assessment.halt_triggered)
 }
 
 fn ppm_to_pct(ppm: i64) -> f64 {
@@ -201,6 +393,8 @@ pub fn build_territory_evidence_bundle(
     let mut t7_score = 700_000i64;
     let mut incomplete_site: Option<GuardSite> = None;
     let mut gov_channel_ok = true;
+    let mut epistemic_blind_spot: Option<EpistemicBlindSpotOut> = None;
+    let mut equivocation_certificates: Vec<EquivocationCertificateOut> = Vec::new();
     let mut territory_label = city_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -483,6 +677,55 @@ pub fn build_territory_evidence_bundle(
                 ));
             }
         }
+
+        // 7. Ponto Cego Epistêmico (Meng / Chao2)
+        if let Ok(Some(oi)) = evaluate_official_outcome_index(conn, Some(tid))
+            && let Some(bs) = oi.epistemic_blind_spot
+        {
+            if bs.warning {
+                let bref = format!("BLINDSPOT:{tid}");
+                valid_ref_ids.insert(bref.clone());
+                sources_consulted.push(EvidenceSourceRef {
+                    ref_id: bref.clone(),
+                    label: bs.label.clone(),
+                    fde: String::from(FdeState::Neither.as_str()),
+                    sha256: None,
+                });
+                fde_summary.neither_gaps += 1;
+                archive_gaps.push(bs.detail.clone());
+                context_lines.push(format!("[{bref}] {}", bs.detail));
+                t3_score = t3_score.min(450_000);
+            }
+            epistemic_blind_spot = Some(bs);
+        }
+
+        // 8. Certificados de Equivocação (CRDT)
+        if let Ok(certs) = list_equivocation_certificates(conn, None, None, Some(tid))
+            && !certs.is_empty()
+        {
+            tools_used = tools_used.saturating_add(1);
+            let eref = format!("EQUIV:{tid}");
+            valid_ref_ids.insert(eref.clone());
+            sources_consulted.push(EvidenceSourceRef {
+                ref_id: eref.clone(),
+                label: format!("Certificados de Equivocação ({})", certs.len()),
+                fde: String::from(FdeState::Both.as_str()),
+                sha256: certs.first().map(|c| c.payload_sha256.clone()),
+            });
+            fde_summary.both_conflicts += certs.len();
+            t6_score = t6_score.min(250_000);
+            for cert in certs.iter().take(4) {
+                fde_conflicts.push(format!(
+                    "Equivocação registrada ({}:{}) {} vs {}",
+                    cert.entity_type, cert.entity_id, cert.claim_a_ref, cert.claim_b_ref
+                ));
+            }
+            context_lines.push(format!(
+                "[{eref}] {} certificado(s) criptográfico(s) de equivocação detectado(s).",
+                certs.len()
+            ));
+            equivocation_certificates = certs;
+        }
     } else {
         t3_score = 500_000;
         archive_gaps.push(String::from(
@@ -534,13 +777,31 @@ pub fn build_territory_evidence_bundle(
         accept_ppm: DEFAULT_ACCEPT_PPM,
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
     };
+    let (tts_seconds, ttr_seconds, vital_halt_triggered) =
+        compute_territory_survival_clocks(conn, resolved_id.as_deref());
+    let (tts_ms, ttr_eff_ms) = if vital_halt_triggered || tts_seconds < ttr_seconds {
+        let tts_c = tts_seconds.clamp(0, 999_999).saturating_mul(1_000);
+        let ttr_c = ttr_seconds
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000)
+            .max(tts_c + 1);
+        (tts_c, ttr_c)
+    } else {
+        let ttr_c = ttr_seconds.clamp(0, 1_000_000).saturating_mul(1_000);
+        let tts_c = tts_seconds
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000)
+            .max(ttr_c);
+        (tts_c, ttr_c)
+    };
+
     let sealed_state = SealedState::seal(
         ControlTape::Attested,
         bounds,
         instrument,
         thresholds,
-        1_000,
-        200,
+        tts_ms,
+        ttr_eff_ms,
         gov_channel_ok,
     )
     .unwrap_or_else(|_| {
@@ -553,8 +814,8 @@ pub fn build_territory_evidence_bundle(
             },
             Instrument::Sealed([600_000; 7]),
             thresholds,
-            1_000,
-            200,
+            tts_ms,
+            ttr_eff_ms,
             true,
         )
         .expect("fallback sealed state")
@@ -576,6 +837,11 @@ pub fn build_territory_evidence_bundle(
         gov_channel_ok,
         tools_used,
         evidence_hashes,
+        tts_seconds,
+        ttr_seconds,
+        vital_halt_triggered,
+        epistemic_blind_spot,
+        equivocation_certificates,
         regime,
     })
 }
@@ -888,6 +1154,11 @@ pub fn verify_llm_output(
         unverified_citations_blocked,
         requires_official_redirect: false,
         official_redirect_message: None,
+        tts_seconds: bundle.tts_seconds,
+        ttr_seconds: bundle.ttr_seconds,
+        vital_halt_triggered: bundle.vital_halt_triggered,
+        epistemic_blind_spot: bundle.epistemic_blind_spot.clone(),
+        equivocation_certificates: bundle.equivocation_certificates.clone(),
         receipt_sha256,
     };
 
@@ -950,6 +1221,11 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         unverified_citations_blocked: 0,
         requires_official_redirect: true,
         official_redirect_message: Some(String::from(OFFICIAL_REDIRECT_MESSAGE)),
+        tts_seconds: 0,
+        ttr_seconds: 0,
+        vital_halt_triggered: true,
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
         receipt_sha256,
     };
 

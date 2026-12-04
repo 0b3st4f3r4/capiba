@@ -4,22 +4,41 @@
 //! e rate-limiting leve em memória por IP + categoria (`read` vs `write`).
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::HeaderMap;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use capiba_core::sha256::sha256_hex;
+use capiba_store::auth_repo::{
+    TerritorialEligibilityPass, current_epoch_day, verify_territorial_eligibility_pass,
+};
+use capiba_store::db::Connection;
 use capiba_store::env_file::EnvSource;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::pqc::{HybridKeypair, consume_capability, verify_ed25519_strict_hex};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use reqwest::Url;
 use serde_json::json;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use crate::state::{
+    DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, extract_session_token,
+    require_citizen_sync,
+};
 
 pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 pub const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), payment=(), geolocation=(self)";
 pub const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
+
+pub const DEFAULT_ALLOWED_ORIGINS: [&str; 2] =
+    ["http://127.0.0.1:8080", "http://localhost:8080"];
 
 const WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 2048;
@@ -30,6 +49,7 @@ pub struct SecurityConfig {
     pub trust_proxy: bool,
     pub rate_limit_write_per_min: u32,
     pub rate_limit_read_per_min: u32,
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -39,23 +59,76 @@ impl Default for SecurityConfig {
             trust_proxy: false,
             rate_limit_write_per_min: 60,
             rate_limit_read_per_min: 600,
+            allowed_origins: DEFAULT_ALLOWED_ORIGINS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
         }
     }
 }
 
 impl SecurityConfig {
     pub fn from_env_source(env: &EnvSource) -> Self {
+        let allowed_origins: Vec<String> = env
+            .get("CAPIBA_ALLOWED_ORIGINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                DEFAULT_ALLOWED_ORIGINS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
         Self {
             hsts_enabled: env.get_bool("CAPIBA_HSTS_ENABLED", false),
             trust_proxy: env.get_bool("CAPIBA_TRUST_PROXY", false),
             rate_limit_write_per_min: env.get_u32("CAPIBA_RATE_LIMIT_WRITE_PER_MIN", 60),
             rate_limit_read_per_min: env.get_u32("CAPIBA_RATE_LIMIT_READ_PER_MIN", 600),
+            allowed_origins,
         }
     }
 
     pub fn from_env() -> Self {
         Self::from_env_source(&EnvSource::load_default())
     }
+}
+
+/// Constrói `CorsLayer` com lista explícita de origens, credenciais e cabeçalhos permitidos.
+pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
+    let origins: Vec<HeaderValue> = cfg
+        .allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HeaderName::from_static("x-deepseek-api-key"),
+            HeaderName::from_static("x-llm-base-url"),
+            HeaderName::from_static("x-llm-model"),
+            HeaderName::from_static("x-capiba-pubkey"),
+            HeaderName::from_static("x-capiba-signature"),
+            HeaderName::from_static("x-capiba-nonce"),
+            HeaderName::from_static("x-capiba-operator-pubkey"),
+            HeaderName::from_static("x-capiba-operator-sig"),
+        ])
 }
 
 type RateBuckets = HashMap<(String, &'static str), VecDeque<Instant>>;
@@ -151,6 +224,350 @@ impl RateLimiter {
         }
         String::from("local")
     }
+}
+
+/// Valida que segredos de desenvolvimento não sejam usados em bind não-loopback (fail-closed).
+pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), String> {
+    let trimmed = bind_addr.trim();
+    let is_loopback = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        sa.ip().is_loopback()
+    } else {
+        let host = trimmed
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed)
+            .trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    };
+
+    if is_loopback || env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false) {
+        return Ok(());
+    }
+
+    let mut problems: Vec<&'static str> = Vec::new();
+    match env.get("CAPIBA_SALT") {
+        Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SALT => {}
+        _ => problems.push("CAPIBA_SALT"),
+    }
+    match env.get("CAPIBA_IDENTITY_PEPPER") {
+        Some(v)
+            if !v.trim().is_empty()
+                && v.trim() != DEFAULT_DEV_IDENTITY_PEPPER
+                && v.trim() != DEFAULT_DEV_SALT => {}
+        _ => problems.push("CAPIBA_IDENTITY_PEPPER"),
+    }
+    match env.get("CAPIBA_SIGNING_SEED") {
+        Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SIGNING_SEED => {}
+        _ => problems.push("CAPIBA_SIGNING_SEED"),
+    }
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Recusando iniciar em endereço não-loopback ({trimmed}) com segredos ausentes ou padrão de desenvolvimento: {}. Configure valores fortes ou defina CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true apenas em ambiente local.",
+            problems.join(", ")
+        ))
+    }
+}
+
+pub fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Verifica passe territorial efêmero PQC, janela de `epoch_day` (+/-1), território alvo,
+/// assinatura Ed25519 estrita e consome o nonce em `consumed_capabilities` (anti-replay).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_consume_ephemeral_pass(
+    pub_conn: &Connection,
+    kp: &HybridKeypair,
+    pass: &TerritorialEligibilityPass,
+    expected_territory_id: &str,
+    nonce: Option<&str>,
+    signature_hex: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<String> {
+    if !verify_territorial_eligibility_pass(kp, pass) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Passe territorial efêmero com assinatura PQC inválida."),
+        });
+    }
+    let now_epoch = current_epoch_day();
+    if (pass.epoch_day - now_epoch).abs() > 1 {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Passe territorial efêmero expirado."),
+        });
+    }
+    if pass.territory_id != expected_territory_id {
+        return Err(StoreError::TerritoryNotEligible {
+            detail: format!(
+                "Passe territorial emitido para '{}' não autoriza '{}'.",
+                pass.territory_id, expected_territory_id
+            ),
+            home_territory_id: pass.territory_id.clone(),
+            home_rpa_id: None,
+            target_territory_id: expected_territory_id.to_owned(),
+        });
+    }
+
+    let nonce_val = nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório para operação assinada."),
+        })?;
+    let sig_val = signature_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 obrigatória para passe efêmero."),
+        })?;
+
+    let ephem_pk = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    if !verify_ed25519_strict_hex(&ephem_pk, canonical_message, sig_val) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da chave efêmera inválida."),
+        });
+    }
+
+    let cap_id_hex = sha256_hex(format!("{scope}|{ephem_pk}|{nonce_val}").as_bytes());
+    let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+    let expires_at = DateTime::from_timestamp(exp_ts, 0)
+        .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+        .to_rfc3339();
+    let fresh = consume_capability(pub_conn, &cap_id_hex, &expires_at)?;
+    if !fresh {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce/capacidade já utilizado (replay bloqueado)."),
+        });
+    }
+
+    Ok(ephem_pk)
+}
+
+/// Verifica assinatura Ed25519 de operador (`x-capiba-operator-pubkey` + `x-capiba-operator-sig`)
+/// contra `operator_pubkeys_hex` e consome nonce anti-replay.
+pub fn verify_operator_headers(
+    pub_conn: &Connection,
+    headers: &HeaderMap,
+    operator_pubkeys_hex: &[String],
+    body_nonce: Option<&str>,
+    body_sig: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<Option<String>> {
+    let op_pk_opt = header_str(headers, "x-capiba-operator-pubkey");
+    let op_sig_opt = header_str(headers, "x-capiba-operator-sig")
+        .or_else(|| body_sig.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+
+    if op_pk_opt.is_none() && header_str(headers, "x-capiba-operator-sig").is_none() {
+        return Ok(None);
+    }
+
+    let op_pk = op_pk_opt
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Cabeçalho x-capiba-operator-pubkey ausente."),
+        })?
+        .to_ascii_lowercase();
+    let op_sig = op_sig_opt.ok_or_else(|| StoreError::Auth {
+        status: 401,
+        message: String::from("Assinatura x-capiba-operator-sig ausente."),
+    })?;
+
+    if !operator_pubkeys_hex.iter().any(|k| k == &op_pk) {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from("Chave pública não autorizada na lista de operadores."),
+        });
+    }
+
+    let nonce_val = body_nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-nonce"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório (x-capiba-nonce) para assinatura de operador."),
+        })?;
+
+    if !verify_ed25519_strict_hex(&op_pk, canonical_message, &op_sig) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 de operador inválida."),
+        });
+    }
+
+    let cap_id_hex = sha256_hex(format!("op:{scope}|{op_pk}|{nonce_val}").as_bytes());
+    let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+    if !consume_capability(pub_conn, &cap_id_hex, &expires_at)? {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce de operador já utilizado (replay bloqueado)."),
+        });
+    }
+
+    Ok(Some(op_pk))
+}
+
+/// Autoriza chamada administrativa/curadoria exigindo operador assinado ou sessão cidadã autenticada.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_operator_or_citizen(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    headers: &HeaderMap,
+    operator_pubkeys_hex: &[String],
+    require_operator_when_configured: bool,
+    body_nonce: Option<&str>,
+    body_sig: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<()> {
+    if verify_operator_headers(
+        pub_conn,
+        headers,
+        operator_pubkeys_hex,
+        body_nonce,
+        body_sig,
+        scope,
+        canonical_message,
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+
+    let token = extract_session_token(headers);
+    let _acc = require_citizen_sync(id_conn, token.as_deref())?;
+    if require_operator_when_configured && !operator_pubkeys_hex.is_empty() {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Operação restrita a operador autorizado (assinatura x-capiba-operator-sig obrigatória).",
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn is_forbidden_llm_ip(ip: IpAddr, allow_local_llm: bool) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if ip.is_loopback() {
+        return !allow_local_llm;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_llm_ip(IpAddr::V4(mapped), allow_local_llm);
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            is_unique_local || is_link_local
+        }
+    }
+}
+
+/// Valida `x-llm-base-url` contra SSRF (HTTPS obrigatório, bloqueando IPs privados/link-local/loopback
+/// exceto loopback explícito quando `allow_local_llm == true`).
+pub async fn validate_llm_base_url(raw_url: &str, allow_local_llm: bool) -> StoreResult<String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        StoreError::BadRequest(String::from("x-llm-base-url inválida."))
+    })?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "x-llm-base-url não pode conter credenciais na URL.",
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "x-llm-base-url não deve conter query string ou fragmento.",
+        )));
+    }
+
+    let scheme = parsed.scheme();
+    let host_raw = parsed.host_str().ok_or_else(|| {
+        StoreError::BadRequest(String::from("x-llm-base-url sem host válido."))
+    })?;
+    let host_lower = host_raw.trim_matches(['[', ']']).to_ascii_lowercase();
+    let is_local_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    let parsed_ip: Option<IpAddr> = host_lower.parse().ok();
+
+    match scheme {
+        "https" => {}
+        "http" => {
+            let is_loopback_host =
+                is_local_name || parsed_ip.is_some_and(|ip| ip.is_loopback());
+            if !(allow_local_llm && is_loopback_host) {
+                return Err(StoreError::BadRequest(String::from(
+                    "x-llm-base-url deve usar HTTPS (HTTP local permitido apenas com CAPIBA_ALLOW_LOCAL_LLM=true).",
+                )));
+            }
+        }
+        _ => {
+            return Err(StoreError::BadRequest(String::from(
+                "Esquema inválido em x-llm-base-url (apenas HTTPS permitido).",
+            )));
+        }
+    }
+
+    if is_local_name && !allow_local_llm {
+        return Err(StoreError::BadRequest(String::from(
+            "Host loopback rejeitado em x-llm-base-url.",
+        )));
+    }
+    if host_lower.ends_with(".local") || host_lower.ends_with(".internal") {
+        return Err(StoreError::BadRequest(String::from(
+            "Host interno/mDNS rejeitado em x-llm-base-url.",
+        )));
+    }
+
+    if let Some(ip) = parsed_ip {
+        if is_forbidden_llm_ip(ip, allow_local_llm) {
+            return Err(StoreError::BadRequest(String::from(
+                "Endereço IP privado, link-local ou loopback rejeitado em x-llm-base-url.",
+            )));
+        }
+    } else if !is_local_name {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((host_raw, port)).await {
+            for sa in addrs {
+                if is_forbidden_llm_ip(sa.ip(), allow_local_llm) {
+                    return Err(StoreError::BadRequest(String::from(
+                        "x-llm-base-url resolve para IP privado, link-local ou loopback (SSRF bloqueado).",
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(trimmed.to_owned())
 }
 
 pub async fn rate_limit_middleware(

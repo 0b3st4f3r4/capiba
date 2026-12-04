@@ -26,4 +26,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
+rand.workspace = true
 tower = { version = "0.5", features = ["util"] }

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
 use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy, get_citizen_by_token};
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::{
+    Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
+};
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::pqc::HybridKeypair;
@@ -18,12 +20,17 @@ use crate::error::{ApiError, ApiResult};
 use crate::scheduler::SchedulerConfig;
 use crate::security::SecurityConfig;
 
+pub const DEFAULT_DEV_SALT: &str = "capiba-dev-salt-brasil-v1";
+pub const DEFAULT_DEV_IDENTITY_PEPPER: &str = "capiba-dev-identity-pepper-brasil-v1";
+pub const DEFAULT_DEV_SIGNING_SEED: &str = "capiba-dev-pqc-signing-seed-brasil-v1";
+
 #[derive(Clone)]
 pub struct SearchConfig {
     pub ddg_api_url: String,
     pub deepseek_base_url: String,
     pub deepseek_model: String,
     pub deepseek_api_key: Option<String>,
+    pub allow_local_llm: bool,
 }
 
 impl std::fmt::Debug for SearchConfig {
@@ -47,6 +54,7 @@ impl Default for SearchConfig {
             deepseek_base_url: String::from("https://api.deepseek.com"),
             deepseek_model: String::from("deepseek-chat"),
             deepseek_api_key: None,
+            allow_local_llm: false,
         }
     }
 }
@@ -65,12 +73,14 @@ impl SearchConfig {
         let deepseek_api_key = env
             .get("CAPIBA_DEEPSEEK_API_KEY")
             .or_else(|| env.get("DEEPSEEK_API_KEY"));
+        let allow_local_llm = env.get_bool("CAPIBA_ALLOW_LOCAL_LLM", false);
 
         Self {
             ddg_api_url,
             deepseek_base_url,
             deepseek_model,
             deepseek_api_key,
+            allow_local_llm,
         }
     }
 
@@ -79,12 +89,23 @@ impl SearchConfig {
     }
 }
 
+pub fn default_identity_db_path(db_path: &Path) -> PathBuf {
+    if db_path.to_str() == Some(":memory:") {
+        PathBuf::from(":memory:")
+    } else {
+        db_path.with_file_name("capiba_identity.db")
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db_path: PathBuf,
+    pub identity_db_path: PathBuf,
     pub static_data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub salt: String,
+    pub identity_pepper: String,
+    pub operator_public_keys_hex: Vec<String>,
     pub keypair: Arc<HybridKeypair>,
     pub security: SecurityConfig,
     pub scheduler: SchedulerConfig,
@@ -106,6 +127,10 @@ impl AppState {
             .get("CAPIBA_DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/capiba_brasil.db"));
+        let identity_db_path = env
+            .get("CAPIBA_IDENTITY_DB_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_identity_db_path(&db_path));
         let static_data_dir = env
             .get("CAPIBA_STATIC_DATA_DIR")
             .map(PathBuf::from)
@@ -116,12 +141,33 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("web"));
         let salt = env
             .get("CAPIBA_SALT")
-            .unwrap_or_else(|| String::from("capiba-dev-salt-brasil-v1"));
+            .unwrap_or_else(|| String::from(DEFAULT_DEV_SALT));
+        let identity_pepper = env
+            .get("CAPIBA_IDENTITY_PEPPER")
+            .unwrap_or_else(|| salt.clone());
         let signing_seed = env
             .get("CAPIBA_SIGNING_SEED")
-            .unwrap_or_else(|| String::from("capiba-dev-pqc-signing-seed-brasil-v1"));
+            .unwrap_or_else(|| String::from(DEFAULT_DEV_SIGNING_SEED));
+        let operator_public_keys_hex: Vec<String> = env
+            .get("CAPIBA_OPERATOR_PUBKEYS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let mut state = Self::new(db_path, static_data_dir, web_dir, salt, &signing_seed)?;
+        let mut state = Self::new_with_identity(
+            db_path,
+            identity_db_path,
+            static_data_dir,
+            web_dir,
+            salt,
+            identity_pepper,
+            &signing_seed,
+        )?;
+        state.operator_public_keys_hex = operator_public_keys_hex;
         state.security = SecurityConfig::from_env_source(env);
         state.scheduler = SchedulerConfig::from_env_source(env);
         state.search = SearchConfig::from_env_source(env);
@@ -136,16 +182,45 @@ impl AppState {
         salt: String,
         signing_seed: &str,
     ) -> StoreResult<Self> {
+        let identity_db_path = default_identity_db_path(&db_path);
+        let identity_pepper = salt.clone();
+        Self::new_with_identity(
+            db_path,
+            identity_db_path,
+            static_data_dir,
+            web_dir,
+            salt,
+            identity_pepper,
+            signing_seed,
+        )
+    }
+
+    pub fn new_with_identity(
+        db_path: PathBuf,
+        identity_db_path: PathBuf,
+        static_data_dir: PathBuf,
+        web_dir: PathBuf,
+        salt: String,
+        identity_pepper: String,
+        signing_seed: &str,
+    ) -> StoreResult<Self> {
         let conn = open_connection(&db_path)?;
         init_schema(&conn)?;
         ensure_national_foundation(&conn)?;
         seed_fallback_municipalities_catalog(&conn)?;
+
+        let id_conn = open_identity_connection(&identity_db_path)?;
+        init_identity_schema(&id_conn)?;
+
         let keypair = Arc::new(HybridKeypair::from_seed_material(signing_seed)?);
         Ok(Self {
             db_path,
+            identity_db_path,
             static_data_dir,
             web_dir,
             salt,
+            identity_pepper,
+            operator_public_keys_hex: Vec::new(),
             keypair,
             security: SecurityConfig::default(),
             scheduler: SchedulerConfig::default(),
@@ -168,6 +243,58 @@ where
     .await
     .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
     .map_err(ApiError)
+}
+
+pub async fn run_identity_db<T, F>(state: &AppState, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
+{
+    let id_path = state.identity_db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut id_conn = open_identity_connection(&id_path)?;
+        f(&mut id_conn)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(ApiError)
+}
+
+pub async fn run_dual_db<T, F>(state: &AppState, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection, &mut Connection) -> StoreResult<T> + Send + 'static,
+{
+    let id_path = state.identity_db_path.clone();
+    let pub_path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut id_conn = open_identity_connection(&id_path)?;
+        let mut pub_conn = open_connection(&pub_path)?;
+        f(&mut id_conn, &mut pub_conn)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(ApiError)
+}
+
+/// Extrai token de sessão priorizando cookie `capiba_session=...` e fazendo fallback para `Authorization: Bearer ...`.
+pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    for raw_cookie in headers.get_all("cookie") {
+        if let Ok(cookie_str) = raw_cookie.to_str() {
+            for part in cookie_str.split(';') {
+                let trimmed = part.trim();
+                if let Some((name, val)) = trimmed.split_once('=')
+                    && name.trim() == "capiba_session"
+                {
+                    let tok = val.trim();
+                    if !tok.is_empty() {
+                        return Some(tok.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    extract_bearer_token(headers)
 }
 
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {

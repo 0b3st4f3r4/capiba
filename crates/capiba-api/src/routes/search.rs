@@ -19,7 +19,10 @@ use crate::harness::{
     HarnessReport, build_algedonic_redirect_report, build_stochological_system_prompt,
     build_territory_evidence_bundle, verify_llm_output,
 };
-use crate::state::{AppState, run_db};
+use crate::security::{header_str, validate_llm_base_url};
+use crate::state::{
+    AppState, extract_session_token, require_citizen_sync, run_db, run_identity_db,
+};
 
 const MAX_WEB_QUERY_CHARS: usize = 300;
 const MAX_AI_PROMPT_CHARS: usize = 2000;
@@ -141,6 +144,17 @@ fn build_search_http_client(timeout_secs: u64, target_url: &str) -> Result<reqwe
     } else {
         build_http_client(timeout_secs)
     }
+}
+
+fn build_llm_http_client(timeout_secs: u64, target_url: &str) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)");
+    if is_loopback_url(target_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
 }
 
 pub async fn web_search_handler(
@@ -289,6 +303,43 @@ pub async fn assistant_ask_handler(
         ))));
     }
 
+    let session_key = header_str(&headers, "x-deepseek-api-key");
+    let custom_base_url_hdr = header_str(&headers, "x-llm-base-url");
+    let custom_model_hdr = header_str(&headers, "x-llm-model");
+
+    // Precedência BYOK: chave do usuário tem prioridade; fallback para chave do servidor exige sessão cidadã!
+    let api_key = if let Some(sk) = session_key {
+        sk
+    } else if let Some(srv) = state.search.deepseek_api_key.clone() {
+        let token = extract_session_token(&headers);
+        run_identity_db(&state, move |id_conn| {
+            require_citizen_sync(id_conn, token.as_deref())
+        })
+        .await?;
+        srv
+    } else {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "Chave da API DeepSeek não configurada. Informe x-deepseek-api-key (BYOK) ou configure DEEPSEEK_API_KEY no servidor.",
+        ))));
+    };
+
+    let base_url = if let Some(raw_custom) = custom_base_url_hdr {
+        validate_llm_base_url(&raw_custom, state.search.allow_local_llm).await?
+    } else {
+        state.search.deepseek_base_url.trim_end_matches('/').to_owned()
+    };
+
+    let selected_model = if let Some(m) = custom_model_hdr {
+        if m.chars().count() > 128 || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ApiError(StoreError::BadRequest(String::from(
+                "x-llm-model inválido.",
+            ))));
+        }
+        m
+    } else {
+        state.search.deepseek_model.clone()
+    };
+
     // 1. Portão T1 (ECA / LGPD): bloqueia PII e redireciona violação individual infantil antes do LLM
     if let Err(violation) = sanitize_prompt_text(&prompt) {
         if violation.requires_official_redirect {
@@ -322,28 +373,7 @@ pub async fn assistant_ask_handler(
     })
     .await?;
 
-    let session_key = headers
-        .get("x-deepseek-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let api_key = state
-        .search
-        .deepseek_api_key
-        .clone()
-        .or(session_key)
-        .ok_or_else(|| {
-            ApiError(StoreError::BadRequest(String::from(
-                "Chave da API DeepSeek não configurada. Defina DEEPSEEK_API_KEY no servidor ou informe uma chave temporária de sessão no buscador.",
-            )))
-        })?;
-
-    let endpoint = format!(
-        "{}/chat/completions",
-        state.search.deepseek_base_url.trim_end_matches('/')
-    );
+    let endpoint = format!("{base_url}/chat/completions");
     let system_prompt = build_stochological_system_prompt(
         &bundle,
         body.city_name.as_deref(),
@@ -352,7 +382,7 @@ pub async fn assistant_ask_handler(
         body.signal_term.as_deref(),
     );
     let payload = json!({
-        "model": state.search.deepseek_model,
+        "model": selected_model,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": prompt }
@@ -362,9 +392,9 @@ pub async fn assistant_ask_handler(
         "stream": false
     });
 
-    let client = build_search_http_client(30, &endpoint).map_err(|e| {
+    let client = build_llm_http_client(30, &endpoint).map_err(|e| {
         ApiError(StoreError::BadRequest(format!(
-            "Falha ao inicializar cliente HTTP para DeepSeek: {e}"
+            "Falha ao inicializar cliente HTTP para LLM: {e}"
         )))
     })?;
 
@@ -435,7 +465,7 @@ pub async fn assistant_ask_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| state.search.deepseek_model.clone());
+        .unwrap_or(selected_model);
 
     let usage = raw_json.get("usage");
     let prompt_tokens = usage

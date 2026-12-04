@@ -12,16 +12,20 @@ use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope, verify_wit
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn send_json(
+async fn send_json_with_headers(
     app: &axum::Router,
     method: Method,
     uri: &str,
     token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: Option<Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, axum::http::HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
     }
     let req = if let Some(b) = body {
         builder
@@ -33,10 +37,22 @@ async fn send_json(
     };
     let resp = app.clone().oneshot(req).await.expect("oneshot");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("bytes");
     let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (status, headers, val)
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _headers, val) = send_json_with_headers(app, method, uri, token, &[], body).await;
     (status, val)
 }
 
@@ -106,12 +122,13 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert!(terr_dossier["signals"].is_array());
     assert!(terr_dossier["indicators"].as_array().unwrap().len() >= 10);
 
-    // 3. Cadastro cidadão em situação de rua (sem CEP obrigatório) + Login Argon2id + CPF único
-    let (st, reg1) = send_json(
+    // 3. Cadastro cidadão em situação de rua (sem CEP obrigatório) + Login Argon2id + Cookie HttpOnly + CPF único
+    let (st, reg_headers, reg1) = send_json_with_headers(
         &app,
         Method::POST,
         "/api/auth/register",
         None,
+        &[],
         Some(json!({
             "cpf": "52998224725",
             "password": "senha-cidada-segura",
@@ -124,7 +141,28 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::CREATED, "register failed: {reg1}");
     let token1 = reg1["access_token"].as_str().unwrap().to_owned();
+    let reg_cookie = reg_headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(reg_cookie.contains("capiba_session="), "expected Set-Cookie: {reg_cookie}");
+    assert!(reg_cookie.contains("HttpOnly"));
+    assert!(reg_cookie.contains("SameSite=Strict"));
     assert_eq!(reg1["citizen"]["cpf_masked"], "***.***.***-25");
+
+    // Cookie authentication works on /api/auth/me without Bearer header
+    let cookie_pair = reg_cookie.split(';').next().unwrap();
+    let (st, _, me_cookie) = send_json_with_headers(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        None,
+        &[("cookie", cookie_pair)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cookie auth failed: {me_cookie}");
+    assert_eq!(me_cookie["cpf_masked"], "***.***.***-25");
 
     // CPF duplicado deve retornar 409
     let (st, _) = send_json(
@@ -332,7 +370,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/corroborate"),
-        None,
+        Some(&token1),
         Some(json!({
             "corroborator_type": "community_org",
             "community_org_id": "org-rpa6-ibura-em-rede",
@@ -353,7 +391,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         &app,
         Method::POST,
         "/api/audit/field-audits",
-        None,
+        Some(&token1),
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "territory_id": "br-pe-recife-ibura",
@@ -386,7 +424,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/dossier"),
-        None,
+        Some(&token1),
         None,
     )
     .await;
@@ -406,25 +444,27 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         true
     );
 
-    // 11. Anti-maquiagem: resposta -> contestação (stage 2) -> confirmação comunitária
-    let (st, _) = send_json(
+    // 11. Anti-maquiagem: resposta (com protocolo oficial .gov.br) -> contestação (stage 2) -> confirmação comunitária
+    let (st, resp_sig) = send_json(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/respond"),
-        None,
+        Some(&token1),
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
-            "summary": "Lote emergencial em trâmite."
+            "summary": "Lote emergencial em trâmite.",
+            "official_protocol_ref": "FALABR-2026-0042",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "respond failed: {resp_sig}");
 
     let (st, _) = send_json(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/contest"),
-        None,
+        Some(&token1),
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "contested_authority_id": "sec-educ-recife",
@@ -434,11 +474,27 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    // Após contestação (escalated), nova resposta oficial coloca em response_under_review antes da confirmação
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/respond"),
+        Some(&token1),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": "Lote emergencial entregue e refeitório reformado.",
+            "official_protocol_ref": "FALABR-2026-0043",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, _) = send_json(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/confirm-resolution"),
-        None,
+        Some(&token1),
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "summary": "Merenda normalizada e refeitório reparado."
@@ -452,7 +508,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         &app,
         Method::POST,
         "/api/authorities/sec-educ-recife/official-channels",
-        None,
+        Some(&token1),
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "channel_type": "ouvidoria",
@@ -467,7 +523,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         &app,
         Method::POST,
         "/api/authorities/sec-educ-recife/official-channels",
-        None,
+        Some(&token1),
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "channel_type": "ouvidoria_oficial",
@@ -535,14 +591,27 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _) = send_json(&app, Method::POST, "/api/auth/logout", Some(&token1), None).await;
+    let (st, out_hdrs, _) = send_json_with_headers(
+        &app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&token1),
+        &[],
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
+    let clear_cookie = out_hdrs
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(clear_cookie.contains("Max-Age=0"));
 
     let (st, cp) = send_json(
         &app,
         Method::POST,
         "/api/ledger/checkpoints",
-        None,
+        Some(&token2),
         Some(json!({ "external_anchor_ref": "e2e-anchor" })),
     )
     .await;
@@ -718,12 +787,29 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(arr[0]["ibge_code"], "2927408");
     assert_eq!(arr[0]["uf"], "BA");
 
-    // 3. Ativa Salvador/BA, Manaus/AM e um município do interior (Xique-Xique/BA) sob demanda!
+    // 3. Registra cidadã nacional inicial para ativar municípios sob demanda (Salvador/BA, Manaus/AM, Xique-Xique/BA)!
+    let (st, admin_reg) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "11144477735",
+            "password": "senha-operacao-123",
+            "display_name": "Ana Coordenadora",
+            "housing_status": "unhoused_nomadic_choice",
+            "territory_id": "br"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "admin register failed: {admin_reg}");
+    let act_token = admin_reg["access_token"].as_str().unwrap().to_owned();
+
     let (st, ssa) = send_json(
         &app,
         Method::POST,
         "/api/municipalities/activate",
-        None,
+        Some(&act_token),
         Some(json!({ "ibge_code": "2927408", "online": false })),
     )
     .await;
@@ -735,7 +821,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         &app,
         Method::POST,
         "/api/municipalities/activate",
-        None,
+        Some(&act_token),
         Some(json!({ "ibge_code": "1302603", "online": false })),
     )
     .await;
@@ -746,7 +832,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         &app,
         Method::POST,
         "/api/municipalities/activate",
-        None,
+        Some(&act_token),
         Some(json!({ "name": "Xique-Xique", "uf": "BA", "online": false })),
     )
     .await;
@@ -846,8 +932,8 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(targets.iter().any(|t| t["authority_unit_id"] == "tce-ba"));
     assert!(targets.iter().any(|t| t["status"] == "reference_only" && t["authority_unit_id"] == "vara-comarca-ba-salvador"));
 
-    // 7. GPS nacional: cidadã de Salvador NÃO pode enviar em Manaus sem estadia ou GPS (403),
-    //    mas COM GPS em Manaus (-3.1190, -60.0217) é autorizada em memória sem gravar lat/lon!
+    // 7. Elegibilidade territorial estrita: cidadã de Salvador NÃO pode enviar em Manaus
+    //    mesmo enviando GPS (bypass removido -> 403), mas ao declarar Estadia Temporária é autorizada!
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -862,6 +948,38 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&token),
+        Some(json!({
+            "territory_id": "br-am-manaus",
+            "policy_domain_code": "educacao",
+            "severity": 3,
+            "summary": "Tentativa com GPS sem vínculo territorial em Manaus.",
+            "device_lat": -3.1190,
+            "device_lon": -60.0217,
+            "device_accuracy_m": 30.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/temporary-stays",
+        Some(&token),
+        Some(json!({
+            "territory_id": "br-am-manaus",
+            "stay_reason": "work_or_study",
+            "duration_days": 10
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
 
     let (st, sig_mao) = send_json(
         &app,
@@ -879,7 +997,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "gps manaus signal failed: {sig_mao}");
+    assert_eq!(st, StatusCode::CREATED, "stay+gps manaus signal failed: {sig_mao}");
     let mao_targets = sig_mao["resolved_targets"].as_array().unwrap();
     assert!(mao_targets.iter().any(|t| t["authority_unit_id"] == "sec-educ-am-manaus"));
     assert!(mao_targets.iter().any(|t| t["authority_unit_id"] == "tce-am"));
@@ -890,7 +1008,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/dossier"),
-        None,
+        Some(&token),
         None,
     )
     .await;
@@ -975,12 +1093,30 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     .expect("state");
     let app = create_router(state);
 
+    // Registra cidadão em Recife para ativar Salvador/BA
+    let (st, reg_p5) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-phase5-123",
+            "display_name": "Cidadã Recife",
+            "housing_status": "unhoused_nomadic_choice",
+            "territory_id": "br-pe-recife"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p5_token = reg_p5["access_token"].as_str().unwrap().to_owned();
+
     // Ativa Salvador/BA para comparar 2 cidades
     let (st, ssa) = send_json(
         &app,
         Method::POST,
         "/api/municipalities/activate",
-        None,
+        Some(&p5_token),
         Some(json!({ "ibge_code": "2927408", "online": false })),
     )
     .await;
@@ -1246,6 +1382,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
             trust_proxy: true,
             rate_limit_read_per_min: 2,
             rate_limit_write_per_min: 1,
+            ..SecurityConfig::default()
         },
     );
 
@@ -1567,12 +1704,40 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
     assert!(cfg.get("api_key").is_none());
     assert!(cfg.get("deepseek_api_key").is_none());
 
-    // 2. POST /api/assistant/ask funciona SEM cabeçalho X-DeepSeek-Api-Key
-    let (st, ai_res) = send_json(
+    // 2. Anônimo sem BYOK não pode consumir chave do servidor (401); com sessão cidadã funciona
+    let (st, anon_err) = send_json(
         &app,
         Method::POST,
         "/api/assistant/ask",
         None,
+        Some(json!({ "prompt": "Teste anônimo sem BYOK" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "expected 401: {anon_err}");
+
+    let (st, reg_ai) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-ai-123",
+            "display_name": "Usuária IA",
+            "housing_status": "unhoused_nomadic_choice",
+            "territory_id": "br"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ai_token = reg_ai["access_token"].as_str().unwrap().to_owned();
+
+    // 3. POST /api/assistant/ask autenticado funciona SEM cabeçalho X-DeepSeek-Api-Key
+    let (st, ai_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/assistant/ask",
+        Some(&ai_token),
         Some(json!({ "prompt": "Teste de configuração via .env" })),
     )
     .await;
@@ -1823,6 +1988,23 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
 
     let app = create_router(state);
 
+    let (st, reg_h) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-harness-123",
+            "display_name": "Cidadão Harness",
+            "housing_status": "unhoused_nomadic_choice",
+            "territory_id": "br-pe-recife"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let h_token = reg_h["access_token"].as_str().unwrap().to_owned();
+
     // 0. /api/assistant/config informa harness stochology-v1 e 7 sítios de guarda
     let (st, cfg) = send_json(&app, Method::GET, "/api/assistant/config", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1834,7 +2016,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
         &app,
         Method::POST,
         "/api/assistant/ask",
-        None,
+        Some(&h_token),
         Some(json!({
             "prompt": "Verifique meu CPF 123.456.789-00 no posto.",
             "territory_id": "br-pe-recife"
@@ -1848,7 +2030,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
         &app,
         Method::POST,
         "/api/assistant/ask",
-        None,
+        Some(&h_token),
         Some(json!({
             "prompt": "Suspeita de maus-tratos contra criança na rua",
             "territory_id": "br-pe-recife"
@@ -1871,7 +2053,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
         &app,
         Method::POST,
         "/api/assistant/ask",
-        None,
+        Some(&h_token),
         Some(json!({
             "prompt": "Como está a situação territorial do Recife?",
             "territory_id": "br-pe-recife",
@@ -1886,6 +2068,8 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     assert!(!ok_res["harness"]["sources_consulted"].as_array().unwrap().is_empty());
     assert_eq!(ok_res["harness"]["evidential_claims"][0]["verified"], true);
     assert_ne!(ok_res["harness"]["verdict"], "unparsable");
+    assert!(ok_res["harness"]["tts_seconds"].as_i64().unwrap() > 0);
+    assert!(ok_res["harness"]["ttr_seconds"].as_i64().unwrap() > 0);
     assert_eq!(ok_res["harness"]["receipt_sha256"].as_str().unwrap().len(), 64);
 
     // 4. Citação fabricada é bloqueada pelo verificador -> Unparsable(unverified_citation)
@@ -1893,7 +2077,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
         &app,
         Method::POST,
         "/api/assistant/ask",
-        None,
+        Some(&h_token),
         Some(json!({
             "prompt": "Mostre a citação fabricada sobre Recife",
             "territory_id": "br-pe-recife"

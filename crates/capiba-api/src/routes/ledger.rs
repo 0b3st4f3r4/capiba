@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use capiba_store::ledger_repo::{
     LedgerCheckpointOut, create_signed_checkpoint, latest_checkpoint, verify_chain,
 };
@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use crate::dto::CreateCheckpointReq;
 use crate::error::ApiResult;
 use crate::scheduler::read_merkle_anchors;
-use crate::state::{AppState, run_db};
+use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::state::{AppState, run_db, run_dual_db};
 
 pub async fn ledger_verify_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let out = run_db(&state, |conn| {
@@ -35,12 +36,31 @@ pub async fn ledger_verify_handler(State(state): State<AppState>) -> ApiResult<J
 
 pub async fn ledger_checkpoint_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<CreateCheckpointReq>>,
 ) -> ApiResult<(StatusCode, Json<LedgerCheckpointOut>)> {
     let anchor = body.and_then(|j| j.0.external_anchor_ref);
     let kp = Arc::clone(&state.keypair);
-    let cp = run_db(&state, move |conn| {
-        create_signed_checkpoint(conn, anchor.as_deref(), Some(kp.as_ref()), None)
+    let op_keys = state.operator_public_keys_hex.clone();
+    let cp = run_dual_db(&state, move |id_conn, pub_conn| {
+        let nonce = header_str(&headers, "x-capiba-nonce");
+        let msg = format!(
+            "capiba:checkpoint:v1|{}|{}",
+            anchor.as_deref().unwrap_or(""),
+            nonce.as_deref().unwrap_or("")
+        );
+        authorize_operator_or_citizen(
+            id_conn,
+            pub_conn,
+            &headers,
+            &op_keys,
+            !op_keys.is_empty(),
+            nonce.as_deref(),
+            None,
+            "checkpoint",
+            msg.as_bytes(),
+        )?;
+        create_signed_checkpoint(pub_conn, anchor.as_deref(), Some(kp.as_ref()), None)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(cp)))

@@ -3,22 +3,32 @@
 //! Rotas de Rastreabilidade do Capital (contratos PNCP, LOA, emendas parlamentares, alertas QSA)
 //! e Sistema 3* (fila de silêncio de alto valor e vistorias presenciais).
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use capiba_store::capital_repo::{
-    ContractAuditOut, LoaExecutionOut, ParliamentaryAmendmentOut, QsaRiskAlertOut,
-    RecordFieldAuditInput, evaluate_qsa_risk_alerts, get_loa_execution,
-    get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
-    list_parliamentary_amendments, record_s3star_field_audit,
+use axum::http::{HeaderMap, StatusCode};
+use capiba_core::sha256::sha256_hex;
+use capiba_store::auth_repo::{
+    check_territory_eligibility, current_epoch_day, verify_territorial_eligibility_pass,
 };
+use capiba_store::capital_repo::{
+    ContractAuditOut, EquivocationCertificateOut, LoaExecutionOut, ParliamentaryAmendmentOut,
+    QsaRiskAlertOut, RecordFieldAuditInput, evaluate_qsa_risk_alerts, get_loa_execution,
+    get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
+    list_equivocation_certificates, list_parliamentary_amendments, record_s3star_field_audit,
+};
+use capiba_store::error::StoreError;
+use capiba_store::pqc::consume_capability;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use crate::dto::{
-    AmendmentsQuery, AuditQueueQuery, ContractsQuery, FieldAuditReq, LedgerEventApiOut, LoaQuery,
-    QsaAlertsQuery,
+    AmendmentsQuery, AuditQueueQuery, ContractsQuery, EquivocationsQuery, FieldAuditReq,
+    LedgerEventApiOut, LoaQuery, QsaAlertsQuery,
 };
 use crate::error::ApiResult;
-use crate::state::{AppState, run_db};
+use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::state::{AppState, extract_session_token, require_citizen_sync, run_db, run_dual_db};
 
 pub async fn capital_contracts_handler(
     State(state): State<AppState>,
@@ -113,6 +123,22 @@ pub async fn capital_qsa_alerts_handler(
     Ok(Json(items))
 }
 
+pub async fn capital_equivocations_handler(
+    State(state): State<AppState>,
+    Query(q): Query<EquivocationsQuery>,
+) -> ApiResult<Json<Vec<EquivocationCertificateOut>>> {
+    let items = run_db(&state, move |conn| {
+        list_equivocation_certificates(
+            conn,
+            q.entity_type.as_deref(),
+            q.entity_id.as_deref(),
+            q.territory_id.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(items))
+}
+
 pub async fn audit_silent_queue_handler(
     State(state): State<AppState>,
     Query(q): Query<AuditQueueQuery>,
@@ -127,13 +153,143 @@ pub async fn audit_silent_queue_handler(
 
 pub async fn create_field_audit_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<FieldAuditReq>,
 ) -> ApiResult<(StatusCode, Json<LedgerEventApiOut>)> {
-    let entry = run_db(&state, move |conn| {
+    let token = extract_session_token(&headers);
+    let nonce = body
+        .nonce
+        .clone()
+        .or_else(|| header_str(&headers, "x-capiba-nonce"));
+    let kp = Arc::clone(&state.keypair);
+    let op_keys = state.operator_public_keys_hex.clone();
+
+    let entry = run_dual_db(&state, move |id_conn, pub_conn| {
+        let org_opt = body
+            .community_org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut actor_pk = body
+            .actor_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let actor_sig = body
+            .actor_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| header_str(&headers, "x-capiba-signature"));
+
+        if org_opt.is_none() {
+            if let Some(ref pass) = body.eligibility_pass {
+                if !verify_territorial_eligibility_pass(kp.as_ref(), pass) {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Passe territorial efêmero inválido."),
+                    });
+                }
+                if (pass.epoch_day - current_epoch_day()).abs() > 1 {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Passe territorial efêmero expirado."),
+                    });
+                }
+                if pass.territory_id != body.territory_id {
+                    return Err(StoreError::TerritoryNotEligible {
+                        detail: format!(
+                            "Passe territorial emitido para '{}' não autoriza '{}'.",
+                            pass.territory_id, body.territory_id
+                        ),
+                        home_territory_id: pass.territory_id.clone(),
+                        home_rpa_id: None,
+                        target_territory_id: body.territory_id.clone(),
+                    });
+                }
+                let ephem = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+                if let Some(ref provided) = actor_pk
+                    && provided != &ephem
+                {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from(
+                            "actor_pubkey_hex não corresponde ao passe territorial.",
+                        ),
+                    });
+                }
+                let nonce_val = nonce
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| StoreError::Auth {
+                        status: 401,
+                        message: String::from("Nonce obrigatório para vistoria S3* assinada."),
+                    })?;
+                let cap_id = sha256_hex(
+                    format!("s3star|{}|{}|{}", body.territory_id, ephem, nonce_val).as_bytes(),
+                );
+                let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+                let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                    .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                    .to_rfc3339();
+                if !consume_capability(pub_conn, &cap_id, &expires_at)? {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Nonce S3* já utilizado (replay bloqueado)."),
+                    });
+                }
+                if actor_pk.is_none() {
+                    actor_pk = Some(ephem);
+                }
+            } else {
+                let citizen = require_citizen_sync(id_conn, token.as_deref())?;
+                let elig = check_territory_eligibility(
+                    id_conn,
+                    pub_conn,
+                    &citizen,
+                    &body.territory_id,
+                )?;
+                if !elig.allowed {
+                    return Err(StoreError::TerritoryNotEligible {
+                        detail: elig.reason,
+                        home_territory_id: citizen.home_territory_id,
+                        home_rpa_id: citizen.home_rpa_id,
+                        target_territory_id: body.territory_id.clone(),
+                    });
+                }
+            }
+        } else {
+            let op_msg = format!(
+                "capiba:s3star-osc:v1|{}|{}|{}",
+                body.territory_id,
+                org_opt.as_deref().unwrap_or(""),
+                nonce.as_deref().unwrap_or("")
+            );
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                &headers,
+                &op_keys,
+                !op_keys.is_empty(),
+                nonce.as_deref(),
+                actor_sig.as_deref(),
+                "s3star-osc",
+                op_msg.as_bytes(),
+            )?;
+        }
+
         let (_id, entry) = record_s3star_field_audit(
-            conn,
+            pub_conn,
             &RecordFieldAuditInput {
-                community_org_id: body.community_org_id,
+                community_org_id: org_opt,
+                actor_pubkey_hex: actor_pk,
+                actor_signature_hex: actor_sig,
+                quorum_witnesses: body.quorum_witnesses,
                 territory_id: body.territory_id,
                 finding_status: body.finding_status,
                 summary: body.summary,

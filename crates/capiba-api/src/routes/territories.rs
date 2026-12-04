@@ -6,23 +6,24 @@
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use capiba_etl::brazil::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality,
     extract_municipality_geojson_from_state, sync_ibge_national_catalog,
 };
+use capiba_store::capital_repo::list_equivocation_certificates;
 use capiba_store::error::StoreError;
 use capiba_store::ledger_repo::{append_event, utc_now_iso};
+use capiba_store::official_index::evaluate_official_outcome_index;
 use capiba_store::reputation_repo::{
     MunicipalityComparisonItem, StateOverviewOut, compare_municipalities, get_states_overview,
 };
 use capiba_store::territory_repo::{
     AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
-    PublicFacilityOut, TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut,
-    count_municipalities_catalog, get_territory_dossier, get_territory_provenance,
-    list_active_municipalities, list_authorities, list_community_orgs, list_facilities,
-    list_territories, list_territories_in_subtree, search_municipalities_catalog,
-    upsert_data_provenance,
+    PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut, count_municipalities_catalog,
+    get_territory_dossier, get_territory_provenance, list_active_municipalities,
+    list_authorities, list_community_orgs, list_facilities, list_territories,
+    list_territories_in_subtree, search_municipalities_catalog, upsert_data_provenance,
 };
 use serde_json::{Value, json};
 
@@ -31,7 +32,8 @@ use crate::dto::{
     FacilityQuery, MunicipalitySearchQuery, OfficialChannelReq, TerritoryQuery,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, run_db};
+use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::state::{AppState, run_db, run_dual_db};
 
 pub async fn list_states_handler() -> Json<Vec<Value>> {
     let states: Vec<Value> = BRAZIL_STATES
@@ -108,6 +110,7 @@ pub async fn compare_municipalities_handler(
 
 pub async fn search_municipalities_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<MunicipalitySearchQuery>,
 ) -> ApiResult<Json<Vec<CatalogMunicipalityOut>>> {
     let max_limit = if q
@@ -122,6 +125,24 @@ pub async fn search_municipalities_handler(
     };
     let limit = q.limit.clamp(1, max_limit);
     if q.sync {
+        let op_keys = state.operator_public_keys_hex.clone();
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            let nonce = header_str(&headers, "x-capiba-nonce");
+            let msg = format!("capiba:sync-catalog:v1|{}", nonce.as_deref().unwrap_or(""));
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                &headers,
+                &op_keys,
+                !op_keys.is_empty(),
+                nonce.as_deref(),
+                None,
+                "sync-catalog",
+                msg.as_bytes(),
+            )
+        })
+        .await?;
+
         let existing = run_db(&state, |conn| count_municipalities_catalog(conn)).await?;
         if existing < 5_500 {
             let _ = sync_ibge_national_catalog(&state.db_path, true).await;
@@ -136,8 +157,33 @@ pub async fn search_municipalities_handler(
 
 pub async fn activate_municipality_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ActivateMunicipalityReq>,
 ) -> ApiResult<(StatusCode, Json<ActivateMunicipalityReport>)> {
+    let op_keys = state.operator_public_keys_hex.clone();
+    let ibge_str = body.ibge_code.as_deref().unwrap_or("").to_owned();
+    let name_str = body.name.as_deref().unwrap_or("").to_owned();
+    let uf_str = body.uf.as_deref().unwrap_or("").to_owned();
+    run_dual_db(&state, move |id_conn, pub_conn| {
+        let nonce = header_str(&headers, "x-capiba-nonce");
+        let msg = format!(
+            "capiba:activate:v1|{ibge_str}|{name_str}|{uf_str}|{}",
+            nonce.as_deref().unwrap_or("")
+        );
+        authorize_operator_or_citizen(
+            id_conn,
+            pub_conn,
+            &headers,
+            &op_keys,
+            !op_keys.is_empty(),
+            nonce.as_deref(),
+            None,
+            "activate-municipality",
+            msg.as_bytes(),
+        )
+    })
+    .await?;
+
     let report = activate_municipality(
         &state.db_path,
         &state.static_data_dir,
@@ -331,10 +377,34 @@ pub async fn list_territories_handler(
 pub async fn territory_dossier_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
-) -> ApiResult<Json<TerritoryDossierOut>> {
-    let dossier =
-        run_db(&state, move |conn| get_territory_dossier(conn, &territory_id)).await?;
-    Ok(Json(dossier))
+) -> ApiResult<Json<Value>> {
+    let out = run_db(&state, move |conn| {
+        let dossier = get_territory_dossier(conn, &territory_id)?;
+        let official_outcome_index = evaluate_official_outcome_index(conn, Some(&territory_id))?;
+        let equivocation_certificates =
+            list_equivocation_certificates(conn, None, None, Some(&territory_id))?;
+        let mut val = serde_json::to_value(&dossier)?;
+        if let Some(obj) = val.as_object_mut() {
+            let blind_spot = official_outcome_index
+                .as_ref()
+                .and_then(|oi| oi.epistemic_blind_spot.clone());
+            obj.insert(
+                String::from("official_outcome_index"),
+                serde_json::to_value(official_outcome_index)?,
+            );
+            obj.insert(
+                String::from("epistemic_blind_spot"),
+                serde_json::to_value(blind_spot)?,
+            );
+            obj.insert(
+                String::from("equivocation_certificates"),
+                serde_json::to_value(equivocation_certificates)?,
+            );
+        }
+        Ok(val)
+    })
+    .await?;
+    Ok(Json(out))
 }
 
 pub async fn territory_provenance_handler(
@@ -394,6 +464,7 @@ pub async fn list_community_orgs_handler(
 /// .def.br / .tc.br) mediante organização comunitária verificada e grava prova no `audit_ledger`.
 pub async fn register_official_channel_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(authority_id): AxumPath<String>,
     Json(body): Json<OfficialChannelReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -410,7 +481,25 @@ pub async fn register_official_channel_handler(
         ))));
     }
 
-    let out = run_db(&state, move |conn| {
+    let op_keys = state.operator_public_keys_hex.clone();
+    let out = run_dual_db(&state, move |id_conn, conn| {
+        let nonce = header_str(&headers, "x-capiba-nonce");
+        let msg = format!(
+            "capiba:official-channel:v1|{authority_id}|{channel_type}|{channel_value}|{}",
+            nonce.as_deref().unwrap_or("")
+        );
+        authorize_operator_or_citizen(
+            id_conn,
+            conn,
+            &headers,
+            &op_keys,
+            !op_keys.is_empty(),
+            nonce.as_deref(),
+            None,
+            "official-channels",
+            msg.as_bytes(),
+        )?;
+
         let org_status: Option<String> = conn
             .query_row(
                 "SELECT verification_status FROM community_orgs WHERE id = ?1",

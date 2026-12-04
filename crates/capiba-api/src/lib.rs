@@ -14,7 +14,6 @@ pub mod state;
 use axum::Router;
 use axum::middleware;
 use axum::routing::{delete, get, post};
-use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
 pub use crate::error::{ApiError, ApiResult};
@@ -22,7 +21,8 @@ pub use crate::state::AppState;
 
 use crate::routes::{auth, capital, health, ledger, reputation, search, signals, territories};
 use crate::security::{
-    RateLimiter, SecurityConfig, rate_limit_middleware, security_headers_middleware,
+    RateLimiter, SecurityConfig, build_cors_layer, rate_limit_middleware,
+    security_headers_middleware,
 };
 
 pub fn create_router(state: AppState) -> Router {
@@ -53,6 +53,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
                 .put(auth::auth_update_profile_handler),
         )
         .route("/api/auth/logout", post(auth::auth_logout_handler))
+        .route(
+            "/api/auth/eligibility-pass",
+            post(auth::auth_issue_eligibility_pass_handler),
+        )
         .route("/api/auth/temporary-stays", post(auth::auth_create_stay_handler))
         .route(
             "/api/auth/temporary-stays/{stay_id}",
@@ -169,6 +173,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(capital::capital_qsa_alerts_handler),
         )
         .route(
+            "/api/capital/equivocations",
+            get(capital::capital_equivocations_handler),
+        )
+        .route(
             "/api/audit/silent-high-value",
             get(capital::audit_silent_queue_handler),
         )
@@ -184,7 +192,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         )
         .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
         .with_state(state)
-        .layer(CorsLayer::permissive());
+        .layer(build_cors_layer(&security_cfg));
 
     if static_dir.is_dir() {
         router = router.nest_service("/static-data", ServeDir::new(static_dir));
