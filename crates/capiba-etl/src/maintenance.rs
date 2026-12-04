@@ -6,88 +6,12 @@
 
 use std::path::Path;
 
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::{
+    Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
+};
 use capiba_store::error::{StoreError, StoreResult};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-
-/// Schema standalone do banco de identidade (`citizen_*` sem FKs cross-DB para `territories`
-/// ou `public_facilities`), compatível com `sql/identity_schema.sql`.
-pub const IDENTITY_SCHEMA_SQL: &str = r#"
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS citizen_accounts (
-    id TEXT PRIMARY KEY,
-    cpf_hash TEXT NOT NULL UNIQUE,
-    cpf_masked TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    housing_status TEXT NOT NULL DEFAULT 'fixed_residence' CHECK (
-        housing_status IN (
-            'fixed_residence',
-            'unhoused_vulnerability',
-            'unhoused_nomadic_choice'
-        )
-    ),
-    cep TEXT,
-    address_neighborhood TEXT NOT NULL,
-    address_city TEXT NOT NULL DEFAULT 'Recife',
-    address_state TEXT NOT NULL DEFAULT 'PE',
-    address_hash TEXT,
-    reference_facility_id TEXT,
-    home_territory_id TEXT NOT NULL,
-    home_rpa_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_citizen_accounts_home ON citizen_accounts(home_territory_id);
-CREATE INDEX IF NOT EXISTS idx_citizen_accounts_rpa ON citizen_accounts(home_rpa_id);
-
-CREATE TABLE IF NOT EXISTS citizen_sessions (
-    token_hash TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
-
-CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
-    id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    territory_id TEXT NOT NULL,
-    rpa_id TEXT,
-    stay_reason TEXT NOT NULL CHECK (
-        stay_reason IN (
-            'travel',
-            'work_or_study',
-            'family_care',
-            'medical_treatment',
-            'temporary_residence',
-            'unhoused_mobility'
-        )
-    ),
-    cep TEXT,
-    starts_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_temp_stays_account_active
-    ON citizen_temporary_stays(account_id, active, expires_at);
-
-CREATE TABLE IF NOT EXISTS citizen_profile_updates (
-    id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    changed_fields_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_profile_updates_account_created
-    ON citizen_profile_updates(account_id, created_at DESC);
-"#;
 
 const SYNTHETIC_ORG_WHERE: &str = "
     id LIKE 'org-%-forum-cidadao'
@@ -320,8 +244,8 @@ pub fn migrate_identity(
         )));
     }
 
-    let mut id_conn = open_connection(identity_db_path)?;
-    id_conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
+    let mut id_conn = open_identity_connection(identity_db_path)?;
+    init_identity_schema(&id_conn)?;
     set_owner_only_permissions(identity_db_path)?;
 
     let mut pub_conn = open_connection(public_db_path)?;
@@ -483,10 +407,55 @@ pub fn migrate_identity(
 
 #[cfg(test)]
 mod tests {
-    use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_ledger_chain};
+    use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_chain};
     use capiba_store::territory_repo::upsert_data_provenance;
 
     use super::*;
+
+    const LEGACY_CITIZEN_TABLES_SQL: &str = r#"
+        CREATE TABLE IF NOT EXISTS citizen_accounts (
+            id TEXT PRIMARY KEY,
+            cpf_hash TEXT NOT NULL UNIQUE,
+            cpf_masked TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            housing_status TEXT NOT NULL DEFAULT 'fixed_residence',
+            cep TEXT,
+            address_neighborhood TEXT NOT NULL,
+            address_city TEXT NOT NULL DEFAULT 'Recife',
+            address_state TEXT NOT NULL DEFAULT 'PE',
+            address_hash TEXT,
+            reference_facility_id TEXT,
+            home_territory_id TEXT NOT NULL,
+            home_rpa_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS citizen_sessions (
+            token_hash TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+            territory_id TEXT NOT NULL,
+            rpa_id TEXT,
+            stay_reason TEXT NOT NULL,
+            cep TEXT,
+            starts_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS citizen_profile_updates (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+            changed_fields_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+    "#;
 
     #[test]
     fn purge_synthetic_removes_pilots_clears_fks_reclassifies_and_preserves_ledger() {
@@ -731,7 +700,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM audit_ledger", [], |r| r.get(0))
             .expect("ledger after");
         assert_eq!(ledger_after, ledger_before);
-        let chain = verify_ledger_chain(&conn).expect("verify ledger");
+        let chain = verify_chain(&conn).expect("verify ledger");
         assert!(chain.valid);
 
         // Idempotente na segunda execução
@@ -755,7 +724,9 @@ mod tests {
         // Cria banco público com tabelas citizen_* (schema legado) e 1 registro em cada tabela
         {
             let pub_conn = open_connection(&pub_db).expect("open pub");
-            pub_conn.execute_batch(IDENTITY_SCHEMA_SQL).expect("create citizen tables");
+            pub_conn
+                .execute_batch(LEGACY_CITIZEN_TABLES_SQL)
+                .expect("create citizen tables");
             pub_conn
                 .execute(
                     "INSERT INTO citizen_accounts (

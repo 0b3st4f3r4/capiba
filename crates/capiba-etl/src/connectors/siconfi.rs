@@ -257,13 +257,14 @@ mod tests {
         let empty_rows = parse_siconfi_dca_rows(br#"{"items":[]}"#, 2023).expect("empty parse");
         assert!(empty_rows.is_empty());
 
-        let populated = br#"{
+        let populated = r#"{
             "items": [
                 {"conta": "12 - Educação", "coluna": "Despesas Empenhadas", "valor": 1000.50},
                 {"conta": "12 - Educação", "coluna": "Despesas Liquidadas", "valor": 900.25},
                 {"conta": "12 - Educação", "coluna": "Despesas Pagas", "valor": 850.00}
             ]
-        }"#;
+        }"#
+        .as_bytes();
         let rows = parse_siconfi_dca_rows(populated, 2023).expect("populated parse");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].policy_domain_code, "educacao");
