@@ -629,10 +629,24 @@ export async function handleGenerateDispatchPack(signalId) {
       ? `<div class="chip-list" style="margin-top:0.45rem;">
           <span class="badge badge-gold">Top-3 TSE Território:</span>
           ${topLegislators
-            .map(
-              (leg) =>
-                `<span class="badge badge-muted">${escapeHtml(leg.candidate_name || leg.name || leg.office || "Mandato")} (${escapeHtml(leg.party || leg.office || "TSE")})</span>`
-            )
+            .map((leg) => {
+              const name =
+                leg.holder_name || leg.candidate_name || leg.name || leg.role_title || "Mandato";
+              const party = leg.party_acronym || leg.party || leg.role_title || "TSE";
+              const role =
+                leg.role_title && leg.role_title !== name && leg.role_title !== party
+                  ? ` · ${escapeHtml(leg.role_title)}`
+                  : "";
+              const hasVotes =
+                leg.nominal_votes !== null &&
+                leg.nominal_votes !== undefined &&
+                leg.nominal_votes !== "" &&
+                Number.isFinite(Number(leg.nominal_votes));
+              const votes = hasVotes
+                ? ` · ${escapeHtml(Number(leg.nominal_votes).toLocaleString("pt-BR"))} votos`
+                : "";
+              return `<span class="badge badge-muted">${escapeHtml(name)} (${escapeHtml(party)})${role}${votes}</span>`;
+            })
             .join("")}
         </div>`
       : "";
