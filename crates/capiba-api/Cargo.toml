@@ -8,6 +8,10 @@ description = "Capiba Axum HTTP server serving REST API, PQC public key, static 
 [lints]
 workspace = true
 
+[features]
+default = []
+postgres = ["capiba-store/postgres"]
+
 [dependencies]
 axum.workspace = true
 base64 = "0.22"

@@ -26,6 +26,8 @@ use capiba_store::db::{
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ports::{CivicOltpStore, IdentityVaultStore};
+#[cfg(feature = "postgres")]
+use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
 use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
 use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
 
@@ -511,6 +513,10 @@ pub struct AppState {
     pub federation: Arc<Mutex<FederationRuntime>>,
     pub oltp: Arc<dyn CivicOltpStore>,
     pub identity_store: Option<Arc<dyn IdentityVaultStore>>,
+    #[cfg(feature = "postgres")]
+    pg_civic: Option<PostgresCivicStore>,
+    #[cfg(feature = "postgres")]
+    pg_identity: Option<PostgresIdentityStore>,
     pub lakehouse: Arc<CapibaLakehouse>,
     pub embedder: Arc<dyn EmbeddingPort>,
     pub mtls: MtlsConfig,
@@ -598,6 +604,56 @@ impl AppState {
             &signing_seed,
             role,
         )?;
+        let oltp_backend = env
+            .get("CAPIBA_OLTP_BACKEND")
+            .unwrap_or_else(|| String::from("sqlite"))
+            .trim()
+            .to_ascii_lowercase();
+        match oltp_backend.as_str() {
+            "" | "sqlite" | "sqlite_wal" => {}
+            "postgres" | "postgresql" | "postgres_mvcc" => {
+                #[cfg(feature = "postgres")]
+                {
+                    let pg_url = env
+                        .get("CAPIBA_DATABASE_URL")
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StoreError::BadRequest(String::from(
+                                "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
+                            ))
+                        })?;
+                    let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
+                    state.oltp = Arc::new(pg_civic.clone());
+                    if role.has_identity_db() {
+                        let pg_id_url = env
+                            .get("CAPIBA_IDENTITY_DATABASE_URL")
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                StoreError::BadRequest(String::from(
+                                    "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
+                                ))
+                            })?;
+                        let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
+                        state.identity_store = Some(Arc::new(pg_id.clone()));
+                        state.pg_identity = Some(pg_id);
+                    }
+                    state.pg_civic = Some(pg_civic);
+                }
+                #[cfg(not(feature = "postgres"))]
+                {
+                    return Err(StoreError::BadRequest(String::from(
+                        "CAPIBA_OLTP_BACKEND=postgres requer capiba-api compilado com --features postgres.",
+                    )));
+                }
+            }
+            other => {
+                return Err(StoreError::BadRequest(format!(
+                    "CAPIBA_OLTP_BACKEND inválido ('{other}'); use 'sqlite' ou 'postgres'."
+                )));
+            }
+        }
         if let Some(lk_dir) = env
             .get("CAPIBA_LAKEHOUSE_DIR")
             .map(PathBuf::from)
@@ -789,6 +845,10 @@ impl AppState {
             federation,
             oltp,
             identity_store,
+            #[cfg(feature = "postgres")]
+            pg_civic: None,
+            #[cfg(feature = "postgres")]
+            pg_identity: None,
             lakehouse,
             embedder,
             mtls: MtlsConfig::default(),
@@ -799,6 +859,22 @@ impl AppState {
             email: EmailConfig::default(),
             govbr: GovBrConfig::default(),
         })
+    }
+
+    /// Inicializa schemas OLTP adicionais quando um backend PostgreSQL está configurado.
+    pub async fn ensure_oltp_schema(&self) -> StoreResult<()> {
+        #[cfg(feature = "postgres")]
+        {
+            if let Some(ref pg) = self.pg_civic
+                && !self.role.is_read_replica()
+            {
+                pg.init_schema().await?;
+            }
+            if let Some(ref pg_id) = self.pg_identity {
+                pg_id.init_identity_schema().await?;
+            }
+        }
+        Ok(())
     }
 }
 

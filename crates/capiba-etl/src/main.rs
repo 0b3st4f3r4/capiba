@@ -3,9 +3,15 @@
 use std::path::PathBuf;
 
 use capiba_etl::connectors::channels::seed_verified_federal_channels;
+use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
 use capiba_etl::connectors::ibge::ingest_ibge_official_bairros;
-use capiba_etl::connectors::ibge_malhas_bairros::sync_ibge_bairros_geojson;
+use capiba_etl::connectors::ibge_malhas_bairros::{
+    sync_ibge_bairros_geojson, sync_ibge_multilayer_rural_batch,
+};
 use capiba_etl::connectors::inep::{import_inep_schools_csv, sync_inep_schools};
+use capiba_etl::connectors::mapas_culturais::{
+    import_mapas_culturais_json, sync_mapas_culturais,
+};
 use capiba_etl::connectors::oscs::sync_oscs_ipea;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch;
 use capiba_etl::connectors::pncp::sync_pncp_and_qsa;
@@ -32,7 +38,11 @@ async fn handle_subcommand() -> Option<i32> {
     let first = raw_args.peek()?.clone();
     if !matches!(
         first.as_str(),
-        "purge-synthetic" | "migrate-identity" | "sync-tse-dump" | "re-enrich-offline"
+        "purge-synthetic"
+            | "migrate-identity"
+            | "sync-tse-dump"
+            | "re-enrich-offline"
+            | "sync-hero-bank"
     ) {
         return None;
     }
@@ -179,6 +189,30 @@ async fn handle_subcommand() -> Option<i32> {
                 }
             }
         }
+        "sync-hero-bank" => {
+            let mut output_dir = PathBuf::from("web/assets/hero");
+            while let Some(arg) = raw_args.next() {
+                match arg.as_str() {
+                    "--output" | "--out-dir" => {
+                        if let Some(v) = raw_args.next() {
+                            output_dir = PathBuf::from(v);
+                        }
+                    }
+                    "--capitals" => {}
+                    _ => {}
+                }
+            }
+            match sync_capitals_hero_bank(&output_dir).await {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Erro ao sincronizar banco curado hero: {err}");
+                    Some(1)
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -201,6 +235,10 @@ async fn main() {
     let mut activate_above_pop: Option<f64> = None;
     let mut sync_bairros = false;
     let mut sync_bairros_geojson = false;
+    let mut sync_setores_rurais = false;
+    let mut sync_mapas_culturais_flag = false;
+    let mut import_mapas_culturais_path: Option<PathBuf> = None;
+    let mut batch_limit: Option<usize> = None;
     let mut sync_senado = false;
     let mut sync_qsa = false;
     let mut sync_outcomes = false;
@@ -238,6 +276,14 @@ async fn main() {
             }
             "--sync-bairros" => sync_bairros = true,
             "--sync-bairros-geojson" => sync_bairros_geojson = true,
+            "--sync-setores-rurais" => sync_setores_rurais = true,
+            "--sync-mapas-culturais" => sync_mapas_culturais_flag = true,
+            "--import-mapas-culturais" => {
+                import_mapas_culturais_path = args.next().map(PathBuf::from);
+            }
+            "--limit" => {
+                batch_limit = args.next().and_then(|v| v.trim().parse::<usize>().ok());
+            }
             "--sync-senado" => sync_senado = true,
             "--sync-qsa" => sync_qsa = true,
             "--sync-outcomes" => sync_outcomes = true,
@@ -457,6 +503,56 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar resultados IDEB/SIM/PIB: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(json_p) = import_mapas_culturais_path {
+        match import_mapas_culturais_json(&opts.db_path, &json_p, city_uf.as_deref()) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao importar JSON Mapas Culturais: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_mapas_culturais_flag {
+        match sync_mapas_culturais(&opts.db_path, city_uf.as_deref(), batch_limit, opts.online)
+            .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Mapas Culturais / MinC: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_setores_rurais {
+        match sync_ibge_multilayer_rural_batch(
+            &opts.db_path,
+            &opts.static_dir,
+            std::path::Path::new("data/raw"),
+            city_uf.as_deref(),
+            batch_limit,
+            opts.online,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar distritos e setores rurais/urbanos em lote: {err}");
                 std::process::exit(1);
             }
         }

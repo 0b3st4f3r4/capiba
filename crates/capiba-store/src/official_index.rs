@@ -29,6 +29,11 @@ pub struct OfficialOutcomeIndicatorsOut {
     pub pib_per_capita_brl: Option<f64>,
     pub loa_execution_ppm: Option<i64>,
     pub loa_execution_pct: Option<f64>,
+    pub cnes_per_100k: Option<f64>,
+    pub schools_per_10k_youth: Option<f64>,
+    pub official_provenance_coverage_pct: Option<f64>,
+    pub pncp_transparency_pct: Option<f64>,
+    pub cultural_sports_per_100k: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +146,9 @@ fn load_territory_official_indicators(
                'saneamento_adequado_pct',
                'taxa_alfabetizacao_pct',
                'renda_domiciliar_per_capita_brl',
-               'pib_per_capita_brl'
+               'pib_per_capita_brl',
+               'populacao_total',
+               'populacao_0_17'
            )
          ORDER BY reference_year DESC, updated_at DESC, id DESC",
     )?;
@@ -355,6 +362,48 @@ fn compute_epistemic_blind_spot(
     }))
 }
 
+fn load_territory_provenance_by_source(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT source_code, status
+         FROM territory_data_provenance
+         WHERE territory_id = ?1",
+    )?;
+    let rows = stmt.query_map([territory_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (code, status) = row?;
+        map.insert(code, status);
+    }
+    Ok(map)
+}
+
+fn load_facility_counts_by_surface(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<(i64, i64, i64)> {
+    conn.query_row(
+        "WITH RECURSIVE territory_subtree(id) AS (
+            SELECT id FROM territories WHERE id = ?1
+            UNION ALL
+            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+         )
+         SELECT
+            COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)
+         FROM public_facilities
+         WHERE territory_id IN (SELECT id FROM territory_subtree)",
+        [territory_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map_err(Into::into)
+}
+
 pub(crate) fn compute_official_outcome_bundle(
     conn: &Connection,
     territory_id: &str,
@@ -368,8 +417,11 @@ pub(crate) fn compute_official_outcome_bundle(
     let (loa_authorized_brl, loa_paid_brl, loa_execution_ppm) =
         load_latest_loa_execution(conn, &prov_and_loa_tid)?;
 
-    // Contadores de proveniência oficial (Política Zero Dado Sintético)
+    // Contadores e detalhe por fonte de proveniência oficial (Política Zero Dado Sintético)
     let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
+    let prov_by_source = load_territory_provenance_by_source(conn, &prov_and_loa_tid)?;
+    let (cnes_count, school_count, cultural_count) =
+        load_facility_counts_by_surface(conn, territory_id)?;
 
     let ideb_ai_x10000 = raw_indicators.get("ideb_anos_iniciais").copied();
     let ideb_af_x10000 = raw_indicators.get("ideb_anos_finais").copied();
@@ -380,6 +432,65 @@ pub(crate) fn compute_official_outcome_bundle(
         .get("renda_domiciliar_per_capita_brl")
         .copied();
     let pib_pc_x10000 = raw_indicators.get("pib_per_capita_brl").copied();
+    let pop_total = raw_indicators
+        .get("populacao_total")
+        .copied()
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&p| p >= 100);
+    let pop_youth = raw_indicators
+        .get("populacao_0_17")
+        .copied()
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&p| p >= 100);
+
+    let is_source_audited = |src: &str| -> bool {
+        matches!(
+            prov_by_source.get(src).map(String::as_str),
+            Some("ingested" | "measured_zero")
+        )
+    };
+
+    let cnes_per_100k_x100 = if let Some(pop) = pop_total
+        && is_source_audited("cnes_datasus")
+    {
+        Some((i128::from(cnes_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+    } else {
+        None
+    };
+
+    let schools_per_10k_youth_x100 = if let Some(youth) = pop_youth
+        && is_source_audited("inep_censo_escolar")
+    {
+        Some((i128::from(school_count.max(0)) * 1_000_000 / i128::from(youth)) as i64)
+    } else {
+        None
+    };
+
+    let cultural_sports_per_100k_x100 = if let Some(pop) = pop_total
+        && is_source_audited("mapas_culturais")
+    {
+        Some((i128::from(cultural_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+    } else {
+        None
+    };
+
+    // Transparência PNCP: SCALE quando ingerido ou measured_zero; None se pendente/indisponível
+    // ou entity_omission_verified (para evitar dupla penalidade além de `opacity_penalty_ppm`).
+    let pncp_transparency_ppm = match prov_by_source.get("pncp_contracts").map(String::as_str) {
+        Some("ingested" | "measured_zero") => Some(SCALE),
+        _ => None,
+    };
+
+    let audited_ok = prov
+        .ingested_sources
+        .saturating_add(prov.measured_zero_sources)
+        .saturating_add(prov.inapplicable_sources);
+    let prov_denom = audited_ok.saturating_add(prov.entity_omissions_verified);
+    let official_provenance_coverage_ppm = if prov_denom >= 3 {
+        Some((i64::from(audited_ok).saturating_mul(SCALE)) / i64::from(prov_denom))
+    } else {
+        None
+    };
 
     let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
 
@@ -390,6 +501,11 @@ pub(crate) fn compute_official_outcome_bundle(
         sanitation_pct_x10: san_pct_x10000.map(|v| div_round(v, 1_000)),
         literacy_pct_x10: lit_pct_x10000.map(|v| div_round(v, 1_000)),
         loa_execution_ppm,
+        cnes_per_100k_x100,
+        schools_per_10k_youth_x100,
+        official_provenance_coverage_ppm,
+        pncp_transparency_ppm,
+        cultural_sports_per_100k_x100,
         ingested_sources: prov.ingested_sources,
         entity_omissions_verified: prov.entity_omissions_verified,
         pending_connectors: prov.pending_connectors,
@@ -440,6 +556,11 @@ pub(crate) fn compute_official_outcome_bundle(
             pib_per_capita_brl: x10000_to_f64(pib_pc_x10000),
             loa_execution_ppm,
             loa_execution_pct: ppm_to_pct_opt(loa_execution_ppm),
+            cnes_per_100k: cnes_per_100k_x100.map(|v| (v as f64) / 100.0),
+            schools_per_10k_youth: schools_per_10k_youth_x100.map(|v| (v as f64) / 100.0),
+            official_provenance_coverage_pct: ppm_to_pct_opt(official_provenance_coverage_ppm),
+            pncp_transparency_pct: ppm_to_pct_opt(pncp_transparency_ppm),
+            cultural_sports_per_100k: cultural_sports_per_100k_x100.map(|v| (v as f64) / 100.0),
         },
     };
 

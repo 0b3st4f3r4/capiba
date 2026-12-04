@@ -1512,9 +1512,9 @@ export async function loadTerritoryDossier(territoryId) {
             ${wasmDiag && wasmDiag.ok ? `<span class="badge ${wasmDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM Diagnose: ${escapeHtml(wasmDiag.binding_axis)} (${wasmDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmDiag.abi_version)}` : "JS Fallback"})</span>` : ""}
           </div>
           <div class="axis-list">
-            ${renderAxisBar("Eixo Vital (S_vital)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
-            ${renderAxisBar("Eixo Epistêmico (S_epi)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
-            ${renderAxisBar("Eixo Governança (S_gov)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
+            ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
+            ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
+            ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
           </div>
           ${repLoad?.explanation ? `<p class="item-meta" style="margin-top:0.4rem;">${escapeHtml(repLoad.explanation)}</p>` : ""}
         </div>

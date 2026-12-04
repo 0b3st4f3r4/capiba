@@ -1,6 +1,548 @@
 {
-  "version": 1,
-  "description": "Banco curado local para imagens de fundo do hero por codigo IBGE (7 digitos) ou UF.",
-  "cities": {},
-  "ufs": {}
+  "cities": {
+    "1100205": {
+      "city_name": "Porto Velho",
+      "credit": "Heitor Carvalho Jorge",
+      "file": "cities/1100205.jpg",
+      "height": 1229,
+      "license": "CC BY 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Porto_Velho_RO.jpg",
+      "uf": "RO",
+      "width": 960
+    },
+    "1200401": {
+      "city_name": "Rio Branco",
+      "credit": "Sérgio Vale / Secom - Guilherme Noronha/ Secom",
+      "file": "cities/1200401.jpg",
+      "height": 1126,
+      "license": "CC BY 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:RioBrancoMontagem.jpg",
+      "uf": "AC",
+      "width": 960
+    },
+    "1302603": {
+      "city_name": "Manaus",
+      "credit": "See above. Compilation: Heitor Carvalho Jorge",
+      "file": "cities/1302603.png",
+      "height": 1222,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Collage_Manaus.png",
+      "uf": "AM",
+      "width": 960
+    },
+    "1400100": {
+      "city_name": "Boa Vista",
+      "credit": "Allice Hunter (compilation)",
+      "file": "cities/1400100.jpg",
+      "height": 1410,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Montagem_Boa_Vista,_Roraima.jpg",
+      "uf": "RR",
+      "width": 960
+    },
+    "1501402": {
+      "city_name": "Belém",
+      "credit": "Heitor Carvalho Jorge",
+      "file": "cities/1501402.jpg",
+      "height": 960,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Montagem_Bel%C3%A9m.jpg",
+      "uf": "PA",
+      "width": 960
+    },
+    "1600303": {
+      "city_name": "Macapá",
+      "credit": "Allice Hunter",
+      "file": "cities/1600303.jpg",
+      "height": 1146,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Macap%C3%A1_Montage_(2021)_2.jpg",
+      "uf": "AP",
+      "width": 960
+    },
+    "1721000": {
+      "city_name": "Palmas",
+      "credit": "MTur Destinos",
+      "file": "cities/1721000.jpg",
+      "height": 539,
+      "license": "Attribution",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Palmas_TO_-_40212596765.jpg",
+      "uf": "TO",
+      "width": 960
+    },
+    "2111300": {
+      "city_name": "São Luís",
+      "credit": "Marcus Guimarães from Nova Friburgo, Brazil",
+      "file": "cities/2111300.jpg",
+      "height": 720,
+      "license": "CC BY 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:SaoLuis-Street2.jpg",
+      "uf": "MA",
+      "width": 960
+    },
+    "2211001": {
+      "city_name": "Teresina",
+      "credit": "Olavomm",
+      "file": "cities/2211001.jpg",
+      "height": 653,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Teresina_Rio_Poti.JPG",
+      "uf": "PI",
+      "width": 960
+    },
+    "2304400": {
+      "city_name": "Fortaleza",
+      "credit": "Rafael Ramos e David Andrade",
+      "file": "cities/2304400.jpg",
+      "height": 585,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Praia_do_Mucuripe.jpg",
+      "uf": "CE",
+      "width": 960
+    },
+    "2408102": {
+      "city_name": "Natal",
+      "credit": "Ney Douglas/MTur Destinos",
+      "file": "cities/2408102.jpg",
+      "height": 644,
+      "license": "Attribution",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Natal,_capital_do_Rio_Grande_do_Norte,_Brasil.jpg",
+      "uf": "RN",
+      "width": 960
+    },
+    "2507507": {
+      "city_name": "João Pessoa",
+      "credit": "Marcos Elias de Oliveira Júnior",
+      "file": "cities/2507507.jpg",
+      "height": 640,
+      "license": "CC0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Jo%C3%A3o_Pessoa_(Para%C3%ADba).jpg",
+      "uf": "PB",
+      "width": 960
+    },
+    "2611606": {
+      "city_name": "Recife",
+      "credit": "Portal da Copa/ME",
+      "file": "cities/2611606.jpg",
+      "height": 640,
+      "license": "CC BY 3.0 br",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Recife_-_In%C3%ADcio_da_Avenida_Boa_Viagem.jpg",
+      "uf": "PE",
+      "width": 960
+    },
+    "2704302": {
+      "city_name": "Maceió",
+      "credit": "No machine-readable author provided. Danilobd~commonswiki assumed (based on cop…",
+      "file": "cities/2704302.jpg",
+      "height": 720,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Pv2.jpg",
+      "uf": "AL",
+      "width": 960
+    },
+    "2800308": {
+      "city_name": "Aracaju",
+      "credit": "E-Sergipe",
+      "file": "cities/2800308.jpg",
+      "height": 625,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Curva_da_Avenida_Beira_Mar_Aracaju.jpg",
+      "uf": "SE",
+      "width": 960
+    },
+    "2927408": {
+      "city_name": "Salvador",
+      "credit": "Wikimedia Commons · Salvador",
+      "file": "cities/2927408.jpg",
+      "height": 768,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:SalvadorDaBahiaPalacioRioBranco.jpg",
+      "uf": "BA",
+      "width": 960
+    },
+    "3106200": {
+      "city_name": "Belo Horizonte",
+      "credit": "copagov",
+      "file": "cities/3106200.jpg",
+      "height": 640,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Belo_Horizonte,_Brasil_horizon_view.jpg",
+      "uf": "MG",
+      "width": 960
+    },
+    "3205309": {
+      "city_name": "Vitória",
+      "credit": "Rafael Deminicis",
+      "file": "cities/3205309.jpg",
+      "height": 720,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Vista_da_cidade_de_Vit%C3%B3ria_ES_a_partir_da_Pedra_dos_Dois_Olhos_1.jpg",
+      "uf": "ES",
+      "width": 960
+    },
+    "3304557": {
+      "city_name": "Rio de Janeiro",
+      "credit": "Rafael Rabello de Barros",
+      "file": "cities/3304557.jpg",
+      "height": 513,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Cidade_Maravilhosa.jpg",
+      "uf": "RJ",
+      "width": 960
+    },
+    "3550308": {
+      "city_name": "São Paulo",
+      "credit": "Thomas Hobbs",
+      "file": "cities/3550308.jpg",
+      "height": 639,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Sao_Paulo_Skyline_in_Brazil.jpg",
+      "uf": "SP",
+      "width": 960
+    },
+    "4106902": {
+      "city_name": "Curitiba",
+      "credit": "mariordo59 from Santo Domingo, Dominican Republic",
+      "file": "cities/4106902.jpg",
+      "height": 640,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Curitiba_Eixos_e_densidade_78_(24160257688).jpg",
+      "uf": "PR",
+      "width": 960
+    },
+    "4205407": {
+      "city_name": "Florianópolis",
+      "credit": "Herr stahlhoefer",
+      "file": "cities/4205407.jpg",
+      "height": 720,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Floripa_Beira_Mar_Norte.jpg",
+      "uf": "SC",
+      "width": 960
+    },
+    "4314902": {
+      "city_name": "Porto Alegre",
+      "credit": "TimBray",
+      "file": "cities/4314902.jpg",
+      "height": 720,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Aerial_view_of_the_point_of_Porto_Alegre_extending_into_Gua%C3%ADba_Lake.jpg",
+      "uf": "RS",
+      "width": 960
+    },
+    "5002704": {
+      "city_name": "Campo Grande",
+      "credit": "Compilation by Heitor Carvalho Jorge",
+      "file": "cities/5002704.png",
+      "height": 1200,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Campo_Grande_Collage.png",
+      "uf": "MS",
+      "width": 960
+    },
+    "5103403": {
+      "city_name": "Cuiabá",
+      "credit": "Mateus Hidalgo",
+      "file": "cities/5103403.jpg",
+      "height": 1280,
+      "license": "CC BY-SA 2.5 br",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Cuiaba2.jpg",
+      "uf": "MT",
+      "width": 960
+    },
+    "5208707": {
+      "city_name": "Goiânia",
+      "credit": "Compilation by Heitor Carvalho Jorge",
+      "file": "cities/5208707.png",
+      "height": 1280,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Goi%C3%A2nia_Collage.png",
+      "uf": "GO",
+      "width": 960
+    },
+    "5300108": {
+      "city_name": "Brasília",
+      "credit": "Arturdiasr",
+      "file": "cities/5300108.jpg",
+      "height": 459,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Planalto_Central_(cropped).jpg",
+      "uf": "DF",
+      "width": 960
+    }
+  },
+  "description": "Banco curado local para imagens de fundo do hero por codigo IBGE (7 digitos) e fallback por UF (27 capitais).",
+  "ufs": {
+    "AC": {
+      "city_name": "Rio Branco",
+      "credit": "Sérgio Vale / Secom - Guilherme Noronha/ Secom",
+      "file": "cities/1200401.jpg",
+      "height": 1126,
+      "license": "CC BY 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:RioBrancoMontagem.jpg",
+      "uf": "AC",
+      "width": 960
+    },
+    "AL": {
+      "city_name": "Maceió",
+      "credit": "No machine-readable author provided. Danilobd~commonswiki assumed (based on cop…",
+      "file": "cities/2704302.jpg",
+      "height": 720,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Pv2.jpg",
+      "uf": "AL",
+      "width": 960
+    },
+    "AM": {
+      "city_name": "Manaus",
+      "credit": "See above. Compilation: Heitor Carvalho Jorge",
+      "file": "cities/1302603.png",
+      "height": 1222,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Collage_Manaus.png",
+      "uf": "AM",
+      "width": 960
+    },
+    "AP": {
+      "city_name": "Macapá",
+      "credit": "Allice Hunter",
+      "file": "cities/1600303.jpg",
+      "height": 1146,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Macap%C3%A1_Montage_(2021)_2.jpg",
+      "uf": "AP",
+      "width": 960
+    },
+    "BA": {
+      "city_name": "Salvador",
+      "credit": "Wikimedia Commons · Salvador",
+      "file": "cities/2927408.jpg",
+      "height": 768,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:SalvadorDaBahiaPalacioRioBranco.jpg",
+      "uf": "BA",
+      "width": 960
+    },
+    "CE": {
+      "city_name": "Fortaleza",
+      "credit": "Rafael Ramos e David Andrade",
+      "file": "cities/2304400.jpg",
+      "height": 585,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Praia_do_Mucuripe.jpg",
+      "uf": "CE",
+      "width": 960
+    },
+    "DF": {
+      "city_name": "Brasília",
+      "credit": "Arturdiasr",
+      "file": "cities/5300108.jpg",
+      "height": 459,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Planalto_Central_(cropped).jpg",
+      "uf": "DF",
+      "width": 960
+    },
+    "ES": {
+      "city_name": "Vitória",
+      "credit": "Rafael Deminicis",
+      "file": "cities/3205309.jpg",
+      "height": 720,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Vista_da_cidade_de_Vit%C3%B3ria_ES_a_partir_da_Pedra_dos_Dois_Olhos_1.jpg",
+      "uf": "ES",
+      "width": 960
+    },
+    "GO": {
+      "city_name": "Goiânia",
+      "credit": "Compilation by Heitor Carvalho Jorge",
+      "file": "cities/5208707.png",
+      "height": 1280,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Goi%C3%A2nia_Collage.png",
+      "uf": "GO",
+      "width": 960
+    },
+    "MA": {
+      "city_name": "São Luís",
+      "credit": "Marcus Guimarães from Nova Friburgo, Brazil",
+      "file": "cities/2111300.jpg",
+      "height": 720,
+      "license": "CC BY 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:SaoLuis-Street2.jpg",
+      "uf": "MA",
+      "width": 960
+    },
+    "MG": {
+      "city_name": "Belo Horizonte",
+      "credit": "copagov",
+      "file": "cities/3106200.jpg",
+      "height": 640,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Belo_Horizonte,_Brasil_horizon_view.jpg",
+      "uf": "MG",
+      "width": 960
+    },
+    "MS": {
+      "city_name": "Campo Grande",
+      "credit": "Compilation by Heitor Carvalho Jorge",
+      "file": "cities/5002704.png",
+      "height": 1200,
+      "license": "CC BY-SA 4.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Campo_Grande_Collage.png",
+      "uf": "MS",
+      "width": 960
+    },
+    "MT": {
+      "city_name": "Cuiabá",
+      "credit": "Mateus Hidalgo",
+      "file": "cities/5103403.jpg",
+      "height": 1280,
+      "license": "CC BY-SA 2.5 br",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Cuiaba2.jpg",
+      "uf": "MT",
+      "width": 960
+    },
+    "PA": {
+      "city_name": "Belém",
+      "credit": "Heitor Carvalho Jorge",
+      "file": "cities/1501402.jpg",
+      "height": 960,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Montagem_Bel%C3%A9m.jpg",
+      "uf": "PA",
+      "width": 960
+    },
+    "PB": {
+      "city_name": "João Pessoa",
+      "credit": "Marcos Elias de Oliveira Júnior",
+      "file": "cities/2507507.jpg",
+      "height": 640,
+      "license": "CC0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Jo%C3%A3o_Pessoa_(Para%C3%ADba).jpg",
+      "uf": "PB",
+      "width": 960
+    },
+    "PE": {
+      "city_name": "Recife",
+      "credit": "Portal da Copa/ME",
+      "file": "cities/2611606.jpg",
+      "height": 640,
+      "license": "CC BY 3.0 br",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Recife_-_In%C3%ADcio_da_Avenida_Boa_Viagem.jpg",
+      "uf": "PE",
+      "width": 960
+    },
+    "PI": {
+      "city_name": "Teresina",
+      "credit": "Olavomm",
+      "file": "cities/2211001.jpg",
+      "height": 653,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Teresina_Rio_Poti.JPG",
+      "uf": "PI",
+      "width": 960
+    },
+    "PR": {
+      "city_name": "Curitiba",
+      "credit": "mariordo59 from Santo Domingo, Dominican Republic",
+      "file": "cities/4106902.jpg",
+      "height": 640,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Curitiba_Eixos_e_densidade_78_(24160257688).jpg",
+      "uf": "PR",
+      "width": 960
+    },
+    "RJ": {
+      "city_name": "Rio de Janeiro",
+      "credit": "Rafael Rabello de Barros",
+      "file": "cities/3304557.jpg",
+      "height": 513,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Cidade_Maravilhosa.jpg",
+      "uf": "RJ",
+      "width": 960
+    },
+    "RN": {
+      "city_name": "Natal",
+      "credit": "Ney Douglas/MTur Destinos",
+      "file": "cities/2408102.jpg",
+      "height": 644,
+      "license": "Attribution",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Natal,_capital_do_Rio_Grande_do_Norte,_Brasil.jpg",
+      "uf": "RN",
+      "width": 960
+    },
+    "RO": {
+      "city_name": "Porto Velho",
+      "credit": "Heitor Carvalho Jorge",
+      "file": "cities/1100205.jpg",
+      "height": 1229,
+      "license": "CC BY 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Porto_Velho_RO.jpg",
+      "uf": "RO",
+      "width": 960
+    },
+    "RR": {
+      "city_name": "Boa Vista",
+      "credit": "Allice Hunter (compilation)",
+      "file": "cities/1400100.jpg",
+      "height": 1410,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Montagem_Boa_Vista,_Roraima.jpg",
+      "uf": "RR",
+      "width": 960
+    },
+    "RS": {
+      "city_name": "Porto Alegre",
+      "credit": "TimBray",
+      "file": "cities/4314902.jpg",
+      "height": 720,
+      "license": "CC BY-SA 3.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Aerial_view_of_the_point_of_Porto_Alegre_extending_into_Gua%C3%ADba_Lake.jpg",
+      "uf": "RS",
+      "width": 960
+    },
+    "SC": {
+      "city_name": "Florianópolis",
+      "credit": "Herr stahlhoefer",
+      "file": "cities/4205407.jpg",
+      "height": 720,
+      "license": "Public domain",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Floripa_Beira_Mar_Norte.jpg",
+      "uf": "SC",
+      "width": 960
+    },
+    "SE": {
+      "city_name": "Aracaju",
+      "credit": "E-Sergipe",
+      "file": "cities/2800308.jpg",
+      "height": 625,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Curva_da_Avenida_Beira_Mar_Aracaju.jpg",
+      "uf": "SE",
+      "width": 960
+    },
+    "SP": {
+      "city_name": "São Paulo",
+      "credit": "Thomas Hobbs",
+      "file": "cities/3550308.jpg",
+      "height": 639,
+      "license": "CC BY-SA 2.0",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Sao_Paulo_Skyline_in_Brazil.jpg",
+      "uf": "SP",
+      "width": 960
+    },
+    "TO": {
+      "city_name": "Palmas",
+      "credit": "MTur Destinos",
+      "file": "cities/1721000.jpg",
+      "height": 539,
+      "license": "Attribution",
+      "page_url": "https://commons.wikimedia.org/wiki/File:Palmas_TO_-_40212596765.jpg",
+      "uf": "TO",
+      "width": 960
+    }
+  },
+  "version": 1
 }

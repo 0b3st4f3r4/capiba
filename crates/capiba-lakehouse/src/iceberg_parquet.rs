@@ -1,0 +1,1163 @@
+#![forbid(unsafe_code)]
+
+//! Serialização colunar Arrow + Apache Parquet para as camadas Prata/Ouro
+//! (`feature = "iceberg-arrow"`, política zero-float estrita) e camada Vetorial
+//! colunar (`feature = "lance-native"` via [`ParquetVectorStore`]).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::builder::{
+    BooleanBuilder, FixedSizeListBuilder, Float32Builder, Int32Builder, Int64Builder,
+    StringBuilder, UInt8Builder, UInt32Builder,
+};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, UInt8Array, UInt32Array,
+};
+use arrow_schema::{DataType, Field, Schema};
+use capiba_stoch::disclosure::CoddStatusTag;
+use capiba_store::ports::BoxFuture;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{LakehouseError, LakehouseResult};
+use crate::iceberg::{CoddMetricCell, GoldTerritorySnapshot, SilverRow};
+use crate::vector::{
+    EmbeddingSpec, EvidenceProvenanceClass, HybridRetrievalOutcome, HybridVectorLakehousePort,
+    RetrievedEvidenceHit, SanitizedVectorChunk, VectorCollection, VectorScopeFilter, l2_normalize,
+    tokenize_pt_ascii,
+};
+
+fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
+    LakehouseError::BadRequest(format!("Parquet/Arrow ({ctx}): {err}"))
+}
+
+/// Garante que tabelas Prata e Ouro nunca utilizem `Float16`, `Float32` ou `Float64`.
+pub fn verify_zero_float_schema(schema: &Schema) -> LakehouseResult<()> {
+    fn check_dt(name: &str, dt: &DataType) -> LakehouseResult<()> {
+        match dt {
+            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+                Err(LakehouseError::BadRequest(format!(
+                    "Violação da política zero-float no schema Iceberg: coluna '{name}' usa {dt:?}."
+                )))
+            }
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+                check_dt(name, f.data_type())
+            }
+            DataType::Struct(fields) => {
+                for f in fields {
+                    check_dt(f.name(), f.data_type())?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    for field in schema.fields() {
+        check_dt(field.name(), field.data_type())?;
+    }
+    Ok(())
+}
+
+fn silver_indicators_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("territory_id", DataType::Utf8, false),
+        Field::new("uf", DataType::Utf8, false),
+        Field::new("valid_year", DataType::Int32, false),
+        Field::new("recorded_at", DataType::Utf8, false),
+        Field::new("s_epi_ppm", DataType::Int64, true),
+        Field::new("s_epi_codd_tag", DataType::UInt8, false),
+        Field::new("s_vital_ppm", DataType::Int64, true),
+        Field::new("s_vital_codd_tag", DataType::UInt8, false),
+        Field::new("s_gov_ppm", DataType::Int64, true),
+        Field::new("s_gov_codd_tag", DataType::UInt8, false),
+        Field::new("theta_basin_ppm", DataType::Int64, true),
+        Field::new("theta_basin_codd_tag", DataType::UInt8, false),
+        Field::new("reserve_i64", DataType::Int64, false),
+        Field::new("absorbed", DataType::Boolean, false),
+        Field::new("source_payload_sha256", DataType::Utf8, false),
+    ]))
+}
+
+fn gold_snapshots_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("territory_id", DataType::Utf8, false),
+        Field::new("uf", DataType::Utf8, false),
+        Field::new("valid_year", DataType::Int32, false),
+        Field::new("iceberg_snapshot_id", DataType::Int64, false),
+        Field::new("level1_packed_byte", DataType::UInt8, false),
+        Field::new("s_epi_ppm", DataType::Int64, true),
+        Field::new("s_vital_ppm", DataType::Int64, true),
+        Field::new("s_gov_ppm", DataType::Int64, true),
+        Field::new("bitemporal_responsibility_ppm", DataType::Int64, true),
+        Field::new("lpa_mu_ppm", DataType::Int64, false),
+        Field::new("lpa_lambda_ppm", DataType::Int64, false),
+        Field::new("lpa_certainty_ppm", DataType::Int64, false),
+        Field::new("lpa_contradiction_ppm", DataType::Int64, false),
+        Field::new("lpa_overdetermined", DataType::Boolean, false),
+        Field::new("theta_basin_ppm", DataType::Int64, true),
+        Field::new("trajectory_absorbed", DataType::Boolean, false),
+        Field::new("ruin_step", DataType::UInt32, true),
+        Field::new("inputs_sha256_hex", DataType::Utf8, false),
+    ]))
+}
+
+fn write_batch_parquet(batch: &RecordBatch, path: &Path) -> LakehouseResult<u64> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("parquet.tmp");
+    {
+        let file = File::create(&tmp)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
+            .map_err(|e| pq_err("writer_new", e))?;
+        writer.write(batch).map_err(|e| pq_err("writer_write", e))?;
+        writer.close().map_err(|e| pq_err("writer_close", e))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(std::fs::metadata(path)?.len())
+}
+
+fn down_str(batch: &RecordBatch, idx: usize) -> LakehouseResult<&StringArray> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| pq_err("downcast_utf8", idx))
+}
+
+fn down_i32(batch: &RecordBatch, idx: usize) -> LakehouseResult<&Int32Array> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| pq_err("downcast_i32", idx))
+}
+
+fn down_i64(batch: &RecordBatch, idx: usize) -> LakehouseResult<&Int64Array> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| pq_err("downcast_i64", idx))
+}
+
+fn down_u8(batch: &RecordBatch, idx: usize) -> LakehouseResult<&UInt8Array> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .ok_or_else(|| pq_err("downcast_u8", idx))
+}
+
+fn down_u32(batch: &RecordBatch, idx: usize) -> LakehouseResult<&UInt32Array> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .ok_or_else(|| pq_err("downcast_u32", idx))
+}
+
+fn down_bool(batch: &RecordBatch, idx: usize) -> LakehouseResult<&BooleanArray> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or_else(|| pq_err("downcast_bool", idx))
+}
+
+fn push_opt_i64(b: &mut Int64Builder, v: Option<i64>) {
+    match v {
+        Some(n) => b.append_value(n),
+        None => b.append_null(),
+    }
+}
+
+/// Escreve linhas [`SilverRow::OfficialIndicator`] em Parquet colunar estrito sem floats.
+pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> LakehouseResult<u64> {
+    let schema = silver_indicators_schema();
+    verify_zero_float_schema(&schema)?;
+
+    let mut territory_id = StringBuilder::new();
+    let mut uf = StringBuilder::new();
+    let mut valid_year = Int32Builder::new();
+    let mut recorded_at = StringBuilder::new();
+    let mut s_epi_val = Int64Builder::new();
+    let mut s_epi_tag = UInt8Builder::new();
+    let mut s_vital_val = Int64Builder::new();
+    let mut s_vital_tag = UInt8Builder::new();
+    let mut s_gov_val = Int64Builder::new();
+    let mut s_gov_tag = UInt8Builder::new();
+    let mut theta_val = Int64Builder::new();
+    let mut theta_tag = UInt8Builder::new();
+    let mut reserve_i64 = Int64Builder::new();
+    let mut absorbed = BooleanBuilder::new();
+    let mut source_sha = StringBuilder::new();
+
+    for row in rows {
+        let SilverRow::OfficialIndicator {
+            territory_id: tid,
+            uf: row_uf,
+            valid_year: yr,
+            recorded_at: rec,
+            s_epi_ppm,
+            s_vital_ppm,
+            s_gov_ppm,
+            theta_basin_ppm,
+            reserve_i64: res,
+            absorbed: abs,
+            source_payload_sha256: sha,
+        } = row
+        else {
+            return Err(LakehouseError::BadRequest(String::from(
+                "write_silver_indicators_parquet aceita apenas SilverRow::OfficialIndicator.",
+            )));
+        };
+        territory_id.append_value(tid);
+        uf.append_value(row_uf);
+        valid_year.append_value(*yr);
+        recorded_at.append_value(rec);
+        push_opt_i64(&mut s_epi_val, s_epi_ppm.value_i64);
+        s_epi_tag.append_value(s_epi_ppm.codd_tag);
+        push_opt_i64(&mut s_vital_val, s_vital_ppm.value_i64);
+        s_vital_tag.append_value(s_vital_ppm.codd_tag);
+        push_opt_i64(&mut s_gov_val, s_gov_ppm.value_i64);
+        s_gov_tag.append_value(s_gov_ppm.codd_tag);
+        push_opt_i64(&mut theta_val, theta_basin_ppm.value_i64);
+        theta_tag.append_value(theta_basin_ppm.codd_tag);
+        reserve_i64.append_value(*res);
+        absorbed.append_value(*abs);
+        source_sha.append_value(sha);
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(territory_id.finish()),
+        Arc::new(uf.finish()),
+        Arc::new(valid_year.finish()),
+        Arc::new(recorded_at.finish()),
+        Arc::new(s_epi_val.finish()),
+        Arc::new(s_epi_tag.finish()),
+        Arc::new(s_vital_val.finish()),
+        Arc::new(s_vital_tag.finish()),
+        Arc::new(s_gov_val.finish()),
+        Arc::new(s_gov_tag.finish()),
+        Arc::new(theta_val.finish()),
+        Arc::new(theta_tag.finish()),
+        Arc::new(reserve_i64.finish()),
+        Arc::new(absorbed.finish()),
+        Arc::new(source_sha.finish()),
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_batch", e))?;
+    write_batch_parquet(&batch, path)
+}
+
+/// Lê [`SilverRow::OfficialIndicator`] de Parquet validando ausência total de colunas float.
+pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<SilverRow>> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| pq_err("open", e))?;
+    verify_zero_float_schema(builder.schema())?;
+    let reader = builder.build().map_err(|e| pq_err("build_reader", e))?;
+
+    let mut out = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res.map_err(|e| pq_err("next_batch", e))?;
+        let tid = down_str(&batch, 0)?;
+        let uf = down_str(&batch, 1)?;
+        let yr = down_i32(&batch, 2)?;
+        let rec = down_str(&batch, 3)?;
+        let epi_v = down_i64(&batch, 4)?;
+        let epi_t = down_u8(&batch, 5)?;
+        let vit_v = down_i64(&batch, 6)?;
+        let vit_t = down_u8(&batch, 7)?;
+        let gov_v = down_i64(&batch, 8)?;
+        let gov_t = down_u8(&batch, 9)?;
+        let th_v = down_i64(&batch, 10)?;
+        let th_t = down_u8(&batch, 11)?;
+        let res = down_i64(&batch, 12)?;
+        let abs = down_bool(&batch, 13)?;
+        let sha = down_str(&batch, 14)?;
+
+        for i in 0..batch.num_rows() {
+            out.push(SilverRow::OfficialIndicator {
+                territory_id: tid.value(i).to_owned(),
+                uf: uf.value(i).to_owned(),
+                valid_year: yr.value(i),
+                recorded_at: rec.value(i).to_owned(),
+                s_epi_ppm: CoddMetricCell {
+                    value_i64: epi_v.is_valid(i).then(|| epi_v.value(i)),
+                    codd_tag: epi_t.value(i),
+                },
+                s_vital_ppm: CoddMetricCell {
+                    value_i64: vit_v.is_valid(i).then(|| vit_v.value(i)),
+                    codd_tag: vit_t.value(i),
+                },
+                s_gov_ppm: CoddMetricCell {
+                    value_i64: gov_v.is_valid(i).then(|| gov_v.value(i)),
+                    codd_tag: gov_t.value(i),
+                },
+                theta_basin_ppm: CoddMetricCell {
+                    value_i64: th_v.is_valid(i).then(|| th_v.value(i)),
+                    codd_tag: th_t.value(i),
+                },
+                reserve_i64: res.value(i),
+                absorbed: abs.value(i),
+                source_payload_sha256: sha.value(i).to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Escreve snapshots Ouro (`GoldTerritorySnapshot`) em Parquet 100% inteiro/booleano/texto.
+pub fn write_gold_snapshots_parquet(
+    rows: &[GoldTerritorySnapshot],
+    path: &Path,
+) -> LakehouseResult<u64> {
+    let schema = gold_snapshots_schema();
+    verify_zero_float_schema(&schema)?;
+
+    let mut territory_id = StringBuilder::new();
+    let mut uf = StringBuilder::new();
+    let mut valid_year = Int32Builder::new();
+    let mut snapshot_id = Int64Builder::new();
+    let mut level1 = UInt8Builder::new();
+    let mut s_epi = Int64Builder::new();
+    let mut s_vital = Int64Builder::new();
+    let mut s_gov = Int64Builder::new();
+    let mut bitemporal = Int64Builder::new();
+    let mut mu = Int64Builder::new();
+    let mut lambda = Int64Builder::new();
+    let mut certainty = Int64Builder::new();
+    let mut contradiction = Int64Builder::new();
+    let mut overdet = BooleanBuilder::new();
+    let mut theta = Int64Builder::new();
+    let mut absorbed = BooleanBuilder::new();
+    let mut ruin_step = UInt32Builder::new();
+    let mut sha = StringBuilder::new();
+
+    for r in rows {
+        territory_id.append_value(&r.territory_id);
+        uf.append_value(&r.uf);
+        valid_year.append_value(r.valid_year);
+        snapshot_id.append_value(r.iceberg_snapshot_id);
+        level1.append_value(r.level1_packed_byte);
+        push_opt_i64(&mut s_epi, r.s_epi_ppm);
+        push_opt_i64(&mut s_vital, r.s_vital_ppm);
+        push_opt_i64(&mut s_gov, r.s_gov_ppm);
+        push_opt_i64(&mut bitemporal, r.bitemporal_responsibility_ppm);
+        mu.append_value(r.lpa_mu_ppm);
+        lambda.append_value(r.lpa_lambda_ppm);
+        certainty.append_value(r.lpa_certainty_ppm);
+        contradiction.append_value(r.lpa_contradiction_ppm);
+        overdet.append_value(r.lpa_overdetermined);
+        push_opt_i64(&mut theta, r.theta_basin_ppm);
+        absorbed.append_value(r.trajectory_absorbed);
+        match r.ruin_step {
+            Some(s) => ruin_step.append_value(s),
+            None => ruin_step.append_null(),
+        }
+        sha.append_value(&r.inputs_sha256_hex);
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(territory_id.finish()),
+        Arc::new(uf.finish()),
+        Arc::new(valid_year.finish()),
+        Arc::new(snapshot_id.finish()),
+        Arc::new(level1.finish()),
+        Arc::new(s_epi.finish()),
+        Arc::new(s_vital.finish()),
+        Arc::new(s_gov.finish()),
+        Arc::new(bitemporal.finish()),
+        Arc::new(mu.finish()),
+        Arc::new(lambda.finish()),
+        Arc::new(certainty.finish()),
+        Arc::new(contradiction.finish()),
+        Arc::new(overdet.finish()),
+        Arc::new(theta.finish()),
+        Arc::new(absorbed.finish()),
+        Arc::new(ruin_step.finish()),
+        Arc::new(sha.finish()),
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("gold_batch", e))?;
+    write_batch_parquet(&batch, path)
+}
+
+/// Lê [`GoldTerritorySnapshot`] de Parquet verificando ausência de floats.
+pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerritorySnapshot>> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| pq_err("open", e))?;
+    verify_zero_float_schema(builder.schema())?;
+    let reader = builder.build().map_err(|e| pq_err("build_reader", e))?;
+
+    let mut out = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res.map_err(|e| pq_err("next_batch", e))?;
+        let tid = down_str(&batch, 0)?;
+        let uf = down_str(&batch, 1)?;
+        let yr = down_i32(&batch, 2)?;
+        let sid = down_i64(&batch, 3)?;
+        let l1 = down_u8(&batch, 4)?;
+        let epi = down_i64(&batch, 5)?;
+        let vit = down_i64(&batch, 6)?;
+        let gov = down_i64(&batch, 7)?;
+        let bit = down_i64(&batch, 8)?;
+        let mu = down_i64(&batch, 9)?;
+        let lam = down_i64(&batch, 10)?;
+        let cert = down_i64(&batch, 11)?;
+        let cont = down_i64(&batch, 12)?;
+        let over = down_bool(&batch, 13)?;
+        let theta = down_i64(&batch, 14)?;
+        let abs = down_bool(&batch, 15)?;
+        let ruin = down_u32(&batch, 16)?;
+        let sha = down_str(&batch, 17)?;
+
+        for i in 0..batch.num_rows() {
+            out.push(GoldTerritorySnapshot {
+                territory_id: tid.value(i).to_owned(),
+                uf: uf.value(i).to_owned(),
+                valid_year: yr.value(i),
+                iceberg_snapshot_id: sid.value(i),
+                level1_packed_byte: l1.value(i),
+                s_epi_ppm: epi.is_valid(i).then(|| epi.value(i)),
+                s_vital_ppm: vit.is_valid(i).then(|| vit.value(i)),
+                s_gov_ppm: gov.is_valid(i).then(|| gov.value(i)),
+                bitemporal_responsibility_ppm: bit.is_valid(i).then(|| bit.value(i)),
+                lpa_mu_ppm: mu.value(i),
+                lpa_lambda_ppm: lam.value(i),
+                lpa_certainty_ppm: cert.value(i),
+                lpa_contradiction_ppm: cont.value(i),
+                lpa_overdetermined: over.value(i),
+                theta_basin_ppm: theta.is_valid(i).then(|| theta.value(i)),
+                trajectory_absorbed: abs.value(i),
+                ruin_step: ruin.is_valid(i).then(|| ruin.value(i)),
+                inputs_sha256_hex: sha.value(i).to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "lance-native")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ParquetVectorManifest {
+    collection: String,
+    dataset_version: u64,
+    embedding_spec: EmbeddingSpec,
+    records_count: usize,
+    parquet_file: String,
+}
+
+#[cfg(feature = "lance-native")]
+#[derive(Clone, Debug)]
+struct ParquetVectorEntry {
+    chunk: SanitizedVectorChunk,
+    vector: Vec<f32>,
+}
+
+/// Armazenamento vetorial colunar nativo em Arrow/Parquet (`feature = "lance-native"`),
+/// preservando as 4 travas estocológicas de [`HybridVectorLakehousePort`].
+#[cfg(feature = "lance-native")]
+#[derive(Clone, Debug)]
+pub struct ParquetVectorStore {
+    root_dir: PathBuf,
+    min_cosine_threshold: f32,
+    write_lock: Arc<Mutex<()>>,
+}
+
+#[cfg(feature = "lance-native")]
+impl ParquetVectorStore {
+    #[must_use]
+    pub fn new(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            min_cosine_threshold: 0.30,
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn collection_dir(&self, collection: VectorCollection) -> PathBuf {
+        self.root_dir
+            .join("vector_parquet")
+            .join(collection.as_str())
+    }
+
+    fn load_manifest(
+        &self,
+        collection: VectorCollection,
+    ) -> LakehouseResult<Option<ParquetVectorManifest>> {
+        let p = self.collection_dir(collection).join("manifest.json");
+        if !p.exists() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&std::fs::read_to_string(p)?)?))
+    }
+
+    fn provenance_to_u8(p: EvidenceProvenanceClass) -> u8 {
+        match p {
+            EvidenceProvenanceClass::UnverifiedLead => 0,
+            EvidenceProvenanceClass::CorroboratedField => 1,
+            EvidenceProvenanceClass::OfficialPrimary => 2,
+        }
+    }
+
+    fn provenance_from_u8(v: u8) -> EvidenceProvenanceClass {
+        match v {
+            2 => EvidenceProvenanceClass::OfficialPrimary,
+            1 => EvidenceProvenanceClass::CorroboratedField,
+            _ => EvidenceProvenanceClass::UnverifiedLead,
+        }
+    }
+
+    fn vector_schema(dims: i32) -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("chunk_id", DataType::Utf8, false),
+            Field::new("source_ref_id", DataType::Utf8, false),
+            Field::new("source_sha256_hex", DataType::Utf8, false),
+            Field::new("territory_id", DataType::Utf8, true),
+            Field::new("uf", DataType::Utf8, true),
+            Field::new("policy_domain_code", DataType::Utf8, true),
+            Field::new("valid_year", DataType::Int32, true),
+            Field::new("provenance", DataType::UInt8, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "embedding",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dims),
+                false,
+            ),
+        ]))
+    }
+
+    fn write_entries(
+        &self,
+        path: &Path,
+        dims: u16,
+        entries: &[ParquetVectorEntry],
+    ) -> LakehouseResult<u64> {
+        let schema = Self::vector_schema(i32::from(dims));
+        let mut chunk_id = StringBuilder::new();
+        let mut source_ref = StringBuilder::new();
+        let mut source_sha = StringBuilder::new();
+        let mut territory_id = StringBuilder::new();
+        let mut uf = StringBuilder::new();
+        let mut domain = StringBuilder::new();
+        let mut valid_year = Int32Builder::new();
+        let mut provenance = UInt8Builder::new();
+        let mut text = StringBuilder::new();
+        let mut embedding = FixedSizeListBuilder::new(Float32Builder::new(), i32::from(dims));
+
+        for e in entries {
+            let c = &e.chunk;
+            chunk_id.append_value(&c.chunk_id);
+            source_ref.append_value(&c.source_ref_id);
+            source_sha.append_value(&c.source_sha256_hex);
+            match c.territory_id {
+                Some(ref s) => territory_id.append_value(s),
+                None => territory_id.append_null(),
+            }
+            match c.uf {
+                Some(ref s) => uf.append_value(s),
+                None => uf.append_null(),
+            }
+            match c.policy_domain_code {
+                Some(ref s) => domain.append_value(s),
+                None => domain.append_null(),
+            }
+            match c.valid_year {
+                Some(y) => valid_year.append_value(y),
+                None => valid_year.append_null(),
+            }
+            provenance.append_value(Self::provenance_to_u8(c.provenance));
+            text.append_value(c.text());
+            for &val in &e.vector {
+                embedding.values().append_value(val);
+            }
+            embedding.append(true);
+        }
+
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(chunk_id.finish()),
+            Arc::new(source_ref.finish()),
+            Arc::new(source_sha.finish()),
+            Arc::new(territory_id.finish()),
+            Arc::new(uf.finish()),
+            Arc::new(domain.finish()),
+            Arc::new(valid_year.finish()),
+            Arc::new(provenance.finish()),
+            Arc::new(text.finish()),
+            Arc::new(embedding.finish()),
+        ];
+        let batch =
+            RecordBatch::try_new(schema, columns).map_err(|e| pq_err("vector_batch", e))?;
+        write_batch_parquet(&batch, path)
+    }
+
+    fn load_entries(
+        &self,
+        collection: VectorCollection,
+        manifest: &ParquetVectorManifest,
+    ) -> LakehouseResult<Vec<ParquetVectorEntry>> {
+        let p = self.collection_dir(collection).join(&manifest.parquet_file);
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let file = File::open(p)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| pq_err("vec_open", e))?
+            .build()
+            .map_err(|e| pq_err("vec_reader", e))?;
+        let mut out = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| pq_err("vec_batch", e))?;
+            let chunk_id = down_str(&batch, 0)?;
+            let source_ref = down_str(&batch, 1)?;
+            let source_sha = down_str(&batch, 2)?;
+            let tid = down_str(&batch, 3)?;
+            let uf = down_str(&batch, 4)?;
+            let domain = down_str(&batch, 5)?;
+            let year = down_i32(&batch, 6)?;
+            let prov = down_u8(&batch, 7)?;
+            let text = down_str(&batch, 8)?;
+            let emb = batch
+                .column(9)
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| pq_err("downcast_fixed_list", 9))?;
+
+            for i in 0..batch.num_rows() {
+                let row_vec_arr = emb.value(i);
+                let floats = row_vec_arr
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| pq_err("downcast_f32", i))?;
+                let vector: Vec<f32> = floats.values().to_vec();
+                let chunk = SanitizedVectorChunk::from_official_public_text(
+                    chunk_id.value(i).to_owned(),
+                    source_ref.value(i).to_owned(),
+                    source_sha.value(i).to_owned(),
+                    tid.is_valid(i).then(|| tid.value(i).to_owned()),
+                    uf.is_valid(i).then(|| uf.value(i).to_owned()),
+                    domain.is_valid(i).then(|| domain.value(i).to_owned()),
+                    year.is_valid(i).then(|| year.value(i)),
+                    text.value(i),
+                    Self::provenance_from_u8(prov.value(i)),
+                )?;
+                out.push(ParquetVectorEntry { chunk, vector });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_chunks_sync(
+        &self,
+        collection: VectorCollection,
+        spec: &EmbeddingSpec,
+        chunks: &[SanitizedVectorChunk],
+        vectors: &[Vec<f32>],
+    ) -> LakehouseResult<u64> {
+        if chunks.len() != vectors.len() {
+            return Err(LakehouseError::BadRequest(String::from(
+                "chunks.len() deve coincidir com vectors.len().",
+            )));
+        }
+        for v in vectors {
+            if v.len() != usize::from(spec.dims) {
+                return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                    "Dimensão incorreta: esperado {}, recebido {}",
+                    spec.dims,
+                    v.len()
+                )));
+            }
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let existing = self.load_manifest(collection)?;
+        if let Some(ref m) = existing
+            && m.embedding_spec.spec_sha256_hex != spec.spec_sha256_hex
+        {
+            return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                "Coleção Parquet '{}' selada com {}, recebido {}",
+                collection.as_str(),
+                m.embedding_spec.spec_sha256_hex,
+                spec.spec_sha256_hex
+            )));
+        }
+
+        let mut by_id: BTreeMap<String, ParquetVectorEntry> = if let Some(ref m) = existing {
+            self.load_entries(collection, m)?
+                .into_iter()
+                .map(|e| (e.chunk.chunk_id.clone(), e))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
+        for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            let mut v_norm = vec.clone();
+            if spec.normalized_l2 {
+                l2_normalize(&mut v_norm);
+            }
+            by_id.insert(
+                chunk.chunk_id.clone(),
+                ParquetVectorEntry {
+                    chunk: chunk.clone(),
+                    vector: v_norm,
+                },
+            );
+        }
+
+        let next_ver = existing.map_or(1, |m| m.dataset_version + 1);
+        let dir = self.collection_dir(collection);
+        std::fs::create_dir_all(&dir)?;
+        let parquet_file = format!("v{next_ver}.parquet");
+        let final_entries: Vec<ParquetVectorEntry> = by_id.into_values().collect();
+        self.write_entries(&dir.join(&parquet_file), spec.dims, &final_entries)?;
+
+        let manifest = ParquetVectorManifest {
+            collection: String::from(collection.as_str()),
+            dataset_version: next_ver,
+            embedding_spec: spec.clone(),
+            records_count: final_entries.len(),
+            parquet_file,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        Ok(next_ver)
+    }
+
+    pub fn hybrid_search_sync(
+        &self,
+        collection: VectorCollection,
+        spec: &EmbeddingSpec,
+        query_text: &str,
+        query_vector: &[f32],
+        filter: &VectorScopeFilter,
+        top_k: u16,
+    ) -> LakehouseResult<HybridRetrievalOutcome> {
+        let Some(manifest) = self.load_manifest(collection)? else {
+            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version: 0,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            });
+        };
+        if manifest.embedding_spec.spec_sha256_hex != spec.spec_sha256_hex {
+            return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                "Query EmbeddingSpec ({}) diverge da coleção Parquet '{}' ({})",
+                spec.spec_sha256_hex,
+                collection.as_str(),
+                manifest.embedding_spec.spec_sha256_hex
+            )));
+        }
+        if query_vector.len() != usize::from(spec.dims) {
+            return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                "Dimensão do vetor de consulta ({}) difere de {}",
+                query_vector.len(),
+                spec.dims
+            )));
+        }
+
+        let mut qv = query_vector.to_vec();
+        if spec.normalized_l2 {
+            l2_normalize(&mut qv);
+        }
+
+        let entries = self.load_entries(collection, &manifest)?;
+        let filtered: Vec<ParquetVectorEntry> = entries
+            .into_iter()
+            .filter(|rec| {
+                let c = &rec.chunk;
+                if let Some(ref tid) = filter.territory_id
+                    && c.territory_id.as_deref() != Some(tid.as_str())
+                {
+                    return false;
+                }
+                if let Some(ref uf) = filter.uf
+                    && !c.uf.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uf))
+                {
+                    return false;
+                }
+                if let Some(ref dom) = filter.policy_domain_code
+                    && c.policy_domain_code.as_deref() != Some(dom.as_str())
+                {
+                    return false;
+                }
+                if let Some(yr) = filter.valid_year
+                    && c.valid_year != Some(yr)
+                {
+                    return false;
+                }
+                if let Some(min_p) = filter.min_provenance
+                    && c.provenance.trust_rank() < min_p.trust_rank()
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version: manifest.dataset_version,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            });
+        }
+
+        let query_tokens = tokenize_pt_ascii(query_text);
+        let doc_count = filtered.len() as f32;
+        let doc_tokens: Vec<Vec<String>> = filtered
+            .iter()
+            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .collect();
+        let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        for qt in &query_tokens {
+            let count = doc_tokens
+                .iter()
+                .filter(|dt| dt.iter().any(|t| t == qt))
+                .count();
+            df.insert(qt.as_str(), count);
+        }
+
+        let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
+        let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
+        for (i, rec) in filtered.iter().enumerate() {
+            let cos: f32 = rec.vector.iter().zip(qv.iter()).map(|(a, b)| a * b).sum();
+            vec_scores.push((i, cos));
+
+            let dl = doc_tokens[i].len() as f32;
+            let mut bm25 = 0.0_f32;
+            for qt in &query_tokens {
+                let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
+                if tf > 0.0 {
+                    let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
+                    let idf = ((doc_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
+                    let k1 = 1.5_f32;
+                    let b = 0.75_f32;
+                    bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+                }
+            }
+            bm25_scores.push((i, bm25));
+        }
+
+        vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut rrf_scores: Vec<(usize, f32)> = (0..filtered.len()).map(|i| (i, 0.0)).collect();
+        let mut qualified = vec![false; filtered.len()];
+        for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
+            if cos >= self.min_cosine_threshold {
+                qualified[idx] = true;
+                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+            }
+        }
+        for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
+            if bm25 > 0.0 {
+                qualified[idx] = true;
+                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+            }
+        }
+
+        let mut ranked: Vec<(usize, f32)> = rrf_scores
+            .into_iter()
+            .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(usize::from(top_k.max(1)));
+
+        if ranked.is_empty() {
+            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version: manifest.dataset_version,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            });
+        }
+
+        let hits: Vec<RetrievedEvidenceHit> = ranked
+            .into_iter()
+            .enumerate()
+            .map(|(i, (idx, _))| {
+                let c = &filtered[idx].chunk;
+                RetrievedEvidenceHit {
+                    ref_id: c.source_ref_id.clone(),
+                    source_sha256_hex: c.source_sha256_hex.clone(),
+                    dataset_version: manifest.dataset_version,
+                    rank_ordinal: u16::try_from(i + 1).unwrap_or(u16::MAX),
+                    provenance: c.provenance,
+                    territory_id: c.territory_id.clone(),
+                    excerpt: c.text().chars().take(280).collect(),
+                }
+            })
+            .collect();
+
+        Ok(HybridRetrievalOutcome::Hits {
+            dataset_version: manifest.dataset_version,
+            embedding_spec_sha256: manifest.embedding_spec.spec_sha256_hex,
+            hits,
+        })
+    }
+}
+
+#[cfg(feature = "lance-native")]
+impl HybridVectorLakehousePort for ParquetVectorStore {
+    fn collection_version(&self, collection: VectorCollection) -> LakehouseResult<u64> {
+        Ok(self
+            .load_manifest(collection)?
+            .map_or(0, |m| m.dataset_version))
+    }
+
+    fn collection_versions(&self) -> LakehouseResult<BTreeMap<String, u64>> {
+        let mut out = BTreeMap::new();
+        for col in VectorCollection::ALL {
+            let ver = self.collection_version(col)?;
+            if ver > 0 {
+                out.insert(String::from(col.as_str()), ver);
+            }
+        }
+        Ok(out)
+    }
+
+    fn upsert_chunks<'a>(
+        &'a self,
+        collection: VectorCollection,
+        spec: &'a EmbeddingSpec,
+        chunks: &'a [SanitizedVectorChunk],
+        vectors: &'a [Vec<f32>],
+    ) -> BoxFuture<'a, LakehouseResult<u64>> {
+        let store = self.clone();
+        let spec_c = spec.clone();
+        let chunks_c = chunks.to_vec();
+        let vecs_c = vectors.to_vec();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                store.upsert_chunks_sync(collection, &spec_c, &chunks_c, &vecs_c)
+            })
+            .await
+            .map_err(|e| LakehouseError::BadRequest(format!("ParquetVector task error: {e}")))?
+        })
+    }
+
+    fn hybrid_search<'a>(
+        &'a self,
+        collection: VectorCollection,
+        spec: &'a EmbeddingSpec,
+        query_text: &'a str,
+        query_vector: &'a [f32],
+        filter: &'a VectorScopeFilter,
+        top_k: u16,
+    ) -> BoxFuture<'a, LakehouseResult<HybridRetrievalOutcome>> {
+        let store = self.clone();
+        let spec_c = spec.clone();
+        let qt = query_text.to_owned();
+        let qv = query_vector.to_vec();
+        let flt = filter.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                store.hybrid_search_sync(collection, &spec_c, &qt, &qv, &flt, top_k)
+            })
+            .await
+            .map_err(|e| LakehouseError::BadRequest(format!("ParquetVector task error: {e}")))?
+        })
+    }
+
+    fn find_semantic_neighbors<'a>(
+        &'a self,
+        collection: VectorCollection,
+        spec: &'a EmbeddingSpec,
+        query_vector: &'a [f32],
+        territory_id: &'a str,
+        top_k: u16,
+    ) -> BoxFuture<'a, LakehouseResult<HybridRetrievalOutcome>> {
+        let store = self.clone();
+        let spec_c = spec.clone();
+        let qv = query_vector.to_vec();
+        let filter = VectorScopeFilter {
+            territory_id: Some(territory_id.to_owned()),
+            ..VectorScopeFilter::default()
+        };
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                store.hybrid_search_sync(collection, &spec_c, "", &qv, &filter, top_k)
+            })
+            .await
+            .map_err(|e| LakehouseError::BadRequest(format!("ParquetVector task error: {e}")))?
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use capiba_stoch::math::CoddValue;
+
+    use super::*;
+
+    #[test]
+    fn silver_and_gold_parquet_roundtrip_preserves_codd_4state_and_zero_float() {
+        let dir = std::env::temp_dir().join(format!("capiba_pq_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let silver_rows = vec![
+            SilverRow::OfficialIndicator {
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2026-01-01T00:00:00Z"),
+                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(750_000)),
+                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::ApplicableUnknown),
+                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Inapplicable),
+                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::NotAskable),
+                reserve_i64: 1_234,
+                absorbed: false,
+                source_payload_sha256: String::from("a").repeat(64),
+            },
+        ];
+        let silver_path = dir.join("silver.parquet");
+        let silver_len = write_silver_indicators_parquet(&silver_rows, &silver_path).unwrap();
+        assert!(silver_len > 0);
+        let decoded_silver = read_silver_indicators_parquet(&silver_path).unwrap();
+        assert_eq!(decoded_silver, silver_rows);
+
+        let gold_rows = vec![GoldTerritorySnapshot {
+            territory_id: String::from("br-pe-recife"),
+            uf: String::from("PE"),
+            valid_year: 2025,
+            iceberg_snapshot_id: 7,
+            level1_packed_byte: 52,
+            s_epi_ppm: Some(750_000),
+            s_vital_ppm: None,
+            s_gov_ppm: Some(810_000),
+            bitemporal_responsibility_ppm: Some(690_000),
+            lpa_mu_ppm: 700_000,
+            lpa_lambda_ppm: 100_000,
+            lpa_certainty_ppm: 600_000,
+            lpa_contradiction_ppm: 800_000,
+            lpa_overdetermined: false,
+            theta_basin_ppm: Some(720_000),
+            trajectory_absorbed: false,
+            ruin_step: None,
+            inputs_sha256_hex: String::from("b").repeat(64),
+        }];
+        let gold_path = dir.join("gold.parquet");
+        let gold_len = write_gold_snapshots_parquet(&gold_rows, &gold_path).unwrap();
+        assert!(gold_len > 0);
+        let decoded_gold = read_gold_snapshots_parquet(&gold_path).unwrap();
+        assert_eq!(decoded_gold, gold_rows);
+
+        let bad_schema = Schema::new(vec![Field::new("bad_score", DataType::Float64, false)]);
+        assert!(verify_zero_float_schema(&bad_schema).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "lance-native")]
+    #[tokio::test]
+    async fn parquet_vector_store_persists_and_enforces_4_stoch_locks() {
+        use crate::vector::{DeterministicHashEmbedder, EmbeddingPort};
+
+        let dir = std::env::temp_dir().join(format!("capiba_pq_vec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let embedder = DeterministicHashEmbedder::default();
+        let store = ParquetVectorStore::new(dir.clone());
+        let chunk = SanitizedVectorChunk::from_official_public_text(
+            String::from("pq-1"),
+            String::from("PNCP:2026-99"),
+            String::from("c").repeat(64),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Contrato hospitalar para abastecimento de medicamentos na rede municipal.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let vecs = embedder.embed_batch(&[chunk.text()]).await.unwrap();
+        let ver = store
+            .upsert_chunks(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                &[chunk],
+                &vecs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver, 1);
+
+        // Recria instância do disco para comprovar persistência Parquet
+        let reopened = ParquetVectorStore::new(dir.clone());
+        let qv = embedder.embed_sync("abastecimento medicamentos municipal");
+        let out = reopened
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                "medicamentos municipal",
+                &qv,
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-recife")),
+                    ..VectorScopeFilter::default()
+                },
+                3,
+            )
+            .await
+            .unwrap();
+        match out {
+            HybridRetrievalOutcome::Hits {
+                dataset_version,
+                hits,
+                ..
+            } => {
+                assert_eq!(dataset_version, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].rank_ordinal, 1);
+            }
+            HybridRetrievalOutcome::NoGroundedEvidence { .. } => panic!("esperava Hit Parquet"),
+        }
+
+        // Trava 2: ausência de evidência retorna NoGroundedEvidence
+        let miss = reopened
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                "foguete orbital satelite",
+                &vec![0.0; usize::from(embedder.spec().dims)],
+                &VectorScopeFilter::default(),
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            miss,
+            HybridRetrievalOutcome::NoGroundedEvidence { .. }
+        ));
+
+        // Trava 4: divergência de EmbeddingSpec retorna erro explícito
+        let wrong_spec = EmbeddingSpec::new("other", "other-model", 64, true);
+        let err = reopened
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                &wrong_spec,
+                "medicamentos",
+                &qv,
+                &VectorScopeFilter::default(),
+                3,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LakehouseError::EmbeddingSpecMismatch(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -2320,6 +2320,104 @@ pub async fn ensure_municipality_multilayer_geojson(
     Ok(Some(fc))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuralBatchReport {
+    pub municipalities_scanned: usize,
+    pub municipalities_enriched: usize,
+    pub district_features_total: usize,
+    pub rural_and_tract_features_total: usize,
+    pub notes: Vec<String>,
+}
+
+/// Materializa em lote, agrupado por UF (reutilizando 1 download GPKG por estado),
+/// as camadas oficiais de Distritos (`rpa_or_district`) e Setores Censitários Urbano/Rural
+/// (`census_tract`) para os municípios ativos ou filtrados por UF, gravando proveniência
+/// auditável `ibge_malhas_bairros_setores = 'ingested'`.
+pub async fn sync_ibge_multilayer_rural_batch(
+    db_path: &Path,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    online: bool,
+) -> StoreResult<RuralBatchReport> {
+    let conn = open_connection(db_path)?;
+    capiba_store::db::init_schema(&conn)?;
+    let targets = crate::common::bairro_match::resolve_target_municipalities(&conn, uf_filter)?;
+    drop(conn);
+
+    let mut ordered = targets.list;
+    ordered.sort_by(|a, b| a.uf.cmp(&b.uf).then(a.id.cmp(&b.id)));
+    if let Some(n) = limit.filter(|&v| v > 0) {
+        ordered.truncate(n);
+    }
+
+    let mut report = RuralBatchReport {
+        municipalities_scanned: ordered.len(),
+        ..Default::default()
+    };
+    let now = utc_now_iso();
+
+    for mun in ordered {
+        match ensure_municipality_multilayer_geojson(
+            db_path,
+            static_dir,
+            raw_cache_dir,
+            &mun.id,
+            online,
+        )
+        .await
+        {
+            Ok(Some(fc)) => {
+                let districts = fc
+                    .pointer("/layers/districts")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let rural = fc
+                    .pointer("/layers/rural")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let total_feats = fc
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if districts > 0 || rural > 0 || total_feats > 0 {
+                    report.municipalities_enriched += 1;
+                    report.district_features_total += districts;
+                    report.rural_and_tract_features_total += rural;
+                    if let Ok(c) = open_connection(db_path) {
+                        let _ = upsert_data_provenance(
+                            &c,
+                            &mun.id,
+                            "E",
+                            "ibge_malhas_bairros_setores",
+                            "IBGE Malhas de Bairros (~1.150 cidades) e Setores Censitários Urbano/Rural",
+                            "ingested",
+                            Some(2022),
+                            total_feats as i64,
+                            Some("https://www.ibge.gov.br/geociencias/organizacao-do-territorio/malhas-territoriais.html"),
+                            None,
+                            &format!(
+                                "Sincronização batch multicamada: {districts} distritos e {rural} setores urbanos/rurais."
+                            ),
+                            &now,
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report.notes.push(format!("{}/{}: {err}", mun.name, mun.uf));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

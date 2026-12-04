@@ -267,9 +267,9 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
             : null;
       return `
         <div class="axis-list" style="margin-top:0.55rem;">
-          ${renderAxisBar("Eixo Vital (S_vital · Mortalidade & Saneamento)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
-          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB & Alfabetização)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
-          ${renderAxisBar("Eixo Governança (S_gov · LOA pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
+          ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
+          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
+          ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
         </div>
       `;
     };

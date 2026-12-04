@@ -88,7 +88,7 @@ pub enum EvidenceProvenanceClass {
 }
 
 impl EvidenceProvenanceClass {
-    const fn trust_rank(self) -> u8 {
+    pub(crate) const fn trust_rank(self) -> u8 {
         match self {
             Self::UnverifiedLead => 0,
             Self::CorroboratedField => 1,
@@ -257,7 +257,7 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     h
 }
 
-fn tokenize_pt_ascii(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_pt_ascii(text: &str) -> Vec<String> {
     normalize_pt_ascii(text)
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|tok| tok.len() >= 2)
@@ -265,7 +265,7 @@ fn tokenize_pt_ascii(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn l2_normalize(vec: &mut [f32]) {
+pub(crate) fn l2_normalize(vec: &mut [f32]) {
     let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
     if norm_sq > 0.0 {
         let inv = 1.0 / norm_sq.sqrt();

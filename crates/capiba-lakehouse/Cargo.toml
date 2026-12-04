@@ -14,16 +14,23 @@ local-fs = []
 geo = []
 graph = []
 vector = []
-iceberg-arrow = []
-lance-native = []
-s3-object-store = []
+iceberg-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
+lance-native = ["iceberg-arrow"]
+s3-object-store = ["dep:object_store", "dep:bytes"]
+mvt-pmtiles = ["dep:flate2"]
 
 [dependencies]
+arrow-array = { version = "54", optional = true }
+arrow-schema = { version = "54", optional = true }
+bytes = { version = "1", optional = true }
 capiba-core = { path = "../capiba-core" }
 capiba-stoch = { path = "../capiba-stoch" }
 capiba-store = { path = "../capiba-store" }
 chrono.workspace = true
+flate2 = { version = "1", optional = true }
 hex.workspace = true
+object_store = { version = "0.11", default-features = false, features = ["aws"], optional = true }
+parquet = { version = "54", default-features = false, features = ["arrow", "snap"], optional = true }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

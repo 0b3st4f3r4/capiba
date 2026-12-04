@@ -25,6 +25,12 @@ pub const STRONG_OUTCOMES_THRESHOLD_PPM: i64 = 750_000;
 pub const MODERATE_OUTCOMES_THRESHOLD_PPM: i64 = 500_000;
 /// Limite crítico superior para mortalidade infantil (40,00 óbitos por 1.000 NV -> 0 ppm).
 pub const INFANT_MORTALITY_CRITICAL_X100: i64 = 4_000;
+/// Meta normativa para cobertura de equipamentos públicos SUS/CNES (25,00 por 100 mil hab. -> SCALE).
+pub const CNES_TARGET_PER_100K_X100: i64 = 2_500;
+/// Meta normativa para cobertura de escolas/creches públicas (20,00 por 10 mil jovens 0–17 -> SCALE).
+pub const SCHOOLS_TARGET_PER_10K_YOUTH_X100: i64 = 2_000;
+/// Meta normativa para espaços públicos de cultura e esporte (10,00 por 100 mil hab. -> SCALE).
+pub const CULTURAL_SPORTS_TARGET_PER_100K_X100: i64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReputationVerdict {
@@ -297,6 +303,16 @@ pub struct OfficialOutcomeInput {
     pub literacy_pct_x10: Option<i64>,
     /// Execução orçamentária da LOA (pago/autorizado) em ppm (`0..=1_000_000`).
     pub loa_execution_ppm: Option<i64>,
+    /// Cobertura de equipamentos públicos SUS/CNES por 100 mil hab. em centésimos (25,00 -> 2500).
+    pub cnes_per_100k_x100: Option<i64>,
+    /// Cobertura de escolas/creches públicas por 10 mil jovens (0–17) em centésimos (20,00 -> 2000).
+    pub schools_per_10k_youth_x100: Option<i64>,
+    /// Cobertura de proveniência oficial auditável em ppm (zero penalidade para `pending`/`unavailable`).
+    pub official_provenance_coverage_ppm: Option<i64>,
+    /// Transparência de contratos PNCP em ppm (`SCALE` se ingerido/zero-medido, `None` se pendente).
+    pub pncp_transparency_ppm: Option<i64>,
+    /// Espaços públicos de cultura & esporte por 100 mil hab. em centésimos (10,00 -> 1000).
+    pub cultural_sports_per_100k_x100: Option<i64>,
     /// Fontes oficiais efetivamente ingeridas.
     pub ingested_sources: u32,
     /// Omissões verificadas do ente público (única origem de penalidade de opacidade).
@@ -361,11 +377,11 @@ fn min_present<I: IntoIterator<Item = Option<i64>>>(items: I) -> Option<i64> {
 ///
 /// Regras:
 /// 1. Normaliza cada indicador real presente para `0..=SCALE` (`1_000_000`).
-/// 2. `s_vital_ppm` = mínimo dos indicadores vitais presentes (`infant_mortality`, `sanitation`).
-/// 3. `s_epi_ppm` = mínimo dos indicadores epistêmicos presentes (`ideb_iniciais`, `ideb_finais`, `literacy`).
-/// 4. `s_gov_ppm` = `loa_execution_ppm - opacity_penalty_ppm` (truncado `>= 0`). Se a LOA estiver
-///    ausente, `s_gov_ppm` permanece `None` (sem dado sintético) e a penalidade incide
-///    explicitamente sobre `final_score_ppm` sem apagar os eixos `vital` e `epistemic`.
+/// 2. `s_vital_ppm` = mínimo dos indicadores vitais presentes (`infant_mortality`, `sanitation`, `cnes_per_100k`).
+/// 3. `s_epi_ppm` = mínimo dos indicadores epistêmicos presentes (`ideb_iniciais`, `ideb_finais`, `literacy`, `schools_per_10k_youth`, `official_provenance_coverage`).
+/// 4. `s_gov_ppm` = `min(loa_execution, pncp_transparency, cultural_sports_per_100k) - opacity_penalty_ppm` (truncado `>= 0`).
+///    Se nenhum indicador de governança estiver auditado, `s_gov_ppm` permanece `None` (sem dado sintético)
+///    e a penalidade incide explicitamente sobre `final_score_ppm` sem apagar os eixos `vital` e `epistemic`.
 /// 5. Co-diagnóstico não-colapsável: `opacity_alert == true` NUNCA sobrescreve `"critical_outcomes"`
 ///    quando `final_score_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM` ou `critical_vital_alert == true`.
 pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialOutcomeScore {
@@ -394,9 +410,32 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         count = count.saturating_add(1);
         v.clamp(0, 1_000).saturating_mul(SCALE / 1_000)
     });
-    let base_gov_ppm = input.loa_execution_ppm.map(|v| {
+    let loa_norm = input.loa_execution_ppm.map(|v| {
         count = count.saturating_add(1);
         v.clamp(0, SCALE)
+    });
+    let cnes_norm = input.cnes_per_100k_x100.map(|v| {
+        count = count.saturating_add(1);
+        v.clamp(0, CNES_TARGET_PER_100K_X100)
+            .saturating_mul(SCALE / CNES_TARGET_PER_100K_X100)
+    });
+    let schools_norm = input.schools_per_10k_youth_x100.map(|v| {
+        count = count.saturating_add(1);
+        v.clamp(0, SCHOOLS_TARGET_PER_10K_YOUTH_X100)
+            .saturating_mul(SCALE / SCHOOLS_TARGET_PER_10K_YOUTH_X100)
+    });
+    let provenance_cov_norm = input.official_provenance_coverage_ppm.map(|v| {
+        count = count.saturating_add(1);
+        v.clamp(0, SCALE)
+    });
+    let pncp_norm = input.pncp_transparency_ppm.map(|v| {
+        count = count.saturating_add(1);
+        v.clamp(0, SCALE)
+    });
+    let cultural_norm = input.cultural_sports_per_100k_x100.map(|v| {
+        count = count.saturating_add(1);
+        v.clamp(0, CULTURAL_SPORTS_TARGET_PER_100K_X100)
+            .saturating_mul(SCALE / CULTURAL_SPORTS_TARGET_PER_100K_X100)
     });
 
     let opacity_penalty_ppm = i64::from(input.entity_omissions_verified)
@@ -407,9 +446,16 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         .pending_connectors
         .saturating_add(input.unavailable_sources);
 
-    let s_vital_ppm = min_present([mort_norm, sanitation_norm]);
-    let s_epi_ppm = min_present([ideb_ai_norm, ideb_af_norm, literacy_norm]);
-    let s_gov_ppm = base_gov_ppm.map(|loa| loa.saturating_sub(opacity_penalty_ppm).max(0));
+    let s_vital_ppm = min_present([mort_norm, sanitation_norm, cnes_norm]);
+    let s_epi_ppm = min_present([
+        ideb_ai_norm,
+        ideb_af_norm,
+        literacy_norm,
+        schools_norm,
+        provenance_cov_norm,
+    ]);
+    let base_gov_ppm = min_present([loa_norm, pncp_norm, cultural_norm]);
+    let s_gov_ppm = base_gov_ppm.map(|gov| gov.saturating_sub(opacity_penalty_ppm).max(0));
 
     let base_outcome_ppm = min_present([s_vital_ppm, s_epi_ppm, base_gov_ppm]);
 
@@ -780,6 +826,7 @@ mod tests {
             unavailable_sources: 0,
             measured_zero_sources: 0,
             inapplicable_sources: 0,
+            ..OfficialOutcomeInput::default()
         });
         let with_gaps = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(80),
@@ -794,6 +841,7 @@ mod tests {
             unavailable_sources: 5,
             measured_zero_sources: 3,
             inapplicable_sources: 4,
+            ..OfficialOutcomeInput::default()
         });
 
         assert_eq!(with_gaps.opacity_penalty_ppm, 0);
@@ -929,5 +977,40 @@ mod tests {
         });
         assert_eq!(moderate.base_outcome_ppm, Some(600_000));
         assert_eq!(moderate.verdict_code, "moderate_outcomes");
+    }
+
+    #[test]
+    fn extended_three_surfaces_respect_leontief_and_codd_non_compensation() {
+        let low_cnes_high_sanitation = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(800),  // 800_000
+            sanitation_pct_x10: Some(950),     // 950_000
+            cnes_per_100k_x100: Some(1_000),   // 10.0/100k -> 400_000 (< 500_000!)
+            ideb_anos_iniciais_x10: Some(80),  // 800_000
+            schools_per_10k_youth_x100: Some(2_000), // 1_000_000
+            official_provenance_coverage_ppm: Some(900_000),
+            loa_execution_ppm: Some(850_000),
+            pncp_transparency_ppm: Some(1_000_000),
+            cultural_sports_per_100k_x100: Some(1_000), // 1_000_000
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(low_cnes_high_sanitation.s_vital_ppm, Some(400_000));
+        assert_eq!(low_cnes_high_sanitation.s_epi_ppm, Some(800_000));
+        assert_eq!(low_cnes_high_sanitation.s_gov_ppm, Some(850_000));
+        assert!(low_cnes_high_sanitation.critical_vital_alert);
+        assert_eq!(low_cnes_high_sanitation.binding_axis, Some("vital"));
+        assert_eq!(low_cnes_high_sanitation.verdict_code, "critical_outcomes");
+        assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 9);
+
+        let low_culture_drags_gov = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(800),
+            ideb_anos_iniciais_x10: Some(80),
+            loa_execution_ppm: Some(900_000),
+            pncp_transparency_ppm: Some(1_000_000),
+            cultural_sports_per_100k_x100: Some(550), // 550_000
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(low_culture_drags_gov.s_gov_ppm, Some(550_000));
+        assert_eq!(low_culture_drags_gov.binding_axis, Some("governance"));
+        assert_eq!(low_culture_drags_gov.verdict_code, "moderate_outcomes");
     }
 }

@@ -367,3 +367,21 @@ Quando `CAPIBA_MTLS_DIR` não está definido, `docker-compose.yml` monta `./depl
 3. **SQLite em disco e RAM (`crates/capiba-store/src/db.rs`)**: `PRAGMA cache_size` negativo em KB (`CAPIBA_SQLITE_CACHE_KB`, padrão `2048` / `1024` em low-mem), `PRAGMA mmap_size = 0` (evita mapear centenas de MB na RSS), `PRAGMA temp_store = FILE`, `PRAGMA wal_autocheckpoint = 1000`, `PRAGMA journal_size_limit` limitado (`8 MB`–`16 MB`) e `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` no graceful shutdown.
 4. **Containers Docker (`Dockerfile` + `docker-compose.yml`)**: `init: true`, `read_only: true` + `tmpfs` `/tmp` limitado, `mem_limit`/`memswap_limit`/`pids_limit`, remoção de `/usr/share/doc` e `/usr/share/man` na imagem e rotação de logs `json-file` (`10m` × `3`).
 5. **Host Linux (`cloud-init.yaml.tpl`)**: `zram-tools` (50% da RAM comprimida em `zstd` com fallback `lz4`), `journald` limitado a `100M` / `7 dias`, rotação global no `/etc/docker/daemon.json` e poda semanal automática de imagens/builders Docker não utilizados (`/etc/cron.d/capiba-maintenance`).
+
+---
+
+## 10. Backend OLTP Alternativo em PostgreSQL 16+ (Alta Escala MVCC)
+
+Por padrão, o `capiba-api` utiliza **SQLite WAL** (`CAPIBA_OLTP_BACKEND=sqlite`), com zero dependências externas. Para implantações com múltiplos gravadores concorrentes ou separação dedicada de banco cívico × cofre LGPD em **PostgreSQL 16+**:
+
+1. Compile o binário com a feature `postgres`:
+   ```bash
+   cargo build --release -p capiba-api --features postgres
+   ```
+2. Configure o `.env` apontando os dois bancos fisicamente segregados (equivalentes a `sql/schema_postgres.sql` e `sql/identity_schema_postgres.sql`):
+   ```env
+   CAPIBA_OLTP_BACKEND=postgres
+   CAPIBA_DATABASE_URL=postgres://capiba:SEGREDO@postgres.interno:5432/capiba_civic
+   CAPIBA_IDENTITY_DATABASE_URL=postgres://capiba:SEGREDO@postgres-pii.interno:5432/capiba_identity
+   ```
+3. No boot, `capiba-api` inicializa idempotentemente os schemas PostgreSQL (exceto quando `CAPIBA_NODE_ROLE=read_replica`, onde `CAPIBA_IDENTITY_DATABASE_URL` não é exigida e escritas são recusadas).

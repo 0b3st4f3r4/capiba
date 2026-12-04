@@ -15,6 +15,10 @@ pub mod error;
 pub mod geo;
 pub mod graph;
 pub mod iceberg;
+#[cfg(feature = "iceberg-arrow")]
+pub mod iceberg_parquet;
+#[cfg(feature = "s3-object-store")]
+pub mod s3_bronze;
 pub mod vector;
 
 use std::path::{Path, PathBuf};

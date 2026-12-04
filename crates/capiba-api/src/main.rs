@@ -149,6 +149,10 @@ async fn run_server(
             std::process::exit(1);
         }
     };
+    if let Err(e) = state.ensure_oltp_schema().await {
+        eprintln!("Falha ao inicializar schema OLTP do Capiba: {e}");
+        std::process::exit(1);
+    }
 
     let role_for_shutdown = state.role;
     let db_path_for_shutdown = state.db_path.clone();
@@ -165,6 +169,7 @@ async fn run_server(
         bind = %bind_addr,
         env_file = %env_file_display,
         db = %state.db_path.display(),
+        oltp_backend = state.oltp.backend_kind().as_str(),
         pqc_scheme = %pub_info.signature_scheme,
         key_fp = %pub_info.key_fingerprint_sha256,
         worker_threads = worker_threads,

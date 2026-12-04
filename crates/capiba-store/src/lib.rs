@@ -17,6 +17,8 @@ pub mod ledger_repo;
 pub mod notifications_repo;
 pub mod official_index;
 pub mod ports;
+#[cfg(feature = "postgres")]
+pub mod postgres_adapter;
 pub mod pqc;
 pub mod reputation_repo;
 pub mod routing_repo;

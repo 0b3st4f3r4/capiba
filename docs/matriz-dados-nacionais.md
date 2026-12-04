@@ -41,7 +41,7 @@ Este documento define o contrato canônico de dados do **Capiba** para garantir 
 | `censo_suas_mds` | MDS / SAGI — Censo SUAS (CadSUAS) | `public_facilities` (`cras`, `creas`, Centro Pop com ID SUAS e endereço oficial) | **Ativo (`--sync-suas`)** |
 | `sipia_conselhos_tutelares` | MDHC — SIPIA / Cadastro Nacional de Conselhos Tutelares | `authority_units` (`tutelary_council`) + `public_facilities` (`ct_headquarters`) reais por município | **Ativo (`--sync-sipia`, com registro honesto de `source_unavailable` quando indisponível)** |
 | `mapa_oscs_ipea` | IPEA — Mapa das Organizações da Sociedade Civil | `public_facilities` (`osc`) + pré-cadastro auditável para `community_orgs` | **Ativo (`--sync-oscs`)** |
-| `mapas_culturais` | MinC / Rede Mapas Culturais | `public_facilities` (`cultural_space`, `sports_space`) | **Fase 3 (API/Batch)** |
+| `mapas_culturais` | MinC / Rede Mapas Culturais | `public_facilities` (`cultural_space`, `sports_space`) | **Ativo (`--sync-mapas-culturais` + `--import-mapas-culturais <json>`)** |
 
 ### Eixo C — Socioeconômico e Resultados Reais
 | Fonte (`source_code`) | Origem Oficial | Indicadores (`territory_indicators`) | Status |
@@ -62,7 +62,7 @@ Este documento define o contrato canônico de dados do **Capiba** para garantir 
 | Fonte (`source_code`) | Origem Oficial | Cobertura | Status |
 | :--- | :--- | :--- | :--- |
 | `ibge_malhas_municipais` | IBGE Malhas v3 (`states/br-{uf}.geojson`) + Localidades (`distritos`, `subdistritos`) | 5.571 municípios + 10.751 distritos + 646 subdistritos oficiais | **Ativo (Live API)** |
-| `ibge_malhas_bairros_setores` | IBGE Censo 2022 — `Agregados_por_bairros_basico_BR.zip` (17.576 bairros oficiais com população/domicílios) | Todos os ~1.150 municípios com bairros oficiais no IBGE; setores censitários pendentes nos demais | **Ativo (ZIP oficial + `--sync-bairros`)** |
+| `ibge_malhas_bairros_setores` | IBGE Censo 2022 — `Agregados_por_bairros_basico_BR.zip` + Malha de Distritos/Setores (`GPKG`) | Bairros oficiais (~1.150 municípios) + Distritos e Setores Censitários Urbano/Rural (`census_tract`) | **Ativo (ZIP/GPKG oficial + `--sync-bairros` + `--sync-setores-rurais`)** |
 
 ### Eixo F — Canais Oficiais de Protocolo e Despacho
 | Fonte (`source_code`) | Origem Oficial | Validação | Status |

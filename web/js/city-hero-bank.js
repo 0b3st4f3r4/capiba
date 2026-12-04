@@ -265,7 +265,7 @@ export async function updateCityHeroVisual(municipality) {
   stage.dataset.heroPhoto = "loading";
   clearHeroCredit();
 
-  // 1. Curadoria local no manifest estático (cidades ou padrão estadual)
+  // 1. Curadoria local específica da cidade (prioridade máxima, zero rede)
   const manifest = await loadHeroManifest();
   if (seq !== heroRequestSeq) return;
 
@@ -274,40 +274,44 @@ export async function updateCityHeroVisual(municipality) {
     (munId && manifest?.cities?.[munId]) ||
     null;
   const ufEntry = (uf && manifest?.ufs?.[uf]) || null;
-  const manifestEntry = cityEntry || ufEntry;
 
-  if (manifestEntry?.file) {
-    const manifestUrl = resolveSafeManifestFile(manifestEntry.file);
+  if (cityEntry?.file) {
+    const manifestUrl = resolveSafeManifestFile(cityEntry.file);
     if (manifestUrl) {
-      loadHeroPhotoIntoStage(stage, imgEl, seq, manifestUrl, manifestEntry);
+      loadHeroPhotoIntoStage(stage, imgEl, seq, manifestUrl, cityEntry);
       return;
     }
   }
 
-  // 2. Proxy soberano de imagens no backend (5.570 cidades)
-  if (!munId || state.connectionMode !== "online") {
-    stage.dataset.heroPhoto = "fallback";
-    activeRenderedStatus = "fallback";
-    return;
-  }
+  // 2. Proxy soberano de imagens no backend (tenta foto própria da cidade antes do fallback estadual)
+  if (munId && state.connectionMode === "online") {
+    try {
+      const meta = await apiRequest(
+        `/api/territories/${encodeURIComponent(munId)}/hero-image/meta`,
+        { signal, timeoutMs: 9000 }
+      );
+      if (seq !== heroRequestSeq) return;
 
-  try {
-    const meta = await apiRequest(
-      `/api/territories/${encodeURIComponent(munId)}/hero-image/meta`,
-      { signal, timeoutMs: 9000 }
-    );
-    if (seq !== heroRequestSeq) return;
-
-    const safeImgUrl = meta?.available ? resolveSafeSelfImageUrl(meta.image_url) : null;
-    if (safeImgUrl) {
-      loadHeroPhotoIntoStage(stage, imgEl, seq, safeImgUrl, meta);
-    } else {
-      stage.dataset.heroPhoto = "fallback";
-      activeRenderedStatus = "fallback";
+      const safeImgUrl = meta?.available ? resolveSafeSelfImageUrl(meta.image_url) : null;
+      if (safeImgUrl) {
+        loadHeroPhotoIntoStage(stage, imgEl, seq, safeImgUrl, meta);
+        return;
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || seq !== heroRequestSeq) return;
     }
-  } catch (err) {
-    if (err?.name === "AbortError" || seq !== heroRequestSeq) return;
-    stage.dataset.heroPhoto = "fallback";
-    activeRenderedStatus = "fallback";
   }
+
+  // 3. Fallback estadual curado (27 UFs offline ou cidade interiorana sem foto no Wikimedia)
+  if (ufEntry?.file) {
+    const ufUrl = resolveSafeManifestFile(ufEntry.file);
+    if (ufUrl) {
+      loadHeroPhotoIntoStage(stage, imgEl, seq, ufUrl, ufEntry);
+      return;
+    }
+  }
+
+  // 4. Fallback vetorial editorial por Bioma/UF
+  stage.dataset.heroPhoto = "fallback";
+  activeRenderedStatus = "fallback";
 }

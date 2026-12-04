@@ -88,6 +88,52 @@ pub fn municipality_has_full_detail(conn: &Connection, mun_tid: &str) -> StoreRe
     Ok(has_prov != 0)
 }
 
+/// Registra um conector como `connector_pending` apenas se o município ainda não possuir
+/// registro definitivo (`ingested`, `measured_zero`, `inapplicable` ou `entity_omission_verified`),
+/// evitando que reexecuções parciais de `city_detail` sobrescrevam ingestões batch concluídas.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_pending_if_untracked(
+    conn: &Connection,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    source_url: Option<&str>,
+    detail: &str,
+    checked_at: &str,
+) -> StoreResult<()> {
+    let existing_status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM territory_data_provenance
+             WHERE territory_id = ?1 AND source_code = ?2",
+            params![territory_id, source_code],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if matches!(
+        existing_status.as_deref(),
+        Some("ingested" | "measured_zero" | "inapplicable" | "entity_omission_verified")
+    ) {
+        return Ok(());
+    }
+
+    upsert_data_provenance(
+        conn,
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        "connector_pending",
+        None,
+        0,
+        source_url,
+        None,
+        detail,
+        checked_at,
+    )
+}
+
 /// Enriquece qualquer município brasileiro sob a política **Zero Dado Sintético em Produção**:
 /// ingere exclusivamente fontes oficiais primárias (IBGE Localidades/Malhas/Censo 2022, SICONFI,
 /// CNES/DataSUS, PNCP) e registra em `territory_data_provenance` o status auditável de todos os
@@ -528,17 +574,13 @@ pub async fn enrich_municipality_full_detail(
         |v| v.len() as i64,
         &now,
     )?;
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "A",
         "rfb_qsa",
         "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
-        "connector_pending",
-        None,
-        0,
         Some("https://dados.gov.br/dados/conjuntos-dados/cadastro-nacional-da-pessoa-juridica---cnpj"),
-        None,
         "Fase 2: conector batch filtrado pelos CNPJs contratados/OSCs do município.",
         &now,
     )?;
@@ -568,38 +610,40 @@ pub async fn enrich_municipality_full_detail(
             "inep_censo_escolar",
             "INEP/MEC — Censo Escolar (Escolas e Creches Públicas)",
             "https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/censo-escolar",
-            "Fase 2: ingestão batch CSV oficial do INEP por município.",
+            "Conector batch CSV oficial do INEP por município (--sync-inep / --import-inep).",
         ),
         (
             "censo_suas_mds",
             "MDS/SAGI — Censo SUAS (CRAS, CREAS e Centros Pop)",
             "https://aplicacoes.mds.gov.br/sagirmps/ferramentas/nucleo/grupo.php?id_grupo=68",
-            "Fase 2: ingestão batch CadSUAS oficial por município.",
+            "Conector batch CadSUAS oficial por município (--sync-suas).",
         ),
         (
             "sipia_conselhos_tutelares",
             "MDHC — SIPIA / Cadastro Nacional de Conselhos Tutelares",
             "https://sipia.mdh.gov.br/",
-            "Fase 2: endereços, contatos e jurisdições reais dos Conselhos Tutelares.",
+            "Endereços, contatos e jurisdições reais dos Conselhos Tutelares (--sync-sipia).",
         ),
         (
             "mapa_oscs_ipea",
             "IPEA — Mapa das Organizações da Sociedade Civil (OSCs)",
             "https://mapaosc.ipea.gov.br/",
-            "Fase 2: base oficial de OSCs ativas por município e área de atuação.",
+            "Base oficial de OSCs ativas por município e área de atuação (--sync-oscs).",
+        ),
+        (
+            "mapas_culturais",
+            "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
+            "https://mapas.cultura.gov.br/api/space/find",
+            "Equipamentos públicos culturais e esportivos municipais (--sync-mapas-culturais).",
         ),
     ] {
-        upsert_data_provenance(
+        upsert_pending_if_untracked(
             &tx,
             mun_tid,
             "B",
             code,
             label,
-            "connector_pending",
-            None,
-            0,
             Some(url),
-            None,
             note,
             &now,
         )?;
@@ -641,17 +685,13 @@ pub async fn enrich_municipality_full_detail(
         |_| 2,
         &now,
     )?;
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "C",
         "ibge_censo2022_renda_setores",
         "IBGE Censo 2022 — Renda Domiciliar e Agregados por Setor Censitário/Bairro",
-        "connector_pending",
-        None,
-        0,
         Some("https://www.ibge.gov.br/estatisticas/sociais/populacao/22827-censo-demografico-2022.html"),
-        None,
         "Fase 2: ingestão batch do universo por setores censitários/bairros por UF.",
         &now,
     )?;
@@ -667,31 +707,23 @@ pub async fn enrich_municipality_full_detail(
     )?;
 
     // Eixo D — Representação Política TSE (3 Esferas)
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "D",
         "tse_eleicoes_2024_municipal",
         "TSE Dados Abertos — Eleições 2024 (Prefeito e Vereadores por Zona/Bairro)",
-        "connector_pending",
-        None,
-        0,
         Some("https://dadosabertos.tse.jus.br/"),
-        None,
         "Fase 2: parser batch CSV/ZIP oficial do TSE por UF (zero mandatos sintéticos).",
         &now,
     )?;
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "D",
         "tse_eleicoes_2022_est_fed",
         "TSE Dados Abertos — Eleições 2022 (Governador, Deputados e Senadores no Município)",
-        "connector_pending",
-        None,
-        0,
         Some("https://dadosabertos.tse.jus.br/"),
-        None,
         "Fase 2: votação real estadual e federal por município para cruzar com emendas.",
         &now,
     )?;
@@ -720,56 +752,34 @@ pub async fn enrich_municipality_full_detail(
         ),
         &now,
     )?;
-    let already_has_ibge_bairros: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM territory_data_provenance WHERE territory_id = ?1 AND source_code = 'ibge_malhas_bairros_setores' AND status = 'ingested')",
-            [mun_tid],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        != 0;
-    if !already_has_ibge_bairros {
-        upsert_data_provenance(
-            &tx,
-            mun_tid,
-            "E",
-            "ibge_malhas_bairros_setores",
-            "IBGE Malhas de Bairros (~1.150 cidades) e Setores Censitários Urbano/Rural",
-            "connector_pending",
-            None,
-            0,
-            Some("https://www.ibge.gov.br/geociencias/organizacao-do-territorio/malhas-territoriais.html"),
-            None,
-            "Município sem malha oficial de bairros publicada no IBGE Censo 2022; setores censitários pendentes.",
-            &now,
-        )?;
-    }
+    upsert_pending_if_untracked(
+        &tx,
+        mun_tid,
+        "E",
+        "ibge_malhas_bairros_setores",
+        "IBGE Malhas de Bairros (~1.150 cidades) e Setores Censitários Urbano/Rural",
+        Some("https://www.ibge.gov.br/geociencias/organizacao-do-territorio/malhas-territoriais.html"),
+        "Município sem malha oficial de bairros publicada no IBGE Censo 2022; setores censitários pendentes (--sync-setores-rurais).",
+        &now,
+    )?;
 
     // Eixo F — Canais Oficiais de Protocolo
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "F",
         "falabr_cgu_ouvidorias",
         "CGU / Fala.BR — Rede Nacional de Ouvidorias e e-SIC",
-        "connector_pending",
-        None,
-        0,
         Some("https://falabr.cgu.gov.br/"),
-        None,
         "Fase 3: mapeamento de ouvidorias oficiais aderentes ao Fala.BR.",
         &now,
     )?;
-    upsert_data_provenance(
+    upsert_pending_if_untracked(
         &tx,
         mun_tid,
         "F",
         "canais_institucionais_verificados",
         "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
-        "connector_pending",
-        None,
-        0,
-        None,
         None,
         "Fase 3: registro auditado no ledger restrito a domínios governamentais oficiais.",
         &now,
@@ -791,6 +801,93 @@ pub async fn enrich_municipality_full_detail(
         cnes_live_count,
         geojson_path: geo_file.display().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capiba_store::db::init_schema;
+
+    #[test]
+    fn upsert_pending_if_untracked_preserves_ingested_and_omission_statuses() {
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_city_detail_prov_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("test.db");
+        let conn = open_connection(&db).expect("open");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', ?1)",
+            [&now],
+        )
+        .expect("ins mun");
+
+        upsert_pending_if_untracked(
+            &conn,
+            "br-pe-recife",
+            "B",
+            "mapas_culturais",
+            "MinC",
+            Some("https://mapas.cultura.gov.br/"),
+            "pendente",
+            &now,
+        )
+        .expect("pending 1");
+        let st1: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = 'mapas_culturais'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sel 1");
+        assert_eq!(st1, "connector_pending");
+
+        for preserved in ["ingested", "measured_zero", "entity_omission_verified", "inapplicable"] {
+            let sc = format!("src_{preserved}");
+            upsert_data_provenance(
+                &conn,
+                "br-pe-recife",
+                "B",
+                &sc,
+                "Fonte Real",
+                preserved,
+                Some(2024),
+                12,
+                Some("https://example.gov.br"),
+                Some("abc123"),
+                "ok",
+                &now,
+            )
+            .expect("seed status");
+            upsert_pending_if_untracked(
+                &conn,
+                "br-pe-recife",
+                "B",
+                &sc,
+                "Fonte Real",
+                Some("https://example.gov.br"),
+                "tentativa overwrite",
+                &now,
+            )
+            .expect("try overwrite");
+            let got: (String, i64) = conn
+                .query_row(
+                    "SELECT status, records_count FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = ?1",
+                    [&sc],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("read status");
+            assert_eq!(got.0, preserved);
+            assert_eq!(got.1, 12);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

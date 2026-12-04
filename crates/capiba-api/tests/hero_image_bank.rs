@@ -170,3 +170,67 @@ async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn repository_curated_hero_manifest_covers_all_27_capitals_and_ufs_offline() {
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let hero_dir = web_dir.join("assets").join("hero");
+    let manifest_raw = fs::read_to_string(hero_dir.join("manifest.json")).expect("read manifest");
+    let manifest: Value = serde_json::from_str(&manifest_raw).expect("parse manifest");
+
+    let cities = manifest["cities"].as_object().expect("cities object");
+    let ufs = manifest["ufs"].as_object().expect("ufs object");
+    assert_eq!(cities.len(), 27, "Esperadas 27 capitais em cities");
+    assert_eq!(ufs.len(), 27, "Esperadas 27 UFs em ufs");
+
+    for (code, entry) in cities {
+        let rel = entry["file"].as_str().expect("file path");
+        let path = hero_dir.join(rel);
+        assert!(path.is_file(), "Arquivo ausente para {code}: {}", path.display());
+        let bytes = fs::read(&path).expect("read hero asset");
+        assert!(
+            capiba_api::routes::hero_image::detect_image_content_type(&bytes).is_some(),
+            "Magic bytes inválidos em {}",
+            path.display()
+        );
+        assert!(
+            !entry["credit"].as_str().unwrap_or("").trim().is_empty(),
+            "Crédito ausente para {code}"
+        );
+    }
+
+    // Valida resolução offline 100% pelo endpoint HTTP usando o web/ real para Palmas/TO e Recife/PE
+    let tmp = setup_test_dir("repo_27_ufs");
+    let db_path = tmp.join("brasil.db");
+    let static_dir = tmp.join("static");
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let mut state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("hero-27-salt"),
+        "hero-27-seed",
+    )
+    .expect("state");
+    state.search.online_server_override = Some(false);
+    let app = create_router(state);
+
+    for tid in ["br-pe-recife", "1721000"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/territories/{tid}/hero-image/meta"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let meta: Value = serde_json::from_slice(&body).expect("meta");
+        assert_eq!(meta["available"], true, "tid={tid} meta={meta}");
+        assert_eq!(meta["source"], "local-curated");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
