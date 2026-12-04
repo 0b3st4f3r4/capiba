@@ -1,0 +1,86 @@
+services:
+  capiba-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${CAPIBA_IMAGE:-capiba:local}
+    restart: unless-stopped
+    stop_grace_period: 35s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CAPIBA_BIND: "0.0.0.0:8000"
+      CAPIBA_DB_PATH: /app/data/capiba_brasil.db
+      CAPIBA_IDENTITY_DB_PATH: /app/data/capiba_identity.db
+      CAPIBA_STATIC_DATA_DIR: /app/data/static
+      CAPIBA_WEB_DIR: /app/web
+      CAPIBA_MERKLE_ANCHOR_PATH: /app/data/merkle_anchors.jsonl
+      CAPIBA_HSTS_ENABLED: "${CAPIBA_HSTS_ENABLED:-true}"
+      CAPIBA_TRUST_PROXY: "${CAPIBA_TRUST_PROXY:-true}"
+      CAPIBA_MERKLE_ANCHOR_HOURS: "${CAPIBA_MERKLE_ANCHOR_HOURS:-24}"
+      CAPIBA_LITESTREAM_REPLICA_URL: "${CAPIBA_LITESTREAM_REPLICA_URL:-}"
+      CAPIBA_LITESTREAM_S3_BUCKET: "${CAPIBA_LITESTREAM_S3_BUCKET:-}"
+      CAPIBA_LITESTREAM_S3_ENDPOINT: "${CAPIBA_LITESTREAM_S3_ENDPOINT:-}"
+      CAPIBA_LITESTREAM_S3_REGION: "${CAPIBA_LITESTREAM_S3_REGION:-br-se1}"
+      CAPIBA_LITESTREAM_S3_PREFIX: "${CAPIBA_LITESTREAM_S3_PREFIX:-capiba}"
+      LITESTREAM_ACCESS_KEY_ID: "${LITESTREAM_ACCESS_KEY_ID:-}"
+      LITESTREAM_SECRET_ACCESS_KEY: "${LITESTREAM_SECRET_ACCESS_KEY:-}"
+    volumes:
+      - capiba_data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    expose:
+      - "8000"
+    networks:
+      - capiba_net
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      capiba-api:
+        condition: service_healthy
+    environment:
+      CAPIBA_DOMAIN: "${CAPIBA_DOMAIN:-capiba.org}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - capiba_net
+
+  capiba-etl:
+    image: ${CAPIBA_IMAGE:-capiba:local}
+    profiles:
+      - etl
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CAPIBA_DB_PATH: /app/data/capiba_brasil.db
+      CAPIBA_STATIC_DATA_DIR: /app/data/static
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - capiba_data:/app/data
+    entrypoint: ["/usr/local/bin/capiba-etl"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - capiba_net
+
+volumes:
+  capiba_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  capiba_net:

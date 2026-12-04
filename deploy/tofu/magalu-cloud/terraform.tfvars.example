@@ -1,0 +1,8 @@
+region             = "br-se1"
+instance_name      = "capiba-org-01"
+machine_type       = "BV2-2-40"
+image              = "cloud-ubuntu-24.04 LTS"
+domain             = "capiba.org"
+bootstrap_etl_mode = "brasil"
+ssh_key_name       = "minha-chave-ssh-mgc"
+ssh_allowed_cidrs  = ["0.0.0.0/0"]

@@ -22,7 +22,9 @@ use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::pqc::HybridKeypair;
 
+use crate::email::EmailConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::govbr::GovBrConfig;
 use crate::llm::LlmProvider;
 use crate::scheduler::SchedulerConfig;
 use crate::security::SecurityConfig;
@@ -394,6 +396,8 @@ pub struct AppState {
     pub scheduler: SchedulerConfig,
     pub search: SearchConfig,
     pub profile_update_policy: ProfileUpdatePolicy,
+    pub email: EmailConfig,
+    pub govbr: GovBrConfig,
 }
 
 impl AppState {
@@ -460,6 +464,8 @@ impl AppState {
         state.scheduler = SchedulerConfig::from_env_source(env);
         state.search = SearchConfig::from_env_source(env);
         state.profile_update_policy = ProfileUpdatePolicy::from_env_source(env);
+        state.email = EmailConfig::from_env_source(env);
+        state.govbr = GovBrConfig::from_env_source(env);
         Ok(state)
     }
 
@@ -542,6 +548,8 @@ impl AppState {
             scheduler: SchedulerConfig::default(),
             search: SearchConfig::default(),
             profile_update_policy: ProfileUpdatePolicy::default(),
+            email: EmailConfig::default(),
+            govbr: GovBrConfig::default(),
         })
     }
 }

@@ -72,6 +72,8 @@ pub struct RegisterReq {
     pub cpf: String,
     pub password: String,
     pub display_name: String,
+    pub email: Option<String>,
+    pub two_factor_email_enabled: Option<bool>,
     #[serde(default = "default_housing")]
     pub housing_status: String,
     pub cep: Option<String>,
@@ -89,6 +91,8 @@ pub struct RegisterReq {
 #[derive(Deserialize, Default)]
 pub struct UpdateProfileReq {
     pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub two_factor_email_enabled: Option<bool>,
     pub housing_status: Option<String>,
     pub cep: Option<String>,
     pub address_street: Option<String>,
@@ -105,8 +109,59 @@ pub struct UpdateProfileReq {
 
 #[derive(Deserialize)]
 pub struct LoginReq {
+    #[serde(alias = "identifier", alias = "email")]
     pub cpf: String,
     pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct VerifyTwoFactorReq {
+    pub challenge_id: String,
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct ResendTwoFactorReq {
+    pub challenge_id: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GovBrStartQuery {
+    pub mode: Option<String>,
+    pub return_to: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GovBrCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GovBrPendingQuery {
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct CompleteGovBrRegistrationReq {
+    pub pending_token: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    #[serde(default = "default_housing")]
+    pub housing_status: String,
+    pub cep: Option<String>,
+    pub address_street: Option<String>,
+    #[serde(default)]
+    pub address_neighborhood: String,
+    #[serde(default = "default_empty")]
+    pub address_city: String,
+    #[serde(default = "default_empty")]
+    pub address_state: String,
+    pub territory_id: Option<String>,
+    pub reference_facility_id: Option<String>,
 }
 
 #[derive(Deserialize)]

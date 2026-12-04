@@ -2,8 +2,8 @@
   "name": "Capiba — Comuns de Contrapoder Cívico (Brasil)",
   "short_name": "Capiba",
   "description": "Plataforma cívica ultraleve de inteligência territorial e algedonia antifraude para todo o Brasil.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#F6F4EF",
@@ -11,19 +11,19 @@
   "lang": "pt-BR",
   "icons": [
     {
-      "src": "/logo-192.png",
+      "src": "./logo-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "/logo.png",
+      "src": "./logo.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"

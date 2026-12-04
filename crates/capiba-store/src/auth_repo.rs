@@ -1,7 +1,10 @@
 //! Contas cidadãs (CPF único via HMAC + Argon2id), inclusão habitacional, estadias temporárias e Gov.br OIDC.
 
-use capiba_core::cpf::{RawCpf, hash_address, normalize_cep, normalize_pt_ascii};
-use capiba_core::sha256::sha256_hex;
+use capiba_core::cpf::{
+    RawCpf, hash_address, hash_email, mask_email, normalize_and_validate_email, normalize_cep,
+    normalize_pt_ascii,
+};
+use capiba_core::sha256::{ct_eq, hmac_sha256_hex, sha256, sha256_hex};
 use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use rand::RngCore;
@@ -25,6 +28,11 @@ pub const MAX_TEMP_STAY_DAYS: i64 = 90;
 pub const DEFAULT_PROFILE_UPDATES_MAX: u32 = 2;
 pub const DEFAULT_PROFILE_UPDATES_WINDOW_DAYS: u32 = 30;
 pub const MAX_DAILY_ELIGIBILITY_PASSES: i64 = 16;
+pub const EMAIL_OTP_TTL_SECS: i64 = 600;
+pub const EMAIL_OTP_MAX_ATTEMPTS: i64 = 5;
+pub const EMAIL_OTP_RESEND_COOLDOWN_SECS: i64 = 30;
+pub const GOVBR_STATE_TTL_SECS: i64 = 600;
+pub const GOVBR_PENDING_TTL_SECS: i64 = 900;
 
 /// Política configurável via `.env` para controle de alterações no cadastro cidadão.
 ///
@@ -91,6 +99,8 @@ pub struct ProfileUpdateQuota {
 #[derive(Debug, Clone, Default)]
 pub struct UpdateCitizenProfileInput {
     pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub two_factor_email_enabled: Option<bool>,
     pub housing_status: Option<String>,
     pub cep: Option<String>,
     pub address_street: Option<String>,
@@ -130,6 +140,13 @@ pub struct CitizenAccount {
     pub id: String,
     pub cpf_masked: String,
     pub display_name: String,
+    pub email: Option<String>,
+    pub email_masked: Option<String>,
+    pub email_verified: bool,
+    pub two_factor_email_enabled: bool,
+    pub govbr_sub: Option<String>,
+    pub govbr_level: Option<String>,
+    pub govbr_linked_at: Option<String>,
     pub housing_status: String,
     pub cep: Option<String>,
     pub address_neighborhood: String,
@@ -160,6 +177,8 @@ pub struct RegisterCitizenInput {
     pub cpf_raw: String,
     pub password: String,
     pub display_name: String,
+    pub email: Option<String>,
+    pub two_factor_email_enabled: Option<bool>,
     pub housing_status: String,
     pub cep: Option<String>,
     pub address_street: Option<String>,
@@ -313,11 +332,25 @@ fn create_session(conn: &Connection, account_id: &str) -> StoreResult<(String, S
     Ok((raw_token, expires_at))
 }
 
+pub fn create_session_for_account(
+    conn: &Connection,
+    account_id: &str,
+) -> StoreResult<(String, String)> {
+    create_session(conn, account_id)
+}
+
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenAccount> {
     Ok(CitizenAccount {
         id: r.get("id")?,
         cpf_masked: r.get("cpf_masked")?,
         display_name: r.get("display_name")?,
+        email: r.get("email")?,
+        email_masked: r.get("email_masked")?,
+        email_verified: r.get::<_, i64>("email_verified")? != 0,
+        two_factor_email_enabled: r.get::<_, i64>("two_factor_email_enabled")? != 0,
+        govbr_sub: r.get("govbr_sub")?,
+        govbr_level: r.get("govbr_level")?,
+        govbr_linked_at: r.get("govbr_linked_at")?,
         housing_status: r.get("housing_status")?,
         cep: r.get("cep")?,
         address_neighborhood: r.get("address_neighborhood")?,
@@ -331,12 +364,44 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenAccount> {
     })
 }
 
-pub fn register_citizen(
+fn ensure_email_available(
+    id_conn: &Connection,
+    email_hash_val: &str,
+    exclude_account_id: Option<&str>,
+) -> StoreResult<()> {
+    let existing: Option<String> = match exclude_account_id {
+        Some(acc_id) => id_conn
+            .query_row(
+                "SELECT id FROM citizen_accounts WHERE email_hash = ?1 AND id != ?2",
+                params![email_hash_val, acc_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => id_conn
+            .query_row(
+                "SELECT id FROM citizen_accounts WHERE email_hash = ?1",
+                [email_hash_val],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if existing.is_some() {
+        return Err(StoreError::Auth {
+            status: 409,
+            message: String::from(
+                "Este e-mail já está vinculado a outra conta no Capiba. Faça login para continuar.",
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn register_citizen_account_only(
     id_conn: &Connection,
     pub_conn: &Connection,
     input: RegisterCitizenInput,
     secret_salt: &str,
-) -> StoreResult<(CitizenAccount, String, String)> {
+) -> StoreResult<CitizenAccount> {
     // RawCpf é opaco: valida módulo 11 e jamais pode ser logado ou serializado!
     let raw_cpf = RawCpf::parse(&input.cpf_raw)?;
     let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
@@ -360,6 +425,37 @@ pub fn register_citizen(
             message: String::from("Informe um nome ou apelido com pelo menos 2 caracteres."),
         });
     }
+
+    let (email_norm, email_hash_opt, email_masked_opt) = match input
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_email) => {
+            let norm = normalize_and_validate_email(raw_email)?;
+            let eh = hash_email(&norm, secret_salt);
+            ensure_email_available(id_conn, &eh, None)?;
+            let em = mask_email(&norm);
+            (Some(norm), Some(eh), Some(em))
+        }
+        None => (None, None, None),
+    };
+    let two_fa_enabled = match input.two_factor_email_enabled {
+        Some(true) => {
+            if email_norm.is_none() {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Informe um e-mail válido para ativar a verificação em 2 fatores.",
+                    ),
+                });
+            }
+            true
+        }
+        Some(false) => false,
+        None => email_norm.is_some(),
+    };
 
     let clean_street = input.address_street.as_deref().unwrap_or("").trim();
     let cep_norm = if input.housing_status == "fixed_residence" {
@@ -457,16 +553,22 @@ pub fn register_citizen(
 
     id_conn.execute(
         "INSERT INTO citizen_accounts (
-            id, cpf_hash, cpf_masked, display_name, password_hash,
+            id, cpf_hash, cpf_masked, display_name,
+            email, email_hash, email_masked, email_verified, two_factor_email_enabled,
+            password_hash,
             housing_status, cep, address_neighborhood, address_city, address_state,
             address_hash, reference_facility_id, home_territory_id, home_rpa_id,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             account_id,
             cpf_hash,
             cpf_masked.as_str(),
             clean_name,
+            email_norm,
+            email_hash_opt,
+            email_masked_opt,
+            i64::from(two_fa_enabled),
             pw_hash,
             input.housing_status,
             cep_norm,
@@ -482,22 +584,59 @@ pub fn register_citizen(
         ],
     )?;
 
-    let (token, expires_at) = create_session(id_conn, &account_id)?;
     let account = id_conn.query_row(
         "SELECT * FROM citizen_accounts WHERE id = ?1",
         [&account_id],
         row_to_account,
     )?;
+    Ok(account)
+}
+
+pub fn register_citizen(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    input: RegisterCitizenInput,
+    secret_salt: &str,
+) -> StoreResult<(CitizenAccount, String, String)> {
+    let account = register_citizen_account_only(id_conn, pub_conn, input, secret_salt)?;
+    let (token, expires_at) = create_session(id_conn, &account.id)?;
     Ok((account, token, expires_at))
 }
 
-pub fn authenticate_citizen(
+pub fn verify_citizen_credentials(
     id_conn: &Connection,
-    cpf_raw: &str,
+    identifier_raw: &str,
     password: &str,
     secret_salt: &str,
-) -> StoreResult<(CitizenAccount, String, String)> {
-    let raw_cpf = RawCpf::parse(cpf_raw)?;
+) -> StoreResult<CitizenAccount> {
+    let trimmed_id = identifier_raw.trim();
+    if trimmed_id.contains('@') {
+        let email_norm = normalize_and_validate_email(trimmed_id)?;
+        let eh = hash_email(&email_norm, secret_salt);
+        let row: Option<(CitizenAccount, String)> = id_conn
+            .query_row(
+                "SELECT * FROM citizen_accounts WHERE email_hash = ?1",
+                [&eh],
+                |r| Ok((row_to_account(r)?, r.get::<_, String>("password_hash")?)),
+            )
+            .optional()?;
+        let Some((account, stored_pw)) = row else {
+            let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("CPF/e-mail ou senha inválidos."),
+            });
+        };
+        if !verify_password_argon2id(password, &stored_pw) {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("CPF/e-mail ou senha inválidos."),
+            });
+        }
+        return Ok(account);
+    }
+
+    let raw_cpf = RawCpf::parse(trimmed_id)?;
     let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
     let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
 
@@ -526,14 +665,14 @@ pub fn authenticate_citizen(
         let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
         return Err(StoreError::Auth {
             status: 401,
-            message: String::from("CPF ou senha inválidos."),
+            message: String::from("CPF/e-mail ou senha inválidos."),
         });
     };
 
     if !verify_password_argon2id(password, &stored_pw) {
         return Err(StoreError::Auth {
             status: 401,
-            message: String::from("CPF ou senha inválidos."),
+            message: String::from("CPF/e-mail ou senha inválidos."),
         });
     }
 
@@ -544,6 +683,16 @@ pub fn authenticate_citizen(
         )?;
     }
 
+    Ok(account)
+}
+
+pub fn authenticate_citizen(
+    id_conn: &Connection,
+    cpf_or_email: &str,
+    password: &str,
+    secret_salt: &str,
+) -> StoreResult<(CitizenAccount, String, String)> {
+    let account = verify_citizen_credentials(id_conn, cpf_or_email, password, secret_salt)?;
     let (token, expires_at) = create_session(id_conn, &account.id)?;
     Ok((account, token, expires_at))
 }
@@ -853,6 +1002,65 @@ pub fn update_citizen_profile(
         None => current.display_name.clone(),
     };
 
+    let (next_email, next_email_hash, next_email_masked, next_email_verified) =
+        if let Some(raw_email) = input.email.as_deref() {
+            let trimmed_email = raw_email.trim();
+            if trimmed_email.is_empty() {
+                (
+                    current.email.clone(),
+                    current
+                        .email
+                        .as_deref()
+                        .map(|e| hash_email(e, secret_salt)),
+                    current.email_masked.clone(),
+                    current.email_verified,
+                )
+            } else {
+                let norm = normalize_and_validate_email(trimmed_email)?;
+                let eh = hash_email(&norm, secret_salt);
+                if current.email.as_deref() != Some(norm.as_str()) {
+                    ensure_email_available(id_conn, &eh, Some(account_id))?;
+                    changed_fields.push("email");
+                    (Some(norm.clone()), Some(eh), Some(mask_email(&norm)), false)
+                } else {
+                    (
+                        current.email.clone(),
+                        Some(eh),
+                        current.email_masked.clone(),
+                        current.email_verified,
+                    )
+                }
+            }
+        } else {
+            (
+                current.email.clone(),
+                current
+                    .email
+                    .as_deref()
+                    .map(|e| hash_email(e, secret_salt)),
+                current.email_masked.clone(),
+                current.email_verified,
+            )
+        };
+
+    let next_two_factor = match input.two_factor_email_enabled {
+        Some(flag) => {
+            if flag && next_email.is_none() {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Cadastre um e-mail válido antes de ativar a verificação em 2 fatores.",
+                    ),
+                });
+            }
+            if flag != current.two_factor_email_enabled {
+                changed_fields.push("two_factor_email_enabled");
+            }
+            flag
+        }
+        None => current.two_factor_email_enabled,
+    };
+
     let next_housing = match input.housing_status {
         Some(raw) => {
             let clean = raw.trim().to_owned();
@@ -1060,20 +1268,30 @@ pub fn update_citizen_profile(
     id_conn.execute(
         "UPDATE citizen_accounts
          SET display_name = ?1,
-             password_hash = ?2,
-             housing_status = ?3,
-             cep = ?4,
-             address_neighborhood = ?5,
-             address_city = ?6,
-             address_state = ?7,
-             address_hash = ?8,
-             reference_facility_id = ?9,
-             home_territory_id = ?10,
-             home_rpa_id = ?11,
-             updated_at = ?12
-         WHERE id = ?13",
+             email = ?2,
+             email_hash = ?3,
+             email_masked = ?4,
+             email_verified = ?5,
+             two_factor_email_enabled = ?6,
+             password_hash = ?7,
+             housing_status = ?8,
+             cep = ?9,
+             address_neighborhood = ?10,
+             address_city = ?11,
+             address_state = ?12,
+             address_hash = ?13,
+             reference_facility_id = ?14,
+             home_territory_id = ?15,
+             home_rpa_id = ?16,
+             updated_at = ?17
+         WHERE id = ?18",
         params![
             next_name,
+            next_email,
+            next_email_hash,
+            next_email_masked,
+            i64::from(next_email_verified),
+            i64::from(next_two_factor),
             next_pw_hash,
             next_housing,
             next_cep,
@@ -1370,6 +1588,13 @@ pub fn build_citizen_profile_json_with_policy(
         "id": account.id,
         "cpf_masked": account.cpf_masked,
         "display_name": account.display_name,
+        "email": account.email,
+        "email_masked": account.email_masked,
+        "email_verified": account.email_verified,
+        "two_factor_email_enabled": account.two_factor_email_enabled,
+        "govbr_linked": account.govbr_sub.is_some(),
+        "govbr_level": account.govbr_level,
+        "govbr_linked_at": account.govbr_linked_at,
         "housing_status": account.housing_status,
         "housing_status_label": housing_status_label(&account.housing_status),
         "cep": account.cep,
@@ -1385,6 +1610,863 @@ pub fn build_citizen_profile_json_with_policy(
         "created_at": account.created_at,
         "updated_at": account.updated_at,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Verificação em 2 Fatores (2FA) via E-mail (OTP 6 dígitos)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct EmailOtpChallengeCreated {
+    pub challenge_id: String,
+    pub code: String,
+    pub target_email: String,
+    pub email_masked: String,
+    pub purpose: String,
+    pub expires_in_seconds: i64,
+}
+
+fn generate_six_digit_otp() -> String {
+    let limit = (u32::MAX / 1_000_000) * 1_000_000;
+    let code = loop {
+        let candidate = rand::rngs::OsRng.next_u32();
+        if candidate < limit {
+            break candidate % 1_000_000;
+        }
+    };
+    format!("{code:06}")
+}
+
+fn compute_otp_hash(challenge_id: &str, code: &str, secret_salt: &str) -> String {
+    let msg = format!("otp:{challenge_id}:{code}");
+    hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
+}
+
+pub fn create_email_2fa_challenge(
+    id_conn: &Connection,
+    account_id: &str,
+    purpose: &str,
+    target_email: &str,
+    secret_salt: &str,
+) -> StoreResult<EmailOtpChallengeCreated> {
+    if !matches!(purpose, "login_2fa" | "register_verify" | "verify_email") {
+        return Err(StoreError::BadRequest(format!(
+            "Finalidade de desafio 2FA inválida: {purpose}"
+        )));
+    }
+    let email_norm = normalize_and_validate_email(target_email)?;
+    let email_masked = mask_email(&email_norm);
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let expires_at = (now + Duration::seconds(EMAIL_OTP_TTL_SECS))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    id_conn.execute(
+        "UPDATE citizen_email_challenges
+         SET consumed_at = ?1
+         WHERE account_id = ?2 AND purpose = ?3 AND consumed_at IS NULL",
+        params![now_str, account_id, purpose],
+    )?;
+
+    let challenge_id = Uuid::new_v4().to_string();
+    let code = generate_six_digit_otp();
+    let code_hash = compute_otp_hash(&challenge_id, &code, secret_salt);
+
+    id_conn.execute(
+        "INSERT INTO citizen_email_challenges (
+            id, account_id, purpose, target_email, code_hash,
+            attempts, max_attempts, expires_at, consumed_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, NULL, ?8)",
+        params![
+            challenge_id,
+            account_id,
+            purpose,
+            email_norm,
+            code_hash,
+            EMAIL_OTP_MAX_ATTEMPTS,
+            expires_at,
+            now_str
+        ],
+    )?;
+
+    Ok(EmailOtpChallengeCreated {
+        challenge_id,
+        code,
+        target_email: email_norm,
+        email_masked,
+        purpose: String::from(purpose),
+        expires_in_seconds: EMAIL_OTP_TTL_SECS,
+    })
+}
+
+pub fn resend_email_2fa_challenge(
+    id_conn: &Connection,
+    challenge_id: &str,
+    secret_salt: &str,
+) -> StoreResult<(CitizenAccount, EmailOtpChallengeCreated)> {
+    let row: Option<(String, String, String, Option<String>, String, String)> = id_conn
+        .query_row(
+            "SELECT account_id, purpose, target_email, consumed_at, expires_at, created_at
+             FROM citizen_email_challenges WHERE id = ?1",
+            [challenge_id.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((account_id, purpose, target_email, consumed_at, expires_at, created_at)) = row
+    else {
+        return Err(StoreError::Auth {
+            status: 404,
+            message: String::from("Desafio de verificação em 2 fatores não encontrado."),
+        });
+    };
+    if consumed_at.is_some() {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Este desafio 2FA já foi utilizado. Inicie um novo login."),
+        });
+    }
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    if expires_at <= now_str {
+        return Err(StoreError::Auth {
+            status: 410,
+            message: String::from("Código expirado. Solicite um novo login ou verificação."),
+        });
+    }
+    if let Ok(created_dt) = DateTime::parse_from_rfc3339(&created_at) {
+        let elapsed = now
+            .signed_duration_since(created_dt.with_timezone(&Utc))
+            .num_seconds();
+        if elapsed < EMAIL_OTP_RESEND_COOLDOWN_SECS {
+            let wait = EMAIL_OTP_RESEND_COOLDOWN_SECS - elapsed;
+            return Err(StoreError::Auth {
+                status: 429,
+                message: format!(
+                    "Aguarde {wait}s antes de reenviar o código de verificação."
+                ),
+            });
+        }
+    }
+
+    let account = id_conn.query_row(
+        "SELECT * FROM citizen_accounts WHERE id = ?1",
+        [&account_id],
+        row_to_account,
+    )?;
+    let created =
+        create_email_2fa_challenge(id_conn, &account_id, &purpose, &target_email, secret_salt)?;
+    Ok((account, created))
+}
+
+pub fn verify_email_2fa_challenge(
+    id_conn: &Connection,
+    challenge_id: &str,
+    raw_code: &str,
+    secret_salt: &str,
+) -> StoreResult<(CitizenAccount, String)> {
+    let clean_code: String = raw_code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean_code.len() != 6 {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from("Informe o código de verificação com exatamente 6 dígitos."),
+        });
+    }
+
+    struct EmailChallengeRow {
+        account_id: String,
+        purpose: String,
+        target_email: String,
+        stored_hash: String,
+        attempts: i64,
+        max_attempts: i64,
+        expires_at: String,
+        consumed_at: Option<String>,
+    }
+
+    let row: Option<EmailChallengeRow> = id_conn
+        .query_row(
+            "SELECT account_id, purpose, target_email, code_hash, attempts, max_attempts, expires_at, consumed_at
+             FROM citizen_email_challenges WHERE id = ?1",
+            [challenge_id.trim()],
+            |r| {
+                Ok(EmailChallengeRow {
+                    account_id: r.get(0)?,
+                    purpose: r.get(1)?,
+                    target_email: r.get(2)?,
+                    stored_hash: r.get(3)?,
+                    attempts: r.get(4)?,
+                    max_attempts: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    consumed_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(EmailChallengeRow {
+        account_id,
+        purpose,
+        target_email,
+        stored_hash,
+        attempts,
+        max_attempts,
+        expires_at,
+        consumed_at,
+    }) = row
+    else {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Código de verificação inválido ou inexistente."),
+        });
+    };
+
+    if consumed_at.is_some() {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Este código já foi utilizado."),
+        });
+    }
+
+    let now_str = utc_now_iso();
+    if expires_at <= now_str {
+        return Err(StoreError::Auth {
+            status: 410,
+            message: String::from("Código de verificação expirado. Solicite um novo código."),
+        });
+    }
+
+    if attempts >= max_attempts {
+        return Err(StoreError::Auth {
+            status: 429,
+            message: String::from(
+                "Número máximo de tentativas excedido. Solicite um novo código.",
+            ),
+        });
+    }
+
+    let expected_hash = compute_otp_hash(challenge_id.trim(), &clean_code, secret_salt);
+    if !ct_eq(expected_hash.as_bytes(), stored_hash.as_bytes()) {
+        let next_attempts = attempts + 1;
+        id_conn.execute(
+            "UPDATE citizen_email_challenges SET attempts = ?1 WHERE id = ?2",
+            params![next_attempts, challenge_id.trim()],
+        )?;
+        let remaining = (max_attempts - next_attempts).max(0);
+        return Err(StoreError::Auth {
+            status: 401,
+            message: if remaining > 0 {
+                format!("Código de verificação incorreto. Restam {remaining} tentativa(s).")
+            } else {
+                String::from(
+                    "Código incorreto e limite de tentativas atingido. Solicite um novo código.",
+                )
+            },
+        });
+    }
+
+    id_conn.execute(
+        "UPDATE citizen_email_challenges SET consumed_at = ?1 WHERE id = ?2",
+        params![now_str, challenge_id.trim()],
+    )?;
+
+    id_conn.execute(
+        "UPDATE citizen_accounts
+         SET email_verified = CASE WHEN email = ?1 THEN 1 ELSE email_verified END,
+             updated_at = ?2
+         WHERE id = ?3",
+        params![target_email, now_str, account_id],
+    )?;
+
+    let account = id_conn.query_row(
+        "SELECT * FROM citizen_accounts WHERE id = ?1",
+        [&account_id],
+        row_to_account,
+    )?;
+    Ok((account, purpose))
+}
+
+// ---------------------------------------------------------------------------
+// Login Único Gov.br (OAuth2 / OIDC + PKCE S256)
+// ---------------------------------------------------------------------------
+
+fn base64url_encode_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn generate_random_b64url(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    base64url_encode_no_pad(&buf)
+}
+
+#[derive(Debug, Clone)]
+pub struct GovBrOAuthState {
+    pub state: String,
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub pkce_challenge: String,
+    pub return_to: String,
+}
+
+fn sanitize_return_to(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains(['\r', '\n']) {
+        String::from(trimmed)
+    } else {
+        String::from("/")
+    }
+}
+
+pub fn create_govbr_oauth_state(
+    id_conn: &Connection,
+    return_to: &str,
+) -> StoreResult<GovBrOAuthState> {
+    let state = generate_random_b64url(24);
+    let nonce = generate_random_b64url(24);
+    let pkce_verifier = generate_random_b64url(32);
+    let pkce_challenge = base64url_encode_no_pad(&sha256(pkce_verifier.as_bytes()));
+    let clean_return = sanitize_return_to(return_to);
+
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let expires_at = (now + Duration::seconds(GOVBR_STATE_TTL_SECS))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    id_conn.execute(
+        "INSERT INTO govbr_oauth_states (
+            state, nonce, pkce_verifier, return_to, expires_at, consumed_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+        params![state, nonce, pkce_verifier, clean_return, expires_at, now_str],
+    )?;
+
+    Ok(GovBrOAuthState {
+        state,
+        nonce,
+        pkce_verifier,
+        pkce_challenge,
+        return_to: clean_return,
+    })
+}
+
+pub fn consume_govbr_oauth_state(
+    id_conn: &Connection,
+    state: &str,
+) -> StoreResult<(String, String, String)> {
+    let clean_state = state.trim();
+    if clean_state.is_empty() {
+        return Err(StoreError::Auth {
+            status: 400,
+            message: String::from("Parâmetro state do Gov.br ausente."),
+        });
+    }
+    let row: Option<(String, String, String, String, Option<String>)> = id_conn
+        .query_row(
+            "SELECT nonce, pkce_verifier, return_to, expires_at, consumed_at
+             FROM govbr_oauth_states WHERE state = ?1",
+            [clean_state],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((nonce, pkce_verifier, return_to, expires_at, consumed_at)) = row else {
+        return Err(StoreError::Auth {
+            status: 400,
+            message: String::from("Estado OAuth do Gov.br inválido ou inexistente."),
+        });
+    };
+    if consumed_at.is_some() {
+        return Err(StoreError::Auth {
+            status: 400,
+            message: String::from("Estado OAuth do Gov.br já consumido."),
+        });
+    }
+    let now_str = utc_now_iso();
+    if expires_at <= now_str {
+        return Err(StoreError::Auth {
+            status: 400,
+            message: String::from("Sessão de login Gov.br expirada. Tente novamente."),
+        });
+    }
+    id_conn.execute(
+        "UPDATE govbr_oauth_states SET consumed_at = ?1 WHERE state = ?2",
+        params![now_str, clean_state],
+    )?;
+    Ok((nonce, pkce_verifier, return_to))
+}
+
+#[derive(Debug, Clone)]
+pub struct GovBrClaimsInput {
+    pub cpf_raw: String,
+    pub govbr_sub: String,
+    pub govbr_level: Option<String>,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum GovBrLoginOutcome {
+    Authenticated(Box<CitizenAccount>),
+    PendingRegistration {
+        pending_token: String,
+        cpf_masked: String,
+        display_name: String,
+        email: Option<String>,
+        email_masked: Option<String>,
+        email_verified: bool,
+        govbr_level: Option<String>,
+    },
+}
+
+pub fn resolve_or_prepare_govbr_login(
+    id_conn: &Connection,
+    claims: GovBrClaimsInput,
+    secret_salt: &str,
+) -> StoreResult<GovBrLoginOutcome> {
+    let raw_cpf = RawCpf::parse(&claims.cpf_raw)?;
+    let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
+    let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
+    let cpf_masked = raw_cpf.to_masked().as_str().to_owned();
+
+    let clean_sub = claims.govbr_sub.trim();
+    if clean_sub.is_empty() {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Identificador 'sub' do Gov.br ausente."),
+        });
+    }
+    let clean_name = claims.display_name.trim();
+    let display_name = if clean_name.chars().count() >= 2 {
+        clean_name.to_owned()
+    } else {
+        String::from("Cidadão Gov.br")
+    };
+    let clean_level = claims
+        .govbr_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (email_norm, email_hash_opt, email_masked_opt) = match claims
+        .email
+        .as_deref()
+        .and_then(|raw| normalize_and_validate_email(raw).ok())
+    {
+        Some(norm) => {
+            let eh = hash_email(&norm, secret_salt);
+            let em = mask_email(&norm);
+            (Some(norm), Some(eh), Some(em))
+        }
+        None => (None, None, None),
+    };
+
+    let existing: Option<CitizenAccount> = id_conn
+        .query_row(
+            "SELECT * FROM citizen_accounts
+             WHERE govbr_sub = ?1 OR cpf_hash = ?2 OR cpf_hash = ?3
+             LIMIT 1",
+            params![clean_sub, cpf_hash, legacy_hmac.as_str()],
+            row_to_account,
+        )
+        .optional()?;
+
+    let now_str = utc_now_iso();
+    if let Some(acc) = existing {
+        let mut set_email = false;
+        if acc.email.is_none()
+            && let (Some(em_norm), Some(em_hash), Some(em_mask)) = (
+                email_norm.as_deref(),
+                email_hash_opt.as_deref(),
+                email_masked_opt.as_deref(),
+            )
+            && ensure_email_available(id_conn, em_hash, Some(&acc.id)).is_ok()
+        {
+            id_conn.execute(
+                "UPDATE citizen_accounts
+                 SET email = ?1,
+                     email_hash = ?2,
+                     email_masked = ?3,
+                     email_verified = ?4,
+                     two_factor_email_enabled = 1
+                 WHERE id = ?5",
+                params![
+                    em_norm,
+                    em_hash,
+                    em_mask,
+                    i64::from(claims.email_verified),
+                    acc.id
+                ],
+            )?;
+            set_email = true;
+        }
+        let _ = set_email;
+
+        id_conn.execute(
+            "UPDATE citizen_accounts
+             SET cpf_hash = ?1,
+                 govbr_sub = ?2,
+                 govbr_level = COALESCE(?3, govbr_level),
+                 govbr_linked_at = COALESCE(govbr_linked_at, ?4),
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![cpf_hash, clean_sub, clean_level, now_str, acc.id],
+        )?;
+
+        let refreshed = id_conn.query_row(
+            "SELECT * FROM citizen_accounts WHERE id = ?1",
+            [&acc.id],
+            row_to_account,
+        )?;
+        return Ok(GovBrLoginOutcome::Authenticated(Box::new(refreshed)));
+    }
+
+    let pending_token = generate_session_token();
+    let token_hash = sha256_hex(pending_token.as_bytes());
+    let expires_at = (Utc::now() + Duration::seconds(GOVBR_PENDING_TTL_SECS))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    id_conn.execute(
+        "INSERT INTO govbr_pending_signups (
+            token_hash, cpf_hash, cpf_masked, govbr_sub, govbr_level,
+            display_name, email, email_hash, email_masked, email_verified,
+            expires_at, consumed_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+        params![
+            token_hash,
+            cpf_hash,
+            cpf_masked,
+            clean_sub,
+            clean_level,
+            display_name,
+            email_norm,
+            email_hash_opt,
+            email_masked_opt,
+            i64::from(claims.email_verified),
+            expires_at,
+            now_str
+        ],
+    )?;
+
+    Ok(GovBrLoginOutcome::PendingRegistration {
+        pending_token,
+        cpf_masked,
+        display_name,
+        email: email_norm,
+        email_masked: email_masked_opt,
+        email_verified: claims.email_verified,
+        govbr_level: clean_level,
+    })
+}
+
+struct GovBrPendingSignupRow {
+    cpf_hash: String,
+    cpf_masked: String,
+    govbr_sub: String,
+    govbr_level: Option<String>,
+    display_name: String,
+    email: Option<String>,
+    email_masked: Option<String>,
+    email_verified: bool,
+    expires_at: String,
+    consumed_at: Option<String>,
+}
+
+fn load_govbr_pending_row(
+    id_conn: &Connection,
+    token_hash: &str,
+) -> StoreResult<Option<GovBrPendingSignupRow>> {
+    let row = id_conn
+        .query_row(
+            "SELECT cpf_hash, cpf_masked, govbr_sub, govbr_level, display_name,
+                    email, email_masked, email_verified, expires_at, consumed_at
+             FROM govbr_pending_signups WHERE token_hash = ?1",
+            [token_hash],
+            |r| {
+                Ok(GovBrPendingSignupRow {
+                    cpf_hash: r.get(0)?,
+                    cpf_masked: r.get(1)?,
+                    govbr_sub: r.get(2)?,
+                    govbr_level: r.get(3)?,
+                    display_name: r.get(4)?,
+                    email: r.get(5)?,
+                    email_masked: r.get(6)?,
+                    email_verified: r.get::<_, i64>(7)? != 0,
+                    expires_at: r.get(8)?,
+                    consumed_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub fn get_govbr_pending_signup_preview(
+    id_conn: &Connection,
+    pending_token: &str,
+) -> StoreResult<Value> {
+    let token_hash = sha256_hex(pending_token.trim().as_bytes());
+    let Some(row) = load_govbr_pending_row(id_conn, &token_hash)? else {
+        return Err(StoreError::Auth {
+            status: 404,
+            message: String::from("Token de pré-cadastro Gov.br não encontrado."),
+        });
+    };
+    if row.consumed_at.is_some() || row.expires_at <= utc_now_iso() {
+        return Err(StoreError::Auth {
+            status: 410,
+            message: String::from("Pré-cadastro Gov.br expirado ou já concluído. Entre novamente."),
+        });
+    }
+    Ok(json!({
+        "cpf_masked": row.cpf_masked,
+        "govbr_level": row.govbr_level,
+        "display_name": row.display_name,
+        "email": row.email,
+        "email_masked": row.email_masked,
+        "email_verified": row.email_verified,
+        "expires_at": row.expires_at,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct CompleteGovBrRegistrationInput {
+    pub pending_token: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub housing_status: String,
+    pub cep: Option<String>,
+    pub address_street: Option<String>,
+    pub address_neighborhood: String,
+    pub address_city: String,
+    pub address_state: String,
+    pub territory_id: Option<String>,
+    pub reference_facility_id: Option<String>,
+}
+
+pub fn complete_govbr_registration(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    input: CompleteGovBrRegistrationInput,
+    secret_salt: &str,
+) -> StoreResult<(CitizenAccount, String, String)> {
+    let token_hash = sha256_hex(input.pending_token.trim().as_bytes());
+    let Some(GovBrPendingSignupRow {
+        cpf_hash,
+        cpf_masked,
+        govbr_sub,
+        govbr_level,
+        display_name: pending_name,
+        email: pending_email,
+        email_masked: _,
+        email_verified: pending_email_verified,
+        expires_at,
+        consumed_at,
+    }) = load_govbr_pending_row(id_conn, &token_hash)?
+    else {
+        return Err(StoreError::Auth {
+            status: 404,
+            message: String::from("Token de pré-cadastro Gov.br não encontrado."),
+        });
+    };
+
+    let now_str = utc_now_iso();
+    if consumed_at.is_some() || expires_at <= now_str {
+        return Err(StoreError::Auth {
+            status: 410,
+            message: String::from("Pré-cadastro Gov.br expirado ou já concluído. Entre novamente."),
+        });
+    }
+
+    if !matches!(
+        input.housing_status.as_str(),
+        "fixed_residence" | "unhoused_vulnerability" | "unhoused_nomadic_choice"
+    ) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: format!("Situação de moradia inválida: {}", input.housing_status),
+        });
+    }
+
+    let final_name = input
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pending_name.as_str())
+        .to_owned();
+    if final_name.chars().count() < 2 {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from("Informe um nome ou apelido com pelo menos 2 caracteres."),
+        });
+    }
+
+    let chosen_email_raw = input
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(pending_email.as_deref());
+    let (email_norm, email_hash_opt, email_masked_opt, email_verified_flag) =
+        match chosen_email_raw {
+            Some(raw_email) => {
+                let norm = normalize_and_validate_email(raw_email)?;
+                let eh = hash_email(&norm, secret_salt);
+                ensure_email_available(id_conn, &eh, None)?;
+                let verified = pending_email.as_deref() == Some(norm.as_str()) && pending_email_verified;
+                let em = mask_email(&norm);
+                (Some(norm), Some(eh), Some(em), verified)
+            }
+            None => (None, None, None, false),
+        };
+
+    let clean_street = input.address_street.as_deref().unwrap_or("").trim();
+    let cep_norm = if input.housing_status == "fixed_residence" {
+        let c = normalize_cep(input.cep.as_deref().unwrap_or(""))?;
+        if clean_street.chars().count() < 3 {
+            return Err(StoreError::Auth {
+                status: 422,
+                message: String::from(
+                    "Informe o logradouro/rua do endereço (ou selecione outra situação de moradia).",
+                ),
+            });
+        }
+        Some(c)
+    } else if let Some(ref c) = input.cep
+        && !c.trim().is_empty()
+    {
+        Some(normalize_cep(c)?)
+    } else {
+        None
+    };
+
+    let mut resolved_terr_id = input.territory_id.clone();
+    if let Some(ref fac_id) = input.reference_facility_id
+        && !fac_id.trim().is_empty()
+    {
+        let ft = validate_reference_facility(pub_conn, fac_id)?;
+        if resolved_terr_id.as_deref().unwrap_or("").is_empty() {
+            resolved_terr_id = Some(ft);
+        }
+    }
+
+    let (home_territory_id, home_rpa_id, canonical_nb) = resolve_address_to_territory(
+        pub_conn,
+        &input.address_neighborhood,
+        resolved_terr_id.as_deref(),
+    )?;
+
+    let dup_cpf: Option<String> = id_conn
+        .query_row(
+            "SELECT id FROM citizen_accounts WHERE cpf_hash = ?1 OR govbr_sub = ?2",
+            params![cpf_hash, govbr_sub],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup_cpf.is_some() {
+        return Err(StoreError::Auth {
+            status: 409,
+            message: String::from("Este CPF ou Gov.br já possui cadastro no Capiba."),
+        });
+    }
+
+    let internal_pw = generate_random_b64url(32);
+    let pw_hash = hash_password_argon2id(&internal_pw)?;
+    let addr_hash = if cep_norm.is_some() || !clean_street.is_empty() {
+        Some(hash_address(
+            cep_norm.as_deref().unwrap_or(""),
+            clean_street,
+            &canonical_nb,
+            secret_salt,
+        ))
+    } else {
+        None
+    };
+
+    let (derived_city, derived_uf) =
+        derive_city_and_uf_from_territory(pub_conn, &home_territory_id)?;
+    let city_owned = if input.address_city.trim().is_empty() {
+        derived_city
+    } else {
+        input.address_city.trim().to_owned()
+    };
+    let uf = if input.address_state.trim().is_empty() {
+        derived_uf
+    } else {
+        input.address_state.trim().to_uppercase()
+    };
+
+    let account_id = Uuid::new_v4().to_string();
+    id_conn.execute(
+        "UPDATE govbr_pending_signups SET consumed_at = ?1 WHERE token_hash = ?2 AND consumed_at IS NULL",
+        params![now_str, token_hash],
+    )?;
+
+    id_conn.execute(
+        "INSERT INTO citizen_accounts (
+            id, cpf_hash, cpf_masked, display_name,
+            email, email_hash, email_masked, email_verified, two_factor_email_enabled,
+            govbr_sub, govbr_level, govbr_linked_at,
+            password_hash,
+            housing_status, cep, address_neighborhood, address_city, address_state,
+            address_hash, reference_facility_id, home_territory_id, home_rpa_id,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        params![
+            account_id,
+            cpf_hash,
+            cpf_masked,
+            final_name,
+            email_norm.as_deref(),
+            email_hash_opt,
+            email_masked_opt,
+            i64::from(email_verified_flag),
+            i64::from(email_norm.is_some()),
+            govbr_sub,
+            govbr_level,
+            now_str,
+            pw_hash,
+            input.housing_status,
+            cep_norm,
+            canonical_nb,
+            city_owned,
+            uf,
+            addr_hash,
+            input.reference_facility_id,
+            home_territory_id,
+            home_rpa_id,
+            now_str,
+            now_str
+        ],
+    )?;
+
+    let (token, sess_expires_at) = create_session(id_conn, &account_id)?;
+    let account = id_conn.query_row(
+        "SELECT * FROM citizen_accounts WHERE id = ?1",
+        [&account_id],
+        row_to_account,
+    )?;
+    Ok((account, token, sess_expires_at))
 }
 
 /// Configuração plugável do Login Único Gov.br (OAuth2/OIDC — Portaria SGD/MGI 7.076/2024).
@@ -1504,6 +2586,8 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("br-pe-recife-varzea")),
                 reference_facility_id: None,
+                email: None,
+                two_factor_email_enabled: None,
             },
             salt,
         )
@@ -1626,5 +2710,119 @@ mod tests {
         assert_eq!(q_fresh.used_in_window, 0);
         assert_eq!(q_fresh.remaining, Some(2));
         assert!(q_fresh.allowed_now);
+    }
+
+    #[test]
+    fn email_2fa_challenges_legacy_migration_and_govbr_flow() {
+        let (id_conn, pub_conn) = setup_dual_dbs_with_territories();
+        let salt = "test-salt-email-2fa";
+
+        // 1. Cadastro com e-mail ativa 2FA automaticamente e marca email_verified=false
+        let acc = register_citizen_account_only(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("senha-forte-2fa"),
+                display_name: String::from("Ana da Várzea"),
+                email: Some(String::from("Ana.Silva@Capiba.ORG")),
+                two_factor_email_enabled: None,
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("50740-000")),
+                address_street: Some(String::from("Rua da Várzea, 50")),
+                address_neighborhood: String::from("Várzea"),
+                address_city: String::from("Recife"),
+                address_state: String::from("PE"),
+                territory_id: Some(String::from("br-pe-recife-varzea")),
+                reference_facility_id: None,
+            },
+            salt,
+        )
+        .expect("register with email");
+        assert_eq!(acc.email.as_deref(), Some("ana.silva@capiba.org"));
+        assert_eq!(acc.email_masked.as_deref(), Some("an***@capiba.org"));
+        assert!(!acc.email_verified);
+        assert!(acc.two_factor_email_enabled);
+
+        // Login por e-mail funciona
+        let verified_cred =
+            verify_citizen_credentials(&id_conn, "ana.silva@capiba.org", "senha-forte-2fa", salt)
+                .expect("verify by email");
+        assert_eq!(verified_cred.id, acc.id);
+
+        // 2. OTP de 6 dígitos: erro decrementa tentativas, acerto verifica e-mail e bloqueia replay
+        let ch = create_email_2fa_challenge(
+            &id_conn,
+            &acc.id,
+            "register_verify",
+            "ana.silva@capiba.org",
+            salt,
+        )
+        .expect("create otp");
+        assert_eq!(ch.code.len(), 6);
+        let wrong_code = if ch.code == "000000" { "111111" } else { "000000" };
+        let err = verify_email_2fa_challenge(&id_conn, &ch.challenge_id, wrong_code, salt)
+            .expect_err("wrong otp must fail");
+        assert!(matches!(err, StoreError::Auth { status: 401, .. }));
+
+        let (verified_acc, purpose) =
+            verify_email_2fa_challenge(&id_conn, &ch.challenge_id, &ch.code, salt)
+                .expect("valid otp");
+        assert_eq!(purpose, "register_verify");
+        assert!(verified_acc.email_verified);
+
+        let replay = verify_email_2fa_challenge(&id_conn, &ch.challenge_id, &ch.code, salt)
+            .expect_err("replay must fail");
+        assert!(matches!(replay, StoreError::Auth { status: 401, .. }));
+
+        // 3. Fluxo Gov.br PKCE + pré-cadastro para CPF novo
+        let oauth = create_govbr_oauth_state(&id_conn, "/?tab=sinal").expect("oauth state");
+        let (nonce, verifier, ret) =
+            consume_govbr_oauth_state(&id_conn, &oauth.state).expect("consume state");
+        assert_eq!(nonce, oauth.nonce);
+        assert_eq!(verifier, oauth.pkce_verifier);
+        assert_eq!(ret, "/?tab=sinal");
+        assert!(consume_govbr_oauth_state(&id_conn, &oauth.state).is_err());
+
+        let outcome = resolve_or_prepare_govbr_login(
+            &id_conn,
+            GovBrClaimsInput {
+                cpf_raw: String::from("11144477735"),
+                govbr_sub: String::from("govbr-sub-novo"),
+                govbr_level: Some(String::from("prata")),
+                display_name: String::from("Carlos GovBr"),
+                email: Some(String::from("carlos@exemplo.com.br")),
+                email_verified: true,
+            },
+            salt,
+        )
+        .expect("govbr pending");
+        let pending_tok = match outcome {
+            GovBrLoginOutcome::PendingRegistration { pending_token, .. } => pending_token,
+            _ => panic!("expected pending registration"),
+        };
+        let (gov_acc, _, _) = complete_govbr_registration(
+            &id_conn,
+            &pub_conn,
+            CompleteGovBrRegistrationInput {
+                pending_token: pending_tok,
+                display_name: None,
+                email: None,
+                housing_status: String::from("unhoused_nomadic_choice"),
+                cep: None,
+                address_street: None,
+                address_neighborhood: String::from("Boa Viagem"),
+                address_city: String::from("Recife"),
+                address_state: String::from("PE"),
+                territory_id: Some(String::from("br-pe-recife-bv")),
+                reference_facility_id: None,
+            },
+            salt,
+        )
+        .expect("complete govbr");
+        assert_eq!(gov_acc.govbr_sub.as_deref(), Some("govbr-sub-novo"));
+        assert_eq!(gov_acc.govbr_level.as_deref(), Some("prata"));
+        assert!(gov_acc.email_verified);
+        assert!(gov_acc.two_factor_email_enabled);
     }
 }

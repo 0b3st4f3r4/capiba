@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#0B5D4B">
   <meta name="description" content="Capiba — Inteligência territorial, observabilidade anti-sombra e algedonia antifraude para todos os municípios do Brasil.">
   <title>Capiba · Brasil — Comuns de Contrapoder Cívico</title>
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" sizes="192x192" href="/logo-192.png">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/uf-themes.css">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="192x192" href="./logo-192.png">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./uf-themes.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Pular para o conteúdo principal</a>
@@ -19,8 +19,8 @@
   <aside id="service-dock" class="app-header service-dock" aria-label="Menu rápido de serviços do Capiba">
     <button type="button" id="service-dock-toggle" class="service-dock-toggle" aria-expanded="false" aria-controls="service-dock-menu" aria-haspopup="true" aria-label="Abrir serviços do Capiba · Brasil" title="Capiba · Brasil — Abrir serviços">
       <picture class="brand-icon-frame brand-icon-frame--dock" aria-hidden="true">
-        <source srcset="/logo.webp" type="image/webp">
-        <img id="brand-icon-img" class="brand-icon" data-themed-logo="true" src="/logo-192.png" width="54" height="54" alt="" decoding="async">
+        <source srcset="./logo.webp" type="image/webp">
+        <img id="brand-icon-img" class="brand-icon" data-themed-logo="true" src="./logo-192.png" width="54" height="54" alt="" decoding="async">
       </picture>
     </button>
 
@@ -29,19 +29,34 @@
         <div class="service-dock-menu-header">
           <div class="service-dock-menu-brand">
             <picture class="brand-icon-frame brand-icon-frame--lg" aria-hidden="true">
-              <source srcset="/logo.webp" type="image/webp">
-              <img class="service-dock-menu-logo" data-themed-logo="true" src="/logo-192.png" width="44" height="44" alt="" decoding="async">
+              <source srcset="./logo.webp" type="image/webp">
+              <img class="service-dock-menu-logo" data-themed-logo="true" src="./logo-192.png" width="44" height="44" alt="" decoding="async">
             </picture>
             <div>
               <h2 id="service-dock-menu-title" class="service-dock-menu-title">Capiba</h2>
               <p class="service-dock-menu-sub">Comuns de Contrapoder Cívico</p>
             </div>
           </div>
-          <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
+          <div class="service-dock-header-actions">
+            <a
+              id="btn-github-service-dock"
+              class="service-dock-close"
+              href="https://github.com/0b3st4f3r4/capiba"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Abrir projeto Capiba no GitHub"
+              title="Projeto no GitHub"
+            >
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+              </svg>
+            </a>
+            <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
         </div>
 
         <div class="service-dock-grid">
@@ -106,6 +121,75 @@
             </svg>
             <span>Localização &amp; Privacidade</span>
           </button>
+        </div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- BOTÃO & PAINEL DE NOTIFICAÇÕES ALGEDÔNICAS PERMANENTES (TOPO DIREITO) -->
+  <aside id="algedonic-dock" class="algedonic-dock" aria-label="Notificações algedônicas permanentes">
+    <button
+      type="button"
+      id="algedonic-dock-toggle"
+      class="algedonic-dock-toggle"
+      aria-expanded="false"
+      aria-controls="algedonic-dock-menu"
+      aria-haspopup="true"
+      aria-label="Abrir notificações algedônicas permanentes"
+      title="Notificações algedônicas permanentes (Alt+N)"
+    >
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+        <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+      </svg>
+      <span id="algedonic-dock-badge" class="algedonic-dock-badge" hidden>0</span>
+    </button>
+
+    <section id="algedonic-dock-menu" class="algedonic-dock-menu" aria-labelledby="algedonic-dock-title" hidden>
+      <div class="algedonic-dock-menu-body">
+        <div class="service-dock-menu-header">
+          <div class="algedonic-dock-heading">
+            <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+              <h2 id="algedonic-dock-title" class="service-dock-menu-title">Notificações Algedônicas</h2>
+              <span class="badge badge-primary">Permanente</span>
+            </div>
+            <p class="service-dock-menu-sub">Geradas automaticamente pelas atualizações de dados</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:0.35rem;flex-shrink:0;">
+            <button type="button" id="btn-refresh-algedonic-notif" class="service-dock-close" aria-label="Atualizar notificações algedônicas" title="Atualizar">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+              </svg>
+            </button>
+            <button type="button" id="btn-close-algedonic-dock" class="service-dock-close" aria-label="Fechar notificações algedônicas" title="Fechar (Esc)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="algedonic-filter-row" role="group" aria-label="Escopo das notificações">
+          <button type="button" id="algedonic-scope-city" class="chip active" data-algedonic-scope="city">Cidade ativa</button>
+          <button type="button" id="algedonic-scope-all" class="chip" data-algedonic-scope="all">Todo o Brasil</button>
+        </div>
+
+        <div class="algedonic-filter-row" role="group" aria-label="Filtrar por polaridade algedônica">
+          <button type="button" id="algedonic-pol-all" class="chip active" data-algedonic-pol="">Todas</button>
+          <button type="button" id="algedonic-pol-pain" class="chip" data-algedonic-pol="pain">Alertas</button>
+          <button type="button" id="algedonic-pol-pleasure" class="chip" data-algedonic-pol="pleasure">Avanços</button>
+          <button type="button" id="algedonic-pol-info" class="chip" data-algedonic-pol="info">Dados</button>
+        </div>
+
+        <p id="algedonic-notif-stats" class="algedonic-notif-stats" aria-live="polite">Carregando histórico permanente…</p>
+
+        <ul id="algedonic-notif-list" class="algedonic-notif-list" aria-live="polite">
+          <li class="empty-state">Carregando notificações algedônicas…</li>
+        </ul>
+
+        <div class="a11y-footer-row" style="margin-top:0.55rem;">
+          <button type="button" id="btn-load-more-algedonic-notif" class="service-dock-quick-btn" hidden>Carregar anteriores</button>
+          <span class="a11y-kbd-hint">Registro imutável · <kbd>Alt+N</kbd></span>
         </div>
       </div>
     </section>
@@ -255,6 +339,111 @@
       </div>
     </section>
 
+    <!-- MODAL DE PASSO A PASSO DE INSTALAÇÃO LOCAL (MACOS / LINUX) -->
+    <section id="local-install-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="local-install-title">
+      <div class="modal-dialog local-install-dialog">
+        <div class="modal-header">
+          <div class="modal-header-text">
+            <span class="badge badge-primary onboarding-privacy-badge">Requer macOS ou Linux</span>
+            <h2 id="local-install-title" class="card-title" style="margin:0.4rem 0 0;">Instalação Local do Capiba (macOS / Linux)</h2>
+            <p class="card-subtitle" style="margin:0.2rem 0 0;">
+              Em servidores online sem chave de IA configurada, o assistente de IA permanece desativado por segurança. Rode o Capiba localmente no seu computador para usar qualquer API compatível ou modelos locais (Ollama / LM Studio).
+            </p>
+          </div>
+          <button type="button" id="btn-close-local-install" class="modal-close-btn" aria-label="Fechar passo a passo de instalação local" title="Fechar (Esc)">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="install-os-banner" role="note">
+          <strong>Requisito de sistema:</strong> esta instalação local requer <strong>macOS</strong> (Apple Silicon ou Intel) ou <strong>Linux</strong> (Ubuntu, Debian, Fedora, Arch etc.). No Windows, utilize o <strong>WSL2 (Ubuntu no Linux)</strong>.
+        </div>
+
+        <div class="chip-list" role="tablist" aria-label="Selecionar sistema operacional">
+          <button type="button" id="install-os-macos" class="chip active" data-install-os="macos" role="tab" aria-selected="true">macOS</button>
+          <button type="button" id="install-os-linux" class="chip" data-install-os="linux" role="tab" aria-selected="false">Linux</button>
+        </div>
+
+        <ol class="install-steps">
+          <li class="install-step">
+            <div class="install-step-title">1. Instale o Git, compilador C e o Rust (<span id="install-os-step1-label">macOS</span>)</div>
+            <div id="install-panel-macos">
+              <div class="install-code-wrap">
+                <pre class="install-code-block"><code id="install-code-macos">xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+                <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-macos">Copiar</button>
+              </div>
+            </div>
+            <div id="install-panel-linux" hidden>
+              <div class="install-code-wrap">
+                <pre class="install-code-block"><code id="install-code-linux">sudo apt-get update &amp;&amp; sudo apt-get install -y git curl build-essential pkg-config
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+                <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-linux">Copiar</button>
+              </div>
+            </div>
+          </li>
+
+          <li class="install-step">
+            <div class="install-step-title">2. Clone o repositório e crie o arquivo <code>.env</code></div>
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-clone">git clone https://github.com/0b3st4f3r4/capiba.git
+cd capiba
+cp .env.example .env</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-clone">Copiar</button>
+            </div>
+          </li>
+
+          <li class="install-step">
+            <div class="install-step-title">3. Configure sua API de IA no <code>.env</code> (ou informe na barra local via BYOK)</div>
+            <p class="card-subtitle" style="margin:0.15rem 0 0.35rem;">
+              Suporte nativo a <strong>DeepSeek</strong>, <strong>OpenAI</strong>, <strong>Anthropic Claude</strong>, <strong>Google Gemini</strong>, <strong>OpenRouter</strong>, <strong>Groq</strong>, <strong>Mistral</strong>, <strong>xAI</strong>, <strong>Ollama</strong> e <strong>LM Studio</strong>:
+            </p>
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-env"># Escolha UMA das chaves abaixo (ou deixe em branco para usar BYOK na barra):
+OPENAI_API_KEY="sk-..."
+# ANTHROPIC_API_KEY="sk-ant-..."
+# GEMINI_API_KEY="AIza..."
+# DEEPSEEK_API_KEY="sk-..."
+# OPENROUTER_API_KEY="sk-or-..."
+# Para IA 100% local (Ollama em http://127.0.0.1:11434/v1):
+# CAPIBA_ALLOW_LOCAL_LLM=true</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-env">Copiar</button>
+            </div>
+          </li>
+
+          <li class="install-step">
+            <div class="install-step-title">4. Inicialize a base territorial nacional (ou modo offline rápido)</div>
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-etl">cargo run --release -p capiba-etl -- --brasil
+# Ou para teste rápido sem rede:
+# cargo run -p capiba-etl -- --offline</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-etl">Copiar</button>
+            </div>
+          </li>
+
+          <li class="install-step">
+            <div class="install-step-title">5. Suba o servidor local e abra no navegador</div>
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-run">cargo run --release -p capiba-api
+# Acesse: http://127.0.0.1:8000</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-run">Copiar</button>
+            </div>
+          </li>
+        </ol>
+
+        <div class="btn-row" style="justify-content:space-between;align-items:center;margin-top:0.95rem;">
+          <a class="btn btn-secondary btn-sm" href="https://github.com/0b3st4f3r4/capiba#como-executar-base-de-dados-nacional--27-ufs-e-5571-munic%C3%ADpios" target="_blank" rel="noopener noreferrer">
+            Abrir documentação completa no GitHub ↗
+          </a>
+          <button type="button" id="btn-local-install-done" class="btn btn-primary btn-sm">Entendi</button>
+        </div>
+      </div>
+    </section>
+
     <!-- PAINEL DE SELEÇÃO E ATIVAÇÃO NACIONAL (5.571 MUNICÍPIOS IBGE) -->
     <section id="city-drawer" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Selecionar ou ativar qualquer cidade do Brasil">
       <div class="modal-dialog">
@@ -320,19 +509,35 @@
       </div>
 
       <div id="auth-logged-out-view">
-        <div class="chip-list" style="margin-top:0;margin-bottom:0.8rem;">
-          <button type="button" class="chip active" id="btn-mode-login">Entrar com CPF</button>
-          <button type="button" class="chip" id="btn-mode-register">Criar conta com CPF</button>
+        <div id="govbr-auth-box" class="govbr-auth-box">
+          <div class="govbr-auth-copy">
+            <strong>Login Único gov.br (OIDC + PKCE)</strong>
+            <p id="govbr-status-note" class="field-hint" style="margin:0.15rem 0 0;">
+              Verificando disponibilidade da integração gov.br…
+            </p>
+          </div>
+          <button type="button" id="btn-govbr-login" class="btn btn-govbr" disabled>
+            Entrar com gov.br
+          </button>
+        </div>
+
+        <div id="auth-mode-divider" class="onboarding-divider" role="separator">
+          <span>ou entre com CPF / E-mail e verificação em 2 fatores</span>
+        </div>
+
+        <div id="auth-mode-chips" class="chip-list" style="margin-top:0;margin-bottom:0.8rem;">
+          <button type="button" class="chip active" id="btn-mode-login">Entrar com CPF ou E-mail</button>
+          <button type="button" class="chip" id="btn-mode-register">Criar conta com CPF + E-mail</button>
         </div>
 
         <form id="login-form" class="form-grid two-col" novalidate>
           <div class="field">
-            <label for="login-cpf">CPF (11 dígitos) *</label>
-            <input type="text" id="login-cpf" inputmode="numeric" placeholder="000.000.000-00" required>
+            <label for="login-cpf">CPF ou E-mail *</label>
+            <input type="text" id="login-cpf" autocomplete="username" placeholder="000.000.000-00 ou voce@exemplo.com.br" required>
           </div>
           <div class="field">
             <label for="login-password">Senha *</label>
-            <input type="password" id="login-password" required placeholder="Sua senha">
+            <input type="password" id="login-password" autocomplete="current-password" required placeholder="Sua senha">
           </div>
           <div class="field" style="grid-column: 1 / -1;">
             <button type="submit" class="btn btn-primary">Entrar</button>
@@ -350,8 +555,13 @@
             <input type="text" id="reg-name" required placeholder="Ex.: Maria da Várzea">
           </div>
           <div class="field">
+            <label for="reg-email">E-mail (para verificação e 2FA) *</label>
+            <input type="email" id="reg-email" autocomplete="email" required placeholder="voce@exemplo.com.br">
+            <span class="field-hint">Usado para envio do código de 6 dígitos na checagem em 2 fatores (nunca exibido publicamente).</span>
+          </div>
+          <div class="field">
             <label for="reg-password">Criar senha (mín. 6 caracteres) *</label>
-            <input type="password" id="reg-password" minlength="6" required placeholder="Mínimo 6 caracteres">
+            <input type="password" id="reg-password" minlength="6" autocomplete="new-password" required placeholder="Mínimo 6 caracteres">
           </div>
           <div class="field">
             <label for="reg-housing">Situação de moradia *</label>
@@ -386,9 +596,76 @@
             </select>
           </div>
           <div class="field" style="grid-column: 1 / -1;">
-            <button type="submit" class="btn btn-primary">Criar conta e entrar</button>
+            <button type="submit" class="btn btn-primary">Criar conta e enviar código 2FA</button>
           </div>
         </form>
+
+        <div id="auth-2fa-view" class="auth-2fa-box" hidden>
+          <h3 style="margin:0 0 0.25rem;">Verificação em 2 Fatores (E-mail)</h3>
+          <p id="auth-2fa-subtitle" class="card-subtitle" style="margin:0 0 0.65rem;"></p>
+          <p id="auth-2fa-dev-hint" class="dossier-output" hidden style="margin:0 0 0.65rem;"></p>
+          <form id="auth-2fa-form" class="form-grid" novalidate>
+            <div class="field">
+              <label for="auth-2fa-code">Código de 6 dígitos enviado por e-mail *</label>
+              <input type="text" id="auth-2fa-code" class="auth-2fa-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" required>
+            </div>
+            <div class="btn-row" style="margin-top:0.25rem;">
+              <button type="submit" class="btn btn-primary">Confirmar código e entrar</button>
+              <button type="button" id="btn-auth-2fa-resend" class="btn btn-secondary btn-sm">Reenviar código</button>
+              <button type="button" id="btn-auth-2fa-back" class="btn btn-secondary btn-sm">Voltar</button>
+            </div>
+          </form>
+        </div>
+
+        <form id="govbr-complete-form" class="form-grid two-col" hidden novalidate>
+          <div class="field field-span-2">
+            <div id="govbr-complete-summary" class="dossier-output"></div>
+          </div>
+          <div class="field">
+            <label for="govbr-complete-name">Nome ou apelido (privado na conta) *</label>
+            <input type="text" id="govbr-complete-name" minlength="2" required>
+          </div>
+          <div class="field">
+            <label for="govbr-complete-email">E-mail (para 2FA e avisos)</label>
+            <input type="email" id="govbr-complete-email" autocomplete="email" placeholder="voce@exemplo.com.br">
+          </div>
+          <div class="field">
+            <label for="govbr-complete-housing">Situação de moradia *</label>
+            <select id="govbr-complete-housing">
+              <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
+              <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
+              <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
+            </select>
+          </div>
+          <div class="field" id="govbr-complete-cep-wrap">
+            <label for="govbr-complete-cep">CEP *</label>
+            <input type="text" id="govbr-complete-cep" inputmode="numeric" placeholder="50740-000">
+          </div>
+          <div class="field" id="govbr-complete-street-wrap">
+            <label for="govbr-complete-street">Logradouro / Rua *</label>
+            <input type="text" id="govbr-complete-street" placeholder="Ex.: Rua da Várzea, 120 (salvo apenas em hash)">
+          </div>
+          <div class="field">
+            <label for="govbr-complete-territory">Município, região/distrito ou bairro de residência / referência *</label>
+            <select id="govbr-complete-territory" required>
+              <option value="">Carregando territórios…</option>
+            </select>
+            <button type="button" id="btn-gps-govbr-complete" class="btn btn-secondary btn-sm" style="margin-top:0.35rem;align-self:flex-start;">
+              Detectar região pelo GPS do dispositivo
+            </button>
+          </div>
+          <div class="field" id="govbr-complete-ref-facility-wrap" hidden>
+            <label for="govbr-complete-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
+            <select id="govbr-complete-ref-facility">
+              <option value="">Nenhum equipamento específico</option>
+            </select>
+          </div>
+          <div class="btn-row field-span-2">
+            <button type="submit" class="btn btn-primary">Concluir cadastro via gov.br</button>
+            <button type="button" id="btn-govbr-complete-cancel" class="btn btn-secondary btn-sm">Cancelar</button>
+          </div>
+        </form>
+
         <div id="auth-error-box" class="error-box" hidden role="alert"></div>
       </div>
 
@@ -406,6 +683,27 @@
             <div class="field">
               <label for="edit-name">Nome ou apelido (privado na conta) *</label>
               <input type="text" id="edit-name" minlength="2" required placeholder="Seu nome ou apelido">
+            </div>
+            <div class="field">
+              <label for="edit-email">E-mail (para verificação e 2FA)</label>
+              <input type="email" id="edit-email" autocomplete="email" placeholder="voce@exemplo.com.br">
+              <label class="auth-checkbox-row" for="edit-two-factor-email">
+                <input type="checkbox" id="edit-two-factor-email">
+                <span>Exigir checagem em 2 fatores por e-mail ao entrar</span>
+              </label>
+            </div>
+            <div class="field field-span-2" id="edit-email-verify-box" hidden>
+              <div class="dossier-output" style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:center;justify-content:space-between;">
+                <span>Seu e-mail ainda não foi verificado neste dispositivo/cadastro.</span>
+                <button type="button" id="btn-send-email-verify" class="btn btn-secondary btn-sm">Enviar código de verificação</button>
+              </div>
+              <div id="profile-email-otp-wrap" hidden style="margin-top:0.5rem;">
+                <p id="profile-email-otp-dev-hint" class="field-hint" hidden></p>
+                <div class="btn-row" style="margin-top:0.3rem;align-items:center;">
+                  <input type="text" id="profile-email-otp-code" class="auth-2fa-code-input" inputmode="numeric" maxlength="6" placeholder="000000" aria-label="Código de 6 dígitos para confirmar e-mail" style="max-width:10rem;">
+                  <button type="button" id="btn-confirm-email-verify" class="btn btn-primary btn-sm">Confirmar e-mail</button>
+                </div>
+              </div>
             </div>
             <div class="field">
               <label for="edit-housing">Situação de moradia *</label>
@@ -532,6 +830,7 @@
             <button
               type="button"
               role="tab"
+              id="omnibox-mode-ai"
               class="omnibox-mode-btn"
               data-omni-mode="ai"
               aria-selected="false"
@@ -540,14 +839,14 @@
               <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
               </svg>
-              <span>IA · BYOK / DeepSeek</span>
+              <span id="omnibox-mode-ai-label">IA · Multi-API / BYOK</span>
             </button>
           </div>
-          <span class="omnibox-kbd-hint">Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd></span>
+          <span id="omnibox-kbd-hint" class="omnibox-kbd-hint">Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd></span>
         </div>
 
         <form id="omnibox-form" class="omnibox-input-row" role="search" novalidate>
-          <label for="omnibox-input" class="sr-only">Buscar na página, no DuckDuckGo ou perguntar à IA DeepSeek</label>
+          <label for="omnibox-input" class="sr-only">Buscar na página, no DuckDuckGo ou perguntar à IA</label>
           <svg class="omnibox-search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
           </svg>
@@ -580,11 +879,33 @@
           </button>
         </form>
 
+        <div id="omnibox-ai-offline-notice" class="omnibox-ai-offline-notice" hidden role="note">
+          <span class="omnibox-ai-offline-text">
+            A opção de IA está desativada neste servidor online porque nenhuma API foi configurada.
+          </span>
+          <button type="button" id="omnibox-local-install-link" class="omnibox-inline-link">
+            Ver passo a passo de instalação local (requer macOS ou Linux)
+          </button>
+        </div>
+
         <div id="omnibox-ai-key-bar" class="omnibox-ai-key-bar" hidden>
           <label for="omnibox-deepseek-key" class="omnibox-ai-key-label">
-            <strong>BYOK (caminho principal · custo zero):</strong> informe sua chave API (<code>x-deepseek-api-key</code> ou compatível OpenAI) nesta aba — sem necessidade de conta nem custo para a infraestrutura comunitária:
+            <strong>BYOK (caminho principal · custo zero):</strong> escolha o provedor e informe sua chave API (<code>x-llm-api-key</code> / <code>x-deepseek-api-key</code>) apenas nesta aba:
           </label>
           <div class="omnibox-ai-key-controls" style="flex-wrap:wrap;gap:0.4rem;">
+            <select id="omnibox-llm-provider" class="omnibox-ai-key-input" aria-label="Provedor de IA">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="groq">Groq</option>
+              <option value="mistral">Mistral</option>
+              <option value="xai">xAI (Grok)</option>
+              <option value="ollama">Ollama (Local)</option>
+              <option value="lmstudio">LM Studio (Local)</option>
+              <option value="openai_compatible">OpenAI-Compatível</option>
+            </select>
             <input
               type="password"
               id="omnibox-deepseek-key"
@@ -596,7 +917,7 @@
               type="url"
               id="omnibox-llm-base-url"
               class="omnibox-ai-key-input"
-              placeholder="URL base OpenAI-compatível (opcional, ex.: https://api.openai.com/v1)"
+              placeholder="URL base (opcional, usa padrão do provedor)"
               autocomplete="off"
             >
             <input
@@ -1322,8 +1643,8 @@
     <div class="app-loading-card">
       <div class="app-loading-logo-wrap">
         <picture class="brand-icon-frame brand-icon-frame--splash" aria-hidden="true">
-          <source srcset="/logo.webp" type="image/webp">
-          <img id="app-loading-logo-img" class="app-loading-logo" data-themed-logo="true" src="/logo-192.png" width="112" height="112" alt="" decoding="async">
+          <source srcset="./logo.webp" type="image/webp">
+          <img id="app-loading-logo-img" class="app-loading-logo" data-themed-logo="true" src="./logo-192.png" width="112" height="112" alt="" decoding="async">
         </picture>
       </div>
       <p id="app-loading-label" class="app-loading-label">Carregando dados do território…</p>
@@ -1332,6 +1653,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

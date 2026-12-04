@@ -3,7 +3,7 @@
  * e especularidade/cáustica da esfera a partir de /logo-192.png (CSP data: segura).
  */
 
-const LOGO_SRC = "/logo-192.png";
+const LOGO_SRC = new URL("../logo-192.png", import.meta.url).href;
 const renderCache = new Map();
 let basePixelsPromise = null;
 let renderSeq = 0;

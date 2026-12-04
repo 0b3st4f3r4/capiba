@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use crate::capital_repo::list_contracts_with_audit;
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
-use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
+use crate::routing_repo::{
+    JSON_ARRAY_SUBQUERY_SQL, TERRITORY_ANCESTRY_SQL, TERRITORY_SUBTREE_SQL, encode_sql_id_list,
+    get_territory_ancestry,
+};
 
 pub use crate::comparison_repo::*;
 pub use crate::official_index::*;
@@ -316,14 +319,6 @@ pub fn evaluate_structural_load(
     }
 
     let ref_tid = mun_tid.as_deref().unwrap_or(tid);
-    let desc = get_territory_descendants(conn, ref_tid)?;
-    let facilities_count: i64 = if desc.is_empty() {
-        0
-    } else {
-        let ph = vec!["?"; desc.len()].join(",");
-        let f_sql = format!("SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({ph})");
-        conn.query_row(&f_sql, params_from_iter(desc.iter()), |r| r.get(0))?
-    };
 
     let latest_fy: Option<i64> = conn
         .query_row(
@@ -416,6 +411,11 @@ pub fn evaluate_structural_load(
 
     // Cálculo dinâmico nacional para os 5.571 municípios a partir de populacao_total,
     // public_facilities por 100 mil habitantes e budget_execution_loa.
+    let f_sql = format!(
+        "SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})"
+    );
+    let facilities_count: i64 = conn.query_row(&f_sql, [ref_tid], |r| r.get(0))?;
+
     let pop_total = metrics.get("populacao_total").copied().filter(|&p| p > 0.0);
     if pop_total.is_none() && facilities_count == 0 && loa_totals.is_none() {
         return Ok(StructuralLoadOut {
@@ -543,15 +543,12 @@ pub(crate) fn signal_ids_for_entity(
             Ok(ids)
         }
         "territory" => {
-            let desc = get_territory_descendants(conn, entity_id)?;
-            if desc.is_empty() {
-                return Ok(Vec::new());
-            }
-            let ph = vec!["?"; desc.len()].join(",");
-            let sql = format!("SELECT id FROM algedonic_signals WHERE territory_id IN ({ph})");
+            let sql = format!(
+                "SELECT id FROM algedonic_signals WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})"
+            );
             let mut stmt = conn.prepare(&sql)?;
             let ids = stmt
-                .query_map(params_from_iter(desc.iter()), |r| r.get(0))?
+                .query_map([entity_id], |r| r.get(0))?
                 .collect::<Result<Vec<String>, _>>()?;
             Ok(ids)
         }
@@ -604,15 +601,14 @@ fn compute_temporal_deltas(
     if signal_ids.len() < 4 {
         return Ok(TemporalDeltas::default());
     }
-    let ph = vec!["?"; signal_ids.len()].join(",");
     let ep = vec!["?"; ELIGIBLE_TIERS.len()].join(",");
     let sql = format!(
         "SELECT id FROM algedonic_signals
-         WHERE id IN ({ph}) AND trust_tier IN ({ep})
+         WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL}) AND trust_tier IN ({ep})
          ORDER BY created_at ASC, id ASC"
     );
-    let mut bind: Vec<String> = Vec::with_capacity(signal_ids.len() + ELIGIBLE_TIERS.len());
-    bind.extend(signal_ids.iter().cloned());
+    let mut bind: Vec<String> = Vec::with_capacity(1 + ELIGIBLE_TIERS.len());
+    bind.push(encode_sql_id_list(signal_ids)?);
     bind.extend(ELIGIBLE_TIERS.iter().map(|&s| String::from(s)));
 
     let mut stmt = conn.prepare(&sql)?;
@@ -681,15 +677,15 @@ pub(crate) fn compute_metrics_for_signals(
         }));
     }
 
-    let ph = vec!["?"; signal_ids.len()].join(",");
+    let sids_json = encode_sql_id_list(signal_ids)?;
     let sql = format!(
         "SELECT id, trust_tier, current_escalation_stage, sla_due_at
          FROM algedonic_signals
-         WHERE id IN ({ph})"
+         WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL})"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows: Vec<(String, String, i64, Option<String>)> = stmt
-        .query_map(params_from_iter(signal_ids.iter()), |r| {
+        .query_map([&sids_json], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -722,15 +718,14 @@ pub(crate) fn compute_metrics_for_signals(
     let mut responses_total = 0_i64;
     let mut contested_responses = 0_i64;
     if !eligible_ids.is_empty() {
-        let ep = vec!["?"; eligible_ids.len()].join(",");
         let mut ev_sql = format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN event_kind = 'authority_response' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)
              FROM authority_events
-             WHERE signal_id IN ({ep})"
+             WHERE signal_id IN ({JSON_ARRAY_SUBQUERY_SQL})"
         );
-        let mut ev_bind: Vec<String> = eligible_ids.clone();
+        let mut ev_bind: Vec<String> = vec![encode_sql_id_list(&eligible_ids)?];
         if let Some(auth_id) = authority_filter.filter(|s| !s.trim().is_empty()) {
             ev_sql.push_str(" AND authority_unit_id = ?");
             ev_bind.push(String::from(auth_id));
@@ -891,22 +886,22 @@ pub fn get_reputation_rankings_scoped(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", s.to_lowercase()));
 
-    let mut descendants_vec: Vec<String> = Vec::new();
-    let allowed_scope: Option<HashSet<String>> =
-        if let Some(scope_id) = territory_scope_id.filter(|s| !s.trim().is_empty()) {
-            descendants_vec = get_territory_descendants(conn, scope_id)?;
-            let mut allowed: HashSet<String> = descendants_vec.iter().cloned().collect();
-            if matches!(entity_type, "authority" | "mandate" | "contractor")
-                && let Ok(anc) = get_territory_ancestry(conn, scope_id)
-            {
-                for a in anc {
-                    allowed.insert(a);
-                }
+    let scope_id_opt = territory_scope_id.map(str::trim).filter(|s| !s.is_empty());
+    let allowed_scope: Option<HashSet<String>> = if let Some(scope_id) = scope_id_opt
+        && matches!(entity_type, "authority" | "mandate" | "contractor")
+    {
+        let mut allowed: HashSet<String> = crate::routing_repo::get_territory_descendants(conn, scope_id)?
+            .into_iter()
+            .collect();
+        if let Ok(anc) = get_territory_ancestry(conn, scope_id) {
+            for a in anc {
+                allowed.insert(a);
             }
-            Some(allowed)
-        } else {
-            None
-        };
+        }
+        Some(allowed)
+    } else {
+        None
+    };
 
     let mut load_cache: HashMap<Option<String>, StructuralLoadOut> = HashMap::new();
     let mut outcome_cache: HashMap<Option<String>, Option<OfficialOutcomeIndexOut>> = HashMap::new();
@@ -932,22 +927,19 @@ pub fn get_reputation_rankings_scoped(
                  WHERE u.active = 1 AND u.can_receive_direct_dispatch = 1",
             );
             let mut bind: Vec<String> = Vec::new();
-            if let Some(ref allowed) = allowed_scope
-                && !allowed.is_empty()
-                && allowed.len() <= 800
-            {
-                let ph = vec!["?"; allowed.len()].join(",");
+            if let Some(scope_id) = scope_id_opt {
                 sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM authority_territories at2 WHERE at2.authority_unit_id = u.id AND at2.territory_id IN ({ph}))"
+                    " AND EXISTS (SELECT 1 FROM authority_territories at2 WHERE at2.authority_unit_id = u.id AND (at2.territory_id IN ({TERRITORY_SUBTREE_SQL}) OR at2.territory_id IN ({TERRITORY_ANCESTRY_SQL})))"
                 ));
-                bind.extend(allowed.iter().cloned());
+                bind.push(scope_id.to_owned());
+                bind.push(scope_id.to_owned());
             }
             if let Some(ref ql) = q_like {
                 sql.push_str(" AND LOWER(u.name) LIKE ?");
                 bind.push(ql.clone());
             }
             sql.push_str(" ORDER BY u.name ASC");
-            if allowed_scope.is_none() {
+            if scope_id_opt.is_none() {
                 sql.push_str(" LIMIT 250");
             }
 
@@ -996,11 +988,9 @@ pub fn get_reputation_rankings_scoped(
             );
             let mut clauses: Vec<String> = Vec::new();
             let mut bind: Vec<String> = Vec::new();
-            if allowed_scope.is_some() && !descendants_vec.is_empty() && descendants_vec.len() <= 800
-            {
-                let ph = vec!["?"; descendants_vec.len()].join(",");
-                clauses.push(format!("f.territory_id IN ({ph})"));
-                bind.extend(descendants_vec.iter().cloned());
+            if let Some(scope_id) = scope_id_opt {
+                clauses.push(format!("f.territory_id IN ({TERRITORY_SUBTREE_SQL})"));
+                bind.push(scope_id.to_owned());
             }
             if let Some(ref ql) = q_like {
                 clauses.push(String::from(
@@ -1014,7 +1004,7 @@ pub fn get_reputation_rankings_scoped(
                 sql.push_str(&clauses.join(" AND "));
             }
             sql.push_str(" ORDER BY f.name ASC");
-            if allowed_scope.is_none() {
+            if scope_id_opt.is_none() {
                 sql.push_str(" LIMIT 250");
             }
 
@@ -1033,11 +1023,6 @@ pub fn get_reputation_rankings_scoped(
                 .collect::<Result<Vec<_>, _>>()?;
 
             for (id, name, ftype, sphere, tid, tname) in rows {
-                if let Some(ref allowed) = allowed_scope
-                    && !allowed.contains(&tid)
-                {
-                    continue;
-                }
                 let sids = signal_ids_for_entity(conn, "facility", &id)?;
                 let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, None)?;
                 let tid_opt = Some(tid.clone());
@@ -1062,12 +1047,9 @@ pub fn get_reputation_rankings_scoped(
                  WHERE level IN ('municipality', 'rpa_or_district', 'neighborhood')",
             );
             let mut bind: Vec<String> = Vec::new();
-            if allowed_scope.is_some() {
-                if !descendants_vec.is_empty() && descendants_vec.len() <= 800 {
-                    let ph = vec!["?"; descendants_vec.len()].join(",");
-                    sql.push_str(&format!(" AND id IN ({ph})"));
-                    bind.extend(descendants_vec.iter().cloned());
-                }
+            if let Some(scope_id) = scope_id_opt {
+                sql.push_str(&format!(" AND id IN ({TERRITORY_SUBTREE_SQL})"));
+                bind.push(scope_id.to_owned());
             } else {
                 // Sem escopo municipal, evita varrer 5.571 municípios sem atividade
                 sql.push_str(
@@ -1090,11 +1072,6 @@ pub fn get_reputation_rankings_scoped(
                 .collect::<Result<Vec<_>, _>>()?;
 
             for (id, name, level) in rows {
-                if let Some(ref allowed) = allowed_scope
-                    && !allowed.contains(&id)
-                {
-                    continue;
-                }
                 let sids = signal_ids_for_entity(conn, "territory", &id)?;
                 let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, None)?;
                 let tid_opt = Some(id.clone());
@@ -1551,7 +1528,7 @@ pub fn get_entity_reputation_profile(
 
     let mut recent_signals = Vec::new();
     if !sids.is_empty() {
-        let ph = vec!["?"; sids.len()].join(",");
+        let sids_json = encode_sql_id_list(&sids)?;
         let sql = format!(
             "SELECT s.id, s.protocol_code, s.summary, s.trust_tier, s.severity,
                     s.algedonic_score_x100, s.current_escalation_stage, s.created_at,
@@ -1560,13 +1537,13 @@ pub fn get_entity_reputation_profile(
                     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc WHERE sc.signal_id = s.id), 0) AS adherents
              FROM algedonic_signals s
              LEFT JOIN territories t ON t.id = s.territory_id
-             WHERE s.id IN ({ph})
+             WHERE s.id IN ({JSON_ARRAY_SUBQUERY_SQL})
              ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC
              LIMIT 20"
         );
         let mut stmt = conn.prepare(&sql)?;
         recent_signals = stmt
-            .query_map(params_from_iter(sids.iter()), |r| {
+            .query_map([&sids_json], |r| {
                 let score_x100: i64 = r.get(5)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -1608,22 +1585,13 @@ pub fn find_similar_open_signals(
     facility_id: Option<&str>,
     limit: usize,
 ) -> StoreResult<Vec<SimilarSignalOut>> {
-    let desc = get_territory_descendants(conn, territory_id)?;
-    let ancestry = get_territory_ancestry(conn, territory_id)
-        .unwrap_or_else(|_| vec![String::from(territory_id)]);
+    let ancestry_top: Vec<String> = get_territory_ancestry(conn, territory_id)
+        .unwrap_or_else(|_| vec![String::from(territory_id)])
+        .into_iter()
+        .take(2)
+        .collect();
+    let ancestry_json = encode_sql_id_list(&ancestry_top)?;
 
-    let mut seen = HashSet::new();
-    let mut scope_ids = Vec::new();
-    for id in desc.into_iter().chain(ancestry.into_iter().take(2)) {
-        if seen.insert(id.clone()) {
-            scope_ids.push(id);
-        }
-    }
-    if scope_ids.is_empty() {
-        scope_ids.push(String::from(territory_id));
-    }
-
-    let ph = vec!["?"; scope_ids.len()].join(",");
     let open_ph = vec!["?"; OPEN_TIERS.len()].join(",");
 
     let mut clauses = vec![format!("s.trust_tier IN ({open_ph})")];
@@ -1633,16 +1601,18 @@ pub fn find_similar_open_signals(
         .collect();
 
     if let Some(fid) = facility_id.filter(|s| !s.trim().is_empty()) {
-        clauses.push(format!("(s.facility_id = ? OR s.territory_id IN ({ph}))"));
+        clauses.push(format!(
+            "(s.facility_id = ? OR s.territory_id IN ({TERRITORY_SUBTREE_SQL}) OR s.territory_id IN ({JSON_ARRAY_SUBQUERY_SQL}))"
+        ));
         bind.push(rusqlite::types::Value::Text(String::from(fid)));
-        for s in &scope_ids {
-            bind.push(rusqlite::types::Value::Text(s.clone()));
-        }
+        bind.push(rusqlite::types::Value::Text(String::from(territory_id)));
+        bind.push(rusqlite::types::Value::Text(ancestry_json));
     } else {
-        clauses.push(format!("s.territory_id IN ({ph})"));
-        for s in &scope_ids {
-            bind.push(rusqlite::types::Value::Text(s.clone()));
-        }
+        clauses.push(format!(
+            "(s.territory_id IN ({TERRITORY_SUBTREE_SQL}) OR s.territory_id IN ({JSON_ARRAY_SUBQUERY_SQL}))"
+        ));
+        bind.push(rusqlite::types::Value::Text(String::from(territory_id)));
+        bind.push(rusqlite::types::Value::Text(ancestry_json));
     }
 
     if let Some(dom) = policy_domain_code.filter(|s| !s.trim().is_empty()) {

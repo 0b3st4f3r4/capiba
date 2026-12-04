@@ -15,6 +15,7 @@ pub enum IdentityError {
     RepeatedCpfDigits,
     InvalidCpfCheckDigit,
     InvalidCep,
+    InvalidEmail,
 }
 
 impl IdentityError {
@@ -24,6 +25,7 @@ impl IdentityError {
             Self::RepeatedCpfDigits => "CPF inválido: sequência repetida não é permitida.",
             Self::InvalidCpfCheckDigit => "CPF inválido: dígito verificador incorreto.",
             Self::InvalidCep => "CEP inválido: informe exatamente 8 dígitos.",
+            Self::InvalidEmail => "E-mail inválido: informe um endereço no formato nome@dominio.com.",
         }
     }
 }
@@ -185,6 +187,77 @@ pub fn pseudonymize_actor(raw_actor_id: &str, territory_id: &str, secret_salt: &
     hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
 }
 
+/// Normaliza (trim + lowercase ASCII) e valida um endereço de e-mail (`#![no_std]`).
+pub fn normalize_and_validate_email(raw: &str) -> Result<String, IdentityError> {
+    let trimmed = raw.trim();
+    if !(5..=254).contains(&trimmed.len()) {
+        return Err(IdentityError::InvalidEmail);
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace() || !(0x21..=0x7E).contains(&b)) {
+        return Err(IdentityError::InvalidEmail);
+    }
+
+    let normalized = trimmed.to_ascii_lowercase();
+    let (local, domain) = normalized
+        .split_once('@')
+        .ok_or(IdentityError::InvalidEmail)?;
+    if domain.contains('@') {
+        return Err(IdentityError::InvalidEmail);
+    }
+
+    if !(1..=64).contains(&local.len())
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+    {
+        return Err(IdentityError::InvalidEmail);
+    }
+
+    if !(3..=253).contains(&domain.len()) || !domain.contains('.') {
+        return Err(IdentityError::InvalidEmail);
+    }
+
+    let mut labels = domain.split('.');
+    let mut last_label = "";
+    for label in &mut labels {
+        if !(1..=63).contains(&label.len())
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(IdentityError::InvalidEmail);
+        }
+        last_label = label;
+    }
+
+    if last_label.len() < 2 || !last_label.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err(IdentityError::InvalidEmail);
+    }
+
+    Ok(normalized)
+}
+
+/// Calcula HMAC-SHA256 do e-mail normalizado para busca indexada e unicidade sem exposição em índices.
+pub fn hash_email(normalized_email: &str, secret_salt: &str) -> String {
+    let msg = format!("email:{normalized_email}");
+    hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
+}
+
+/// Mascara um endereço de e-mail para exibição segura (ex.: `maria@capiba.org` -> `ma***@capiba.org`).
+pub fn mask_email(normalized_email: &str) -> String {
+    let Some((local, domain)) = normalized_email.split_once('@') else {
+        return String::from("***");
+    };
+    let prefix_len = if local.len() <= 2 { 1 } else { 2 };
+    let prefix = &local[..prefix_len];
+    format!("{prefix}***@{domain}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +283,34 @@ mod tests {
         assert_eq!(normalize_pt_ascii("  Várzea  —  São José  "), "varzea sao jose");
         assert_eq!(normalize_cep("50740000").expect("CEP válido"), "50740-000");
         assert_eq!(normalize_cep("123").err(), Some(IdentityError::InvalidCep));
+    }
+
+    #[test]
+    fn email_validation_hashing_and_masking() {
+        let norm = normalize_and_validate_email("  Maria.Silva+01@Capiba.ORG  ").expect("valid email");
+        assert_eq!(norm, "maria.silva+01@capiba.org");
+        assert_eq!(mask_email(&norm), "ma***@capiba.org");
+        assert_eq!(mask_email("ab@x.br"), "a***@x.br");
+
+        let h1 = hash_email(&norm, "salt-x");
+        let h2 = hash_email("maria.silva+01@capiba.org", "salt-x");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        for bad in [
+            "",
+            "sem-arroba.com",
+            "a@b",
+            "@capiba.org",
+            "user@.capiba.org",
+            "user@capiba..org",
+            "user@-capiba.org",
+            "user@capiba.1",
+            "user name@capiba.org",
+            "a..b@capiba.org",
+            "a@b@capiba.org",
+        ] {
+            assert_eq!(normalize_and_validate_email(bad).err(), Some(IdentityError::InvalidEmail), "should fail: {bad}");
+        }
     }
 }

@@ -210,8 +210,11 @@ name = "capiba-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "capiba-core",
  "capiba-etl",
+ "capiba-federation",
+ "capiba-stoch",
  "capiba-store",
  "chrono",
  "ed25519-dalek",
@@ -219,14 +222,17 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -291,6 +297,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "capiba-wasm"
+version = "0.1.0"
+dependencies = [
+ "capiba-core",
+ "capiba-stoch",
 ]
 
 [[package]]

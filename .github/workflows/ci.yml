@@ -56,7 +56,7 @@ jobs:
           done
 
       - name: Validate deploy and k3s shell scripts
-        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh
+        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh
 
       - name: Lint and template Kubernetes Umbrella Helm chart
         run: |
@@ -76,7 +76,14 @@ jobs:
               assert len(docs) > 0, f"Nenhum manifesto renderizado para {args}"
               print(f"OK ({len(docs)} manifestos): {' '.join(args)}")
 
-          for path in ["deploy/litestream.yml", ".github/workflows/ci.yml"]:
+          for path in [
+              "deploy/litestream.yml",
+              "deploy/litestream-s3-nacional.yml",
+              "docker-compose.yml",
+              ".github/workflows/ci.yml",
+              ".github/workflows/pages.yml",
+              ".github/workflows/infra-tofu.yml",
+          ]:
               with open(path, "r", encoding="utf-8") as fh:
                   yaml.safe_load(fh)
               print(f"OK: {path}")

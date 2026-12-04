@@ -6,6 +6,7 @@ import { apiRequest } from "./api.js";
 import { getSignalTerm, toggleColorMode, UF_THEMES } from "./uf-theme.js";
 
 const SESSION_KEY_STORAGE = "capiba_deepseek_session_key";
+const SESSION_PROVIDER_STORAGE = "capiba_llm_provider";
 const SESSION_BASE_URL_STORAGE = "capiba_llm_base_url";
 const SESSION_MODEL_STORAGE = "capiba_llm_model";
 
@@ -111,32 +112,220 @@ function saveSessionModel(val) {
   saveSessionStorageVal(SESSION_MODEL_STORAGE, val);
 }
 
+function getSessionProvider() {
+  return getSessionStorageVal(SESSION_PROVIDER_STORAGE);
+}
+
+function saveSessionProvider(val) {
+  saveSessionStorageVal(SESSION_PROVIDER_STORAGE, val);
+}
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").trim().toLowerCase();
+  if (!h) return true;
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+}
+
+function isOnlineServer(cfg = assistantConfig) {
+  if (cfg && typeof cfg.online_server === "boolean") {
+    return cfg.online_server;
+  }
+  if (typeof window !== "undefined" && window.location) {
+    return !isLoopbackHostname(window.location.hostname);
+  }
+  return false;
+}
+
+function isAiDisabledOnOnlineServer(cfg = assistantConfig) {
+  if (!cfg) {
+    return isOnlineServer(null);
+  }
+  if (cfg.ai_enabled === false) {
+    return true;
+  }
+  return Boolean(isOnlineServer(cfg) && !cfg.server_key_configured);
+}
+
+function getProviderMeta(providerId) {
+  const list = Array.isArray(assistantConfig?.supported_providers)
+    ? assistantConfig.supported_providers
+    : [];
+  return list.find((p) => p.id === providerId) || null;
+}
+
+function updateProviderBarPlaceholders() {
+  const provSel = $("#omnibox-llm-provider");
+  const keyInput = $("#omnibox-deepseek-key");
+  const urlInput = $("#omnibox-llm-base-url");
+  const modelInput = $("#omnibox-llm-model");
+  const provId = provSel?.value || assistantConfig?.provider || "deepseek";
+  const meta = getProviderMeta(provId);
+
+  if (keyInput) {
+    if (meta?.local_only) {
+      keyInput.placeholder = "Chave opcional para modelo local (Ollama / LM Studio)";
+    } else if (provId === "anthropic") {
+      keyInput.placeholder = "sk-ant-… (chave Anthropic Claude salva nesta aba)";
+    } else if (provId === "gemini") {
+      keyInput.placeholder = "AIza… (chave Google Gemini salva nesta aba)";
+    } else {
+      keyInput.placeholder = `sk-… (chave ${meta?.label || "BYOK"} salva nesta aba)`;
+    }
+  }
+  if (urlInput) {
+    urlInput.placeholder = meta?.default_base_url
+      ? `URL base (padrão: ${meta.default_base_url})`
+      : "URL base (opcional, usa padrão do provedor)";
+  }
+  if (modelInput) {
+    modelInput.placeholder = meta?.default_model
+      ? `Modelo (padrão: ${meta.default_model})`
+      : "Modelo opcional (ex.: deepseek-chat)";
+  }
+}
+
+function populateProviderSelect(cfg) {
+  const provSel = $("#omnibox-llm-provider");
+  if (!provSel) return;
+  const providers = Array.isArray(cfg?.supported_providers) ? cfg.supported_providers : [];
+  if (providers.length > 0) {
+    const allowLocal = Boolean(cfg?.allow_local_llm);
+    provSel.innerHTML = providers
+      .map((p) => {
+        const disabledAttr = p.local_only && !allowLocal ? " disabled" : "";
+        const suffix = p.local_only && !allowLocal ? " (requer CAPIBA_ALLOW_LOCAL_LLM=true)" : "";
+        return `<option value="${escapeHtml(p.id)}"${disabledAttr}>${escapeHtml(p.label + suffix)}</option>`;
+      })
+      .join("");
+  }
+  const saved = getSessionProvider();
+  const preferred = saved || cfg?.provider || "deepseek";
+  const hasOption = Array.from(provSel.options).some(
+    (opt) => opt.value === preferred && !opt.disabled
+  );
+  if (hasOption) {
+    provSel.value = preferred;
+  } else if (cfg?.provider) {
+    provSel.value = cfg.provider;
+  }
+  updateProviderBarPlaceholders();
+}
+
+function syncAiAvailabilityUi() {
+  const aiBtn = $("#omnibox-mode-ai");
+  const aiLabel = $("#omnibox-mode-ai-label");
+  const offlineNotice = $("#omnibox-ai-offline-notice");
+  const kbdHint = $("#omnibox-kbd-hint");
+  const dockOmniboxLabel = $("#service-dock-omnibox-btn span");
+  const disabledOnline = isAiDisabledOnOnlineServer(assistantConfig);
+
+  if (aiBtn) {
+    aiBtn.disabled = disabledOnline;
+    aiBtn.classList.toggle("is-disabled", disabledOnline);
+    aiBtn.setAttribute("aria-disabled", disabledOnline ? "true" : "false");
+    aiBtn.title = disabledOnline
+      ? "IA desativada neste servidor online (API não configurada · requer instalação local em macOS/Linux)"
+      : "Atalho: Alt+3";
+  }
+  if (aiLabel) {
+    aiLabel.textContent = disabledOnline ? "IA · Indisponível" : "IA · Multi-API / BYOK";
+  }
+  if (offlineNotice) {
+    offlineNotice.hidden = !disabledOnline;
+  }
+  if (kbdHint) {
+    kbdHint.innerHTML = disabledOnline
+      ? "Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>"
+      : "Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>";
+  }
+  if (dockOmniboxLabel) {
+    dockOmniboxLabel.textContent = disabledOnline ? "Buscar" : "Buscar / IA";
+  }
+  if (disabledOnline && currentMode === "ai") {
+    setOmniboxMode("page");
+  }
+  syncAiKeyBarVisibility();
+}
+
+function detectPreferredInstallOs() {
+  const ua = String(navigator.userAgent || "").toLowerCase();
+  const platform = String(navigator.platform || "").toLowerCase();
+  if (platform.includes("mac") || ua.includes("mac os") || ua.includes("macintosh")) {
+    return "macos";
+  }
+  return "linux";
+}
+
+function setInstallOsTab(osName) {
+  const os = osName === "macos" ? "macos" : "linux";
+  const macBtn = $("#install-os-macos");
+  const linuxBtn = $("#install-os-linux");
+  const macPanel = $("#install-panel-macos");
+  const linuxPanel = $("#install-panel-linux");
+  const stepLabel = $("#install-os-step1-label");
+
+  macBtn?.classList.toggle("active", os === "macos");
+  linuxBtn?.classList.toggle("active", os === "linux");
+  macBtn?.setAttribute("aria-selected", os === "macos" ? "true" : "false");
+  linuxBtn?.setAttribute("aria-selected", os === "linux" ? "true" : "false");
+  if (macPanel) macPanel.hidden = os !== "macos";
+  if (linuxPanel) linuxPanel.hidden = os !== "linux";
+  if (stepLabel) stepLabel.textContent = os === "macos" ? "macOS" : "Linux";
+}
+
+export function openLocalInstallModal() {
+  const modal = $("#local-install-modal");
+  if (!modal) return;
+  setInstallOsTab(detectPreferredInstallOs());
+  modal.hidden = false;
+  $("#btn-close-local-install")?.focus();
+}
+
+export function closeLocalInstallModal() {
+  const modal = $("#local-install-modal");
+  if (!modal) return;
+  modal.hidden = true;
+}
+
 async function ensureAssistantConfig() {
   if (assistantConfig) return assistantConfig;
   if (!assistantConfigPromise) {
     assistantConfigPromise = apiRequest("/api/assistant/config")
       .then((cfg) => {
         assistantConfig = cfg;
+        populateProviderSelect(cfg);
+        syncAiAvailabilityUi();
         return cfg;
       })
-      .catch(() => null);
+      .catch(() => {
+        syncAiAvailabilityUi();
+        return null;
+      });
   }
   return assistantConfigPromise;
 }
 
 function syncAiKeyBarVisibility() {
   const bar = $("#omnibox-ai-key-bar");
+  const provSel = $("#omnibox-llm-provider");
   const keyInput = $("#omnibox-deepseek-key");
   const urlInput = $("#omnibox-llm-base-url");
   const modelInput = $("#omnibox-llm-model");
   if (!bar) return;
 
-  if (currentMode !== "ai") {
+  if (currentMode !== "ai" || isAiDisabledOnOnlineServer(assistantConfig)) {
     bar.hidden = true;
     return;
   }
   // BYOK é sempre o caminho principal sem custo para o projeto
   bar.hidden = false;
+  if (provSel) {
+    const savedProv = getSessionProvider();
+    if (savedProv && Array.from(provSel.options).some((o) => o.value === savedProv && !o.disabled)) {
+      provSel.value = savedProv;
+    }
+    updateProviderBarPlaceholders();
+  }
   if (keyInput && !keyInput.value) {
     const saved = getSessionApiKey();
     if (saved) keyInput.value = saved;
@@ -309,6 +498,14 @@ function buildPageCatalog() {
       badge: "Ação",
       keywords: "acessibilidade a11y fonte texto contraste animacoes dislexia leitura voz alta",
       action: () => nav.openA11yDock()
+    },
+    {
+      id: "act-local-install",
+      title: "Instalação Local do Capiba (macOS / Linux)",
+      subtitle: "Passo a passo para rodar localmente com qualquer API de IA ou Ollama",
+      badge: "Guia",
+      keywords: "instalacao local macos linux rust ia offline ollama",
+      action: () => openLocalInstallModal()
     }
   ];
 
@@ -467,14 +664,21 @@ function renderPageResults(query) {
       </ul>`
     : `<div class="omnibox-ddg-card"><p class="empty-state" style="padding:0.4rem 0;">Nenhum atalho direto encontrado na página para "${escapeHtml(qRaw)}".</p></div>`;
 
+  const aiDisabled = isAiDisabledOnOnlineServer(assistantConfig);
   const footerHtml = qRaw
     ? `<div class="omnibox-footer-actions">
         <button type="button" class="btn btn-secondary btn-sm" id="omnibox-jump-ddg">
           ${OMNI_ICONS.globe}<span>Buscar "${escapeHtml(qRaw)}" no DuckDuckGo</span>
         </button>
-        <button type="button" class="btn btn-primary btn-sm" id="omnibox-jump-ai">
-          ${OMNI_ICONS.sparkles}<span>Perguntar "${escapeHtml(qRaw)}" para IA (DeepSeek)</span>
-        </button>
+        ${
+          aiDisabled
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="omnibox-jump-local-install">
+                ${OMNI_ICONS.sparkles}<span>IA offline · Instalar localmente (macOS/Linux)</span>
+              </button>`
+            : `<button type="button" class="btn btn-primary btn-sm" id="omnibox-jump-ai">
+                ${OMNI_ICONS.sparkles}<span>Perguntar "${escapeHtml(qRaw)}" para IA</span>
+              </button>`
+        }
       </div>`
     : "";
 
@@ -489,7 +693,8 @@ function renderPageResults(query) {
   `;
 
   box.querySelectorAll("[data-omni-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
       const idx = Number(btn.dataset.omniIdx);
       const chosen = currentItems[idx];
       if (chosen) {
@@ -507,6 +712,10 @@ function renderPageResults(query) {
   $("#omnibox-jump-ai")?.addEventListener("click", () => {
     setOmniboxMode("ai");
     runAiAssistant(qRaw);
+  });
+  $("#omnibox-jump-local-install")?.addEventListener("click", () => {
+    closeResults();
+    openLocalInstallModal();
   });
 }
 
@@ -589,9 +798,13 @@ async function runWebSearch(rawQuery) {
           <a class="btn btn-primary btn-sm" href="${escapeHtml(safeSearchUrl)}" target="_blank" rel="noopener noreferrer">
             ${OMNI_ICONS.external}<span>Abrir busca completa no DuckDuckGo</span>
           </a>
-          <button type="button" class="btn btn-secondary btn-sm" id="omnibox-ddg-to-ai">
-            ${OMNI_ICONS.sparkles}<span>Perguntar para IA (DeepSeek)</span>
-          </button>
+          ${
+            isAiDisabledOnOnlineServer(assistantConfig)
+              ? ""
+              : `<button type="button" class="btn btn-secondary btn-sm" id="omnibox-ddg-to-ai">
+                  ${OMNI_ICONS.sparkles}<span>Perguntar para IA</span>
+                </button>`
+          }
         </div>
       </div>
     `;
@@ -765,35 +978,52 @@ async function runAiAssistant(rawPrompt) {
   const prompt = String(rawPrompt || "").trim();
   const box = $("#omnibox-results");
   if (!box) return;
+
+  await ensureAssistantConfig();
+  syncAiAvailabilityUi();
+  if (isAiDisabledOnOnlineServer(assistantConfig)) {
+    showToast("IA desativada neste servidor online. Veja o passo a passo de instalação local (macOS/Linux).");
+    openLocalInstallModal();
+    return;
+  }
+
   if (!prompt) {
-    showToast("Digite uma pergunta para consultar a IA (DeepSeek).");
+    showToast("Digite uma pergunta para consultar a IA.");
     $("#omnibox-input")?.focus();
     return;
   }
 
-  await ensureAssistantConfig();
   syncAiKeyBarVisibility();
 
+  const provInputVal = $("#omnibox-llm-provider")?.value?.trim() || "";
   const keyInputVal = $("#omnibox-deepseek-key")?.value?.trim() || "";
   const baseUrlVal = $("#omnibox-llm-base-url")?.value?.trim() || "";
   const modelVal = $("#omnibox-llm-model")?.value?.trim() || "";
+  if (provInputVal) saveSessionProvider(provInputVal);
   if (keyInputVal) saveSessionApiKey(keyInputVal);
   if (baseUrlVal) saveSessionBaseUrl(baseUrlVal);
   if (modelVal) saveSessionModel(modelVal);
 
+  const sessionProvider = provInputVal || getSessionProvider() || assistantConfig?.provider || "deepseek";
   const sessionKey = keyInputVal || getSessionApiKey();
   const sessionBaseUrl = baseUrlVal || getSessionBaseUrl();
   const sessionModel = modelVal || getSessionModel();
+  const provMeta = getProviderMeta(sessionProvider);
 
   const customHeaders = {};
-  if (sessionKey) customHeaders["x-deepseek-api-key"] = sessionKey;
+  if (sessionProvider) customHeaders["x-llm-provider"] = sessionProvider;
+  if (sessionKey) {
+    customHeaders["x-llm-api-key"] = sessionKey;
+    customHeaders["x-deepseek-api-key"] = sessionKey;
+  }
   if (sessionBaseUrl) customHeaders["x-llm-base-url"] = sessionBaseUrl;
   if (sessionModel) customHeaders["x-llm-model"] = sessionModel;
 
+  const provLabel = provMeta?.label || sessionProvider || "IA";
   box.hidden = false;
   box.innerHTML = `
     <div class="omnibox-results-header">
-      <span>IA · ${sessionKey ? "BYOK (Sessão)" : "Servidor"}${sessionModel || assistantConfig?.model ? ` (${escapeHtml(sessionModel || assistantConfig.model)})` : ""}</span>
+      <span>IA · ${escapeHtml(provLabel)} (${sessionKey ? "BYOK" : provMeta?.local_only ? "Local" : "Servidor"})${sessionModel || provMeta?.default_model || assistantConfig?.model ? ` · ${escapeHtml(sessionModel || provMeta?.default_model || assistantConfig.model)}` : ""}</span>
       <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
     </div>
     <div class="omnibox-answer-card">
@@ -827,9 +1057,10 @@ async function runAiAssistant(rawPrompt) {
 
     const tokenNote = res.total_tokens ? ` · ${escapeHtml(res.total_tokens)} tokens` : "";
     const harnessHtml = renderHarnessBlock(res.harness);
+    const respLabel = getProviderMeta(res.provider)?.label || res.provider || provLabel;
     box.innerHTML = `
       <div class="omnibox-results-header">
-        <span>IA · ${sessionKey ? "BYOK" : "DeepSeek"} (${escapeHtml(res.model)})${tokenNote} · Harness Estocológico</span>
+        <span>IA · ${escapeHtml(respLabel)} (${escapeHtml(res.model)})${tokenNote} · Harness Estocológico</span>
         <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
       </div>
       <div class="omnibox-answer-card">
@@ -868,7 +1099,7 @@ async function runAiAssistant(rawPrompt) {
         : "";
     box.innerHTML = `
       <div class="omnibox-results-header">
-        <span>IA · BYOK / DeepSeek</span>
+        <span>IA · Multi-API / BYOK</span>
         <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
       </div>
       <div class="omnibox-answer-card">
@@ -880,8 +1111,13 @@ async function runAiAssistant(rawPrompt) {
       </div>
     `;
     $("#omnibox-close-results")?.addEventListener("click", closeResults);
-    const bar = $("#omnibox-ai-key-bar");
-    if (bar) bar.hidden = false;
+    if (err.status === 503) {
+      assistantConfig = { ...(assistantConfig || {}), ai_enabled: false, server_key_configured: false };
+      syncAiAvailabilityUi();
+    } else {
+      const bar = $("#omnibox-ai-key-bar");
+      if (bar) bar.hidden = false;
+    }
   }
 }
 
@@ -898,7 +1134,7 @@ function updateInputMetaForMode() {
     } else if (currentMode === "web") {
       input.placeholder = "Buscar na web com DuckDuckGo (prévia + resultados completos)…";
     } else {
-      input.placeholder = "Perguntar para a IA DeepSeek sobre a cidade, orçamento ou serviços…";
+      input.placeholder = "Perguntar para a IA sobre a cidade, orçamento ou serviços…";
     }
   }
 
@@ -928,7 +1164,15 @@ export function refreshOmniboxLabels() {
 }
 
 export async function setOmniboxMode(mode) {
-  const normalized = mode === "web" || mode === "ai" ? mode : "page";
+  let normalized = mode === "web" || mode === "ai" ? mode : "page";
+  if (normalized === "ai") {
+    await ensureAssistantConfig();
+    if (isAiDisabledOnOnlineServer(assistantConfig)) {
+      syncAiAvailabilityUi();
+      showToast("IA desativada neste servidor online. Veja o passo a passo de instalação local (macOS/Linux).");
+      return;
+    }
+  }
   currentMode = normalized;
 
   document.querySelectorAll(".omnibox-mode-btn").forEach((btn) => {
@@ -938,13 +1182,7 @@ export async function setOmniboxMode(mode) {
   });
 
   updateInputMetaForMode();
-
-  if (normalized === "ai") {
-    await ensureAssistantConfig();
-    syncAiKeyBarVisibility();
-  } else {
-    syncAiKeyBarVisibility();
-  }
+  syncAiKeyBarVisibility();
 
   if (normalized === "page") {
     renderPageResults($("#omnibox-input")?.value || "");
@@ -979,15 +1217,52 @@ export function bindOmniboxEvents() {
   const form = $("#omnibox-form");
   const clearBtn = $("#omnibox-clear-btn");
   const saveKeyBtn = $("#omnibox-save-key-btn");
+  const provSel = $("#omnibox-llm-provider");
   const stage = $("#omnibox-stage");
 
   updateInputMetaForMode();
+  syncAiAvailabilityUi();
+  ensureAssistantConfig();
 
   document.querySelectorAll(".omnibox-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (btn.disabled || (btn.dataset.omniMode === "ai" && isAiDisabledOnOnlineServer(assistantConfig))) {
+        openLocalInstallModal();
+        return;
+      }
       setOmniboxMode(btn.dataset.omniMode);
       input?.focus();
     });
+  });
+
+  $("#omnibox-local-install-link")?.addEventListener("click", () => {
+    openLocalInstallModal();
+  });
+  $("#btn-close-local-install")?.addEventListener("click", closeLocalInstallModal);
+  $("#btn-local-install-done")?.addEventListener("click", closeLocalInstallModal);
+  document.querySelectorAll("[data-install-os]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setInstallOsTab(btn.dataset.installOs);
+    });
+  });
+  document.querySelectorAll(".install-copy-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const targetId = btn.dataset.copyTarget;
+      const codeEl = targetId ? document.getElementById(targetId) : null;
+      const text = codeEl?.textContent?.trim() || "";
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("Comando copiado!");
+      } catch {
+        showToast("Não foi possível copiar automaticamente.");
+      }
+    });
+  });
+
+  provSel?.addEventListener("change", () => {
+    saveSessionProvider(provSel.value);
+    updateProviderBarPlaceholders();
   });
 
   input?.addEventListener("focus", () => {
@@ -1035,14 +1310,16 @@ export function bindOmniboxEvents() {
   });
 
   saveKeyBtn?.addEventListener("click", () => {
+    const provVal = $("#omnibox-llm-provider")?.value?.trim() || "deepseek";
     const val = $("#omnibox-deepseek-key")?.value?.trim() || "";
     const urlVal = $("#omnibox-llm-base-url")?.value?.trim() || "";
     const modelVal = $("#omnibox-llm-model")?.value?.trim() || "";
+    saveSessionProvider(provVal);
     saveSessionApiKey(val);
     saveSessionBaseUrl(urlVal);
     saveSessionModel(modelVal);
     showToast(
-      val
+      val || provVal === "ollama" || provVal === "lmstudio"
         ? "Configuração BYOK salva apenas nesta aba (sessionStorage)."
         : "Chave BYOK da sessão removida."
     );
@@ -1090,6 +1367,11 @@ export function bindOmniboxEvents() {
       input?.focus();
     } else if (ev.code === "Digit3" || key === "3") {
       ev.preventDefault();
+      if (isAiDisabledOnOnlineServer(assistantConfig)) {
+        showToast("IA desativada neste servidor online. Veja o passo a passo de instalação local (macOS/Linux).");
+        openLocalInstallModal();
+        return;
+      }
       setOmniboxMode("ai");
       input?.focus();
     }

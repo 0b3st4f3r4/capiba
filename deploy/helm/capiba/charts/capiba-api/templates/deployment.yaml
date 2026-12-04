@@ -126,6 +126,8 @@ spec:
               value: {{ $env.hstsEnabled | default "true" | quote }}
             - name: CAPIBA_TRUST_PROXY
               value: {{ $env.trustProxy | default "true" | quote }}
+            - name: CAPIBA_ALLOW_INSECURE_DEV_SECRETS
+              value: {{ $env.allowInsecureDevSecrets | default "false" | quote }}
             - name: CAPIBA_RATE_LIMIT_WRITE_PER_MIN
               value: {{ $env.rateLimitWritePerMin | default "60" | quote }}
             - name: CAPIBA_RATE_LIMIT_READ_PER_MIN
@@ -153,6 +155,12 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: CAPIBA_SALT
+            - name: CAPIBA_IDENTITY_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_IDENTITY_PEPPER
+                  optional: true
             - name: CAPIBA_SIGNING_SEED
               valueFrom:
                 secretKeyRef:

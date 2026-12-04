@@ -24,7 +24,7 @@ use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_i
 use crate::pqc::{HybridKeypair, verify_ed25519_strict_hex};
 use crate::reputation_repo::render_formal_letter_text;
 use crate::routing_repo::{
-    ResolvedTarget, get_territory_descendants, infer_dimensions_from_facility,
+    ResolvedTarget, TERRITORY_SUBTREE_SQL, infer_dimensions_from_facility,
     initial_target_status, resolve_matrix_targets,
 };
 use crate::territory_repo::ensure_verified_active_osc;
@@ -562,26 +562,46 @@ pub fn corroborate_signal(
 
     let tx = conn.transaction()?;
 
-    let sig: Option<(String, i64, String, String, i64, String)> = tx
+    struct CorroborateSignalRow {
+        protocol_code: String,
+        severity: i64,
+        current_tier: String,
+        primary_auth_id: String,
+        current_stage: i64,
+        reporter_hash: String,
+        signal_territory_id: String,
+        signal_summary: String,
+    }
+    let sig: Option<CorroborateSignalRow> = tx
         .query_row(
             "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
-                    current_escalation_stage, reporter_pseudonym_hash
+                    current_escalation_stage, reporter_pseudonym_hash, territory_id, summary
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                Ok(CorroborateSignalRow {
+                    protocol_code: r.get(0)?,
+                    severity: r.get(1)?,
+                    current_tier: r.get(2)?,
+                    primary_auth_id: r.get(3)?,
+                    current_stage: r.get(4)?,
+                    reporter_hash: r.get(5)?,
+                    signal_territory_id: r.get(6)?,
+                    signal_summary: r.get(7)?,
+                })
             },
         )
         .optional()?;
-    let Some((protocol_code, severity, current_tier, primary_auth_id, current_stage, reporter_hash)) =
-        sig
+    let Some(CorroborateSignalRow {
+        protocol_code,
+        severity,
+        current_tier,
+        primary_auth_id,
+        current_stage,
+        reporter_hash,
+        signal_territory_id,
+        signal_summary,
+    }) = sig
     else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
@@ -664,6 +684,29 @@ pub fn corroborate_signal(
         }),
         Some(&now_str),
     )?;
+
+    if new_tier == "alert_ready" && current_tier != "alert_ready" {
+        let dedup_seed = format!("sig|{signal_id}|alert_ready");
+        let title = format!("Alerta comunitário atingiu quórum · {protocol_code}");
+        let _ = crate::notifications_repo::record_algedonic_notification(
+            &tx,
+            &crate::notifications_repo::NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&signal_territory_id),
+                category: "signal_lifecycle",
+                polarity: "pain",
+                severity: severity.max(3),
+                title: &title,
+                summary: &signal_summary,
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(signal_id),
+                payload_sha256: Some(&entry.entry_hash),
+                metadata_json: "{}",
+                created_at: &now_str,
+            },
+        );
+    }
 
     tx.commit()?;
 
@@ -1142,6 +1185,36 @@ fn apply_community_contest(
         params![next_stage, now_str, signal_id],
     )?;
 
+    if let Ok(Some((tid, pcode, sev))) = tx
+        .query_row(
+            "SELECT territory_id, protocol_code, severity FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .optional()
+    {
+        let dedup_seed = format!("sig|{signal_id}|escalated|stage{next_stage}");
+        let title = format!("Resposta contestada · {pcode} (Estágio {next_stage})");
+        let _ = crate::notifications_repo::record_algedonic_notification(
+            tx,
+            &crate::notifications_repo::NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&tid),
+                category: "signal_lifecycle",
+                polarity: "pain",
+                severity: sev.max(4),
+                title: &title,
+                summary: clean_summary,
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(signal_id),
+                payload_sha256: evidence_hash,
+                metadata_json: "{}",
+                created_at: now_str,
+            },
+        );
+    }
+
     append_event(
         tx,
         "response_contested_and_escalated",
@@ -1198,6 +1271,36 @@ fn apply_community_resolution_confirm(
         "UPDATE algedonic_signals SET trust_tier = 'resolved_confirmed', updated_at = ?1 WHERE id = ?2",
         params![now_str, signal_id],
     )?;
+
+    if let Ok(Some((tid, pcode))) = tx
+        .query_row(
+            "SELECT territory_id, protocol_code FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+    {
+        let dedup_seed = format!("sig|{signal_id}|resolved_confirmed");
+        let title = format!("Resolução comunitária confirmada · {pcode}");
+        let _ = crate::notifications_repo::record_algedonic_notification(
+            tx,
+            &crate::notifications_repo::NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&tid),
+                category: "signal_lifecycle",
+                polarity: "pleasure",
+                severity: 3,
+                title: &title,
+                summary: clean_summary,
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(signal_id),
+                payload_sha256: evidence_hash,
+                metadata_json: "{}",
+                created_at: now_str,
+            },
+        );
+    }
 
     append_event(
         tx,
@@ -1353,6 +1456,36 @@ pub fn escalate_overdue_signal(
         "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = ?1, updated_at = ?2 WHERE id = ?3",
         params![next_stage, now_str, signal_id],
     )?;
+
+    if let Ok(Some((tid, pcode))) = tx
+        .query_row(
+            "SELECT territory_id, protocol_code FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+    {
+        let dedup_seed = format!("sig|{signal_id}|escalated|stage{next_stage}");
+        let title = format!("Sinal escalonado por prazo/SLA · {pcode} (Estágio {next_stage})");
+        let _ = crate::notifications_repo::record_algedonic_notification(
+            &tx,
+            &crate::notifications_repo::NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&tid),
+                category: "signal_lifecycle",
+                polarity: "pain",
+                severity: severity.max(4),
+                title: &title,
+                summary: clean_summary.as_str(),
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(signal_id),
+                payload_sha256: None,
+                metadata_json: "{}",
+                created_at: &now_str,
+            },
+        );
+    }
 
     let entry = append_event(
         &tx,
@@ -1740,15 +1873,8 @@ pub fn list_signals(
     let mut bind: Vec<rusqlite::types::Value> = Vec::new();
 
     if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
-        let desc = get_territory_descendants(conn, tid)?;
-        if desc.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ph = vec!["?"; desc.len()].join(",");
-        clauses.push(format!("s.territory_id IN ({ph})"));
-        for d in desc {
-            bind.push(rusqlite::types::Value::Text(d));
-        }
+        clauses.push(format!("s.territory_id IN ({TERRITORY_SUBTREE_SQL})"));
+        bind.push(rusqlite::types::Value::Text(String::from(tid)));
     }
     if let Some(dom) = policy_domain_code.filter(|s| !s.trim().is_empty()) {
         clauses.push(String::from("s.policy_domain_code = ?"));

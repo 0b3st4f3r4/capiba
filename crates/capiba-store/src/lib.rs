@@ -12,6 +12,7 @@ pub mod env_file;
 pub mod error;
 pub mod geo_repo;
 pub mod ledger_repo;
+pub mod notifications_repo;
 pub mod official_index;
 pub mod pqc;
 pub mod reputation_repo;
@@ -151,6 +152,8 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("recife-bairro-coelhos")),
                 reference_facility_id: Some(String::from("cras-coelhos")),
+                email: None,
+                two_factor_email_enabled: None,
             },
             salt,
         )
@@ -408,6 +411,8 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("recife-bairro-coelhos")),
                 reference_facility_id: None,
+                email: None,
+                two_factor_email_enabled: None,
             },
             salt,
         )
@@ -1701,5 +1706,267 @@ mod tests {
         assert_eq!(coelhos_top[0].mandate_id, "m-carla");
         assert_eq!(coelhos_top[0].votes_received, 2400);
         assert_eq!(coelhos_top[0].territory_id, "recife-bairro-coelhos");
+    }
+
+    #[test]
+    fn algedonic_notifications_are_permanent_and_generated_from_data_updates() {
+        use crate::notifications_repo::{
+            NotificationQuery, list_algedonic_notifications, sync_notifications_from_data,
+        };
+        use crate::territory_repo::upsert_data_provenance;
+
+        let conn = setup_mini_recife();
+
+        // 1. Primeira ingestão -> notificação info; omissão -> notificação pain; recuperação -> pleasure
+        upsert_data_provenance(
+            &conn,
+            "recife",
+            "A",
+            "siconfi_loa",
+            "SICONFI LOA",
+            "ingested",
+            Some(2025),
+            12,
+            Some("https://apidatalake.tesouro.gov.br"),
+            Some("hash-v1"),
+            "12 funções LOA",
+            "2026-01-01T10:00:00+00:00",
+        )
+        .expect("upsert v1");
+
+        // Chamada idempotente repetida com os mesmos dados não duplica
+        upsert_data_provenance(
+            &conn,
+            "recife",
+            "A",
+            "siconfi_loa",
+            "SICONFI LOA",
+            "ingested",
+            Some(2025),
+            12,
+            Some("https://apidatalake.tesouro.gov.br"),
+            Some("hash-v1"),
+            "12 funções LOA",
+            "2026-01-01T11:00:00+00:00",
+        )
+        .expect("upsert same");
+
+        upsert_data_provenance(
+            &conn,
+            "recife",
+            "C",
+            "ideb_inep",
+            "INEP IDEB",
+            "entity_omission_verified",
+            Some(2025),
+            0,
+            Some("https://inep.gov.br"),
+            Some("hash-omission"),
+            "Sem publicação municipal",
+            "2026-01-02T10:00:00+00:00",
+        )
+        .expect("upsert omission");
+
+        upsert_data_provenance(
+            &conn,
+            "recife",
+            "C",
+            "ideb_inep",
+            "INEP IDEB",
+            "ingested",
+            Some(2025),
+            42,
+            Some("https://inep.gov.br"),
+            Some("hash-recovered"),
+            "42 escolas publicadas",
+            "2026-01-03T10:00:00+00:00",
+        )
+        .expect("upsert recovery");
+
+        // 2. Reconciliação de dados reais (inclui contrato S3* em silêncio de setup_mini_recife)
+        let added = sync_notifications_from_data(&conn, Some("recife")).expect("sync notifs");
+        assert!(added >= 1);
+        assert_eq!(
+            sync_notifications_from_data(&conn, Some("recife")).expect("idempotent sync"),
+            0
+        );
+
+        let feed = list_algedonic_notifications(
+            &conn,
+            &NotificationQuery {
+                territory_id: Some("recife"),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .expect("list notifs");
+
+        assert!(feed.permanent);
+        assert_eq!(feed.total_count, 4);
+        assert!(feed.pain_count >= 2);
+        assert_eq!(feed.pleasure_count, 1);
+        assert_eq!(feed.info_count, 1);
+
+        // 3. Triggers SQLite bloqueiam UPDATE e DELETE (permanência estrita)
+        assert!(
+            conn.execute(
+                "UPDATE algedonic_notifications SET title = 'tampered' WHERE id = 1",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM algedonic_notifications WHERE id = 1", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn large_territory_subtree_exceeding_sqlite_variable_limit_does_not_fail() {
+        use crate::algedonia_repo::list_signals;
+        use crate::notifications_repo::{
+            NotificationQuery, list_algedonic_notifications, sync_notifications_from_data,
+        };
+        use crate::reputation_repo::{
+            evaluate_official_outcome_index, evaluate_structural_load, find_similar_open_signals,
+            get_reputation_rankings_scoped,
+        };
+        use crate::territory_repo::{
+            get_territory_dossier, list_community_orgs, list_facilities,
+            list_territories_in_subtree, upsert_data_provenance,
+        };
+
+        let mut conn = open_connection(Path::new(":memory:")).expect("open mem");
+        init_schema(&conn).expect("init schema");
+
+        {
+            let tx = conn.transaction().expect("begin tx");
+            tx.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00+00:00'),
+                    ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00+00:00'),
+                    ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2026-01-01T00:00:00+00:00');
+
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at) VALUES
+                    ('auth-fed-cgu', 'Controladoria-Geral da União', 'audit_and_control', 'comptroller_or_ombudsman', 'federal', 1, 15, 1, '2026-01-01T00:00:00+00:00');
+
+                 INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+                    ('auth-fed-cgu', 'br', 'primary');
+
+                 INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, source_name, updated_at) VALUES
+                    ('fac-recife-1', 'br-pe-recife', 'school', 'municipal', 'educacao', 'auth-fed-cgu', 'Escola Municipal Teste', 'INEP', '2026-01-01T00:00:00+00:00');
+
+                 INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at) VALUES
+                    ('org-recife-1', 'Associação Teste', 'br-pe-recife', 'associacao_comunitaria', 'verified', '2026-01-01T00:00:00+00:00');
+
+                 INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, facility_id, policy_domain_code,
+                    demand_nature, federative_sphere, primary_authority_unit_id,
+                    current_escalation_stage, severity, summary, reporter_pseudonym_hash,
+                    trust_tier, algedonic_score_x100, created_at, updated_at
+                 ) VALUES (
+                    'sig-recife-1', 'CAP-BIG-001', 'br-pe-recife', 'fac-recife-1', 'educacao',
+                    'service_or_infrastructure_gap', 'municipal', 'auth-fed-cgu',
+                    1, 4, 'Falta de manutenção na escola', 'pseudo-big-1',
+                    'alert_ready', 450, '2026-01-02T00:00:00+00:00', '2026-01-02T00:00:00+00:00'
+                 );",
+            )
+            .expect("seed base rows");
+
+            // Insere 35.000 setores censitários sob br-pe-recife (> SQLITE_MAX_VARIABLE_NUMBER = 32.766)
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO territories (id, parent_id, level, name, created_at)
+                         VALUES (?1, 'br-pe-recife', 'census_tract', ?2, '2026-01-01T00:00:00+00:00')",
+                    )
+                    .expect("prepare tract insert");
+                for i in 0..35_000_u32 {
+                    let id = format!("tract-{i}");
+                    let name = format!("Setor {i}");
+                    stmt.execute(params![id, name]).expect("insert tract");
+                }
+            }
+            tx.commit().expect("commit 35k tracts");
+        }
+
+        upsert_data_provenance(
+            &conn,
+            "br-pe-recife",
+            "A",
+            "siconfi_loa",
+            "SICONFI LOA",
+            "ingested",
+            Some(2025),
+            5,
+            None,
+            Some("hash-big"),
+            "Dados LOA",
+            "2026-01-03T00:00:00+00:00",
+        )
+        .expect("provenance");
+
+        let load = evaluate_structural_load(&conn, Some("br")).expect("structural load br");
+        assert_eq!(load.indicators.get("public_facilities_count").copied(), Some(1.0));
+
+        let _oi = evaluate_official_outcome_index(&conn, Some("br")).expect("official index br");
+
+        let auth_ranks =
+            get_reputation_rankings_scoped(&conn, "authority", None, Some("br-pe-recife"), 40, None)
+                .expect("authority rankings scoped recife");
+        assert!(
+            auth_ranks.iter().any(|r| r.entity_id == "auth-fed-cgu"),
+            "federal authority linked to 'br' must appear in municipal scope"
+        );
+
+        let terr_ranks = get_reputation_rankings_scoped(&conn, "territory", None, Some("br"), 40, None)
+            .expect("territory rankings br");
+        assert!(terr_ranks.iter().any(|r| r.entity_id == "br-pe-recife"));
+
+        let fac_ranks = get_reputation_rankings_scoped(&conn, "facility", None, Some("br"), 40, None)
+            .expect("facility rankings br");
+        assert_eq!(fac_ranks.len(), 1);
+        assert_eq!(fac_ranks[0].entity_id, "fac-recife-1");
+
+        let profile =
+            get_entity_reputation_profile(&conn, "territory", "br", None).expect("profile br");
+        assert_eq!(profile.reputation.total_signals, 1);
+
+        let similar = find_similar_open_signals(&conn, "br", None, None, 10).expect("similar br");
+        assert_eq!(similar.len(), 1);
+
+        let facilities = list_facilities(&conn, Some("br"), None, None).expect("list facilities br");
+        assert_eq!(facilities.len(), 1);
+
+        let orgs = list_community_orgs(&conn, Some("br"), false).expect("list orgs br");
+        assert_eq!(orgs.len(), 1);
+
+        let signals = list_signals(&conn, Some("br"), None, None, None, 10).expect("list signals br");
+        assert_eq!(signals.len(), 1);
+
+        let dossier = get_territory_dossier(&conn, "br").expect("dossier br");
+        assert_eq!(dossier.facilities.len(), 1);
+        assert_eq!(dossier.community_orgs.len(), 1);
+
+        let subtree = list_territories_in_subtree(&conn, "br", Some("municipality"))
+            .expect("list subtree br");
+        assert_eq!(subtree.len(), 1);
+
+        let cmp = compare_municipalities(&conn, &[String::from("br")]).expect("compare br");
+        assert_eq!(cmp.len(), 1);
+        assert_eq!(cmp[0].facilities_count, 1);
+
+        let added = sync_notifications_from_data(&conn, Some("br")).expect("sync notifs br");
+        assert!(added >= 1);
+        let feed = list_algedonic_notifications(
+            &conn,
+            &NotificationQuery {
+                territory_id: Some("br"),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .expect("list notifs br");
+        assert!(feed.total_count >= 1);
     }
 }

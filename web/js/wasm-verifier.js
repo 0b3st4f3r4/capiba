@@ -670,7 +670,7 @@ function jsStepFallback(rec) {
 // ---------------------------------------------------------------------------
 
 /** Carrega o binário WASM e valida ABI + digest `vectors.kv`; cai graciosamente para JS fallback se falhar. */
-export async function loadCapibaWasm(url = "/wasm/capiba_wasm.wasm") {
+export async function loadCapibaWasm(url = "./wasm/capiba_wasm.wasm") {
   if (wasmState.attempted && wasmState.core && wasmState.url === url) {
     return {
       loaded: true,

@@ -60,7 +60,7 @@ export async function refreshLedgerAudit() {
   const wasmStatusEl = $("#ledger-wasm-status");
 
   try {
-    await loadCapibaWasm("/wasm/capiba_wasm.wasm");
+    await loadCapibaWasm("./wasm/capiba_wasm.wasm");
     const handshake = await verifyWasmAbiHandshake();
     const res = await apiRequest("/api/ledger/verify");
 
@@ -480,7 +480,7 @@ export async function handleGenerateDossier(signalId) {
   box.innerHTML = `<p class="empty-state">Gerando dossiê verificável no ledger…</p>`;
 
   try {
-    await loadCapibaWasm("/wasm/capiba_wasm.wasm");
+    await loadCapibaWasm("./wasm/capiba_wasm.wasm");
     const handshake = await verifyWasmAbiHandshake();
     const d = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/dossier`, {
       method: "POST"

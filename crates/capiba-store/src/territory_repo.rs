@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use crate::algedonia_repo::{SignalSummaryOut, list_signals};
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{append_event, utc_now_iso};
-use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
+use crate::routing_repo::{
+    TERRITORY_ANCESTRY_SQL, TERRITORY_SUBTREE_SQL, get_territory_ancestry,
+};
 
 fn parse_json_obj(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -261,16 +263,13 @@ pub fn get_territory_dossier(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let descendants = get_territory_descendants(conn, territory_id)?;
-    let desc_ph = vec!["?"; descendants.len()].join(",");
-
     let fac_sql = format!(
-        "SELECT * FROM public_facilities WHERE territory_id IN ({desc_ph})
+        "SELECT * FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
          ORDER BY facility_type ASC, name ASC"
     );
     let mut fstmt = conn.prepare(&fac_sql)?;
     let facilities = fstmt
-        .query_map(params_from_iter(descendants.iter()), row_to_facility)?
+        .query_map([territory_id], row_to_facility)?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut facilities_by_type = BTreeMap::new();
@@ -278,13 +277,11 @@ pub fn get_territory_dossier(
         *facilities_by_type.entry(f.facility_type.clone()).or_insert(0) += 1;
     }
 
-    let ancestry = get_territory_ancestry(conn, territory_id)?;
-    let anc_ph = vec!["?"; ancestry.len()].join(",");
     let auth_sql = format!(
         "SELECT DISTINCT u.*
          FROM authority_units u
          JOIN authority_territories at ON at.authority_unit_id = u.id
-         WHERE at.territory_id IN ({anc_ph}) AND u.active = 1
+         WHERE at.territory_id IN ({TERRITORY_ANCESTRY_SQL}) AND u.active = 1
          ORDER BY CASE u.scope_level
              WHEN 'sub_municipal' THEN 1
              WHEN 'municipal' THEN 2
@@ -294,16 +291,16 @@ pub fn get_territory_dossier(
     );
     let mut astmt = conn.prepare(&auth_sql)?;
     let authorities = astmt
-        .query_map(params_from_iter(ancestry.iter()), row_to_authority)?
+        .query_map([territory_id], row_to_authority)?
         .collect::<Result<Vec<_>, _>>()?;
 
     let org_sql = format!(
-        "SELECT * FROM community_orgs WHERE territory_id IN ({desc_ph})
+        "SELECT * FROM community_orgs WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
          ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC"
     );
     let mut ostmt = conn.prepare(&org_sql)?;
     let community_orgs = ostmt
-        .query_map(params_from_iter(descendants.iter()), row_to_org)?
+        .query_map([territory_id], row_to_org)?
         .collect::<Result<Vec<_>, _>>()?;
 
     let signals: Vec<SignalSummaryOut> = list_signals(conn, Some(territory_id), None, None, None, 50)?
@@ -333,13 +330,8 @@ pub fn list_facilities(
     let mut bind: Vec<String> = Vec::new();
 
     if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
-        let desc = get_territory_descendants(conn, tid)?;
-        if desc.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ph = vec!["?"; desc.len()].join(",");
-        clauses.push(format!("territory_id IN ({ph})"));
-        bind.extend(desc);
+        clauses.push(format!("territory_id IN ({TERRITORY_SUBTREE_SQL})"));
+        bind.push(String::from(tid));
     }
     if let Some(ft) = facility_type.filter(|s| !s.trim().is_empty()) {
         clauses.push(String::from("facility_type = ?"));
@@ -418,13 +410,8 @@ pub fn list_community_orgs(
     let mut bind: Vec<String> = Vec::new();
 
     if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
-        let desc = get_territory_descendants(conn, tid)?;
-        if desc.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ph = vec!["?"; desc.len()].join(",");
-        clauses.push(format!("territory_id IN ({ph})"));
-        bind.extend(desc);
+        clauses.push(format!("territory_id IN ({TERRITORY_SUBTREE_SQL})"));
+        bind.push(String::from(tid));
     }
     if verified_only {
         clauses.push(String::from("verification_status = 'verified'"));
@@ -683,13 +670,8 @@ pub fn list_territories_in_subtree(
     root_territory_id: &str,
     level: Option<&str>,
 ) -> StoreResult<Vec<TerritoryOut>> {
-    let desc = get_territory_descendants(conn, root_territory_id)?;
-    if desc.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ph = vec!["?"; desc.len()].join(",");
-    let mut bind: Vec<String> = desc;
-    let mut sql = format!("SELECT * FROM territories WHERE id IN ({ph})");
+    let mut bind: Vec<String> = vec![String::from(root_territory_id)];
+    let mut sql = format!("SELECT * FROM territories WHERE id IN ({TERRITORY_SUBTREE_SQL})");
     if let Some(lvl) = level.filter(|s| !s.trim().is_empty()) {
         sql.push_str(" AND level = ?");
         bind.push(String::from(lvl));
@@ -890,6 +872,23 @@ pub fn upsert_data_provenance(
     detail: &str,
     checked_at: &str,
 ) -> StoreResult<()> {
+    let prev: Option<crate::notifications_repo::PreviousProvenanceSnapshot> = conn
+        .query_row(
+            "SELECT status, records_count, reference_year, payload_sha256
+             FROM territory_data_provenance
+             WHERE territory_id = ?1 AND source_code = ?2",
+            rusqlite::params![territory_id, source_code],
+            |r| {
+                Ok(crate::notifications_repo::PreviousProvenanceSnapshot {
+                    status: r.get(0)?,
+                    records_count: r.get(1)?,
+                    reference_year: r.get(2)?,
+                    payload_sha256: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+
     conn.execute(
         "INSERT INTO territory_data_provenance (
             territory_id, axis_code, source_code, source_label, status,
@@ -919,6 +918,21 @@ pub fn upsert_data_provenance(
             checked_at
         ],
     )?;
+
+    let _ = crate::notifications_repo::record_provenance_update_notification(
+        conn,
+        prev.as_ref(),
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        status,
+        reference_year,
+        records_count,
+        payload_sha256,
+        detail,
+        checked_at,
+    );
     Ok(())
 }
 

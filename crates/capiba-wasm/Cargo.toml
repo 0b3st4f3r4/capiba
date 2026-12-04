@@ -6,11 +6,12 @@ license = "MIT OR Apache-2.0"
 description = "Self-contained #![no_std] WASM ABI for Capiba: Stochology kernel, SHA-256, and Merkle root verification with zero external dependencies."
 publish = false
 
-[workspace]
-
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 capiba-stoch = { path = "../capiba-stoch" }
 capiba-core = { path = "../capiba-core" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

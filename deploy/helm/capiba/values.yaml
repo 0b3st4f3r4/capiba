@@ -22,6 +22,7 @@ global:
     existingSecret: ""
     # Em produção, gere valores com `openssl rand -hex 32`
     salt: "change-me-in-production-replace-with-64-hex-chars-salt"
+    identityPepper: "change-me-in-production-replace-with-64-hex-chars-pepper"
     signingSeed: "change-me-in-production-replace-with-64-hex-chars-seed"
     litestreamReplicaUrl: ""
     litestreamAccessKeyId: ""
@@ -37,6 +38,7 @@ global:
     rustLog: "info"
     hstsEnabled: "true"
     trustProxy: "true"
+    allowInsecureDevSecrets: "false"
     rateLimitWritePerMin: "60"
     rateLimitReadPerMin: "600"
     etlCronHours: "0"

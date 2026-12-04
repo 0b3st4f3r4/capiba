@@ -41,6 +41,26 @@ pub fn initial_target_status(
     }
 }
 
+pub const TERRITORY_SUBTREE_SQL: &str = "WITH RECURSIVE territory_subtree(id) AS (
+    SELECT id FROM territories WHERE id = ?
+    UNION ALL
+    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+) SELECT id FROM territory_subtree";
+
+pub const TERRITORY_ANCESTRY_SQL: &str = "WITH RECURSIVE territory_ancestry(id, parent_id) AS (
+    SELECT id, parent_id FROM territories WHERE id = ?
+    UNION ALL
+    SELECT t.id, t.parent_id FROM territories t JOIN territory_ancestry a ON t.id = a.parent_id
+) SELECT id FROM territory_ancestry";
+
+pub const JSON_ARRAY_SUBQUERY_SQL: &str = "SELECT value FROM json_each(?)";
+
+/// Serializa uma lista de IDs como array JSON para uso com `JSON_ARRAY_SUBQUERY_SQL` (`json_each(?)`),
+/// evitando estourar `SQLITE_MAX_VARIABLE_NUMBER` em cláusulas `IN (...)`.
+pub fn encode_sql_id_list(ids: &[String]) -> StoreResult<String> {
+    Ok(serde_json::to_string(ids)?)
+}
+
 pub fn get_territory_ancestry(conn: &Connection, territory_id: &str) -> StoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "WITH RECURSIVE ancestry(id, parent_id, depth) AS (

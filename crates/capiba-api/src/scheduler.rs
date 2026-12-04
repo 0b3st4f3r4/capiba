@@ -188,16 +188,18 @@ pub fn spawn_background_jobs(
             loop {
                 ticker.tick().await;
                 let db_clone = db.clone();
-                match tokio::task::spawn_blocking(move || -> StoreResult<usize> {
+                match tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
                     let conn = open_connection(&db_clone)?;
                     let alerts = evaluate_qsa_risk_alerts(&conn, None)?;
-                    Ok(alerts.len())
+                    let notifs = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None)?;
+                    Ok((alerts.len(), notifs))
                 })
                 .await
                 {
-                    Ok(Ok(alerts_cnt)) => {
+                    Ok(Ok((alerts_cnt, notifs_cnt))) => {
                         tracing::info!(
                             qsa_alerts = alerts_cnt,
+                            algedonic_notifications_added = notifs_cnt,
                             "Ciclo agendado de reavaliação QSA/WAL concluído"
                         );
                     }

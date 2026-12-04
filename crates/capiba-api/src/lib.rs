@@ -4,8 +4,11 @@
 //! (`ed25519+ml-dsa-65`), hardening HTTP, agendador interno, artefatos GeoJSON estáticos e PWA.
 
 pub mod dto;
+pub mod email;
 pub mod error;
+pub mod govbr;
 pub mod harness;
+pub mod llm;
 pub mod routes;
 pub mod scheduler;
 pub mod security;
@@ -20,7 +23,8 @@ pub use crate::error::{ApiError, ApiResult};
 pub use crate::state::AppState;
 
 use crate::routes::{
-    auth, capital, federation, health, ledger, reputation, search, signals, territories, vault,
+    auth, capital, federation, health, ledger, notifications, reputation, search, signals,
+    territories, vault,
 };
 use crate::security::{
     RateLimiter, SecurityConfig, build_cors_layer, rate_limit_middleware,
@@ -48,6 +52,12 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         // Autenticação cidadã soberana (CPF + Argon2id + Inclusão Habitacional + Estadias + Gov.br)
         .route("/api/auth/register", post(auth::auth_register_handler))
         .route("/api/auth/login", post(auth::auth_login_handler))
+        .route("/api/auth/2fa/verify", post(auth::auth_verify_2fa_handler))
+        .route("/api/auth/2fa/resend", post(auth::auth_resend_2fa_handler))
+        .route(
+            "/api/auth/email/send-verification",
+            post(auth::auth_send_email_verification_handler),
+        )
         .route(
             "/api/auth/me",
             get(auth::auth_me_handler)
@@ -66,6 +76,13 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         )
         .route("/api/auth/govbr/status", get(auth::auth_govbr_status_handler))
         .route("/api/auth/govbr/config", get(auth::auth_govbr_config_handler))
+        .route("/api/auth/govbr/start", get(auth::auth_govbr_start_handler))
+        .route("/api/auth/govbr/callback", get(auth::auth_govbr_callback_handler))
+        .route("/api/auth/govbr/pending", get(auth::auth_govbr_pending_handler))
+        .route(
+            "/api/auth/govbr/complete-registration",
+            post(auth::auth_govbr_complete_registration_handler),
+        )
         // Localização em memória (zero gravação de GPS)
         .route("/api/location/resolve", post(auth::resolve_location_handler))
         .route("/api/location/auto-city", post(auth::auto_city_location_handler))
@@ -210,6 +227,11 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         // Cofre Temporal Anti-Retaliação (Zero PII, Zero Login)
         .route("/api/vault/seal", post(vault::seal_vault_handler))
         .route("/api/vault/verify/{seal_id}", get(vault::verify_vault_handler))
+        // Notificações Algedônicas Permanentes (geradas por atualizações reais dos dados)
+        .route(
+            "/api/notifications/algedonic",
+            get(notifications::list_algedonic_notifications_handler),
+        )
         .with_state(state)
         .layer(build_cors_layer(&security_cfg));
 

@@ -1,0 +1,36 @@
+# Configuração Litestream v0.3 — Replicação contínua 100% nacional (Object Storage S3 no Brasil)
+#
+# Compatível com Magalu Cloud Object Storage (https://br-se1.magaluobjects.com / https://br-ne1.magaluobjects.com),
+# SaveInCloud Storin ou qualquer endpoint S3-compatível hospedado no Brasil.
+#
+# Replica simultaneamente o banco público territorial (capiba_brasil.db) e o banco isolado de identidade
+# (capiba_identity.db). Autenticação via LITESTREAM_ACCESS_KEY_ID e LITESTREAM_SECRET_ACCESS_KEY.
+
+dbs:
+  - path: ${CAPIBA_DB_PATH}
+    replicas:
+      - type: s3
+        bucket: ${CAPIBA_LITESTREAM_S3_BUCKET}
+        path: ${CAPIBA_LITESTREAM_S3_PREFIX}/capiba_brasil.db
+        endpoint: ${CAPIBA_LITESTREAM_S3_ENDPOINT}
+        region: ${CAPIBA_LITESTREAM_S3_REGION}
+        force-path-style: true
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h
+        retention-check-interval: 1h
+        validation-interval: 12h
+
+  - path: ${CAPIBA_IDENTITY_DB_PATH}
+    replicas:
+      - type: s3
+        bucket: ${CAPIBA_LITESTREAM_S3_BUCKET}
+        path: ${CAPIBA_LITESTREAM_S3_PREFIX}/capiba_identity.db
+        endpoint: ${CAPIBA_LITESTREAM_S3_ENDPOINT}
+        region: ${CAPIBA_LITESTREAM_S3_REGION}
+        force-path-style: true
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h
+        retention-check-interval: 1h
+        validation-interval: 12h

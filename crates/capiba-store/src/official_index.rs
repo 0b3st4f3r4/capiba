@@ -7,12 +7,12 @@ use capiba_core::reputation::{
     MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput, OfficialOutcomeScore, SCALE,
     compute_official_outcome_index,
 };
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
-use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
+use crate::routing_repo::get_territory_ancestry;
 
 fn cents_to_brl(cents: i64) -> f64 {
     ((cents as f64) / 100.0 * 100.0).round() / 100.0
@@ -230,19 +230,18 @@ fn compute_epistemic_blind_spot(
     score: &OfficialOutcomeScore,
     prov: &ProvenanceCounts,
 ) -> StoreResult<Option<EpistemicBlindSpotOut>> {
-    let desc = get_territory_descendants(conn, territory_id)?;
-    let (signals_count, facilities_count): (i64, i64) = if desc.is_empty() {
-        (0, 0)
-    } else {
-        let ph = vec!["?"; desc.len()].join(",");
-        let sig_sql = format!("SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN ({ph})");
-        let sig_cnt: i64 =
-            conn.query_row(&sig_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
-        let fac_sql = format!("SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({ph})");
-        let fac_cnt: i64 =
-            conn.query_row(&fac_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
-        (sig_cnt, fac_cnt)
-    };
+    let (signals_count, facilities_count): (i64, i64) = conn.query_row(
+        "WITH RECURSIVE territory_subtree(id) AS (
+            SELECT id FROM territories WHERE id = ?1
+            UNION ALL
+            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+         )
+         SELECT
+            (SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN (SELECT id FROM territory_subtree)),
+            (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
+        [territory_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
 
     let mut pop_total_x10000: Option<i64> = None;
     for tid in indicator_chain {

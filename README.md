@@ -160,7 +160,7 @@ for f in web/app.js web/sw.js web/offline-queue.js web/js/*.js; do node --check 
 
 ## Governança, Modelo Econômico e Licença Híbrida
 
-O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Commons*), formalizado em [docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md](docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md):
+O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Commons*), formalizado em [docs/constituicao-e-modelo-de-negocio.md](docs/constituicao-e-modelo-de-negocio.md):
 
 - **4 Cláusulas Pétreas**: zero receita/patrocínio/governança B2G ou de contratadas/concessionárias auditáveis; zero extração ou monetização de dados ou atenção da população; zero paywall para funcionalidades de contrapoder popular; e direito garantido de *fork* pacífico (`ForkLocalLineage`) com custódia arquivística contínua (`L24`).
 - **Sustentabilidade & Separação de Poderes**: associação civil/instituto sem fins lucrativos + Fundo Patrimonial (Lei nº 13.800/2019), teto estatutário de `<= 5%` de receita por financiador, proibição de porta giratória, contabilidade 100% aberta no próprio `audit_ledger` e serviços **B2Counterpower** (nós federados/guardiões FROST/espelhos ETL, pacotes forenses reprodutíveis e formação em auditoria `S3*`). O mantenedor jurídico é separado da custódia criptográfica (`FROST t-of-n` rotativo) e do núcleo matemático puro selado.
@@ -172,7 +172,7 @@ O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Co
 
 ## Documentação
 
-- [Constituição e Modelo de Negócio (Comuns de Contrapoder Cívico)](docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md)
+- [Constituição e Modelo de Negócio (Comuns de Contrapoder Cívico)](docs/constituicao-e-modelo-de-negocio.md)
 - [Arquitetura do Sistema (Rust, Matriz 3D, Algedonia, Reputação 4D e PWA)](docs/arquitetura.md)
 - [Matriz Nacional de Dados Oficiais (6 Eixos & Zero Dado Sintético)](docs/matriz-dados-nacionais.md)
 - [Operação, Hardening e Deploy em Produção](docs/operacao-e-deploy.md)

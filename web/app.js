@@ -8,6 +8,8 @@ import { apiRequest } from "./js/api.js";
 import { restoreSavedColorMode, restoreSavedUfTheme, toggleColorMode } from "./js/uf-theme.js";
 import {
   bindAuthEvents,
+  handleGovBrCallbackParams,
+  loadGovBrConfig,
   openAuthDrawer,
   renderSignalAuthBar,
   restoreAuthSession,
@@ -42,7 +44,12 @@ import {
   loadSilentHighValueAuditQueue,
   switchCapitalSubtab
 } from "./js/capital.js";
-import { bindOmniboxEvents, refreshOmniboxLabels } from "./js/omnibox.js";
+import { bindOmniboxEvents, closeLocalInstallModal, refreshOmniboxLabels } from "./js/omnibox.js";
+import {
+  bindAlgedonicNotificationsEvents,
+  refreshAlgedonicNotifications,
+  setAlgedonicDockOpen
+} from "./js/notifications.js";
 import {
   bindCurationEvents,
   loadOfficialChannelFormOptions,
@@ -111,8 +118,10 @@ registerNav({
   loadSignalsList,
   loadSignalDetail,
   loadOfficialChannelFormOptions,
+  refreshAlgedonicNotifications,
   openA11yDock: () => {
     setServiceDockOpen(false);
+    setAlgedonicDockOpen(false);
     setA11yDockOpen(true);
   }
 });
@@ -123,6 +132,7 @@ function setServiceDockOpen(open) {
   if (!menu || !toggle) return;
   if (open) {
     setA11yDockOpen(false);
+    setAlgedonicDockOpen(false);
   }
   menu.hidden = !open;
   toggle.setAttribute("aria-expanded", open ? "true" : "false");
@@ -230,6 +240,13 @@ function bindGlobalNavigation() {
     }
   });
 
+  const localInstallModal = $("#local-install-modal");
+  localInstallModal?.addEventListener("click", (ev) => {
+    if (ev.target === localInstallModal) {
+      closeLocalInstallModal();
+    }
+  });
+
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       const dockMenu = $("#service-dock-menu");
@@ -241,10 +258,14 @@ function bindGlobalNavigation() {
       const city = $("#city-drawer");
       const auth = $("#auth-drawer");
       const onboarding = $("#onboarding-modal");
+      const localInstall = $("#local-install-modal");
       if (city) city.hidden = true;
       if (auth) auth.hidden = true;
       if (onboarding && !onboarding.hidden) {
         $("#btn-close-onboarding")?.click();
+      }
+      if (localInstall && !localInstall.hidden) {
+        closeLocalInstallModal();
       }
     }
   });
@@ -262,7 +283,18 @@ async function init() {
   restoreAccessibilityPrefs();
   beginAppLoading("Carregando dados territoriais…");
   bindGlobalNavigation();
-  bindAccessibilityEvents({ onOpen: () => setServiceDockOpen(false) });
+  bindAccessibilityEvents({
+    onOpen: () => {
+      setServiceDockOpen(false);
+      setAlgedonicDockOpen(false);
+    }
+  });
+  bindAlgedonicNotificationsEvents({
+    onOpen: () => {
+      setServiceDockOpen(false);
+      setA11yDockOpen(false);
+    }
+  });
   bindOmniboxEvents();
   bindAuthEvents();
   bindTerritoryEvents();
@@ -274,7 +306,7 @@ async function init() {
   bindMapBrEvents();
   updateHousingFieldsVisibility();
   updateEditHousingFieldsVisibility();
-  loadCapibaWasm("/wasm/capiba_wasm.wasm")
+  loadCapibaWasm("./wasm/capiba_wasm.wasm")
     .then(() => verifyWasmAbiHandshake())
     .catch(() => {});
 
@@ -288,7 +320,7 @@ async function init() {
       }
     });
     navigator.serviceWorker
-      .register("/sw.js", { updateViaCache: "none" })
+      .register("./sw.js", { updateViaCache: "none" })
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }
@@ -319,7 +351,9 @@ async function init() {
     populateDomainSelect();
     refreshLedgerAudit();
     refreshOfflineQueueBar();
+    refreshAlgedonicNotifications();
     loadStatesOverview();
+    loadGovBrConfig();
     await restoreAuthSession();
 
     const savedCityId = window.localStorage.getItem("capiba_active_municipality");
@@ -343,6 +377,7 @@ async function init() {
         const emptyOpt = `<option value="">Nenhum equipamento específico</option>`;
         if ($("#reg-ref-facility")) $("#reg-ref-facility").innerHTML = emptyOpt;
         if ($("#edit-ref-facility")) $("#edit-ref-facility").innerHTML = emptyOpt;
+        if ($("#govbr-complete-ref-facility")) $("#govbr-complete-ref-facility").innerHTML = emptyOpt;
       }
       populateTerritorySelects();
     }
@@ -353,6 +388,8 @@ async function init() {
   if (!onboardingChoice) {
     openOnboardingModal();
   }
+
+  handleGovBrCallbackParams();
 
   if (onboardingChoice === "gps" && !window.sessionStorage.getItem("capiba_manual_city")) {
     autoDetectHomeCityFromLocation({ silent: true });

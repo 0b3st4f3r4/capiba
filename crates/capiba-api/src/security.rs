@@ -37,8 +37,12 @@ pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe
 pub const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), payment=(), geolocation=(self)";
 pub const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 
-pub const DEFAULT_ALLOWED_ORIGINS: [&str; 2] =
-    ["http://127.0.0.1:8080", "http://localhost:8080"];
+pub const DEFAULT_ALLOWED_ORIGINS: [&str; 4] = [
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+    "https://capiba.org",
+    "https://www.capiba.org",
+];
 
 const WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 2048;
@@ -121,6 +125,8 @@ pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
             AUTHORIZATION,
             CONTENT_TYPE,
             HeaderName::from_static("x-deepseek-api-key"),
+            HeaderName::from_static("x-llm-api-key"),
+            HeaderName::from_static("x-llm-provider"),
             HeaderName::from_static("x-llm-base-url"),
             HeaderName::from_static("x-llm-model"),
             HeaderName::from_static("x-capiba-pubkey"),

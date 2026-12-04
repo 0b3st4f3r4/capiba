@@ -190,7 +190,6 @@ fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<
     let mut affected_facilities = 0_i64;
 
     if !facilities.is_empty() {
-        let f_ph = vec!["?"; facilities.len()].join(",");
         let c_ph = vec!["?"; CORROBORATED_TIERS.len()].join(",");
         let sql = format!(
             "SELECT
@@ -198,18 +197,16 @@ fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<
                 COALESCE(SUM(CASE WHEN trust_tier IN ({c_ph}) THEN 1 ELSE 0 END), 0) AS corr_cnt,
                 COUNT(DISTINCT CASE WHEN trust_tier IN ({c_ph}) THEN facility_id END) AS aff_fac_cnt
              FROM algedonic_signals
-             WHERE facility_id IN ({f_ph})"
+             WHERE facility_id IN (SELECT facility_id FROM contract_facilities WHERE contract_id = ?)"
         );
-        let mut bind: Vec<String> = Vec::with_capacity(CORROBORATED_TIERS.len() * 2 + facilities.len());
+        let mut bind: Vec<String> = Vec::with_capacity(CORROBORATED_TIERS.len() * 2 + 1);
         for &t in CORROBORATED_TIERS {
             bind.push(String::from(t));
         }
         for &t in CORROBORATED_TIERS {
             bind.push(String::from(t));
         }
-        for f in &facilities {
-            bind.push(f.id.clone());
-        }
+        bind.push(raw.id.clone());
         let stats: (i64, i64, i64) =
             conn.query_row(&sql, params_from_iter(bind.iter()), |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -763,6 +760,46 @@ fn seal_s3star_field_audit_tx(
         &payload,
         Some(now_str),
     )?;
+
+    let (notif_category, notif_polarity, notif_sev, notif_title) = match finding_status {
+        "irregularity_found" => (
+            "capital_divergence",
+            "pain",
+            4,
+            format!("Vistoria S3*: irregularidade constatada · {entity_id}"),
+        ),
+        "access_denied" => (
+            "capital_divergence",
+            "pain",
+            4,
+            format!("Vistoria S3*: acesso negado em campo · {entity_id}"),
+        ),
+        _ => (
+            "data_update",
+            "pleasure",
+            2,
+            format!("Vistoria S3*: regularidade confirmada · {entity_id}"),
+        ),
+    };
+    let notif_seed = format!("s3audit|{audit_id}|{finding_status}");
+    let _ = crate::notifications_repo::record_algedonic_notification(
+        tx,
+        &crate::notifications_repo::NewAlgedonicNotification {
+            dedup_seed: &notif_seed,
+            territory_id: Some(territory_id),
+            category: notif_category,
+            polarity: notif_polarity,
+            severity: notif_sev,
+            title: &notif_title,
+            summary: clean_summary,
+            source_code: Some("s3star_field_audit"),
+            entity_type: Some(if contract_id.is_some() { "contract" } else { "facility" }),
+            entity_id: Some(entity_id),
+            payload_sha256: evidence_hash.or(Some(summary_sha)),
+            metadata_json: "{}",
+            created_at: now_str,
+        },
+    );
 
     if finding_status == "irregularity_found" {
         if let Some(cid) = contract_id {

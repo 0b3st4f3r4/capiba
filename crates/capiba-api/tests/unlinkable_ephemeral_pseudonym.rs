@@ -82,7 +82,7 @@ async fn dual_db_zero_pii_in_public_db_unlinkable_pass_and_nonce_replay_blocked(
                 |r| r.get(0),
             )
             .expect("id count");
-        assert_eq!(id_tbls, 4);
+        assert_eq!(id_tbls, 5);
     }
 
     #[cfg(unix)]

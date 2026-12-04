@@ -128,7 +128,41 @@ pub fn open_identity_connection(path: &Path) -> StoreResult<Connection> {
 
 pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
+    ensure_identity_idempotent_columns(conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
+fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
+    let cols = table_column_names(conn, "citizen_accounts")?;
+    let additions: &[(&str, &str)] = &[
+        ("email", "ALTER TABLE citizen_accounts ADD COLUMN email TEXT"),
+        ("email_hash", "ALTER TABLE citizen_accounts ADD COLUMN email_hash TEXT"),
+        ("email_masked", "ALTER TABLE citizen_accounts ADD COLUMN email_masked TEXT"),
+        (
+            "email_verified",
+            "ALTER TABLE citizen_accounts ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0 CHECK (email_verified IN (0, 1))",
+        ),
+        (
+            "two_factor_email_enabled",
+            "ALTER TABLE citizen_accounts ADD COLUMN two_factor_email_enabled INTEGER NOT NULL DEFAULT 0 CHECK (two_factor_email_enabled IN (0, 1))",
+        ),
+        ("govbr_sub", "ALTER TABLE citizen_accounts ADD COLUMN govbr_sub TEXT"),
+        ("govbr_level", "ALTER TABLE citizen_accounts ADD COLUMN govbr_level TEXT"),
+        ("govbr_linked_at", "ALTER TABLE citizen_accounts ADD COLUMN govbr_linked_at TEXT"),
+    ];
+    for &(col_name, ddl) in additions {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(ddl, [])?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_citizen_accounts_email_hash
+            ON citizen_accounts(email_hash) WHERE email_hash IS NOT NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_citizen_accounts_govbr_sub
+            ON citizen_accounts(govbr_sub) WHERE govbr_sub IS NOT NULL;",
+    )?;
     Ok(())
 }
 

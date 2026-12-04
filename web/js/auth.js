@@ -2,9 +2,15 @@
 
 import { $, nav, showToast, state } from "./state.js";
 import { escapeHtml, formatDateTime } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, resolveApiUrl } from "./api.js";
 import { clearCachedEligibilityPasses } from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
+
+let pendingTwoFactor = null;
+let pendingTwoFactorReturnMode = "login";
+let pendingProfileVerifyChallengeId = "";
+let pendingGovBrToken = "";
+let govBrConfigCache = null;
 
 export function setAuthSession(citizen) {
   state.citizen = citizen || null;
@@ -75,6 +81,15 @@ export function renderAuthDrawerState() {
       ? `Atualizações cadastrais sem limite`
       : `${quota.used_in_window}/${quota.max_updates} atualizações usadas (${quota.window_days}d)`
     : "";
+  const emailBadge = c.email_masked
+    ? `<span class="badge ${c.email_verified ? "badge-primary" : "badge-gold"}">${escapeHtml(c.email_masked)}${c.email_verified ? " ✓" : " (pendente)"}</span>`
+    : `<span class="badge badge-muted">Sem e-mail</span>`;
+  const twoFaBadge = c.two_factor_email_enabled
+    ? `<span class="badge badge-primary">2FA E-mail ativo</span>`
+    : "";
+  const govBrBadge = c.govbr_linked
+    ? `<span class="badge badge-primary">gov.br${c.govbr_level ? ` (${escapeHtml(c.govbr_level)})` : ""}</span>`
+    : "";
   const summaryEl = $("#auth-profile-summary");
   if (summaryEl) {
     summaryEl.innerHTML = `
@@ -83,6 +98,9 @@ export function renderAuthDrawerState() {
           <strong>${escapeHtml(c.display_name)}</strong>
           <div class="chip-list" style="margin:0;">
             <span class="badge badge-primary">CPF ${escapeHtml(c.cpf_masked)}</span>
+            ${emailBadge}
+            ${twoFaBadge}
+            ${govBrBadge}
             ${quotaPill ? `<span class="badge ${quota && !quota.allowed_now ? "badge-gold" : "badge-muted"}">${escapeHtml(quotaPill)}</span>` : ""}
           </div>
         </div>
@@ -129,11 +147,26 @@ export function renderAuthDrawerState() {
 export function toggleAuthFormMode(mode) {
   const loginForm = $("#login-form");
   const regForm = $("#register-form");
+  const twoFaView = $("#auth-2fa-view");
+  const govBrCompleteForm = $("#govbr-complete-form");
+  const modeChips = $("#auth-mode-chips");
+  const govBrBox = $("#govbr-auth-box");
+  const divider = $("#auth-mode-divider");
   const btnLogin = $("#btn-mode-login");
   const btnReg = $("#btn-mode-register");
+
+  const isTwoFa = mode === "2fa";
+  const isGovBrComplete = mode === "govbr_complete";
   const isReg = mode === "register";
-  if (loginForm) loginForm.hidden = isReg;
-  if (regForm) regForm.hidden = !isReg;
+
+  if (modeChips) modeChips.hidden = isTwoFa || isGovBrComplete;
+  if (govBrBox) govBrBox.hidden = isTwoFa || isGovBrComplete;
+  if (divider) divider.hidden = isTwoFa || isGovBrComplete;
+  if (loginForm) loginForm.hidden = isReg || isTwoFa || isGovBrComplete;
+  if (regForm) regForm.hidden = !isReg || isTwoFa || isGovBrComplete;
+  if (twoFaView) twoFaView.hidden = !isTwoFa;
+  if (govBrCompleteForm) govBrCompleteForm.hidden = !isGovBrComplete;
+
   btnLogin?.classList.toggle("active", !isReg);
   btnReg?.classList.toggle("active", isReg);
   if ($("#auth-error-box")) $("#auth-error-box").hidden = true;
@@ -155,6 +188,16 @@ export function updateEditHousingFieldsVisibility() {
   if ($("#edit-ref-facility-wrap")) $("#edit-ref-facility-wrap").hidden = isFixed;
 }
 
+export function updateGovBrCompleteHousingFieldsVisibility() {
+  const statusVal = $("#govbr-complete-housing")?.value || "fixed_residence";
+  const isFixed = statusVal === "fixed_residence";
+  if ($("#govbr-complete-cep-wrap")) $("#govbr-complete-cep-wrap").hidden = !isFixed;
+  if ($("#govbr-complete-street-wrap")) $("#govbr-complete-street-wrap").hidden = !isFixed;
+  if ($("#govbr-complete-ref-facility-wrap")) {
+    $("#govbr-complete-ref-facility-wrap").hidden = isFixed;
+  }
+}
+
 export function toggleLoggedInAuthTab(tab = "profile") {
   const isStays = tab === "stay" || tab === "stays";
   const profTab = $("#auth-tab-profile");
@@ -172,6 +215,21 @@ export function syncEditProfileForm() {
   if (!c) return;
 
   if ($("#edit-name")) $("#edit-name").value = c.display_name || "";
+  if ($("#edit-email")) $("#edit-email").value = c.email || "";
+  if ($("#edit-two-factor-email")) {
+    const chk = $("#edit-two-factor-email");
+    chk.checked = Boolean(c.two_factor_email_enabled);
+    chk.disabled = !c.email;
+  }
+  const verifyBox = $("#edit-email-verify-box");
+  if (verifyBox) {
+    verifyBox.hidden = !c.email || Boolean(c.email_verified);
+  }
+  if ($("#profile-email-otp-wrap")) $("#profile-email-otp-wrap").hidden = true;
+  if ($("#profile-email-otp-code")) $("#profile-email-otp-code").value = "";
+  if ($("#profile-email-otp-dev-hint")) $("#profile-email-otp-dev-hint").hidden = true;
+  pendingProfileVerifyChallengeId = "";
+
   if ($("#edit-housing")) $("#edit-housing").value = c.housing_status || "fixed_residence";
   if ($("#edit-cep")) $("#edit-cep").value = c.cep || "";
   if ($("#edit-street")) $("#edit-street").value = "";
@@ -240,12 +298,141 @@ export function openAuthDrawer(mode = "login", preselectStayTerritoryId = "") {
   if (!drawer) return;
   drawer.hidden = false;
   if (!state.citizen) {
-    toggleAuthFormMode(mode === "register" ? "register" : "login");
+    const resolvedMode =
+      mode === "register" || mode === "2fa" || mode === "govbr_complete" ? mode : "login";
+    toggleAuthFormMode(resolvedMode);
   } else {
     renderAuthDrawerState();
     toggleLoggedInAuthTab(mode === "stay" || mode === "stays" ? "stays" : "profile");
     if (preselectStayTerritoryId && $("#stay-territory")) {
       $("#stay-territory").value = preselectStayTerritoryId;
+    }
+  }
+}
+
+export async function loadGovBrConfig() {
+  try {
+    const cfg = await apiRequest("/api/auth/govbr/config");
+    govBrConfigCache = cfg;
+    const btn = $("#btn-govbr-login");
+    const note = $("#govbr-status-note");
+    if (btn) {
+      btn.disabled = !cfg.enabled;
+      btn.title = cfg.enabled
+        ? "Autenticar com Login Único gov.br (OIDC + PKCE)"
+        : "Configure CAPIBA_GOVBR_CLIENT_ID e CAPIBA_GOVBR_REDIRECT_URI no servidor";
+    }
+    if (note) {
+      note.textContent = cfg.enabled
+        ? "Integração gov.br ativa: entre com sua conta gov.br (OAuth2/OIDC + PKCE)."
+        : "Login gov.br aguardando credenciais institucionais no servidor; acesso via CPF/e-mail + 2FA sempre ativo.";
+    }
+    return cfg;
+  } catch {
+    return null;
+  }
+}
+
+async function finishCitizenSignIn(citizen, toastMessage) {
+  setAuthSession(citizen);
+  if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
+  showToast(toastMessage);
+  const homeTerrId = citizen.home_territory?.id || citizen.home_rpa?.id;
+  if (homeTerrId && $("#signal-territory")) {
+    $("#signal-territory").value = homeTerrId;
+    await nav.populateSignalFacilities(homeTerrId);
+    nav.loadSimilarSignals();
+  }
+}
+
+function enterTwoFactorChallengeView(res, returnMode = "login") {
+  pendingTwoFactor = res;
+  pendingTwoFactorReturnMode = returnMode;
+  const sub = $("#auth-2fa-subtitle");
+  const devHint = $("#auth-2fa-dev-hint");
+  const codeInput = $("#auth-2fa-code");
+  if (sub) {
+    sub.textContent =
+      res.message ||
+      `Enviamos um código de 6 dígitos para ${res.email_masked || "seu e-mail"}.`;
+  }
+  if (devHint) {
+    if (res.dev_otp_code) {
+      devHint.hidden = false;
+      devHint.textContent = `Modo desenvolvimento local (sem SMTP): código 2FA ${res.dev_otp_code}`;
+    } else {
+      devHint.hidden = true;
+      devHint.textContent = "";
+    }
+  }
+  if (codeInput) codeInput.value = "";
+  toggleAuthFormMode("2fa");
+  codeInput?.focus();
+}
+
+export async function handleGovBrCallbackParams() {
+  const params = new URLSearchParams(window.location.search);
+  const govbrPending = params.get("govbr_pending");
+  const govbrError = params.get("govbr_error");
+  const govbrLogin = params.get("govbr_login");
+  if (!govbrPending && !govbrError && !govbrLogin) return;
+
+  params.delete("govbr_pending");
+  params.delete("govbr_error");
+  params.delete("govbr_login");
+  const cleanSearch = params.toString();
+  const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${window.location.hash}`;
+  window.history.replaceState({}, "", cleanUrl);
+
+  if (govbrError) {
+    openAuthDrawer("login");
+    const errBox = $("#auth-error-box");
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">gov.br: ${escapeHtml(govbrError)}</p>`;
+    }
+    return;
+  }
+
+  if (govbrLogin === "ok") {
+    await restoreAuthSession();
+    if (state.citizen) {
+      showToast(`Bem-vindo(a) via gov.br, ${state.citizen.display_name}!`);
+    }
+    return;
+  }
+
+  if (govbrPending) {
+    try {
+      const preview = await apiRequest(
+        `/api/auth/govbr/pending?token=${encodeURIComponent(govbrPending)}`
+      );
+      pendingGovBrToken = govbrPending;
+      const summary = $("#govbr-complete-summary");
+      if (summary) {
+        summary.innerHTML = `
+          <strong>Conta gov.br validada (${escapeHtml(preview.cpf_masked || "")})</strong>
+          <div class="item-meta">
+            ${preview.govbr_level ? `Nível: <strong>${escapeHtml(preview.govbr_level)}</strong> · ` : ""}
+            Complete seu vínculo territorial para ativar sua conta cidadã.
+          </div>
+        `;
+      }
+      if ($("#govbr-complete-name")) {
+        $("#govbr-complete-name").value = preview.display_name || "";
+      }
+      if ($("#govbr-complete-email")) {
+        $("#govbr-complete-email").value = preview.email || "";
+      }
+      updateGovBrCompleteHousingFieldsVisibility();
+      openAuthDrawer("govbr_complete");
+    } catch (err) {
+      openAuthDrawer("login");
+      const errBox = $("#auth-error-box");
+      if (errBox) {
+        errBox.hidden = false;
+        errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+      }
     }
   }
 }
@@ -271,15 +458,12 @@ export async function handleLoginSubmit(ev) {
         password: $("#login-password").value
       }
     });
-    setAuthSession(res.citizen || res);
-    if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
-    showToast(`Bem-vindo(a), ${res.citizen.display_name}!`);
-    const homeTerrId = res.citizen.home_territory?.id || res.citizen.home_rpa?.id;
-    if (homeTerrId && $("#signal-territory")) {
-      $("#signal-territory").value = homeTerrId;
-      await nav.populateSignalFacilities(homeTerrId);
-      nav.loadSimilarSignals();
+    if (res.requires_two_factor) {
+      enterTwoFactorChallengeView(res, "login");
+      return;
     }
+    const citizen = res.citizen || res;
+    await finishCitizenSignIn(citizen, `Bem-vindo(a), ${citizen.display_name}!`);
   } catch (err) {
     if (errBox) {
       errBox.hidden = false;
@@ -295,6 +479,7 @@ export async function handleRegisterSubmit(ev) {
   const housing_status = $("#reg-housing").value;
   const territory_id = $("#reg-territory").value || null;
   const terrOpt = $("#reg-territory")?.selectedOptions?.[0];
+  const email = ($("#reg-email")?.value || "").trim() || null;
   try {
     const res = await apiRequest("/api/auth/register", {
       method: "POST",
@@ -302,6 +487,7 @@ export async function handleRegisterSubmit(ev) {
         cpf: $("#reg-cpf").value.trim(),
         password: $("#reg-password").value,
         display_name: $("#reg-name").value.trim(),
+        email,
         housing_status,
         cep: housing_status === "fixed_residence" ? $("#reg-cep").value.trim() : null,
         address_street: housing_status === "fixed_residence" ? $("#reg-street").value.trim() : null,
@@ -311,15 +497,168 @@ export async function handleRegisterSubmit(ev) {
           housing_status !== "fixed_residence" ? $("#reg-ref-facility")?.value || null : null
       }
     });
-    setAuthSession(res.citizen || res);
-    if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
-    showToast(`Conta criada! Região habilitada: ${res.citizen.home_rpa?.name || res.citizen.home_territory?.name}`);
-    const homeTerrId = res.citizen.home_territory?.id || res.citizen.home_rpa?.id;
-    if (homeTerrId && $("#signal-territory")) {
-      $("#signal-territory").value = homeTerrId;
-      await nav.populateSignalFacilities(homeTerrId);
-      nav.loadSimilarSignals();
+    if (res.requires_two_factor) {
+      enterTwoFactorChallengeView(res, "register");
+      return;
     }
+    const citizen = res.citizen || res;
+    await finishCitizenSignIn(
+      citizen,
+      `Conta criada! Região habilitada: ${citizen.home_rpa?.name || citizen.home_territory?.name}`
+    );
+  } catch (err) {
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+export async function handleVerifyTwoFactorSubmit(ev) {
+  ev.preventDefault();
+  const errBox = $("#auth-error-box");
+  if (errBox) errBox.hidden = true;
+  if (!pendingTwoFactor?.challenge_id) return;
+
+  try {
+    const res = await apiRequest("/api/auth/2fa/verify", {
+      method: "POST",
+      body: {
+        challenge_id: pendingTwoFactor.challenge_id,
+        code: ($("#auth-2fa-code")?.value || "").trim()
+      }
+    });
+    pendingTwoFactor = null;
+    const citizen = res.citizen || res;
+    await finishCitizenSignIn(
+      citizen,
+      `Verificação em 2 fatores concluída! Bem-vindo(a), ${citizen.display_name}.`
+    );
+  } catch (err) {
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+export async function handleResendTwoFactor() {
+  const errBox = $("#auth-error-box");
+  if (errBox) errBox.hidden = true;
+  if (!pendingTwoFactor?.challenge_id) return;
+
+  try {
+    const res = await apiRequest("/api/auth/2fa/resend", {
+      method: "POST",
+      body: { challenge_id: pendingTwoFactor.challenge_id }
+    });
+    enterTwoFactorChallengeView(res, pendingTwoFactorReturnMode);
+    showToast(`Novo código enviado para ${res.email_masked || "seu e-mail"}.`);
+  } catch (err) {
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+export function handleStartGovBrLogin() {
+  if (!govBrConfigCache?.enabled) {
+    showToast("Login Único gov.br ainda não configurado no servidor.");
+    return;
+  }
+  const returnTo = `${window.location.pathname}${window.location.search}`;
+  const startUrl = resolveApiUrl(
+    `/api/auth/govbr/start?return_to=${encodeURIComponent(returnTo)}`
+  );
+  window.location.assign(startUrl);
+}
+
+export async function handleCompleteGovBrRegistrationSubmit(ev) {
+  ev.preventDefault();
+  const errBox = $("#auth-error-box");
+  if (errBox) errBox.hidden = true;
+  if (!pendingGovBrToken) return;
+
+  const housing_status = $("#govbr-complete-housing")?.value || "fixed_residence";
+  const territory_id = $("#govbr-complete-territory")?.value || null;
+  const terrOpt = $("#govbr-complete-territory")?.selectedOptions?.[0];
+
+  try {
+    const res = await apiRequest("/api/auth/govbr/complete-registration", {
+      method: "POST",
+      body: {
+        pending_token: pendingGovBrToken,
+        display_name: ($("#govbr-complete-name")?.value || "").trim() || null,
+        email: ($("#govbr-complete-email")?.value || "").trim() || null,
+        housing_status,
+        cep: housing_status === "fixed_residence" ? $("#govbr-complete-cep").value.trim() : null,
+        address_street:
+          housing_status === "fixed_residence" ? $("#govbr-complete-street").value.trim() : null,
+        address_neighborhood: terrOpt ? terrOpt.textContent.trim() : "",
+        territory_id,
+        reference_facility_id:
+          housing_status !== "fixed_residence"
+            ? $("#govbr-complete-ref-facility")?.value || null
+            : null
+      }
+    });
+    pendingGovBrToken = "";
+    const citizen = res.citizen || res;
+    await finishCitizenSignIn(
+      citizen,
+      `Conta gov.br vinculada! Região habilitada: ${citizen.home_rpa?.name || citizen.home_territory?.name}`
+    );
+  } catch (err) {
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+export async function handleSendEmailVerification() {
+  const errBox = $("#auth-profile-error-box");
+  if (errBox) errBox.hidden = true;
+  try {
+    const res = await apiRequest("/api/auth/email/send-verification", { method: "POST" });
+    pendingProfileVerifyChallengeId = res.challenge_id || "";
+    const wrap = $("#profile-email-otp-wrap");
+    const devHint = $("#profile-email-otp-dev-hint");
+    if (wrap) wrap.hidden = false;
+    if (devHint) {
+      if (res.dev_otp_code) {
+        devHint.hidden = false;
+        devHint.textContent = `Modo dev local: código ${res.dev_otp_code}`;
+      } else {
+        devHint.hidden = true;
+        devHint.textContent = "";
+      }
+    }
+    showToast(`Código enviado para ${res.email_masked || "seu e-mail"}.`);
+  } catch (err) {
+    if (errBox) {
+      errBox.hidden = false;
+      errBox.innerHTML = `<p style="margin:0;">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+export async function handleConfirmProfileEmailOtp() {
+  const errBox = $("#auth-profile-error-box");
+  if (errBox) errBox.hidden = true;
+  if (!pendingProfileVerifyChallengeId) return;
+  try {
+    const res = await apiRequest("/api/auth/2fa/verify", {
+      method: "POST",
+      body: {
+        challenge_id: pendingProfileVerifyChallengeId,
+        code: ($("#profile-email-otp-code")?.value || "").trim()
+      }
+    });
+    pendingProfileVerifyChallengeId = "";
+    if (res.citizen) setAuthSession(res.citizen);
+    showToast("E-mail confirmado com sucesso!");
   } catch (err) {
     if (errBox) {
       errBox.hidden = false;
@@ -344,8 +683,15 @@ export async function handleUpdateProfileSubmit(ev) {
   const streetVal = ($("#edit-street")?.value || "").trim();
   const cepVal = ($("#edit-cep")?.value || "").trim();
 
+  const emailVal = ($("#edit-email")?.value || "").trim();
+  const twoFactorChk = $("#edit-two-factor-email");
+
   const body = {
     display_name: ($("#edit-name")?.value || "").trim(),
+    ...(emailVal ? { email: emailVal } : {}),
+    ...(twoFactorChk && !twoFactorChk.disabled
+      ? { two_factor_email_enabled: Boolean(twoFactorChk.checked) }
+      : {}),
     housing_status,
     cep: housing_status === "fixed_residence" ? cepVal || null : cepVal,
     address_street: housing_status === "fixed_residence" && streetVal ? streetVal : null,
@@ -442,6 +788,9 @@ export function bindAuthEvents() {
   $("#btn-gps-edit-profile")?.addEventListener("click", () =>
     nav.detectDeviceLocation("#edit-territory")
   );
+  $("#btn-gps-govbr-complete")?.addEventListener("click", () =>
+    nav.detectDeviceLocation("#govbr-complete-territory")
+  );
   $("#header-auth-btn")?.addEventListener("click", () => {
     const drawer = $("#auth-drawer");
     if (!drawer) return;
@@ -460,8 +809,34 @@ export function bindAuthEvents() {
   $("#btn-auth-tab-stays")?.addEventListener("click", () => toggleLoggedInAuthTab("stays"));
   $("#reg-housing")?.addEventListener("change", updateHousingFieldsVisibility);
   $("#edit-housing")?.addEventListener("change", updateEditHousingFieldsVisibility);
+  $("#govbr-complete-housing")?.addEventListener(
+    "change",
+    updateGovBrCompleteHousingFieldsVisibility
+  );
+  $("#edit-email")?.addEventListener("input", () => {
+    const chk = $("#edit-two-factor-email");
+    if (chk) {
+      const hasVal = Boolean(($("#edit-email")?.value || "").trim());
+      chk.disabled = !hasVal;
+      if (!hasVal) chk.checked = false;
+    }
+  });
   $("#login-form")?.addEventListener("submit", handleLoginSubmit);
   $("#register-form")?.addEventListener("submit", handleRegisterSubmit);
+  $("#auth-2fa-form")?.addEventListener("submit", handleVerifyTwoFactorSubmit);
+  $("#btn-auth-2fa-resend")?.addEventListener("click", handleResendTwoFactor);
+  $("#btn-auth-2fa-back")?.addEventListener("click", () => {
+    pendingTwoFactor = null;
+    toggleAuthFormMode(pendingTwoFactorReturnMode === "register" ? "register" : "login");
+  });
+  $("#btn-govbr-login")?.addEventListener("click", handleStartGovBrLogin);
+  $("#govbr-complete-form")?.addEventListener("submit", handleCompleteGovBrRegistrationSubmit);
+  $("#btn-govbr-complete-cancel")?.addEventListener("click", () => {
+    pendingGovBrToken = "";
+    toggleAuthFormMode("login");
+  });
+  $("#btn-send-email-verify")?.addEventListener("click", handleSendEmailVerification);
+  $("#btn-confirm-email-verify")?.addEventListener("click", handleConfirmProfileEmailOtp);
   $("#update-profile-form")?.addEventListener("submit", handleUpdateProfileSubmit);
   $("#temp-stay-form")?.addEventListener("submit", handleCreateStaySubmit);
   $("#btn-logout")?.addEventListener("click", handleLogout);

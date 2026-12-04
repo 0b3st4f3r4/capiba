@@ -716,3 +716,48 @@ CREATE INDEX IF NOT EXISTS idx_vault_seals_pubkey
     ON temporal_vault_seals(sealing_pubkey_hex);
 CREATE INDEX IF NOT EXISTS idx_vault_seals_evidence
     ON temporal_vault_seals(evidence_sha256);
+
+-- 30. Notificações Algedônicas Permanentes (append-only a partir de atualizações reais dos dados)
+CREATE TABLE IF NOT EXISTS algedonic_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT NOT NULL UNIQUE,
+    territory_id TEXT REFERENCES territories(id) ON DELETE SET NULL,
+    category TEXT NOT NULL CHECK (
+        category IN (
+            'data_update',
+            'omission',
+            'capital_divergence',
+            'qsa_alert',
+            's3star_silence',
+            'equivocation',
+            'signal_lifecycle'
+        )
+    ),
+    polarity TEXT NOT NULL CHECK (polarity IN ('pain', 'pleasure', 'info')),
+    severity INTEGER NOT NULL CHECK (severity BETWEEN 1 AND 5),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    source_code TEXT,
+    entity_type TEXT,
+    entity_id TEXT,
+    payload_sha256 TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_algedonic_notif_territory
+    ON algedonic_notifications(territory_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_algedonic_notif_polarity
+    ON algedonic_notifications(polarity, severity DESC, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_algedonic_notifications_no_update
+BEFORE UPDATE ON algedonic_notifications
+BEGIN
+    SELECT RAISE(ABORT, 'algedonic_notifications is permanent: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_algedonic_notifications_no_delete
+BEFORE DELETE ON algedonic_notifications
+BEGIN
+    SELECT RAISE(ABORT, 'algedonic_notifications is permanent: DELETE is forbidden');
+END;

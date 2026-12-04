@@ -1,0 +1,13 @@
+bucket = "capiba-tofu-state-br"
+key    = "tofu/capiba-org-01/terraform.tfstate"
+region = "br-se1"
+
+endpoints = {
+  s3 = "https://br-se1.magaluobjects.com"
+}
+
+use_path_style              = true
+skip_s3_checksum            = true
+skip_region_validation      = true
+skip_credentials_validation = true
+skip_requesting_account_id  = true

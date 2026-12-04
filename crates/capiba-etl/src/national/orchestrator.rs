@@ -1920,6 +1920,7 @@ pub async fn run_national_brazil_etl(
     )?;
     tx.commit()?;
 
+    let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
     let ver = verify_chain(&conn)?;
     Ok(NationalEtlReport {
         db_path: db_path.display().to_string(),

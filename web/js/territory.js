@@ -966,6 +966,9 @@ export function populateTerritorySelects() {
   const editTerr = $("#edit-territory");
   if (editTerr) editTerr.innerHTML = buildOptions(false);
 
+  const govbrTerr = $("#govbr-complete-territory");
+  if (govbrTerr) govbrTerr.innerHTML = buildOptions(false);
+
   const stayTerr = $("#stay-territory");
   if (stayTerr) stayTerr.innerHTML = buildOptions(false);
 
@@ -1213,6 +1216,8 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
     if (refOptions) {
       const refFacSel = $("#reg-ref-facility");
       if (refFacSel) refFacSel.innerHTML = refOptions;
+      const govbrRefFacSel = $("#govbr-complete-ref-facility");
+      if (govbrRefFacSel) govbrRefFacSel.innerHTML = refOptions;
       const editRefFacSel = $("#edit-ref-facility");
       if (editRefFacSel) {
         editRefFacSel.innerHTML = refOptions;
@@ -1260,6 +1265,7 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
     nav.populateCompareCitySelects();
     nav.loadSignalsList();
     nav.loadOfficialChannelFormOptions();
+    nav.refreshAlgedonicNotifications();
   } finally {
     endAppLoading();
   }

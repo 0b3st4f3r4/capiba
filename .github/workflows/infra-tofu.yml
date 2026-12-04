@@ -1,0 +1,202 @@
+name: Infra Capiba — OpenTofu (Magalu Cloud)
+
+on:
+  pull_request:
+    paths:
+      - "deploy/tofu/**"
+      - "deploy/vps-br/**"
+      - "docker-compose.yml"
+      - ".github/workflows/infra-tofu.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Ação OpenTofu a executar"
+        type: choice
+        required: true
+        default: plan
+        options:
+          - validate
+          - plan
+          - apply
+          - replace-vm
+          - destroy
+      instance_name:
+        description: "Nome da instância (padrão capiba-org-*)"
+        type: string
+        required: true
+        default: capiba-org-01
+      region:
+        description: "Região Magalu Cloud"
+        type: choice
+        required: true
+        default: br-se1
+        options:
+          - br-se1
+          - br-ne1
+      machine_type:
+        description: "Flavor da VM Magalu Cloud"
+        type: string
+        required: true
+        default: BV2-2-40
+      bootstrap_etl_mode:
+        description: "Modo inicial do ETL no primeiro boot"
+        type: choice
+        required: true
+        default: brasil
+        options:
+          - brasil
+          - offline
+          - skip
+
+concurrency:
+  group: infra-tofu-${{ inputs.instance_name || github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOFU_DIR: deploy/tofu/magalu-cloud
+
+jobs:
+  validate:
+    name: OpenTofu Format & Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "1.9.0"
+
+      - name: Check OpenTofu formatting
+        run: tofu -chdir="$TOFU_DIR" fmt -check -recursive
+
+      - name: Initialize OpenTofu (backend disabled)
+        run: tofu -chdir="$TOFU_DIR" init -backend=false
+
+      - name: Validate OpenTofu configuration
+        run: tofu -chdir="$TOFU_DIR" validate
+
+  provision:
+    name: OpenTofu ${{ inputs.action }} (${{ inputs.instance_name }})
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.action != 'validate'
+    runs-on: ubuntu-latest
+    environment: production-br
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "1.9.0"
+
+      - name: Validate required DevOps secrets
+        env:
+          MGC_API_KEY: ${{ secrets.MGC_API_KEY }}
+          TOFU_STATE_BUCKET: ${{ secrets.TOFU_STATE_BUCKET }}
+          TOFU_STATE_ACCESS_KEY: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
+          TOFU_STATE_SECRET_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
+          CAPIBA_SALT: ${{ secrets.CAPIBA_SALT }}
+          CAPIBA_IDENTITY_PEPPER: ${{ secrets.CAPIBA_IDENTITY_PEPPER }}
+          CAPIBA_SIGNING_SEED: ${{ secrets.CAPIBA_SIGNING_SEED }}
+          MGC_SSH_KEY_NAME: ${{ vars.MGC_SSH_KEY_NAME }}
+          MGC_SSH_PUBLIC_KEY: ${{ secrets.MGC_SSH_PUBLIC_KEY }}
+        run: |
+          missing=0
+          for name in MGC_API_KEY TOFU_STATE_BUCKET TOFU_STATE_ACCESS_KEY TOFU_STATE_SECRET_KEY CAPIBA_SALT CAPIBA_IDENTITY_PEPPER CAPIBA_SIGNING_SEED; do
+            eval "val=\${$name:-}"
+            if [ -z "$val" ]; then
+              echo "Erro: secret obrigatório '$name' não configurado." >&2
+              missing=1
+            fi
+          done
+          if [ -z "${MGC_SSH_KEY_NAME:-}" ] && [ -z "${MGC_SSH_PUBLIC_KEY:-}" ]; then
+            echo "Erro: configure vars.MGC_SSH_KEY_NAME ou secrets.MGC_SSH_PUBLIC_KEY." >&2
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Initialize OpenTofu remote S3 backend (Magalu Cloud)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
+          TOFU_STATE_BUCKET: ${{ secrets.TOFU_STATE_BUCKET }}
+          TOFU_STATE_REGION: ${{ vars.TOFU_STATE_REGION || inputs.region }}
+        run: |
+          S3_ENDPOINT="https://${TOFU_STATE_REGION}.magaluobjects.com"
+          tofu -chdir="$TOFU_DIR" init -reconfigure \
+            -backend-config="bucket=${TOFU_STATE_BUCKET}" \
+            -backend-config="key=tofu/${{ inputs.instance_name }}/terraform.tfstate" \
+            -backend-config="region=${TOFU_STATE_REGION}" \
+            -backend-config="endpoints={s3=\"${S3_ENDPOINT}\"}" \
+            -backend-config="use_path_style=true" \
+            -backend-config="skip_s3_checksum=true" \
+            -backend-config="skip_region_validation=true" \
+            -backend-config="skip_credentials_validation=true" \
+            -backend-config="skip_requesting_account_id=true"
+
+      - name: Run OpenTofu ${{ inputs.action }}
+        id: tofu_exec
+        env:
+          MGC_API_KEY: ${{ secrets.MGC_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
+          TF_VAR_region: ${{ inputs.region }}
+          TF_VAR_instance_name: ${{ inputs.instance_name }}
+          TF_VAR_machine_type: ${{ inputs.machine_type }}
+          TF_VAR_bootstrap_etl_mode: ${{ inputs.bootstrap_etl_mode }}
+          TF_VAR_domain: ${{ vars.CAPIBA_DOMAIN || 'capiba.org' }}
+          TF_VAR_repo_branch: ${{ vars.CAPIBA_REPO_BRANCH || 'main' }}
+          TF_VAR_capiba_image: ${{ vars.CAPIBA_IMAGE || '' }}
+          TF_VAR_ssh_key_name: ${{ vars.MGC_SSH_KEY_NAME || '' }}
+          TF_VAR_ssh_public_key: ${{ secrets.MGC_SSH_PUBLIC_KEY || '' }}
+          TF_VAR_capiba_salt: ${{ secrets.CAPIBA_SALT }}
+          TF_VAR_capiba_identity_pepper: ${{ secrets.CAPIBA_IDENTITY_PEPPER }}
+          TF_VAR_capiba_signing_seed: ${{ secrets.CAPIBA_SIGNING_SEED }}
+          TF_VAR_capiba_email_from: ${{ vars.CAPIBA_EMAIL_FROM || 'Capiba <noreply@capiba.org>' }}
+          TF_VAR_capiba_smtp_host: ${{ vars.CAPIBA_SMTP_HOST || '' }}
+          TF_VAR_capiba_smtp_port: ${{ vars.CAPIBA_SMTP_PORT || '587' }}
+          TF_VAR_capiba_smtp_username: ${{ vars.CAPIBA_SMTP_USERNAME || '' }}
+          TF_VAR_capiba_smtp_password: ${{ secrets.CAPIBA_SMTP_PASSWORD || '' }}
+          TF_VAR_capiba_smtp_tls: ${{ vars.CAPIBA_SMTP_TLS || 'starttls' }}
+          TF_VAR_capiba_email_webhook_url: ${{ vars.CAPIBA_EMAIL_WEBHOOK_URL || '' }}
+          TF_VAR_capiba_email_webhook_token: ${{ secrets.CAPIBA_EMAIL_WEBHOOK_TOKEN || '' }}
+          TF_VAR_capiba_govbr_client_id: ${{ secrets.CAPIBA_GOVBR_CLIENT_ID || '' }}
+          TF_VAR_capiba_govbr_client_secret: ${{ secrets.CAPIBA_GOVBR_CLIENT_SECRET || '' }}
+          TF_VAR_capiba_govbr_redirect_uri: ${{ vars.CAPIBA_GOVBR_REDIRECT_URI || '' }}
+          TF_VAR_litestream_s3_bucket: ${{ vars.CAPIBA_LITESTREAM_S3_BUCKET || '' }}
+          TF_VAR_litestream_s3_endpoint: ${{ vars.CAPIBA_LITESTREAM_S3_ENDPOINT || '' }}
+          TF_VAR_litestream_s3_region: ${{ vars.CAPIBA_LITESTREAM_S3_REGION || 'br-se1' }}
+          TF_VAR_litestream_s3_prefix: ${{ vars.CAPIBA_LITESTREAM_S3_PREFIX || 'capiba' }}
+          TF_VAR_litestream_access_key_id: ${{ secrets.LITESTREAM_ACCESS_KEY_ID || '' }}
+          TF_VAR_litestream_secret_access_key: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY || '' }}
+          TF_VAR_dados_gov_api_key: ${{ secrets.DADOS_GOV_API_KEY || '' }}
+        run: |
+          case "${{ inputs.action }}" in
+            plan)
+              tofu -chdir="$TOFU_DIR" plan -input=false
+              ;;
+            apply)
+              tofu -chdir="$TOFU_DIR" apply -auto-approve -input=false
+              ;;
+            replace-vm)
+              tofu -chdir="$TOFU_DIR" apply -replace="mgc_virtual_machine_instances.capiba" -auto-approve -input=false
+              ;;
+            destroy)
+              tofu -chdir="$TOFU_DIR" destroy -auto-approve -input=false
+              ;;
+          esac
+
+          if [ "${{ inputs.action }}" = "apply" ] || [ "${{ inputs.action }}" = "replace-vm" ]; then
+            PUBLIC_IP="$(tofu -chdir="$TOFU_DIR" output -raw public_ipv4 2>/dev/null || true)"
+            DNS_HINT="$(tofu -chdir="$TOFU_DIR" output -raw dns_record_hint 2>/dev/null || true)"
+            {
+              echo "### Provisionamento OpenTofu (${{ inputs.instance_name }})"
+              echo "- **Região:** \`${{ inputs.region }}\`"
+              echo "- **Flavor:** \`${{ inputs.machine_type }}\`"
+              echo "- **IPv4 público:** \`${PUBLIC_IP:-pendente}\`"
+              echo "- **DNS:** ${DNS_HINT}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

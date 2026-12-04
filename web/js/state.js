@@ -218,7 +218,8 @@ export const nav = {
   refreshLedgerAudit: async () => {},
   loadSignalsList: async () => {},
   loadSignalDetail: async () => {},
-  loadOfficialChannelFormOptions: async () => {}
+  loadOfficialChannelFormOptions: async () => {},
+  refreshAlgedonicNotifications: async () => {}
 };
 
 export function registerNav(handlers) {

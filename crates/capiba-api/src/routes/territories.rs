@@ -195,6 +195,15 @@ pub async fn activate_municipality_handler(
         },
     )
     .await?;
+    let mun_id_for_notif = report.territory_id.clone();
+    let _ = run_db(&state, move |conn| {
+        capiba_store::notifications_repo::sync_notifications_from_data(
+            conn,
+            Some(&mun_id_for_notif),
+        )
+    })
+    .await;
+
     let code = if report.already_active {
         StatusCode::OK
     } else {

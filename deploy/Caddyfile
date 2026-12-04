@@ -1,0 +1,14 @@
+www.{$CAPIBA_DOMAIN:capiba.org} {
+	redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
+}
+
+{$CAPIBA_DOMAIN:capiba.org} {
+	encode zstd gzip
+
+	reverse_proxy capiba-api:8000 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}

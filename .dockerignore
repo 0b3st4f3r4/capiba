@@ -12,6 +12,7 @@ data/*.db-shm
 data/*.db-wal
 data/*.sqlite
 data/*.sqlite3
+data/*.redb
 data/merkle_anchors.jsonl
 data/raw/
 data/processed/
@@ -25,6 +26,10 @@ data/processed/
 docs/
 deploy/helm/
 deploy/k3s/
+deploy/tofu/
+deploy/vps-br/
+deploy/Caddyfile
+docker-compose.yml
 __pycache__/
 .venv/
 *.pyc

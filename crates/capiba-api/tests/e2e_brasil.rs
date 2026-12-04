@@ -737,6 +737,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         "/api/search/web",
         "/api/assistant/config",
         "/api/assistant/ask",
+        "/api/notifications/algedonic",
         "/dispatch-pack",
         "/official-channels",
     ] {
@@ -2091,5 +2092,447 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     assert_eq!(bad_res["harness"]["evidential_claims"][0]["verified"], false);
 
     server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use capiba_store::env_file::EnvSource;
+
+    let tmp = std::env::temp_dir().join(format!("capiba_api_multi_llm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let db_path = tmp.join("multi_llm.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    let mut state = AppState::new(
+        db_path.clone(),
+        static_dir.clone(),
+        web_dir.clone(),
+        String::from("multi-llm-salt"),
+        "multi-llm-pqc-seed",
+    )
+    .expect("state");
+
+    // 1. Detecção de servidor online vs local no /api/assistant/config e bloqueio 503 no backend
+    let app_default = create_router(state.clone());
+
+    let (st, _, local_cfg) = send_json_with_headers(
+        &app_default,
+        Method::GET,
+        "/api/assistant/config",
+        None,
+        &[("host", "127.0.0.1:8000")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(local_cfg["online_server"], false);
+    assert_eq!(local_cfg["ai_enabled"], true);
+    assert_eq!(local_cfg["server_key_configured"], false);
+    assert!(
+        local_cfg["supported_providers"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 10
+    );
+
+    let (st, _, online_cfg) = send_json_with_headers(
+        &app_default,
+        Method::GET,
+        "/api/assistant/config",
+        None,
+        &[("host", "capiba.exemplo.org.br")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(online_cfg["online_server"], true);
+    assert_eq!(online_cfg["ai_enabled"], false);
+    assert_eq!(online_cfg["supports_session_key"], false);
+
+    // Servidor online sem API configurada bloqueia POST /api/assistant/ask com 503 mesmo com BYOK
+    let (st, _, blocked_res) = send_json_with_headers(
+        &app_default,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("host", "capiba.exemplo.org.br"),
+            ("x-llm-provider", "openai"),
+            ("x-llm-api-key", "sk-byok-should-be-blocked-online"),
+        ],
+        Some(json!({ "prompt": "Pergunta em servidor online sem API" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "expected 503: {blocked_res}");
+    assert!(
+        blocked_res["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("macOS ou Linux")
+    );
+
+    // 2. Mock multi-protocolo (Anthropic Messages, Google Gemini, OpenAI Chat / o3-mini / Ollama)
+    let mock_router = Router::new()
+        .route(
+            "/v1/messages",
+            post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+                let api_key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let version = headers
+                    .get("anthropic-version")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if api_key != "sk-ant-test" || version != "2023-06-01" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": { "message": "invalid anthropic headers" } })),
+                    );
+                }
+                let model = payload["model"].as_str().unwrap_or("");
+                let has_system = payload["system"].as_str().is_some_and(|s| !s.is_empty());
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "model": model,
+                        "content": [
+                            { "type": "text", "text": format!("Anthropic OK (sys={has_system})") }
+                        ],
+                        "usage": { "input_tokens": 14, "output_tokens": 9 }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+                let api_key = headers
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if api_key != "AIza-gemini-test" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": { "message": "invalid gemini header" } })),
+                    );
+                }
+                let has_sys = payload["system_instruction"]["parts"][0]["text"]
+                    .as_str()
+                    .is_some();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "modelVersion": "gemini-2.5-flash",
+                        "candidates": [{
+                            "content": {
+                                "parts": [
+                                    { "thought": true, "text": "raciocinio interno" },
+                                    { "text": format!("Gemini OK (sys={has_sys})") }
+                                ]
+                            }
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 20,
+                            "candidatesTokenCount": 11,
+                            "totalTokenCount": 31
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+                let model = payload["model"].as_str().unwrap_or("");
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if model.starts_with("o3") {
+                    assert!(payload.get("max_completion_tokens").is_some());
+                    assert!(payload.get("temperature").is_none());
+                    assert_eq!(auth, "Bearer sk-openai-test");
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "model": model,
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": "OpenAI o3 OK" }]
+                                }
+                            }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
+                        })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "model": model,
+                        "choices": [{ "message": { "role": "assistant", "content": format!("Local/Chat OK (auth={auth})") } }],
+                        "usage": { "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12 }
+                    })),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind multi-llm mock");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    // Rejeita Ollama local quando CAPIBA_ALLOW_LOCAL_LLM=false
+    let (st, _, err_local) = send_json_with_headers(
+        &app_default,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "ollama"),
+            ("x-llm-base-url", &format!("http://{addr}/v1")),
+        ],
+        Some(json!({ "prompt": "Teste ollama bloqueado" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err_local}");
+
+    // Habilita allow_local_llm para testar BYOK local apontando ao mock 127.0.0.1
+    state.search.allow_local_llm = true;
+    let app_local = create_router(state.clone());
+
+    // Anthropic Messages
+    let (st, _, ant_res) = send_json_with_headers(
+        &app_local,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "anthropic"),
+            ("x-llm-api-key", "sk-ant-test"),
+            ("x-llm-base-url", &format!("http://{addr}/v1")),
+            ("x-llm-model", "claude-sonnet-4-5"),
+        ],
+        Some(json!({ "prompt": "Resumo metodológico do Capiba" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "anthropic failed: {ant_res}");
+    assert_eq!(ant_res["provider"], "anthropic");
+    assert_eq!(ant_res["total_tokens"], 23);
+    assert!(ant_res["answer"].as_str().unwrap().contains("Anthropic OK (sys=true)"));
+
+    // Google Gemini REST (cabeçalho x-goog-api-key, sem chave em query string)
+    let (st, _, gem_res) = send_json_with_headers(
+        &app_local,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "gemini"),
+            ("x-llm-api-key", "AIza-gemini-test"),
+            ("x-llm-base-url", &format!("http://{addr}/v1beta")),
+            ("x-llm-model", "gemini-2.5-flash"),
+        ],
+        Some(json!({ "prompt": "Como funciona a Matriz 3D?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "gemini failed: {gem_res}");
+    assert_eq!(gem_res["provider"], "gemini");
+    assert_eq!(gem_res["total_tokens"], 31);
+    let gem_ans = gem_res["answer"].as_str().unwrap();
+    assert!(gem_ans.contains("Gemini OK (sys=true)"));
+    assert!(!gem_ans.contains("raciocinio interno"));
+
+    // Bloqueia path injection em x-llm-model no Gemini
+    let (st, _, bad_model) = send_json_with_headers(
+        &app_local,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "gemini"),
+            ("x-llm-api-key", "AIza-gemini-test"),
+            ("x-llm-base-url", &format!("http://{addr}/v1beta")),
+            ("x-llm-model", "../evil"),
+        ],
+        Some(json!({ "prompt": "Teste path injection" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_model}");
+
+    // OpenAI o3-mini (max_completion_tokens + content array)
+    let (st, _, oai_res) = send_json_with_headers(
+        &app_local,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "openai"),
+            ("x-llm-api-key", "sk-openai-test"),
+            ("x-llm-base-url", &format!("http://{addr}/v1")),
+            ("x-llm-model", "o3-mini"),
+        ],
+        Some(json!({ "prompt": "Explique o Piso de Leontief" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "openai o3 failed: {oai_res}");
+    assert_eq!(oai_res["provider"], "openai");
+    assert!(oai_res["answer"].as_str().unwrap().contains("OpenAI o3 OK"));
+
+    // Ollama sem chave em loopback com allow_local_llm=true
+    let (st, _, oll_res) = send_json_with_headers(
+        &app_local,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("x-llm-provider", "ollama"),
+            ("x-llm-base-url", &format!("http://{addr}/v1")),
+            ("x-llm-model", "llama3.2"),
+        ],
+        Some(json!({ "prompt": "Teste ollama sem chave" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ollama keyless failed: {oll_res}");
+    assert_eq!(oll_res["provider"], "ollama");
+    assert!(oll_res["answer"].as_str().unwrap().contains("Local/Chat OK (auth=)"));
+
+    // 3. Auto-detecção por .env para OpenAI, Anthropic e Gemini
+    let openai_env = EnvSource::parse("OPENAI_API_KEY=sk-auto-openai\n");
+    let cfg_openai = capiba_api::state::SearchConfig::from_env_source(&openai_env);
+    assert_eq!(cfg_openai.llm_provider, capiba_api::llm::LlmProvider::OpenAi);
+    assert_eq!(cfg_openai.deepseek_model, "gpt-4o-mini");
+    assert!(cfg_openai.is_server_ai_configured());
+
+    let ant_env = EnvSource::parse("ANTHROPIC_API_KEY=sk-ant-auto\n");
+    let cfg_ant = capiba_api::state::SearchConfig::from_env_source(&ant_env);
+    assert_eq!(cfg_ant.llm_provider, capiba_api::llm::LlmProvider::Anthropic);
+    assert_eq!(cfg_ant.deepseek_model, "claude-sonnet-4-5");
+
+    let gem_env = EnvSource::parse("GEMINI_API_KEY=AIza-auto\n");
+    let cfg_gem = capiba_api::state::SearchConfig::from_env_source(&gem_env);
+    assert_eq!(cfg_gem.llm_provider, capiba_api::llm::LlmProvider::Gemini);
+    assert_eq!(cfg_gem.deepseek_model, "gemini-2.5-flash");
+
+    // 4. Online + chave configurada permite consulta autenticada
+    let online_dir = tmp.join("online");
+    std::fs::create_dir_all(&online_dir).expect("mkdir online_dir");
+    let online_db_path = online_dir.join("multi_llm_online.db");
+    let online_cfg_env = EnvSource::parse(&format!(
+        "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ONLINE_SERVER=true\nGEMINI_API_KEY=AIza-gemini-test\nGEMINI_BASE_URL=http://{addr}/v1beta\n",
+        online_db_path.display(),
+        static_dir.display(),
+        web_dir.display()
+    ));
+    let state_online_ok = AppState::from_env_source(&online_cfg_env).expect("online state");
+    let app_online_ok = create_router(state_online_ok);
+    let (st, online_ok_cfg) =
+        send_json(&app_online_ok, Method::GET, "/api/assistant/config", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(online_ok_cfg["online_server"], true);
+    assert_eq!(online_ok_cfg["server_key_configured"], true);
+    assert_eq!(online_ok_cfg["ai_enabled"], true);
+    assert_eq!(online_ok_cfg["provider"], "gemini");
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase7_permanent_algedonic_notifications_api_and_pwa_contract() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_notif_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("notif.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    let _ = run_offline_fixture(&db_path, &static_dir).expect("etl");
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir.clone(),
+        String::from("notif-salt"),
+        "notif-pqc-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // 1. Feed permanente populado automaticamente a partir dos dados reais
+    let (st, feed) = send_json(
+        &app,
+        Method::GET,
+        "/api/notifications/algedonic?territory_id=br-pe-recife&limit=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "notifications failed: {feed}");
+    assert_eq!(feed["permanent"], true);
+    assert!(feed["total_count"].as_i64().unwrap() >= 1);
+    assert!(feed["pain_count"].as_i64().unwrap() >= 1);
+    let items = feed["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+
+    // 2. Paginação via before_id e filtro por polaridade
+    let first_id = items[0]["id"].as_i64().unwrap();
+    let (st, page2) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/notifications/algedonic?before_id={first_id}&limit=5"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for item in page2["items"].as_array().unwrap() {
+        assert!(item["id"].as_i64().unwrap() < first_id);
+    }
+
+    let (st, bad_pol) = send_json(
+        &app,
+        Method::GET,
+        "/api/notifications/algedonic?polarity=invalid",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_pol}");
+
+    // 3. Contrato PWA (modal macOS/Linux, desativação online, multi-API e sino topo direito)
+    let index_html = std::fs::read_to_string(web_dir.join("index.html")).expect("read index.html");
+    let omnibox_js = std::fs::read_to_string(web_dir.join("js/omnibox.js")).expect("read omnibox.js");
+    let notif_js =
+        std::fs::read_to_string(web_dir.join("js/notifications.js")).expect("read notifications.js");
+    let sw_js = std::fs::read_to_string(web_dir.join("sw.js")).expect("read sw.js");
+
+    for needle in [
+        "algedonic-dock",
+        "algedonic-dock-toggle",
+        "local-install-modal",
+        "omnibox-ai-offline-notice",
+        "omnibox-local-install-link",
+        "omnibox-llm-provider",
+        "macOS",
+        "Linux",
+        "Permanente",
+    ] {
+        assert!(index_html.contains(needle), "index.html missing {needle}");
+    }
+    assert!(omnibox_js.contains("isAiDisabledOnOnlineServer"));
+    assert!(omnibox_js.contains("x-llm-provider"));
+    assert!(notif_js.contains("/api/notifications/algedonic"));
+    assert!(sw_js.contains("/js/notifications.js"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

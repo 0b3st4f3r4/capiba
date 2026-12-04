@@ -105,7 +105,8 @@ async fn main() {
         merkle_anchor_hours = state.scheduler.merkle_anchor_hours,
         profile_updates_max = state.profile_update_policy.max_updates,
         profile_updates_window_days = state.profile_update_policy.window_days,
-        deepseek_configured = state.search.deepseek_api_key.is_some(),
+        llm_provider = state.search.llm_provider.as_str(),
+        ai_configured = state.search.is_server_ai_configured(),
         "Capiba API (Rust + Axum + PQC + Hardening) iniciado"
     );
 

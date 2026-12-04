@@ -1,34 +1,36 @@
-const CACHE_NAME = "capiba-shell-v43";
+const CACHE_NAME = "capiba-shell-v48";
 const APP_SHELL_ASSETS = [
-  "/",
-  "/index.html",
-  "/styles.css",
-  "/uf-themes.css",
-  "/app.js",
-  "/offline-queue.js",
-  "/js/state.js",
-  "/js/format.js",
-  "/js/api.js",
-  "/js/device-crypto.js",
-  "/js/uf-theme.js",
-  "/js/logo-theme.js",
-  "/js/accessibility.js",
-  "/js/auth.js",
-  "/js/territory.js",
-  "/js/signals.js",
-  "/js/reputation.js",
-  "/js/capital.js",
-  "/js/curation.js",
-  "/js/vault.js",
-  "/js/wasm-verifier.js",
-  "/js/map-br.js",
-  "/js/omnibox.js",
-  "/wasm/capiba_wasm.wasm",
-  "/manifest.webmanifest",
-  "/icon.svg",
-  "/logo.webp",
-  "/logo-192.png",
-  "/logo.png"
+  "./",
+  "./index.html",
+  "./styles.css",
+  "./uf-themes.css",
+  "./app.js",
+  "./offline-queue.js",
+  "./js/runtime-config.js",
+  "./js/state.js",
+  "./js/format.js",
+  "./js/api.js",
+  "./js/device-crypto.js",
+  "./js/uf-theme.js",
+  "./js/logo-theme.js",
+  "./js/accessibility.js",
+  "./js/auth.js",
+  "./js/territory.js",
+  "./js/signals.js",
+  "./js/reputation.js",
+  "./js/capital.js",
+  "./js/curation.js",
+  "./js/vault.js",
+  "./js/wasm-verifier.js",
+  "./js/map-br.js",
+  "./js/notifications.js",
+  "./js/omnibox.js",
+  "./wasm/capiba_wasm.wasm",
+  "./manifest.webmanifest",
+  "./icon.svg",
+  "./logo.webp",
+  "./logo-192.png",
+  "./logo.png"
 ];
 
 self.addEventListener("install", (event) => {
@@ -72,7 +74,8 @@ async function networkFirst(request, { isNavigate = false } = {}) {
     const cached = await cache.match(request);
     if (cached) return cached;
     if (isNavigate) {
-      const indexFallback = await cache.match("/index.html");
+      const indexFallback =
+        (await cache.match("./index.html")) || (await cache.match("/index.html"));
       if (indexFallback) return indexFallback;
     }
     throw new Error("offline");

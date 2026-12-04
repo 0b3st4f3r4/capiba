@@ -150,9 +150,14 @@ No Kubernetes, a imagem já embute o `litestream v0.3` e o `deploy/entrypoint.sh
 
 ## 6. Gov.br (OIDC) e Auditoria Externa das Âncoras Merkle PQC
 
-### 6.1 Login Único Gov.br (OIDC)
+### 6.1 Login Único Gov.br (OIDC + PKCE) e 2FA por E-mail
 
-O **login soberano por CPF único (Argon2id + HMAC)** permanece sempre ativo (`sovereign_cpf_always_enabled: true`). Para ativar também o Gov.br OIDC, preencha `CAPIBA_GOVBR_CLIENT_ID` e `CAPIBA_GOVBR_REDIRECT_URI` no Secret e valide sem expor segredos:
+O **login soberano por CPF único / e-mail (Argon2id + HMAC)** com verificação em 2 fatores por código OTP de 6 dígitos permanece sempre ativo (`sovereign_cpf_always_enabled: true`). Para habilitar também o **Login Único Gov.br (OAuth2/OIDC com PKCE S256)**:
+
+1. Preencha `CAPIBA_GOVBR_CLIENT_ID`, `CAPIBA_GOVBR_CLIENT_SECRET` (se cliente confidencial) e `CAPIBA_GOVBR_REDIRECT_URI` (apontando para `https://<seu-dominio>/api/auth/govbr/callback`) no `.env` ou `Secret`.
+2. O fluxo utiliza `GET /api/auth/govbr/start` → autorização em `sso.acesso.gov.br` (`PKCE S256` + `state` + `nonce`) → `GET /api/auth/govbr/callback` → sessão imediata (se CPF/sub já cadastrado) ou pré-cadastro (`GET /api/auth/govbr/pending` + `POST /api/auth/govbr/complete-registration`) para escolha do território.
+3. Para entrega dos códigos 2FA por e-mail em produção, configure **`CAPIBA_SMTP_HOST`/`CAPIBA_SMTP_PORT`/`CAPIBA_SMTP_USERNAME`/`CAPIBA_SMTP_PASSWORD`** (STARTTLS/TLS) ou **`CAPIBA_EMAIL_WEBHOOK_URL`**.
+4. Valide a configuração sem expor segredos:
 
 ```bash
 kubectl -n capiba exec deploy/capiba-capiba-api -- curl -fsS http://127.0.0.1:8000/api/auth/govbr/config
@@ -180,3 +185,110 @@ Todo `push` em `main` e `pull_request` executa automaticamente:
 4. `node --check` em `web/app.js`, `web/sw.js`, `web/offline-queue.js` e `web/js/*.js`;
 5. `bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh`;
 6. `helm dependency build deploy/helm/capiba`, `helm lint` e `helm template` (produção + `values-k3s.yaml`) com validação YAML de todos os manifestos renderizados.
+
+---
+
+## 8. Deploy do Frontend PWA via GitHub Pages (`capiba.org`)
+
+O workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) publica o frontend PWA zero-build (`web/`) no **GitHub Pages** automaticamente em todo `push` para `main` (ou manualmente via `workflow_dispatch`), montando `_site/` com `.nojekyll` e `CNAME` (`capiba.org` por padrão, sobrescrevível pela variável `CAPIBA_PAGES_CNAME`).
+
+### 8.1 Configuração de DNS para `capiba.org`
+
+Aponte o domínio raiz (`capiba.org`) e o subdomínio `www` para os servidores do GitHub Pages:
+
+- **Registros `A` (domínio apex `capiba.org`)**:
+  - `185.199.108.153`
+  - `185.199.109.153`
+  - `185.199.110.153`
+  - `185.199.111.153`
+- **Registros `AAAA` (IPv6 para `capiba.org`, opcional/recomendado)**:
+  - `2606:50c0:8000::153`
+  - `2606:50c0:8001::153`
+  - `2606:50c0:8002::153`
+  - `2606:50c0:8003::153`
+- **Registro `CNAME` (`www.capiba.org`)**:
+  - `0b3st4f3r4.github.io`
+
+Após a propagação do DNS, ative **Enforce HTTPS** nas configurações do GitHub Pages (`Settings -> Pages`).
+
+### 8.2 Conexão com o Backend `capiba-api`
+
+Por padrão (`web/js/runtime-config.js` com `apiBaseUrl: ""`), o PWA usa a mesma origem em que é servido (ideal quando servido diretamente pelo próprio `capiba-api`). Ao hospedar a interface estática em `https://capiba.org` via GitHub Pages e a API Rust/Axum em outro host (por exemplo `https://api.capiba.org`):
+
+1. Defina a variável de repositório Actions **`CAPIBA_API_BASE_URL`** (em `Settings -> Secrets and variables -> Actions -> Variables`) com a URL base pública da API (ex.: `https://api.capiba.org`). O workflow gera `_site/js/runtime-config.js` sem adicionar scripts inline, preservando a CSP estrita.
+2. Recomenda-se usar um subdomínio do mesmo site (`https://api.capiba.org`) com TLS (`CAPIBA_HSTS_ENABLED=true`), garantindo compatibilidade com o cookie de sessão `HttpOnly; SameSite=Strict`.
+3. O `capiba-api` já inclui `https://capiba.org` e `https://www.capiba.org` em `DEFAULT_ALLOWED_ORIGINS` (`crates/capiba-api/src/security.rs`), podendo ser customizado via `CAPIBA_ALLOWED_ORIGINS`.
+
+---
+
+## 9. Deploy 100% Nacional Ponta a Ponta (VPS Brasileira + Docker Compose + Caddy + S3 Nacional)
+
+Para operar **frontend PWA (`web/`), backend (`capiba-api`), TLS e backups 100% em território e jurisdição brasileiros** (ex.: **Magalu Cloud**, **SaveInCloud**, **Locaweb Cloud**, **KingHost** ou **EVEO**), sem depender de GitHub Pages ou nuvens estrangeiras, utilize [`docker-compose.yml`](../docker-compose.yml), [`deploy/Caddyfile`](../deploy/Caddyfile) e [`deploy/vps-br/setup.sh`](../deploy/vps-br/setup.sh).
+
+### 9.1 Arquitetura Same-Origin
+
+- **Caddy** termina TLS automático (Let's Encrypt) para `capiba.org` (e redireciona `www.capiba.org` → `https://capiba.org`), encaminhando todo o tráfego para `capiba-api:8000` (que serve o PWA `web/`, `/static-data` e `/api/*` na mesma origem, sem necessidade de CORS entre domínios nem risco de bloqueio de cookies `SameSite=Strict`).
+- **Volume persistente único (`capiba_data`)**: armazena `capiba_brasil.db`, `capiba_identity.db`, `merkle_anchors.jsonl` e `static/`.
+
+### 9.2 DNS para operação 100% nacional
+
+Aponte o domínio diretamente para o IPv4 da VPS no Brasil (e desative o GitHub Pages se tiver sido habilitado anteriormente):
+
+- **Registro `A` (`capiba.org`)** → IPv4 público da VM brasileira
+- **Registro `CNAME` (`www.capiba.org`)** → `capiba.org`
+
+Libere apenas as portas `22` (SSH por chave), `80` e `443` (TCP/UDP para HTTP/HTTPS/HTTP3) no firewall da nuvem/VPS.
+
+### 9.3 Provisionamento em 1 comando
+
+Na VPS Linux (Ubuntu/Debian com Docker + Docker Compose + OpenSSL):
+
+```bash
+git clone https://github.com/0b3st4f3r4/capiba.git
+cd capiba
+./deploy/vps-br/setup.sh --domain capiba.org
+```
+
+Na primeira execução, `setup.sh` cria `.env` (permissão `600`) a partir de `.env.example` com segredos criptográficos gerados via `openssl rand -hex 32` (`CAPIBA_SALT`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_SIGNING_SEED`), constrói a imagem Docker, executa `capiba-etl --brasil` no volume persistente e sobe `capiba-api` + `caddy`.
+
+### 9.4 Backup contínuo em Object Storage S3 Nacional (Litestream)
+
+Para replicar continuamente **ambos** os bancos SQLite WAL (`capiba_brasil.db` e `capiba_identity.db`) para um bucket S3 brasileiro (como **Magalu Cloud Object Storage** ou **SaveInCloud Storin**), preencha no `.env` antes de subir (ou reinicie com `docker compose up -d`):
+
+```env
+CAPIBA_LITESTREAM_S3_BUCKET=capiba-backups-br
+CAPIBA_LITESTREAM_S3_ENDPOINT=https://br-se1.magaluobjects.com
+CAPIBA_LITESTREAM_S3_REGION=br-se1
+CAPIBA_LITESTREAM_S3_PREFIX=capiba
+LITESTREAM_ACCESS_KEY_ID=sua-access-key
+LITESTREAM_SECRET_ACCESS_KEY=sua-secret-key
+```
+
+Quando `CAPIBA_LITESTREAM_S3_BUCKET` e `CAPIBA_LITESTREAM_S3_ENDPOINT` estão definidos, [`deploy/entrypoint.sh`](../deploy/entrypoint.sh) usa automaticamente [`deploy/litestream-s3-nacional.yml`](../deploy/litestream-s3-nacional.yml) para restaurar ambos os bancos (caso o volume esteja vazio) e replicar o WAL continuamente.
+
+### 9.5 Atualizações periódicas do ETL via `cron` no host
+
+Agende no `crontab` do servidor (ex.: madrugada no horário de Brasília):
+
+```cron
+# Resultados sociais (IDEB / SIM / IBGE) — domingos às 04:30
+30 4 * * 0 cd /opt/capiba && docker compose --profile etl run --rm capiba-etl --sync-outcomes-all --db-path /app/data/capiba_brasil.db --static-dir /app/data/static >> /var/log/capiba-etl.log 2>&1
+
+# Contratos PNCP + QSA — diário às 03:00
+0 3 * * * cd /opt/capiba && docker compose --profile etl run --rm capiba-etl --sync-pncp --db-path /app/data/capiba_brasil.db --static-dir /app/data/static >> /var/log/capiba-etl.log 2>&1
+```
+
+### 9.6 Automação DevOps com OpenTofu + GitHub Actions (`capiba-org-*`)
+
+Para criar ou recriar instâncias `capiba-org-*` (ex.: `capiba-org-01`) na **Magalu Cloud** já provisionadas com firewall, Docker, `.env`, TLS Caddy, Litestream S3 nacional e `cron` do ETL sem nenhuma configuração manual:
+
+1. **Módulo OpenTofu (`deploy/tofu/magalu-cloud/`)**:
+   - Provisiona `mgc_network_security_groups` + regras (`22/tcp`, `80/tcp`, `443/tcp+udp`), chave SSH opcional (`mgc_ssh_keys`) e `mgc_virtual_machine_instances` com `user_data` renderizado a partir de [`deploy/vps-br/cloud-init.yaml.tpl`](../deploy/vps-br/cloud-init.yaml.tpl).
+   - Armazena o estado remoto (`terraform.tfstate`) em um bucket do **Magalu Cloud Object Storage** (`backend "s3"`, conforme [`backend.hcl.example`](../deploy/tofu/magalu-cloud/backend.hcl.example)).
+2. **Workflow GitHub Actions ([`.github/workflows/infra-tofu.yml`](../.github/workflows/infra-tofu.yml))**:
+   - Em `pull_request`, valida `tofu fmt -check`, `tofu init -backend=false` e `tofu validate`.
+   - Em `workflow_dispatch`, executa `validate`, `plan`, `apply`, `replace-vm` ou `destroy` usando o environment `production-br`.
+   - **Secrets obrigatórios**: `MGC_API_KEY`, `TOFU_STATE_BUCKET`, `TOFU_STATE_ACCESS_KEY`, `TOFU_STATE_SECRET_KEY`, `CAPIBA_SALT`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_SIGNING_SEED` (e `MGC_SSH_PUBLIC_KEY` caso não informe `vars.MGC_SSH_KEY_NAME`).
+   - **Secrets/Variables opcionais**: `CAPIBA_SMTP_*` / `CAPIBA_EMAIL_WEBHOOK_*`, `CAPIBA_GOVBR_*`, `CAPIBA_LITESTREAM_S3_*`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, `CAPIBA_DOMAIN`, `CAPIBA_IMAGE`.
+3. **Renderização local de `user-data` (sem OpenTofu)**:
+   - Execute `./deploy/vps-br/render-cloud-init.sh --env-file .env --domain capiba.org` para gerar o YAML e o `.b64` prontos para `mgc` CLI ou painel web.

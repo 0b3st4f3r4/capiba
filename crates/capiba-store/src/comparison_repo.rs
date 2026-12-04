@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use capiba_core::reputation::DEFAULT_MIN_QUORUM;
-use rusqlite::{Connection, OptionalExtension, params_from_iter};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,7 +16,6 @@ use crate::official_index::{
 use crate::reputation_repo::{
     ReputationMetricsOut, compute_metrics_for_signals, signal_ids_for_entity,
 };
-use crate::routing_repo::get_territory_descendants;
 
 fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -168,29 +167,20 @@ pub fn compare_municipalities(
                 .into();
 
         let bundle = compute_official_outcome_bundle(conn, &id)?;
-        let desc = get_territory_descendants(conn, &id)?;
-
-        let (pncp_contracts_count, amendments_count, facilities_count) = if desc.is_empty() {
-            (0_i64, 0_i64, 0_i64)
-        } else {
-            let ph = vec!["?"; desc.len()].join(",");
-            let c_sql =
-                format!("SELECT COUNT(*) FROM public_contracts WHERE territory_id IN ({ph})");
-            let contracts: i64 =
-                conn.query_row(&c_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
-
-            let a_sql = format!(
-                "SELECT COUNT(*) FROM parliamentary_amendments WHERE territory_id IN ({ph})"
-            );
-            let amendments: i64 =
-                conn.query_row(&a_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
-
-            let f_sql =
-                format!("SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({ph})");
-            let facilities: i64 =
-                conn.query_row(&f_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
-            (contracts, amendments, facilities)
-        };
+        let (pncp_contracts_count, amendments_count, facilities_count): (i64, i64, i64) = conn
+            .query_row(
+                "WITH RECURSIVE territory_subtree(id) AS (
+                    SELECT id FROM territories WHERE id = ?1
+                    UNION ALL
+                    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                 )
+                 SELECT
+                    (SELECT COUNT(*) FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),
+                    (SELECT COUNT(*) FROM parliamentary_amendments WHERE territory_id IN (SELECT id FROM territory_subtree)),
+                    (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
 
         let qsa_alerts_count = evaluate_qsa_risk_alerts(conn, Some(&id))?.len() as i64;
 

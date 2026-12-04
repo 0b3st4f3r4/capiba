@@ -1,0 +1,230 @@
+variable "region" {
+  description = "Região da Magalu Cloud onde a VM será criada (br-se1 ou br-ne1)."
+  type        = string
+  default     = "br-se1"
+
+  validation {
+    condition     = contains(["br-se1", "br-ne1"], var.region)
+    error_message = "A região deve ser br-se1 (São Paulo) ou br-ne1 (Fortaleza)."
+  }
+}
+
+variable "instance_name" {
+  description = "Nome da instância virtual na Magalu Cloud (ex.: capiba-org-01)."
+  type        = string
+  default     = "capiba-org-01"
+
+  validation {
+    condition     = can(regex("^capiba-org-[a-z0-9-]+$", var.instance_name))
+    error_message = "instance_name deve seguir o padrão capiba-org-<sufixo> (apenas minúsculas, dígitos e hífen)."
+  }
+}
+
+variable "machine_type" {
+  description = "Flavor da máquina virtual na Magalu Cloud (ex.: BV2-2-40)."
+  type        = string
+  default     = "BV2-2-40"
+}
+
+variable "image" {
+  description = "Imagem base Linux da Magalu Cloud."
+  type        = string
+  default     = "cloud-ubuntu-24.04 LTS"
+}
+
+variable "ssh_key_name" {
+  description = "Nome da chave SSH já cadastrada na Magalu Cloud (opcional se ssh_public_key for informado)."
+  type        = string
+  default     = ""
+}
+
+variable "ssh_public_key" {
+  description = "Chave pública SSH para criar mgc_ssh_keys quando ssh_key_name estiver vazio."
+  type        = string
+  default     = ""
+}
+
+variable "ssh_allowed_cidrs" {
+  description = "Lista de CIDRs IPv4 autorizados para acesso SSH na porta 22."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "allocate_public_ipv4" {
+  description = "Aloca IPv4 público na interface primária da instância."
+  type        = bool
+  default     = true
+}
+
+variable "domain" {
+  description = "Domínio público principal servido pelo Caddy + capiba-api."
+  type        = string
+  default     = "capiba.org"
+}
+
+variable "repo_url" {
+  description = "URL do repositório Git clonado no bootstrap da VM."
+  type        = string
+  default     = "https://github.com/0b3st4f3r4/capiba.git"
+}
+
+variable "repo_branch" {
+  description = "Branch Git utilizada no bootstrap inicial da VM."
+  type        = string
+  default     = "main"
+}
+
+variable "capiba_image" {
+  description = "Imagem Docker pré-compilada opcional (vazio = compila na VM durante o bootstrap)."
+  type        = string
+  default     = ""
+}
+
+variable "bootstrap_etl_mode" {
+  description = "Modo inicial do ETL no primeiro boot: brasil, offline ou skip."
+  type        = string
+  default     = "brasil"
+
+  validation {
+    condition     = contains(["brasil", "offline", "skip"], var.bootstrap_etl_mode)
+    error_message = "bootstrap_etl_mode deve ser brasil, offline ou skip."
+  }
+}
+
+variable "capiba_salt" {
+  description = "Segredo HMAC de pseudonimização/endereços (min. 32 chars aleatórios)."
+  type        = string
+  sensitive   = true
+}
+
+variable "capiba_identity_pepper" {
+  description = "Pepper exclusivo do banco isolado de identidade (capiba_identity.db)."
+  type        = string
+  sensitive   = true
+}
+
+variable "capiba_signing_seed" {
+  description = "Seed determinística da chave híbrida pós-quântica (Ed25519 + ML-DSA-65)."
+  type        = string
+  sensitive   = true
+}
+
+variable "capiba_email_from" {
+  description = "Remetente padrão dos e-mails de verificação e 2FA."
+  type        = string
+  default     = "Capiba <noreply@capiba.org>"
+}
+
+variable "capiba_smtp_host" {
+  description = "Servidor SMTP opcional para envio de códigos 2FA."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_smtp_port" {
+  description = "Porta SMTP (padrão 587)."
+  type        = number
+  default     = 587
+}
+
+variable "capiba_smtp_username" {
+  description = "Usuário SMTP opcional."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_smtp_password" {
+  description = "Senha SMTP opcional."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "capiba_smtp_tls" {
+  description = "Modo TLS SMTP: starttls, tls ou none."
+  type        = string
+  default     = "starttls"
+}
+
+variable "capiba_email_webhook_url" {
+  description = "Endpoint HTTP alternativo para envio transacional de códigos 2FA."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_email_webhook_token" {
+  description = "Bearer token opcional para o webhook de e-mail."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "capiba_govbr_client_id" {
+  description = "Client ID do Login Único gov.br (OIDC)."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_govbr_client_secret" {
+  description = "Client Secret do Login Único gov.br (OIDC)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "capiba_govbr_redirect_uri" {
+  description = "Redirect URI registrada no gov.br (ex.: https://capiba.org/api/auth/govbr/callback)."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_govbr_authorize_url" {
+  description = "Endpoint de autorização OIDC do gov.br."
+  type        = string
+  default     = "https://sso.acesso.gov.br/authorize"
+}
+
+variable "litestream_s3_bucket" {
+  description = "Bucket S3 nacional para replicação contínua Litestream."
+  type        = string
+  default     = ""
+}
+
+variable "litestream_s3_endpoint" {
+  description = "Endpoint S3 nacional (ex.: https://br-se1.magaluobjects.com)."
+  type        = string
+  default     = ""
+}
+
+variable "litestream_s3_region" {
+  description = "Região S3 do bucket Litestream."
+  type        = string
+  default     = "br-se1"
+}
+
+variable "litestream_s3_prefix" {
+  description = "Prefixo das chaves no bucket Litestream."
+  type        = string
+  default     = "capiba"
+}
+
+variable "litestream_access_key_id" {
+  description = "Access Key ID do bucket S3 nacional para Litestream."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "litestream_secret_access_key" {
+  description = "Secret Access Key do bucket S3 nacional para Litestream."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "dados_gov_api_key" {
+  description = "Chave opcional do Portal Brasileiro de Dados Abertos (SIPIA)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}

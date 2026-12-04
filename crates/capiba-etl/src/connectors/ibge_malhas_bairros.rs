@@ -15,7 +15,7 @@ use capiba_store::db::open_connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::{Connection, OpenFlags, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -718,11 +718,11 @@ fn read_setores_from_uf_gpkg(
 
     let mut ibges: Vec<String> = target_muns_by_ibge.keys().cloned().collect();
     ibges.sort();
-    let ph = vec!["?"; ibges.len()].join(",");
+    let ibges_json = serde_json::to_string(&ibges)?;
     let sql = format!(
         "SELECT CAST(\"{mun}\" AS TEXT), CAST(\"{code}\" AS TEXT), {fcu}, {aglom}, {nu}, {sit}, {dist_expr}, \"{geom}\"
          FROM \"{tbl}\"
-         WHERE CAST(\"{mun}\" AS TEXT) IN ({ph})",
+         WHERE CAST(\"{mun}\" AS TEXT) IN (SELECT value FROM json_each(?1))",
         mun = meta.cd_mun_col,
         code = meta.cd_bairro_col,
         fcu = opt_expr("NM_FCU"),
@@ -735,7 +735,7 @@ fn read_setores_from_uf_gpkg(
 
     let mut by_mun: BTreeMap<String, Vec<ParsedDivisionRow>> = BTreeMap::new();
     let mut gstmt = gpkg.prepare(&sql)?;
-    let mut grows = gstmt.query(params_from_iter(ibges.iter()))?;
+    let mut grows = gstmt.query([&ibges_json])?;
     while let Some(row) = grows.next()? {
         let cd_mun_raw: Option<String> = row.get(0)?;
         let cd_setor_raw: Option<String> = row.get(1)?;

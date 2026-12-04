@@ -7,6 +7,7 @@ members = [
     "crates/capiba-etl",
     "crates/capiba-api",
     "crates/capiba-federation",
+    "crates/capiba-wasm",
 ]
 
 [workspace.package]

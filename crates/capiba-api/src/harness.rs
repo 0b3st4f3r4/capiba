@@ -25,10 +25,9 @@ use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::{EpistemicBlindSpotOut, evaluate_official_outcome_index};
 use capiba_store::reputation_repo::get_reputation_rankings_scoped;
-use capiba_store::routing_repo::get_territory_descendants;
+use capiba_store::routing_repo::TERRITORY_SUBTREE_SQL;
 use capiba_store::territory_repo::{get_territory_dossier, get_territory_provenance};
 use chrono::{DateTime, Utc};
-use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -135,17 +134,28 @@ fn compute_territory_survival_clocks(
     conn: &Connection,
     territory_id: Option<&str>,
 ) -> (i64, i64, bool) {
-    let descendants: Vec<String> = if let Some(tid) = territory_id {
-        get_territory_descendants(conn, tid).unwrap_or_else(|_| vec![tid.to_owned()])
-    } else {
-        Vec::new()
-    };
+    let scope_tid = territory_id.map(str::trim).filter(|s| !s.is_empty());
 
     let now = Utc::now();
 
     // 1. TTR (latência mediana de resposta institucional em segundos)
     let mut response_latencies: Vec<i64> = Vec::new();
-    let lat_rows: Vec<(String, String)> = if descendants.is_empty() {
+    let lat_rows: Vec<(String, String)> = if let Some(tid) = scope_tid {
+        let sql = format!(
+            "SELECT s.created_at, ae.created_at
+             FROM authority_events ae
+             JOIN algedonic_signals s ON s.id = ae.signal_id
+             WHERE ae.event_kind = 'authority_response'
+               AND s.territory_id IN ({TERRITORY_SUBTREE_SQL})
+             ORDER BY ae.created_at DESC LIMIT 200"
+        );
+        conn.prepare(&sql)
+            .and_then(|mut st| {
+                st.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    } else {
         conn.prepare(
             "SELECT s.created_at, ae.created_at
              FROM authority_events ae
@@ -158,24 +168,6 @@ fn compute_territory_survival_clocks(
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap_or_default()
-    } else {
-        let ph = vec!["?"; descendants.len()].join(",");
-        let sql = format!(
-            "SELECT s.created_at, ae.created_at
-             FROM authority_events ae
-             JOIN algedonic_signals s ON s.id = ae.signal_id
-             WHERE ae.event_kind = 'authority_response'
-               AND s.territory_id IN ({ph})
-             ORDER BY ae.created_at DESC LIMIT 200"
-        );
-        conn.prepare(&sql)
-            .and_then(|mut st| {
-                st.query_map(params_from_iter(descendants.iter()), |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default()
     };
 
     for (sig_at, resp_at) in lat_rows {
@@ -192,24 +184,23 @@ fn compute_territory_survival_clocks(
         response_latencies.sort_unstable();
         response_latencies[response_latencies.len() / 2]
     } else {
-        let mut sla_days_list: Vec<i64> = if descendants.is_empty() {
-            conn.prepare("SELECT sla_days FROM authority_units WHERE active = 1")
-                .and_then(|mut st| {
-                    st.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default()
-        } else {
-            let ph = vec!["?"; descendants.len()].join(",");
+        let mut sla_days_list: Vec<i64> = if let Some(tid) = scope_tid {
             let sql = format!(
                 "SELECT DISTINCT u.sla_days
                  FROM authority_units u
                  JOIN authority_territories at ON at.authority_unit_id = u.id
-                 WHERE u.active = 1 AND at.territory_id IN ({ph})"
+                 WHERE u.active = 1 AND at.territory_id IN ({TERRITORY_SUBTREE_SQL})"
             );
             conn.prepare(&sql)
                 .and_then(|mut st| {
-                    st.query_map(params_from_iter(descendants.iter()), |r| r.get(0))?
+                    st.query_map([tid], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default()
+        } else {
+            conn.prepare("SELECT sla_days FROM authority_units WHERE active = 1")
+                .and_then(|mut st| {
+                    st.query_map([], |r| r.get(0))?
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default()
@@ -223,7 +214,20 @@ fn compute_territory_survival_clocks(
     };
 
     // 2. TTS (janela crítica de sobrevivência dos sinais abertos)
-    let open_signals: Vec<(i64, String, Option<String>)> = if descendants.is_empty() {
+    let open_signals: Vec<(i64, String, Option<String>)> = if let Some(tid) = scope_tid {
+        let sql = format!(
+            "SELECT severity, policy_domain_code, sla_due_at
+             FROM algedonic_signals
+             WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+               AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
+        );
+        conn.prepare(&sql)
+            .and_then(|mut st| {
+                st.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    } else {
         conn.prepare(
             "SELECT severity, policy_domain_code, sla_due_at
              FROM algedonic_signals
@@ -234,22 +238,6 @@ fn compute_territory_survival_clocks(
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap_or_default()
-    } else {
-        let ph = vec!["?"; descendants.len()].join(",");
-        let sql = format!(
-            "SELECT severity, policy_domain_code, sla_due_at
-             FROM algedonic_signals
-             WHERE territory_id IN ({ph})
-               AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
-        );
-        conn.prepare(&sql)
-            .and_then(|mut st| {
-                st.query_map(params_from_iter(descendants.iter()), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default()
     };
 
     let mut worst_tts: Option<(i64, i64, String)> = None;

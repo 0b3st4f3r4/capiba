@@ -6,30 +6,38 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{HeaderValue, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
 use capiba_etl::brazil::{
     ActivateMunicipalityInput, activate_municipality, reverse_lookup_brazil_city,
     sync_ibge_national_catalog,
 };
 use capiba_store::auth_repo::{
-    GovBrOidcStatus, RegisterCitizenInput, TemporaryStayOut, UpdateCitizenProfileInput,
-    authenticate_citizen, build_citizen_profile_json_with_policy, cancel_temporary_stay,
-    create_temporary_stay, current_epoch_day, govbr_oidc_status_from_env,
-    issue_territorial_eligibility_pass, register_citizen, revoke_session, update_citizen_profile,
+    CompleteGovBrRegistrationInput, GovBrLoginOutcome, GovBrOidcStatus, RegisterCitizenInput,
+    TemporaryStayOut, UpdateCitizenProfileInput, build_citizen_profile_json_with_policy,
+    cancel_temporary_stay, complete_govbr_registration, consume_govbr_oauth_state,
+    create_email_2fa_challenge, create_govbr_oauth_state, create_session_for_account,
+    create_temporary_stay, current_epoch_day, get_govbr_pending_signup_preview,
+    issue_territorial_eligibility_pass, register_citizen, register_citizen_account_only,
+    resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
+    update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
 };
 use capiba_store::error::StoreError;
 use capiba_store::geo_repo::{
     DeviceLocationResolution, find_nearest_catalog_municipality, parse_device_coords,
     resolve_device_location,
 };
+use reqwest::Url;
 use serde_json::{Value, json};
 
 use crate::dto::{
-    AutoCityLocationReq, AutoCityLocationResp, CreateStayReq, IssueEligibilityPassReq, LoginReq,
-    RegisterReq, ResolveLocationReq, UpdateProfileReq,
+    AutoCityLocationReq, AutoCityLocationResp, CompleteGovBrRegistrationReq, CreateStayReq,
+    GovBrCallbackQuery, GovBrPendingQuery, GovBrStartQuery, IssueEligibilityPassReq, LoginReq,
+    RegisterReq, ResendTwoFactorReq, ResolveLocationReq, UpdateProfileReq, VerifyTwoFactorReq,
 };
+use crate::email::send_two_factor_code_email;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{
     AppState, extract_session_token, require_citizen_sync, run_db, run_dual_db, run_identity_db,
@@ -53,6 +61,30 @@ fn build_clear_session_cookie(hsts_enabled: bool) -> HeaderValue {
     })
 }
 
+fn build_two_factor_challenge_payload(
+    challenge_id: &str,
+    email_masked: &str,
+    purpose: &str,
+    expires_in_seconds: i64,
+    delivery_mode: &str,
+    dev_otp_code: Option<&str>,
+) -> Value {
+    let mut payload = json!({
+        "requires_two_factor": true,
+        "two_factor_method": "email_otp",
+        "purpose": purpose,
+        "challenge_id": challenge_id,
+        "email_masked": email_masked,
+        "expires_in_seconds": expires_in_seconds,
+        "delivery_mode": delivery_mode,
+        "message": format!("Código de 6 dígitos enviado para {email_masked}. Informe-o para concluir."),
+    });
+    if let (Some(code), Some(obj)) = (dev_otp_code, payload.as_object_mut()) {
+        obj.insert(String::from("dev_otp_code"), Value::String(code.to_owned()));
+    }
+    payload
+}
+
 pub async fn auth_register_handler(
     State(state): State<AppState>,
     Json(body): Json<RegisterReq>,
@@ -60,6 +92,70 @@ pub async fn auth_register_handler(
     let pepper = state.identity_pepper.clone();
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
+    let email_cfg = state.email.clone();
+    let has_email = body
+        .email
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let require_2fa = has_email && body.two_factor_email_enabled.unwrap_or(true);
+
+    if require_2fa {
+        let (display_name, challenge) = run_dual_db(&state, move |id_conn, pub_conn| {
+            let acc = register_citizen_account_only(
+                id_conn,
+                pub_conn,
+                RegisterCitizenInput {
+                    cpf_raw: body.cpf,
+                    password: body.password,
+                    display_name: body.display_name,
+                    email: body.email,
+                    two_factor_email_enabled: Some(true),
+                    housing_status: body.housing_status,
+                    cep: body.cep,
+                    address_street: body.address_street,
+                    address_neighborhood: body.address_neighborhood,
+                    address_city: body.address_city,
+                    address_state: body.address_state,
+                    territory_id: body.territory_id,
+                    reference_facility_id: body.reference_facility_id,
+                },
+                &pepper,
+            )?;
+            let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
+                status: 422,
+                message: String::from("Informe um e-mail válido para verificação em 2 fatores."),
+            })?;
+            let ch = create_email_2fa_challenge(
+                id_conn,
+                &acc.id,
+                "register_verify",
+                &target_email,
+                &pepper,
+            )?;
+            Ok((acc.display_name, ch))
+        })
+        .await?;
+
+        let delivery = send_two_factor_code_email(
+            &email_cfg,
+            &challenge.target_email,
+            &display_name,
+            &challenge.code,
+            &challenge.purpose,
+        )
+        .await?;
+
+        let payload = build_two_factor_challenge_payload(
+            &challenge.challenge_id,
+            &challenge.email_masked,
+            &challenge.purpose,
+            challenge.expires_in_seconds,
+            delivery.delivery_mode,
+            delivery.dev_otp_code.as_deref(),
+        );
+        return Ok((StatusCode::CREATED, HeaderMap::new(), Json(payload)));
+    }
+
     let (token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
         let (acc, token, expires_at) = register_citizen(
             id_conn,
@@ -68,6 +164,8 @@ pub async fn auth_register_handler(
                 cpf_raw: body.cpf,
                 password: body.password,
                 display_name: body.display_name,
+                email: body.email,
+                two_factor_email_enabled: body.two_factor_email_enabled,
                 housing_status: body.housing_status,
                 cep: body.cep,
                 address_street: body.address_street,
@@ -102,9 +200,32 @@ pub async fn auth_login_handler(
     let pepper = state.identity_pepper.clone();
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
-    let (token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
-        let (acc, token, expires_at) =
-            authenticate_citizen(id_conn, &body.cpf, &body.password, &pepper)?;
+    let email_cfg = state.email.clone();
+
+    enum LoginStep {
+        Session {
+            token: String,
+            payload: Value,
+        },
+        NeedsTwoFactor {
+            display_name: String,
+            challenge: capiba_store::auth_repo::EmailOtpChallengeCreated,
+        },
+    }
+
+    let step = run_dual_db(&state, move |id_conn, pub_conn| {
+        let acc = verify_citizen_credentials(id_conn, &body.cpf, &body.password, &pepper)?;
+        if acc.two_factor_email_enabled
+            && let Some(ref target_email) = acc.email
+        {
+            let ch =
+                create_email_2fa_challenge(id_conn, &acc.id, "login_2fa", target_email, &pepper)?;
+            return Ok(LoginStep::NeedsTwoFactor {
+                display_name: acc.display_name,
+                challenge: ch,
+            });
+        }
+        let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
         let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
         let payload = json!({
             "access_token": token,
@@ -112,13 +233,150 @@ pub async fn auth_login_handler(
             "expires_at": expires_at,
             "citizen": citizen,
         });
-        Ok((token, payload))
+        Ok(LoginStep::Session { token, payload })
+    })
+    .await?;
+
+    match step {
+        LoginStep::Session { token, payload } => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+            Ok((resp_headers, Json(payload)))
+        }
+        LoginStep::NeedsTwoFactor {
+            display_name,
+            challenge,
+        } => {
+            let delivery = send_two_factor_code_email(
+                &email_cfg,
+                &challenge.target_email,
+                &display_name,
+                &challenge.code,
+                &challenge.purpose,
+            )
+            .await?;
+            let payload = build_two_factor_challenge_payload(
+                &challenge.challenge_id,
+                &challenge.email_masked,
+                &challenge.purpose,
+                challenge.expires_in_seconds,
+                delivery.delivery_mode,
+                delivery.dev_otp_code.as_deref(),
+            );
+            Ok((HeaderMap::new(), Json(payload)))
+        }
+    }
+}
+
+pub async fn auth_verify_2fa_handler(
+    State(state): State<AppState>,
+    Json(body): Json<VerifyTwoFactorReq>,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    let pepper = state.identity_pepper.clone();
+    let policy = state.profile_update_policy;
+    let hsts_enabled = state.security.hsts_enabled;
+
+    let (maybe_token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
+        let (acc, purpose) =
+            verify_email_2fa_challenge(id_conn, &body.challenge_id, &body.code, &pepper)?;
+        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
+        if purpose == "verify_email" {
+            return Ok((
+                None,
+                json!({
+                    "verified": true,
+                    "purpose": purpose,
+                    "citizen": citizen,
+                }),
+            ));
+        }
+        let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
+        let payload = json!({
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_at": expires_at,
+            "two_factor_verified": true,
+            "purpose": purpose,
+            "citizen": citizen,
+        });
+        Ok((Some(token), payload))
     })
     .await?;
 
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+    if let Some(tok) = maybe_token {
+        resp_headers.insert(SET_COOKIE, build_session_cookie(&tok, hsts_enabled));
+    }
     Ok((resp_headers, Json(payload)))
+}
+
+pub async fn auth_resend_2fa_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ResendTwoFactorReq>,
+) -> ApiResult<Json<Value>> {
+    let pepper = state.identity_pepper.clone();
+    let email_cfg = state.email.clone();
+    let (display_name, challenge) = run_identity_db(&state, move |id_conn| {
+        let (acc, ch) = resend_email_2fa_challenge(id_conn, &body.challenge_id, &pepper)?;
+        Ok((acc.display_name, ch))
+    })
+    .await?;
+
+    let delivery = send_two_factor_code_email(
+        &email_cfg,
+        &challenge.target_email,
+        &display_name,
+        &challenge.code,
+        &challenge.purpose,
+    )
+    .await?;
+
+    Ok(Json(build_two_factor_challenge_payload(
+        &challenge.challenge_id,
+        &challenge.email_masked,
+        &challenge.purpose,
+        challenge.expires_in_seconds,
+        delivery.delivery_mode,
+        delivery.dev_otp_code.as_deref(),
+    )))
+}
+
+pub async fn auth_send_email_verification_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let token = extract_session_token(&headers);
+    let pepper = state.identity_pepper.clone();
+    let email_cfg = state.email.clone();
+    let (display_name, challenge) = run_identity_db(&state, move |id_conn| {
+        let acc = require_citizen_sync(id_conn, token.as_deref())?;
+        let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
+            status: 422,
+            message: String::from("Cadastre um e-mail na sua conta antes de solicitar confirmação."),
+        })?;
+        let ch =
+            create_email_2fa_challenge(id_conn, &acc.id, "verify_email", &target_email, &pepper)?;
+        Ok((acc.display_name, ch))
+    })
+    .await?;
+
+    let delivery = send_two_factor_code_email(
+        &email_cfg,
+        &challenge.target_email,
+        &display_name,
+        &challenge.code,
+        &challenge.purpose,
+    )
+    .await?;
+
+    Ok(Json(build_two_factor_challenge_payload(
+        &challenge.challenge_id,
+        &challenge.email_masked,
+        &challenge.purpose,
+        challenge.expires_in_seconds,
+        delivery.delivery_mode,
+        delivery.dev_otp_code.as_deref(),
+    )))
 }
 
 pub async fn auth_me_handler(
@@ -151,6 +409,8 @@ pub async fn auth_update_profile_handler(
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: body.display_name,
+                email: body.email,
+                two_factor_email_enabled: body.two_factor_email_enabled,
                 housing_status: body.housing_status,
                 cep: body.cep,
                 address_street: body.address_street,
@@ -260,21 +520,327 @@ pub async fn auth_cancel_stay_handler(
     Ok(Json(json!({ "cancelled": cancelled })))
 }
 
-pub async fn auth_govbr_status_handler() -> Json<GovBrOidcStatus> {
-    Json(govbr_oidc_status_from_env())
+pub async fn auth_govbr_status_handler(State(state): State<AppState>) -> Json<GovBrOidcStatus> {
+    Json(state.govbr.to_status())
 }
 
-pub async fn auth_govbr_config_handler() -> Json<Value> {
-    let st = govbr_oidc_status_from_env();
+pub async fn auth_govbr_config_handler(State(state): State<AppState>) -> Json<Value> {
+    let st = state.govbr.to_status();
     Json(json!({
         "enabled": st.enabled,
         "sovereign_cpf_always_enabled": true,
         "sovereign_cpf_login_always_enabled": st.sovereign_cpf_login_always_enabled,
         "authorize_url": if st.enabled { Value::String(st.authorize_url) } else { Value::Null },
+        "start_url": "/api/auth/govbr/start",
+        "scopes": state.govbr.scopes,
         "csrf_state_supported": true,
         "pkce_recommended": true,
+        "pkce_method": "S256",
         "note": st.note,
     }))
+}
+
+fn append_redirect_query(base: &str, pairs: &[(&str, &str)]) -> String {
+    let base_trimmed = base.trim();
+    let is_abs = base_trimmed.starts_with("http://") || base_trimmed.starts_with("https://");
+    let synthetic = if is_abs {
+        base_trimmed.to_owned()
+    } else {
+        let path = if base_trimmed.starts_with('/') {
+            base_trimmed
+        } else {
+            "/"
+        };
+        format!("https://capiba.local{path}")
+    };
+    if let Ok(mut url) = Url::parse(&synthetic) {
+        {
+            let mut qp = url.query_pairs_mut();
+            for &(k, v) in pairs {
+                qp.append_pair(k, v);
+            }
+        }
+        if is_abs {
+            return url.to_string();
+        }
+        let mut out = url.path().to_owned();
+        if let Some(q) = url.query() {
+            out.push('?');
+            out.push_str(q);
+        }
+        return out;
+    }
+    String::from("/")
+}
+
+pub async fn auth_govbr_start_handler(
+    State(state): State<AppState>,
+    Query(query): Query<GovBrStartQuery>,
+) -> ApiResult<Response> {
+    if !state.govbr.enabled {
+        return Err(ApiError(StoreError::Auth {
+            status: 503,
+            message: String::from(
+                "Login Único Gov.br não habilitado neste servidor (defina CAPIBA_GOVBR_CLIENT_ID e CAPIBA_GOVBR_REDIRECT_URI).",
+            ),
+        }));
+    }
+
+    let return_to = query
+        .return_to
+        .unwrap_or_else(|| state.govbr.frontend_url.clone());
+    let oauth_state = run_identity_db(&state, move |id_conn| {
+        create_govbr_oauth_state(id_conn, &return_to)
+    })
+    .await?;
+
+    let authorize_url = state.govbr.build_authorize_url(
+        &oauth_state.state,
+        &oauth_state.nonce,
+        &oauth_state.pkce_challenge,
+    )?;
+
+    if query.mode.as_deref() == Some("json") {
+        return Ok(Json(json!({
+            "authorize_url": authorize_url,
+            "state": oauth_state.state,
+            "pkce_method": "S256",
+        }))
+        .into_response());
+    }
+
+    Ok(Redirect::temporary(&authorize_url).into_response())
+}
+
+pub async fn auth_govbr_callback_handler(
+    State(state): State<AppState>,
+    Query(query): Query<GovBrCallbackQuery>,
+) -> ApiResult<Response> {
+    let want_json = query.mode.as_deref() == Some("json");
+    if let Some(ref err_code) = query.error {
+        let msg = query
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(err_code.as_str());
+        if want_json {
+            return Err(ApiError(StoreError::Auth {
+                status: 401,
+                message: format!("Autenticação Gov.br cancelada ou negada: {msg}"),
+            }));
+        }
+        let target = append_redirect_query(
+            &state.govbr.frontend_url,
+            &[("govbr_error", msg)],
+        );
+        return Ok(Redirect::temporary(&target).into_response());
+    }
+
+    if !state.govbr.enabled {
+        return Err(ApiError(StoreError::Auth {
+            status: 503,
+            message: String::from("Login Único Gov.br não habilitado neste servidor."),
+        }));
+    }
+
+    let code = query.code.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        ApiError(StoreError::Auth {
+            status: 400,
+            message: String::from("Parâmetro 'code' do Gov.br ausente."),
+        })
+    })?;
+    let state_param = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError(StoreError::Auth {
+                status: 400,
+                message: String::from("Parâmetro 'state' do Gov.br ausente."),
+            })
+        })?
+        .to_owned();
+
+    let (expected_nonce, pkce_verifier, return_to) =
+        run_identity_db(&state, move |id_conn| consume_govbr_oauth_state(id_conn, &state_param))
+            .await?;
+
+    let claims = state
+        .govbr
+        .exchange_code_and_fetch_claims(code, &pkce_verifier, &expected_nonce)
+        .await?;
+
+    let pepper = state.identity_pepper.clone();
+    let policy = state.profile_update_policy;
+    let hsts_enabled = state.security.hsts_enabled;
+
+    enum CallbackResult {
+        LoggedIn {
+            token: String,
+            expires_at: String,
+            citizen: Value,
+        },
+        Pending {
+            pending_token: String,
+            cpf_masked: String,
+            display_name: String,
+            email: Option<String>,
+            email_masked: Option<String>,
+            email_verified: bool,
+            govbr_level: Option<String>,
+        },
+    }
+
+    let outcome = run_dual_db(&state, move |id_conn, pub_conn| {
+        match resolve_or_prepare_govbr_login(id_conn, claims, &pepper)? {
+            GovBrLoginOutcome::Authenticated(acc) => {
+                let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
+                let citizen =
+                    build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
+                Ok(CallbackResult::LoggedIn {
+                    token,
+                    expires_at,
+                    citizen,
+                })
+            }
+            GovBrLoginOutcome::PendingRegistration {
+                pending_token,
+                cpf_masked,
+                display_name,
+                email,
+                email_masked,
+                email_verified,
+                govbr_level,
+            } => Ok(CallbackResult::Pending {
+                pending_token,
+                cpf_masked,
+                display_name,
+                email,
+                email_masked,
+                email_verified,
+                govbr_level,
+            }),
+        }
+    })
+    .await?;
+
+    match outcome {
+        CallbackResult::LoggedIn {
+            token,
+            expires_at,
+            citizen,
+        } => {
+            if want_json {
+                let mut resp = Json(json!({
+                    "status": "authenticated",
+                    "access_token": token,
+                    "token_type": "bearer",
+                    "expires_at": expires_at,
+                    "citizen": citizen,
+                }))
+                .into_response();
+                resp.headers_mut()
+                    .insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+                return Ok(resp);
+            }
+            let dest_base = if return_to != "/" {
+                return_to
+            } else {
+                state.govbr.frontend_url.clone()
+            };
+            let target = append_redirect_query(&dest_base, &[("govbr_login", "ok")]);
+            let mut resp = Redirect::temporary(&target).into_response();
+            resp.headers_mut()
+                .insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+            Ok(resp)
+        }
+        CallbackResult::Pending {
+            pending_token,
+            cpf_masked,
+            display_name,
+            email,
+            email_masked,
+            email_verified,
+            govbr_level,
+        } => {
+            if want_json {
+                return Ok(Json(json!({
+                    "status": "pending_registration",
+                    "pending_token": pending_token,
+                    "cpf_masked": cpf_masked,
+                    "display_name": display_name,
+                    "email": email,
+                    "email_masked": email_masked,
+                    "email_verified": email_verified,
+                    "govbr_level": govbr_level,
+                }))
+                .into_response());
+            }
+            let dest_base = if return_to != "/" {
+                return_to
+            } else {
+                state.govbr.frontend_url.clone()
+            };
+            let target =
+                append_redirect_query(&dest_base, &[("govbr_pending", &pending_token)]);
+            Ok(Redirect::temporary(&target).into_response())
+        }
+    }
+}
+
+pub async fn auth_govbr_pending_handler(
+    State(state): State<AppState>,
+    Query(query): Query<GovBrPendingQuery>,
+) -> ApiResult<Json<Value>> {
+    let preview = run_identity_db(&state, move |id_conn| {
+        get_govbr_pending_signup_preview(id_conn, &query.token)
+    })
+    .await?;
+    Ok(Json(preview))
+}
+
+pub async fn auth_govbr_complete_registration_handler(
+    State(state): State<AppState>,
+    Json(body): Json<CompleteGovBrRegistrationReq>,
+) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
+    let pepper = state.identity_pepper.clone();
+    let policy = state.profile_update_policy;
+    let hsts_enabled = state.security.hsts_enabled;
+
+    let (token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
+        let (acc, token, expires_at) = complete_govbr_registration(
+            id_conn,
+            pub_conn,
+            CompleteGovBrRegistrationInput {
+                pending_token: body.pending_token,
+                display_name: body.display_name,
+                email: body.email,
+                housing_status: body.housing_status,
+                cep: body.cep,
+                address_street: body.address_street,
+                address_neighborhood: body.address_neighborhood,
+                address_city: body.address_city,
+                address_state: body.address_state,
+                territory_id: body.territory_id,
+                reference_facility_id: body.reference_facility_id,
+            },
+            &pepper,
+        )?;
+        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
+        let payload = json!({
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_at": expires_at,
+            "citizen": citizen,
+        });
+        Ok((token, payload))
+    })
+    .await?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+    Ok((StatusCode::CREATED, resp_headers, Json(payload)))
 }
 
 pub async fn resolve_location_handler(

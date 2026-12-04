@@ -7,6 +7,7 @@ pub mod capital;
 pub mod federation;
 pub mod health;
 pub mod ledger;
+pub mod notifications;
 pub mod reputation;
 pub mod search;
 pub mod signals;
