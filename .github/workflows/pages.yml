@@ -14,13 +14,16 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   build:
     name: Build Static Capiba PWA Bundle
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js (PWA validation & runtime config)
         uses: actions/setup-node@v4
