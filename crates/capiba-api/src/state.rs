@@ -3,9 +3,9 @@
 //! Estado compartilhado da aplicação (`AppState`), executor bloqueante de SQLite (`run_db`)
 //! e utilitários de autenticação por token Bearer.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::http::HeaderMap;
 use capiba_core::sha256::hmac_sha256;
@@ -23,6 +23,7 @@ use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::pqc::HybridKeypair;
 
 use crate::error::{ApiError, ApiResult};
+use crate::llm::LlmProvider;
 use crate::scheduler::SchedulerConfig;
 use crate::security::SecurityConfig;
 
@@ -33,22 +34,27 @@ pub const DEFAULT_DEV_SIGNING_SEED: &str = "capiba-dev-pqc-signing-seed-brasil-v
 #[derive(Clone)]
 pub struct SearchConfig {
     pub ddg_api_url: String,
+    pub llm_provider: LlmProvider,
     pub deepseek_base_url: String,
     pub deepseek_model: String,
     pub deepseek_api_key: Option<String>,
     pub allow_local_llm: bool,
+    pub online_server_override: Option<bool>,
 }
 
 impl std::fmt::Debug for SearchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchConfig")
             .field("ddg_api_url", &self.ddg_api_url)
+            .field("llm_provider", &self.llm_provider)
             .field("deepseek_base_url", &self.deepseek_base_url)
             .field("deepseek_model", &self.deepseek_model)
             .field(
                 "deepseek_api_key",
                 &self.deepseek_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("allow_local_llm", &self.allow_local_llm)
+            .field("online_server_override", &self.online_server_override)
             .finish()
     }
 }
@@ -57,36 +63,148 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             ddg_api_url: String::from("https://api.duckduckgo.com"),
-            deepseek_base_url: String::from("https://api.deepseek.com"),
-            deepseek_model: String::from("deepseek-chat"),
+            llm_provider: LlmProvider::DeepSeek,
+            deepseek_base_url: String::from(LlmProvider::DeepSeek.default_base_url()),
+            deepseek_model: String::from(LlmProvider::DeepSeek.default_model()),
             deepseek_api_key: None,
             allow_local_llm: false,
+            online_server_override: None,
         }
     }
 }
 
+fn provider_api_key_from_env(env: &EnvSource, provider: LlmProvider) -> Option<String> {
+    env.get("CAPIBA_LLM_API_KEY").or_else(|| match provider {
+        LlmProvider::DeepSeek => env
+            .get("CAPIBA_DEEPSEEK_API_KEY")
+            .or_else(|| env.get("DEEPSEEK_API_KEY")),
+        LlmProvider::OpenAi => env.get("OPENAI_API_KEY"),
+        LlmProvider::Anthropic => env.get("ANTHROPIC_API_KEY"),
+        LlmProvider::Gemini => env.get("GEMINI_API_KEY").or_else(|| env.get("GOOGLE_API_KEY")),
+        LlmProvider::OpenRouter => env.get("OPENROUTER_API_KEY"),
+        LlmProvider::Groq => env.get("GROQ_API_KEY"),
+        LlmProvider::Mistral => env.get("MISTRAL_API_KEY"),
+        LlmProvider::Xai => env.get("XAI_API_KEY"),
+        LlmProvider::Ollama | LlmProvider::LmStudio | LlmProvider::OpenAiCompatible => None,
+    })
+}
+
+fn provider_base_url_from_env(env: &EnvSource, provider: LlmProvider) -> String {
+    let specific = match provider {
+        LlmProvider::DeepSeek => env.get("CAPIBA_DEEPSEEK_BASE_URL"),
+        LlmProvider::OpenAi => env.get("OPENAI_BASE_URL"),
+        LlmProvider::Anthropic => env.get("ANTHROPIC_BASE_URL"),
+        LlmProvider::Gemini => env.get("GEMINI_BASE_URL"),
+        LlmProvider::OpenRouter => env.get("OPENROUTER_BASE_URL"),
+        LlmProvider::Groq => env.get("GROQ_BASE_URL"),
+        LlmProvider::Mistral => env.get("MISTRAL_BASE_URL"),
+        LlmProvider::Xai => env.get("XAI_BASE_URL"),
+        LlmProvider::Ollama => env
+            .get("CAPIBA_OLLAMA_BASE_URL")
+            .or_else(|| env.get("OLLAMA_HOST")),
+        LlmProvider::LmStudio => env.get("CAPIBA_LMSTUDIO_BASE_URL"),
+        LlmProvider::OpenAiCompatible => None,
+    };
+    let resolved = specific
+        .or_else(|| env.get("CAPIBA_LLM_BASE_URL"))
+        .unwrap_or_else(|| String::from(provider.default_base_url()));
+    resolved.trim_end_matches('/').to_owned()
+}
+
+fn provider_model_from_env(env: &EnvSource, provider: LlmProvider) -> String {
+    let specific = match provider {
+        LlmProvider::DeepSeek => env.get("CAPIBA_DEEPSEEK_MODEL"),
+        LlmProvider::OpenAi => env.get("OPENAI_MODEL"),
+        LlmProvider::Anthropic => env.get("ANTHROPIC_MODEL"),
+        LlmProvider::Gemini => env.get("GEMINI_MODEL"),
+        LlmProvider::OpenRouter => env.get("OPENROUTER_MODEL"),
+        LlmProvider::Groq => env.get("GROQ_MODEL"),
+        LlmProvider::Mistral => env.get("MISTRAL_MODEL"),
+        LlmProvider::Xai => env.get("XAI_MODEL"),
+        LlmProvider::Ollama => env.get("CAPIBA_OLLAMA_MODEL"),
+        LlmProvider::LmStudio => env.get("CAPIBA_LMSTUDIO_MODEL"),
+        LlmProvider::OpenAiCompatible => None,
+    };
+    specific
+        .or_else(|| env.get("CAPIBA_LLM_MODEL"))
+        .unwrap_or_else(|| String::from(provider.default_model()))
+}
+
+fn parse_optional_bool(env: &EnvSource, key: &str) -> Option<bool> {
+    env.get(key)
+        .and_then(|v| match v.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        })
+}
+
 impl SearchConfig {
+    pub fn is_server_ai_configured(&self) -> bool {
+        self.deepseek_api_key.is_some() || (self.llm_provider.local_only() && self.allow_local_llm)
+    }
+
     pub fn from_env_source(env: &EnvSource) -> Self {
         let ddg_api_url = env
             .get("CAPIBA_DDG_API_URL")
             .unwrap_or_else(|| String::from("https://api.duckduckgo.com"));
-        let deepseek_base_url = env
-            .get("CAPIBA_DEEPSEEK_BASE_URL")
-            .unwrap_or_else(|| String::from("https://api.deepseek.com"));
-        let deepseek_model = env
-            .get("CAPIBA_DEEPSEEK_MODEL")
-            .unwrap_or_else(|| String::from("deepseek-chat"));
-        let deepseek_api_key = env
-            .get("CAPIBA_DEEPSEEK_API_KEY")
-            .or_else(|| env.get("DEEPSEEK_API_KEY"));
         let allow_local_llm = env.get_bool("CAPIBA_ALLOW_LOCAL_LLM", false);
+        let online_server_override = parse_optional_bool(env, "CAPIBA_ONLINE_SERVER");
+
+        let explicit_provider = env
+            .get("CAPIBA_LLM_PROVIDER")
+            .and_then(|raw| LlmProvider::parse(&raw));
+
+        let (llm_provider, deepseek_api_key) = if let Some(provider) = explicit_provider {
+            let key = provider_api_key_from_env(env, provider);
+            (provider, key)
+        } else if let Some(k) = env
+            .get("CAPIBA_DEEPSEEK_API_KEY")
+            .or_else(|| env.get("DEEPSEEK_API_KEY"))
+        {
+            (LlmProvider::DeepSeek, Some(k))
+        } else if let Some(k) = env.get("OPENAI_API_KEY") {
+            (LlmProvider::OpenAi, Some(k))
+        } else if let Some(k) = env.get("ANTHROPIC_API_KEY") {
+            (LlmProvider::Anthropic, Some(k))
+        } else if let Some(k) = env
+            .get("GEMINI_API_KEY")
+            .or_else(|| env.get("GOOGLE_API_KEY"))
+        {
+            (LlmProvider::Gemini, Some(k))
+        } else if let Some(k) = env.get("OPENROUTER_API_KEY") {
+            (LlmProvider::OpenRouter, Some(k))
+        } else if let Some(k) = env.get("GROQ_API_KEY") {
+            (LlmProvider::Groq, Some(k))
+        } else if let Some(k) = env.get("MISTRAL_API_KEY") {
+            (LlmProvider::Mistral, Some(k))
+        } else if let Some(k) = env.get("XAI_API_KEY") {
+            (LlmProvider::Xai, Some(k))
+        } else if let Some(k) = env.get("CAPIBA_LLM_API_KEY") {
+            let inferred = env
+                .get("CAPIBA_LLM_BASE_URL")
+                .and_then(|u| LlmProvider::infer_from_base_url(&u))
+                .unwrap_or(LlmProvider::OpenAiCompatible);
+            (inferred, Some(k))
+        } else if allow_local_llm
+            && (env.get("CAPIBA_OLLAMA_BASE_URL").is_some() || env.get("OLLAMA_HOST").is_some())
+        {
+            (LlmProvider::Ollama, None)
+        } else {
+            (LlmProvider::DeepSeek, None)
+        };
+
+        let deepseek_base_url = provider_base_url_from_env(env, llm_provider);
+        let deepseek_model = provider_model_from_env(env, llm_provider);
 
         Self {
             ddg_api_url,
+            llm_provider,
             deepseek_base_url,
             deepseek_model,
             deepseek_api_key,
             allow_local_llm,
+            online_server_override,
         }
     }
 
@@ -136,7 +254,83 @@ pub struct FederationRuntime {
     pub pqc_seed: [u8; 32],
 }
 
+static FEDERATION_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<FederationRuntime>>>>> =
+    OnceLock::new();
+
+fn federation_registry() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<FederationRuntime>>>> {
+    FEDERATION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_custody_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let clean = lexical_normalize(&abs);
+
+    let mut suffix = Vec::new();
+    let mut cursor = clean.as_path();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+
+    let mut base = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    lexical_normalize(&base)
+}
+
 impl FederationRuntime {
+    /// Abre ou reutiliza o `FederationRuntime` compartilhado no processo para `custody_path`,
+    /// evitando contenção do lock exclusivo do `redb` entre instâncias de `AppState`.
+    pub fn open_shared(custody_path: &Path, signing_seed: &str) -> StoreResult<Arc<Mutex<Self>>> {
+        let key = normalize_custody_path(custody_path);
+        let mut registry = federation_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+
+        let runtime = Arc::new(Mutex::new(Self::open(custody_path, signing_seed)?));
+        registry.insert(key, Arc::downgrade(&runtime));
+        Ok(runtime)
+    }
+
     pub fn open(custody_path: &Path, signing_seed: &str) -> StoreResult<Self> {
         if let Some(parent) = custody_path.parent()
             && !parent.as_os_str().is_empty()
@@ -326,15 +520,13 @@ impl AppState {
         init_schema(&conn)?;
         ensure_national_foundation(&conn)?;
         seed_fallback_municipalities_catalog(&conn)?;
+        let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
 
         let id_conn = open_identity_connection(&identity_db_path)?;
         init_identity_schema(&id_conn)?;
 
         let keypair = Arc::new(HybridKeypair::from_seed_material(signing_seed)?);
-        let federation = Arc::new(Mutex::new(FederationRuntime::open(
-            &custody_path,
-            signing_seed,
-        )?));
+        let federation = FederationRuntime::open_shared(&custody_path, signing_seed)?;
         Ok(Self {
             db_path,
             identity_db_path,
@@ -451,4 +643,69 @@ pub fn require_citizen_sync(conn: &Connection, token: Option<&str>) -> StoreResu
         });
     };
     Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_federation_runtime_reuses_live_handle_and_releases_on_drop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_state_redb_registry_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let db_path = tmp.join("app.db");
+        let static_dir = tmp.join("static");
+        let web_dir = tmp.join("web");
+
+        let state_a = AppState::new(
+            db_path.clone(),
+            static_dir.clone(),
+            web_dir.clone(),
+            String::from("salt"),
+            "seed-a",
+        )
+        .expect("first AppState");
+
+        let unnormalized_db = tmp.join("nested").join("..").join("app.db");
+        let state_b = AppState::new(
+            unnormalized_db,
+            static_dir.clone(),
+            web_dir.clone(),
+            String::from("salt"),
+            "seed-a",
+        )
+        .expect("second AppState on same custody_path");
+
+        assert!(Arc::ptr_eq(&state_a.federation, &state_b.federation));
+        let weak = Arc::downgrade(&state_a.federation);
+
+        drop(state_a);
+        assert!(weak.upgrade().is_some());
+
+        drop(state_b);
+        assert!(
+            weak.upgrade().is_none(),
+            "last AppState drop must release the FederationRuntime and redb file lock"
+        );
+
+        // Opening again after all AppState instances drop must succeed and allocate a fresh runtime.
+        let state_c = AppState::new(
+            db_path,
+            static_dir,
+            web_dir,
+            String::from("salt"),
+            "seed-a",
+        )
+        .expect("reopen after drop");
+        assert!(weak.upgrade().is_none());
+        drop(state_c);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
