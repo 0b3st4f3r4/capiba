@@ -1127,24 +1127,9 @@ pub async fn activate_municipality(
         )?;
     }
 
-    // Fórum comunitário municipal verificado
-    let org_id = format!("org-{key}-forum-cidadao");
-    tx.execute(
-        "INSERT OR IGNORE INTO community_orgs (
-            id, name, territory_id, org_type, verification_status, contact_public_json, created_at
-         ) VALUES (?1, ?2, ?3, 'forum_comunitario', 'verified', ?4, ?5)",
-        params![
-            org_id,
-            format!("Fórum Comunitário e Rede de Proteção de {}/{}", snap.name, st.uf),
-            mun_tid,
-            json!({"cidade": snap.name, "uf": st.uf}).to_string(),
-            now
-        ],
-    )?;
-
         let pop = snap.population.max(1_000.0);
 
-        // Commit da fundação municipal base (17 autoridades + fórum cidadão) antes do I/O assíncrono
+        // Commit da fundação municipal base (17 autoridades; zero OSCs/fóruns sintéticos) antes do I/O assíncrono
         tx.commit()?;
         let hh = snap.households;
         (lat, lon, pop, hh, now, snap)

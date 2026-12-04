@@ -70,15 +70,23 @@ pub async fn fetch_cnes_public_facilities(
     );
 
     let responses = [r_ubs, r_caps, r_upa, r_hosp];
+    let slices: Vec<&[u8]> = responses.iter().flatten().map(|b| b.as_ref()).collect();
+    parse_cnes_responses(&slices, &summary_url)
+}
+
+pub(crate) fn parse_cnes_responses(
+    responses: &[&[u8]],
+    summary_url: &str,
+) -> OfficialFetchOutcome<Vec<CnesFacility>> {
     let mut combined_bytes = Vec::new();
     let mut ok_calls = 0_usize;
     let mut seen_codes: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
-    for raw_bytes in responses.into_iter().flatten() {
+    for raw_bytes in responses {
         ok_calls += 1;
-        combined_bytes.extend_from_slice(&raw_bytes);
-        let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) else {
+        combined_bytes.extend_from_slice(raw_bytes);
+        let Ok(val) = serde_json::from_slice::<Value>(raw_bytes) else {
             continue;
         };
         let Some(items) = val.get("estabelecimentos").and_then(Value::as_array) else {
@@ -178,19 +186,19 @@ pub async fn fetch_cnes_public_facilities(
 
     if ok_calls == 0 {
         return OfficialFetchOutcome::SourceUnavailable {
-            source_url: summary_url,
+            source_url: summary_url.to_owned(),
             detail: String::from("API CNES/DataSUS indisponível ou timeout nas consultas filtradas."),
         };
     }
 
     let hash = sha256_hex(&combined_bytes);
     if out.is_empty() {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2025),
-            source_url: summary_url,
+            source_url: summary_url.to_owned(),
             payload_sha256: hash,
             detail: String::from(
-                "Consultas CNES filtradas (UBS, CAPS, UPA, Hospital) retornaram HTTP 200 sem estabelecimentos públicos SUS.",
+                "Consultas CNES filtradas (UBS, CAPS, UPA, Hospital) retornaram HTTP 200 com 0 estabelecimentos públicos SUS próprios (zero medido).",
             ),
         };
     }
@@ -199,11 +207,23 @@ pub async fn fetch_cnes_public_facilities(
     OfficialFetchOutcome::Ingested {
         items: out,
         reference_year: Some(2025),
-        source_url: summary_url,
+        source_url: summary_url.to_owned(),
         payload_sha256: hash,
         detail: format!(
             "{cnt} estabelecimentos públicos reais do SUS (UBS/CAPS/UPA/Hospital) ingeridos via CNES/DataSUS."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cnes_http_200_returns_measured_zero() {
+        let empty = br#"{"estabelecimentos":[]}"#;
+        let out = parse_cnes_responses(&[empty.as_slice()], "https://apidadosabertos.saude.gov.br/cnes/estabelecimentos");
+        assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
     }
 }
 

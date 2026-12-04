@@ -712,7 +712,7 @@ pub async fn sync_oscs_ipea(
     }
 
     let mut muns_ingested = 0_usize;
-    let mut muns_omission = 0_usize;
+    let mut muns_measured_zero = 0_usize;
     let mut muns_unavail = 0_usize;
 
     for m in &targets.list {
@@ -737,19 +737,19 @@ pub async fn sync_oscs_ipea(
                 &now,
             )?;
         } else if covered_muns.contains(&m.id) {
-            muns_omission += 1;
+            muns_measured_zero += 1;
             upsert_data_provenance(
                 &tx,
                 &m.id,
                 "B",
                 "mapa_oscs_ipea",
                 source_label,
-                "entity_omission_verified",
+                "measured_zero",
                 Some(2026),
                 0,
                 Some(&used_url),
                 payload_hash.as_deref(),
-                "Base oficial do Mapa das OSCs/IPEA consultada sem OSCs ativas cadastradas neste município.",
+                "Base oficial do Mapa das OSCs/IPEA consultada (HTTP 200) com 0 OSCs ativas cadastradas neste município (zero medido).",
                 &now,
             )?;
         } else {
@@ -775,8 +775,8 @@ pub async fn sync_oscs_ipea(
 
     let status = if muns_ingested > 0 {
         "ingested"
-    } else if muns_omission > 0 {
-        "entity_omission_verified"
+    } else if muns_measured_zero > 0 {
+        "measured_zero"
     } else {
         "source_unavailable"
     };
@@ -811,7 +811,9 @@ pub async fn sync_oscs_ipea(
         community_orgs_upserted: orgs_upserted,
         bairro_matches,
         municipalities_ingested: muns_ingested,
-        municipalities_omission_verified: muns_omission,
+        municipalities_measured_zero: muns_measured_zero,
+        municipalities_inapplicable: 0,
+        municipalities_omission_verified: 0,
         municipalities_unavailable: muns_unavail,
         detail,
     })
@@ -821,6 +823,8 @@ pub async fn sync_oscs_ipea(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::OptionalExtension;
+
     use super::*;
     use crate::connectors::test_helpers::setup_axis_b_test_db;
 
@@ -870,6 +874,32 @@ mod tests {
             )
             .expect("org");
         assert_eq!(org_status, "pending");
+
+        // Campina/SP no mesmo CSV (sem OSCs para Campinas) deve registrar measured_zero, jamais entity_omission_verified
+        let campinas_status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-campinas' AND source_code = 'mapa_oscs_ipea'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("campinas prov query");
+        assert!(campinas_status.is_none());
+
+        let rep_sp = sync_oscs_ipea(&db, &raw_dir, Some("SP"), false)
+            .await
+            .expect("sync oscs sp");
+        assert_eq!(rep_sp.status, "measured_zero");
+        assert_eq!(rep_sp.municipalities_measured_zero, 1);
+        assert_eq!(rep_sp.municipalities_omission_verified, 0);
+        let sp_status: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-campinas' AND source_code = 'mapa_oscs_ipea'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("campinas prov");
+        assert_eq!(sp_status, "measured_zero");
 
         let _ = std::fs::remove_dir_all(&base);
     }

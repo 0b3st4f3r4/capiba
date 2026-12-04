@@ -120,9 +120,25 @@ pub async fn fetch_city_outcomes(
     };
 
     let (b_ideb, b_sim, b_pib) = tokio::join!(fetch(u_ideb), fetch(u_sim), fetch(u_pib));
+    classify_city_outcomes_payloads(
+        b_ideb.as_deref(),
+        b_sim.as_deref(),
+        b_pib.as_deref(),
+        ibge6,
+        &summary_url,
+    )
+}
+
+pub(crate) fn classify_city_outcomes_payloads(
+    b_ideb: Option<&[u8]>,
+    b_sim: Option<&[u8]>,
+    b_pib: Option<&[u8]>,
+    ibge6: &str,
+    summary_url: &str,
+) -> OfficialFetchOutcome<CityOutcomeMetrics> {
     if b_ideb.is_none() && b_sim.is_none() && b_pib.is_none() {
         return OfficialFetchOutcome::SourceUnavailable {
-            source_url: summary_url,
+            source_url: summary_url.to_owned(),
             detail: String::from("API IBGE Pesquisas (IDEB/SIM/PIB) temporariamente indisponível."),
         };
     }
@@ -130,18 +146,18 @@ pub async fn fetch_city_outcomes(
     let mut combined = Vec::new();
     let mut metrics = CityOutcomeMetrics::default();
 
-    if let Some(ref b) = b_ideb {
+    if let Some(b) = b_ideb {
         combined.extend_from_slice(b);
         let m = parse_ibge_pesquisa_map(b, "2023");
         metrics.ideb_anos_iniciais = m.get(&(78187, ibge6.to_owned())).copied();
         metrics.ideb_anos_finais = m.get(&(78192, ibge6.to_owned())).copied();
     }
-    if let Some(ref b) = b_sim {
+    if let Some(b) = b_sim {
         combined.extend_from_slice(b);
         let m = parse_ibge_pesquisa_map(b, "2022");
         metrics.taxa_mortalidade_infantil = m.get(&(30279, ibge6.to_owned())).copied();
     }
-    if let Some(ref b) = b_pib {
+    if let Some(b) = b_pib {
         combined.extend_from_slice(b);
         let m = parse_ibge_pesquisa_map(b, "2021");
         metrics.pib_per_capita_brl = m.get(&(47001, ibge6.to_owned())).copied();
@@ -150,12 +166,12 @@ pub async fn fetch_city_outcomes(
     let hash = sha256_hex(&combined);
     let cnt = metrics.populated_count();
     if cnt == 0 {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2023),
-            source_url: summary_url,
+            source_url: summary_url.to_owned(),
             payload_sha256: hash,
             detail: String::from(
-                "Consulta IBGE Pesquisas (IDEB 2023, SIM 2022, PIB 2021) retornou HTTP 200 sem valores publicados para este município.",
+                "Consulta IBGE Pesquisas (IDEB 2023, SIM 2022, PIB 2021) retornou HTTP 200 com 0 valores publicados para este município (zero medido).",
             ),
         };
     }
@@ -163,7 +179,7 @@ pub async fn fetch_city_outcomes(
     OfficialFetchOutcome::Ingested {
         items: metrics,
         reference_year: Some(2023),
-        source_url: summary_url,
+        source_url: summary_url.to_owned(),
         payload_sha256: hash,
         detail: format!(
             "{cnt} indicadores reais de resultado ingeridos (IDEB 2023 INEP / Mortalidade Infantil 2022 SIM / PIB per capita 2021 IBGE)."
@@ -574,5 +590,22 @@ pub async fn sync_outcomes_batch(
         indicators_inserted,
         renda_inserted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_outcomes_http_200_returns_measured_zero() {
+        let out = classify_city_outcomes_payloads(
+            Some(b"[]"),
+            Some(b"[]"),
+            Some(b"[]"),
+            "261160",
+            "https://servicodados.ibge.gov.br/api/v1/pesquisas/test",
+        );
+        assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+    }
 }
 

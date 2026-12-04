@@ -895,6 +895,16 @@ mod tests {
         assert!(targets.iter().any(|t| t.status == "reference_only" && t.authority_unit_id.contains("sp")));
         assert!(!targets.iter().any(|t| t.authority_unit_id.contains("recife") || t.authority_unit_id.ends_with("-pe")));
 
+        // Nenhum fórum sintético `org-%-forum-cidadao` pode ser criado ao ativar município
+        let synthetic_forums: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM community_orgs WHERE id LIKE 'org-%-forum-cidadao'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count synthetic forums");
+        assert_eq!(synthetic_forums, 0);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

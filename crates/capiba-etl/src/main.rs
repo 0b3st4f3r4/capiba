@@ -14,6 +14,9 @@ use capiba_etl::connectors::senado::ingest_senado_mandates;
 use capiba_etl::connectors::sipia::sync_sipia_cts;
 use capiba_etl::connectors::suas::sync_suas_mds;
 use capiba_etl::connectors::tse::{import_tse_candidates_csv, sync_tse_cycles};
+use capiba_etl::maintenance::{
+    migrate_identity, purge_synthetic,
+};
 use capiba_etl::national::orchestrator::{
     ActivateMunicipalityInput, DEFAULT_MIN_ACTIVATION_POPULATION,
     activate_municipalities_above_population, activate_municipality, run_national_brazil_etl,
@@ -21,8 +24,71 @@ use capiba_etl::national::orchestrator::{
 };
 use capiba_etl::EtlOptions;
 
+fn parse_maintenance_subcommand() -> Option<i32> {
+    let mut raw_args = std::env::args().skip(1).peekable();
+    let first = raw_args.peek()?.clone();
+    if first != "purge-synthetic" && first != "migrate-identity" {
+        return None;
+    }
+    let cmd = raw_args.next()?;
+    let mut db_path: Option<PathBuf> = None;
+    let mut identity_db_path: Option<PathBuf> = None;
+
+    while let Some(arg) = raw_args.next() {
+        match arg.as_str() {
+            "--db" | "--db-path" => {
+                db_path = raw_args.next().map(PathBuf::from);
+            }
+            "--identity-db" => {
+                identity_db_path = raw_args.next().map(PathBuf::from);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(db) = db_path else {
+        eprintln!("Uso: capiba-etl {cmd} --db <caminho_db>");
+        return Some(1);
+    };
+
+    if cmd == "purge-synthetic" {
+        return match purge_synthetic(&db) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                Some(0)
+            }
+            Err(err) => {
+                eprintln!("Erro ao executar purge-synthetic: {err}");
+                Some(1)
+            }
+        };
+    }
+
+    let Some(id_db) = identity_db_path else {
+        eprintln!("Uso: capiba-etl migrate-identity --db <public_db> --identity-db <identity_db>");
+        return Some(1);
+    };
+    match migrate_identity(&db, &id_db) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            Some(0)
+        }
+        Err(err) => {
+            eprintln!("Erro ao executar migrate-identity: {err}");
+            Some(1)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if let Some(code) = parse_maintenance_subcommand() {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     let mut opts = EtlOptions::default();
     let mut explicit_db_path = capiba_store::env_file::get_env_var("CAPIBA_DB_PATH").is_some();
     let mut ibge_code: Option<String> = None;

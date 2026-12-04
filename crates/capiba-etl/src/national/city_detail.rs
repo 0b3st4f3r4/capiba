@@ -70,7 +70,7 @@ pub fn municipality_has_full_detail(conn: &Connection, mun_tid: &str) -> StoreRe
 /// Enriquece qualquer município brasileiro sob a política **Zero Dado Sintético em Produção**:
 /// ingere exclusivamente fontes oficiais primárias (IBGE Localidades/Malhas/Censo 2022, SICONFI,
 /// CNES/DataSUS, PNCP) e registra em `territory_data_provenance` o status auditável de todos os
-/// 6 eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`).
+/// 6 eixos (`ingested`, `measured_zero`, `inapplicable`, `entity_omission_verified`, `connector_pending`, `source_unavailable`).
 pub async fn enrich_municipality_full_detail(
     db_path: &Path,
     params_in: &EnrichCityParams<'_>,
@@ -92,10 +92,11 @@ pub async fn enrich_municipality_full_detail(
         fetch_ibge_censo2022_ages(params_in.ibge_code, params_in.online),
         fetch_cnes_public_facilities(params_in.ibge_code, params_in.online),
         fetch_siconfi_loa(params_in.ibge_code, params_in.online),
-        crate::connectors::pncp::fetch_city_pncp_contracts(
+        crate::connectors::pncp::fetch_city_pncp_contracts_with_pop(
             params_in.ibge_code,
             params_in.city_name,
             st.uf,
+            Some(params_in.population),
             params_in.online,
         ),
         crate::connectors::amendments::fetch_transferegov_emendas_for_city(params_in.city_name, st.uf, params_in.online),
@@ -702,7 +703,7 @@ pub async fn enrich_municipality_full_detail(
         indicators_count,
         facilities_count: cnes_live_count,
         authorities_count: 17,
-        orgs_count: 1,
+        orgs_count: 0,
         mandates_count: 0,
         loa_rows_count,
         contracts_count,

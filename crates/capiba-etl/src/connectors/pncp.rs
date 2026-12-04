@@ -19,9 +19,10 @@ use crate::common::bairro_match::slugify;
 use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, percent_encode_query};
-use crate::common::provenance::OfficialFetchOutcome;
+use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance};
 use crate::connectors::qsa::{
-    QsaCompanyResult, fetch_rfb_qsa_for_cnpj, persist_qsa_company_result,
+    QsaCompanyResult, fetch_rfb_qsa_for_cnpj, is_qsa_structurally_inapplicable,
+    persist_qsa_company_result,
 };
 use crate::connectors::siconfi::{SICONFI_ENTES_URL, get_siconfi_municipal_cnpj};
 
@@ -106,12 +107,12 @@ pub async fn fetch_pncp_contracts(
         .cloned()
         .unwrap_or_default();
     if items.is_empty() {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2025),
             source_url: url,
             payload_sha256: hash,
             detail: String::from(
-                "Omissão verificada (Lei 14.133/2021): consulta PNCP retornou HTTP 200 com 0 contratos publicados para o município em 2024–2025.",
+                "Consulta PNCP por codigoMunicipioIbge retornou HTTP 200 com 0 contratos indexados em 2024–2025 (zero medido).",
             ),
         };
     }
@@ -254,6 +255,8 @@ pub struct RealPncpContract {
 pub struct PncpQsaSyncReport {
     pub municipalities_checked: usize,
     pub municipalities_ingested: usize,
+    pub municipalities_measured_zero: usize,
+    pub municipalities_inapplicable: usize,
     pub municipalities_omission_verified: usize,
     pub municipalities_unavailable: usize,
     pub contractors_upserted: usize,
@@ -712,17 +715,95 @@ async fn resolve_municipal_cnpj(ibge_code: &str, mun_name: &str, uf: &str) -> Op
     resolve_municipal_cnpj_via_pncp_orgaos(ibge_code, mun_name, uf).await
 }
 
+/// Classifica o resultado de janelas PNCP sem contratos coletados:
+/// - Qualquer erro HTTP (422, 429, 5xx) ou timeout mantém `SourceUnavailable` (nunca penaliza);
+/// - Município <= 20 mil hab (Lei 14.133/2021 art. 176) ou HTTP 204/sem confirmação JSON completa -> `MeasuredZero`;
+/// - Todas as janelas com HTTP 200 JSON explícito (`totalRegistros = 0`) em ente sujeito à obrigação -> `EntityOmissionVerified`.
+pub(crate) fn classify_pncp_empty_windows(
+    cnpj_orgao: &str,
+    population: Option<f64>,
+    total_windows: usize,
+    verified_empty_windows: &[(i64, String, String, bool)],
+    had_unavailable_window: bool,
+    last_error_url: &str,
+    last_error_detail: &str,
+) -> OfficialFetchOutcome<Vec<RealPncpContract>> {
+    if had_unavailable_window
+        || verified_empty_windows.is_empty()
+        || verified_empty_windows.len() < total_windows
+    {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: last_error_url.to_owned(),
+            detail: last_error_detail.to_owned(),
+        };
+    }
+
+    let (yr, url, hash, _) = verified_empty_windows[0].clone();
+    let years_list: Vec<String> = verified_empty_windows
+        .iter()
+        .map(|(y, _, _, _)| y.to_string())
+        .collect();
+
+    if population.is_some_and(|p| p <= 20_000.0) {
+        return OfficialFetchOutcome::MeasuredZero {
+            reference_year: Some(yr),
+            source_url: url,
+            payload_sha256: hash,
+            detail: format!(
+                "Município <= 20 mil habitantes (Lei 14.133/2021 art. 176): consulta PNCP para CNPJ {cnpj_orgao} retornou 0 contratos nas janelas {} (zero medido, sem omissão legal).",
+                years_list.join("/")
+            ),
+        };
+    }
+
+    if !verified_empty_windows
+        .iter()
+        .all(|(_, _, _, explicit_json)| *explicit_json)
+    {
+        return OfficialFetchOutcome::MeasuredZero {
+            reference_year: Some(yr),
+            source_url: url,
+            payload_sha256: hash,
+            detail: format!(
+                "Consulta PNCP para CNPJ {cnpj_orgao} retornou HTTP 204/corpo vazio nas janelas {} sem confirmação JSON integral de omissão (zero medido).",
+                years_list.join("/")
+            ),
+        };
+    }
+
+    OfficialFetchOutcome::EntityOmissionVerified {
+        reference_year: Some(yr),
+        source_url: url,
+        payload_sha256: hash,
+        detail: format!(
+            "Omissão legal verificada (Lei 14.133/2021 art. 94/174): consulta PNCP para CNPJ {cnpj_orgao} retornou HTTP 200 JSON com totalRegistros=0 em todas as janelas {}.",
+            years_list.join("/")
+        ),
+    }
+}
+
 /// Busca contratos públicos reais de um município no PNCP (`https://pncp.gov.br/api/consulta/v1/contratos`)
 /// usando janelas válidas `<= 365` dias (2026, 2025, 2024) e `cnpjOrgao` oficial da Prefeitura.
 ///
 /// Nunca fabrica contratos sintéticos e distingue explicitamente:
 /// - `Ingested`: contratos reais obtidos com `SHA-256` verificável;
-/// - `EntityOmissionVerified`: consulta HTTP 200/204 concluída com 0 contratos nas janelas testadas;
-/// - `SourceUnavailable`: erro de rede, timeout ou CNPJ do ente não resolvido (não penaliza o ente).
+/// - `MeasuredZero`: consulta concluída com 0 contratos sem configurar omissão legal verificável (ex.: <= 20k hab art. 176 ou HTTP 204);
+/// - `EntityOmissionVerified`: todas as janelas retornaram HTTP 200 JSON (`totalRegistros=0`) em ente obrigado;
+/// - `SourceUnavailable`: erro de rede, timeout, HTTP 422/429 ou CNPJ do ente não resolvido (não penaliza o ente).
 pub async fn fetch_city_pncp_contracts(
     ibge_code: &str,
     mun_name: &str,
     uf: &str,
+    online: bool,
+) -> OfficialFetchOutcome<Vec<RealPncpContract>> {
+    fetch_city_pncp_contracts_with_pop(ibge_code, mun_name, uf, None, online).await
+}
+
+pub async fn fetch_city_pncp_contracts_with_pop(
+    ibge_code: &str,
+    mun_name: &str,
+    uf: &str,
+    population: Option<f64>,
     online: bool,
 ) -> OfficialFetchOutcome<Vec<RealPncpContract>> {
     let default_url = format!("{PNCP_CONTRACTS_BASE}?codigoMunicipioIbge={ibge_code}");
@@ -757,12 +838,14 @@ pub async fn fetch_city_pncp_contracts(
     let mut best_year: Option<i64> = None;
     let mut best_url: Option<String> = None;
     let mut total_reported: i64 = 0;
-    let mut verified_empty_windows: Vec<(i64, String, String)> = Vec::new();
+    let mut verified_empty_windows: Vec<(i64, String, String, bool)> = Vec::new();
+    let mut had_unavailable_window = false;
     let mut last_error_url = format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_orgao}");
     let mut last_error_detail = String::from("API PNCP temporariamente indisponível.");
 
     for win in &windows {
         if let Err(err) = validate_pncp_window(&win.start_yyyymmdd, &win.end_yyyymmdd) {
+            had_unavailable_window = true;
             last_error_detail = err;
             continue;
         }
@@ -780,6 +863,7 @@ pub async fn fetch_city_pncp_contracts(
         {
             Ok(r) => r,
             Err(e) => {
+                had_unavailable_window = true;
                 last_error_detail = format!(
                     "Timeout ou erro de rede na API PNCP ({}–{}): {e} — não penaliza o ente.",
                     win.start_yyyymmdd, win.end_yyyymmdd
@@ -792,11 +876,12 @@ pub async fn fetch_city_pncp_contracts(
         if status.as_u16() == 204 {
             let marker = format!("PNCP_HTTP_204|{url}");
             let h = sha256_hex(marker.as_bytes());
-            verified_empty_windows.push((win.fiscal_year, url, h));
+            verified_empty_windows.push((win.fiscal_year, url, h, false));
             continue;
         }
 
         if !status.is_success() {
+            had_unavailable_window = true;
             let body_snippet = resp
                 .text()
                 .await
@@ -811,6 +896,7 @@ pub async fn fetch_city_pncp_contracts(
         }
 
         let Ok(raw_bytes) = resp.bytes().await else {
+            had_unavailable_window = true;
             last_error_detail = String::from("Erro ao ler resposta da API PNCP.");
             continue;
         };
@@ -818,27 +904,31 @@ pub async fn fetch_city_pncp_contracts(
         if raw_bytes.is_empty() {
             let marker = format!("PNCP_EMPTY_200|{url}");
             let h = sha256_hex(marker.as_bytes());
-            verified_empty_windows.push((win.fiscal_year, url, h));
+            verified_empty_windows.push((win.fiscal_year, url, h, false));
             continue;
         }
 
         let parsed = match parse_pncp_contracts_payload(&raw_bytes, Some(ibge_code)) {
             Ok(items) => items,
             Err(e) => {
+                had_unavailable_window = true;
                 last_error_detail = e;
                 continue;
             }
         };
 
+        let json_total_registros = serde_json::from_slice::<Value>(&raw_bytes)
+            .ok()
+            .and_then(|v| v.get("totalRegistros").and_then(Value::as_i64));
+
         if parsed.is_empty() {
             let h = sha256_hex(&raw_bytes);
-            verified_empty_windows.push((win.fiscal_year, url, h));
+            let explicit_zero = json_total_registros.is_none_or(|t| t == 0);
+            verified_empty_windows.push((win.fiscal_year, url, h, explicit_zero));
             continue;
         }
 
-        if let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes)
-            && let Some(tr) = val.get("totalRegistros").and_then(Value::as_i64)
-        {
+        if let Some(tr) = json_total_registros {
             total_reported += tr;
         }
 
@@ -881,26 +971,15 @@ pub async fn fetch_city_pncp_contracts(
         };
     }
 
-    if let Some((yr, url, hash)) = verified_empty_windows.first().cloned() {
-        let years_list: Vec<String> = verified_empty_windows
-            .iter()
-            .map(|(y, _, _)| y.to_string())
-            .collect();
-        return OfficialFetchOutcome::EntityOmissionVerified {
-            reference_year: Some(yr),
-            source_url: url,
-            payload_sha256: hash,
-            detail: format!(
-                "Omissão verificada (Lei 14.133/2021): consulta PNCP para CNPJ {cnpj_orgao} retornou 0 contratos publicados nas janelas {}.",
-                years_list.join("/")
-            ),
-        };
-    }
-
-    OfficialFetchOutcome::SourceUnavailable {
-        source_url: last_error_url,
-        detail: last_error_detail,
-    }
+    classify_pncp_empty_windows(
+        &cnpj_orgao,
+        population,
+        windows.len(),
+        &verified_empty_windows,
+        had_unavailable_window,
+        &last_error_url,
+        &last_error_detail,
+    )
 }
 
 /// Resolve uma `authority_unit_id` existente no banco para o município e macrocampo LOA,
@@ -1103,62 +1182,16 @@ fn record_pncp_provenance(
     persisted_count: usize,
     checked_at: &str,
 ) -> StoreResult<()> {
-    const LABEL: &str = "PNCP — Contratos Públicos Oficiais (Lei 14.133/2021)";
-    match outcome {
-        OfficialFetchOutcome::Ingested {
-            reference_year,
-            source_url,
-            payload_sha256,
-            detail,
-            ..
-        } => upsert_data_provenance(
-            tx,
-            mun_tid,
-            "A",
-            "pncp_contracts",
-            LABEL,
-            "ingested",
-            *reference_year,
-            persisted_count as i64,
-            Some(source_url.as_str()),
-            Some(payload_sha256.as_str()),
-            detail,
-            checked_at,
-        ),
-        OfficialFetchOutcome::EntityOmissionVerified {
-            reference_year,
-            source_url,
-            payload_sha256,
-            detail,
-        } => upsert_data_provenance(
-            tx,
-            mun_tid,
-            "A",
-            "pncp_contracts",
-            LABEL,
-            "entity_omission_verified",
-            *reference_year,
-            0,
-            Some(source_url.as_str()),
-            Some(payload_sha256.as_str()),
-            detail,
-            checked_at,
-        ),
-        OfficialFetchOutcome::SourceUnavailable { source_url, detail } => upsert_data_provenance(
-            tx,
-            mun_tid,
-            "A",
-            "pncp_contracts",
-            LABEL,
-            "source_unavailable",
-            None,
-            0,
-            Some(source_url.as_str()),
-            None,
-            detail,
-            checked_at,
-        ),
-    }
+    record_outcome_provenance(
+        tx,
+        mun_tid,
+        "A",
+        "pncp_contracts",
+        "PNCP — Contratos Públicos Oficiais (Lei 14.133/2021)",
+        outcome,
+        |_| persisted_count as i64,
+        checked_at,
+    )
 }
 
 
@@ -1168,6 +1201,7 @@ struct ActiveCityTarget {
     name: String,
     ibge_code: String,
     uf: String,
+    population: Option<f64>,
 }
 
 fn load_active_municipalities(
@@ -1182,13 +1216,16 @@ fn load_active_municipalities(
     let mut rows = Vec::new();
     if let Some(ref parent_id) = uf_parent {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT m.id, m.name, m.ibge_code, m.parent_id
+            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
+             LEFT JOIN territory_indicators ti
+               ON ti.territory_id = m.id AND ti.metric_key = 'populacao_total'
              WHERE m.level = 'municipality'
                AND m.ibge_code IS NOT NULL
                AND length(m.ibge_code) = 7
                AND m.parent_id = ?1
+             GROUP BY m.id, m.name, m.ibge_code, m.parent_id
              ORDER BY m.id ASC",
         )?;
         let iter = stmt.query_map([parent_id], |r| {
@@ -1202,6 +1239,7 @@ fn load_active_municipalities(
                 name: r.get(1)?,
                 ibge_code: r.get(2)?,
                 uf,
+                population: r.get(4)?,
             })
         })?;
         for item in iter {
@@ -1209,12 +1247,15 @@ fn load_active_municipalities(
         }
     } else {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT m.id, m.name, m.ibge_code, m.parent_id
+            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
+             LEFT JOIN territory_indicators ti
+               ON ti.territory_id = m.id AND ti.metric_key = 'populacao_total'
              WHERE m.level = 'municipality'
                AND m.ibge_code IS NOT NULL
                AND length(m.ibge_code) = 7
+             GROUP BY m.id, m.name, m.ibge_code, m.parent_id
              ORDER BY m.id ASC",
         )?;
         let iter = stmt.query_map([], |r| {
@@ -1228,6 +1269,7 @@ fn load_active_municipalities(
                 name: r.get(1)?,
                 ibge_code: r.get(2)?,
                 uf,
+                population: r.get(4)?,
             })
         })?;
         for item in iter {
@@ -1269,15 +1311,28 @@ pub async fn sync_pncp_and_qsa(
         let outcomes: Vec<(&ActiveCityTarget, OfficialFetchOutcome<Vec<RealPncpContract>>)> =
             if pair.len() == 2 {
                 let (o0, o1) = tokio::join!(
-                    fetch_city_pncp_contracts(&pair[0].ibge_code, &pair[0].name, &pair[0].uf, online),
-                    fetch_city_pncp_contracts(&pair[1].ibge_code, &pair[1].name, &pair[1].uf, online),
+                    fetch_city_pncp_contracts_with_pop(
+                        &pair[0].ibge_code,
+                        &pair[0].name,
+                        &pair[0].uf,
+                        pair[0].population,
+                        online
+                    ),
+                    fetch_city_pncp_contracts_with_pop(
+                        &pair[1].ibge_code,
+                        &pair[1].name,
+                        &pair[1].uf,
+                        pair[1].population,
+                        online
+                    ),
                 );
                 vec![(&pair[0], o0), (&pair[1], o1)]
             } else {
-                let o0 = fetch_city_pncp_contracts(
+                let o0 = fetch_city_pncp_contracts_with_pop(
                     &pair[0].ibge_code,
                     &pair[0].name,
                     &pair[0].uf,
+                    pair[0].population,
                     online,
                 )
                 .await;
@@ -1306,6 +1361,12 @@ pub async fn sync_pncp_and_qsa(
                     report.contractors_upserted += c_up;
                     report.contracts_upserted += ct_up;
                     report.municipalities_ingested += 1;
+                }
+                OfficialFetchOutcome::MeasuredZero { .. } => {
+                    report.municipalities_measured_zero += 1;
+                }
+                OfficialFetchOutcome::Inapplicable { .. } => {
+                    report.municipalities_inapplicable += 1;
                 }
                 OfficialFetchOutcome::EntityOmissionVerified { .. } => {
                     report.municipalities_omission_verified += 1;
@@ -1360,6 +1421,7 @@ pub async fn sync_pncp_and_qsa(
         let mut city_last_source_url: Option<String> = None;
         let mut city_had_success = false;
         let mut city_had_existing_qsa = false;
+        let mut city_all_inapplicable = true;
 
         for (cid, cnpj, already_has_qsa) in &top_contractors {
             if *already_has_qsa {
@@ -1388,6 +1450,9 @@ pub async fn sync_pncp_and_qsa(
             };
 
             if let Some(qsa) = qsa_opt {
+                if !is_qsa_structurally_inapplicable(&qsa) {
+                    city_all_inapplicable = false;
+                }
                 let mut conn = open_connection(db_path)?;
                 let tx = conn.transaction()?;
                 let inserted = persist_qsa_company_result(&tx, cid, &qsa)?;
@@ -1441,20 +1506,31 @@ pub async fn sync_pncp_and_qsa(
             report.qsa_municipalities_enriched += 1;
         } else if city_had_success {
             let combined_hash = sha256_hex(city_qsa_hashes.join("|").as_bytes());
+            let (qsa_status, qsa_detail) = if city_all_inapplicable {
+                (
+                    "inapplicable",
+                    "CNPJs consultados na Receita Federal retornaram HTTP 200 sem QSA por natureza jurídica (S.A./Empresário Individual/órgão público — estruturalmente inaplicável).",
+                )
+            } else {
+                (
+                    "measured_zero",
+                    "CNPJs consultados na Receita Federal retornaram HTTP 200 com 0 sócios listados no QSA (zero medido).",
+                )
+            };
             upsert_data_provenance(
                 &conn,
                 &city.territory_id,
                 "A",
                 "rfb_qsa",
                 "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
-                "entity_omission_verified",
+                qsa_status,
                 Some(ref_year),
                 0,
                 city_last_source_url
                     .as_deref()
                     .or(Some("https://brasilapi.com.br/api/cnpj/v1/")),
                 Some(&combined_hash),
-                "CNPJs consultados na Receita Federal retornaram HTTP 200 sem sócios listados no QSA (ex.: empresa individual/S.A.).",
+                qsa_detail,
                 &now,
             )?;
         } else if !city_had_existing_qsa {
@@ -1687,6 +1763,8 @@ mod tests {
         let qsa = QsaCompanyResult {
             cnpj_digits: String::from("57423612000104"),
             razao_social: Some(String::from("RLIMP SERVICOS LTDA")),
+            natureza_juridica: Some(String::from("206-2 - Sociedade Empresária Limitada")),
+            codigo_natureza_juridica: Some(2062),
             data_inicio_atividade: Some(String::from("2024-09-25")),
             partners: vec![crate::fase2::QsaPartner {
                 nome_socio: String::from("RAFAEL FERRAZ CUNHA FERREIRA"),
@@ -1739,6 +1817,74 @@ mod tests {
         assert_eq!(pncp_status, "source_unavailable");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pncp_empty_windows_distinguish_unavailable_measured_zero_and_legal_omission() {
+        let empty_3 = vec![
+            (2026, String::from("https://pncp.gov.br/2026"), String::from("h1"), true),
+            (2025, String::from("https://pncp.gov.br/2025"), String::from("h2"), true),
+            (2024, String::from("https://pncp.gov.br/2024"), String::from("h3"), true),
+        ];
+
+        // 1. Erro HTTP 422/429/timeout em qualquer janela -> SourceUnavailable (nunca omissão!)
+        let err_out = classify_pncp_empty_windows(
+            "10565000000192",
+            Some(500_000.0),
+            3,
+            &empty_3[..2],
+            true,
+            "https://pncp.gov.br/2024",
+            "API PNCP respondeu HTTP 429",
+        );
+        assert!(matches!(
+            err_out,
+            OfficialFetchOutcome::SourceUnavailable { .. }
+        ));
+
+        // 2. Município <= 20k hab (Lei 14.133/2021 art. 176) -> MeasuredZero
+        let small_mun = classify_pncp_empty_windows(
+            "10565000000192",
+            Some(12_000.0),
+            3,
+            &empty_3,
+            false,
+            "https://pncp.gov.br/2026",
+            "ok",
+        );
+        assert!(matches!(small_mun, OfficialFetchOutcome::MeasuredZero { .. }));
+
+        // 3. HTTP 204 sem confirmação JSON totalRegistros=0 -> MeasuredZero
+        let http_204 = vec![
+            (2026, String::from("https://pncp.gov.br/2026"), String::from("h1"), false),
+            (2025, String::from("https://pncp.gov.br/2025"), String::from("h2"), true),
+            (2024, String::from("https://pncp.gov.br/2024"), String::from("h3"), true),
+        ];
+        let no_json = classify_pncp_empty_windows(
+            "10565000000192",
+            Some(150_000.0),
+            3,
+            &http_204,
+            false,
+            "https://pncp.gov.br/2026",
+            "ok",
+        );
+        assert!(matches!(no_json, OfficialFetchOutcome::MeasuredZero { .. }));
+
+        // 4. Todas as 3 janelas HTTP 200 JSON explícito com 0 contratos em ente > 20k hab -> EntityOmissionVerified
+        let omission = classify_pncp_empty_windows(
+            "10565000000192",
+            Some(150_000.0),
+            3,
+            &empty_3,
+            false,
+            "https://pncp.gov.br/2026",
+            "ok",
+        );
+        assert!(matches!(
+            omission,
+            OfficialFetchOutcome::EntityOmissionVerified { .. }
+        ));
     }
 }
 

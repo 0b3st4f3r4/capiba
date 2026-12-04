@@ -95,10 +95,20 @@ pub async fn fetch_transferegov_emendas_for_city(
             detail: String::from("Erro ao ler payload TransfereGov."),
         };
     };
-    let hash = sha256_hex(&raw_bytes);
-    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&raw_bytes) else {
+    parse_transferegov_emendas_payload(&raw_bytes, &city_ascii, &url)
+}
+
+/// Interpreta o payload JSON HTTP 200 da API TransfereGov/MGI para o município.
+/// Retorna `MeasuredZero` (nunca `EntityOmissionVerified`) quando há 0 emendas no payload.
+pub(crate) fn parse_transferegov_emendas_payload(
+    raw_bytes: &[u8],
+    city_ascii: &str,
+    url: &str,
+) -> OfficialFetchOutcome<Vec<TransfereGovEmenda>> {
+    let hash = sha256_hex(raw_bytes);
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(raw_bytes) else {
         return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
+            source_url: url.to_owned(),
             detail: String::from("JSON inválido retornado pelo TransfereGov."),
         };
     };
@@ -197,12 +207,12 @@ pub async fn fetch_transferegov_emendas_for_city(
     }
 
     if out.is_empty() {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2024),
-            source_url: url,
+            source_url: url.to_owned(),
             payload_sha256: hash,
             detail: String::from(
-                "Consulta TransfereGov/MGI concluída (HTTP 200): nenhuma Transferência Especial registrada para o município em 2023–2025.",
+                "Consulta TransfereGov/MGI concluída (HTTP 200): nenhuma Transferência Especial registrada para o município em 2023–2025 (zero medido, não omissão).",
             ),
         };
     }
@@ -211,7 +221,7 @@ pub async fn fetch_transferegov_emendas_for_city(
     OfficialFetchOutcome::Ingested {
         items: out,
         reference_year: Some(2024),
-        source_url: url,
+        source_url: url.to_owned(),
         payload_sha256: hash,
         detail: format!(
             "{cnt} emendas parlamentares reais (Transferências Especiais) ingeridas via TransfereGov/MGI."
@@ -332,6 +342,21 @@ pub fn persist_transferegov_emendas(
     }
 
     Ok(inserted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_transferegov_http_200_returns_measured_zero_never_omission() {
+        let out = parse_transferegov_emendas_payload(
+            b"[]",
+            "RECIFE",
+            "https://api.transferegov.gestao.gov.br/transferenciasespeciais/plano_acao_especial",
+        );
+        assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+    }
 }
 
 

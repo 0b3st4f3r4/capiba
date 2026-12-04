@@ -6,6 +6,7 @@
 
 pub mod common;
 pub mod connectors;
+pub mod maintenance;
 pub mod national;
 pub mod offline_fixture;
 

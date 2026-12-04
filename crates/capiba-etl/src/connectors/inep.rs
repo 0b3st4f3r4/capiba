@@ -389,6 +389,8 @@ pub async fn sync_inep_schools(
             community_orgs_upserted: 0,
             bairro_matches: 0,
             municipalities_ingested: 0,
+            municipalities_measured_zero: 0,
+            municipalities_inapplicable: 0,
             municipalities_omission_verified: 0,
             municipalities_unavailable: targets.list.len(),
             detail: format!(
@@ -464,7 +466,7 @@ pub async fn sync_inep_schools(
     let count_by_mun = stream_res.count_by_mun;
 
     let mut muns_ingested = 0_usize;
-    let mut muns_omission = 0_usize;
+    let mut muns_measured_zero = 0_usize;
 
     for m in &targets.list {
         let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
@@ -487,20 +489,20 @@ pub async fn sync_inep_schools(
                 &now,
             )?;
         } else {
-            muns_omission += 1;
+            muns_measured_zero += 1;
             upsert_data_provenance(
                 &tx,
                 &m.id,
                 "B",
                 "inep_censo_escolar",
                 source_label,
-                "entity_omission_verified",
+                "measured_zero",
                 Some(ref_year),
                 0,
                 Some(&used_url),
                 payload_hash.as_deref(),
                 &format!(
-                    "Microdados oficiais do Censo Escolar INEP {ref_year} processados sem escolas públicas ativas registradas para este município."
+                    "Microdados oficiais do Censo Escolar INEP {ref_year} processados com 0 escolas públicas ativas para este município (zero medido)."
                 ),
                 &now,
             )?;
@@ -512,7 +514,7 @@ pub async fn sync_inep_schools(
     let status = if muns_ingested > 0 {
         "ingested"
     } else {
-        "entity_omission_verified"
+        "measured_zero"
     };
 
     Ok(AxisBSyncReport {
@@ -530,7 +532,9 @@ pub async fn sync_inep_schools(
         community_orgs_upserted: 0,
         bairro_matches,
         municipalities_ingested: muns_ingested,
-        municipalities_omission_verified: muns_omission,
+        municipalities_measured_zero: muns_measured_zero,
+        municipalities_inapplicable: 0,
+        municipalities_omission_verified: 0,
         municipalities_unavailable: 0,
         detail: format!(
             "{facilities_upserted} escolas/creches públicas reais do INEP {ref_year} sincronizadas em {muns_ingested} municípios ({bairro_matches} vinculadas a bairros oficiais IBGE)."
@@ -744,6 +748,42 @@ mod tests {
         assert_eq!(ft2, "school");
         assert_eq!(sph2, "state");
         assert_eq!(tid2, "br-sp-campinas-ibgeb-3509502001");
+
+        // Município ativo sem escolas no CSV oficial -> measured_zero (jamais entity_omission_verified)
+        conn.execute(
+            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp-zerada', 'br-sp', 'municipality', 'Cidade Sem Escola CSV', '3599999', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("ins zerada");
+        upsert_data_provenance(
+            &conn,
+            "br-sp-zerada",
+            "B",
+            "inep_censo_escolar",
+            "INEP",
+            "connector_pending",
+            None,
+            0,
+            None,
+            None,
+            "pending",
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("prov zerada");
+        let rep2 = sync_inep_schools(&db, &raw_dir, Some("SP"), false)
+            .await
+            .expect("sync inep sp");
+        assert_eq!(rep2.municipalities_measured_zero, 1);
+        assert_eq!(rep2.municipalities_omission_verified, 0);
+        let z_status: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-zerada' AND source_code = 'inep_censo_escolar'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("z status");
+        assert_eq!(z_status, "measured_zero");
 
         let _ = std::fs::remove_dir_all(&base);
     }

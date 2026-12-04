@@ -718,7 +718,7 @@ pub async fn sync_suas_mds(
     }
 
     let mut muns_ingested = 0_usize;
-    let mut muns_omission = 0_usize;
+    let mut muns_measured_zero = 0_usize;
     let mut muns_unavail = 0_usize;
 
     for m in &targets.list {
@@ -742,19 +742,19 @@ pub async fn sync_suas_mds(
                 &now,
             )?;
         } else if ufs_ok.contains(&m.uf) {
-            muns_omission += 1;
+            muns_measured_zero += 1;
             upsert_data_provenance(
                 &tx,
                 &m.id,
                 "B",
                 "censo_suas_mds",
                 source_label,
-                "entity_omission_verified",
+                "measured_zero",
                 Some(2026),
                 0,
                 Some(CADSUAS_FORM_URL),
                 combined_hash.as_deref(),
-                "Consulta oficial ao CadSUAS/MDS concluída sem unidades CRAS/CREAS/Centro POP registradas para este município.",
+                "Consulta oficial ao CadSUAS/MDS concluída (HTTP 200) com 0 unidades CRAS/CREAS/Centro POP registradas para este município (zero medido).",
                 &now,
             )?;
         } else {
@@ -780,8 +780,8 @@ pub async fn sync_suas_mds(
 
     let status = if muns_ingested > 0 {
         "ingested"
-    } else if muns_omission > 0 {
-        "entity_omission_verified"
+    } else if muns_measured_zero > 0 {
+        "measured_zero"
     } else {
         "source_unavailable"
     };
@@ -817,7 +817,9 @@ pub async fn sync_suas_mds(
         community_orgs_upserted: 0,
         bairro_matches,
         municipalities_ingested: muns_ingested,
-        municipalities_omission_verified: muns_omission,
+        municipalities_measured_zero: muns_measured_zero,
+        municipalities_inapplicable: 0,
+        municipalities_omission_verified: 0,
         municipalities_unavailable: muns_unavail,
         detail,
     })
@@ -951,6 +953,23 @@ mod tests {
             )
             .expect("prov");
         assert_eq!(prov_status, "ingested");
+
+        // UF sem unidades no CadSUAS (JSON vazio []) -> measured_zero, jamais entity_omission_verified
+        std::fs::write(suas_dir.join("cadsuas_sp.json"), b"[]").expect("write empty sp");
+        let rep_sp = sync_suas_mds(&db, &raw_dir, Some("SP"), false)
+            .await
+            .expect("sync suas sp");
+        assert_eq!(rep_sp.status, "measured_zero");
+        assert_eq!(rep_sp.municipalities_measured_zero, 1);
+        assert_eq!(rep_sp.municipalities_omission_verified, 0);
+        let sp_prov: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-campinas' AND source_code = 'censo_suas_mds'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sp prov");
+        assert_eq!(sp_prov, "measured_zero");
 
         let _ = std::fs::remove_dir_all(&base);
     }

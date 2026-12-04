@@ -1,0 +1,854 @@
+//! Manutenção operacional e saneamento de verdade/segurança em bancos Capiba:
+//! - `purge_synthetic`: remove dados sintéticos/piloto e reclassifica falsos positivos de omissão
+//!   em `territory_data_provenance` dentro de transação atômica (sem tocar em `audit_ledger`);
+//! - `migrate_identity`: isola todas as tabelas PII `citizen_*` em banco separado com permissão 0600
+//!   e remove as tabelas `citizen_*` do banco público.
+
+use std::path::Path;
+
+use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::error::{StoreError, StoreResult};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+/// Schema standalone do banco de identidade (`citizen_*` sem FKs cross-DB para `territories`
+/// ou `public_facilities`), compatível com `sql/identity_schema.sql`.
+pub const IDENTITY_SCHEMA_SQL: &str = r#"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS citizen_accounts (
+    id TEXT PRIMARY KEY,
+    cpf_hash TEXT NOT NULL UNIQUE,
+    cpf_masked TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    housing_status TEXT NOT NULL DEFAULT 'fixed_residence' CHECK (
+        housing_status IN (
+            'fixed_residence',
+            'unhoused_vulnerability',
+            'unhoused_nomadic_choice'
+        )
+    ),
+    cep TEXT,
+    address_neighborhood TEXT NOT NULL,
+    address_city TEXT NOT NULL DEFAULT 'Recife',
+    address_state TEXT NOT NULL DEFAULT 'PE',
+    address_hash TEXT,
+    reference_facility_id TEXT,
+    home_territory_id TEXT NOT NULL,
+    home_rpa_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_citizen_accounts_home ON citizen_accounts(home_territory_id);
+CREATE INDEX IF NOT EXISTS idx_citizen_accounts_rpa ON citizen_accounts(home_rpa_id);
+
+CREATE TABLE IF NOT EXISTS citizen_sessions (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
+
+CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL,
+    rpa_id TEXT,
+    stay_reason TEXT NOT NULL CHECK (
+        stay_reason IN (
+            'travel',
+            'work_or_study',
+            'family_care',
+            'medical_treatment',
+            'temporary_residence',
+            'unhoused_mobility'
+        )
+    ),
+    cep TEXT,
+    starts_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_temp_stays_account_active
+    ON citizen_temporary_stays(account_id, active, expires_at);
+
+CREATE TABLE IF NOT EXISTS citizen_profile_updates (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
+    changed_fields_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_updates_account_created
+    ON citizen_profile_updates(account_id, created_at DESC);
+"#;
+
+const SYNTHETIC_ORG_WHERE: &str = "
+    id LIKE 'org-%-forum-cidadao'
+    OR id IN (
+        'org-rpa1-coque-cidadao',
+        'org-rpa2-norte-vivo',
+        'org-rpa3-morros-unidos',
+        'org-rpa4-varzea-viva',
+        'org-rpa5-afogados-ativo',
+        'org-rpa6-ibura-em-rede',
+        'org-rpa4-pendente-demo'
+    )
+";
+
+const SYNTHETIC_CONTRACTS_WHERE: &str = "
+    id LIKE 'ct-rec-%'
+    OR source_name LIKE '%Referência Piloto%'
+";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeSyntheticReport {
+    pub db_path: String,
+    pub community_orgs_fk_cleared: usize,
+    pub community_orgs_purged: usize,
+    pub contract_facilities_purged: usize,
+    pub public_contracts_fk_cleared: usize,
+    pub public_contracts_purged: usize,
+    pub territory_indicators_purged: usize,
+    pub provenance_reclassified_measured_zero: usize,
+    pub provenance_reclassified_inapplicable: usize,
+    pub total_provenance_reclassified: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrateIdentityReport {
+    pub public_db_path: String,
+    pub identity_db_path: String,
+    pub accounts_migrated: usize,
+    pub sessions_migrated: usize,
+    pub temporary_stays_migrated: usize,
+    pub profile_updates_migrated: usize,
+    pub tables_dropped: Vec<String>,
+    pub remaining_citizen_tables_in_public_db: usize,
+}
+
+fn table_exists(conn: &Connection, table: &str) -> StoreResult<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn column_is_nullable(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(1)?;
+        if name == column {
+            let notnull: i64 = r.get(3)?;
+            return Ok(notnull == 0);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn set_owner_only_permissions(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        StoreError::BadRequest(format!(
+            "Falha ao aplicar permissão 0600 em {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_permissions(_path: &Path) -> StoreResult<()> {
+    Ok(())
+}
+
+/// Remove organizações sintéticas, contratos piloto e indicadores sintéticos de Recife, e
+/// reclassifica falsos positivos de `entity_omission_verified` em `territory_data_provenance`
+/// dentro de uma transação atômica. Nunca altera `audit_ledger`.
+pub fn purge_synthetic(db_path: &Path) -> StoreResult<PurgeSyntheticReport> {
+    if !db_path.exists() {
+        return Err(StoreError::BadRequest(format!(
+            "Banco SQLite não encontrado: {}",
+            db_path.display()
+        )));
+    }
+
+    let mut conn = open_connection(db_path)?;
+    init_schema(&conn)?;
+
+    let s3star_org_nullable = column_is_nullable(&conn, "field_audits_s3star", "community_org_id")?;
+
+    let tx = conn.transaction()?;
+    let mut rep = PurgeSyntheticReport {
+        db_path: db_path.display().to_string(),
+        ..Default::default()
+    };
+
+    // 1. Limpa referências operacionais a community_orgs sintéticas/piloto antes de removê-las
+    let mut org_fk_cleared = 0_usize;
+    let clear_targets_sql = format!(
+        "UPDATE signal_authority_targets SET added_by_org_id = NULL
+         WHERE added_by_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+    );
+    org_fk_cleared += tx.execute(&clear_targets_sql, [])?;
+
+    let clear_corrob_sql = format!(
+        "UPDATE signal_corroborations SET community_org_id = NULL
+         WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+    );
+    org_fk_cleared += tx.execute(&clear_corrob_sql, [])?;
+
+    let clear_events_sql = format!(
+        "UPDATE authority_events SET community_org_id = NULL
+         WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+    );
+    org_fk_cleared += tx.execute(&clear_events_sql, [])?;
+
+    let clear_s3star_sql = if s3star_org_nullable {
+        format!(
+            "UPDATE field_audits_s3star SET community_org_id = NULL
+             WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+        )
+    } else {
+        format!(
+            "DELETE FROM field_audits_s3star
+             WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+        )
+    };
+    org_fk_cleared += tx.execute(&clear_s3star_sql, [])?;
+    rep.community_orgs_fk_cleared = org_fk_cleared;
+
+    let del_orgs_sql = format!("DELETE FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE}");
+    rep.community_orgs_purged = tx.execute(&del_orgs_sql, [])?;
+
+    // 2. Remove contratos piloto (ct-rec-% e Referência Piloto) e suas ligações em contract_facilities
+    let del_cf_sql = format!(
+        "DELETE FROM contract_facilities
+         WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
+    );
+    rep.contract_facilities_purged = tx.execute(&del_cf_sql, [])?;
+
+    let clear_s3star_contract_sql = format!(
+        "UPDATE field_audits_s3star SET contract_id = NULL
+         WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
+    );
+    rep.public_contracts_fk_cleared = tx.execute(&clear_s3star_contract_sql, [])?;
+
+    let del_contracts_sql = format!("DELETE FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE}");
+    rep.public_contracts_purged = tx.execute(&del_contracts_sql, [])?;
+
+    // 3. Remove indicadores piloto/sintéticos de Recife
+    rep.territory_indicators_purged = tx.execute(
+        "DELETE FROM territory_indicators
+         WHERE metric_key IN (
+             'habitantes_por_ct',
+             'indice_cobertura_rede_protecao',
+             'oscs_por_100k_hab'
+         )
+           AND (
+               source_name LIKE '%Rede Recife%'
+               OR source_name LIKE '%Piloto%'
+               OR source_name LIKE '%Capiba ETL%'
+           )",
+        [],
+    )?;
+
+    // 4. Reclassifica falsos positivos históricos de entity_omission_verified
+    rep.provenance_reclassified_measured_zero = tx.execute(
+        "UPDATE territory_data_provenance
+         SET status = 'measured_zero'
+         WHERE status = 'entity_omission_verified'
+           AND source_code IN (
+               'parliamentary_amendments',
+               'transferegov_emendas',
+               'mapa_oscs_ipea',
+               'ipea_oscs',
+               'cnes_datasus',
+               'censo_suas_mds',
+               'inep_censo_escolar',
+               'sipia_conselhos_tutelares',
+               'ibge_censo2022_detalhado',
+               'inep_ideb_snis_sim'
+           )",
+        [],
+    )?;
+
+    rep.provenance_reclassified_inapplicable = tx.execute(
+        "UPDATE territory_data_provenance
+         SET status = 'inapplicable'
+         WHERE status = 'entity_omission_verified'
+           AND (
+               (territory_id = 'br-df-brasilia' AND source_code IN ('siconfi_loa', 'siconfi'))
+               OR (source_code = 'rfb_qsa' AND records_count = 0)
+           )",
+        [],
+    )?;
+
+    rep.total_provenance_reclassified =
+        rep.provenance_reclassified_measured_zero + rep.provenance_reclassified_inapplicable;
+
+    tx.commit()?;
+    Ok(rep)
+}
+
+/// Migra todas as tabelas PII (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`,
+/// `citizen_profile_updates`) de `<public_db>` para `<identity_db>`, aplica permissão `0600`
+/// no arquivo de identidade e remove as tabelas `citizen_*` de `<public_db>` em transação atômica.
+pub fn migrate_identity(
+    public_db_path: &Path,
+    identity_db_path: &Path,
+) -> StoreResult<MigrateIdentityReport> {
+    if !public_db_path.exists() {
+        return Err(StoreError::BadRequest(format!(
+            "Banco público não encontrado: {}",
+            public_db_path.display()
+        )));
+    }
+    if public_db_path == identity_db_path {
+        return Err(StoreError::BadRequest(String::from(
+            "--db e --identity-db devem apontar para arquivos distintos.",
+        )));
+    }
+
+    let mut id_conn = open_connection(identity_db_path)?;
+    id_conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
+    set_owner_only_permissions(identity_db_path)?;
+
+    let mut pub_conn = open_connection(public_db_path)?;
+
+    let has_accounts = table_exists(&pub_conn, "citizen_accounts")?;
+    let has_sessions = table_exists(&pub_conn, "citizen_sessions")?;
+    let has_stays = table_exists(&pub_conn, "citizen_temporary_stays")?;
+    let has_updates = table_exists(&pub_conn, "citizen_profile_updates")?;
+
+    let mut rep = MigrateIdentityReport {
+        public_db_path: public_db_path.display().to_string(),
+        identity_db_path: identity_db_path.display().to_string(),
+        ..Default::default()
+    };
+
+    {
+        let id_tx = id_conn.transaction()?;
+
+        if has_accounts {
+            let mut sel = pub_conn.prepare(
+                "SELECT id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
+                        cep, address_neighborhood, address_city, address_state, address_hash,
+                        reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
+                 FROM citizen_accounts",
+            )?;
+            let mut ins = id_tx.prepare(
+                "INSERT OR IGNORE INTO citizen_accounts (
+                    id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
+                    cep, address_neighborhood, address_city, address_state, address_hash,
+                    reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let changed = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                ])?;
+                rep.accounts_migrated += changed;
+            }
+        }
+
+        if has_sessions {
+            let mut sel = pub_conn.prepare(
+                "SELECT token_hash, account_id, created_at, expires_at FROM citizen_sessions",
+            )?;
+            let mut ins = id_tx.prepare(
+                "INSERT OR IGNORE INTO citizen_sessions (token_hash, account_id, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let changed = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ])?;
+                rep.sessions_migrated += changed;
+            }
+        }
+
+        if has_stays {
+            let mut sel = pub_conn.prepare(
+                "SELECT id, account_id, territory_id, rpa_id, stay_reason, cep,
+                        starts_at, expires_at, active, created_at
+                 FROM citizen_temporary_stays",
+            )?;
+            let mut ins = id_tx.prepare(
+                "INSERT OR IGNORE INTO citizen_temporary_stays (
+                    id, account_id, territory_id, rpa_id, stay_reason, cep,
+                    starts_at, expires_at, active, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let changed = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                ])?;
+                rep.temporary_stays_migrated += changed;
+            }
+        }
+
+        if has_updates {
+            let mut sel = pub_conn.prepare(
+                "SELECT id, account_id, changed_fields_json, created_at FROM citizen_profile_updates",
+            )?;
+            let mut ins = id_tx.prepare(
+                "INSERT OR IGNORE INTO citizen_profile_updates (id, account_id, changed_fields_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let changed = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ])?;
+                rep.profile_updates_migrated += changed;
+            }
+        }
+
+        id_tx.commit()?;
+    }
+
+    let _ = id_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    set_owner_only_permissions(identity_db_path)?;
+
+    // Remove as tabelas PII do banco público dentro de transação atômica
+    {
+        let pub_tx = pub_conn.transaction()?;
+        for (present, tbl) in [
+            (has_updates, "citizen_profile_updates"),
+            (has_stays, "citizen_temporary_stays"),
+            (has_sessions, "citizen_sessions"),
+            (has_accounts, "citizen_accounts"),
+        ] {
+            if present {
+                pub_tx.execute_batch(&format!("DROP TABLE IF EXISTS {tbl};"))?;
+                rep.tables_dropped.push(String::from(tbl));
+            }
+        }
+        pub_tx.commit()?;
+    }
+
+    let remaining: i64 = pub_conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'citizen_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    rep.remaining_citizen_tables_in_public_db = remaining as usize;
+
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_ledger_chain};
+    use capiba_store::territory_repo::upsert_data_provenance;
+
+    use super::*;
+
+    #[test]
+    fn purge_synthetic_removes_pilots_clears_fks_reclassifies_and_preserves_ledger() {
+        let tmp = std::env::temp_dir().join(format!("capiba-purge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let db = tmp.join("public.db");
+        let stat = tmp.join("static");
+
+        crate::run_offline_fixture(&db, &stat).expect("seed offline fixture");
+
+        let mut conn = open_connection(&db).expect("open db");
+        let now = utc_now_iso();
+
+        // Adiciona territórios DF e SP, fórum sintético, OSC real pending, contrato real,
+        // referências FK operacionais e falsos positivos em territory_data_provenance.
+        {
+            let tx = conn.transaction().expect("tx setup");
+            tx.execute(
+                "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-df', 'br', 'state', 'Distrito Federal', '53', ?1),
+                        ('br-df-brasilia', 'br-df', 'municipality', 'Brasília', '5300108', ?1),
+                        ('br-sp', 'br', 'state', 'São Paulo', '35', ?1),
+                        ('br-sp-sao-paulo', 'br-sp', 'municipality', 'São Paulo', '3550308', ?1)",
+                [&now],
+            )
+            .expect("insert extra territories");
+
+            tx.execute(
+                "INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, contact_public_json, created_at)
+                 VALUES ('org-sp-sao-paulo-forum-cidadao', 'Fórum Sintético SP', 'br-sp-sao-paulo', 'forum_comunitario', 'verified', '{}', ?1),
+                        ('org-ipea-09252272000153', 'OSC Real IPEA Boa Vista', 'br-pe-recife', 'osc_ipea', 'pending', '{}', ?1)",
+                [&now],
+            )
+            .expect("insert orgs");
+
+            tx.execute(
+                "INSERT INTO public_contracts (
+                    id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    policy_domain_code, object_summary, initial_value_cents, amendments_value_cents,
+                    paid_value_cents, start_date, end_date, status, source_name, source_url, updated_at
+                 ) VALUES (
+                    'pncp-ct-real-1', 'CT-REAL-01', 'contr-merenda-nordeste', 'sec-educ-recife',
+                    'br-pe-recife', 'educacao', 'Contrato real PNCP', 100000, 0, 50000,
+                    '2025-01-01', '2026-01-01', 'active', 'PNCP Oficial', 'https://pncp.gov.br', ?1
+                 )",
+                [&now],
+            )
+            .expect("insert real contract");
+
+            // Referências operacionais FK para uma org piloto e um contrato piloto
+            tx.execute(
+                "INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, facility_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, current_escalation_stage, severity,
+                    summary, reporter_pseudonym_hash, trust_tier, algedonic_score, created_at, updated_at
+                 ) VALUES (
+                    'sig-purge-1', 'CAP-PURGE-1', 'br-pe-recife-rpa1', NULL, 'educacao',
+                    'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 1, 4,
+                    'Sinal de teste operacional', 'hash_rep_1', 'corroborated', 10.0, ?1, ?1
+                 )",
+                [&now],
+            )
+            .expect("insert signal");
+
+            tx.execute(
+                "INSERT INTO signal_authority_targets (
+                    id, signal_id, authority_unit_id, raci_role, activation_stage,
+                    assignment_origin, added_by_org_id, justification, status, created_at, updated_at
+                 ) VALUES (
+                    'sat-purge-1', 'sig-purge-1', 'sec-educ-recife', 'articulator_requester', 1,
+                    'community_org_addition', 'org-rpa1-coque-cidadao', 'teste', 'active', ?1, ?1
+                 )",
+                [&now],
+            )
+            .expect("insert sat");
+
+            tx.execute(
+                "INSERT INTO signal_corroborations (
+                    signal_id, corroborator_type, corroborator_ref_hash, community_org_id, note, created_at
+                 ) VALUES (
+                    'sig-purge-1', 'community_org', 'corrob-hash-1', 'org-rpa1-coque-cidadao', 'ok', ?1
+                 )",
+                [&now],
+            )
+            .expect("insert corrob");
+
+            tx.execute(
+                "INSERT INTO authority_events (
+                    id, signal_id, authority_unit_id, community_org_id, event_kind,
+                    stage, summary, verified_by_authority, created_at
+                 ) VALUES (
+                    'ev-purge-1', 'sig-purge-1', 'sec-educ-recife', 'org-rpa1-coque-cidadao',
+                    'response_contested_by_community', 1, 'contestação', 0, ?1
+                 )",
+                [&now],
+            )
+            .expect("insert auth event");
+
+            tx.execute(
+                "INSERT INTO field_audits_s3star (
+                    id, contract_id, facility_id, territory_id, community_org_id,
+                    finding_status, summary, created_at
+                 ) VALUES (
+                    's3-purge-1', 'ct-rec-edu-merenda-2025', NULL, 'br-pe-recife',
+                    'org-rpa1-coque-cidadao', 'regular_verified', 'vistoria', ?1
+                 )",
+                [&now],
+            )
+            .expect("insert s3star");
+
+            // Falsos positivos em territory_data_provenance + omissões legítimas preservadas
+            for (tid, axis, src, status) in [
+                ("br-pe-recife", "A", "parliamentary_amendments", "entity_omission_verified"),
+                ("br-sp-sao-paulo", "A", "transferegov_emendas", "entity_omission_verified"),
+                ("br-df-brasilia", "A", "siconfi_loa", "entity_omission_verified"),
+                ("br-pe-recife", "A", "rfb_qsa", "entity_omission_verified"),
+                ("br-pe-recife", "B", "mapa_oscs_ipea", "entity_omission_verified"),
+                ("br-sp-sao-paulo", "B", "ipea_oscs", "entity_omission_verified"),
+                ("br-sp-sao-paulo", "A", "siconfi_loa", "entity_omission_verified"),
+                ("br-sp-sao-paulo", "A", "pncp_contracts", "entity_omission_verified"),
+            ] {
+                upsert_data_provenance(
+                    &tx,
+                    tid,
+                    axis,
+                    src,
+                    "Fonte teste",
+                    status,
+                    Some(2024),
+                    0,
+                    Some("https://dados.gov.br"),
+                    Some("abc"),
+                    "teste",
+                    &now,
+                )
+                .expect("upsert prov");
+            }
+
+            append_event(
+                &tx,
+                "test_marker",
+                "sig-purge-1",
+                &serde_json::json!({"ok": true}),
+                Some(&now),
+            )
+            .expect("append ledger");
+
+            tx.commit().expect("commit setup");
+        }
+
+        let ledger_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit_ledger", [], |r| r.get(0))
+            .expect("ledger before");
+
+        let rep = purge_synthetic(&db).expect("purge synthetic");
+        assert_eq!(rep.community_orgs_purged, 8); // 7 Recife pilot + 1 org-sp-sao-paulo-forum-cidadao
+        assert_eq!(rep.public_contracts_purged, 5); // all 5 Referência Piloto / ct-rec-* contracts
+        assert!(rep.contract_facilities_purged > 0);
+        assert_eq!(rep.territory_indicators_purged, 21); // 3 metrics * (1 mun + 6 RPAs)
+        assert_eq!(rep.provenance_reclassified_measured_zero, 4);
+        assert_eq!(rep.provenance_reclassified_inapplicable, 2);
+        assert_eq!(rep.total_provenance_reclassified, 6);
+
+        // OSC real e contrato real preservados
+        let remaining_real_orgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM community_orgs WHERE id = 'org-ipea-09252272000153'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("real org");
+        assert_eq!(remaining_real_orgs, 1);
+
+        let remaining_real_ct: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM public_contracts WHERE id = 'pncp-ct-real-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("real contract");
+        assert_eq!(remaining_real_ct, 1);
+
+        // Referência operacional FK em signal_authority_targets foi nulificada sem apagar a linha
+        let nulled_sat: Option<String> = conn
+            .query_row(
+                "SELECT added_by_org_id FROM signal_authority_targets WHERE id = 'sat-purge-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sat");
+        assert!(nulled_sat.is_none());
+
+        // Reclassificações corretas e omissões legítimas preservadas
+        let df_siconfi: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-df-brasilia' AND source_code = 'siconfi_loa'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("df siconfi");
+        assert_eq!(df_siconfi, "inapplicable");
+
+        let rec_qsa: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = 'rfb_qsa'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("recife qsa");
+        assert_eq!(rec_qsa, "inapplicable");
+
+        let rec_emendas: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = 'parliamentary_amendments'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("recife emendas");
+        assert_eq!(rec_emendas, "measured_zero");
+
+        let sp_siconfi: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-sao-paulo' AND source_code = 'siconfi_loa'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sp siconfi");
+        assert_eq!(sp_siconfi, "entity_omission_verified");
+
+        let sp_pncp: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-sp-sao-paulo' AND source_code = 'pncp_contracts'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sp pncp");
+        assert_eq!(sp_pncp, "entity_omission_verified");
+
+        // audit_ledger jamais foi tocado e mantém cadeia válida
+        let ledger_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit_ledger", [], |r| r.get(0))
+            .expect("ledger after");
+        assert_eq!(ledger_after, ledger_before);
+        let chain = verify_ledger_chain(&conn).expect("verify ledger");
+        assert!(chain.valid);
+
+        // Idempotente na segunda execução
+        let rep2 = purge_synthetic(&db).expect("purge idempotent");
+        assert_eq!(rep2.community_orgs_purged, 0);
+        assert_eq!(rep2.public_contracts_purged, 0);
+        assert_eq!(rep2.territory_indicators_purged, 0);
+        assert_eq!(rep2.total_provenance_reclassified, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrate_identity_isolates_pii_sets_0600_and_drops_public_tables() {
+        let tmp = std::env::temp_dir().join(format!("capiba-migrate-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let pub_db = tmp.join("public.db");
+        let id_db = tmp.join("identity.db");
+
+        // Cria banco público com tabelas citizen_* (schema legado) e 1 registro em cada tabela
+        {
+            let pub_conn = open_connection(&pub_db).expect("open pub");
+            pub_conn.execute_batch(IDENTITY_SCHEMA_SQL).expect("create citizen tables");
+            pub_conn
+                .execute(
+                    "INSERT INTO citizen_accounts (
+                        id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
+                        cep, address_neighborhood, address_city, address_state, address_hash,
+                        reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
+                     ) VALUES (
+                        'acc-1', 'cpf_h_1', '***.111.222-**', 'Maria Teste', 'pw_h', 'fixed_residence',
+                        '50050-000', 'Boa Vista', 'Recife', 'PE', 'addr_h',
+                        NULL, 'br-pe-recife-boa-vista', 'br-pe-recife-rpa1',
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                     )",
+                    [],
+                )
+                .expect("insert acc");
+            pub_conn
+                .execute(
+                    "INSERT INTO citizen_sessions (token_hash, account_id, created_at, expires_at)
+                     VALUES ('tok-h-1', 'acc-1', '2026-01-01T00:00:00Z', '2026-01-15T00:00:00Z')",
+                    [],
+                )
+                .expect("insert sess");
+            pub_conn
+                .execute(
+                    "INSERT INTO citizen_temporary_stays (
+                        id, account_id, territory_id, rpa_id, stay_reason, cep,
+                        starts_at, expires_at, active, created_at
+                     ) VALUES (
+                        'stay-1', 'acc-1', 'br-sp-sao-paulo', NULL, 'work_or_study', '01001-000',
+                        '2026-01-02T00:00:00Z', '2026-02-02T00:00:00Z', 1, '2026-01-02T00:00:00Z'
+                     )",
+                    [],
+                )
+                .expect("insert stay");
+            pub_conn
+                .execute(
+                    "INSERT INTO citizen_profile_updates (id, account_id, changed_fields_json, created_at)
+                     VALUES ('upd-1', 'acc-1', '[\"display_name\"]', '2026-01-03T00:00:00Z')",
+                    [],
+                )
+                .expect("insert upd");
+        }
+
+        let rep = migrate_identity(&pub_db, &id_db).expect("migrate identity");
+        assert_eq!(rep.accounts_migrated, 1);
+        assert_eq!(rep.sessions_migrated, 1);
+        assert_eq!(rep.temporary_stays_migrated, 1);
+        assert_eq!(rep.profile_updates_migrated, 1);
+        assert_eq!(rep.tables_dropped.len(), 4);
+        assert_eq!(rep.remaining_citizen_tables_in_public_db, 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&id_db)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let id_conn = open_connection(&id_db).expect("open id db");
+        let acc_name: String = id_conn
+            .query_row(
+                "SELECT display_name FROM citizen_accounts WHERE id = 'acc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query migrated account");
+        assert_eq!(acc_name, "Maria Teste");
+
+        let sess_cnt: i64 = id_conn
+            .query_row("SELECT COUNT(*) FROM citizen_sessions", [], |r| r.get(0))
+            .expect("sess cnt");
+        assert_eq!(sess_cnt, 1);
+
+        let stays_cnt: i64 = id_conn
+            .query_row("SELECT COUNT(*) FROM citizen_temporary_stays", [], |r| r.get(0))
+            .expect("stays cnt");
+        assert_eq!(stays_cnt, 1);
+
+        let upd_cnt: i64 = id_conn
+            .query_row("SELECT COUNT(*) FROM citizen_profile_updates", [], |r| r.get(0))
+            .expect("upd cnt");
+        assert_eq!(upd_cnt, 1);
+
+        // Idempotente na segunda execução
+        let rep2 = migrate_identity(&pub_db, &id_db).expect("migrate idempotent");
+        assert_eq!(rep2.accounts_migrated, 0);
+        assert!(rep2.tables_dropped.is_empty());
+        assert_eq!(rep2.remaining_citizen_tables_in_public_db, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

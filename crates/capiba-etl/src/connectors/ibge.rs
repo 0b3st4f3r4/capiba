@@ -223,19 +223,26 @@ pub async fn fetch_ibge_censo2022_ages(
             detail: String::from("Erro ao ler resposta IBGE 9514."),
         };
     };
-    let hash = sha256_hex(&raw_bytes);
-    let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) else {
+    parse_ibge_censo2022_ages_payload(&raw_bytes, &url)
+}
+
+pub(crate) fn parse_ibge_censo2022_ages_payload(
+    raw_bytes: &[u8],
+    url: &str,
+) -> OfficialFetchOutcome<Censo2022Ages> {
+    let hash = sha256_hex(raw_bytes);
+    let Ok(val) = serde_json::from_slice::<Value>(raw_bytes) else {
         return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
+            source_url: url.to_owned(),
             detail: String::from("JSON inválido na resposta IBGE 9514."),
         };
     };
     let Some(resultados) = val.pointer("/0/resultados").and_then(Value::as_array) else {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2022),
-            source_url: url,
+            source_url: url.to_owned(),
             payload_sha256: hash,
-            detail: String::from("IBGE 9514 sem dados etários publicados para este município."),
+            detail: String::from("IBGE 9514 retornou HTTP 200 sem registros etários publicados para este município (zero medido)."),
         };
     };
 
@@ -278,18 +285,18 @@ pub async fn fetch_ibge_censo2022_ages(
     }
 
     if matched == 0 || pop_0_17 <= 0.0 {
-        return OfficialFetchOutcome::EntityOmissionVerified {
+        return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2022),
-            source_url: url,
+            source_url: url.to_owned(),
             payload_sha256: hash,
-            detail: String::from("Município sem faixas etárias 0–17 publicadas no Censo 2022 (9514)."),
+            detail: String::from("Consulta IBGE Censo 2022 (9514) retornou HTTP 200 com 0 registros para faixas etárias 0–17 (zero medido)."),
         };
     }
 
     OfficialFetchOutcome::Ingested {
         items: Censo2022Ages { pop_0_17, pop_0_3 },
         reference_year: Some(2022),
-        source_url: url,
+        source_url: url.to_owned(),
         payload_sha256: hash,
         detail: format!(
             "IBGE Censo 2022 (tabela 9514): 0–17 = {}, 0–3 = {}.",
@@ -517,5 +524,19 @@ pub async fn ingest_ibge_official_bairros(
         municipalities_covered: covered_muns.len(),
         payload_sha256: Some(payload_hash),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_ibge_9514_http_200_returns_measured_zero() {
+        let out = parse_ibge_censo2022_ages_payload(
+            br#"[{"resultados":[]}]"#,
+            "https://servicodados.ibge.gov.br/api/v3/agregados/9514/test",
+        );
+        assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+    }
 }
 

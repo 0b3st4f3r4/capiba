@@ -392,6 +392,8 @@ pub async fn sync_sipia_cts(
             community_orgs_upserted: 0,
             bairro_matches: 0,
             municipalities_ingested: 0,
+            municipalities_measured_zero: 0,
+            municipalities_inapplicable: 0,
             municipalities_omission_verified: 0,
             municipalities_unavailable: targets.list.len(),
             detail: unavail_reason,
@@ -571,7 +573,7 @@ pub async fn sync_sipia_cts(
     }
 
     let mut muns_ingested = 0_usize;
-    let mut muns_omission = 0_usize;
+    let mut muns_measured_zero = 0_usize;
 
     for m in &targets.list {
         let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
@@ -594,19 +596,19 @@ pub async fn sync_sipia_cts(
                 &now,
             )?;
         } else {
-            muns_omission += 1;
+            muns_measured_zero += 1;
             upsert_data_provenance(
                 &tx,
                 &m.id,
                 "B",
                 "sipia_conselhos_tutelares",
                 source_label,
-                "entity_omission_verified",
+                "measured_zero",
                 Some(2026),
                 0,
                 Some(&used_url),
                 payload_hash.as_deref(),
-                "Base oficial SIPIA/MDHC processada sem registros de Conselho Tutelar para este município.",
+                "Base oficial SIPIA/MDHC processada com 0 registros de Conselho Tutelar para este município (zero medido).",
                 &now,
             )?;
         }
@@ -617,7 +619,7 @@ pub async fn sync_sipia_cts(
     let status = if muns_ingested > 0 {
         "ingested"
     } else {
-        "entity_omission_verified"
+        "measured_zero"
     };
 
     Ok(AxisBSyncReport {
@@ -635,7 +637,9 @@ pub async fn sync_sipia_cts(
         community_orgs_upserted: 0,
         bairro_matches,
         municipalities_ingested: muns_ingested,
-        municipalities_omission_verified: muns_omission,
+        municipalities_measured_zero: muns_measured_zero,
+        municipalities_inapplicable: 0,
+        municipalities_omission_verified: 0,
         municipalities_unavailable: 0,
         detail: format!(
             "{facilities_upserted} sedes e {authorities_upserted} autoridades de Conselhos Tutelares reais sincronizadas em {muns_ingested} municípios ({bairro_matches} vinculadas a bairros oficiais IBGE)."
@@ -702,6 +706,22 @@ mod tests {
         assert_eq!(ft, "ct_headquarters");
         assert_eq!(tid, "br-sp-campinas-ibgeb-3509502001");
         assert_eq!(auth_fk.as_deref(), Some("ct-sipia-350950201"));
+
+        // Execução nacional com dump sem CT para Recife -> measured_zero para Recife (jamais entity_omission_verified)
+        let rep_all = sync_sipia_cts(&db, &raw_dir, None, false)
+            .await
+            .expect("sipia all");
+        assert_eq!(rep_all.municipalities_ingested, 1);
+        assert_eq!(rep_all.municipalities_measured_zero, 1);
+        assert_eq!(rep_all.municipalities_omission_verified, 0);
+        let rec_status: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = 'sipia_conselhos_tutelares'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("rec sipia status");
+        assert_eq!(rec_status, "measured_zero");
 
         let _ = std::fs::remove_dir_all(&base);
     }
