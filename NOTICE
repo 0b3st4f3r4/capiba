@@ -3,7 +3,7 @@ Capiba — Legal, Attribution & Hybrid Licensing Notice
 
 Capiba is governed as a Civic Counterpower Commons under the constitutional
 principles, B2Counterpower sustainability model, and separation of powers
-defined in `docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md`.
+defined in `docs/constituicao-e-modelo-de-negocio.md`.
 
 ----------------------------------------------------------------------
 1. Hybrid Workspace Licensing Summary
@@ -14,7 +14,7 @@ defined in `docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md`.
   See the MIT license text below and the full Apache License 2.0 text in
   `LICENSE-APACHE-2.0`.
 
-- `crates/capiba-store`, `crates/capiba-etl`, `crates/capiba-api`, and `web/`:
+- `crates/capiba-store`, `crates/capiba-etl`, `crates/capiba-api`, `crates/capiba-federation`, and `web/`:
   Licensed under `AGPL-3.0-only`.
   See the full GNU Affero General Public License v3.0 text in
   `LICENSE-AGPL-3.0`.
@@ -39,6 +39,10 @@ formal primitives from the Stochology project:
      -> internalized into `crates/capiba-stoch/src/crdt/`
   4. `disclosure` (`crates/host-workspace/stoch-host/src/disclosure.rs`, adapted to `#![no_std]` + `alloc`)
      -> internalized into `crates/capiba-stoch/src/disclosure.rs`
+  5. `stoch-custody` (`crates/host-workspace/stoch-custody/src/{lib.rs,codec.rs,error.rs,hmac_sha256.rs,tables.rs}`)
+     -> internalized into `crates/capiba-federation/src/custody/` (distributed under `AGPL-3.0-only` as part of `capiba-federation`, preserving upstream MIT attribution)
+  6. `stoch-host` (`crates/host-workspace/stoch-host/src/{frost.rs,hyparview.rs,governance.rs,solar.rs,metrics.rs,emergency.rs,lib.rs}`)
+     -> internalized into `crates/capiba-federation/src/` (distributed under `AGPL-3.0-only` as part of `capiba-federation`, preserving upstream MIT attribution)
 
 ----------------------------------------------------------------------
 3. MIT License Text (Applies to Stochology Modules & MIT-Option Crates)

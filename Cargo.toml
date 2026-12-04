@@ -6,6 +6,7 @@ members = [
     "crates/capiba-store",
     "crates/capiba-etl",
     "crates/capiba-api",
+    "crates/capiba-federation",
 ]
 
 [workspace.package]
@@ -21,11 +22,15 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 argon2 = "0.5"
 axum = "0.8"
+blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 fips204 = "0.5"
+frost-ed25519 = "2"
 hex = "0.4"
 rand = "0.8"
+rand_chacha = "0.3"
+redb = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,4 +41,5 @@ tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
