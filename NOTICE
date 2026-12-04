@@ -1,0 +1,67 @@
+Capiba — Legal, Attribution & Hybrid Licensing Notice
+====================================================
+
+Capiba is governed as a Civic Counterpower Commons under the constitutional
+principles, B2Counterpower sustainability model, and separation of powers
+defined in `docs/CONSTITUICAO_E_MODELO_DE_NEGOCIO.md`.
+
+----------------------------------------------------------------------
+1. Hybrid Workspace Licensing Summary
+----------------------------------------------------------------------
+
+- `crates/capiba-stoch` and `crates/capiba-core`:
+  Licensed under `MIT OR Apache-2.0`.
+  See the MIT license text below and the full Apache License 2.0 text in
+  `LICENSE-APACHE-2.0`.
+
+- `crates/capiba-store`, `crates/capiba-etl`, `crates/capiba-api`, and `web/`:
+  Licensed under `AGPL-3.0-only`.
+  See the full GNU Affero General Public License v3.0 text in
+  `LICENSE-AGPL-3.0`.
+
+----------------------------------------------------------------------
+2. Attribution for Internalized Stochology Modules (MIT License)
+----------------------------------------------------------------------
+
+`crates/capiba-stoch` internalizes and adapts zero-dependency, integer-only
+(`#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`)
+formal primitives from the Stochology project:
+
+- Upstream repository: https://github.com/0b3st4f3r4/stochology
+- Upstream author / copyright holder: Silvano Neto (Copyright (c) 2026 Silvano Neto)
+- Upstream license: MIT License
+- Internalized modules:
+  1. `stoch-core` (`crates/stoch-core/src/{lib.rs,step.rs,accept.rs,diagnose.rs,sha256.rs}` + `vectors.kv`)
+     -> internalized into `crates/capiba-stoch/src/core/`
+  2. `stoch-math` (`crates/stoch-math/src/{lib.rs,epistemic.rs,vital.rs,governance.rs,paraconsistent.rs}`)
+     -> internalized into `crates/capiba-stoch/src/math/`
+  3. `stoch-crdt` (`crates/stoch-crdt/src/lib.rs`)
+     -> internalized into `crates/capiba-stoch/src/crdt/`
+  4. `disclosure` (`crates/host-workspace/stoch-host/src/disclosure.rs`, adapted to `#![no_std]` + `alloc`)
+     -> internalized into `crates/capiba-stoch/src/disclosure.rs`
+
+----------------------------------------------------------------------
+3. MIT License Text (Applies to Stochology Modules & MIT-Option Crates)
+----------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2026 Silvano Neto
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
