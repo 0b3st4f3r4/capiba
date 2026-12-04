@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v41";
+const CACHE_NAME = "capiba-shell-v43";
 const APP_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -12,14 +12,18 @@ const APP_SHELL_ASSETS = [
   "/js/device-crypto.js",
   "/js/uf-theme.js",
   "/js/logo-theme.js",
+  "/js/accessibility.js",
   "/js/auth.js",
   "/js/territory.js",
   "/js/signals.js",
   "/js/reputation.js",
   "/js/capital.js",
   "/js/curation.js",
+  "/js/vault.js",
+  "/js/wasm-verifier.js",
   "/js/map-br.js",
   "/js/omnibox.js",
+  "/wasm/capiba_wasm.wasm",
   "/manifest.webmanifest",
   "/icon.svg",
   "/logo.webp",

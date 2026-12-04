@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0B5D4B">
   <meta name="description" content="Capiba — Inteligência territorial, observabilidade anti-sombra e algedonia antifraude para todos os municípios do Brasil.">
-  <title>Capiba · Brasil — Inteligência Territorial & Algedonia</title>
+  <title>Capiba · Brasil — Comuns de Contrapoder Cívico</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="192x192" href="/logo-192.png">
@@ -15,6 +15,101 @@
 <body>
   <a class="skip-link" href="#main-content">Pular para o conteúdo principal</a>
   <div class="top-flag-ribbon" aria-hidden="true"></div>
+
+  <aside id="service-dock" class="app-header service-dock" aria-label="Menu rápido de serviços do Capiba">
+    <button type="button" id="service-dock-toggle" class="service-dock-toggle" aria-expanded="false" aria-controls="service-dock-menu" aria-haspopup="true" aria-label="Abrir serviços do Capiba · Brasil" title="Capiba · Brasil — Abrir serviços">
+      <picture class="brand-icon-frame brand-icon-frame--dock" aria-hidden="true">
+        <source srcset="/logo.webp" type="image/webp">
+        <img id="brand-icon-img" class="brand-icon" data-themed-logo="true" src="/logo-192.png" width="54" height="54" alt="" decoding="async">
+      </picture>
+    </button>
+
+    <section id="service-dock-menu" class="service-dock-menu" aria-labelledby="service-dock-menu-title" hidden>
+      <div class="service-dock-menu-body">
+        <div class="service-dock-menu-header">
+          <div class="service-dock-menu-brand">
+            <picture class="brand-icon-frame brand-icon-frame--lg" aria-hidden="true">
+              <source srcset="/logo.webp" type="image/webp">
+              <img class="service-dock-menu-logo" data-themed-logo="true" src="/logo-192.png" width="44" height="44" alt="" decoding="async">
+            </picture>
+            <div>
+              <h2 id="service-dock-menu-title" class="service-dock-menu-title">Capiba</h2>
+              <p class="service-dock-menu-sub">Comuns de Contrapoder Cívico</p>
+            </div>
+          </div>
+          <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="service-dock-grid">
+          <button type="button" id="header-city-btn" class="service-dock-item" aria-label="Trocar ou ativar qualquer cidade do Brasil">
+            <span class="service-dock-item-icon">
+              <span id="header-uf-swatch" class="uf-flag-swatch" aria-hidden="true"></span>
+            </span>
+            <span class="service-dock-item-copy">
+              <span class="service-dock-item-label">Cidade &amp; Estado</span>
+              <span id="header-city-text" class="service-dock-item-value">Cidade: carregando…</span>
+            </span>
+          </button>
+
+          <button type="button" id="header-auth-btn" class="service-dock-item" aria-label="Abrir conta cidadã com CPF único">
+            <span class="service-dock-item-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+              </svg>
+            </span>
+            <span class="service-dock-item-copy">
+              <span class="service-dock-item-label">Conta Cidadã</span>
+              <span id="header-auth-text" class="service-dock-item-value">Entrar / Cadastrar (CPF)</span>
+            </span>
+          </button>
+
+          <button type="button" id="header-ledger-btn" class="service-dock-item" aria-label="Abrir auditoria do ledger criptográfico">
+            <span class="service-dock-item-icon">
+              <span id="header-ledger-dot" class="status-dot" aria-hidden="true"></span>
+            </span>
+            <span class="service-dock-item-copy">
+              <span class="service-dock-item-label">Auditoria &amp; Ledger</span>
+              <span id="header-ledger-text" class="service-dock-item-value">Verificando ledger…</span>
+            </span>
+          </button>
+
+          <button type="button" id="header-theme-btn" class="service-dock-item theme-toggle-btn" aria-pressed="false" aria-label="Alternar tema claro e escuro" title="Mudar para tema escuro">
+            <span class="service-dock-item-icon">
+              <svg id="theme-icon-moon" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+              </svg>
+              <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+              </svg>
+            </span>
+            <span class="service-dock-item-copy">
+              <span class="service-dock-item-label">Aparência</span>
+              <span id="header-theme-label" class="service-dock-item-value">Escuro</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="service-dock-quick-row">
+          <button type="button" id="service-dock-omnibox-btn" class="service-dock-quick-btn">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <span>Buscar / IA</span>
+          </button>
+          <button type="button" id="service-dock-gps-btn" class="service-dock-quick-btn">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
+            </svg>
+            <span>Localização &amp; Privacidade</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </aside>
 
   <nav class="tab-nav" aria-label="Navegação principal">
     <div class="tab-nav-inner" role="tablist">
@@ -78,14 +173,17 @@
   </nav>
 
   <main id="main-content" class="app-main">
-    <!-- BARRA DE MODO OFFLINE / FILA LOCAL INDEXEDDB (FASE 5B) -->
+    <!-- BARRA DE MODO OFFLINE / FILA LOCAL DTN INDEXEDDB (FASE 5B / KINGMAN) -->
     <aside id="offline-queue-bar" class="offline-queue-bar" hidden aria-live="polite">
       <div>
-        <strong id="offline-queue-title">Fila offline local</strong>
+        <strong id="offline-queue-title">Fila offline DTN local</strong>
         <span id="offline-queue-summary" style="margin-left:0.35rem;"></span>
       </div>
       <div class="btn-row" style="margin-top:0;">
         <button type="button" id="btn-sync-offline-queue" class="btn btn-primary btn-sm">Sincronizar fila offline</button>
+        <button type="button" id="btn-export-dtn-bundle" class="btn btn-secondary btn-sm">Exportar pacote DTN (.json)</button>
+        <button type="button" id="btn-import-dtn-bundle" class="btn btn-secondary btn-sm">Importar pacote DTN</button>
+        <input type="file" id="input-import-dtn-bundle" accept="application/json,.json" hidden aria-label="Selecionar arquivo JSON de pacote DTN">
       </div>
     </aside>
 
@@ -913,6 +1011,7 @@
           <h2 class="card-title" style="margin-bottom: 0.2rem;">Auditoria do Ledger Criptográfico (SHA-256 + Merkle)</h2>
           <p id="ledger-audit-summary" class="card-subtitle" style="margin: 0;">Carregando verificação da cadeia…</p>
           <p id="ledger-audit-hashes" class="mono" style="margin: 0.35rem 0 0; color: var(--ink-muted);"></p>
+          <div id="ledger-wasm-status" class="chip-list" style="margin-top: 0.45rem;"></div>
         </div>
         <div class="btn-row" style="margin-top: 0;">
           <button type="button" id="btn-verify-ledger" class="btn btn-secondary btn-sm">Verificar cadeia</button>
@@ -1032,6 +1131,83 @@
         </form>
         <div id="official-channel-feedback" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
       </article>
+
+      <!-- COFRE TEMPORAL PRÉ-RETALIAÇÃO (ZERO PII · HASH LOCAL + ED25519 EFÊMERO + PQC) -->
+      <section class="card" id="vault-temporal-card" aria-labelledby="vault-temporal-title" style="margin-top: 1rem;">
+        <div class="item-head">
+          <div>
+            <h2 id="vault-temporal-title" class="card-title" style="margin-bottom:0.2rem;">Cofre Temporal Pré-Retaliação — zero PII, 100% gratuito</h2>
+            <p class="card-subtitle" style="margin:0;">
+              Servidores públicos, terceirizados e testemunhas podem selar a prova de anterioridade de um documento ou mídia antes de sofrer retaliação. O arquivo é convertido em <strong>SHA-256 apenas no navegador</strong> (nunca enviado ao servidor), assinado com chave Ed25519 efêmera sem exigir login e contrassinado em PQC no <code>audit_ledger</code>.
+            </p>
+          </div>
+          <span class="badge badge-success">Zero Login · Zero Upload</span>
+        </div>
+
+        <form id="vault-seal-form" class="form-grid two-col" style="margin-top:0.85rem;" novalidate>
+          <div class="field field-span-2">
+            <label for="vault-file-input">1. Evidência local (processada 100% no dispositivo)</label>
+            <div
+              id="vault-dropzone"
+              class="vault-dropzone"
+              role="button"
+              tabindex="0"
+              aria-label="Selecionar ou soltar arquivo local para calcular SHA-256 no navegador"
+            >
+              <strong>Arraste um arquivo aqui ou clique para selecionar</strong>
+              <span class="field-hint">PDF, áudio, foto, planilha ou documento. Nenhum byte do arquivo sai do seu navegador.</span>
+            </div>
+            <input type="file" id="vault-file-input" class="sr-only">
+            <p id="vault-file-hash-status" class="field-hint" aria-live="polite" style="margin:0.35rem 0 0;">
+              Nenhum arquivo selecionado. O arquivo é processado 100% no seu dispositivo e nunca é enviado.
+            </p>
+          </div>
+
+          <div class="field">
+            <label for="vault-category">2. Categoria da evidência *</label>
+            <select id="vault-category" required>
+              <option value="saude">Saúde (UBS, UPA, Hospital, Insumos)</option>
+              <option value="educacao">Educação (Escola, Creche, Merenda, Transporte)</option>
+              <option value="obras_contratos">Obras, Contratos e Licitações</option>
+              <option value="assistencia_social">Assistência Social (CRAS, CREAS, Benefícios)</option>
+              <option value="integridade_assedio" selected>Integridade, Retaliação ou Assédio Institucional</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="vault-territory">3. Território vinculado (opcional)</label>
+            <select id="vault-territory">
+              <option value="">Nenhum território específico (opcional)</option>
+            </select>
+          </div>
+
+          <div class="field field-span-2">
+            <div class="btn-row" style="margin-top:0;">
+              <button type="submit" id="btn-vault-seal" class="btn btn-primary btn-sm" disabled>
+                Selar Hash no Cofre Temporal (Ed25519 + PQC)
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div id="vault-seal-result" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
+
+        <div class="section-block" style="margin-top:1rem;">
+          <h3>Verificar Selo Existente no Cofre Temporal</h3>
+          <form id="vault-verify-form" class="form-grid two-col" novalidate>
+            <div class="field">
+              <label for="vault-verify-id">ID do Selo (UUID)</label>
+              <input type="text" id="vault-verify-id" placeholder="Ex.: 550e8400-e29b-41d4-a716-446655440000" required>
+            </div>
+            <div class="field" style="justify-content:flex-end;">
+              <button type="submit" id="btn-vault-verify" class="btn btn-secondary btn-sm">
+                Verificar Selo (GET /api/vault/verify)
+              </button>
+            </div>
+          </form>
+          <div id="vault-verify-result" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
+        </div>
+      </section>
     </section>
   </main>
 
@@ -1040,99 +1216,106 @@
     <span>Conformidade ECA &amp; LGPD · Emergências individuais: Disque 100 / 190.</span>
   </footer>
 
-  <aside id="service-dock" class="app-header service-dock" aria-label="Menu rápido de serviços do Capiba">
-    <section id="service-dock-menu" class="service-dock-menu" aria-labelledby="service-dock-menu-title" hidden>
-      <div class="service-dock-menu-body">
+  <aside id="a11y-dock" class="a11y-dock" aria-label="Opções de acessibilidade">
+    <button type="button" id="a11y-dock-toggle" class="a11y-dock-toggle" aria-expanded="false" aria-controls="a11y-dock-menu" aria-haspopup="true" aria-label="Abrir opções de acessibilidade" title="Acessibilidade (Alt+A)">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="4.5" r="1.5"/>
+        <path d="M5 8.5h14"/>
+        <path d="M12 8.5v5.5"/>
+        <path d="M12 14l-3.5 6.5"/>
+        <path d="M12 14l3.5 6.5"/>
+      </svg>
+    </button>
+
+    <section id="a11y-dock-menu" class="a11y-dock-menu" aria-labelledby="a11y-dock-title" hidden>
+      <div class="a11y-dock-menu-body">
         <div class="service-dock-menu-header">
-          <div class="service-dock-menu-brand">
-            <picture class="brand-icon-frame brand-icon-frame--lg" aria-hidden="true">
-              <source srcset="/logo.webp" type="image/webp">
-              <img class="service-dock-menu-logo" data-themed-logo="true" src="/logo-192.png" width="44" height="44" alt="" decoding="async">
-            </picture>
-            <div>
-              <h2 id="service-dock-menu-title" class="service-dock-menu-title">Serviços do Capiba</h2>
-              <p class="service-dock-menu-sub">Inteligência Territorial &amp; Algedonia Antifraude</p>
-            </div>
+          <div>
+            <h2 id="a11y-dock-title" class="service-dock-menu-title">Acessibilidade</h2>
+            <p class="service-dock-menu-sub">Ajustes locais · WCAG AAA</p>
           </div>
-          <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
+          <button type="button" id="btn-close-a11y-dock" class="service-dock-close" aria-label="Fechar opções de acessibilidade" title="Fechar (Esc)">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
           </button>
         </div>
 
-        <div class="service-dock-grid">
-          <button type="button" id="header-city-btn" class="service-dock-item" aria-label="Trocar ou ativar qualquer cidade do Brasil">
-            <span class="service-dock-item-icon">
-              <span id="header-uf-swatch" class="uf-flag-swatch" aria-hidden="true"></span>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Cidade &amp; Estado</span>
-              <span id="header-city-text" class="service-dock-item-value">Cidade: carregando…</span>
-            </span>
-          </button>
+        <div class="a11y-font-row">
+          <span class="a11y-font-label">Tamanho do texto</span>
+          <div class="a11y-font-controls" role="group" aria-label="Ajuste do tamanho do texto">
+            <button type="button" id="a11y-font-dec" class="a11y-font-btn" aria-label="Diminuir tamanho do texto">A−</button>
+            <span id="a11y-font-value" class="a11y-font-value" aria-live="polite">100%</span>
+            <button type="button" id="a11y-font-inc" class="a11y-font-btn" aria-label="Aumentar tamanho do texto">A+</button>
+          </div>
+        </div>
 
-          <button type="button" id="header-auth-btn" class="service-dock-item" aria-label="Abrir conta cidadã com CPF único">
-            <span class="service-dock-item-icon">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+        <div class="a11y-grid">
+          <button type="button" id="a11y-contrast-btn" class="a11y-toggle" aria-pressed="false">
+            <span class="service-dock-item-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>
               </svg>
             </span>
             <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Conta Cidadã</span>
-              <span id="header-auth-text" class="service-dock-item-value">Entrar / Cadastrar (CPF)</span>
+              <span class="service-dock-item-value">Alto contraste</span>
+              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
             </span>
           </button>
 
-          <button type="button" id="header-ledger-btn" class="service-dock-item" aria-label="Abrir auditoria do ledger criptográfico">
-            <span class="service-dock-item-icon">
-              <span id="header-ledger-dot" class="status-dot" aria-hidden="true"></span>
+          <button type="button" id="a11y-motion-btn" class="a11y-toggle" aria-pressed="false">
+            <span class="service-dock-item-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/>
+              </svg>
             </span>
             <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Auditoria &amp; Ledger</span>
-              <span id="header-ledger-text" class="service-dock-item-value">Verificando ledger…</span>
+              <span class="service-dock-item-value">Reduzir animações</span>
+              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
             </span>
           </button>
 
-          <button type="button" id="header-theme-btn" class="service-dock-item theme-toggle-btn" aria-pressed="false" aria-label="Alternar tema claro e escuro" title="Mudar para tema escuro">
-            <span class="service-dock-item-icon">
-              <svg id="theme-icon-moon" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-              </svg>
-              <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
-                <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          <button type="button" id="a11y-readable-btn" class="a11y-toggle" aria-pressed="false">
+            <span class="service-dock-item-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>
               </svg>
             </span>
             <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Aparência</span>
-              <span id="header-theme-label" class="service-dock-item-value">Escuro</span>
+              <span class="service-dock-item-value">Leitura facilitada</span>
+              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+            </span>
+          </button>
+
+          <button type="button" id="a11y-links-btn" class="a11y-toggle" aria-pressed="false">
+            <span class="service-dock-item-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+              </svg>
+            </span>
+            <span class="service-dock-item-copy">
+              <span class="service-dock-item-value">Destacar links e foco</span>
+              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
             </span>
           </button>
         </div>
 
-        <div class="service-dock-quick-row">
-          <button type="button" id="service-dock-omnibox-btn" class="service-dock-quick-btn">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        <div class="a11y-tts-row">
+          <button type="button" id="a11y-tts-btn" class="a11y-tts-btn" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
             </svg>
-            <span>Buscar / IA</span>
+            <span id="a11y-tts-label">Ler página ou seleção (pt-BR)</span>
           </button>
-          <button type="button" id="service-dock-gps-btn" class="service-dock-quick-btn">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
-            </svg>
-            <span>Localização &amp; Privacidade</span>
-          </button>
+          <p id="a11y-tts-status" class="a11y-tts-status" aria-live="polite" hidden></p>
+        </div>
+
+        <div class="a11y-footer-row">
+          <button type="button" id="a11y-reset-btn" class="service-dock-quick-btn">Restaurar padrão</button>
+          <span class="a11y-kbd-hint">Atalho: <kbd>Alt+A</kbd></span>
         </div>
       </div>
     </section>
-
-    <button type="button" id="service-dock-toggle" class="service-dock-toggle" aria-expanded="false" aria-controls="service-dock-menu" aria-haspopup="true" aria-label="Abrir serviços do Capiba · Brasil" title="Capiba · Brasil — Abrir serviços">
-      <picture class="brand-icon-frame brand-icon-frame--dock" aria-hidden="true">
-        <source srcset="/logo.webp" type="image/webp">
-        <img id="brand-icon-img" class="brand-icon" data-themed-logo="true" src="/logo-192.png" width="54" height="54" alt="" decoding="async">
-      </picture>
-    </button>
   </aside>
 
   <div id="app-loading-overlay" class="app-loading-overlay" role="status" aria-live="polite" aria-busy="true" aria-label="Carregando dados do Capiba">

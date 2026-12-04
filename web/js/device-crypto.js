@@ -694,3 +694,20 @@ export function buildS3StarAuditMessage(
   const summarySha = sha256Hex(cleanSummary);
   return `capiba:s3star:v1|${territoryId}|${contractId || ""}|${facilityId || ""}|${findingStatus}|${evidenceHash || ""}|${summarySha}`;
 }
+
+/**
+ * Formato exato de `capiba_store::vault_repo::temporal_vault_sealing_message`:
+ * `"capiba:vault:v1|{evidence_sha256}|{territory_id_or_empty}|{category}|{nonce}"`
+ */
+export function buildTemporalVaultSealingMessage(
+  evidenceSha256,
+  territoryId,
+  category,
+  nonce
+) {
+  const normSha = String(evidenceSha256 || "").trim().toLowerCase();
+  const cleanTerr = String(territoryId || "").trim();
+  const cleanCat = String(category || "").trim();
+  const cleanNonce = String(nonce || "").trim();
+  return `capiba:vault:v1|${normSha}|${cleanTerr}|${cleanCat}|${cleanNonce}`;
+}

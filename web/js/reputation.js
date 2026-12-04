@@ -135,9 +135,78 @@ export async function loadReputationProfile(entityType, entityId) {
         case "balanced":
           return "Carga estrutural e operacional equilibradas";
         default:
-          return "Carga estrutural em apuração";
+          return framing ? String(framing) : "Carga estrutural em apuração";
       }
     };
+
+    const bindingAxisLabel = (axis) => {
+      switch (axis) {
+        case "vital":
+          return "Eixo Vital (S_vital)";
+        case "epistemic":
+          return "Eixo Epistêmico (S_epi)";
+        case "governance":
+          return "Eixo Governança (S_gov)";
+        case "resolution_confirmed":
+          return "Resolução Confirmada";
+        case "sla_compliance":
+          return "Cumprimento de SLA";
+        case "response_integrity":
+          return "Integridade Anti-Maquiagem";
+        case "none":
+        case null:
+        case undefined:
+        case "":
+          return "Sem gargalo ativo";
+        default:
+          return String(axis);
+      }
+    };
+
+    const d1 = p.disclosure_level1 || null;
+    const level1RegimeLabel = d1?.regime_label || rep.verdict_label || "Em apuração";
+    const level1RegimeBadgeClass = (() => {
+      const r = String(d1?.regime || rep.verdict || "").toLowerCase();
+      if (r === "interior" || r === "buffered_action") return "badge-success";
+      if (r === "boundary" || r === "reversible_fractional_probe" || r === "inward_action") {
+        return "badge-gold";
+      }
+      if (r === "collapse" || r === "algedonic_halt" || r === "quarantine") return "badge-danger";
+      return verdictBadgeClass(rep.verdict);
+    })();
+    const level1BindingAxis = bindingAxisLabel(
+      d1?.binding_axis ?? oi?.binding_axis ?? rep.binding_axis
+    );
+    const level1VitalAlert = Boolean(d1?.vital_alert ?? oi?.critical_vital_alert);
+    const level1OpacityAlert = Boolean(d1?.opacity_alert ?? oi?.opacity_alert);
+    const level1BlindSpot = Boolean(d1?.blind_spot_warning ?? oi?.epistemic_blind_spot?.warning);
+    const level1CoddCoverage =
+      d1?.codd_coverage_label ||
+      (oi
+        ? `${oi.audited_metrics_count ?? 0} auditadas · ${oi.not_audited_sources_count ?? 0} pendentes`
+        : "Não auditado");
+    const level1FramingText = d1?.structural_framing
+      ? structuralFramingLabel(d1.structural_framing)
+      : structuralFramingLabel(load?.framing);
+
+    const level1AlertsHtml = (() => {
+      const pills = [];
+      if (level1VitalAlert) {
+        pills.push(`<span class="badge badge-danger">Alerta Vital Crítico</span>`);
+      }
+      if (level1OpacityAlert) {
+        pills.push(
+          `<span class="badge badge-danger">Opacidade Real${oi?.opacity_penalty_pct ? ` (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)` : ""}</span>`
+        );
+      }
+      if (level1BlindSpot) {
+        pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
+      }
+      if (!pills.length) {
+        pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);
+      }
+      return pills.join(" ");
+    })();
 
     const hasInstitutionalResponse =
       rep.response_integrity_ppm !== null && rep.response_integrity_ppm !== undefined;
@@ -240,98 +309,140 @@ export async function loadReputationProfile(entityType, entityId) {
           <h2 class="card-title" style="margin-bottom:0.15rem;">${escapeHtml(p.name)}</h2>
           <p class="card-subtitle" style="margin:0;">${escapeHtml(p.subtitle)}</p>
         </div>
-        <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)}</span>
+        <span class="badge ${level1RegimeBadgeClass}">${escapeHtml(level1RegimeLabel)}</span>
       </div>
 
-      ${dualIndicesHtml}
-
-      <div class="section-block">
-        <h3>Observabilidade 4D Anti-Sombra (Piso Leontief + Eixos Independentes + Δ Temporal)</h3>
-        <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
-          ${rep.shadow_masking_risk ? `<span class="badge badge-danger">Alerta de Zona de Sombra: outros eixos degradam acima do piso</span>` : `<span class="badge badge-primary">Sem mascaramento por zona de sombra</span>`}
-          ${rep.rapid_degradation_alert ? `<span class="badge badge-danger">Alerta de Queda Rápida (Δ &le; -15 p.p.)</span>` : ""}
-          ${rep.spread_pct !== null && rep.spread_pct !== undefined ? `<span class="badge badge-muted">Amplitude entre eixos: ${escapeHtml(rep.spread_pct)} p.p.</span>` : ""}
+      <section class="level1-cue-panel" aria-label="Nível 1 — Leitura Rápida (<=10 bits/s)">
+        <div class="level1-cue-header">
+          <strong>Nível 1 · 1 Olhar (&le;10 bits/s)</strong>
+          <span class="badge badge-muted">Decisão Síncrona</span>
         </div>
-        <div class="axis-list">
-          ${renderAxisBar(`Resolução Confirmada (${rep.axis_verdicts?.resolution_confirmed || "—"})`, rep.resolution_confirmed_pct, rep.binding_axis === "resolution_confirmed")}
-          ${renderAxisBar(`Cumprimento de SLA (${rep.axis_verdicts?.sla_compliance || "—"})`, rep.sla_compliance_pct, rep.binding_axis === "sla_compliance")}
-          ${renderAxisBar(`Integridade Anti-Maquiagem (${integrityVerdictLabel})`, hasInstitutionalResponse ? rep.response_integrity_pct : null, rep.binding_axis === "response_integrity", "Sem resposta institucional")}
+        <div class="level1-cue-grid">
+          <div class="level1-cue-item">
+            <span class="level1-cue-label">Regime / Veredicto</span>
+            <strong class="level1-cue-value">
+              <span class="badge ${level1RegimeBadgeClass}">${escapeHtml(level1RegimeLabel)}</span>
+            </strong>
+          </div>
+          <div class="level1-cue-item">
+            <span class="level1-cue-label">Eixo Limitante</span>
+            <strong class="level1-cue-value">${escapeHtml(level1BindingAxis)}</strong>
+          </div>
+          <div class="level1-cue-item">
+            <span class="level1-cue-label">Alerta Vital / Opacidade Real</span>
+            <div class="level1-cue-value">${level1AlertsHtml}</div>
+          </div>
+          <div class="level1-cue-item">
+            <span class="level1-cue-label">Cobertura Codd</span>
+            <strong class="level1-cue-value">${escapeHtml(level1CoddCoverage)}</strong>
+          </div>
+          <div class="level1-cue-item level1-cue-item--wide">
+            <span class="level1-cue-label">Enquadramento v_struct × v_op</span>
+            <strong class="level1-cue-value">
+              ${escapeHtml(level1FramingText)}
+              <span class="mono level1-cue-sub">(v_struct: ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · v_op: ${escapeHtml(ppmToPctText(load?.v_op_ppm))})</span>
+            </strong>
+          </div>
         </div>
-        <p class="item-meta" style="margin-top:0.5rem;">
-          Total: <strong>${escapeHtml(rep.total_signals)}</strong> ${escapeHtml(Number(rep.total_signals) === 1 ? getSignalTerm().singular : getSignalTerm().plural)} · Elegíveis (corroborados): <strong>${escapeHtml(rep.eligible_signals)}</strong> ·
-          Confirmados em campo: <strong>${escapeHtml(rep.confirmed_resolutions)}</strong> · Respostas contestadas: <strong>${escapeHtml(rep.contested_responses)}</strong>.
-        </p>
-        ${
-          p.related?.subunit_dispersion
-            ? `<p class="item-meta">Dispersão entre subunidades: <strong>${escapeHtml(p.related.subunit_dispersion.subunits_degraded)}</strong> degradada(s) de ${escapeHtml(p.related.subunit_dispersion.subunits_with_signals)} monitorada(s) (total: ${escapeHtml(p.related.subunit_dispersion.subunits_total)}).</p>`
-            : ""
-        }
-      </div>
+      </section>
 
-      ${
-        Array.isArray(p.related?.contracts) && p.related.contracts.length
-          ? `<div class="section-block">
-              <h3>Contratos Públicos &amp; Divergência (Pago × Campo)</h3>
-              <ul class="item-list">
-                ${p.related.contracts
-                  .map(
-                    (c) => `
-                  <li class="item-row">
-                    <div class="item-head">
-                      <strong>${escapeHtml(c.contract_number)}</strong>
-                      <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-muted"}">${escapeHtml(c.observability_label)}</span>
-                    </div>
-                    <div class="item-meta">${escapeHtml(c.object_summary)}</div>
-                    <div class="item-meta">
-                      Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) · Aditivo: <strong>${escapeHtml(c.amendment_pct)}%</strong> ·
-                      Relatos corroborados: ${escapeHtml(c.corroborated_signals)} · Vistorias 3*: ${escapeHtml(c.field_audits_count)}
-                    </div>
-                  </li>
-                `
-                  )
-                  .join("")}
-              </ul>
-            </div>`
-          : ""
-      }
+      <details class="level2-drilldown">
+        <summary class="level2-drilldown-summary">
+          <span>Nível 2 — Auditoria Forense Completa</span>
+          <span class="badge badge-muted">Eixos 4D · Proveniência Codd · Contratos · Chamados (${escapeHtml(signals.length)})</span>
+        </summary>
+        <div class="level2-drilldown-body">
+          ${dualIndicesHtml}
 
-      <div class="section-block">
-        <h3>Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)</h3>
-        <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
-          <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
-          <span class="badge badge-muted">${escapeHtml(structuralFramingLabel(load.framing))}</span>
-          <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
-          <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
+          <div class="section-block">
+            <h3>Observabilidade 4D Anti-Sombra (Piso Leontief + Eixos Independentes + Δ Temporal)</h3>
+            <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
+              ${rep.shadow_masking_risk ? `<span class="badge badge-danger">Alerta de Zona de Sombra: outros eixos degradam acima do piso</span>` : `<span class="badge badge-primary">Sem mascaramento por zona de sombra</span>`}
+              ${rep.rapid_degradation_alert ? `<span class="badge badge-danger">Alerta de Queda Rápida (Δ &le; -15 p.p.)</span>` : ""}
+              ${rep.spread_pct !== null && rep.spread_pct !== undefined ? `<span class="badge badge-muted">Amplitude entre eixos: ${escapeHtml(rep.spread_pct)} p.p.</span>` : ""}
+            </div>
+            <div class="axis-list">
+              ${renderAxisBar(`Resolução Confirmada (${rep.axis_verdicts?.resolution_confirmed || "—"})`, rep.resolution_confirmed_pct, rep.binding_axis === "resolution_confirmed")}
+              ${renderAxisBar(`Cumprimento de SLA (${rep.axis_verdicts?.sla_compliance || "—"})`, rep.sla_compliance_pct, rep.binding_axis === "sla_compliance")}
+              ${renderAxisBar(`Integridade Anti-Maquiagem (${integrityVerdictLabel})`, hasInstitutionalResponse ? rep.response_integrity_pct : null, rep.binding_axis === "response_integrity", "Sem resposta institucional")}
+            </div>
+            <p class="item-meta" style="margin-top:0.5rem;">
+              Total: <strong>${escapeHtml(rep.total_signals)}</strong> ${escapeHtml(Number(rep.total_signals) === 1 ? getSignalTerm().singular : getSignalTerm().plural)} · Elegíveis (corroborados): <strong>${escapeHtml(rep.eligible_signals)}</strong> ·
+              Confirmados em campo: <strong>${escapeHtml(rep.confirmed_resolutions)}</strong> · Respostas contestadas: <strong>${escapeHtml(rep.contested_responses)}</strong>.
+            </p>
+            ${
+              p.related?.subunit_dispersion
+                ? `<p class="item-meta">Dispersão entre subunidades: <strong>${escapeHtml(p.related.subunit_dispersion.subunits_degraded)}</strong> degradada(s) de ${escapeHtml(p.related.subunit_dispersion.subunits_with_signals)} monitorada(s) (total: ${escapeHtml(p.related.subunit_dispersion.subunits_total)}).</p>`
+                : ""
+            }
+          </div>
+
+          ${
+            Array.isArray(p.related?.contracts) && p.related.contracts.length
+              ? `<div class="section-block">
+                  <h3>Contratos Públicos &amp; Divergência (Pago × Campo)</h3>
+                  <ul class="item-list">
+                    ${p.related.contracts
+                      .map(
+                        (c) => `
+                      <li class="item-row">
+                        <div class="item-head">
+                          <strong>${escapeHtml(c.contract_number)}</strong>
+                          <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-muted"}">${escapeHtml(c.observability_label)}</span>
+                        </div>
+                        <div class="item-meta">${escapeHtml(c.object_summary)}</div>
+                        <div class="item-meta">
+                          Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) · Aditivo: <strong>${escapeHtml(c.amendment_pct)}%</strong> ·
+                          Relatos corroborados: ${escapeHtml(c.corroborated_signals)} · Vistorias 3*: ${escapeHtml(c.field_audits_count)}
+                        </div>
+                      </li>
+                    `
+                      )
+                      .join("")}
+                  </ul>
+                </div>`
+              : ""
+          }
+
+          <div class="section-block">
+            <h3>Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)</h3>
+            <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
+              <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
+              <span class="badge badge-muted">${escapeHtml(structuralFramingLabel(load.framing))}</span>
+              <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
+              <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
+            </div>
+            <p class="item-meta" style="margin-top:0.35rem;">${escapeHtml(load.explanation)}</p>
+          </div>
+
+          <div class="section-block">
+            <h3>Chamados Vinculados (${escapeHtml(signals.length)})</h3>
+            ${
+              signals.length
+                ? `<ul class="item-list">
+                    ${signals
+                      .map(
+                        (s) => `
+                      <li class="item-row clickable js-open-rep-signal" data-signal-id="${escapeHtml(s.id)}">
+                        <div class="item-head">
+                          <strong>${escapeHtml(s.protocol_code)}</strong>
+                          <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
+                        </div>
+                        <div class="item-meta">${escapeHtml(s.summary)}</div>
+                        <div class="item-meta">
+                          ${s.external_protocol_code ? `Protocolo externo: <strong>${escapeHtml(s.external_protocol_code)}</strong> · ` : ""}
+                          Adesões: ${escapeHtml(s.adherents)} · Estágio ${escapeHtml(s.current_escalation_stage)}/4
+                        </div>
+                      </li>
+                    `
+                      )
+                      .join("")}
+                  </ul>`
+                : `<p class="empty-state">Nenhum chamado registrado para este perfil ainda.</p>`
+            }
+          </div>
         </div>
-        <p class="item-meta" style="margin-top:0.35rem;">${escapeHtml(load.explanation)}</p>
-      </div>
-
-      <div class="section-block">
-        <h3>Chamados Vinculados (${escapeHtml(signals.length)})</h3>
-        ${
-          signals.length
-            ? `<ul class="item-list">
-                ${signals
-                  .map(
-                    (s) => `
-                  <li class="item-row clickable js-open-rep-signal" data-signal-id="${escapeHtml(s.id)}">
-                    <div class="item-head">
-                      <strong>${escapeHtml(s.protocol_code)}</strong>
-                      <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
-                    </div>
-                    <div class="item-meta">${escapeHtml(s.summary)}</div>
-                    <div class="item-meta">
-                      ${s.external_protocol_code ? `Protocolo externo: <strong>${escapeHtml(s.external_protocol_code)}</strong> · ` : ""}
-                      Adesões: ${escapeHtml(s.adherents)} · Estágio ${escapeHtml(s.current_escalation_stage)}/4
-                    </div>
-                  </li>
-                `
-                  )
-                  .join("")}
-              </ul>`
-            : `<p class="empty-state">Nenhum chamado registrado para este perfil ainda.</p>`
-        }
-      </div>
+      </details>
     `;
 
     card.querySelectorAll(".js-open-rep-signal").forEach((li) => {

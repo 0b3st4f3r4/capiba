@@ -969,6 +969,15 @@ export function populateTerritorySelects() {
   const stayTerr = $("#stay-territory");
   if (stayTerr) stayTerr.innerHTML = buildOptions(false);
 
+  const vaultTerr = $("#vault-territory");
+  if (vaultTerr) {
+    const opts = buildOptions(false).replace(
+      /<option value="">[^<]*<\/option>/,
+      `<option value="">Nenhum território específico (opcional)</option>`
+    );
+    vaultTerr.innerHTML = opts;
+  }
+
   if (state.citizen) {
     nav.syncEditProfileForm?.();
   }

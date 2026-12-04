@@ -301,6 +301,14 @@ function buildPageCatalog() {
       badge: "Ação",
       keywords: "gps localizacao detectar cidade perto",
       action: () => nav.openOnboardingModal()
+    },
+    {
+      id: "act-a11y",
+      title: "Acessibilidade (Fonte, Contraste, Leitura)",
+      subtitle: "Tamanho do texto, alto contraste WCAG AAA, animações e voz",
+      badge: "Ação",
+      keywords: "acessibilidade a11y fonte texto contraste animacoes dislexia leitura voz alta",
+      action: () => nav.openA11yDock()
     }
   ];
 

@@ -28,8 +28,28 @@ import {
   signMessageHex
 } from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
+import {
+  loadCapibaWasm,
+  verifyWasmAbiHandshake,
+  wasmSha256Hex,
+  wasmVerifyLedgerChain,
+  wasmVerifyMerkleRoot
+} from "./wasm-verifier.js";
 
 const attestationProgress = new Map();
+
+function renderWasmVerificationBadge(meta) {
+  const isWasm = meta?.verified_by === "wasm" && meta?.ok !== false && meta?.valid !== false;
+  const abiVer = meta?.abi_version ?? 1;
+  const vHash = meta?.vectors_hash_hex || "";
+  const badge = isWasm
+    ? `<span class="badge badge-success">WASM Verificado (ABI v${escapeHtml(abiVer)})</span>`
+    : `<span class="badge badge-gold">JS Fallback</span>`;
+  const vHashChip = vHash
+    ? `<span class="badge badge-muted mono" title="vectors_hash: ${escapeHtml(vHash)}">vectors_hash: ${escapeHtml(shortHash(vHash))}</span>`
+    : "";
+  return `${badge} ${vHashChip}`;
+}
 
 export async function refreshLedgerAudit() {
   const headerDot = $("#header-ledger-dot");
@@ -37,10 +57,40 @@ export async function refreshLedgerAudit() {
   const banner = $("#ledger-audit-card");
   const summaryEl = $("#ledger-audit-summary");
   const hashesEl = $("#ledger-audit-hashes");
+  const wasmStatusEl = $("#ledger-wasm-status");
 
   try {
+    await loadCapibaWasm("/wasm/capiba_wasm.wasm");
+    const handshake = await verifyWasmAbiHandshake();
     const res = await apiRequest("/api/ledger/verify");
-    const valid = Boolean(res.valid);
+
+    let localChainResult = null;
+    if (Array.isArray(res.entries) && res.entries.length > 0) {
+      localChainResult = await wasmVerifyLedgerChain(res.entries, res.last_entry_hash);
+    }
+
+    let localMerkleResult = null;
+    const cp = res.latest_checkpoint;
+    if (cp && Array.isArray(cp.leaf_hashes) && cp.leaf_hashes.length > 0 && cp.merkle_root) {
+      localMerkleResult = await wasmVerifyMerkleRoot(cp.leaf_hashes, cp.merkle_root);
+    } else if (
+      cp &&
+      Number(cp.entry_count) === 1 &&
+      cp.last_entry_hash &&
+      cp.merkle_root
+    ) {
+      localMerkleResult = await wasmVerifyMerkleRoot([cp.last_entry_hash], cp.merkle_root);
+    }
+
+    const digestProbe = await wasmSha256Hex(
+      `${res.last_entry_hash || ""}|${cp?.merkle_root || ""}`
+    );
+
+    const serverValid = Boolean(res.valid);
+    const localValid =
+      (localChainResult ? localChainResult.valid : true) &&
+      (localMerkleResult ? localMerkleResult.valid : true);
+    const valid = serverValid && localValid;
 
     if (headerDot) {
       headerDot.classList.toggle("ok", valid);
@@ -57,18 +107,40 @@ export async function refreshLedgerAudit() {
     if (summaryEl) {
       summaryEl.innerHTML = valid
         ? `<span class="badge badge-success">Cadeia SHA-256 Íntegra</span> · ${escapeHtml(res.checked_entries)} registros verificados sem adulteração.`
-        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(res.error || "Divergência detectada")}`;
+        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(localChainResult?.error || localMerkleResult?.error || res.error || "Divergência detectada")}`;
     }
     if (hashesEl) {
-      const cp = res.latest_checkpoint;
       hashesEl.textContent = cp
         ? `Último hash: ${shortHash(res.last_entry_hash)} | Merkle checkpoint #${cp.id} (seq ${cp.seq_start}–${cp.seq_end}): ${shortHash(cp.merkle_root)}`
         : `Último hash: ${shortHash(res.last_entry_hash)} | Nenhum checkpoint Merkle criado ainda.`;
+    }
+    if (wasmStatusEl) {
+      const checkDetails = [];
+      if (localChainResult) {
+        checkDetails.push(
+          `Cadeia local: ${localChainResult.valid ? "OK" : "Falha"} (${localChainResult.checked_entries})`
+        );
+      }
+      if (localMerkleResult) {
+        checkDetails.push(
+          `Merkle local: ${localMerkleResult.valid ? "OK" : "Falha"} (${localMerkleResult.leaf_count} folha(s))`
+        );
+      }
+      if (!localChainResult && !localMerkleResult) {
+        checkDetails.push(`SHA-256 local: ${shortHash(digestProbe.sha256_hex)}`);
+      }
+      wasmStatusEl.innerHTML = `
+        ${renderWasmVerificationBadge(handshake)}
+        <span class="badge badge-muted">${escapeHtml(checkDetails.join(" · "))}</span>
+      `;
     }
   } catch (err) {
     if (headerDot) headerDot.classList.add("err");
     if (headerText) headerText.textContent = "Ledger indisponível";
     if (summaryEl) summaryEl.textContent = `Erro ao verificar ledger: ${err.message}`;
+    if (wasmStatusEl) {
+      wasmStatusEl.innerHTML = `<span class="badge badge-gold">JS Fallback</span>`;
+    }
   }
 }
 
@@ -408,6 +480,8 @@ export async function handleGenerateDossier(signalId) {
   box.innerHTML = `<p class="empty-state">Gerando dossiê verificável no ledger…</p>`;
 
   try {
+    await loadCapibaWasm("/wasm/capiba_wasm.wasm");
+    const handshake = await verifyWasmAbiHandshake();
     const d = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/dossier`, {
       method: "POST"
     });
@@ -417,10 +491,35 @@ export async function handleGenerateDossier(signalId) {
     const judicialRefs = d.judicial_forum_references || [];
     const ver = d.verification || {};
 
+    const shaProbe = await wasmSha256Hex(
+      ver.signed_message || `${d.protocol_code || ""}|${ver.dossier_hash || ""}|${ver.ledger_entry_hash || ""}`
+    );
+    let dossierChainCheck = null;
+    if (Array.isArray(d.ledger_entries) && d.ledger_entries.length > 0) {
+      dossierChainCheck = await wasmVerifyLedgerChain(d.ledger_entries, ver.ledger_entry_hash);
+    }
+    let dossierMerkleCheck = null;
+    if (Array.isArray(ver.merkle_leaves) && ver.merkle_leaves.length > 0 && ver.merkle_root) {
+      dossierMerkleCheck = await wasmVerifyMerkleRoot(ver.merkle_leaves, ver.merkle_root);
+    }
+    const hex64Re = /^[0-9a-f]{64}$/i;
+    const hashesWellFormed =
+      hex64Re.test(String(ver.dossier_hash || "")) &&
+      hex64Re.test(String(ver.ledger_entry_hash || ""));
+
     box.innerHTML = `
       <div class="item-head">
         <strong>Dossiê Verificável · ${escapeHtml(d.protocol_code)}</strong>
-        <span class="badge badge-primary">LOA ${escapeHtml(domain.loa_function_code || "—")} · Estágio ${escapeHtml(d.escalation_stage)}</span>
+        <div class="chip-list" style="margin:0;">
+          ${renderWasmVerificationBadge(handshake)}
+          <span class="badge badge-primary">LOA ${escapeHtml(domain.loa_function_code || "—")} · Estágio ${escapeHtml(d.escalation_stage)}</span>
+        </div>
+      </div>
+      <div class="chip-list" style="margin:0.35rem 0;">
+        <span class="badge ${hashesWellFormed ? "badge-success" : "badge-danger"}">SHA-256 Dossiê &amp; Ledger: ${hashesWellFormed ? "64-hex válido" : "Inválido"}</span>
+        ${dossierChainCheck ? `<span class="badge ${dossierChainCheck.valid ? "badge-success" : "badge-danger"}">Cadeia local: ${dossierChainCheck.valid ? "OK" : "Falha"}</span>` : ""}
+        ${dossierMerkleCheck ? `<span class="badge ${dossierMerkleCheck.valid ? "badge-success" : "badge-danger"}">Merkle local: ${dossierMerkleCheck.valid ? "OK" : "Falha"}</span>` : ""}
+        <span class="badge badge-muted mono">Probe SHA-256 local: ${escapeHtml(shortHash(shaProbe.sha256_hex))}</span>
       </div>
       <p class="mono" style="margin:0.4rem 0;">
         Dossier SHA-256: ${escapeHtml(ver.dossier_hash || "—")}<br>
@@ -469,11 +568,75 @@ export async function handleGenerateDispatchPack(signalId) {
   const box = $("#dispatch-pack-box");
   if (!box) return;
   box.hidden = false;
-  box.innerHTML = `<p class="empty-state">Gerando ofício sanitizado e assinatura pós-quântica (Ed25519 + ML-DSA-65)…</p>`;
+  box.innerHTML = `<p class="empty-state">Gerando peças jurídicas sanitizadas, carga estrutural e assinatura pós-quântica (Ed25519 + ML-DSA-65)…</p>`;
 
   try {
     const pack = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/dispatch-pack`);
-    const markdown = pack.oficio_markdown || "";
+    const fallbackMd = pack.oficio_markdown || "";
+    const lp = pack.legal_packs || {};
+    const tabs = [
+      {
+        id: "falabr",
+        label: "Fala.BR / LAI",
+        filename: "falabr-lai",
+        markdown: lp.falabr_lai_markdown || fallbackMd
+      },
+      {
+        id: "mp_tce",
+        label: "MP / TCE / Defensoria",
+        filename: "mp-tce-defensoria",
+        markdown: lp.mp_tce_defensoria_markdown || fallbackMd
+      },
+      {
+        id: "acao_popular",
+        label: "Ação Popular / ACP",
+        filename: "acao-popular-acp",
+        markdown: lp.acao_popular_minuta_markdown || fallbackMd
+      },
+      {
+        id: "top_legislators",
+        label: "Top-3 Parlamentares",
+        filename: "top3-parlamentares",
+        markdown: lp.top_legislators_notice_markdown || fallbackMd
+      }
+    ];
+
+    let activeTabId = tabs[0].id;
+    const getActiveTab = () => tabs.find((t) => t.id === activeTabId) || tabs[0];
+
+    const sl = pack.structural_load || null;
+    const ppmToPct = (ppm) =>
+      ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
+    const structuralLoadHtml = sl
+      ? `
+      <div class="dispatch-structural-box">
+        <div class="item-head">
+          <strong>Enquadramento Estrutural (Anti-Bode-Expiatório · v_struct × v_op)</strong>
+          <span class="badge ${sl.level === "severe_underfunding" ? "badge-danger" : sl.level === "high_load" ? "badge-gold" : "badge-primary"}">${escapeHtml(sl.label || sl.level || "Em apuração")}</span>
+        </div>
+        <div class="chip-list" style="margin:0.35rem 0;">
+          <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPct(sl.v_struct_ppm))}</span>
+          <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPct(sl.v_op_ppm))}</span>
+          ${sl.framing ? `<span class="badge badge-muted">${escapeHtml(sl.framing)}</span>` : ""}
+        </div>
+        ${sl.explanation ? `<p class="item-meta" style="margin:0;">${escapeHtml(sl.explanation)}</p>` : ""}
+      </div>
+    `
+      : "";
+
+    const topLegislators = Array.isArray(pack.top_legislators) ? pack.top_legislators : [];
+    const topLegislatorsHtml = topLegislators.length
+      ? `<div class="chip-list" style="margin-top:0.45rem;">
+          <span class="badge badge-gold">Top-3 TSE Território:</span>
+          ${topLegislators
+            .map(
+              (leg) =>
+                `<span class="badge badge-muted">${escapeHtml(leg.candidate_name || leg.name || leg.office || "Mandato")} (${escapeHtml(leg.party || leg.office || "TSE")})</span>`
+            )
+            .join("")}
+        </div>`
+      : "";
+
     const directTargets = Array.isArray(pack.direct_dispatch_targets) ? pack.direct_dispatch_targets : [];
     const judicialRefs = Array.isArray(pack.reference_only_judicial_targets)
       ? pack.reference_only_judicial_targets
@@ -512,12 +675,29 @@ export async function handleGenerateDispatchPack(signalId) {
 
     box.innerHTML = `
       <div class="item-head">
-        <strong>Ofício PQC Pronto para Protocolo Oficial</strong>
+        <strong>Peças Jurídicas 1-Toque &amp; Ofício PQC</strong>
         <span class="badge badge-success">${escapeHtml(pack.signature_scheme || "ed25519+ml-dsa-65")}</span>
       </div>
+      ${structuralLoadHtml}
+      ${topLegislatorsHtml}
+      <div class="subtab-bar legal-pack-tabs" role="tablist" aria-label="Peças jurídicas prontas para protocolo">
+        ${tabs
+          .map(
+            (tab, idx) => `
+          <button
+            type="button"
+            role="tab"
+            class="chip js-legal-pack-tab ${idx === 0 ? "active" : ""}"
+            data-pack-tab="${escapeHtml(tab.id)}"
+            aria-selected="${idx === 0 ? "true" : "false"}"
+          >${escapeHtml(tab.label)}</button>
+        `
+          )
+          .join("")}
+      </div>
       <div class="btn-row" style="margin-top:0.55rem;">
-        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-oficio">Copiar Ofício (1 clique)</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-download-oficio-md">Baixar Markdown (.md)</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-oficio">Copiar Peça (1 clique)</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-download-oficio-md">Baixar .md</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-print-oficio-pdf">Imprimir / Salvar PDF</button>
         <a
           class="btn btn-accent btn-sm"
@@ -526,11 +706,12 @@ export async function handleGenerateDispatchPack(signalId) {
           rel="noopener noreferrer"
         >Abrir Fala.BR (CGU) ↗</a>
       </div>
-      <pre class="formal-letter-pre" id="oficio-markdown-preview">${escapeHtml(markdown)}</pre>
+      <pre class="formal-letter-pre" id="oficio-markdown-preview">${escapeHtml(getActiveTab().markdown)}</pre>
       <div class="pqc-seal">
         <div><strong>Selo Criptográfico Pós-Quântico (${escapeHtml(pack.signature_scheme || "ed25519+ml-dsa-65")})</strong></div>
         <div class="mono">payload_sha256: ${escapeHtml(pack.payload_sha256 || "—")}</div>
         <div class="mono">public_key_fingerprint: ${escapeHtml(pack.public_key_fingerprint || "—")}</div>
+        ${pack.signature_hex ? `<div class="mono">pqc_signature_hex: ${escapeHtml(shortHash(pack.signature_hex))}</div>` : ""}
       </div>
       <div style="margin-top:0.65rem;">
         <strong style="font-size:0.86rem;">Canais Oficiais dos Destinatários (${escapeHtml(directTargets.length)})</strong>
@@ -539,43 +720,61 @@ export async function handleGenerateDispatchPack(signalId) {
       </div>
     `;
 
+    const previewEl = $("#oficio-markdown-preview");
+    box.querySelectorAll(".js-legal-pack-tab").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        activeTabId = tabBtn.dataset.packTab;
+        box.querySelectorAll(".js-legal-pack-tab").forEach((b) => {
+          const isAct = b.dataset.packTab === activeTabId;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-selected", isAct ? "true" : "false");
+        });
+        if (previewEl) {
+          previewEl.textContent = getActiveTab().markdown;
+        }
+      });
+    });
+
     $("#btn-copy-oficio")?.addEventListener("click", async () => {
+      const current = getActiveTab();
       try {
-        await navigator.clipboard.writeText(markdown);
-        showToast("Ofício PQC copiado para a área de transferência!");
+        await navigator.clipboard.writeText(current.markdown);
+        showToast(`${current.label} copiada para a área de transferência!`);
       } catch {
-        showToast("Selecione e copie o texto do ofício manualmente.");
+        showToast("Selecione e copie o texto da peça acima manualmente.");
       }
     });
 
     $("#btn-download-oficio-md")?.addEventListener("click", () => {
-      const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+      const current = getActiveTab();
+      const blob = new Blob([current.markdown], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `oficio-capiba-${signalId.slice(0, 8)}.md`;
+      a.download = `capiba-${current.filename}-${signalId.slice(0, 8)}.md`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      showToast("Arquivo Markdown (.md) baixado.");
+      showToast(`Arquivo Markdown (${current.filename}.md) baixado.`);
     });
 
     $("#btn-print-oficio-pdf")?.addEventListener("click", () => {
+      const current = getActiveTab();
       const printWin = window.open("", "_blank", "width=840,height=720");
       if (!printWin) {
         window.print();
         return;
       }
       printWin.document.write(
-        `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Ofício Capiba</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;color:#111;line-height:1.5}pre{white-space:pre-wrap;font-family:inherit;font-size:14px}footer{margin-top:1.5rem;padding-top:0.75rem;border-top:1px solid #ccc;font-family:monospace;font-size:11px;word-break:break-all}</style></head><body><pre>${escapeHtml(markdown)}</pre><footer>Esquema: ${escapeHtml(pack.signature_scheme || "")}<br>SHA-256: ${escapeHtml(pack.payload_sha256 || "")}<br>Chave Pública: ${escapeHtml(pack.public_key_fingerprint || "")}</footer></body></html>`
+        `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>${escapeHtml(current.label)} — Capiba</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;color:#111;line-height:1.5}pre{white-space:pre-wrap;font-family:inherit;font-size:14px}footer{margin-top:1.5rem;padding-top:0.75rem;border-top:1px solid #ccc;font-family:monospace;font-size:11px;word-break:break-all}</style></head><body><pre>${escapeHtml(current.markdown)}</pre><footer>Esquema: ${escapeHtml(pack.signature_scheme || "")}<br>SHA-256: ${escapeHtml(pack.payload_sha256 || "")}<br>Chave Pública: ${escapeHtml(pack.public_key_fingerprint || "")}</footer></body></html>`
       );
       printWin.document.close();
       printWin.focus();
       printWin.print();
     });
   } catch (err) {
-    box.innerHTML = `<p style="color:var(--danger);margin:0;">Erro ao gerar Ofício PQC: ${escapeHtml(err.message)}</p>`;
+    box.innerHTML = `<p style="color:var(--danger);margin:0;">Erro ao gerar Peças Jurídicas PQC: ${escapeHtml(err.message)}</p>`;
   }
 }
 

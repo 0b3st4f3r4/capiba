@@ -50,13 +50,19 @@ import {
   loadSignalsList,
   refreshLedgerAudit
 } from "./js/curation.js";
+import { bindMapBrEvents, loadStatesOverview, populateCompareCitySelects } from "./js/map-br.js";
 import {
-  bindMapBrEvents,
-  loadStatesOverview,
-  populateCompareCitySelects
-} from "./js/map-br.js";
+  bindAccessibilityEvents,
+  isReducedMotionActive,
+  restoreAccessibilityPrefs,
+  setA11yDockOpen,
+  stopSpeechReading
+} from "./js/accessibility.js";
+import { bindVaultEvents } from "./js/vault.js";
+import { loadCapibaWasm, verifyWasmAbiHandshake } from "./js/wasm-verifier.js";
 
 function switchTab(tabName) {
+  stopSpeechReading();
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const active = btn.dataset.tab === tabName;
     btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -104,13 +110,20 @@ registerNav({
   refreshLedgerAudit,
   loadSignalsList,
   loadSignalDetail,
-  loadOfficialChannelFormOptions
+  loadOfficialChannelFormOptions,
+  openA11yDock: () => {
+    setServiceDockOpen(false);
+    setA11yDockOpen(true);
+  }
 });
 
 function setServiceDockOpen(open) {
   const menu = $("#service-dock-menu");
   const toggle = $("#service-dock-toggle");
   if (!menu || !toggle) return;
+  if (open) {
+    setA11yDockOpen(false);
+  }
   menu.hidden = !open;
   toggle.setAttribute("aria-expanded", open ? "true" : "false");
 }
@@ -134,7 +147,7 @@ function bindGlobalNavigation() {
   };
   dockToggle?.addEventListener("pointermove", (ev) => {
     if (ev.pointerType === "touch") return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+    if (isReducedMotionActive()) return;
     const rect = dockToggle.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
@@ -154,7 +167,7 @@ function bindGlobalNavigation() {
     "pointermove",
     (ev) => {
       if (ev.pointerType === "touch") return;
-      if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+      if (isReducedMotionActive()) return;
       const target =
         ev.target instanceof Element ? ev.target.closest(".bento-kpi, .service-dock-item") : null;
       if (activeGlintCard && activeGlintCard !== target) {
@@ -246,8 +259,10 @@ function bindGlobalNavigation() {
 async function init() {
   restoreSavedColorMode();
   restoreSavedUfTheme();
+  restoreAccessibilityPrefs();
   beginAppLoading("Carregando dados territoriais…");
   bindGlobalNavigation();
+  bindAccessibilityEvents({ onOpen: () => setServiceDockOpen(false) });
   bindOmniboxEvents();
   bindAuthEvents();
   bindTerritoryEvents();
@@ -255,9 +270,13 @@ async function init() {
   bindReputationEvents();
   bindCapitalEvents();
   bindCurationEvents();
+  bindVaultEvents();
   bindMapBrEvents();
   updateHousingFieldsVisibility();
   updateEditHousingFieldsVisibility();
+  loadCapibaWasm("/wasm/capiba_wasm.wasm")
+    .then(() => verifyWasmAbiHandshake())
+    .catch(() => {});
 
   if ("serviceWorker" in navigator) {
     const hadController = Boolean(navigator.serviceWorker.controller);

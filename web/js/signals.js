@@ -1,8 +1,12 @@
 /* Capiba PWA — Envio de Sinal Algedônico, Preview Matriz 3D, Similares/Me-Too e Fila Offline IndexedDB */
 
 import {
+  MAX_QUEUE_ITEMS,
   countPendingSignals,
   enqueueSignal,
+  exportDtnBundleJson,
+  getQueueStats,
+  importDtnBundleJson,
   syncPendingSignals
 } from "../offline-queue.js";
 import {
@@ -158,18 +162,32 @@ export async function handleSubmitSignal(event) {
 
   if (navigator.onLine === false) {
     try {
-      await enqueueSignal(baseBody);
+      const qRes = await enqueueSignal(baseBody);
       receiptBox.hidden = false;
-      receiptBox.innerHTML = `
-        <h3>Sem conexão — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline (IndexedDB)</h3>
+      receiptBox.innerHTML = qRes.enqueued
+        ? `
+        <h3>Sem conexão — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline DTN (IndexedDB)</h3>
         <p style="margin:0.25rem 0;">
-          Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF) e será enviado automaticamente ao ledger assim que a conexão voltar.
+          Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF · limite ${MAX_QUEUE_ITEMS} itens com prioridade vital) e será enviado automaticamente ao ledger assim que a conexão voltar.
+          ${qRes.shed_count > 0 ? `<br><strong>Contrapressão Kingman:</strong> ${qRes.shed_count} item(ns) não-vital(is) de menor prioridade foi(ram) descartado(s) para preservar espaço.` : ""}
+        </p>
+      `
+        : `
+        <h3>Fila offline DTN cheia (Contrapressão de Kingman)</h3>
+        <p style="margin:0.25rem 0;">
+          A fila local atingiu o limite de ${MAX_QUEUE_ITEMS} itens com prioridade maior ou vital protegida. Exporte um pacote DTN (.json) ou aguarde sincronização.
         </p>
       `;
-      $("#signal-summary").value = "";
-      if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+      if (qRes.enqueued) {
+        $("#signal-summary").value = "";
+        if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+      }
       await refreshOfflineQueueBar();
-      showToast(`Modo offline: ${t.singular} ${t.salvo} na fila local.`);
+      showToast(
+        qRes.enqueued
+          ? `Modo offline: ${t.singular} ${t.salvo} na fila DTN local.`
+          : "Fila DTN cheia: itens vitais/prioritários protegidos."
+      );
     } catch (qErr) {
       errorBox.hidden = false;
       errorBox.innerHTML = `<h3>Erro ao salvar offline</h3><p>${escapeHtml(qErr.message)}</p>`;
@@ -309,19 +327,32 @@ export async function handleSubmitSignal(event) {
       `;
     } else if (!err.status || err.status === 503) {
       try {
-        await enqueueSignal(baseBody);
+        const qRes = await enqueueSignal(baseBody);
         errorBox.hidden = true;
         receiptBox.hidden = false;
-        receiptBox.innerHTML = `
-          <h3>Conexão instável — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline (IndexedDB)</h3>
+        receiptBox.innerHTML = qRes.enqueued
+          ? `
+          <h3>Conexão instável — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline DTN (IndexedDB)</h3>
           <p style="margin:0.25rem 0;">
-            Não foi possível alcançar o servidor agora. O relato sanitizado foi salvo localmente (sem GPS bruto nem CPF) para sincronização automática.
+            Não foi possível alcançar o servidor agora. O relato sanitizado foi salvo localmente (sem GPS bruto nem CPF · fila DTN até ${MAX_QUEUE_ITEMS} itens com prioridade vital) para sincronização automática.
+          </p>
+        `
+          : `
+          <h3>Fila offline DTN cheia (Contrapressão de Kingman)</h3>
+          <p style="margin:0.25rem 0;">
+            A fila local atingiu o limite de ${MAX_QUEUE_ITEMS} itens com prioridade maior ou vital protegida.
           </p>
         `;
-        $("#signal-summary").value = "";
-        if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+        if (qRes.enqueued) {
+          $("#signal-summary").value = "";
+          if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+        }
         await refreshOfflineQueueBar();
-        showToast(`Falha de rede: ${t.singular} ${t.salvo} na fila offline.`);
+        showToast(
+          qRes.enqueued
+            ? `Falha de rede: ${t.singular} ${t.salvo} na fila offline.`
+            : "Fila DTN cheia: itens vitais protegidos."
+        );
       } catch (qErr) {
         errorBox.innerHTML = `<h3>Erro de rede ao registrar ${escapeHtml(t.singular)}</h3><p>${escapeHtml(err.message)} (${escapeHtml(qErr.message)})</p>`;
       }
@@ -452,9 +483,11 @@ export async function refreshOfflineQueueBar() {
   const titleEl = $("#offline-queue-title");
   const summaryEl = $("#offline-queue-summary");
   const syncBtn = $("#btn-sync-offline-queue");
+  const exportBtn = $("#btn-export-dtn-bundle");
   if (!bar || !titleEl || !summaryEl) return;
 
-  const count = await countPendingSignals();
+  const stats = await getQueueStats();
+  const count = stats.total;
   const offline = navigator.onLine === false;
 
   if (!offline && count === 0) {
@@ -465,17 +498,57 @@ export async function refreshOfflineQueueBar() {
   bar.hidden = false;
   bar.classList.toggle("is-offline", offline);
   const t = getSignalTerm();
+  const priorityNote =
+    stats.vital > 0
+      ? ` (${stats.vital} ${stats.vital === 1 ? "vital prioritário" : "vitais prioritários"} · cap ${stats.max_items})`
+      : ` (cap ${stats.max_items})`;
+
   if (offline) {
-    titleEl.textContent = "Modo Offline Ativo";
+    titleEl.textContent = "Modo Offline DTN Ativo";
     summaryEl.textContent =
       count > 0
-        ? `${formatSignalCount(count)} ${count === 1 ? "pendente" : "pendentes"} no IndexedDB (sem GPS/CPF) aguardando reconexão.`
-        : `${t.novos} ${t.plural} serão ${t.salvos} localmente no IndexedDB e ${t.sincronizados} quando a rede voltar.`;
+        ? `${formatSignalCount(count)} ${count === 1 ? "pendente" : "pendentes"}${priorityNote} no IndexedDB (sem GPS/CPF) aguardando reconexão ou troca via pacote DTN.`
+        : `${t.novos} ${t.plural} serão ${t.salvos} localmente no IndexedDB (até ${stats.max_items} com proteção vital) e ${t.sincronizados} quando a rede voltar.`;
     if (syncBtn) syncBtn.hidden = true;
   } else {
-    titleEl.textContent = "Fila Offline Local (IndexedDB)";
-    summaryEl.textContent = `${formatSignalCount(count)} aguardando envio ao ledger.`;
+    titleEl.textContent = "Fila Offline DTN Local (IndexedDB)";
+    summaryEl.textContent = `${formatSignalCount(count)}${priorityNote} aguardando envio prioritário ao ledger.`;
     if (syncBtn) syncBtn.hidden = false;
+  }
+  if (exportBtn) {
+    exportBtn.disabled = count === 0;
+  }
+}
+
+export async function handleExportDtnBundle() {
+  try {
+    const json = await exportDtnBundleJson();
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `capiba-dtn-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("Pacote DTN (.json) exportado com sucesso (zero GPS / zero PII).");
+  } catch (err) {
+    showToast(`Erro ao exportar pacote DTN: ${err.message}`);
+  }
+}
+
+export async function handleImportDtnBundleFile(file) {
+  if (!file) return;
+  try {
+    const rawText = await file.text();
+    const res = await importDtnBundleJson(rawText);
+    await refreshOfflineQueueBar();
+    showToast(
+      `Pacote DTN importado: ${res.imported} adicionado(s), ${res.skipped_duplicates} duplicado(s), ${res.shed} descartado(s) por contrapressão.`
+    );
+  } catch (err) {
+    showToast(`Erro ao importar pacote DTN: ${err.message}`);
   }
 }
 
@@ -495,7 +568,19 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
   const btn = $("#btn-sync-offline-queue");
   if (btn) btn.disabled = true;
   try {
-    const res = await syncPendingSignals(async (payload) => {
+    const res = await syncPendingSignals(async (payload, item) => {
+      if (item?.signed_envelope?.ephemeral_pubkey_hex && item?.signed_envelope?.signature_hex && item?.signed_envelope?.nonce && item?.signed_envelope?.eligibility_pass) {
+        return apiRequest("/api/signals", {
+          method: "POST",
+          body: {
+            ...payload,
+            eligibility_pass: item.signed_envelope.eligibility_pass,
+            ephemeral_pubkey_hex: item.signed_envelope.ephemeral_pubkey_hex,
+            nonce: item.signed_envelope.nonce,
+            signature_hex: item.signed_envelope.signature_hex
+          }
+        });
+      }
       if (!state.citizen) {
         const err = new Error("Entre com seu CPF único para sincronizar os sinais pendentes.");
         err.status = 401;
@@ -560,6 +645,17 @@ export function bindSignalEvents() {
   $("#btn-sync-offline-queue")?.addEventListener("click", () =>
     handleSyncOfflineQueue({ manual: true })
   );
+  $("#btn-export-dtn-bundle")?.addEventListener("click", handleExportDtnBundle);
+  $("#btn-import-dtn-bundle")?.addEventListener("click", () => {
+    $("#input-import-dtn-bundle")?.click();
+  });
+  $("#input-import-dtn-bundle")?.addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) {
+      await handleImportDtnBundleFile(file);
+      ev.target.value = "";
+    }
+  });
   window.addEventListener("online", () => {
     refreshOfflineQueueBar();
     handleSyncOfflineQueue({ manual: false });
