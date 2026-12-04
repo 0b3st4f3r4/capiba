@@ -8,8 +8,50 @@ packages:
   - openssl
   - ufw
   - cron
+  - zram-tools
 
 write_files:
+  - path: /etc/systemd/journald.conf.d/capiba.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Journal]
+      SystemMaxUse=100M
+      RuntimeMaxUse=32M
+      MaxRetentionSec=7day
+      Compress=yes
+
+  - path: /etc/sysctl.d/99-capiba-memory.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      vm.swappiness=60
+      vm.vfs_cache_pressure=100
+      vm.dirty_background_ratio=5
+      vm.dirty_ratio=10
+
+  - path: /etc/default/zramswap
+    owner: root:root
+    permissions: "0644"
+    content: |
+      ALGO=zstd
+      PERCENT=50
+      PRIORITY=100
+
+  - path: /etc/docker/daemon.json
+    owner: root:root
+    permissions: "0644"
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        },
+        "live-restore": true,
+        "storage-driver": "overlay2"
+      }
+
   - path: /opt/capiba/.env
     encoding: b64
     owner: root:root
@@ -23,6 +65,7 @@ write_files:
       #!/usr/bin/env bash
       set -euo pipefail
 
+      CAPIBA_ENV="${environment}"
       DOMAIN="${domain}"
       REPO_URL="${repo_url}"
       REPO_BRANCH="${repo_branch}"
@@ -30,6 +73,17 @@ write_files:
       APP_DIR="/opt/capiba"
 
       export DEBIAN_FRONTEND=noninteractive
+
+      echo "[capiba-bootstrap] Aplicando otimizações de RAM/swap (sysctl + zram + journald)..."
+      sysctl --system >/dev/null 2>&1 || true
+      systemctl restart systemd-journald || true
+      if command -v zramswap >/dev/null 2>&1 || systemctl list-unit-files | grep -q '^zramswap'; then
+        if ! systemctl restart zramswap >/dev/null 2>&1; then
+          sed -i 's/^ALGO=zstd/ALGO=lz4/' /etc/default/zramswap || true
+          systemctl restart zramswap >/dev/null 2>&1 || true
+        fi
+        systemctl enable zramswap >/dev/null 2>&1 || true
+      fi
 
       echo "[capiba-bootstrap] Configurando firewall UFW (SSH 22, HTTP 80, HTTPS 443)..."
       ufw --force reset >/dev/null 2>&1 || true
@@ -55,8 +109,11 @@ write_files:
           > /etc/apt/sources.list.d/docker.list
         apt-get update
         apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        apt-get clean
+        rm -rf /var/lib/apt/lists/*
       fi
       systemctl enable --now docker
+      systemctl reload docker >/dev/null 2>&1 || systemctl restart docker
 
       mkdir -p "$APP_DIR"
       if [ ! -d "$APP_DIR/.git" ]; then
@@ -101,18 +158,29 @@ write_files:
         SETUP_ARGS+=(--skip-etl)
       fi
 
-      chmod +x "$APP_DIR/deploy/vps-br/setup.sh"
+      chmod +x "$APP_DIR/deploy/vps-br/setup.sh" "$APP_DIR/deploy/vps-br/swap-traffic.sh"
       "$APP_DIR/deploy/vps-br/setup.sh" "$${SETUP_ARGS[@]}"
 
-      cat > /etc/cron.d/capiba-etl <<EOF
+      if [ "$CAPIBA_ENV" = "prod" ] || [ "$CAPIBA_ENV" = "pre-prod" ]; then
+        cat > /etc/cron.d/capiba-etl <<EOF
       SHELL=/bin/bash
       PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
       30 4 * * 0 root cd $APP_DIR && docker compose --profile etl run --rm capiba-etl --sync-outcomes-all --db-path /app/data/capiba_brasil.db --static-dir /app/data/static >> /var/log/capiba-etl.log 2>&1
       0 3 * * * root cd $APP_DIR && docker compose --profile etl run --rm capiba-etl --sync-pncp --db-path /app/data/capiba_brasil.db --static-dir /app/data/static >> /var/log/capiba-etl.log 2>&1
       EOF
-      chmod 0644 /etc/cron.d/capiba-etl
+        chmod 0644 /etc/cron.d/capiba-etl
+      fi
 
-      echo "[capiba-bootstrap] Concluído para $DOMAIN."
+      cat > /etc/cron.d/capiba-maintenance <<EOF
+      SHELL=/bin/bash
+      PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+      15 5 * * 0 root docker image prune -af --filter "until=168h" >/dev/null 2>&1 || true
+      20 5 * * 0 root docker builder prune -af --filter "until=168h" >/dev/null 2>&1 || true
+      25 5 * * 0 root [ -f /var/log/capiba-etl.log ] && [ \$(stat -c %s /var/log/capiba-etl.log 2>/dev/null || echo 0) -gt 20971520 ] && tail -n 1000 /var/log/capiba-etl.log > /var/log/capiba-etl.log.tmp && mv /var/log/capiba-etl.log.tmp /var/log/capiba-etl.log || true
+      EOF
+      chmod 0644 /etc/cron.d/capiba-maintenance
+
+      echo "[capiba-bootstrap] Concluído para $DOMAIN (ambiente=$CAPIBA_ENV)."
 
 runcmd:
   - /usr/local/bin/capiba-bootstrap.sh

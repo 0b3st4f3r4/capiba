@@ -56,7 +56,7 @@ jobs:
           done
 
       - name: Validate deploy and k3s shell scripts
-        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh
+        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh
 
       - name: Lint and template Kubernetes Umbrella Helm chart
         run: |

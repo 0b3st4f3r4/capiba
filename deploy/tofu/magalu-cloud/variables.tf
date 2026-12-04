@@ -1,3 +1,20 @@
+variable "environment" {
+  description = "Ambiente lógico do deploy (dev, uat, pre-prod ou prod)."
+  type        = string
+  default     = "dev"
+
+  validation {
+    condition     = contains(["dev", "uat", "pre-prod", "prod"], var.environment)
+    error_message = "environment deve ser dev, uat, pre-prod ou prod."
+  }
+}
+
+variable "enabled" {
+  description = "Liga (true) ou desliga (false) o provisionamento de recursos na Magalu Cloud. Inicia desligado (0 VMs / custo zero)."
+  type        = bool
+  default     = false
+}
+
 variable "region" {
   description = "Região da Magalu Cloud onde a VM será criada (br-se1 ou br-ne1)."
   type        = string
@@ -10,9 +27,9 @@ variable "region" {
 }
 
 variable "instance_name" {
-  description = "Nome da instância virtual na Magalu Cloud (ex.: capiba-org-01)."
+  description = "Nome da instância virtual na Magalu Cloud (ex.: capiba-org-dev)."
   type        = string
-  default     = "capiba-org-01"
+  default     = "capiba-org-dev"
 
   validation {
     condition     = can(regex("^capiba-org-[a-z0-9-]+$", var.instance_name))
@@ -21,9 +38,9 @@ variable "instance_name" {
 }
 
 variable "machine_type" {
-  description = "Flavor da máquina virtual na Magalu Cloud (ex.: BV2-2-40)."
+  description = "Flavor da máquina virtual na Magalu Cloud (ex.: BV1-1-10 ou BV2-2-40)."
   type        = string
-  default     = "BV2-2-40"
+  default     = "BV1-1-10"
 }
 
 variable "image" {
@@ -59,7 +76,30 @@ variable "allocate_public_ipv4" {
 variable "domain" {
   description = "Domínio público principal servido pelo Caddy + capiba-api."
   type        = string
-  default     = "capiba.org"
+  default     = "dev.capiba.org"
+}
+
+variable "low_memory_profile" {
+  description = "Ativa perfil ultra-enxuto de RAM/threads/cache (recomendado para VMs de 1 GB como BV1-1-10)."
+  type        = bool
+  default     = true
+}
+
+variable "preprod_upstream" {
+  description = "Upstream (host:porta) do ambiente pre-prod para swapping gradual no Caddy de prod."
+  type        = string
+  default     = ""
+}
+
+variable "canary_weight_percent" {
+  description = "Percentual inteiro (0 a 100) do tráfego de prod redirecionado gradualmente para pre-prod."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.canary_weight_percent >= 0 && var.canary_weight_percent <= 100 && floor(var.canary_weight_percent) == var.canary_weight_percent
+    error_message = "canary_weight_percent deve ser um número inteiro entre 0 e 100."
+  }
 }
 
 variable "repo_url" {
@@ -83,7 +123,7 @@ variable "capiba_image" {
 variable "bootstrap_etl_mode" {
   description = "Modo inicial do ETL no primeiro boot: brasil, offline ou skip."
   type        = string
-  default     = "brasil"
+  default     = "offline"
 
   validation {
     condition     = contains(["brasil", "offline", "skip"], var.bootstrap_etl_mode)
@@ -92,20 +132,23 @@ variable "bootstrap_etl_mode" {
 }
 
 variable "capiba_salt" {
-  description = "Segredo HMAC de pseudonimização/endereços (min. 32 chars aleatórios)."
+  description = "Segredo HMAC de pseudonimização/endereços (min. 16 chars aleatórios quando enabled = true)."
   type        = string
+  default     = ""
   sensitive   = true
 }
 
 variable "capiba_identity_pepper" {
-  description = "Pepper exclusivo do banco isolado de identidade (capiba_identity.db)."
+  description = "Pepper exclusivo do banco isolado de identidade (min. 16 chars aleatórios quando enabled = true)."
   type        = string
+  default     = ""
   sensitive   = true
 }
 
 variable "capiba_signing_seed" {
-  description = "Seed determinística da chave híbrida pós-quântica (Ed25519 + ML-DSA-65)."
+  description = "Seed determinística da chave híbrida pós-quântica (min. 16 chars aleatórios quando enabled = true)."
   type        = string
+  default     = ""
   sensitive   = true
 }
 

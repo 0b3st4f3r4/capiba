@@ -5,10 +5,21 @@ on:
     paths:
       - "deploy/tofu/**"
       - "deploy/vps-br/**"
+      - "deploy/Caddyfile*"
       - "docker-compose.yml"
       - ".github/workflows/infra-tofu.yml"
   workflow_dispatch:
     inputs:
+      environment:
+        description: "Ambiente alvo (todos iniciam desligados por padrão)"
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - uat
+          - pre-prod
+          - prod
       action:
         description: "Ação OpenTofu a executar"
         type: choice
@@ -20,11 +31,11 @@ on:
           - apply
           - replace-vm
           - destroy
-      instance_name:
-        description: "Nome da instância (padrão capiba-org-*)"
-        type: string
+      enabled:
+        description: "Ligar ambiente na nuvem (false = 0 VMs / custo zero)"
+        type: boolean
         required: true
-        default: capiba-org-01
+        default: false
       region:
         description: "Região Magalu Cloud"
         type: choice
@@ -34,22 +45,33 @@ on:
           - br-se1
           - br-ne1
       machine_type:
-        description: "Flavor da VM Magalu Cloud"
+        description: "Override opcional do flavor (vazio usa o padrão de envs/<environment>.tfvars)"
         type: string
-        required: true
-        default: BV2-2-40
+        required: false
+        default: ""
       bootstrap_etl_mode:
-        description: "Modo inicial do ETL no primeiro boot"
+        description: "Override opcional do ETL inicial (default usa envs/<environment>.tfvars)"
         type: choice
         required: true
-        default: brasil
+        default: default
         options:
+          - default
           - brasil
           - offline
           - skip
+      canary_weight_percent:
+        description: "Percentual de tráfego prod -> pre-prod (0 a 100, apenas swapping gradual em prod)"
+        type: string
+        required: false
+        default: "0"
+      preprod_upstream:
+        description: "Upstream pre-prod para canary swap em prod (ex.: pre-prod.capiba.org:443 ou 10.0.0.12:8000)"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: infra-tofu-${{ inputs.instance_name || github.ref }}
+  group: infra-tofu-${{ inputs.environment || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -77,12 +99,26 @@ jobs:
       - name: Validate OpenTofu configuration
         run: tofu -chdir="$TOFU_DIR" validate
 
+      - name: Verify all environment tfvars start disabled (enabled = false)
+        run: |
+          for env_name in dev uat pre-prod prod; do
+            tfv="$TOFU_DIR/envs/${env_name}.tfvars"
+            if [ ! -f "$tfv" ]; then
+              echo "Erro: arquivo esperado '$tfv' não encontrado." >&2
+              exit 1
+            fi
+            if ! grep -Eq '^enabled[[:space:]]*=[[:space:]]*false$' "$tfv"; then
+              echo "Erro: '$tfv' deve iniciar com 'enabled = false' por padrão." >&2
+              exit 1
+            fi
+          done
+
   provision:
-    name: OpenTofu ${{ inputs.action }} (${{ inputs.instance_name }})
+    name: OpenTofu ${{ inputs.action }} (${{ inputs.environment }})
     needs: validate
     if: github.event_name == 'workflow_dispatch' && inputs.action != 'validate'
     runs-on: ubuntu-latest
-    environment: production-br
+    environment: ${{ inputs.environment }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -94,6 +130,8 @@ jobs:
 
       - name: Validate required DevOps secrets
         env:
+          ACTION: ${{ inputs.action }}
+          ENABLED: ${{ inputs.enabled }}
           MGC_API_KEY: ${{ secrets.MGC_API_KEY }}
           TOFU_STATE_BUCKET: ${{ secrets.TOFU_STATE_BUCKET }}
           TOFU_STATE_ACCESS_KEY: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
@@ -105,16 +143,25 @@ jobs:
           MGC_SSH_PUBLIC_KEY: ${{ secrets.MGC_SSH_PUBLIC_KEY }}
         run: |
           missing=0
-          for name in MGC_API_KEY TOFU_STATE_BUCKET TOFU_STATE_ACCESS_KEY TOFU_STATE_SECRET_KEY CAPIBA_SALT CAPIBA_IDENTITY_PEPPER CAPIBA_SIGNING_SEED; do
+          for name in MGC_API_KEY TOFU_STATE_BUCKET TOFU_STATE_ACCESS_KEY TOFU_STATE_SECRET_KEY; do
             eval "val=\${$name:-}"
             if [ -z "$val" ]; then
               echo "Erro: secret obrigatório '$name' não configurado." >&2
               missing=1
             fi
           done
-          if [ -z "${MGC_SSH_KEY_NAME:-}" ] && [ -z "${MGC_SSH_PUBLIC_KEY:-}" ]; then
-            echo "Erro: configure vars.MGC_SSH_KEY_NAME ou secrets.MGC_SSH_PUBLIC_KEY." >&2
-            missing=1
+          if [ "$ENABLED" = "true" ] && [ "$ACTION" != "destroy" ]; then
+            for name in CAPIBA_SALT CAPIBA_IDENTITY_PEPPER CAPIBA_SIGNING_SEED; do
+              eval "val=\${$name:-}"
+              if [ -z "$val" ]; then
+                echo "Erro: secret obrigatório '$name' não configurado para subir ambiente ligado." >&2
+                missing=1
+              fi
+            done
+            if [ -z "${MGC_SSH_KEY_NAME:-}" ] && [ -z "${MGC_SSH_PUBLIC_KEY:-}" ]; then
+              echo "Erro: configure vars.MGC_SSH_KEY_NAME ou secrets.MGC_SSH_PUBLIC_KEY." >&2
+              missing=1
+            fi
           fi
           exit "$missing"
 
@@ -128,7 +175,7 @@ jobs:
           S3_ENDPOINT="https://${TOFU_STATE_REGION}.magaluobjects.com"
           tofu -chdir="$TOFU_DIR" init -reconfigure \
             -backend-config="bucket=${TOFU_STATE_BUCKET}" \
-            -backend-config="key=tofu/${{ inputs.instance_name }}/terraform.tfstate" \
+            -backend-config="key=tofu/${{ inputs.environment }}/terraform.tfstate" \
             -backend-config="region=${TOFU_STATE_REGION}" \
             -backend-config="endpoints={s3=\"${S3_ENDPOINT}\"}" \
             -backend-config="use_path_style=true" \
@@ -143,18 +190,11 @@ jobs:
           MGC_API_KEY: ${{ secrets.MGC_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
-          TF_VAR_region: ${{ inputs.region }}
-          TF_VAR_instance_name: ${{ inputs.instance_name }}
-          TF_VAR_machine_type: ${{ inputs.machine_type }}
-          TF_VAR_bootstrap_etl_mode: ${{ inputs.bootstrap_etl_mode }}
-          TF_VAR_domain: ${{ vars.CAPIBA_DOMAIN || 'capiba.org' }}
-          TF_VAR_repo_branch: ${{ vars.CAPIBA_REPO_BRANCH || 'main' }}
-          TF_VAR_capiba_image: ${{ vars.CAPIBA_IMAGE || '' }}
           TF_VAR_ssh_key_name: ${{ vars.MGC_SSH_KEY_NAME || '' }}
           TF_VAR_ssh_public_key: ${{ secrets.MGC_SSH_PUBLIC_KEY || '' }}
-          TF_VAR_capiba_salt: ${{ secrets.CAPIBA_SALT }}
-          TF_VAR_capiba_identity_pepper: ${{ secrets.CAPIBA_IDENTITY_PEPPER }}
-          TF_VAR_capiba_signing_seed: ${{ secrets.CAPIBA_SIGNING_SEED }}
+          TF_VAR_capiba_salt: ${{ secrets.CAPIBA_SALT || '' }}
+          TF_VAR_capiba_identity_pepper: ${{ secrets.CAPIBA_IDENTITY_PEPPER || '' }}
+          TF_VAR_capiba_signing_seed: ${{ secrets.CAPIBA_SIGNING_SEED || '' }}
           TF_VAR_capiba_email_from: ${{ vars.CAPIBA_EMAIL_FROM || 'Capiba <noreply@capiba.org>' }}
           TF_VAR_capiba_smtp_host: ${{ vars.CAPIBA_SMTP_HOST || '' }}
           TF_VAR_capiba_smtp_port: ${{ vars.CAPIBA_SMTP_PORT || '587' }}
@@ -162,41 +202,90 @@ jobs:
           TF_VAR_capiba_smtp_password: ${{ secrets.CAPIBA_SMTP_PASSWORD || '' }}
           TF_VAR_capiba_smtp_tls: ${{ vars.CAPIBA_SMTP_TLS || 'starttls' }}
           TF_VAR_capiba_email_webhook_url: ${{ vars.CAPIBA_EMAIL_WEBHOOK_URL || '' }}
-          TF_VAR_capiba_email_webhook_token: ${{ secrets.CAPIBA_EMAIL_WEBHOOK_TOKEN || '' }}
+          TF_VAR_capiba_email_webhook_token: ${{ vars.CAPIBA_EMAIL_WEBHOOK_TOKEN || '' }}
           TF_VAR_capiba_govbr_client_id: ${{ secrets.CAPIBA_GOVBR_CLIENT_ID || '' }}
           TF_VAR_capiba_govbr_client_secret: ${{ secrets.CAPIBA_GOVBR_CLIENT_SECRET || '' }}
           TF_VAR_capiba_govbr_redirect_uri: ${{ vars.CAPIBA_GOVBR_REDIRECT_URI || '' }}
           TF_VAR_litestream_s3_bucket: ${{ vars.CAPIBA_LITESTREAM_S3_BUCKET || '' }}
           TF_VAR_litestream_s3_endpoint: ${{ vars.CAPIBA_LITESTREAM_S3_ENDPOINT || '' }}
           TF_VAR_litestream_s3_region: ${{ vars.CAPIBA_LITESTREAM_S3_REGION || 'br-se1' }}
-          TF_VAR_litestream_s3_prefix: ${{ vars.CAPIBA_LITESTREAM_S3_PREFIX || 'capiba' }}
+          TF_VAR_litestream_s3_prefix: ${{ vars.CAPIBA_LITESTREAM_S3_PREFIX || '' }}
           TF_VAR_litestream_access_key_id: ${{ secrets.LITESTREAM_ACCESS_KEY_ID || '' }}
           TF_VAR_litestream_secret_access_key: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY || '' }}
           TF_VAR_dados_gov_api_key: ${{ secrets.DADOS_GOV_API_KEY || '' }}
+          CAPIBA_DOMAIN_OVERRIDE: ${{ vars.CAPIBA_DOMAIN || '' }}
+          CAPIBA_BRANCH_OVERRIDE: ${{ vars.CAPIBA_REPO_BRANCH || '' }}
+          CAPIBA_IMAGE_OVERRIDE: ${{ vars.CAPIBA_IMAGE || '' }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_ENABLED: ${{ inputs.enabled }}
+          INPUT_REGION: ${{ inputs.region }}
+          INPUT_MACHINE_TYPE: ${{ inputs.machine_type }}
+          INPUT_ETL_MODE: ${{ inputs.bootstrap_etl_mode }}
+          INPUT_CANARY_PERCENT: ${{ inputs.canary_weight_percent }}
+          INPUT_PREPROD_UPSTREAM: ${{ inputs.preprod_upstream }}
         run: |
+          if [ -z "${TF_VAR_litestream_s3_prefix:-}" ]; then
+            unset TF_VAR_litestream_s3_prefix
+          fi
+
+          TOFU_ARGS=(
+            -var-file="envs/${INPUT_ENVIRONMENT}.tfvars"
+            -var="enabled=${INPUT_ENABLED}"
+            -var="region=${INPUT_REGION}"
+          )
+
+          if [ -n "$INPUT_MACHINE_TYPE" ]; then
+            TOFU_ARGS+=(-var="machine_type=${INPUT_MACHINE_TYPE}")
+          fi
+          if [ "$INPUT_ETL_MODE" != "default" ]; then
+            TOFU_ARGS+=(-var="bootstrap_etl_mode=${INPUT_ETL_MODE}")
+          fi
+          if [ -n "$CAPIBA_DOMAIN_OVERRIDE" ]; then
+            TOFU_ARGS+=(-var="domain=${CAPIBA_DOMAIN_OVERRIDE}")
+          fi
+          if [ -n "$CAPIBA_BRANCH_OVERRIDE" ]; then
+            TOFU_ARGS+=(-var="repo_branch=${CAPIBA_BRANCH_OVERRIDE}")
+          fi
+          if [ -n "$CAPIBA_IMAGE_OVERRIDE" ]; then
+            TOFU_ARGS+=(-var="capiba_image=${CAPIBA_IMAGE_OVERRIDE}")
+          fi
+          if [ -n "$INPUT_CANARY_PERCENT" ]; then
+            TOFU_ARGS+=(-var="canary_weight_percent=${INPUT_CANARY_PERCENT}")
+          fi
+          if [ -n "$INPUT_PREPROD_UPSTREAM" ]; then
+            TOFU_ARGS+=(-var="preprod_upstream=${INPUT_PREPROD_UPSTREAM}")
+          fi
+
           case "${{ inputs.action }}" in
             plan)
-              tofu -chdir="$TOFU_DIR" plan -input=false
+              tofu -chdir="$TOFU_DIR" plan -input=false "${TOFU_ARGS[@]}"
               ;;
             apply)
-              tofu -chdir="$TOFU_DIR" apply -auto-approve -input=false
+              tofu -chdir="$TOFU_DIR" apply -auto-approve -input=false "${TOFU_ARGS[@]}"
               ;;
             replace-vm)
-              tofu -chdir="$TOFU_DIR" apply -replace="mgc_virtual_machine_instances.capiba" -auto-approve -input=false
+              if [ "$INPUT_ENABLED" != "true" ]; then
+                echo "Erro: replace-vm exige enabled=true." >&2
+                exit 1
+              fi
+              tofu -chdir="$TOFU_DIR" apply -replace="mgc_virtual_machine_instances.capiba[0]" -auto-approve -input=false "${TOFU_ARGS[@]}"
               ;;
             destroy)
-              tofu -chdir="$TOFU_DIR" destroy -auto-approve -input=false
+              tofu -chdir="$TOFU_DIR" destroy -auto-approve -input=false "${TOFU_ARGS[@]}"
               ;;
           esac
 
           if [ "${{ inputs.action }}" = "apply" ] || [ "${{ inputs.action }}" = "replace-vm" ]; then
+            STATUS="$(tofu -chdir="$TOFU_DIR" output -raw status 2>/dev/null || echo unknown)"
             PUBLIC_IP="$(tofu -chdir="$TOFU_DIR" output -raw public_ipv4 2>/dev/null || true)"
             DNS_HINT="$(tofu -chdir="$TOFU_DIR" output -raw dns_record_hint 2>/dev/null || true)"
+            CANARY_PCT="$(tofu -chdir="$TOFU_DIR" output -raw canary_weight_percent 2>/dev/null || echo 0)"
             {
-              echo "### Provisionamento OpenTofu (${{ inputs.instance_name }})"
-              echo "- **Região:** \`${{ inputs.region }}\`"
-              echo "- **Flavor:** \`${{ inputs.machine_type }}\`"
-              echo "- **IPv4 público:** \`${PUBLIC_IP:-pendente}\`"
+              echo "### Provisionamento OpenTofu (${INPUT_ENVIRONMENT})"
+              echo "- **Status:** \`${STATUS}\` (\`enabled=${INPUT_ENABLED}\`)"
+              echo "- **Região:** \`${INPUT_REGION}\`"
+              echo "- **IPv4 público:** \`${PUBLIC_IP:-desligado/pendente}\`"
+              echo "- **Canary pre-prod (%):** \`${CANARY_PCT}%\`"
               echo "- **DNS:** ${DNS_HINT}"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

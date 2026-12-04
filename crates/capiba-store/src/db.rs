@@ -94,6 +94,19 @@ pub const DEFAULT_POLICY_DOMAINS: &[(&str, &str, &str, &str, i64, &str)] = &[
     ),
 ];
 
+fn clamp_u64_option(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn parse_clamped_env_u64(key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let val = std::env::var(key).ok();
+    clamp_u64_option(val.as_deref(), default, min, max)
+}
+
 pub fn open_connection(path: &Path) -> StoreResult<Connection> {
     let conn = if path.to_str() == Some(":memory:") {
         Connection::open_in_memory()?
@@ -105,9 +118,23 @@ pub fn open_connection(path: &Path) -> StoreResult<Connection> {
         }
         Connection::open(path)?
     };
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    let cache_kb = parse_clamped_env_u64("CAPIBA_SQLITE_CACHE_KB", 2048, 512, 65_536);
+    let mmap_bytes = parse_clamped_env_u64("CAPIBA_SQLITE_MMAP_BYTES", 0, 0, 268_435_456);
+    let wal_pages = parse_clamped_env_u64("CAPIBA_SQLITE_WAL_AUTOCHECKPOINT", 1000, 100, 10_000);
+    let journal_limit = parse_clamped_env_u64(
+        "CAPIBA_SQLITE_JOURNAL_LIMIT_BYTES",
+        16_777_216,
+        1_048_576,
+        134_217_728,
+    );
+
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = FILE; PRAGMA cache_size = -{cache_kb};"
+    ))?;
     if path.to_str() != Some(":memory:") {
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA mmap_size = {mmap_bytes}; PRAGMA wal_autocheckpoint = {wal_pages}; PRAGMA journal_size_limit = {journal_limit};"
+        ))?;
     }
     Ok(conn)
 }
@@ -584,4 +611,60 @@ pub fn seed_policy_domains(conn: &Connection) -> StoreResult<()> {
         stmt.execute(params![code, label, func, subfunc, prio, desc])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_u64_option, open_connection};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_db_path() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "capiba-db-pragmas-test-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn clamps_sqlite_tuning_options_safely() {
+        assert_eq!(clamp_u64_option(None, 2048, 512, 65_536), 2048);
+        assert_eq!(clamp_u64_option(Some("  "), 2048, 512, 65_536), 2048);
+        assert_eq!(clamp_u64_option(Some("abc"), 2048, 512, 65_536), 2048);
+        assert_eq!(clamp_u64_option(Some("100"), 2048, 512, 65_536), 512);
+        assert_eq!(clamp_u64_option(Some("999999"), 2048, 512, 65_536), 65_536);
+        assert_eq!(clamp_u64_option(Some(" 4096 "), 2048, 512, 65_536), 4096);
+    }
+
+    #[test]
+    fn open_connection_applies_memory_and_wal_pragmas() {
+        let db_path = unique_temp_db_path();
+        {
+            let conn = open_connection(&db_path).expect("abre SQLite temporário");
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .expect("PRAGMA cache_size");
+            let mmap_size: i64 = conn
+                .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+                .expect("PRAGMA mmap_size");
+            let wal_autocheckpoint: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                .expect("PRAGMA wal_autocheckpoint");
+            let journal_limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+                .expect("PRAGMA journal_size_limit");
+
+            assert!(cache_size < 0);
+            assert!(mmap_size >= 0);
+            assert!(wal_autocheckpoint >= 100);
+            assert!(journal_limit >= 1_048_576);
+        }
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
 }

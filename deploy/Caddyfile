@@ -5,7 +5,7 @@ www.{$CAPIBA_DOMAIN:capiba.org} {
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
 
-	reverse_proxy capiba-api:8000 {
+	reverse_proxy {$CAPIBA_PRIMARY_UPSTREAM:capiba-api:8000} {
 		header_up Host {host}
 		header_up X-Forwarded-For {remote_host}
 		header_up X-Forwarded-Proto {scheme}

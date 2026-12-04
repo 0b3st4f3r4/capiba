@@ -42,8 +42,41 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn resolve_runtime_threads_from(
+    worker_raw: Option<&str>,
+    blocking_raw: Option<&str>,
+    available_cpus: usize,
+) -> (usize, usize) {
+    let default_workers = available_cpus.clamp(1, 4);
+    let worker_threads = worker_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(default_workers);
+
+    let max_blocking_threads = blocking_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(4, 128))
+        .unwrap_or(16);
+
+    (worker_threads, max_blocking_threads)
+}
+
+fn resolve_runtime_threads(env: &EnvSource) -> (usize, usize) {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    resolve_runtime_threads_from(
+        env.get("CAPIBA_WORKER_THREADS").as_deref(),
+        env.get("CAPIBA_MAX_BLOCKING_THREADS").as_deref(),
+        available,
+    )
+}
+
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env = EnvSource::load_default();
     let env_bind = env.get("CAPIBA_BIND");
@@ -61,6 +94,34 @@ async fn main() {
         }
     };
 
+    let (worker_threads, max_blocking_threads) = resolve_runtime_threads(&env);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(max_blocking_threads)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Falha ao inicializar runtime Tokio do Capiba: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    runtime.block_on(run_server(
+        env,
+        bind_addr,
+        worker_threads,
+        max_blocking_threads,
+    ));
+}
+
+async fn run_server(
+    env: EnvSource,
+    bind_addr: String,
+    worker_threads: usize,
+    max_blocking_threads: usize,
+) {
     let log_filter = EnvFilter::try_from_default_env()
         .or_else(|_| {
             env.get("RUST_LOG")
@@ -86,6 +147,7 @@ async fn main() {
     };
 
     let db_path_for_shutdown = state.db_path.clone();
+    let identity_db_path_for_shutdown = state.identity_db_path.clone();
     let pub_info = state.keypair.public_key_info();
     let env_file_display = env
         .source_path()
@@ -97,6 +159,8 @@ async fn main() {
         db = %state.db_path.display(),
         pqc_scheme = %pub_info.signature_scheme,
         key_fp = %pub_info.key_fingerprint_sha256,
+        worker_threads = worker_threads,
+        max_blocking_threads = max_blocking_threads,
         hsts = state.security.hsts_enabled,
         trust_proxy = state.security.trust_proxy,
         rl_read = state.security.rate_limit_read_per_min,
@@ -140,6 +204,9 @@ async fn main() {
         h.abort();
     }
     checkpoint_wal_on_shutdown(&db_path_for_shutdown);
+    if identity_db_path_for_shutdown != db_path_for_shutdown {
+        checkpoint_wal_on_shutdown(&identity_db_path_for_shutdown);
+    }
 }
 
 fn resolve_bind_addr(args: &[String], env_bind: Option<&str>) -> Result<Option<String>, String> {
@@ -240,7 +307,7 @@ fn parse_port(raw: &str) -> Result<u16, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_bind_addr;
+    use super::{resolve_bind_addr, resolve_runtime_threads_from};
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -275,5 +342,23 @@ mod tests {
         );
         assert!(resolve_bind_addr(&args(&["--port", "abc"]), None).is_err());
         assert!(resolve_bind_addr(&args(&["--port", "0"]), None).is_err());
+    }
+
+    #[test]
+    fn resolves_runtime_thread_limits_safely() {
+        assert_eq!(resolve_runtime_threads_from(None, None, 16), (4, 16));
+        assert_eq!(resolve_runtime_threads_from(None, None, 1), (1, 16));
+        assert_eq!(
+            resolve_runtime_threads_from(Some("0"), Some("1"), 8),
+            (1, 4)
+        );
+        assert_eq!(
+            resolve_runtime_threads_from(Some("64"), Some("512"), 8),
+            (16, 128)
+        );
+        assert_eq!(
+            resolve_runtime_threads_from(Some("invalid"), Some(" 12 "), 8),
+            (4, 12)
+        );
     }
 }

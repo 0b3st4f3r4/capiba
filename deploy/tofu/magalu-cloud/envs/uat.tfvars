@@ -1,0 +1,11 @@
+environment           = "uat"
+enabled               = false
+region                = "br-se1"
+instance_name         = "capiba-org-uat"
+machine_type          = "BV1-1-10"
+domain                = "uat.capiba.org"
+repo_branch           = "main"
+bootstrap_etl_mode    = "offline"
+low_memory_profile    = true
+litestream_s3_prefix  = "capiba-uat"
+canary_weight_percent = 0

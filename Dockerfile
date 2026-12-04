@@ -26,7 +26,7 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /tmp/*
 
 RUN groupadd --system --gid 10001 capiba \
     && useradd --system --uid 10001 --gid capiba --home-dir /app --shell /usr/sbin/nologin capiba
@@ -52,6 +52,12 @@ ENV CAPIBA_BIND=0.0.0.0:8000 \
     CAPIBA_WEB_DIR=/app/web \
     CAPIBA_MERKLE_ANCHOR_PATH=/app/data/merkle_anchors.jsonl \
     CAPIBA_LITESTREAM_CONFIG=/etc/capiba/litestream.yml \
+    MALLOC_ARENA_MAX=2 \
+    CAPIBA_MAX_BLOCKING_THREADS=16 \
+    CAPIBA_SQLITE_CACHE_KB=2048 \
+    CAPIBA_SQLITE_MMAP_BYTES=0 \
+    CAPIBA_SQLITE_WAL_AUTOCHECKPOINT=1000 \
+    CAPIBA_SQLITE_JOURNAL_LIMIT_BYTES=16777216 \
     RUST_LOG=info
 
 USER capiba

@@ -1,0 +1,11 @@
+environment           = "prod"
+enabled               = false
+region                = "br-se1"
+instance_name         = "capiba-org-prod"
+machine_type          = "BV2-2-40"
+domain                = "capiba.org"
+repo_branch           = "main"
+bootstrap_etl_mode    = "brasil"
+low_memory_profile    = false
+litestream_s3_prefix  = "capiba-prod"
+canary_weight_percent = 0

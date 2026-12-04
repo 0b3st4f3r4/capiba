@@ -1,0 +1,21 @@
+www.{$CAPIBA_DOMAIN:capiba.org} {
+	redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
+}
+
+{$CAPIBA_DOMAIN:capiba.org} {
+	encode zstd gzip
+
+	reverse_proxy capiba-api:8000 {$CAPIBA_PREPROD_UPSTREAM} {
+		lb_policy weighted_round_robin {$CAPIBA_PROD_WEIGHT:90} {$CAPIBA_PREPROD_WEIGHT:10}
+		health_uri /api/health
+		health_interval 10s
+		health_timeout 3s
+		fail_duration 30s
+		max_fails 2
+		unhealthy_status 5xx
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}

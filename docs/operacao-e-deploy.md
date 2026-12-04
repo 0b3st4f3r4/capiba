@@ -291,4 +291,45 @@ Para criar ou recriar instâncias `capiba-org-*` (ex.: `capiba-org-01`) na **Mag
    - **Secrets obrigatórios**: `MGC_API_KEY`, `TOFU_STATE_BUCKET`, `TOFU_STATE_ACCESS_KEY`, `TOFU_STATE_SECRET_KEY`, `CAPIBA_SALT`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_SIGNING_SEED` (e `MGC_SSH_PUBLIC_KEY` caso não informe `vars.MGC_SSH_KEY_NAME`).
    - **Secrets/Variables opcionais**: `CAPIBA_SMTP_*` / `CAPIBA_EMAIL_WEBHOOK_*`, `CAPIBA_GOVBR_*`, `CAPIBA_LITESTREAM_S3_*`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, `CAPIBA_DOMAIN`, `CAPIBA_IMAGE`.
 3. **Renderização local de `user-data` (sem OpenTofu)**:
-   - Execute `./deploy/vps-br/render-cloud-init.sh --env-file .env --domain capiba.org` para gerar o YAML e o `.b64` prontos para `mgc` CLI ou painel web.
+   - Execute `./deploy/vps-br/render-cloud-init.sh --env-file .env --environment dev --domain dev.capiba.org` para gerar o YAML e o `.b64` prontos para `mgc` CLI ou painel web.
+
+### 9.7 Ambientes Isolados (`dev`, `uat`, `pre-prod` e `prod`) — Desligados por Padrão
+
+Todos os ambientes em [`deploy/tofu/magalu-cloud/envs/`](../deploy/tofu/magalu-cloud/envs/) iniciam com **`enabled = false`** (0 VMs provisionadas e custo zero na primeira configuração):
+
+| Ambiente | Arquivo `.tfvars` | Flavor sugerido | ETL inicial | Perfil memória | Uso principal |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `dev` | `envs/dev.tfvars` | `BV1-1-10` (1 GB) | `offline` | `low_memory_profile = true` | Desenvolvimento isolado na nuvem (`dev.capiba.org`) |
+| `uat` | `envs/uat.tfvars` | `BV1-1-10` (1 GB) | `offline` | `low_memory_profile = true` | Testes E2E e homologação (`uat.capiba.org`) |
+| `pre-prod` | `envs/pre-prod.tfvars` | `BV2-2-40` (2 GB) | `brasil` | `low_memory_profile = false` | Validação final e alvo de canary/swapping (`pre-prod.capiba.org`) |
+| `prod` | `envs/prod.tfvars` | `BV2-2-40` (2 GB) | `brasil` | `low_memory_profile = false` | Produção cidadã (`capiba.org`) |
+
+Cada ambiente possui estado OpenTofu isolado no S3 (`tofu/<environment>/terraform.tfstate`) e `environment` próprio no GitHub Actions ([`.github/workflows/infra-tofu.yml`](../.github/workflows/infra-tofu.yml)). Para ligar um ambiente específico manualmente via `workflow_dispatch`, selecione o `environment`, marque `enabled = true` e escolha `action = apply`. Para desligá-lo novamente mantendo custo zero, execute `action = apply` com `enabled = false` (ou `action = destroy`).
+
+### 9.8 Swapping Gradual (`prod` ↔ `pre-prod`) via Caddy Canary
+
+O Caddy em `prod` suporta divisão ponderada de tráfego com healthcheck ativo (`lb_policy weighted_round_robin` em [`deploy/Caddyfile.canary`](../deploy/Caddyfile.canary)) entre a API local (`capiba-api:8000`) e a instância `pre-prod`:
+
+```bash
+# 1. Validar plano sem aplicar (dry-run)
+./deploy/vps-br/swap-traffic.sh --percent 10 --preprod-upstream 10.0.0.12:8000 --dry-run
+
+# 2. Subir tráfego gradualmente após verificar /api/health e /api/ledger/verify
+./deploy/vps-br/swap-traffic.sh --percent 10 --preprod-upstream 10.0.0.12:8000
+./deploy/vps-br/swap-traffic.sh --percent 25
+./deploy/vps-br/swap-traffic.sh --percent 50
+./deploy/vps-br/swap-traffic.sh --percent 100   # Cutover total para pre-prod
+
+# Rollback instantâneo (100% volta para prod local)
+./deploy/vps-br/swap-traffic.sh --percent 0
+```
+
+O mesmo ajuste pode ser feito declarativamente pelo workflow `infra-tofu.yml` informando `canary_weight_percent` (`0`..`100`) e `preprod_upstream`.
+
+### 9.9 Otimizações Avançadas de RAM e Disco
+
+1. **Binário Rust enxuto (`Cargo.toml` `[profile.release]`)**: `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` e `panic = "abort"`, reduzindo tamanho do executável/imagem Docker e páginas de código residentes.
+2. **Alocador glibc & Runtime Tokio (`CAPIBA_WORKER_THREADS`, `CAPIBA_MAX_BLOCKING_THREADS`, `MALLOC_ARENA_MAX=2`)**: limita arenas da glibc e reduz o pool de threads bloqueantes do Tokio de `512` (padrão) para `8` (`low_memory_profile`) ou `16` (`prod`), preservando o stack padrão necessário ao `ML-DSA-65`.
+3. **SQLite em disco e RAM (`crates/capiba-store/src/db.rs`)**: `PRAGMA cache_size` negativo em KB (`CAPIBA_SQLITE_CACHE_KB`, padrão `2048` / `1024` em low-mem), `PRAGMA mmap_size = 0` (evita mapear centenas de MB na RSS), `PRAGMA temp_store = FILE`, `PRAGMA wal_autocheckpoint = 1000`, `PRAGMA journal_size_limit` limitado (`8 MB`–`16 MB`) e `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` no graceful shutdown.
+4. **Containers Docker (`Dockerfile` + `docker-compose.yml`)**: `init: true`, `read_only: true` + `tmpfs` `/tmp` limitado, `mem_limit`/`memswap_limit`/`pids_limit`, remoção de `/usr/share/doc` e `/usr/share/man` na imagem e rotação de logs `json-file` (`10m` × `3`).
+5. **Host Linux (`cloud-init.yaml.tpl`)**: `zram-tools` (50% da RAM comprimida em `zstd` com fallback `lz4`), `journald` limitado a `100M` / `7 dias`, rotação global no `/etc/docker/daemon.json` e poda semanal automática de imagens/builders Docker não utilizados (`/etc/cron.d/capiba-maintenance`).

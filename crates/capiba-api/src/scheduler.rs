@@ -261,19 +261,19 @@ pub fn spawn_background_jobs(
     handles
 }
 
-/// Executa `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do servidor.
+/// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do servidor.
 pub fn checkpoint_wal_on_shutdown(db_path: &Path) {
     match open_connection(db_path) {
         Ok(conn) => {
-            match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            match conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);") {
                 Ok(()) => tracing::info!(
                     db = %db_path.display(),
-                    "PRAGMA wal_checkpoint(TRUNCATE) concluído com sucesso no shutdown"
+                    "PRAGMA optimize + wal_checkpoint(TRUNCATE) concluído com sucesso no shutdown"
                 ),
                 Err(e) => tracing::warn!(
                     db = %db_path.display(),
                     error = %e,
-                    "Falha ao executar PRAGMA wal_checkpoint(TRUNCATE) no shutdown"
+                    "Falha ao executar PRAGMA optimize + wal_checkpoint(TRUNCATE) no shutdown"
                 ),
             }
         }

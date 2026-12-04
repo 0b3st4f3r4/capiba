@@ -1,0 +1,11 @@
+environment           = "pre-prod"
+enabled               = false
+region                = "br-se1"
+instance_name         = "capiba-org-pre-prod"
+machine_type          = "BV2-2-40"
+domain                = "pre-prod.capiba.org"
+repo_branch           = "main"
+bootstrap_etl_mode    = "brasil"
+low_memory_profile    = false
+litestream_s3_prefix  = "capiba-pre-prod"
+canary_weight_percent = 0

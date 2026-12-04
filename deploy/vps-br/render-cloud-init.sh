@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 TPL_PATH="$SCRIPT_DIR/cloud-init.yaml.tpl"
 
 ENV_FILE="$REPO_ROOT/.env"
+ENVIRONMENT="dev"
 DOMAIN="capiba.org"
 REPO_URL="https://github.com/0b3st4f3r4/capiba.git"
 REPO_BRANCH="main"
@@ -20,6 +21,7 @@ Gera o arquivo user-data (YAML + Base64) para provisionar instâncias capiba-org
 
 Opções:
   --env-file <caminho>       Arquivo .env a embutir (padrão: .env)
+  --environment <ambiente>   dev | uat | pre-prod | prod (padrão: dev)
   --domain <domínio>         Domínio principal (padrão: capiba.org)
   --repo-url <url>           Repositório Git (padrão: https://github.com/0b3st4f3r4/capiba.git)
   --repo-branch <branch>     Branch Git (padrão: main)
@@ -33,6 +35,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --env-file)
             ENV_FILE="$2"
+            shift 2
+            ;;
+        --environment)
+            ENVIRONMENT="$2"
             shift 2
             ;;
         --domain)
@@ -67,6 +73,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$ENVIRONMENT" in
+    dev|uat|pre-prod|prod) ;;
+    *)
+        echo "Erro: --environment deve ser dev, uat, pre-prod ou prod." >&2
+        exit 2
+        ;;
+esac
+
 case "$ETL_MODE" in
     brasil|offline|skip) ;;
     *)
@@ -87,12 +101,12 @@ fi
 
 mkdir -p "$(dirname "$OUT_PATH")"
 
-python3 - "$TPL_PATH" "$ENV_FILE" "$OUT_PATH" "$DOMAIN" "$REPO_URL" "$REPO_BRANCH" "$ETL_MODE" <<'EOF'
+python3 - "$TPL_PATH" "$ENV_FILE" "$OUT_PATH" "$ENVIRONMENT" "$DOMAIN" "$REPO_URL" "$REPO_BRANCH" "$ETL_MODE" <<'EOF'
 import base64
 import os
 import sys
 
-tpl_path, env_path, out_path, domain, repo_url, repo_branch, etl_mode = sys.argv[1:]
+tpl_path, env_path, out_path, environment, domain, repo_url, repo_branch, etl_mode = sys.argv[1:]
 
 with open(tpl_path, "r", encoding="utf-8") as fh:
     tpl = fh.read()
@@ -101,6 +115,7 @@ with open(env_path, "rb") as fh:
 
 rendered = (
     tpl.replace("${env_file_b64}", env_b64)
+    .replace("${environment}", environment)
     .replace("${domain}", domain)
     .replace("${repo_url}", repo_url)
     .replace("${repo_branch}", repo_branch)
