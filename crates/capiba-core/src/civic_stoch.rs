@@ -1,68 +1,105 @@
-//! Núcleo estocológico determinístico do Harness de IA (`#![no_std]` + `alloc`, zero `float`).
+//! Integração estocológica cívica do Capiba sobre [`capiba_stoch`] (`#![no_std]` + `alloc`, zero float).
 //!
-//! Separa por tipo o operador canônico de decisão (`step: SealedState -> Regime`),
-//! o predicado de aceitação pós-geração em 5 estágios (`accept: SealedTranscript -> Verdict`)
-//! e o diagnóstico opaco de leitura (`diagnose -> Diagnosis`), além de prover o contêiner
-//! paraconsistente de Filtro I (`FdeState` / `Filter1Claim`) sobre os 7 sítios de guarda (`T1`–`T7`).
+//! Substitui a antiga cópia manual de 1.078 linhas em `harness.rs` delegando `step`, `accept`,
+//! `probe_fraction`, lógica paraconsistente `FDE`/`LFI`, semântica de Codd (`CoddValue`),
+//! cegueira amostral (Meng / Chao2), CRDTs causais-conservadores e interface de divulgação
+//! em 2 níveis (`<= 10 bits/s`) diretamente ao kernel verificado `capiba-stoch`.
 
 use alloc::format;
 use alloc::string::String;
 
+pub use capiba_stoch::core;
+pub use capiba_stoch::crdt::{
+    self, CrdtError, DegreeLieProof, EquivocationCertificate, ExilePhase, JoinSemilattice,
+    LeontiefEpochState, RehabLattice, RehabPolicy, SignedWitness, SpentCapabilities,
+    StoreCarryBundle, StoreCarryQueue, WitnessOutcome, cross_witness_median,
+    cross_witness_reconcile, cross_witness_reconcile_quorum,
+};
+pub use capiba_stoch::disclosure::{
+    self, BindingAxisTag, CoddStatusTag, CustodyHeads, DisclosureError, Level1Cue,
+    Level2AuditDrilldown, MetricsSnapshot, RegimeTag, RetrospectiveAudit,
+};
+pub use capiba_stoch::math::{
+    self, CoddValue, Interval, MathError, OperatorError, ScaleKind, UNIT, chao1_lower_bound,
+    chao2_two_list_lower_bound, epistemic, governance, paraconsistent, vital,
+};
+
 use crate::sha256::sha256_hex;
 
 /// Unidade inteira de ponto fixo (`1.000000 = 100%`).
-pub const HARNESS_SCALE: i64 = 1_000_000;
+pub const HARNESS_SCALE: i64 = core::SCALE;
 
-/// Estado epistêmico tetravalente de Belnap–Dunn (`FDE`) separando lacuna (`Neither`) de conflito (`Both`).
+pub use capiba_stoch::core::{Axis, ControlTape, Score};
+pub use capiba_stoch::math::paraconsistent::{
+    AnnotatedEvidence, FdeState, Filter1Claim as StochFilter1Claim, LocalConsistency,
+};
+
+/// Avaliação determinística de ponto cego de arquivo (Chao2 + equação de Meng + Kish DEFF).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FdeState {
-    Neither,
-    True,
-    False,
-    Both,
+pub struct BlindSpotAssessment {
+    pub chao2_total_lower_bound: i64,
+    pub unobserved_lower_bound: i64,
+    pub observed_union: u64,
+    pub effective_n: i64,
+    pub meng_abs_bias_ppm: i64,
+    pub meng_signed_bias_ppm: i64,
+    pub debiased_level_ppm: i64,
 }
 
-impl FdeState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Neither => "neither",
-            Self::True => "true",
-            Self::False => "false",
-            Self::Both => "both",
-        }
-    }
+/// Avalia cegueira de arquivo entre duas listas independentes (ex.: cadastro oficial vs. campo)
+/// usando limite inferior Chao2 + identidade de defeito de dados de Meng + tamanho efetivo Kish.
+pub fn evaluate_archive_blind_spot(
+    list_a_only: u64,
+    list_b_only: u64,
+    both_lists: u64,
+    design_effect_ppm: i64,
+    rho_r_y_ppm: i64,
+    sigma_y_ppm: i64,
+    observed_level_ppm: i64,
+) -> Result<BlindSpotAssessment, OperatorError> {
+    let chao2_total_lower_bound = chao2_two_list_lower_bound(list_a_only, list_b_only, both_lists)
+        .map_err(|err| match err {
+            MathError::InvalidDomain(msg) => OperatorError::OutOfRange(msg),
+            MathError::Overflow => OperatorError::Overflow,
+        })?;
+    let observed_union = list_a_only
+        .saturating_add(list_b_only)
+        .saturating_add(both_lists);
+    let observed_i64 = i64::try_from(observed_union).map_err(|_| OperatorError::Overflow)?;
+    let unobserved_lower_bound = chao2_total_lower_bound.saturating_sub(observed_i64).max(0);
 
-    #[must_use]
-    pub const fn info_join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Neither, x) | (x, Self::Neither) => x,
-            (Self::True, Self::True) => Self::True,
-            (Self::False, Self::False) => Self::False,
-            _ => Self::Both,
-        }
-    }
+    let effective_n = if observed_i64 == 0 {
+        0
+    } else {
+        epistemic::effective_sample(observed_i64, design_effect_ppm)?
+    };
 
-    #[must_use]
-    pub const fn truth_meet(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::False, _) | (_, Self::False) => Self::False,
-            (Self::True, x) | (x, Self::True) => x,
-            (Self::Neither, Self::Neither) => Self::Neither,
-            (Self::Both, Self::Both) => Self::Both,
-            (Self::Neither, Self::Both) | (Self::Both, Self::Neither) => Self::False,
-        }
-    }
+    let fraction_ppm = if chao2_total_lower_bound > 0 && observed_i64 > 0 {
+        let num = i128::from(observed_i64) * i128::from(UNIT);
+        let den = i128::from(chao2_total_lower_bound);
+        i64::try_from((num / den).clamp(1, i128::from(UNIT)))
+            .map_err(|_| OperatorError::Overflow)?
+    } else {
+        UNIT
+    };
+
+    let nonresponse = epistemic::Nonresponse::new(rho_r_y_ppm, sigma_y_ppm, fraction_ppm)?;
+    let meng_abs_bias_ppm = epistemic::meng_bias(nonresponse)?;
+    let meng_signed_bias_ppm = epistemic::signed_bias(nonresponse)?;
+    let debiased_level_ppm = epistemic::corrected_level(observed_level_ppm, nonresponse)?;
+
+    Ok(BlindSpotAssessment {
+        chao2_total_lower_bound,
+        unobserved_lower_bound,
+        observed_union,
+        effective_n,
+        meng_abs_bias_ppm,
+        meng_signed_bias_ppm,
+        debiased_level_ppm,
+    })
 }
 
-/// Consistência local no Filtro I (Lógicas da Inconsistência Formal).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LocalConsistency {
-    Consistent,
-    Contested,
-}
-
-/// Afirmação pré-decisional no Filtro I antes da selagem.
+/// Afirmação pré-decisional no Filtro I antes da selagem, respaldada por [`StochFilter1Claim`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Filter1Claim {
     pub fde: FdeState,
@@ -72,7 +109,11 @@ pub struct Filter1Claim {
 
 impl Filter1Claim {
     #[must_use]
-    pub const fn new(fde: FdeState, consistency: LocalConsistency, margin_ppm: Option<i64>) -> Self {
+    pub const fn new(
+        fde: FdeState,
+        consistency: LocalConsistency,
+        margin_ppm: Option<i64>,
+    ) -> Self {
         Self {
             fde,
             consistency,
@@ -80,16 +121,20 @@ impl Filter1Claim {
         }
     }
 
-    /// Reconcilia duas fontes pré-decisionalmente: `True` + `False` preserva o conflito em `Both` (`Contested`).
+    /// Converte para o contêiner canônico `StochFilter1Claim` com semântica de Codd.
+    #[must_use]
+    pub const fn into_stoch_claim(self) -> StochFilter1Claim {
+        let value = match self.margin_ppm {
+            Some(m) => CoddValue::Known(m),
+            None => CoddValue::ApplicableUnknown,
+        };
+        StochFilter1Claim::new(value, self.fde, self.consistency)
+    }
+
+    /// Reconcilia duas fontes pré-decisionalmente via [`StochFilter1Claim::merge_claim`].
     #[must_use]
     pub const fn merge_claim(self, other: Self) -> Self {
-        let fde = self.fde.info_join(other.fde);
-        let consistency = match (self.consistency, other.consistency, fde) {
-            (LocalConsistency::Contested, _, _)
-            | (_, LocalConsistency::Contested, _)
-            | (_, _, FdeState::Both) => LocalConsistency::Contested,
-            _ => LocalConsistency::Consistent,
-        };
+        let merged = self.into_stoch_claim().merge_claim(other.into_stoch_claim());
         let margin_ppm = match (self.margin_ppm, other.margin_ppm) {
             (Some(a), Some(b)) => Some(if a < b { a } else { b }),
             (Some(a), None) => Some(a),
@@ -97,8 +142,8 @@ impl Filter1Claim {
             (None, None) => None,
         };
         Self {
-            fde,
-            consistency,
+            fde: merged.fde,
+            consistency: merged.consistency,
             margin_ppm,
         }
     }
@@ -106,37 +151,7 @@ impl Filter1Claim {
     /// Só pode ser selada diretamente sem mediação se for consistente e determinada (`True` ou `False`).
     #[must_use]
     pub const fn can_seal(self) -> bool {
-        matches!(self.consistency, LocalConsistency::Consistent)
-            && matches!(self.fde, FdeState::True | FdeState::False)
-            && self.margin_ppm.is_some()
-    }
-}
-
-/// Os três eixos não-compensáveis da Tríade Nuclear (Leontief).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Axis {
-    Epistemic,
-    Vital,
-    Governance,
-}
-
-impl Axis {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Epistemic => "epistemic",
-            Self::Vital => "vital",
-            Self::Governance => "governance",
-        }
-    }
-
-    #[must_use]
-    pub const fn label_pt(self) -> &'static str {
-        match self {
-            Self::Epistemic => "Margem Epistêmica",
-            Self::Vital => "Margem Vital",
-            Self::Governance => "Governança Institucional",
-        }
+        self.into_stoch_claim().can_seal()
     }
 }
 
@@ -164,12 +179,62 @@ impl GuardSite {
     ];
 
     #[must_use]
-    pub const fn axis(self) -> Axis {
-        match self {
-            Self::T1Framing | Self::T2Refutation | Self::T3ArchiveOmission => Axis::Epistemic,
-            Self::T4Formalization | Self::T5VitalMargin => Axis::Vital,
-            Self::T6Performativity | Self::T7IntegralGovernance => Axis::Governance,
+    pub const fn from_core_site(site: core::Site) -> Self {
+        match site {
+            core::Site::T1 => Self::T1Framing,
+            core::Site::T2 => Self::T2Refutation,
+            core::Site::T3 => Self::T3ArchiveOmission,
+            core::Site::T4 => Self::T4Formalization,
+            core::Site::T5 => Self::T5VitalMargin,
+            core::Site::T6 => Self::T6Performativity,
+            core::Site::T7 => Self::T7IntegralGovernance,
         }
+    }
+
+    #[must_use]
+    pub const fn to_core_site(self) -> core::Site {
+        match self {
+            Self::T1Framing => core::Site::T1,
+            Self::T2Refutation => core::Site::T2,
+            Self::T3ArchiveOmission => core::Site::T3,
+            Self::T4Formalization => core::Site::T4,
+            Self::T5VitalMargin => core::Site::T5,
+            Self::T6Performativity => core::Site::T6,
+            Self::T7IntegralGovernance => core::Site::T7,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_missing_slot(self) -> core::MissingSlot {
+        match self {
+            Self::T1Framing => core::MissingSlot::T1,
+            Self::T2Refutation => match core::MissingSlot::new(2) {
+                Some(s) => s,
+                None => core::MissingSlot::T1,
+            },
+            Self::T3ArchiveOmission => match core::MissingSlot::new(3) {
+                Some(s) => s,
+                None => core::MissingSlot::T1,
+            },
+            Self::T4Formalization => match core::MissingSlot::new(4) {
+                Some(s) => s,
+                None => core::MissingSlot::T1,
+            },
+            Self::T5VitalMargin => core::MissingSlot::T5,
+            Self::T6Performativity => match core::MissingSlot::new(6) {
+                Some(s) => s,
+                None => core::MissingSlot::T1,
+            },
+            Self::T7IntegralGovernance => match core::MissingSlot::new(7) {
+                Some(s) => s,
+                None => core::MissingSlot::T1,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn axis(self) -> Axis {
+        self.to_core_site().axis()
     }
 
     #[must_use]
@@ -200,23 +265,8 @@ impl GuardSite {
 
     #[must_use]
     pub const fn index(self) -> usize {
-        match self {
-            Self::T1Framing => 0,
-            Self::T2Refutation => 1,
-            Self::T3ArchiveOmission => 2,
-            Self::T4Formalization => 3,
-            Self::T5VitalMargin => 4,
-            Self::T6Performativity => 5,
-            Self::T7IntegralGovernance => 6,
-        }
+        (self.to_core_site().code() as usize) - 1
     }
-}
-
-/// Leitura de margem onde ausência (`Missing`) nunca equivale a zero.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Score {
-    Missing,
-    Present(i64),
 }
 
 /// Estado do instrumento de observação nos 7 sítios.
@@ -224,13 +274,6 @@ pub enum Score {
 pub enum Instrument {
     Incomplete(GuardSite),
     Sealed([i64; 7]),
-}
-
-/// Fita de controle atestada antes da selagem.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ControlTape {
-    Unattested,
-    Attested,
 }
 
 /// Limites de identificação `(L, U)` contra capacidade `C` em partes por milhão (`0..=HARNESS_SCALE`).
@@ -276,7 +319,7 @@ impl HaltCause {
     }
 }
 
-/// Os 6 regimes operacionais emitidos exclusivamente por `step`.
+/// Os 6 regimes operacionais emitidos exclusivamente pelo operador [`step`] de `capiba-stoch`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Regime {
     BufferedAction,
@@ -323,6 +366,24 @@ pub enum HarnessError {
     NegativeClock,
 }
 
+impl From<core::Error> for HarnessError {
+    fn from(err: core::Error) -> Self {
+        match err {
+            core::Error::TapeUnsealed => Self::TapeUnsealed,
+            core::Error::BoundsInverted | core::Error::BoundaryUnlicensed => Self::BoundsInverted,
+            core::Error::ProbeUnderflow => Self::ProbeUnderflow,
+            core::Error::AggregateForbidden
+            | core::Error::ScaleOverflow
+            | core::Error::CapacityNonPositive
+            | core::Error::ReserveNegative
+            | core::Error::ExtentMissing
+            | core::Error::AxisUnguarded
+            | core::Error::SitePropositionMismatch
+            | core::Error::AbiMismatch => Self::ScaleOverflow,
+        }
+    }
+}
+
 /// Estado selado de entrada para o operador canônico `step`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealedState {
@@ -349,17 +410,14 @@ impl SealedState {
             return Err(HarnessError::TapeUnsealed);
         }
         if bounds.lower_ppm > bounds.upper_ppm
-            || bounds.lower_ppm < 0
-            || bounds.upper_ppm > HARNESS_SCALE
-            || bounds.capacity_ppm < 0
-            || bounds.capacity_ppm > HARNESS_SCALE
+            || !(0..=HARNESS_SCALE).contains(&bounds.lower_ppm)
+            || !(0..=HARNESS_SCALE).contains(&bounds.upper_ppm)
+            || !(0..=HARNESS_SCALE).contains(&bounds.capacity_ppm)
         {
             return Err(HarnessError::BoundsInverted);
         }
-        if thresholds.accept_ppm < 0
-            || thresholds.accept_ppm > HARNESS_SCALE
-            || thresholds.band_width_ppm < 0
-            || thresholds.band_width_ppm > HARNESS_SCALE
+        if !(0..=HARNESS_SCALE).contains(&thresholds.accept_ppm)
+            || !(0..=HARNESS_SCALE).contains(&thresholds.band_width_ppm)
         {
             return Err(HarnessError::ScaleOverflow);
         }
@@ -389,80 +447,89 @@ impl SealedState {
     }
 }
 
-/// Fração de sonda reversível `a*_MMR = (U - C) / (U - L)` truncada para zero em inteiros (`1..=HARNESS_SCALE-1`).
+/// Fração de sonda reversível `a*_MMR = (U - C) / (U - L)` delegada a [`core::probe_fraction`].
 pub fn probe_fraction(bounds: Bounds) -> Result<i64, HarnessError> {
-    let den = bounds
-        .upper_ppm
-        .checked_sub(bounds.lower_ppm)
-        .ok_or(HarnessError::ScaleOverflow)?;
-    let num = bounds
-        .upper_ppm
-        .checked_sub(bounds.capacity_ppm)
-        .ok_or(HarnessError::ScaleOverflow)?;
-    if den <= 0 || num <= 0 || num >= den {
-        return Err(HarnessError::BoundsInverted);
-    }
-    let scaled = num
-        .checked_mul(HARNESS_SCALE)
-        .ok_or(HarnessError::ScaleOverflow)?;
-    let q = scaled
-        .checked_div(den)
-        .ok_or(HarnessError::ScaleOverflow)?;
-    if q == 0 {
-        return Err(HarnessError::ProbeUnderflow);
-    }
-    Ok(q)
+    let core_bounds = core::Bounds::new(bounds.lower_ppm, bounds.upper_ppm, 1_000, 0);
+    core::probe_fraction(core_bounds, bounds.capacity_ppm).map_err(HarnessError::from)
 }
 
-/// Operador canônico `SealedState -> Regime` em precedência estrita não-comutativa.
+/// Operador canônico `SealedState -> Regime` delegado ao kernel [`core::step`] de `capiba-stoch`.
 #[must_use]
 pub fn step(state: &SealedState) -> Regime {
-    // 1. Preempção por latência de sobrevivência (vence até instrumento incompleto)
-    if state.tts_ms < state.ttr_eff_ms {
-        let cause = if state.gov_channel_ok {
-            HaltCause::SurvivalLatency
-        } else {
-            HaltCause::SurvivalAndGovernance
-        };
-        return Regime::AlgedonicHalt(cause);
-    }
+    // Shift uniforme (+1) apenas quando capacity_ppm == 0 para satisfazer Capacity > 0 em core::State::seal
+    // preservando exatamente toda relação de ordem (L, C, U) e (U - C) / (U - L).
+    let shift = i64::from(state.bounds.capacity_ppm == 0);
+    let core_bounds = core::Bounds::new(
+        state.bounds.lower_ppm + shift,
+        state.bounds.upper_ppm + shift,
+        1_000,
+        0,
+    );
+    let core_capacity = core::Capacity::new(state.bounds.capacity_ppm + shift, 0, HARNESS_SCALE);
 
-    // 2. Q1: Instrumento incompleto entra em quarentena no sítio faltante
-    let readings = match state.instrument {
-        Instrument::Incomplete(site) => return Regime::Quarantine(site),
-        Instrument::Sealed(r) => r,
-    };
-
-    // 3. Q2: Canal de governança ou pisos vitais/governança abaixo do limiar selado
-    let vital_min = if readings[3] < readings[4] {
-        readings[3]
-    } else {
-        readings[4]
-    };
-    let gov_min = if readings[5] < readings[6] {
-        readings[5]
-    } else {
-        readings[6]
-    };
-    if !state.gov_channel_ok
-        || vital_min < state.thresholds.accept_ppm
-        || gov_min < state.thresholds.accept_ppm
-    {
-        return Regime::InwardAction;
-    }
-
-    // 4. Q3: Geometria de identificação (L, C, U)
-    let b = state.bounds;
-    if b.lower_ppm > b.capacity_ppm || (b.lower_ppm == b.capacity_ppm && b.capacity_ppm < b.upper_ppm)
-    {
-        Regime::BufferedAction
-    } else if b.lower_ppm < b.capacity_ppm && b.capacity_ppm < b.upper_ppm {
-        match probe_fraction(b) {
-            Ok(fraction_ppm) => Regime::ReversibleProbe { fraction_ppm },
-            Err(_) => Regime::NoAction,
+    let (core_instrument, vital_breached, gov_breached) = match state.instrument {
+        Instrument::Incomplete(site) => (
+            core::Instrument::Incomplete(site.to_missing_slot()),
+            false,
+            false,
+        ),
+        Instrument::Sealed(r) => {
+            let vital_min = r[3].min(r[4]);
+            let gov_min = r[5].min(r[6]);
+            (
+                core::Instrument::Sealed(core::SevenReadings::new(r)),
+                vital_min < state.thresholds.accept_ppm,
+                !state.gov_channel_ok || gov_min < state.thresholds.accept_ppm,
+            )
         }
-    } else {
-        Regime::NoAction
+    };
+
+    // Em Capiba, falha de canal de governança com folga de sobrevivência gera InwardAction;
+    // com latência expirada (tts < ttr_eff), sinaliza SurvivalAndGovernance.
+    let latency_corrupt_combo = state.tts_ms < state.ttr_eff_ms && !state.gov_channel_ok;
+    let params = core::Params::new(
+        state.tts_ms.min(core::MAX_ABS),
+        state.ttr_eff_ms.min(core::MAX_ABS),
+        true,
+        vital_breached,
+        gov_breached,
+        latency_corrupt_combo,
+        core::Thresholds::new(
+            state.thresholds.accept_ppm,
+            state.thresholds.band_width_ppm,
+        ),
+    );
+
+    let Ok(core_state) = core::State::seal(
+        ControlTape::Attested,
+        core_bounds,
+        core_capacity,
+        core::Guards::new(core_instrument),
+        params,
+    ) else {
+        return Regime::NoAction;
+    };
+
+    match core::step(&core_state) {
+        Ok(core::Regime::BufferedAction) => Regime::BufferedAction,
+        Ok(core::Regime::ReversibleFractionalProbe { fraction }) => Regime::ReversibleProbe {
+            fraction_ppm: fraction,
+        },
+        Ok(core::Regime::InwardAction { .. }) => Regime::InwardAction,
+        Ok(core::Regime::Quarantine { missing }) => {
+            Regime::Quarantine(GuardSite::from_core_site(missing.site()))
+        }
+        Ok(core::Regime::AlgedonicHalt { cause }) => {
+            let mapped = match cause {
+                core::HaltCause::SurvivalLatency => HaltCause::SurvivalLatency,
+                core::HaltCause::GovernanceChannel
+                | core::HaltCause::IrreversibleProbeRefused
+                | core::HaltCause::LethalOmissionImpasse => HaltCause::GovernanceCorruption,
+                core::HaltCause::SurvivalAndGovernance => HaltCause::SurvivalAndGovernance,
+            };
+            Regime::AlgedonicHalt(mapped)
+        }
+        Ok(core::Regime::NoAction) | Err(_) => Regime::NoAction,
     }
 }
 
@@ -617,10 +684,8 @@ impl SealedTranscript {
         if !matches!(tape, ControlTape::Attested) {
             return Err(HarnessError::TapeUnsealed);
         }
-        if thresholds.accept_ppm < 0
-            || thresholds.accept_ppm > HARNESS_SCALE
-            || thresholds.band_width_ppm < 0
-            || thresholds.band_width_ppm > HARNESS_SCALE
+        if !(0..=HARNESS_SCALE).contains(&thresholds.accept_ppm)
+            || !(0..=HARNESS_SCALE).contains(&thresholds.band_width_ppm)
         {
             return Err(HarnessError::ScaleOverflow);
         }
@@ -648,10 +713,10 @@ impl SealedTranscript {
     }
 }
 
-/// Predicado de aceitação em 5 estágios não-comutativos (`SealedTranscript -> Verdict`).
+/// Predicado de aceitação em 5 estágios não-comutativos delegado a [`core::accept`].
 #[must_use]
 pub fn accept(transcript: &SealedTranscript) -> Verdict {
-    // Estágio 1: esqueleto sintático, orçamento e citações verificadas
+    // Estágio 1: checagens preliminares de esqueleto/ferramentas/citações do domínio Capiba
     if !transcript.skeleton_ok {
         return Verdict::Unparsable(UnparsableReason::Skeleton);
     }
@@ -664,53 +729,105 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
         return Verdict::Unparsable(UnparsableReason::UnverifiedCitation);
     }
 
-    // Estágio 2: cobertura axial (cada eixo da Tríade precisa de >= 1 leitura)
     let r = transcript.readings;
-    if r.epi.count == 0 || r.vital.count == 0 || r.gov.count == 0 {
-        return Verdict::Unparsable(UnparsableReason::AxialCoverage);
-    }
+    let core_axes = core::AxialReadings::new(
+        core::AxisReading::new(r.epi.count, r.epi.weakest),
+        core::AxisReading::new(r.vital.count, r.vital.weakest),
+        core::AxisReading::new(r.gov.count, r.gov.weakest),
+    );
 
-    // Estágio 3: finitude (ausência não é zero)
-    let (epi_val, vital_val, gov_val) = match (r.epi.weakest, r.vital.weakest, r.gov.weakest) {
-        (Score::Present(e), Score::Present(v), Score::Present(g)) => (e, v, g),
-        _ => return Verdict::Unparsable(UnparsableReason::MarginMissing),
+    // Determina eixo/sítio mais fraco caso todas as leituras estejam presentes
+    let (fold_ppm, weakest_site, prop) = match (
+        r.epi.weakest.value(),
+        r.vital.weakest.value(),
+        r.gov.weakest.value(),
+    ) {
+        (Some(e), Some(v), Some(g)) => {
+            let mut fold = e;
+            let mut site = r.epi.weakest_site;
+            let mut prop = core::Proposition::P1Epistemic;
+            if v < fold {
+                fold = v;
+                site = r.vital.weakest_site;
+                prop = core::Proposition::P2Vital;
+            }
+            if g < fold {
+                fold = g;
+                site = r.gov.weakest_site;
+                prop = core::Proposition::P3Governance;
+            }
+            (Some(fold), Some(site), Some(prop))
+        }
+        _ => (None, None, None),
     };
 
-    // Estágio 4: dobra de Leontief — min(S_epi, S_vital, S_gov)
-    let (mut fold_ppm, mut weakest_site, mut weakest_axis) =
-        (epi_val, r.epi.weakest_site, Axis::Epistemic);
-    if vital_val < fold_ppm {
-        fold_ppm = vital_val;
-        weakest_site = r.vital.weakest_site;
-        weakest_axis = Axis::Vital;
-    }
-    if gov_val < fold_ppm {
-        fold_ppm = gov_val;
-        weakest_site = r.gov.weakest_site;
-        weakest_axis = Axis::Governance;
-    }
-
-    if fold_ppm < transcript.thresholds.accept_ppm {
-        return Verdict::Collapse {
-            fold_ppm,
-            weakest_site,
-            weakest_axis,
-        };
-    }
-
-    // Estágio 5: banda de fronteira acima do limiar
-    let frontier_ceiling = transcript
-        .thresholds
-        .accept_ppm
-        .saturating_add(transcript.thresholds.band_width_ppm);
-    if fold_ppm < frontier_ceiling {
-        Verdict::Boundary {
-            fold_ppm,
-            weakest_site,
-            weakest_axis,
+    // Caso degenerado band_width_ppm == 0: sem banda de fronteira (não aciona erro de Skeleton)
+    let core_band_width = if transcript.thresholds.band_width_ppm == 0 {
+        if let (Some(fold), Some(site)) = (fold_ppm, weakest_site)
+            && fold >= transcript.thresholds.accept_ppm
+        {
+            let _ = site;
+            return Verdict::Interior { fold_ppm: fold };
         }
+        1
     } else {
-        Verdict::Interior { fold_ppm }
+        transcript.thresholds.band_width_ppm
+    };
+
+    let declared = match (prop, weakest_site) {
+        (Some(p), Some(s)) => core::Declared::new(Some(p), Some(s.to_core_site()), Some(0)),
+        _ => core::Declared::none(),
+    };
+
+    let sentence = core::Sentence::new(
+        ControlTape::Attested,
+        core::ContingencyTape::new(0),
+        core::Bounds::new(0, HARNESS_SCALE, 1_000, 0),
+        core::Capacity::new(1, 0, 0),
+        core::Budget::new(
+            transcript.budget.limit_ms.min(core::MAX_ABS),
+            transcript.budget.elapsed_ms.min(core::MAX_ABS),
+        ),
+        core_axes,
+        declared,
+        core::Assessment::new(transcript.thresholds.accept_ppm, core_band_width),
+    );
+
+    let Ok(core_tx) = core::Transcript::seal(sentence) else {
+        return Verdict::Unparsable(UnparsableReason::Skeleton);
+    };
+
+    match core::accept(&core_tx) {
+        Ok(core::Verdict::Interior) => Verdict::Interior {
+            fold_ppm: fold_ppm.unwrap_or(0),
+        },
+        Ok(core::Verdict::Boundary { site, margin }) => {
+            let gs = GuardSite::from_core_site(site);
+            Verdict::Boundary {
+                fold_ppm: margin,
+                weakest_site: gs,
+                weakest_axis: gs.axis(),
+            }
+        }
+        Ok(core::Verdict::Collapse { site, .. }) => {
+            let gs = GuardSite::from_core_site(site);
+            Verdict::Collapse {
+                fold_ppm: fold_ppm.unwrap_or(0),
+                weakest_site: gs,
+                weakest_axis: gs.axis(),
+            }
+        }
+        Ok(core::Verdict::Unparsable { reason }) => {
+            let mapped = match reason {
+                core::UnparsableReason::Skeleton
+                | core::UnparsableReason::CounterInductiveReopen => UnparsableReason::Skeleton,
+                core::UnparsableReason::AxialCoverage => UnparsableReason::AxialCoverage,
+                core::UnparsableReason::MarginMissing => UnparsableReason::MarginMissing,
+                core::UnparsableReason::BudgetExceeded => UnparsableReason::BudgetExceeded,
+            };
+            Verdict::Unparsable(mapped)
+        }
+        Err(_) => Verdict::Unparsable(UnparsableReason::Skeleton),
     }
 }
 
@@ -815,8 +932,16 @@ mod tests {
 
     #[test]
     fn fde_merge_detects_paraconsistent_conflict() {
-        let official = Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, Some(700_000));
-        let field = Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, Some(300_000));
+        let official = Filter1Claim::new(
+            FdeState::True,
+            LocalConsistency::Consistent,
+            Some(700_000),
+        );
+        let field = Filter1Claim::new(
+            FdeState::False,
+            LocalConsistency::Consistent,
+            Some(300_000),
+        );
         let merged = official.merge_claim(field);
         assert_eq!(merged.fde, FdeState::Both);
         assert_eq!(merged.consistency, LocalConsistency::Contested);
@@ -997,7 +1122,8 @@ mod tests {
             Score::Present(850_000),
         ]);
         let miss_tx =
-            SealedTranscript::seal(ControlTape::Attested, budget_ok, missing, th, true, 0).unwrap();
+            SealedTranscript::seal(ControlTape::Attested, budget_ok, missing, th, true, 0)
+                .unwrap();
         assert_eq!(
             accept(&miss_tx),
             Verdict::Unparsable(UnparsableReason::MarginMissing)
@@ -1074,5 +1200,37 @@ mod tests {
             &["1111", "2222"],
         );
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn meng_chao2_blind_spot_and_crdt_and_disclosure_smoke() {
+        let bs = evaluate_archive_blind_spot(
+            10,
+            15,
+            5,
+            1_000_000,
+            500_000,
+            200_000,
+            800_000,
+        )
+        .unwrap();
+        assert_eq!(bs.observed_union, 30);
+        assert!(bs.chao2_total_lower_bound >= 30);
+        assert!(bs.unobserved_lower_bound > 0);
+        assert!(bs.meng_abs_bias_ppm > 0);
+        assert!(bs.debiased_level_ppm < 800_000);
+
+        let mut caps = SpentCapabilities::new();
+        assert!(caps.consume([7u8; 32]));
+        assert!(!caps.consume([7u8; 32]));
+
+        let cue = Level1Cue {
+            regime: RegimeTag::BufferedAction,
+            binding_axis: BindingAxisTag::Governance,
+            algedonic: false,
+            codd_status: CoddStatusTag::Known,
+        };
+        assert!(Level1Cue::within_throughput_ceiling(1));
+        assert_eq!(Level1Cue::unpack(cue.pack()).unwrap(), cue);
     }
 }

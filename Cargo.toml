@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/capiba-stoch",
     "crates/capiba-core",
     "crates/capiba-store",
     "crates/capiba-etl",
@@ -10,7 +11,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

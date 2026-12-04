@@ -1,0 +1,15 @@
+[package]
+name = "capiba-stoch"
+version.workspace = true
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Self-contained Pure-TCB #![no_std] Stochology formal core, fixed-point math, causal CRDTs, and <=10 bits/s disclosure interface for Capiba."
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
+
+# ZERO external dependencies by design (Pure-TCB, wasm32-ready, zero supply-chain surface).
+[dependencies]

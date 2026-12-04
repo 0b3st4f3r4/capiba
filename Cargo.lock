@@ -190,6 +190,9 @@ dependencies = [
 [[package]]
 name = "capiba-core"
 version = "0.1.0"
+dependencies = [
+ "capiba-stoch",
+]
 
 [[package]]
 name = "capiba-etl"
@@ -206,6 +209,10 @@ dependencies = [
  "tokio",
  "zip",
 ]
+
+[[package]]
+name = "capiba-stoch"
+version = "0.1.0"
 
 [[package]]
 name = "capiba-store"

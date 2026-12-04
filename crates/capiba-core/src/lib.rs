@@ -29,10 +29,22 @@ extern crate alloc;
 
 pub mod algedonia;
 pub mod capital;
+pub mod civic_stoch;
 pub mod cpf;
 pub mod geo;
-pub mod harness;
 pub mod ledger;
 pub mod privacy;
 pub mod reputation;
 pub mod sha256;
+
+/// Thin compatibility shim re-exporting [`civic_stoch`] / [`capiba_stoch::core`] /
+/// [`capiba_stoch::math::paraconsistent`] for downstream callers (`capiba-api`).
+pub mod harness {
+    pub use crate::civic_stoch::{
+        AxialReadings, Axis, AxisReading, Bounds, Budget, ControlTape, Diagnosis, DiagnosisView,
+        FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause, HarnessError, Instrument,
+        LocalConsistency, Regime, Score, SealedState, SealedTranscript, Thresholds,
+        UnparsableReason, Verdict, accept, axial_readings_from_sites, compute_harness_receipt_hash,
+        diagnose, probe_fraction, step,
+    };
+}

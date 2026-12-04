@@ -2,7 +2,7 @@
 name = "capiba-etl"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 description = "Recife open-data ETL (IBGE 2022, Dados Abertos Recife, LOA, Contracts, TSE, Matrix 3D)."
 
 [lints]

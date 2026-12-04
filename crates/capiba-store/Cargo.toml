@@ -2,7 +2,7 @@
 name = "capiba-store"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 description = "SQLite WAL store, Argon2id auth, and crypto-agile hybrid PQC (Ed25519 + ML-DSA-65) signing."
 
 [lints]

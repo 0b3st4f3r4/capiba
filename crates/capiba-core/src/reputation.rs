@@ -4,9 +4,10 @@
 //! - Impede maquiagem por médias (Piso de Leontief)
 //! - Impede zona de sombra acima do piso (`axis_verdicts`, `shadow_masking_risk`, `spread_ppm`)
 //! - Impede degradação silenciosa (`rapid_degradation_alert` por derivada temporal Δ)
-//! - Distingue rigorosamente `Missing != 0` (`InsufficientData` abaixo do quórum mínimo)
+//! - Distingue rigorosamente `Missing != 0` (`CoddValue::ApplicableUnknown` e `InsufficientData`)
 
 use alloc::vec::Vec;
+use capiba_stoch::math::CoddValue;
 
 pub const SCALE: i64 = 1_000_000;
 pub const INTERIOR_THRESHOLD_PPM: i64 = 750_000;
@@ -124,6 +125,17 @@ pub struct ReputationMetrics {
     pub rapid_degradation_alert: bool,
 }
 
+impl ReputationMetrics {
+    /// Representação Codd 4-estados da integridade de resposta (`responses_total == 0` -> `ApplicableUnknown`).
+    #[must_use]
+    pub const fn response_integrity_codd(&self) -> CoddValue {
+        match self.response_integrity_ppm {
+            Some(v) => CoddValue::Known(v),
+            None => CoddValue::ApplicableUnknown,
+        }
+    }
+}
+
 fn classify_axis(ppm: Option<i64>, eligible: i64, min_quorum: i64) -> ReputationVerdict {
     let Some(val) = ppm else {
         return ReputationVerdict::InsufficientData;
@@ -188,23 +200,26 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
 
     let res_ppm = confirmed.saturating_mul(SCALE) / eligible;
     let sla_ppm = on_time.saturating_mul(SCALE) / eligible;
+    // Semântica Codd rigorosa: sem respostas oficiais (`responses_total <= 0`), o eixo é
+    // `ApplicableUnknown` (`None`), NUNCA `SCALE` (100% sintético).
     let int_ppm = if input.responses_total > 0 {
         let uncontested = (input.responses_total - input.contested_responses.max(0)).max(0);
-        uncontested.saturating_mul(SCALE) / input.responses_total
+        Some(uncontested.saturating_mul(SCALE) / input.responses_total)
     } else {
-        SCALE
+        None
     };
 
-    let axes = [
-        (ReputationAxis::ResolutionConfirmed, res_ppm),
-        (ReputationAxis::SlaCompliance, sla_ppm),
-        (ReputationAxis::ResponseIntegrity, int_ppm),
-    ];
+    let mut present_axes = Vec::with_capacity(3);
+    present_axes.push((ReputationAxis::ResolutionConfirmed, res_ppm));
+    present_axes.push((ReputationAxis::SlaCompliance, sla_ppm));
+    if let Some(int_val) = int_ppm {
+        present_axes.push((ReputationAxis::ResponseIntegrity, int_val));
+    }
 
-    let mut binding_axis = axes[0].0;
-    let mut floor_ppm = axes[0].1;
-    let mut max_ppm = axes[0].1;
-    for &(ax, val) in &axes[1..] {
+    let mut binding_axis = present_axes[0].0;
+    let mut floor_ppm = present_axes[0].1;
+    let mut max_ppm = present_axes[0].1;
+    for &(ax, val) in &present_axes[1..] {
         if val < floor_ppm {
             floor_ppm = val;
             binding_axis = ax;
@@ -216,7 +231,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
 
     let spread_ppm = max_ppm - floor_ppm;
     let mut degraded_non_binding = Vec::new();
-    for &(ax, val) in &axes {
+    for &(ax, val) in &present_axes {
         if ax != binding_axis && val < INTERIOR_THRESHOLD_PPM {
             degraded_non_binding.push(ax);
         }
@@ -238,14 +253,14 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         overdue_or_escalated: input.overdue_or_escalated,
         resolution_confirmed_ppm: Some(res_ppm),
         sla_compliance_ppm: Some(sla_ppm),
-        response_integrity_ppm: Some(int_ppm),
+        response_integrity_ppm: int_ppm,
         leontief_floor_ppm: Some(floor_ppm),
         binding_axis: Some(binding_axis),
         verdict,
         min_quorum: input.min_quorum,
         resolution_verdict: classify_axis(Some(res_ppm), eligible, input.min_quorum),
         sla_verdict: classify_axis(Some(sla_ppm), eligible, input.min_quorum),
-        integrity_verdict: classify_axis(Some(int_ppm), eligible, input.min_quorum),
+        integrity_verdict: classify_axis(int_ppm, eligible, input.min_quorum),
         spread_ppm: Some(spread_ppm),
         degraded_non_binding_axes: degraded_non_binding,
         shadow_masking_risk,
@@ -256,8 +271,9 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
 
 /// Entrada 100% inteira para o 2º Índice Transparente (Resultado & Transparência Oficial).
 ///
-/// Política Zero Dado Sintético:
-/// - `pending_connectors` e `unavailable_sources` NUNCA penalizam o ente público.
+/// Política Zero Dado Sintético + Codd 4-estados:
+/// - `pending_connectors`, `unavailable_sources`, `measured_zero_sources` e
+///   `inapplicable_sources` NUNCA penalizam o ente público.
 /// - Apenas `entity_omissions_verified` gera penalidade explícita de opacidade.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OfficialOutcomeInput {
@@ -281,6 +297,10 @@ pub struct OfficialOutcomeInput {
     pub pending_connectors: u32,
     /// Fontes externas temporariamente indisponíveis (não penalizam o ente).
     pub unavailable_sources: u32,
+    /// Fontes medidas legitimamente com valor zero (`0 != missing`, não penalizam).
+    pub measured_zero_sources: u32,
+    /// Fontes estruturalmente inaplicáveis (`CoddValue::Inapplicable`, não penalizam).
+    pub inapplicable_sources: u32,
 }
 
 /// Resultado determinístico do 2º Índice Transparente (Resultado & Transparência Oficial).
@@ -293,6 +313,11 @@ pub struct OfficialOutcomeScore {
     pub not_audited_sources_count: u32,
     pub opacity_alert: bool,
     pub verdict_code: &'static str,
+    pub binding_axis: Option<&'static str>,
+    pub s_vital_ppm: Option<i64>,
+    pub s_epi_ppm: Option<i64>,
+    pub s_gov_ppm: Option<i64>,
+    pub critical_vital_alert: bool,
 }
 
 impl OfficialOutcomeScore {
@@ -312,58 +337,59 @@ pub fn official_outcome_verdict_label_pt(code: &str) -> &'static str {
     }
 }
 
-/// Computa o 2º Índice Transparente (Resultado & Transparência Oficial) em aritmética 100% inteira.
+fn min_present<I: IntoIterator<Item = Option<i64>>>(items: I) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for val in items.into_iter().flatten() {
+        best = Some(match best {
+            Some(cur) if cur <= val => cur,
+            _ => val,
+        });
+    }
+    best
+}
+
+/// Computa o 2º Índice Transparente (Resultado & Transparência Oficial) em aritmética 100% inteira
+/// via dobra de Leontief em 3 eixos não-compensáveis (`vital`, `epistemic`, `governance`).
 ///
 /// Regras:
 /// 1. Normaliza cada indicador real presente para `0..=SCALE` (`1_000_000`).
-/// 2. `base_outcome_ppm` é a média inteira dos indicadores reais presentes (`None` se 0 métricas).
-/// 3. `opacity_penalty_ppm` depende EXCLUSIVAMENTE de `entity_omissions_verified`
-///    (`120_000` ppm por omissão verificada, limitado a `600_000`).
-/// 4. `pending_connectors` e `unavailable_sources` são contabilizados em
-///    `not_audited_sources_count` e JAMAIS reduzem a nota ou acionam `opacity_alert`.
+/// 2. `s_vital_ppm` = mínimo dos indicadores vitais presentes (`infant_mortality`, `sanitation`).
+/// 3. `s_epi_ppm` = mínimo dos indicadores epistêmicos presentes (`ideb_iniciais`, `ideb_finais`, `literacy`).
+/// 4. `s_gov_ppm` = `loa_execution_ppm - opacity_penalty_ppm` (truncado `>= 0`). Se a LOA estiver
+///    ausente, `s_gov_ppm` permanece `None` (sem dado sintético) e a penalidade incide
+///    explicitamente sobre `final_score_ppm` sem apagar os eixos `vital` e `epistemic`.
+/// 5. Co-diagnóstico não-colapsável: `opacity_alert == true` NUNCA sobrescreve `"critical_outcomes"`
+///    quando `final_score_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM` ou `critical_vital_alert == true`.
 pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialOutcomeScore {
-    let mut sum_ppm: i64 = 0;
     let mut count: u32 = 0;
 
-    if let Some(v) = input.ideb_anos_iniciais_x10 {
-        let norm = v.clamp(0, 100).saturating_mul(SCALE / 100);
-        sum_ppm = sum_ppm.saturating_add(norm);
+    let ideb_ai_norm = input.ideb_anos_iniciais_x10.map(|v| {
         count = count.saturating_add(1);
-    }
-    if let Some(v) = input.ideb_anos_finais_x10 {
-        let norm = v.clamp(0, 100).saturating_mul(SCALE / 100);
-        sum_ppm = sum_ppm.saturating_add(norm);
+        v.clamp(0, 100).saturating_mul(SCALE / 100)
+    });
+    let ideb_af_norm = input.ideb_anos_finais_x10.map(|v| {
         count = count.saturating_add(1);
-    }
-    if let Some(v) = input.infant_mortality_x100 {
+        v.clamp(0, 100).saturating_mul(SCALE / 100)
+    });
+    let mort_norm = input.infant_mortality_x100.map(|v| {
+        count = count.saturating_add(1);
         let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
-        let norm = (INFANT_MORTALITY_CRITICAL_X100 - clamped)
+        (INFANT_MORTALITY_CRITICAL_X100 - clamped)
             .saturating_mul(SCALE)
-            / INFANT_MORTALITY_CRITICAL_X100;
-        sum_ppm = sum_ppm.saturating_add(norm);
+            / INFANT_MORTALITY_CRITICAL_X100
+    });
+    let sanitation_norm = input.sanitation_pct_x10.map(|v| {
         count = count.saturating_add(1);
-    }
-    if let Some(v) = input.sanitation_pct_x10 {
-        let norm = v.clamp(0, 1_000).saturating_mul(SCALE / 1_000);
-        sum_ppm = sum_ppm.saturating_add(norm);
+        v.clamp(0, 1_000).saturating_mul(SCALE / 1_000)
+    });
+    let literacy_norm = input.literacy_pct_x10.map(|v| {
         count = count.saturating_add(1);
-    }
-    if let Some(v) = input.literacy_pct_x10 {
-        let norm = v.clamp(0, 1_000).saturating_mul(SCALE / 1_000);
-        sum_ppm = sum_ppm.saturating_add(norm);
+        v.clamp(0, 1_000).saturating_mul(SCALE / 1_000)
+    });
+    let base_gov_ppm = input.loa_execution_ppm.map(|v| {
         count = count.saturating_add(1);
-    }
-    if let Some(v) = input.loa_execution_ppm {
-        let norm = v.clamp(0, SCALE);
-        sum_ppm = sum_ppm.saturating_add(norm);
-        count = count.saturating_add(1);
-    }
-
-    let base_outcome_ppm = if count == 0 {
-        None
-    } else {
-        Some(sum_ppm / i64::from(count))
-    };
+        v.clamp(0, SCALE)
+    });
 
     let opacity_penalty_ppm = i64::from(input.entity_omissions_verified)
         .saturating_mul(OPACITY_PENALTY_PER_OMISSION_PPM)
@@ -373,9 +399,48 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         .pending_connectors
         .saturating_add(input.unavailable_sources);
 
-    let final_score_ppm = base_outcome_ppm.map(|base| base.saturating_sub(opacity_penalty_ppm).max(0));
+    let s_vital_ppm = min_present([mort_norm, sanitation_norm]);
+    let s_epi_ppm = min_present([ideb_ai_norm, ideb_af_norm, literacy_norm]);
+    let s_gov_ppm = base_gov_ppm.map(|loa| loa.saturating_sub(opacity_penalty_ppm).max(0));
 
-    let verdict_code = if opacity_alert {
+    let base_outcome_ppm = min_present([s_vital_ppm, s_epi_ppm, base_gov_ppm]);
+
+    // Dobra de Leontief pós-opacidade sobre os eixos presentes.
+    // Se LOA estiver ausente e houver penalidade de opacidade > 0, aplicamos a penalidade
+    // explicitamente sobre o mínimo dos eixos presentes sem fabricar LOA sintética.
+    let mut binding_axis: Option<&'static str> = None;
+    let mut final_min: Option<i64> = None;
+    for (axis_name, axis_val) in [
+        ("vital", s_vital_ppm),
+        ("epistemic", s_epi_ppm),
+        ("governance", s_gov_ppm),
+    ] {
+        if let Some(val) = axis_val {
+            match final_min {
+                Some(cur) if cur <= val => {}
+                _ => {
+                    final_min = Some(val);
+                    binding_axis = Some(axis_name);
+                }
+            }
+        }
+    }
+
+    let final_score_ppm = if base_gov_ppm.is_none() && opacity_penalty_ppm > 0 {
+        final_min.map(|m| m.saturating_sub(opacity_penalty_ppm).max(0))
+    } else {
+        final_min
+    };
+
+    let critical_vital_alert =
+        s_vital_ppm.is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM);
+
+    let is_critical = critical_vital_alert
+        || final_score_ppm.is_some_and(|score| score < MODERATE_OUTCOMES_THRESHOLD_PPM);
+
+    let verdict_code = if is_critical {
+        "critical_outcomes"
+    } else if opacity_alert {
         "opacity_penalized"
     } else if let Some(score) = final_score_ppm {
         if score >= STRONG_OUTCOMES_THRESHOLD_PPM {
@@ -397,6 +462,11 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         not_audited_sources_count,
         opacity_alert,
         verdict_code,
+        binding_axis,
+        s_vital_ppm,
+        s_epi_ppm,
+        s_gov_ppm,
+        critical_vital_alert,
     }
 }
 
@@ -421,7 +491,10 @@ mod tests {
         assert_eq!(m.binding_axis, Some(ReputationAxis::ResolutionConfirmed));
         assert_eq!(m.integrity_verdict, ReputationVerdict::Boundary);
         assert!(m.shadow_masking_risk);
-        assert_eq!(m.degraded_non_binding_axes, alloc::vec![ReputationAxis::ResponseIntegrity]);
+        assert_eq!(
+            m.degraded_non_binding_axes,
+            alloc::vec![ReputationAxis::ResponseIntegrity]
+        );
         assert_eq!(m.spread_ppm, Some(700_000));
 
         let drop = compute_anti_shadow_reputation(ReputationInput {
@@ -444,11 +517,34 @@ mod tests {
     }
 
     #[test]
-    fn official_outcome_never_penalizes_pending_or_unavailable_sources() {
+    fn anti_shadow_treats_zero_responses_as_codd_applicable_unknown() {
+        let m = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 5,
+            eligible_signals: 5,
+            open_signals: 2,
+            confirmed_resolutions: 4,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 0,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(m.response_integrity_ppm, None);
+        assert_eq!(m.response_integrity_codd(), CoddValue::ApplicableUnknown);
+        assert_eq!(m.integrity_verdict, ReputationVerdict::InsufficientData);
+        // Piso de Leontief sobre os eixos presentes: min(800_000, 1_000_000) = 800_000
+        assert_eq!(m.leontief_floor_ppm, Some(800_000));
+        assert_eq!(m.binding_axis, Some(ReputationAxis::ResolutionConfirmed));
+        assert_eq!(m.spread_ppm, Some(200_000));
+        assert_eq!(m.verdict, ReputationVerdict::Interior);
+    }
+
+    #[test]
+    fn official_outcome_never_penalizes_pending_unavailable_zero_or_inapplicable() {
         let clean = compute_official_outcome_index(&OfficialOutcomeInput {
-            ideb_anos_iniciais_x10: Some(65),
-            ideb_anos_finais_x10: Some(55),
-            infant_mortality_x100: Some(1000),
+            ideb_anos_iniciais_x10: Some(80),
+            ideb_anos_finais_x10: Some(76),
+            infant_mortality_x100: Some(800),
             sanitation_pct_x10: Some(850),
             literacy_pct_x10: Some(950),
             loa_execution_ppm: Some(800_000),
@@ -456,11 +552,13 @@ mod tests {
             entity_omissions_verified: 0,
             pending_connectors: 0,
             unavailable_sources: 0,
+            measured_zero_sources: 0,
+            inapplicable_sources: 0,
         });
         let with_gaps = compute_official_outcome_index(&OfficialOutcomeInput {
-            ideb_anos_iniciais_x10: Some(65),
-            ideb_anos_finais_x10: Some(55),
-            infant_mortality_x100: Some(1000),
+            ideb_anos_iniciais_x10: Some(80),
+            ideb_anos_finais_x10: Some(76),
+            infant_mortality_x100: Some(800),
             sanitation_pct_x10: Some(850),
             literacy_pct_x10: Some(950),
             loa_execution_ppm: Some(800_000),
@@ -468,6 +566,8 @@ mod tests {
             entity_omissions_verified: 0,
             pending_connectors: 10,
             unavailable_sources: 5,
+            measured_zero_sources: 3,
+            inapplicable_sources: 4,
         });
 
         assert_eq!(with_gaps.opacity_penalty_ppm, 0);
@@ -476,54 +576,73 @@ mod tests {
         assert_eq!(with_gaps.final_score_ppm, clean.final_score_ppm);
         assert_eq!(with_gaps.verdict_code, clean.verdict_code);
         assert_eq!(with_gaps.verdict_code, "strong_outcomes");
+        assert_eq!(with_gaps.s_vital_ppm, Some(800_000));
+        assert_eq!(with_gaps.s_epi_ppm, Some(760_000));
+        assert_eq!(with_gaps.s_gov_ppm, Some(800_000));
+        assert_eq!(with_gaps.binding_axis, Some("epistemic"));
+        assert!(!with_gaps.critical_vital_alert);
         assert_eq!(with_gaps.audited_metrics_count, 6);
         assert_eq!(with_gaps.not_audited_sources_count, 15);
     }
 
     #[test]
-    fn official_outcome_penalizes_verified_entity_omissions_explicitly() {
-        let base_in = OfficialOutcomeInput {
-            ideb_anos_iniciais_x10: Some(60),
-            ideb_anos_finais_x10: Some(50),
-            infant_mortality_x100: Some(1200),
-            sanitation_pct_x10: Some(800),
-            literacy_pct_x10: Some(900),
+    fn official_outcome_leontief_fold_prevents_compensatory_masking_and_co_diagnoses_opacity() {
+        // Caso 1: IDEB/alfabetização/LOA altos, porém mortalidade infantil crítica -> NÃO compensa e opacidade NÃO sobrescreve!
+        let critical_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(85),
+            ideb_anos_finais_x10: Some(80),
+            infant_mortality_x100: Some(2800), // (4000-2800)/4000 = 300_000 ppm (< 500_000)
+            sanitation_pct_x10: Some(900),
+            literacy_pct_x10: Some(950),
+            loa_execution_ppm: Some(900_000),
+            ingested_sources: 6,
+            entity_omissions_verified: 2, // 240_000 ppm de opacidade
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(critical_with_opacity.s_vital_ppm, Some(300_000));
+        assert_eq!(critical_with_opacity.s_epi_ppm, Some(800_000));
+        assert_eq!(critical_with_opacity.s_gov_ppm, Some(660_000));
+        assert_eq!(critical_with_opacity.final_score_ppm, Some(300_000));
+        assert_eq!(critical_with_opacity.binding_axis, Some("vital"));
+        assert!(critical_with_opacity.critical_vital_alert);
+        assert!(critical_with_opacity.opacity_alert);
+        assert_eq!(critical_with_opacity.verdict_code, "critical_outcomes");
+
+        // Caso 2: Resultados bons, porém 1 omissão verificada rebaixa governança sem ser crítico -> opacity_penalized
+        let healthy_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(80),
+            ideb_anos_finais_x10: Some(78),
+            infant_mortality_x100: Some(800),
+            sanitation_pct_x10: Some(850),
+            literacy_pct_x10: Some(950),
             loa_execution_ppm: Some(800_000),
-            ingested_sources: 5,
-            entity_omissions_verified: 0,
-            pending_connectors: 2,
-            unavailable_sources: 1,
-        };
-        let clean = compute_official_outcome_index(&base_in);
-        let one_omission = compute_official_outcome_index(&OfficialOutcomeInput {
+            ingested_sources: 6,
             entity_omissions_verified: 1,
-            ..base_in
+            ..OfficialOutcomeInput::default()
         });
-        let capped_omissions = compute_official_outcome_index(&OfficialOutcomeInput {
-            entity_omissions_verified: 9,
-            ..base_in
+        assert_eq!(healthy_with_opacity.s_gov_ppm, Some(680_000));
+        assert_eq!(healthy_with_opacity.final_score_ppm, Some(680_000));
+        assert_eq!(healthy_with_opacity.binding_axis, Some("governance"));
+        assert!(!healthy_with_opacity.critical_vital_alert);
+        assert!(healthy_with_opacity.opacity_alert);
+        assert_eq!(healthy_with_opacity.verdict_code, "opacity_penalized");
+
+        // Caso 3: LOA ausente + opacidade > 0 não apaga s_vital_ppm / s_epi_ppm
+        let missing_loa_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(1000), // 750_000
+            sanitation_pct_x10: Some(800),     // 800_000 -> vital = 750_000
+            literacy_pct_x10: Some(900),       // epi = 900_000
+            loa_execution_ppm: None,
+            entity_omissions_verified: 1, // -120_000 -> final = 630_000
+            ..OfficialOutcomeInput::default()
         });
-
-        assert_eq!(one_omission.base_outcome_ppm, clean.base_outcome_ppm);
-        assert_eq!(one_omission.opacity_penalty_ppm, OPACITY_PENALTY_PER_OMISSION_PPM);
-        assert!(one_omission.opacity_alert);
-        assert_eq!(one_omission.verdict_code, "opacity_penalized");
-        assert_eq!(
-            one_omission.final_score_ppm,
-            clean
-                .base_outcome_ppm
-                .map(|b| (b - OPACITY_PENALTY_PER_OMISSION_PPM).max(0))
-        );
-
-        assert_eq!(capped_omissions.opacity_penalty_ppm, MAX_OPACITY_PENALTY_PPM);
-        assert!(capped_omissions.opacity_alert);
-        assert_eq!(capped_omissions.verdict_code, "opacity_penalized");
-        assert_eq!(
-            capped_omissions.final_score_ppm,
-            clean
-                .base_outcome_ppm
-                .map(|b| (b - MAX_OPACITY_PENALTY_PPM).max(0))
-        );
+        assert_eq!(missing_loa_with_opacity.s_vital_ppm, Some(750_000));
+        assert_eq!(missing_loa_with_opacity.s_epi_ppm, Some(900_000));
+        assert_eq!(missing_loa_with_opacity.s_gov_ppm, None);
+        assert_eq!(missing_loa_with_opacity.base_outcome_ppm, Some(750_000));
+        assert_eq!(missing_loa_with_opacity.final_score_ppm, Some(630_000));
+        assert!(missing_loa_with_opacity.opacity_alert);
+        assert_eq!(missing_loa_with_opacity.verdict_code, "opacity_penalized");
     }
 
     #[test]
@@ -539,6 +658,11 @@ mod tests {
         assert_eq!(empty.audited_metrics_count, 0);
         assert_eq!(empty.not_audited_sources_count, 15);
         assert!(!empty.opacity_alert);
+        assert_eq!(empty.binding_axis, None);
+        assert_eq!(empty.s_vital_ppm, None);
+        assert_eq!(empty.s_epi_ppm, None);
+        assert_eq!(empty.s_gov_ppm, None);
+        assert!(!empty.critical_vital_alert);
         assert_eq!(empty.verdict_code, "not_audited");
 
         let missing_with_omission = compute_official_outcome_index(&OfficialOutcomeInput {
@@ -568,7 +692,9 @@ mod tests {
         });
         assert!(low_mort.final_score_ppm > high_mort.final_score_ppm);
         assert_eq!(low_mort.verdict_code, "strong_outcomes");
+        assert!(!low_mort.critical_vital_alert);
         assert_eq!(high_mort.verdict_code, "critical_outcomes");
+        assert!(high_mort.critical_vital_alert);
 
         let moderate = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(60),

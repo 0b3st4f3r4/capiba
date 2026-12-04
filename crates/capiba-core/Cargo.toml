@@ -2,11 +2,12 @@
 name = "capiba-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT OR Apache-2.0"
 description = "Pure-TCB #![no_std] zero-dependency civic anti-fraud core for Capiba."
 
 [lints]
 workspace = true
 
-# ZERO external dependencies by design (Pure-TCB, wasm32-ready, zero supply-chain surface).
+# ZERO third-party dependencies by design (Pure-TCB, wasm32-ready, zero supply-chain surface).
 [dependencies]
+capiba-stoch = { path = "../capiba-stoch" }
