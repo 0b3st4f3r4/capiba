@@ -1,0 +1,172 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use capiba_api::{AppState, create_router};
+use capiba_etl::run_offline_fixture;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn setup_test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "capiba_hero_bank_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[tokio::test]
+async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
+    let tmp = setup_test_dir("curated");
+    let db_path = tmp.join("brasil.db");
+    let static_dir = tmp.join("static");
+    let web_dir = tmp.join("web");
+    let cities_dir = web_dir.join("assets").join("hero").join("cities");
+    fs::create_dir_all(&cities_dir).expect("cities dir");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    fs::write(cities_dir.join("2611606.png"), TINY_PNG).expect("write curated png");
+    let manifest = json!({
+        "version": 1,
+        "cities": {
+            "2611606": {
+                "file": "cities/2611606.png",
+                "credit": "Acervo Editorial Capiba · Recife",
+                "license": "CC BY 4.0",
+                "width": 960,
+                "height": 640
+            }
+        }
+    });
+    fs::write(
+        web_dir.join("assets").join("hero").join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+    )
+    .expect("write manifest");
+
+    let mut state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("hero-test-salt"),
+        "hero-test-seed",
+    )
+    .expect("state");
+    // Isola o teste de chamadas de rede externas
+    state.search.online_server_override = Some(false);
+    let app = create_router(state);
+
+    // 1. Metadados do município curado (Recife - IBGE 2611606)
+    let meta_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/territories/br-pe-recife/hero-image/meta")
+        .body(Body::empty())
+        .expect("req");
+    let meta_resp = app.clone().oneshot(meta_req).await.expect("meta resp");
+    assert_eq!(meta_resp.status(), StatusCode::OK);
+    let meta_bytes = axum::body::to_bytes(meta_resp.into_body(), usize::MAX)
+        .await
+        .expect("meta bytes");
+    let meta: Value = serde_json::from_slice(&meta_bytes).expect("meta json");
+    assert_eq!(meta["available"], true);
+    assert_eq!(meta["source"], "local-curated");
+    assert_eq!(meta["ibge_code"], "2611606");
+    assert_eq!(meta["credit"], "Acervo Editorial Capiba · Recife");
+    assert_eq!(meta["license"], "CC BY 4.0");
+    assert_eq!(meta["image_url"], "/api/territories/br-pe-recife/hero-image");
+
+    // 2. Sub-território (RPA/bairro de Recife) herda automaticamente a foto do município-pai
+    let sub_meta_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/territories/br-pe-recife-rpa4/hero-image/meta")
+        .body(Body::empty())
+        .expect("sub req");
+    let sub_meta_resp = app
+        .clone()
+        .oneshot(sub_meta_req)
+        .await
+        .expect("sub meta resp");
+    assert_eq!(sub_meta_resp.status(), StatusCode::OK);
+    let sub_meta_bytes = axum::body::to_bytes(sub_meta_resp.into_body(), usize::MAX)
+        .await
+        .expect("sub meta bytes");
+    let sub_meta: Value = serde_json::from_slice(&sub_meta_bytes).expect("sub meta json");
+    assert_eq!(sub_meta["available"], true);
+    assert_eq!(sub_meta["source"], "local-curated");
+    assert_eq!(sub_meta["city_name"], "Recife");
+
+    // 3. Binário servido em mesma origem com Content-Type correto
+    let img_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/territories/br-pe-recife/hero-image")
+        .body(Body::empty())
+        .expect("img req");
+    let img_resp = app.clone().oneshot(img_req).await.expect("img resp");
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    assert_eq!(
+        img_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        img_resp
+            .headers()
+            .get("x-capiba-hero-source")
+            .and_then(|v| v.to_str().ok()),
+        Some("local-curated")
+    );
+    let img_bytes = axum::body::to_bytes(img_resp.into_body(), usize::MAX)
+        .await
+        .expect("img bytes");
+    assert_eq!(&img_bytes[..], TINY_PNG);
+
+    // 4. Cidade sem imagem local com fetch remoto desligado -> fallback por bioma limpo (200 meta / 404 img)
+    let miss_meta_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/territories/3550308/hero-image/meta")
+        .body(Body::empty())
+        .expect("sp meta req");
+    let miss_meta_resp = app
+        .clone()
+        .oneshot(miss_meta_req)
+        .await
+        .expect("sp meta resp");
+    assert_eq!(miss_meta_resp.status(), StatusCode::OK);
+    let miss_meta_bytes = axum::body::to_bytes(miss_meta_resp.into_body(), usize::MAX)
+        .await
+        .expect("sp meta bytes");
+    let miss_meta: Value = serde_json::from_slice(&miss_meta_bytes).expect("sp meta json");
+    assert_eq!(miss_meta["available"], false);
+    assert_eq!(miss_meta["source"], "biome-fallback");
+    assert!(miss_meta["image_url"].is_null());
+
+    let miss_img_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/territories/3550308/hero-image")
+        .body(Body::empty())
+        .expect("sp img req");
+    let miss_img_resp = app.clone().oneshot(miss_img_req).await.expect("sp img resp");
+    assert_eq!(miss_img_resp.status(), StatusCode::NOT_FOUND);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

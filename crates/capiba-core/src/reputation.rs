@@ -241,7 +241,15 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         && (!degraded_non_binding.is_empty()
             || (spread_ppm >= SHADOW_SPREAD_THRESHOLD_PPM && rapid_drop));
 
-    let verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum);
+    let raw_verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum);
+    // Decisão Normativa 2-A: quando `responses_total == 0` (`response_integrity_ppm == None`,
+    // `CoddValue::ApplicableUnknown`), o veredito é limitado ao teto `Boundary` ("Em Alerta — A-mark")
+    // até haver resposta oficial auditável (nunca emite `Interior` sobre apenas 2 eixos).
+    let verdict = if int_ppm.is_none() && raw_verdict == ReputationVerdict::Interior {
+        ReputationVerdict::Boundary
+    } else {
+        raw_verdict
+    };
 
     ReputationMetrics {
         total_signals: input.total_signals,
@@ -470,6 +478,171 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
     }
 }
 
+/// Entrada 100% inteira (zero float, Codd 4-estados) para o Selo de Carga Estrutural.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StructuralLoadInput {
+    /// Habitantes por Conselho Tutelar em centésimos (`100_000.0` -> `10_000_000`).
+    pub hab_por_ct_x100: Option<i64>,
+    /// Cobertura da rede de proteção em centésimos de % (`65.0%` -> `6_500`).
+    pub cobertura_pct_x100: Option<i64>,
+    /// População total do território em habitantes inteiros (`> 0`).
+    pub population_total: Option<i64>,
+    /// Contagem de equipamentos públicos conhecidos (`None` se Eixo B não ingerido e contagem 0).
+    pub facilities_count: Option<i64>,
+    /// Valor autorizado na LOA em centavos inteiros (`> 0`).
+    pub loa_authorized_cents: Option<i64>,
+    /// Valor pago na LOA em centavos inteiros.
+    pub loa_paid_cents: Option<i64>,
+}
+
+/// Saída determinística inteira para o Selo de Carga Estrutural (`v_struct` × `v_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructuralLoadMetrics {
+    pub level: &'static str,
+    pub framing: &'static str,
+    pub v_struct_ppm: Option<i64>,
+    pub v_op_ppm: Option<i64>,
+    pub facilities_per_100k_x100: Option<i64>,
+    pub loa_execution_ppm: Option<i64>,
+    pub loa_authorized_per_capita_cents: Option<i64>,
+}
+
+/// Calcula `v_struct` e `v_op` em ponto fixo (`SCALE = 1_000_000`, zero float),
+/// preservando estritamente `None` (Codd `ApplicableUnknown`) quando LOA ou Eixo B
+/// ainda não foram ingeridos.
+#[must_use]
+pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> StructuralLoadMetrics {
+    let loa_execution_ppm = match (input.loa_authorized_cents, input.loa_paid_cents) {
+        (Some(auth), Some(paid)) if auth > 0 => {
+            let num = i128::from(paid.max(0)).saturating_mul(i128::from(SCALE));
+            let exec = i64::try_from(num / i128::from(auth)).unwrap_or(SCALE);
+            Some(exec.clamp(0, SCALE))
+        }
+        _ => None,
+    };
+    let v_op_ppm = loa_execution_ppm.map(|exec| (SCALE - exec).clamp(0, SCALE));
+
+    let loa_authorized_per_capita_cents = match (input.loa_authorized_cents, input.population_total)
+    {
+        (Some(auth), Some(pop)) if auth > 0 && pop > 0 => Some(auth / pop),
+        _ => None,
+    };
+
+    // Ramo piloto (CONANDA / rede de proteção): usa exatamente aritmética inteira
+    if input.hab_por_ct_x100.is_some() || input.cobertura_pct_x100.is_some() {
+        let mut v_struct: i64 = 0;
+        if let Some(h) = input.hab_por_ct_x100
+            && h > 10_000_000
+        {
+            let ratio = (i128::from(h - 10_000_000) * 500_000) / 10_000_000;
+            v_struct = v_struct.max(i64::try_from(ratio).unwrap_or(SCALE));
+        }
+        if let Some(c) = input.cobertura_pct_x100
+            && c < 10_000
+        {
+            let gap = i128::from(10_000 - c) * 100;
+            v_struct = v_struct.max(i64::try_from(gap).unwrap_or(SCALE));
+        }
+        v_struct = v_struct.clamp(0, SCALE);
+        let framing = if v_struct >= 400_000 && v_struct >= v_op_ppm.unwrap_or(0) {
+            "structural_scarcity"
+        } else if v_op_ppm.is_some_and(|vo| vo >= 400_000) {
+            "operational_gap"
+        } else {
+            "balanced"
+        };
+        let level = if input.hab_por_ct_x100.is_some_and(|v| v > 18_000_000)
+            || input.cobertura_pct_x100.is_some_and(|v| v < 4_000)
+        {
+            "severe_underfunding"
+        } else if input.hab_por_ct_x100.is_some_and(|v| v > 12_000_000)
+            || input.cobertura_pct_x100.is_some_and(|v| v < 6_500)
+        {
+            "high_load"
+        } else {
+            "normal"
+        };
+        return StructuralLoadMetrics {
+            level,
+            framing,
+            v_struct_ppm: Some(v_struct),
+            v_op_ppm,
+            facilities_per_100k_x100: None,
+            loa_execution_ppm,
+            loa_authorized_per_capita_cents,
+        };
+    }
+
+    // Ramo nacional: Codd estrito — sem equipamentos conhecidos nem LOA per capita -> v_struct_ppm = None
+    let facilities_per_100k_x100 = match (input.facilities_count, input.population_total) {
+        (Some(fc), Some(pop)) if pop > 0 => {
+            let num = i128::from(fc.max(0)).saturating_mul(10_000_000);
+            Some(i64::try_from(num / i128::from(pop)).unwrap_or(i64::MAX))
+        }
+        _ => None,
+    };
+
+    let mut v_struct_opt: Option<i64> = None;
+    if let Some(rate_x100) = facilities_per_100k_x100 {
+        let scarcity = if rate_x100 < 2_500 {
+            let num = i128::from(2_500 - rate_x100) * i128::from(SCALE);
+            i64::try_from(num / 2_500).unwrap_or(SCALE).clamp(0, SCALE)
+        } else {
+            0
+        };
+        v_struct_opt = Some(scarcity);
+    }
+    if let Some(auth_pc_cents) = loa_authorized_per_capita_cents {
+        let budget_scarcity = if auth_pc_cents < 50_000 {
+            let num = i128::from(50_000 - auth_pc_cents) * i128::from(SCALE);
+            i64::try_from(num / 50_000).unwrap_or(SCALE).clamp(0, SCALE)
+        } else {
+            0
+        };
+        v_struct_opt = Some(v_struct_opt.map_or(budget_scarcity, |prev| prev.max(budget_scarcity)));
+    }
+
+    if v_struct_opt.is_none() && v_op_ppm.is_none() {
+        return StructuralLoadMetrics {
+            level: "unknown",
+            framing: "unknown",
+            v_struct_ppm: None,
+            v_op_ppm: None,
+            facilities_per_100k_x100,
+            loa_execution_ppm,
+            loa_authorized_per_capita_cents,
+        };
+    }
+
+    let framing = if v_struct_opt.is_some_and(|vs| vs >= 400_000 && vs >= v_op_ppm.unwrap_or(0)) {
+        "structural_scarcity"
+    } else if v_op_ppm.is_some_and(|vo| vo >= 400_000) {
+        "operational_gap"
+    } else {
+        "balanced"
+    };
+
+    let level = if v_struct_opt.is_some_and(|v| v >= 700_000) {
+        "severe_underfunding"
+    } else if v_struct_opt.is_some_and(|v| v >= 400_000)
+        || v_op_ppm.is_some_and(|v| v >= 400_000)
+    {
+        "high_load"
+    } else {
+        "normal"
+    };
+
+    StructuralLoadMetrics {
+        level,
+        framing,
+        v_struct_ppm: v_struct_opt,
+        v_op_ppm,
+        facilities_per_100k_x100,
+        loa_execution_ppm,
+        loa_authorized_per_capita_cents,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,11 +705,64 @@ mod tests {
         assert_eq!(m.response_integrity_ppm, None);
         assert_eq!(m.response_integrity_codd(), CoddValue::ApplicableUnknown);
         assert_eq!(m.integrity_verdict, ReputationVerdict::InsufficientData);
-        // Piso de Leontief sobre os eixos presentes: min(800_000, 1_000_000) = 800_000
+        // Piso de Leontief sobre os eixos presentes: min(800_000, 1_000_000) = 800_000,
+        // mas Decisão Normativa 2-A limita teto a Boundary enquanto responses_total == 0 (A-mark).
         assert_eq!(m.leontief_floor_ppm, Some(800_000));
         assert_eq!(m.binding_axis, Some(ReputationAxis::ResolutionConfirmed));
         assert_eq!(m.spread_ppm, Some(200_000));
-        assert_eq!(m.verdict, ReputationVerdict::Interior);
+        assert_eq!(m.verdict, ReputationVerdict::Boundary);
+
+        // Quando há colapso real (< 450_000) com zero respostas, mantém Collapse (não mascara)
+        let collapsed = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 5,
+            eligible_signals: 5,
+            open_signals: 4,
+            confirmed_resolutions: 1,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 3,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(collapsed.verdict, ReputationVerdict::Collapse);
+    }
+
+    #[test]
+    fn structural_load_metrics_respects_codd_and_zero_float() {
+        // Sem Eixo B ingerido e sem LOA -> tudo unknown/None (nunca v_struct=100% nem v_op=0)
+        let missing_all = compute_structural_load_metrics(&StructuralLoadInput {
+            population_total: Some(100_000),
+            facilities_count: None,
+            loa_authorized_cents: None,
+            loa_paid_cents: None,
+            ..StructuralLoadInput::default()
+        });
+        assert_eq!(missing_all.level, "unknown");
+        assert_eq!(missing_all.framing, "unknown");
+        assert_eq!(missing_all.v_struct_ppm, None);
+        assert_eq!(missing_all.v_op_ppm, None);
+
+        // Eixo B ingerido com 0 equipamentos e sem LOA -> v_struct conhecido, v_op continua None
+        let axis_b_zero_only = compute_structural_load_metrics(&StructuralLoadInput {
+            population_total: Some(160_000),
+            facilities_count: Some(0),
+            loa_authorized_cents: None,
+            loa_paid_cents: None,
+            ..StructuralLoadInput::default()
+        });
+        assert_eq!(axis_b_zero_only.level, "severe_underfunding");
+        assert_eq!(axis_b_zero_only.v_struct_ppm, Some(1_000_000));
+        assert_eq!(axis_b_zero_only.v_op_ppm, None);
+
+        // Ramo piloto sem LOA -> v_struct conhecido e v_op = None (nunca Some(0))
+        let pilot_no_loa = compute_structural_load_metrics(&StructuralLoadInput {
+            hab_por_ct_x100: Some(15_000_000),
+            cobertura_pct_x100: Some(8_000),
+            ..StructuralLoadInput::default()
+        });
+        assert_eq!(pilot_no_loa.level, "high_load");
+        assert_eq!(pilot_no_loa.v_struct_ppm, Some(250_000));
+        assert_eq!(pilot_no_loa.v_op_ppm, None);
     }
 
     #[test]

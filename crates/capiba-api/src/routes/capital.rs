@@ -10,7 +10,8 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::sha256::sha256_hex;
 use capiba_store::auth_repo::{
-    check_territory_eligibility, current_epoch_day, verify_territorial_eligibility_pass,
+    check_territory_eligibility, current_epoch_day,
+    verify_territorial_eligibility_pass_against_trusted,
 };
 use capiba_store::capital_repo::{
     ContractAuditOut, EquivocationCertificateOut, LoaExecutionOut, ParliamentaryAmendmentOut,
@@ -19,6 +20,7 @@ use capiba_store::capital_repo::{
     list_equivocation_certificates, list_parliamentary_amendments,
     record_s3star_field_audit_or_quorum,
 };
+use capiba_store::db::Connection;
 use capiba_store::error::StoreError;
 use capiba_store::pqc::consume_capability;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -28,8 +30,11 @@ use crate::dto::{
     LedgerEventApiOut, LoaQuery, QsaAlertsQuery,
 };
 use crate::error::ApiResult;
-use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::security::{
+    authorize_operator_or_citizen, has_operator_headers, header_str, verify_operator_headers,
+};
 use crate::state::{AppState, extract_session_token, require_citizen_sync, run_db, run_dual_db};
+use crate::sync::emit_consumed_capability_outbox_event;
 
 pub async fn capital_contracts_handler(
     State(state): State<AppState>,
@@ -164,15 +169,19 @@ pub async fn create_field_audit_handler(
         .or_else(|| header_str(&headers, "x-capiba-nonce"));
     let kp = Arc::clone(&state.keypair);
     let op_keys = state.operator_public_keys_hex.clone();
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
+    let org_opt = body
+        .community_org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let can_avoid_identity_db = (org_opt.is_none() && body.eligibility_pass.is_some())
+        || (org_opt.is_some() && has_operator_headers(&headers));
 
-    let out = run_dual_db(&state, move |id_conn, pub_conn| {
-        let org_opt = body
-            .community_org_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
+    let execute_audit = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let mut actor_pk = body
             .actor_pubkey_hex
             .as_deref()
@@ -189,7 +198,9 @@ pub async fn create_field_audit_handler(
 
         if org_opt.is_none() {
             if let Some(ref pass) = body.eligibility_pass {
-                if !verify_territorial_eligibility_pass(kp.as_ref(), pass) {
+                let local_pk = kp.public_key_info();
+                if !verify_territorial_eligibility_pass_against_trusted(&local_pk, &trusted_pks, pass)
+                {
                     return Err(StoreError::Auth {
                         status: 401,
                         message: String::from("Passe territorial efêmero inválido."),
@@ -244,10 +255,21 @@ pub async fn create_field_audit_handler(
                         message: String::from("Nonce S3* já utilizado (replay bloqueado)."),
                     });
                 }
+                let _ = emit_consumed_capability_outbox_event(
+                    pub_conn,
+                    &node_id,
+                    &ed_seed,
+                    &cap_id,
+                    &expires_at,
+                )?;
                 if actor_pk.is_none() {
                     actor_pk = Some(ephem);
                 }
             } else {
+                let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                    status: 403,
+                    message: String::from("Sessão cidadã indisponível neste papel de nó."),
+                })?;
                 let citizen = require_citizen_sync(id_conn, token.as_deref())?;
                 let elig = check_territory_eligibility(
                     id_conn,
@@ -271,17 +293,34 @@ pub async fn create_field_audit_handler(
                 org_opt.as_deref().unwrap_or(""),
                 nonce.as_deref().unwrap_or("")
             );
-            authorize_operator_or_citizen(
-                id_conn,
+            if let Some(id_conn) = id_conn_opt {
+                authorize_operator_or_citizen(
+                    id_conn,
+                    pub_conn,
+                    &headers,
+                    &op_keys,
+                    !op_keys.is_empty(),
+                    nonce.as_deref(),
+                    actor_sig.as_deref(),
+                    "s3star-osc",
+                    op_msg.as_bytes(),
+                )?;
+            } else if verify_operator_headers(
                 pub_conn,
                 &headers,
                 &op_keys,
-                !op_keys.is_empty(),
                 nonce.as_deref(),
                 actor_sig.as_deref(),
                 "s3star-osc",
                 op_msg.as_bytes(),
-            )?;
+            )?
+            .is_none()
+            {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+                });
+            }
         }
 
         record_s3star_field_audit_or_quorum(
@@ -299,8 +338,16 @@ pub async fn create_field_audit_handler(
                 evidence_hash: body.evidence_hash,
             },
         )
-    })
-    .await?;
+    };
+
+    let out = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| execute_audit(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            execute_audit(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
 
     if out.sealed {
         let entry = out.ledger_entry.ok_or_else(|| {

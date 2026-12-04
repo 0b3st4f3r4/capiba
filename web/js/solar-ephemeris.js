@@ -1,0 +1,528 @@
+/* Capiba PWA — Motor Astronômico Solar (NOAA / Meeus) + Fusos Oficiais do Brasil + Arco Solar SVG
+ * Zero dependências externas, funcionamento 100% offline/DTN e paridade matemática com o backend Rust.
+ */
+
+const AM_UTC_MINUS_5_IBGE = new Set([
+  "1300201", // Atalaia do Norte
+  "1300607", // Benjamin Constant
+  "1300706", // Boca do Acre
+  "1301407", // Eirunepé
+  "1301506", // Envira
+  "1301654", // Guajará
+  "1301803", // Ipixuna
+  "1301951", // Itamarati
+  "1302306", // Jutaí
+  "1302405", // Lábrea
+  "1303502", // Pauini
+  "1303908", // São Paulo de Olivença
+  "1304062"  // Tabatinga
+]);
+
+export const UF_FALLBACK_COORDS = {
+  AC: [-9.97499, -67.8243],
+  AL: [-9.66599, -35.735],
+  AM: [-3.11903, -60.0217],
+  AP: [0.03493, -51.0694],
+  BA: [-12.9714, -38.5014],
+  CE: [-3.71722, -38.5433],
+  DF: [-15.7939, -47.8828],
+  ES: [-20.3155, -40.3128],
+  GO: [-16.6869, -49.2648],
+  MA: [-2.53073, -44.3068],
+  MG: [-19.9167, -43.9345],
+  MS: [-20.4697, -54.6201],
+  MT: [-15.601, -56.0974],
+  PA: [-1.45583, -48.5044],
+  PB: [-7.11532, -34.861],
+  PE: [-8.04756, -34.877],
+  PI: [-5.08921, -42.8016],
+  PR: [-25.4284, -49.2733],
+  RJ: [-22.9068, -43.1729],
+  RN: [-5.79448, -35.211],
+  RO: [-8.76116, -63.9004],
+  RR: [2.82351, -60.6758],
+  RS: [-30.0346, -51.2177],
+  SC: [-27.5954, -48.548],
+  SE: [-10.9472, -37.0731],
+  SP: [-23.5505, -46.6333],
+  TO: [-10.2491, -48.3243]
+};
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+function remEuclid(a, m) {
+  return ((a % m) + m) % m;
+}
+
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function round4(v) {
+  return Math.round(v * 10000) / 10000;
+}
+
+function pad2(n) {
+  return String(Math.floor(Math.abs(n))).padStart(2, "0");
+}
+
+export function formatMinutesHHMM(minutes) {
+  const total = Math.round(remEuclid(minutes, 1440)) % 1440;
+  return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+}
+
+export function formatLocalTimeFromOffset(utcOffsetMinutes, nowDate = new Date()) {
+  const localMs = nowDate.getTime() + utcOffsetMinutes * 60_000;
+  const d = new Date(localMs);
+  return {
+    time: `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`,
+    date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`,
+    minutesOfDay: d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60
+  };
+}
+
+/**
+ * Resolve o fuso horário oficial brasileiro (Lei 12.876/2013 e Decreto 9.772/2019).
+ */
+export function resolveBrazilTimezone(uf, ibgeCode = "", lon = -45, nowDate = new Date()) {
+  const ufUp = String(uf || "").trim().toUpperCase();
+  const ibge = String(ibgeCode || "").trim();
+
+  let iana = "America/Sao_Paulo";
+  let offsetMin = -180;
+  let officialName = "Horário Oficial de Brasília (BRT)";
+
+  if (ibge === "2605459" || (lon > -33.2 && lon < -28.0)) {
+    iana = "America/Noronha";
+    offsetMin = -120;
+    officialName = "Horário de Fernando de Noronha (FNT)";
+  } else if (
+    ufUp === "AC" ||
+    (ufUp === "AM" && (AM_UTC_MINUS_5_IBGE.has(ibge) || (!ibge && lon < -67.5)))
+  ) {
+    iana = ufUp === "AC" ? "America/Rio_Branco" : "America/Eirunepe";
+    offsetMin = -300;
+    officialName = "Horário do Acre (ACT)";
+  } else if (["AM", "RR", "RO", "MT", "MS"].includes(ufUp)) {
+    const map = {
+      AM: "America/Manaus",
+      RR: "America/Boa_Vista",
+      RO: "America/Porto_Velho",
+      MT: "America/Cuiaba",
+      MS: "America/Campo_Grande"
+    };
+    iana = map[ufUp] || "America/Manaus";
+    offsetMin = -240;
+    officialName = "Horário do Amazonas / Mato Grosso (AMT)";
+  } else {
+    const map = {
+      PE: "America/Recife",
+      CE: "America/Fortaleza",
+      RN: "America/Fortaleza",
+      PB: "America/Fortaleza",
+      PI: "America/Fortaleza",
+      MA: "America/Fortaleza",
+      BA: "America/Bahia",
+      AL: "America/Maceio",
+      SE: "America/Maceio",
+      PA: "America/Belem",
+      AP: "America/Belem",
+      TO: "America/Araguaina"
+    };
+    iana = map[ufUp] || "America/Sao_Paulo";
+  }
+
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absH = Math.abs(Math.trunc(offsetMin / 60));
+  const localNow = formatLocalTimeFromOffset(offsetMin, nowDate);
+
+  return {
+    iana_id: iana,
+    utc_offset_minutes: offsetMin,
+    utc_offset_label: `UTC${sign}${pad2(absH)}:00`,
+    official_name: officialName,
+    observes_dst: false,
+    local_time_now: localNow.time,
+    local_date_now: localNow.date
+  };
+}
+
+function julianDayUtc(year, month, day, fracDay) {
+  let y = year;
+  let m = month;
+  if (m <= 2) {
+    y -= 1;
+    m += 12;
+  }
+  const a = Math.floor(y / 100);
+  const b = 2 - a + Math.floor(a / 4);
+  return (
+    Math.floor(365.25 * (y + 4716)) +
+    Math.floor(30.6001 * (m + 1)) +
+    day +
+    b -
+    1524.5 +
+    fracDay
+  );
+}
+
+function solarOrbitalVars(jd) {
+  const t = (jd - 2451545.0) / 36525.0;
+  const l0Deg = remEuclid(280.46646 + t * (36000.76983 + 0.0003032 * t), 360.0);
+  const mDeg = 357.52911 + t * (35999.05029 - 0.0001537 * t);
+  const mRad = mDeg * DEG2RAD;
+  const l0Rad = l0Deg * DEG2RAD;
+
+  const e = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+  const cDeg =
+    Math.sin(mRad) * (1.914602 - t * (0.004817 + 0.000014 * t)) +
+    Math.sin(2 * mRad) * (0.019993 - 0.000101 * t) +
+    Math.sin(3 * mRad) * 0.000289;
+
+  const trueLonDeg = l0Deg + cDeg;
+  const trueAnomRad = (mDeg + cDeg) * DEG2RAD;
+  const distanceAu = (1.000001018 * (1 - e * e)) / (1 + e * Math.cos(trueAnomRad));
+
+  const omegaRad = (125.04 - 1934.136 * t) * DEG2RAD;
+  const appLonRad = (trueLonDeg - 0.00569 - 0.00478 * Math.sin(omegaRad)) * DEG2RAD;
+
+  const eps0Deg =
+    23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0;
+  const epsRad = (eps0Deg + 0.00256 * Math.cos(omegaRad)) * DEG2RAD;
+
+  const declRad = Math.asin(clamp(Math.sin(epsRad) * Math.sin(appLonRad), -1, 1));
+  const declDeg = declRad * RAD2DEG;
+
+  const yVar = Math.tan(epsRad / 2) ** 2;
+  const eotRad =
+    yVar * Math.sin(2 * l0Rad) -
+    2 * e * Math.sin(mRad) +
+    4 * e * yVar * Math.sin(mRad) * Math.cos(2 * l0Rad) -
+    0.5 * yVar * yVar * Math.sin(4 * l0Rad) -
+    1.25 * e * e * Math.sin(2 * mRad);
+  const eotMin = 4.0 * (eotRad * RAD2DEG);
+
+  return { declRad, declDeg, eotMin, distanceAu };
+}
+
+function hourAngleForZenithDeg(latRad, declRad, zenithDeg) {
+  const cosHa =
+    Math.cos(zenithDeg * DEG2RAD) / (Math.cos(latRad) * Math.cos(declRad)) -
+    Math.tan(latRad) * Math.tan(declRad);
+  return Math.acos(clamp(cosHa, -1, 1)) * RAD2DEG;
+}
+
+function parseYmd(dateStr, tzOffsetMin, nowDate) {
+  if (typeof dateStr === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
+    const [y, m, d] = dateStr.trim().split("-").map(Number);
+    if (y >= 1900 && y <= 2150 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const check = new Date(Date.UTC(y, m - 1, d));
+      if (
+        check.getUTCFullYear() === y &&
+        check.getUTCMonth() === m - 1 &&
+        check.getUTCDate() === d
+      ) {
+        return { year: y, month: m, day: d };
+      }
+    }
+  }
+  const local = formatLocalTimeFromOffset(tzOffsetMin, nowDate).date;
+  const [y, m, d] = local.split("-").map(Number);
+  return { year: y, month: m, day: d };
+}
+
+/**
+ * Classifica o bioma predominante do município combinando UF e coordenadas reais
+ * (paridade 1-a-1 com `classify_brazil_biome` no backend Rust).
+ */
+export function classifyBrazilBiome(uf, lat = null, lon = null) {
+  const code = String(uf || "").trim().toUpperCase();
+  const fallback = UF_FALLBACK_COORDS[code] || [-14.235, -51.9253];
+  const la = Number.isFinite(Number(lat)) && lat !== null ? Number(lat) : fallback[0];
+  const lo = Number.isFinite(Number(lon)) && lon !== null ? Number(lon) : fallback[1];
+
+  switch (code) {
+    case "AC":
+    case "AM":
+    case "AP":
+    case "PA":
+    case "RO":
+    case "RR":
+      return "amazonia";
+    case "TO":
+      return la > -7.2 && lo < -48.5 ? "amazonia" : "cerrado";
+    case "MA":
+      return lo < -45.2 && la > -5.5 ? "amazonia" : "cerrado";
+    case "MT":
+      if (la > -13.0) return "amazonia";
+      if (la < -16.0 && lo < -56.2) return "pantanal";
+      return "cerrado";
+    case "MS":
+      return lo < -55.8 && la > -22.2 ? "pantanal" : "cerrado";
+    case "DF":
+    case "GO":
+      return "cerrado";
+    case "PI":
+      return lo < -43.5 && la < -7.5 ? "cerrado" : "caatinga";
+    case "CE":
+      return "caatinga";
+    case "RN":
+      return lo > -35.6 && la < -5.3 ? "mata-atlantica" : "caatinga";
+    case "PB":
+      return lo > -35.45 ? "mata-atlantica" : "caatinga";
+    case "PE":
+      return lo > -35.65 ? "mata-atlantica" : "caatinga";
+    case "AL":
+      return lo > -36.45 ? "mata-atlantica" : "caatinga";
+    case "SE":
+      return lo > -37.55 ? "mata-atlantica" : "caatinga";
+    case "BA":
+      if (lo > -39.8 && la < -12.0) return "mata-atlantica";
+      if (lo < -44.0) return "cerrado";
+      return "caatinga";
+    case "MG":
+      if (lo > -44.0 && la < -17.5) return "mata-atlantica";
+      if (la > -16.5 && lo > -44.5) return "caatinga";
+      return "cerrado";
+    case "ES":
+    case "RJ":
+    case "SP":
+    case "PR":
+    case "SC":
+      return "mata-atlantica";
+    case "RS":
+      return la > -29.2 && lo > -53.0 ? "mata-atlantica" : "pampa";
+    default:
+      return "mata-atlantica";
+  }
+}
+
+function dayOfYear(year, month, day) {
+  const start = Date.UTC(year, 0, 1);
+  const cur = Date.UTC(year, month - 1, day);
+  return Math.floor((cur - start) / 86_400_000) + 1;
+}
+
+/**
+ * Calcula efemérides solares exatas (NOAA / Meeus) para qualquer coordenada e dia.
+ */
+export function computeSolarEphemeris(
+  latDeg,
+  lonDeg,
+  tzOffsetMin,
+  dateStr = null,
+  nowDate = new Date()
+) {
+  const { year, month, day } = parseYmd(dateStr, tzOffsetMin, nowDate);
+  const fracNoonUtc = (12.0 - tzOffsetMin / 60.0) / 24.0;
+  const jdNoon = julianDayUtc(year, month, day, fracNoonUtc);
+  const orb = solarOrbitalVars(jdNoon);
+  const latRad = latDeg * DEG2RAD;
+
+  const haSun = hourAngleForZenithDeg(latRad, orb.declRad, 90.833);
+  const haCivil = hourAngleForZenithDeg(latRad, orb.declRad, 96.0);
+  const haGolden = hourAngleForZenithDeg(latRad, orb.declRad, 84.0);
+
+  const solarNoonMin = 720.0 - 4.0 * lonDeg - orb.eotMin + tzOffsetMin;
+  const sunriseMin = solarNoonMin - haSun * 4.0;
+  const sunsetMin = solarNoonMin + haSun * 4.0;
+  const civilDawnMin = solarNoonMin - haCivil * 4.0;
+  const civilDuskMin = solarNoonMin + haCivil * 4.0;
+  const goldenMorningEndMin = solarNoonMin - haGolden * 4.0;
+  const goldenEveningStartMin = solarNoonMin + haGolden * 4.0;
+
+  const dayLengthMinutes = Math.round(clamp(haSun * 8.0, 0, 1440));
+  const dayLengthLabel = `${Math.floor(dayLengthMinutes / 60)}h ${pad2(dayLengthMinutes % 60)}min`;
+  const solarNoonAltitudeDeg = clamp(90.0 - Math.abs(latDeg - orb.declDeg), 0, 90);
+
+  const nowFrac =
+    (nowDate.getUTCHours() + nowDate.getUTCMinutes() / 60 + nowDate.getUTCSeconds() / 3600) / 24;
+  const jdNow = julianDayUtc(
+    nowDate.getUTCFullYear(),
+    nowDate.getUTCMonth() + 1,
+    nowDate.getUTCDate(),
+    nowFrac
+  );
+  const orbNow = solarOrbitalVars(jdNow);
+  const localNowMin = formatLocalTimeFromOffset(tzOffsetMin, nowDate).minutesOfDay;
+  const tst = remEuclid(localNowMin + orbNow.eotMin + 4.0 * lonDeg - tzOffsetMin, 1440.0);
+  const haNowDeg = tst / 4.0 < 0 ? tst / 4.0 + 180.0 : tst / 4.0 - 180.0;
+  const haNowRad = haNowDeg * DEG2RAD;
+  const cosZ = clamp(
+    Math.sin(latRad) * Math.sin(orbNow.declRad) +
+      Math.cos(latRad) * Math.cos(orbNow.declRad) * Math.cos(haNowRad),
+    -1,
+    1
+  );
+  const zenithRad = Math.acos(cosZ);
+  const rawElev = 90.0 - zenithRad * RAD2DEG;
+  let refraction = 0;
+  if (rawElev <= 85 && rawElev > 5) {
+    const te = Math.tan(rawElev * DEG2RAD);
+    refraction = (58.1 / te - 0.07 / te ** 3 + 0.000086 / te ** 5) / 3600.0;
+  } else if (rawElev <= 5 && rawElev > -0.575) {
+    refraction =
+      (1735.0 +
+        rawElev * (-518.2 + rawElev * (103.4 + rawElev * (-12.79 + rawElev * 0.711)))) /
+      3600.0;
+  } else if (rawElev <= -0.575) {
+    refraction = -20.774 / Math.tan(rawElev * DEG2RAD) / 3600.0;
+  }
+  const currentElevationDeg = rawElev + refraction;
+
+  const denom = Math.cos(latRad) * Math.sin(zenithRad);
+  let currentAzimuthDeg = 180.0;
+  if (Math.abs(denom) >= 1e-6) {
+    const cosAz = clamp((Math.sin(latRad) * cosZ - Math.sin(orbNow.declRad)) / denom, -1, 1);
+    const azBase = Math.acos(cosAz) * RAD2DEG;
+    currentAzimuthDeg =
+      haNowDeg > 0 ? remEuclid(azBase + 180.0, 360.0) : remEuclid(540.0 - azBase, 360.0);
+  }
+
+  let solarPhase = "night";
+  let solarPhaseLabel = "Noite";
+  if (localNowMin < civilDawnMin || localNowMin >= civilDuskMin) {
+    solarPhase = "night";
+    solarPhaseLabel = "Noite";
+  } else if (localNowMin < sunriseMin + 30) {
+    solarPhase = "dawn";
+    solarPhaseLabel = "Aurora / Nascer do Sol";
+  } else if (localNowMin < solarNoonMin - 75) {
+    solarPhase = "morning";
+    solarPhaseLabel = "Manhã";
+  } else if (localNowMin <= solarNoonMin + 75) {
+    solarPhase = "noon";
+    solarPhaseLabel = "Zênite Solar";
+  } else if (localNowMin < sunsetMin - 35) {
+    solarPhase = "afternoon";
+    solarPhaseLabel = "Tarde";
+  } else {
+    solarPhase = "dusk";
+    solarPhaseLabel = "Crepúsculo / Pôr do Sol";
+  }
+
+  const dayProgressPct =
+    localNowMin >= sunriseMin && localNowMin <= sunsetMin && sunsetMin > sunriseMin
+      ? round2(clamp(((localNowMin - sunriseMin) / (sunsetMin - sunriseMin)) * 100, 0, 100))
+      : null;
+
+  const doy = dayOfYear(year, month, day);
+  const hemisphere =
+    Math.abs(latDeg) < 0.5
+      ? "Linha do Equador"
+      : latDeg < 0
+      ? "Hemisfério Sul"
+      : "Hemisfério Norte";
+
+  let seasonLabel = "Regime Equatorial (fotoperíodo quase constante ~12h)";
+  if (Math.abs(latDeg) >= 5.0) {
+    if (latDeg < 0) {
+      if (doy >= 80 && doy <= 171) seasonLabel = "Outono Austral";
+      else if (doy >= 172 && doy <= 265) seasonLabel = "Inverno Austral";
+      else if (doy >= 266 && doy <= 354) seasonLabel = "Primavera Austral";
+      else seasonLabel = "Verão Austral";
+    } else {
+      if (doy >= 80 && doy <= 171) seasonLabel = "Primavera Boreal";
+      else if (doy >= 172 && doy <= 265) seasonLabel = "Verão Boreal";
+      else if (doy >= 266 && doy <= 354) seasonLabel = "Outono Boreal";
+      else seasonLabel = "Inverno Boreal";
+    }
+  }
+
+  const formattedDate = `${year}-${pad2(month)}-${pad2(day)}`;
+  const declSign = orb.declDeg >= 0 ? "+" : "";
+  const solsticeEquinoxNote = `A ${Math.abs(latDeg).toFixed(2)}° de latitude (${hemisphere}), a inclinação axial da Terra (23,44°) produz declinação solar de ${declSign}${orb.declDeg.toFixed(2)}° nesta data e altura máxima do Sol de ${solarNoonAltitudeDeg.toFixed(1)}° ao meio-dia solar (${formatMinutesHHMM(solarNoonMin)}).`;
+
+  return {
+    date: formattedDate,
+    day_of_year: doy,
+    latitude: round4(latDeg),
+    longitude: round4(lonDeg),
+    hemisphere,
+    sunrise_local: formatMinutesHHMM(sunriseMin),
+    solar_noon_local: formatMinutesHHMM(solarNoonMin),
+    sunset_local: formatMinutesHHMM(sunsetMin),
+    civil_dawn_local: formatMinutesHHMM(civilDawnMin),
+    civil_dusk_local: formatMinutesHHMM(civilDuskMin),
+    golden_hour_morning_end: formatMinutesHHMM(goldenMorningEndMin),
+    golden_hour_evening_start: formatMinutesHHMM(goldenEveningStartMin),
+    sunrise_minutes: round2(sunriseMin),
+    solar_noon_minutes: round2(solarNoonMin),
+    sunset_minutes: round2(sunsetMin),
+    day_length_minutes: dayLengthMinutes,
+    day_length_label: dayLengthLabel,
+    solar_declination_deg: round2(orb.declDeg),
+    equation_of_time_min: round2(orb.eotMin),
+    solar_noon_altitude_deg: round2(solarNoonAltitudeDeg),
+    current_elevation_deg: round2(currentElevationDeg),
+    current_azimuth_deg: round2(currentAzimuthDeg),
+    solar_phase: solarPhase,
+    solar_phase_label: solarPhaseLabel,
+    day_progress_pct: dayProgressPct,
+    season_label: seasonLabel,
+    earth_sun_distance_au: round4(orb.distanceAu),
+    solstice_equinox_note: solsticeEquinoxNote
+  };
+}
+
+function escapeXml(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Renderiza o diagrama SVG editorial limpo do arco solar diário (nascer → zênite → pôr do sol).
+ */
+export function renderSolarArcSvg(solar) {
+  if (!solar) return "";
+  const w = 440;
+  const h = 152;
+  const horizonY = 114;
+  const startX = 48;
+  const endX = 392;
+  const midX = (startX + endX) / 2;
+  const maxAltRatio = clamp((solar.solar_noon_altitude_deg || 60) / 90, 0.35, 1);
+  const peakY = Math.round(horizonY - 82 * maxAltRatio);
+  const ctrlY = Math.round(horizonY - 164 * maxAltRatio);
+
+  // Ponto sobre a curva Bézier quadrática P(t) para o progresso solar do dia
+  const hasDaySun = solar.day_progress_pct !== null && solar.day_progress_pct !== undefined;
+  const t = hasDaySun ? clamp(solar.day_progress_pct / 100, 0, 1) : 0.5;
+  const invT = 1 - t;
+  const sunX = round2(invT * invT * startX + 2 * invT * t * midX + t * t * endX);
+  const sunY = round2(invT * invT * horizonY + 2 * invT * t * ctrlY + t * t * horizonY);
+
+  const sunriseLbl = escapeXml(solar.sunrise_local || "--:--");
+  const noonLbl = escapeXml(solar.solar_noon_local || "--:--");
+  const sunsetLbl = escapeXml(solar.sunset_local || "--:--");
+  const noonAltLbl = escapeXml(Number(solar.solar_noon_altitude_deg || 0).toFixed(0));
+
+  const orbMarkup = hasDaySun
+    ? `<circle class="solar-arc-sun-halo" cx="${sunX}" cy="${sunY}" r="14"/>
+       <circle class="solar-arc-sun" cx="${sunX}" cy="${sunY}" r="7.5"/>`
+    : `<circle class="solar-arc-moon" cx="${midX}" cy="${Math.min(horizonY + 18, h - 14)}" r="6.5"/>`;
+
+  return `
+    <svg class="solar-arc-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Arco solar diário: nascer às ${sunriseLbl}, zênite às ${noonLbl} e pôr do sol às ${sunsetLbl}">
+      <line class="solar-arc-horizon" x1="20" y1="${horizonY}" x2="${w - 20}" y2="${horizonY}" />
+      <line class="solar-arc-meridian" x1="${midX}" y1="${peakY - 6}" x2="${midX}" y2="${horizonY}" />
+      <path class="solar-arc-fill" d="M ${startX} ${horizonY} Q ${midX} ${ctrlY} ${endX} ${horizonY} Z" />
+      <path class="solar-arc-track" d="M ${startX} ${horizonY} Q ${midX} ${ctrlY} ${endX} ${horizonY}" />
+      <circle class="solar-arc-anchor" cx="${startX}" cy="${horizonY}" r="4" />
+      <circle class="solar-arc-anchor" cx="${endX}" cy="${horizonY}" r="4" />
+      ${orbMarkup}
+      <text class="solar-arc-label" x="${startX}" y="${horizonY + 20}" text-anchor="middle">Nascer ${sunriseLbl}</text>
+      <text class="solar-arc-label solar-arc-label--peak" x="${midX}" y="${Math.max(peakY - 12, 16)}" text-anchor="middle">Zênite ${noonLbl} · ${noonAltLbl}°</text>
+      <text class="solar-arc-label" x="${endX}" y="${horizonY + 20}" text-anchor="middle">Pôr ${sunsetLbl}</text>
+    </svg>
+  `;
+}

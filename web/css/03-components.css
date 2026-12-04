@@ -4,12 +4,60 @@
    CARDS, ACORDEÕES & BLOCOS
    ============================================================================ */
 .card {
+  container-type: inline-size;
+  min-width: 0;
+  width: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: clamp(0.95rem, 2.2vw, 1.35rem);
   box-shadow: var(--shadow);
   transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+@container (max-width: 460px) {
+  .dual-index-grid,
+  .metrics-grid,
+  .form-grid.two-col {
+    grid-template-columns: 1fr;
+  }
+
+  .field-span-2 {
+    grid-column: auto;
+  }
+}
+
+@container (min-width: 820px) {
+  .metrics-grid {
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 0.85rem;
+  }
+
+  .dual-index-grid {
+    gap: 1rem;
+  }
+}
+
+@container (min-width: 1120px) {
+  .item-list:not(.reputation-scroll-list) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+    align-items: start;
+  }
+
+  .item-list:not(.reputation-scroll-list) > .empty-state {
+    grid-column: 1 / -1;
+  }
+
+  .item-list:not(.reputation-scroll-list) > .item-row {
+    margin-top: 0;
+  }
+
+  .metrics-grid {
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 1rem;
+  }
 }
 
 .card + .card {
@@ -26,6 +74,7 @@
 
 .card-subtitle {
   margin: 0 0 0.9rem;
+  max-width: var(--prose-max-w);
   font-size: var(--text-sm);
   color: var(--ink-muted);
 }
@@ -61,6 +110,7 @@
 
 .eca-banner p {
   margin: 0 0 0.65rem;
+  max-width: var(--prose-max-w);
   font-size: var(--text-sm);
   color: var(--ink);
 }
@@ -165,7 +215,7 @@
   padding: 0.38rem 0.78rem;
 }
 
-@media (pointer: coarse) {
+@media (max-width: 767px), (pointer: coarse) {
   .btn-sm {
     min-height: var(--touch-min);
   }
@@ -405,7 +455,7 @@ textarea {
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
-@media (pointer: coarse) {
+@media (max-width: 767px), (pointer: coarse) {
   .chip {
     min-height: var(--touch-min);
   }
@@ -582,6 +632,33 @@ dialog.modal-dialog-native.local-install-dialog {
 dialog.modal-dialog-native.omnibox-dialog {
   width: min(calc(100vw - 1.5rem), 740px);
   max-width: min(calc(100vw - 1.5rem), 740px);
+}
+
+@media (min-width: 1440px) {
+  dialog.modal-dialog-native,
+  dialog.modal-dialog-native.local-install-dialog,
+  dialog.modal-dialog-native.omnibox-dialog {
+    width: min(calc(100vw - 3rem), 920px);
+    max-width: min(calc(100vw - 3rem), 920px);
+  }
+}
+
+@media (min-width: 2560px) {
+  dialog.modal-dialog-native,
+  dialog.modal-dialog-native.local-install-dialog,
+  dialog.modal-dialog-native.omnibox-dialog {
+    width: min(calc(100vw - 4rem), 1180px);
+    max-width: min(calc(100vw - 4rem), 1180px);
+  }
+}
+
+@media (min-width: 5120px) {
+  dialog.modal-dialog-native,
+  dialog.modal-dialog-native.local-install-dialog,
+  dialog.modal-dialog-native.omnibox-dialog {
+    width: min(calc(100vw - 6rem), 1600px);
+    max-width: min(calc(100vw - 6rem), 1600px);
+  }
 }
 
 .modal-dialog-scroll {
@@ -973,6 +1050,10 @@ dialog.modal-dialog-native.omnibox-dialog {
 .action-panel h4 {
   margin: 0 0 0.45rem;
   font-size: var(--text-sm);
+}
+
+.action-panel p {
+  max-width: var(--prose-max-w);
 }
 
 .stage-card {

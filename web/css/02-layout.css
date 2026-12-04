@@ -38,10 +38,10 @@
 }
 
 .app-topbar-inner {
-  max-width: 1280px;
+  max-width: var(--shell-max-w);
   margin: 0 auto;
   min-height: 56px;
-  padding: 0.35rem clamp(0.65rem, 2vw, 1.25rem);
+  padding: 0.35rem var(--shell-pad-x);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -69,7 +69,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.42rem;
-  min-height: 40px;
+  min-height: 44px;
   max-width: min(46vw, 240px);
   padding: 0.3rem 0.65rem;
   border-radius: 999px;
@@ -311,6 +311,27 @@
   width: min(calc(100vw - 1rem), 380px);
 }
 
+@media (min-width: 768px) {
+  .service-dock-menu,
+  .algedonic-dock-menu,
+  .a11y-dock-menu {
+    position: absolute;
+    top: calc(100% + 10px);
+    max-height: calc(100dvh - 88px);
+  }
+
+  .service-dock-menu {
+    left: 0;
+    right: auto;
+  }
+
+  .algedonic-dock-menu,
+  .a11y-dock-menu {
+    right: 0;
+    left: auto;
+  }
+}
+
 .service-dock-menu::before,
 .algedonic-dock-menu::before,
 .a11y-dock-menu::before {
@@ -474,7 +495,7 @@
   align-items: center;
   justify-content: center;
   gap: 0.42rem;
-  min-height: 40px;
+  min-height: 44px;
   padding: 0.42rem 0.65rem;
   border-radius: 999px;
   border: 1px solid var(--border-control);
@@ -516,7 +537,7 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0.2rem;
-  max-width: 1280px;
+  max-width: var(--shell-max-w);
   margin: 0 auto;
 }
 
@@ -677,9 +698,9 @@
    MAIN CONTAINER, BANNERS & GRIDS RESPONSIVOS
    ============================================================================ */
 .app-main {
-  max-width: 1280px;
+  max-width: var(--shell-max-w);
   margin: 0 auto;
-  padding: var(--space-4) clamp(0.75rem, 2.2vw, 1.35rem) var(--space-6);
+  padding: var(--space-4) var(--shell-pad-x) var(--space-6);
 }
 
 .tab-panel,
@@ -727,6 +748,7 @@
 /* Mobile Back Button para Master-Detail (<1024px) */
 .mobile-back-btn {
   display: inline-flex;
+  min-height: var(--touch-min);
   margin-bottom: 0.65rem;
 }
 
@@ -771,11 +793,121 @@
   }
 }
 
+.federation-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.federation-grid > * {
+  min-width: 0;
+}
+
+.federation-grid > .card {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+@media (min-width: 1280px) {
+  .topbar-city-btn {
+    max-width: min(36vw, 340px);
+  }
+
+  .federation-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-5);
+  }
+}
+
+@media (min-width: 1440px) {
+  .split-grid {
+    grid-template-columns: minmax(460px, 38%) 1fr;
+    gap: clamp(1.25rem, 1.8vw, 2rem);
+  }
+
+  .split-grid.curadoria-grid {
+    grid-template-columns: minmax(400px, 480px) 1fr;
+  }
+
+  #rep-subpanel-brasil .split-grid {
+    grid-template-columns: minmax(520px, 44%) 1fr;
+  }
+}
+
+@media (min-width: 1920px) {
+  .split-grid {
+    grid-template-columns: minmax(560px, 40%) 1fr;
+    gap: 2rem;
+  }
+
+  .split-grid.curadoria-grid {
+    grid-template-columns: minmax(460px, 560px) 1fr;
+  }
+
+  #rep-subpanel-brasil .split-grid {
+    grid-template-columns: minmax(620px, 44%) 1fr;
+  }
+}
+
+@media (min-width: 2560px) {
+  .app-topbar-inner {
+    min-height: calc(56px * var(--ui-scale));
+  }
+
+  .topbar-city-btn {
+    max-width: min(30vw, 460px);
+  }
+
+  .federation-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .split-grid {
+    grid-template-columns: minmax(680px, 40%) 1fr;
+    gap: 2.25rem;
+  }
+
+  .split-grid.curadoria-grid {
+    grid-template-columns: minmax(560px, 680px) 1fr;
+  }
+}
+
+@media (min-width: 3840px) {
+  .split-grid {
+    grid-template-columns: minmax(900px, 42%) 1fr;
+    gap: 2.75rem;
+  }
+
+  .split-grid.curadoria-grid {
+    grid-template-columns: minmax(760px, 920px) 1fr;
+  }
+
+  #rep-subpanel-brasil .split-grid {
+    grid-template-columns: minmax(960px, 44%) 1fr;
+  }
+}
+
+@media (min-width: 5120px) {
+  .split-grid {
+    grid-template-columns: minmax(1320px, 42%) 1fr;
+    gap: 3.5rem;
+  }
+
+  .split-grid.curadoria-grid {
+    grid-template-columns: minmax(1080px, 1320px) 1fr;
+  }
+
+  #rep-subpanel-brasil .split-grid {
+    grid-template-columns: minmax(1400px, 44%) 1fr;
+  }
+}
+
 /* Rodapé com folga extra para Bottom Nav em <768px */
 .app-footer {
-  max-width: 1280px;
+  max-width: var(--shell-max-w);
   margin: var(--space-5) auto 0;
-  padding: 0 clamp(0.75rem, 2.2vw, 1.35rem) calc(5.2rem + env(safe-area-inset-bottom, 0px));
+  padding: 0 var(--shell-pad-x) calc(5.2rem + env(safe-area-inset-bottom, 0px));
   font-size: var(--text-xs);
   color: var(--ink-muted);
   display: flex;

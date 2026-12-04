@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Ambiente alvo (todos iniciam desligados por padrão)"
+        description: "Ambiente/perfil alvo (todos iniciam desligados por padrão)"
         type: choice
         required: true
         default: dev
@@ -20,6 +20,8 @@ on:
           - uat
           - pre-prod
           - prod
+          - replica-ne
+          - guardian
       action:
         description: "Ação OpenTofu a executar"
         type: choice
@@ -36,12 +38,41 @@ on:
         type: boolean
         required: true
         default: false
-      region:
-        description: "Região Magalu Cloud"
+      node_role:
+        description: "Override opcional do papel do nó (default usa envs/<environment>.tfvars)"
         type: choice
         required: true
-        default: br-se1
+        default: default
         options:
+          - default
+          - primary
+          - idp
+          - read_replica
+          - regional_s1
+          - partner_s1
+          - frost_guardian
+          - etl_worker
+      node_id:
+        description: "Override opcional de node_id (vazio usa envs/<environment>.tfvars)"
+        type: string
+        required: false
+        default: ""
+      mtls_enabled:
+        description: "Override opcional de mTLS sobre HTTPS :8443 (default usa envs/<environment>.tfvars)"
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
+          - "true"
+          - "false"
+      region:
+        description: "Override opcional da região Magalu Cloud (default usa envs/<environment>.tfvars)"
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
           - br-se1
           - br-ne1
       machine_type:
@@ -102,12 +133,14 @@ jobs:
 
       - name: Verify all environment tfvars start disabled (enabled = false)
         run: |
-          for env_name in dev uat pre-prod prod; do
+          for env_name in dev uat pre-prod prod replica-ne guardian; do
             tfv="$TOFU_DIR/envs/${env_name}.tfvars"
             if [ ! -f "$tfv" ]; then
               echo "Erro: arquivo esperado '$tfv' não encontrado." >&2
               exit 1
             fi
+          done
+          for tfv in "$TOFU_DIR"/envs/*.tfvars; do
             if ! grep -Eq '^enabled[[:space:]]*=[[:space:]]*false$' "$tfv"; then
               echo "Erro: '$tfv' deve iniciar com 'enabled = false' por padrão." >&2
               exit 1
@@ -133,6 +166,8 @@ jobs:
         env:
           ACTION: ${{ inputs.action }}
           ENABLED: ${{ inputs.enabled }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_NODE_ROLE: ${{ inputs.node_role }}
           MGC_API_KEY: ${{ secrets.MGC_API_KEY }}
           TOFU_STATE_BUCKET: ${{ secrets.TOFU_STATE_BUCKET }}
           TOFU_STATE_ACCESS_KEY: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
@@ -151,11 +186,22 @@ jobs:
               missing=1
             fi
           done
+
+          effective_role="${INPUT_NODE_ROLE:-default}"
+          if [ "$effective_role" = "default" ] || [ -z "$effective_role" ]; then
+            effective_role="$(awk -F= '/^node_role[[:space:]]*=/{gsub(/[[:space:]"]/, "", $2); print $2; exit}' "$TOFU_DIR/envs/${INPUT_ENVIRONMENT}.tfvars" || true)"
+            effective_role="${effective_role:-primary}"
+          fi
+
           if [ "$ENABLED" = "true" ] && [ "$ACTION" != "destroy" ]; then
-            for name in CAPIBA_SALT CAPIBA_IDENTITY_PEPPER CAPIBA_SIGNING_SEED; do
+            required_secrets=(CAPIBA_SALT CAPIBA_SIGNING_SEED)
+            if [ "$effective_role" = "primary" ] || [ "$effective_role" = "idp" ]; then
+              required_secrets+=(CAPIBA_IDENTITY_PEPPER)
+            fi
+            for name in "${required_secrets[@]}"; do
               eval "val=\${$name:-}"
               if [ -z "$val" ]; then
-                echo "Erro: secret obrigatório '$name' não configurado para subir ambiente ligado." >&2
+                echo "Erro: secret obrigatório '$name' não configurado para papel '$effective_role' ligado." >&2
                 missing=1
               fi
             done
@@ -171,7 +217,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
           TOFU_STATE_BUCKET: ${{ secrets.TOFU_STATE_BUCKET }}
-          TOFU_STATE_REGION: ${{ vars.TOFU_STATE_REGION || inputs.region }}
+          TOFU_STATE_REGION: ${{ vars.TOFU_STATE_REGION || 'br-se1' }}
         run: |
           S3_ENDPOINT="https://${TOFU_STATE_REGION}.magaluobjects.com"
           tofu -chdir="$TOFU_DIR" init -reconfigure \
@@ -196,6 +242,9 @@ jobs:
           TF_VAR_capiba_salt: ${{ secrets.CAPIBA_SALT || '' }}
           TF_VAR_capiba_identity_pepper: ${{ secrets.CAPIBA_IDENTITY_PEPPER || '' }}
           TF_VAR_capiba_signing_seed: ${{ secrets.CAPIBA_SIGNING_SEED || '' }}
+          TF_VAR_trusted_idp_pubkeys: ${{ vars.CAPIBA_TRUSTED_IDP_PUBKEYS || '' }}
+          TF_VAR_mtls_allowed_fingerprints: ${{ secrets.CAPIBA_MTLS_ALLOWED_FINGERPRINTS || vars.CAPIBA_MTLS_ALLOWED_FINGERPRINTS || '' }}
+          TF_VAR_static_geojson_url: ${{ vars.CAPIBA_STATIC_GEOJSON_URL || '' }}
           TF_VAR_capiba_email_from: ${{ vars.CAPIBA_EMAIL_FROM || 'Capiba <noreply@capiba.org>' }}
           TF_VAR_capiba_smtp_host: ${{ vars.CAPIBA_SMTP_HOST || '' }}
           TF_VAR_capiba_smtp_port: ${{ vars.CAPIBA_SMTP_PORT || '587' }}
@@ -219,6 +268,9 @@ jobs:
           CAPIBA_IMAGE_OVERRIDE: ${{ vars.CAPIBA_IMAGE || '' }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
           INPUT_ENABLED: ${{ inputs.enabled }}
+          INPUT_NODE_ROLE: ${{ inputs.node_role }}
+          INPUT_NODE_ID: ${{ inputs.node_id }}
+          INPUT_MTLS_ENABLED: ${{ inputs.mtls_enabled }}
           INPUT_REGION: ${{ inputs.region }}
           INPUT_MACHINE_TYPE: ${{ inputs.machine_type }}
           INPUT_ETL_MODE: ${{ inputs.bootstrap_etl_mode }}
@@ -232,9 +284,20 @@ jobs:
           TOFU_ARGS=(
             -var-file="envs/${INPUT_ENVIRONMENT}.tfvars"
             -var="enabled=${INPUT_ENABLED}"
-            -var="region=${INPUT_REGION}"
           )
 
+          if [ "$INPUT_REGION" != "default" ]; then
+            TOFU_ARGS+=(-var="region=${INPUT_REGION}")
+          fi
+          if [ "$INPUT_NODE_ROLE" != "default" ]; then
+            TOFU_ARGS+=(-var="node_role=${INPUT_NODE_ROLE}")
+          fi
+          if [ -n "$INPUT_NODE_ID" ]; then
+            TOFU_ARGS+=(-var="node_id=${INPUT_NODE_ID}")
+          fi
+          if [ "$INPUT_MTLS_ENABLED" != "default" ]; then
+            TOFU_ARGS+=(-var="mtls_enabled=${INPUT_MTLS_ENABLED}")
+          fi
           if [ -n "$INPUT_MACHINE_TYPE" ]; then
             TOFU_ARGS+=(-var="machine_type=${INPUT_MACHINE_TYPE}")
           fi
@@ -278,13 +341,17 @@ jobs:
 
           if [ "${{ inputs.action }}" = "apply" ] || [ "${{ inputs.action }}" = "replace-vm" ]; then
             STATUS="$(tofu -chdir="$TOFU_DIR" output -raw status 2>/dev/null || echo unknown)"
+            ROLE_OUT="$(tofu -chdir="$TOFU_DIR" output -raw node_role 2>/dev/null || echo primary)"
+            NODE_ID_OUT="$(tofu -chdir="$TOFU_DIR" output -raw node_id 2>/dev/null || echo unknown)"
+            MTLS_OUT="$(tofu -chdir="$TOFU_DIR" output -raw mtls_enabled 2>/dev/null || echo false)"
             PUBLIC_IP="$(tofu -chdir="$TOFU_DIR" output -raw public_ipv4 2>/dev/null || true)"
             DNS_HINT="$(tofu -chdir="$TOFU_DIR" output -raw dns_record_hint 2>/dev/null || true)"
             CANARY_PCT="$(tofu -chdir="$TOFU_DIR" output -raw canary_weight_percent 2>/dev/null || echo 0)"
             {
               echo "### Provisionamento OpenTofu (${INPUT_ENVIRONMENT})"
               echo "- **Status:** \`${STATUS}\` (\`enabled=${INPUT_ENABLED}\`)"
-              echo "- **Região:** \`${INPUT_REGION}\`"
+              echo "- **Papel / Node ID:** \`${ROLE_OUT}\` / \`${NODE_ID_OUT}\`"
+              echo "- **mTLS HTTPS (:8443):** \`${MTLS_OUT}\`"
               echo "- **IPv4 público:** \`${PUBLIC_IP:-desligado/pendente}\`"
               echo "- **Canary pre-prod (%):** \`${CANARY_PCT}%\`"
               echo "- **DNS:** ${DNS_HINT}"

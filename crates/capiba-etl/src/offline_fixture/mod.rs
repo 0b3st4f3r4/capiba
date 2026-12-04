@@ -353,7 +353,20 @@ fn run_offline_fixture_inner(
                 scope_level = excluded.scope_level,
                 can_receive_direct_dispatch = excluded.can_receive_direct_dispatch,
                 sla_days = excluded.sla_days,
-                official_channels_json = excluded.official_channels_json,
+                official_channels_json = json_patch(
+                    CASE
+                        WHEN json_valid(excluded.official_channels_json)
+                         AND json_type(excluded.official_channels_json) = 'object'
+                        THEN excluded.official_channels_json
+                        ELSE '{}'
+                    END,
+                    CASE
+                        WHEN json_valid(authority_units.official_channels_json)
+                         AND json_type(authority_units.official_channels_json) = 'object'
+                        THEN authority_units.official_channels_json
+                        ELSE '{}'
+                    END
+                ),
                 active = 1",
         )?;
         for u in &authorities {
@@ -861,10 +874,34 @@ mod tests {
         );
         assert!(stat.join("municipalities/br-pe-recife.geojson").exists());
 
+        // Injeta chave de runtime em official_channels_json antes da re-execução idempotente
+        {
+            let conn = open_connection(&db).expect("open pre-rerun");
+            conn.execute(
+                "UPDATE authority_units
+                 SET official_channels_json = '{\"runtime_custom\":\"https://custom.gov.br\"}'
+                 WHERE id = 'sec-educ-recife'",
+                [],
+            )
+            .expect("inject runtime channel");
+        }
+
         // Re-execução idempotente sobre o mesmo banco (não pode falhar por FOREIGN KEY!)
         let rep2 = run_offline_fixture(&db, &stat).expect("offline fixture re-run idempotent");
         assert!(rep2.ledger_valid);
         assert!(rep2.ledger_entries > rep.ledger_entries);
+        {
+            let conn = open_connection(&db).expect("open post-rerun");
+            let ch_raw: String = conn
+                .query_row(
+                    "SELECT official_channels_json FROM authority_units WHERE id = 'sec-educ-recife'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read merged channels");
+            let ch_val: Value = serde_json::from_str(&ch_raw).expect("json");
+            assert_eq!(ch_val["runtime_custom"], "https://custom.gov.br");
+        }
 
         // Testa ativação de qualquer outra cidade do país (offline) + roteamento Matriz 3D universal!
         let rt = tokio::runtime::Runtime::new().expect("rt");

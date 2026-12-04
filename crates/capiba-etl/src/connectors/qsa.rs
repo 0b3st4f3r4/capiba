@@ -310,7 +310,7 @@ pub async fn sync_qsa_for_contractors(
             }
             {
                 let mut qstmt = tx.prepare(
-                    "INSERT INTO contractor_partners_qsa (
+                    "INSERT OR IGNORE INTO contractor_partners_qsa (
                         contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
                      ) VALUES (?1, ?2, ?3, ?4, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')",
                 )?;
@@ -325,8 +325,8 @@ pub async fn sync_qsa_for_contractors(
                         .qualificacao
                         .as_deref()
                         .unwrap_or("Sócio-Administrador");
-                    qstmt.execute(params![cid, p.nome_socio, doc_hash, role])?;
-                    partners_inserted += 1;
+                    let changed = qstmt.execute(params![cid, p.nome_socio, doc_hash, role])?;
+                    partners_inserted += changed;
                 }
             }
             // Atualiza proveniência `rfb_qsa` dos territórios onde essa contratada possui contratos

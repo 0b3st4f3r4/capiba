@@ -24,7 +24,7 @@ use capiba_store::auth_repo::{
     resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
     update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
 };
-use capiba_store::error::StoreError;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::geo_repo::{
     DeviceLocationResolution, find_nearest_catalog_municipality, parse_device_coords,
     resolve_device_location,
@@ -35,7 +35,8 @@ use serde_json::{Value, json};
 use crate::dto::{
     AutoCityLocationReq, AutoCityLocationResp, CompleteGovBrRegistrationReq, CreateStayReq,
     GovBrCallbackQuery, GovBrPendingQuery, GovBrStartQuery, IssueEligibilityPassReq, LoginReq,
-    RegisterReq, ResendTwoFactorReq, ResolveLocationReq, UpdateProfileReq, VerifyTwoFactorReq,
+    PassBrokerIssueReq, RegisterReq, ResendTwoFactorReq, ResolveLocationReq, UpdateProfileReq,
+    VerifyTwoFactorReq,
 };
 use crate::email::send_two_factor_code_email;
 use crate::error::{ApiError, ApiResult};
@@ -476,6 +477,108 @@ pub async fn auth_issue_eligibility_pass_handler(
     })
     .await?;
     Ok(Json(json!({ "pass": pass })))
+}
+
+fn normalize_broker_origin(raw: &str) -> StoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::BadRequest(String::from("return_origin vazio.")));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        StoreError::BadRequest(String::from("return_origin inválido (esperado URL de origem)."))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(StoreError::BadRequest(String::from(
+            "return_origin deve usar http ou https.",
+        )));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "return_origin deve conter apenas esquema, host e porta.",
+        )));
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
+pub async fn auth_pass_broker_info_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "protocol": "capiba-pass-broker-v1",
+        "node_id": state.node_id,
+        "role": state.role.as_str(),
+        "pass_issuer_enabled": state.role.has_identity_db(),
+        "public_key": state.keypair.public_key_info(),
+        "allowed_origins": state.security.allowed_origins,
+    }))
+}
+
+pub async fn auth_pass_broker_issue_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PassBrokerIssueReq>,
+) -> ApiResult<Json<Value>> {
+    if !state.role.has_identity_db() {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Emissão de passe territorial disponível apenas em nós Primary ou IdP.",
+            ),
+        }));
+    }
+
+    let validated_return_origin = if let Some(ref raw_origin) = body.return_origin {
+        let normalized = normalize_broker_origin(raw_origin)?;
+        let allowed = state.security.allowed_origins.iter().any(|entry| {
+            normalize_broker_origin(entry).is_ok_and(|allow_norm| allow_norm == normalized)
+        });
+        if !allowed {
+            return Err(ApiError(StoreError::Auth {
+                status: 403,
+                message: format!(
+                    "return_origin '{normalized}' não autorizado em CAPIBA_ALLOWED_ORIGINS."
+                ),
+            }));
+        }
+        Some(normalized)
+    } else {
+        None
+    };
+
+    let token = extract_session_token(&headers);
+    let now_epoch = current_epoch_day();
+    let epoch_day = body.epoch_day.unwrap_or(now_epoch);
+    if (epoch_day - now_epoch).abs() > 1 {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "epoch_day fora da janela permitida (+/- 1 dia).",
+        ))));
+    }
+
+    let kp = Arc::clone(&state.keypair);
+    let pass = run_dual_db(&state, move |id_conn, pub_conn| {
+        let acc = require_citizen_sync(id_conn, token.as_deref())?;
+        issue_territorial_eligibility_pass(
+            id_conn,
+            pub_conn,
+            kp.as_ref(),
+            &acc,
+            body.territory_id.trim(),
+            &body.ephemeral_pubkey_hex,
+            epoch_day,
+        )
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "protocol": "capiba-pass-broker-v1",
+        "broker_node_id": state.node_id,
+        "return_origin": validated_return_origin,
+        "issuer_public_key": state.keypair.public_key_info(),
+        "pass": pass,
+    })))
 }
 
 pub async fn auth_create_stay_handler(

@@ -214,6 +214,7 @@ dependencies = [
  "capiba-core",
  "capiba-etl",
  "capiba-federation",
+ "capiba-lakehouse",
  "capiba-stoch",
  "capiba-store",
  "chrono",
@@ -278,6 +279,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "capiba-lakehouse"
+version = "0.1.0"
+dependencies = [
+ "capiba-core",
+ "capiba-stoch",
+ "capiba-store",
+ "chrono",
+ "hex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "capiba-stoch"
 version = "0.1.0"
 
@@ -287,6 +305,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "capiba-core",
+ "capiba-stoch",
  "chrono",
  "ed25519-dalek",
  "fips204",
@@ -296,6 +315,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 

@@ -1,0 +1,35 @@
+[package]
+name = "capiba-lakehouse"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Lakehouse Público Estocológico Zero-PII: Bronze CAS, Apache Iceberg v2, Geo/PMTiles, Grafo CSR e Vetorial Híbrido para LLM."
+
+[lints]
+workspace = true
+
+[features]
+default = ["local-fs", "geo", "graph", "vector"]
+local-fs = []
+geo = []
+graph = []
+vector = []
+iceberg-arrow = []
+lance-native = []
+s3-object-store = []
+
+[dependencies]
+capiba-core = { path = "../capiba-core" }
+capiba-stoch = { path = "../capiba-stoch" }
+capiba-store = { path = "../capiba-store" }
+chrono.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -108,15 +108,6 @@ pub fn ensure_valid_transition(
     }
 }
 
-fn map_policy_domain_for_vital_halt(domain_code: &str) -> &str {
-    match domain_code.trim() {
-        "infraestrutura_saneamento_habitacao" => "saneamento",
-        "meio_ambiente_defesa_civil" => "defesa_civil",
-        "infancia_juventude" => "eca",
-        other => other,
-    }
-}
-
 fn assess_signal_vital_halt(
     policy_domain_code: &str,
     severity: i64,
@@ -127,15 +118,18 @@ fn assess_signal_vital_halt(
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds());
     let sla_overdue = remaining_secs.is_some_and(|secs| secs < 0);
-    let mapped_domain = map_policy_domain_for_vital_halt(policy_domain_code);
-    let probe = evaluate_vital_halt(3_600, 7_200, severity, mapped_domain);
-    let (tts_secs, ttr_secs) = if probe.domain_code_is_vital && severity >= 5 {
+    let domain_is_vital = capiba_core::algedonia::is_vital_domain(policy_domain_code);
+    let (tts_secs, ttr_secs) = if domain_is_vital && severity >= 5 {
         // Emergência vital grau 5: janela de sobrevivência (1h) menor que prazo burocrático restante.
         (3_600, remaining_secs.unwrap_or(86_400).max(7_200))
+    } else if domain_is_vital && severity == 4 {
+        // Emergência vital grau 4: usa janela de reparo conservadora (24h) para acionar parada
+        // algedônica antes do vencimento tardio do SLA quando há risco iminente.
+        (remaining_secs.unwrap_or(86_400), 86_400)
     } else {
         (remaining_secs.unwrap_or(86_400), 0)
     };
-    let vital_assessment = evaluate_vital_halt(tts_secs, ttr_secs, severity, mapped_domain);
+    let vital_assessment = evaluate_vital_halt(tts_secs, ttr_secs, severity, policy_domain_code);
     (sla_overdue, vital_assessment.halt_triggered)
 }
 
@@ -298,7 +292,7 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
 }
 
 fn generate_protocol_code(now: DateTime<Utc>) -> String {
-    let mut bytes = [0u8; 3];
+    let mut bytes = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("CAP-{}-{}", now.year(), hex::encode(bytes).to_uppercase())
 }
@@ -1031,7 +1025,7 @@ pub fn generate_verifiable_dossier(
     Ok(dossier_body)
 }
 
-fn activate_escalation_stage(
+pub(crate) fn activate_escalation_stage(
     conn: &Connection,
     signal_id: &str,
     new_stage: i64,
@@ -1987,4 +1981,27 @@ pub fn get_signal_detail(conn: &Connection, signal_id: &str) -> StoreResult<Sign
         corroborations,
         events: authority_events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_protocol_code;
+    use chrono::Utc;
+    use std::collections::HashSet;
+
+    #[test]
+    fn generate_protocol_code_has_at_least_48_bits_entropy_and_prefix() {
+        let now = Utc::now();
+        let mut seen = HashSet::with_capacity(2_000);
+        for _ in 0..2_000 {
+            let code = generate_protocol_code(now);
+            let parts: Vec<&str> = code.split('-').collect();
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts[0], "CAP");
+            assert_eq!(parts[1].len(), 4);
+            assert_eq!(parts[2].len(), 12);
+            assert!(parts[2].chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(seen.insert(code));
+        }
+    }
 }

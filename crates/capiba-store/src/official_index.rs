@@ -42,7 +42,7 @@ pub struct EpistemicBlindSpotOut {
     pub chao2_total_lower_bound: i64,
     pub unobserved_lower_bound: i64,
     pub meng_abs_bias_ppm: i64,
-    pub debiased_level_ppm: i64,
+    pub debiased_level_ppm: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,7 +279,15 @@ fn compute_epistemic_blind_spot(
     if prov.entity_omissions_verified > 0 {
         vuln_markers += u64::from(prov.entity_omissions_verified);
     }
-    if let Some(pop_x10000) = pop_total_x10000 {
+    let axis_b_ingested: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM territory_data_provenance
+         WHERE territory_id = ?1 AND axis_code = 'B' AND status IN ('ingested', 'measured_zero')",
+        [territory_id],
+        |r| r.get(0),
+    )?;
+    if let Some(pop_x10000) = pop_total_x10000
+        && (facilities_count > 0 || axis_b_ingested > 0)
+    {
         let pop = (pop_x10000 + 5_000) / 10_000;
         if pop >= 5_000 {
             let fac_per_100k_x100 = (facilities_count.saturating_mul(10_000_000)) / pop;
@@ -292,27 +300,30 @@ fn compute_epistemic_blind_spot(
     if signals_count == 0 && vuln_markers > 0 {
         let observed_level_ppm = score.final_score_ppm.unwrap_or(500_000).clamp(0, SCALE);
         let response_fraction_ppm = (SCALE / (vuln_markers as i64 + 2)).clamp(50_000, 400_000);
-        let nr = epistemic::Nonresponse::new(-600_000, 250_000, response_fraction_ppm)
-            .ok();
+        // Sinal positivo de rho (+600_000) aplica desconto conservador de Meng
+        // (`corrected_level = observed - bias`), nunca inflando o território silencioso.
+        let nr = epistemic::Nonresponse::new(600_000, 250_000, response_fraction_ppm).ok();
         let meng_abs_bias_ppm = nr
             .and_then(|n| epistemic::meng_bias(n).ok())
             .unwrap_or(150_000);
         let debiased_level_ppm = nr
             .and_then(|n| epistemic::corrected_level(observed_level_ppm, n).ok())
-            .unwrap_or_else(|| observed_level_ppm.saturating_sub(meng_abs_bias_ppm).max(0));
+            .unwrap_or_else(|| observed_level_ppm.saturating_sub(meng_abs_bias_ppm))
+            .clamp(0, SCALE);
         let blind = evaluate_archive_blind_spot(
             vuln_markers,
-            1,
+            0,
             0,
             1_500_000,
-            -600_000,
+            600_000,
             250_000,
             observed_level_ppm,
         )
         .ok();
         let chao2_lb = blind
             .map(|b| b.chao2_total_lower_bound)
-            .unwrap_or((vuln_markers as i64) + 1);
+            .unwrap_or(vuln_markers as i64)
+            .max(vuln_markers as i64);
 
         return Ok(Some(EpistemicBlindSpotOut {
             warning: true,
@@ -326,7 +337,7 @@ fn compute_epistemic_blind_spot(
             chao2_total_lower_bound: chao2_lb,
             unobserved_lower_bound: chao2_lb.saturating_sub(signals_count).max(1),
             meng_abs_bias_ppm,
-            debiased_level_ppm,
+            debiased_level_ppm: Some(debiased_level_ppm),
         }));
     }
 
@@ -340,7 +351,7 @@ fn compute_epistemic_blind_spot(
         chao2_total_lower_bound: signals_count.max(vuln_markers as i64),
         unobserved_lower_bound: 0,
         meng_abs_bias_ppm: 0,
-        debiased_level_ppm: score.final_score_ppm.unwrap_or(0),
+        debiased_level_ppm: score.final_score_ppm,
     }))
 }
 

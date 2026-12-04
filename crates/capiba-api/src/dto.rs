@@ -182,6 +182,14 @@ pub struct IssueEligibilityPassReq {
 }
 
 #[derive(Deserialize)]
+pub struct PassBrokerIssueReq {
+    pub territory_id: String,
+    pub ephemeral_pubkey_hex: String,
+    pub epoch_day: Option<i64>,
+    pub return_origin: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct ResolveLocationReq {
     pub lat: f64,
     pub lon: f64,

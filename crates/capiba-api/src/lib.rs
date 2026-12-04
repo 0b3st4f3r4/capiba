@@ -9,10 +9,12 @@ pub mod error;
 pub mod govbr;
 pub mod harness;
 pub mod llm;
+pub mod mtls;
 pub mod routes;
 pub mod scheduler;
 pub mod security;
 pub mod state;
+pub mod sync;
 
 use axum::Router;
 use axum::middleware;
@@ -23,12 +25,12 @@ pub use crate::error::{ApiError, ApiResult};
 pub use crate::state::AppState;
 
 use crate::routes::{
-    auth, capital, federation, health, ledger, notifications, reputation, search, signals,
-    territories, vault,
+    auth, capital, city_wiki, federation, health, hero_image, lakehouse, ledger, notifications,
+    reputation, search, signals, territories, vault,
 };
 use crate::security::{
     RateLimiter, SecurityConfig, build_cors_layer, rate_limit_middleware,
-    security_headers_middleware,
+    read_replica_guard_middleware, security_headers_middleware,
 };
 
 pub fn create_router(state: AppState) -> Router {
@@ -39,6 +41,7 @@ pub fn create_router(state: AppState) -> Router {
 pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig) -> Router {
     let static_dir = state.static_data_dir.clone();
     let web_dir = state.web_dir.clone();
+    let role = state.role;
     let limiter = RateLimiter::new(security_cfg.clone());
 
     let mut router = Router::new()
@@ -68,6 +71,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/auth/eligibility-pass",
             post(auth::auth_issue_eligibility_pass_handler),
+        )
+        .route(
+            "/api/auth/pass-broker/info",
+            get(auth::auth_pass_broker_info_handler),
+        )
+        .route(
+            "/api/auth/pass-broker/issue",
+            post(auth::auth_pass_broker_issue_handler),
         )
         .route("/api/auth/temporary-stays", post(auth::auth_create_stay_handler))
         .route(
@@ -117,6 +128,18 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/territories/{territory_id}/geojson",
             get(territories::territory_geojson_handler),
         )
+        .route(
+            "/api/territories/{territory_id}/hero-image",
+            get(hero_image::territory_hero_image_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/hero-image/meta",
+            get(hero_image::territory_hero_image_meta_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/wiki",
+            get(city_wiki::territory_wiki_handler),
+        )
         .route("/api/facilities", get(territories::list_facilities_handler))
         .route("/api/authorities", get(territories::list_authorities_handler))
         .route(
@@ -126,6 +149,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/community-orgs",
             get(territories::list_community_orgs_handler),
+        )
+        .route(
+            "/api/community-orgs/{org_id}/rehab",
+            get(territories::community_org_rehab_handler),
         )
         // Motor Algedônico + Matriz 3D + Anti-Maquiagem
         .route(
@@ -206,10 +233,24 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         // Audit Ledger SHA-256 + Checkpoints Merkle Assinados (PQC)
         .route("/api/ledger/verify", get(ledger::ledger_verify_handler))
         .route(
+            "/api/ledger/proof/{checkpoint_id}",
+            get(ledger::ledger_checkpoint_proof_handler),
+        )
+        .route(
             "/api/ledger/checkpoints",
             post(ledger::ledger_checkpoint_handler),
         )
         .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
+        // Lakehouse Público Estocológico (Manifesto Fork Pacífico, Grafo CSR e PMTiles HTTP 206)
+        .route(
+            "/api/lakehouse/manifest",
+            get(lakehouse::lakehouse_manifest_handler),
+        )
+        .route(
+            "/api/lakehouse/graph/{entity_kind}/{entity_id}",
+            get(lakehouse::lakehouse_graph_handler),
+        )
+        .route("/api/tiles/br.pmtiles", get(lakehouse::pmtiles_archive_handler))
         // Federação HyParView 2PC, FROST t-of-n, Custódia Bitemporal & Fork Pacífico
         .route("/api/federation/status", get(federation::federation_status_handler))
         .route(
@@ -223,6 +264,58 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/federation/fork-manifest",
             post(federation::fork_manifest_handler),
+        )
+        .route(
+            "/api/federation/metrics",
+            get(federation::federation_metrics_handler),
+        )
+        .route(
+            "/api/federation/cue",
+            get(federation::federation_cue_handler),
+        )
+        .route(
+            "/api/federation/audit-drilldown",
+            get(federation::federation_audit_drilldown_handler),
+        )
+        .route(
+            "/api/federation/frost/dkg/init",
+            post(federation::frost_dkg_init_handler),
+        )
+        .route(
+            "/api/federation/frost/round1",
+            post(federation::frost_round1_handler),
+        )
+        .route(
+            "/api/federation/frost/round2",
+            post(federation::frost_round2_handler),
+        )
+        .route(
+            "/api/federation/frost/super-checkpoint",
+            post(federation::frost_super_checkpoint_handler),
+        )
+        .route(
+            "/api/federation/emergency-lease",
+            post(federation::emergency_lease_handler),
+        )
+        .route(
+            "/api/federation/care-ledger",
+            post(federation::care_ledger_handler),
+        )
+        .route(
+            "/api/federation/solar/reading",
+            post(federation::solar_reading_handler),
+        )
+        .route(
+            "/api/federation/s3star/reconcile",
+            post(federation::s3star_reconcile_handler),
+        )
+        .route(
+            "/api/federation/events",
+            get(federation::federation_events_get_handler),
+        )
+        .route(
+            "/api/federation/events/push",
+            post(federation::federation_events_push_handler),
         )
         // Cofre Temporal Anti-Retaliação (Zero PII, Zero Login)
         .route("/api/vault/seal", post(vault::seal_vault_handler))
@@ -243,6 +336,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
     }
 
     router
+        .layer(middleware::from_fn_with_state(
+            role,
+            read_replica_guard_middleware,
+        ))
         .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
         .layer(middleware::from_fn_with_state(
             security_cfg,

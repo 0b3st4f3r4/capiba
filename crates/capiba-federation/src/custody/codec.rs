@@ -1,8 +1,14 @@
 //! Canonical record structs and keyed HMAC-SHA256 serialization codecs for `capiba-federation::custody`.
 
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
 use super::error::CustodyError;
 use super::hmac_sha256::{ct_eq, hmac_sha256};
-use super::tables::{DOMAIN_DELEG_SEQ, DOMAIN_META, DOMAIN_REOPEN, DOMAIN_SNAPSHOT};
+use super::tables::{
+    DOMAIN_CEREMONY_ATTEMPT, DOMAIN_DELEG_SEQ, DOMAIN_GUARDIAN_EPOCH_ENC,
+    DOMAIN_GUARDIAN_EPOCH_MAC, DOMAIN_META, DOMAIN_REOPEN, DOMAIN_SNAPSHOT,
+};
 
 /// Decoded and HMAC-SHA256-verified entry on either [`super::CONTROL_TAPE`] or [`super::CONTINGENCY_TAPE`].
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -57,7 +63,7 @@ pub struct CounterInductiveReopen {
 }
 
 /// Current active operational heads alongside immutable total seal counts.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct CustodyHeads {
     /// Active head sequence on `CONTROL_TAPE` (rewound by `rollback_r0`).
     pub control_active_seq: u64,
@@ -69,6 +75,26 @@ pub struct CustodyHeads {
     pub contingency_total_sealed: u64,
     /// Total immutable records written to `REOPEN_LOG`.
     pub reopen_total: u64,
+}
+
+/// Receipt emitted by [`super::CustodyLedger::snapshot_verified_to`] confirming full-chain
+/// verification, atomic file snapshot persistence, SHA-256 integrity digest, and active tips.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CustodyBackupReceipt {
+    /// Final snapshot destination path.
+    pub destination_path: String,
+    /// Hex-encoded FIPS 180-4 SHA-256 digest of the snapshot file bytes.
+    pub sha256_hex: String,
+    /// Snapshot file size in bytes.
+    pub byte_size: u64,
+    /// UNIX epoch timestamp (seconds) when the verified snapshot completed.
+    pub timestamp_unix: u64,
+    /// Verified active operational heads and total seal counts at snapshot time.
+    pub heads: CustodyHeads,
+    /// Hex-encoded 32-byte `HMAC-SHA256` seal hash of the active `CONTROL_TAPE` tip (`00..00` if empty).
+    pub control_tip_hash_hex: String,
+    /// Hex-encoded 32-byte `HMAC-SHA256` seal hash of the active `CONTINGENCY_TAPE` tip (`00..00` if empty).
+    pub contingency_tip_hash_hex: String,
 }
 
 impl From<CustodyHeads> for capiba_stoch::disclosure::CustodyHeads {
@@ -179,6 +205,213 @@ pub(crate) fn verify_deleg_seq(
     } else {
         Err(CustodyError::IntegrityCorruption("delegation_seq HMAC mismatch"))
     }
+}
+
+pub(crate) fn encode_ceremony_attempt(
+    mac_key: &[u8; 32],
+    attempt_key: &[u8; 64],
+    attempt: u64,
+) -> Result<[u8; 40], CustodyError> {
+    let attempt_bytes = attempt.to_le_bytes();
+    let tag = hmac_sha256(
+        mac_key,
+        &[DOMAIN_CEREMONY_ATTEMPT, attempt_key, &attempt_bytes],
+    )?;
+
+    let mut out = [0_u8; 40];
+    out[0..8].copy_from_slice(&attempt_bytes);
+    out[8..40].copy_from_slice(&tag);
+    Ok(out)
+}
+
+pub(crate) fn verify_ceremony_attempt(
+    mac_key: &[u8; 32],
+    attempt_key: &[u8; 64],
+    stored: &[u8; 40],
+) -> Result<u64, CustodyError> {
+    let attempt = read_u64(&stored[0..8])?;
+    let expected = encode_ceremony_attempt(mac_key, attempt_key, attempt)?;
+    let stored_tag: [u8; 32] = stored[8..40]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("ceremony attempt tag width"))?;
+    let expected_tag: [u8; 32] = expected[8..40]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("ceremony attempt tag width"))?;
+    if ct_eq(&stored_tag, &expected_tag) {
+        Ok(attempt)
+    } else {
+        Err(CustodyError::IntegrityCorruption(
+            "ceremony_attempt HMAC mismatch",
+        ))
+    }
+}
+
+const GUARDIAN_EPOCH_MAGIC: &[u8; 4] = b"GEK1";
+
+fn derive_guardian_epoch_subkeys(
+    mac_key: &[u8; 32],
+    epoch: u64,
+    nonce: &[u8; 32],
+) -> ([u8; 32], [u8; 32]) {
+    let epoch_bytes = epoch.to_le_bytes();
+    let mut enc_input = Vec::with_capacity(DOMAIN_GUARDIAN_EPOCH_ENC.len() + 8 + 32);
+    enc_input.extend_from_slice(DOMAIN_GUARDIAN_EPOCH_ENC);
+    enc_input.extend_from_slice(&epoch_bytes);
+    enc_input.extend_from_slice(nonce);
+    let enc_key = capiba_core::sha256::hmac_sha256(mac_key, &enc_input);
+    enc_input.zeroize();
+
+    let mut mac_input = Vec::with_capacity(DOMAIN_GUARDIAN_EPOCH_MAC.len() + 8 + 32);
+    mac_input.extend_from_slice(DOMAIN_GUARDIAN_EPOCH_MAC);
+    mac_input.extend_from_slice(&epoch_bytes);
+    mac_input.extend_from_slice(nonce);
+    let mac_subkey = capiba_core::sha256::hmac_sha256(mac_key, &mac_input);
+    mac_input.zeroize();
+
+    (enc_key, mac_subkey)
+}
+
+fn xor_keystream_in_place(enc_key: &[u8; 32], buf: &mut [u8]) {
+    let mut counter: u64 = 0;
+    for chunk in buf.chunks_mut(32) {
+        let mut block = capiba_core::sha256::hmac_sha256(enc_key, &counter.to_le_bytes());
+        for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+            *dst ^= *src;
+        }
+        block.zeroize();
+        counter = counter.wrapping_add(1);
+    }
+}
+
+fn compute_guardian_epoch_tag(
+    mac_subkey: &[u8; 32],
+    epoch: u64,
+    nonce: &[u8; 32],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(DOMAIN_GUARDIAN_EPOCH_MAC.len() + 8 + 32 + ciphertext.len());
+    msg.extend_from_slice(DOMAIN_GUARDIAN_EPOCH_MAC);
+    msg.extend_from_slice(&epoch.to_le_bytes());
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(ciphertext);
+    capiba_core::sha256::hmac_sha256(mac_subkey, &msg)
+}
+
+pub(crate) fn seal_guardian_epoch_payload(
+    mac_key: &[u8; 32],
+    epoch: u64,
+    nonce: [u8; 32],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let (mut enc_key, mut mac_subkey) = derive_guardian_epoch_subkeys(mac_key, epoch, &nonce);
+    let mut ciphertext = plaintext.to_vec();
+    xor_keystream_in_place(&enc_key, &mut ciphertext);
+    let tag = compute_guardian_epoch_tag(&mac_subkey, epoch, &nonce, &ciphertext);
+    enc_key.zeroize();
+    mac_subkey.zeroize();
+
+    let mut out = Vec::with_capacity(4 + 8 + 32 + 32 + ciphertext.len());
+    out.extend_from_slice(GUARDIAN_EPOCH_MAGIC);
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&ciphertext);
+    out
+}
+
+pub(crate) fn verify_and_unseal_guardian_epoch_payload(
+    mac_key: &[u8; 32],
+    expected_epoch: u64,
+    blob: &[u8],
+) -> Result<Vec<u8>, CustodyError> {
+    if blob.len() < 76 {
+        return Err(CustodyError::IntegrityCorruption(
+            "truncated guardian epoch key blob",
+        ));
+    }
+    if &blob[0..4] != GUARDIAN_EPOCH_MAGIC {
+        return Err(CustodyError::IntegrityCorruption(
+            "invalid guardian epoch key magic",
+        ));
+    }
+    let stored_epoch = read_u64(&blob[4..12])?;
+    if stored_epoch != expected_epoch {
+        return Err(CustodyError::IntegrityCorruption(
+            "guardian epoch key epoch mismatch",
+        ));
+    }
+    let nonce: [u8; 32] = blob[12..44]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("guardian epoch nonce width"))?;
+    let stored_tag: [u8; 32] = blob[44..76]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("guardian epoch tag width"))?;
+    let ciphertext = &blob[76..];
+
+    let (mut enc_key, mut mac_subkey) =
+        derive_guardian_epoch_subkeys(mac_key, expected_epoch, &nonce);
+    let expected_tag =
+        compute_guardian_epoch_tag(&mac_subkey, expected_epoch, &nonce, ciphertext);
+    mac_subkey.zeroize();
+
+    if !capiba_core::sha256::ct_eq(&stored_tag, &expected_tag) {
+        enc_key.zeroize();
+        return Err(CustodyError::IntegrityCorruption(
+            "guardian epoch key HMAC mismatch",
+        ));
+    }
+
+    let mut plaintext = ciphertext.to_vec();
+    xor_keystream_in_place(&enc_key, &mut plaintext);
+    enc_key.zeroize();
+    Ok(plaintext)
+}
+
+pub(crate) fn encode_authenticated_blob(
+    mac_key: &[u8; 32],
+    domain: &[u8],
+    key_bytes: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, CustodyError> {
+    let p_len = u32::try_from(payload.len()).map_err(|_| CustodyError::Overflow)?;
+    let tag = hmac_sha256(mac_key, &[domain, key_bytes, &p_len.to_le_bytes(), payload])?;
+    let mut out = Vec::with_capacity(4 + payload.len() + 32);
+    out.extend_from_slice(&p_len.to_le_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+pub(crate) fn decode_authenticated_blob(
+    mac_key: &[u8; 32],
+    domain: &[u8],
+    key_bytes: &[u8],
+    blob: &[u8],
+) -> Result<Vec<u8>, CustodyError> {
+    if blob.len() < 36 {
+        return Err(CustodyError::IntegrityCorruption(
+            "truncated authenticated custody blob",
+        ));
+    }
+    let p_len_raw = read_u32(&blob[0..4])?;
+    let p_len = usize::try_from(p_len_raw).map_err(|_| CustodyError::Overflow)?;
+    if blob.len() != 4 + p_len + 32 {
+        return Err(CustodyError::IntegrityCorruption(
+            "authenticated custody blob length mismatch",
+        ));
+    }
+    let payload = &blob[4..4 + p_len];
+    let stored_tag: [u8; 32] = blob[4 + p_len..36 + p_len]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("authenticated blob tag width"))?;
+    let expected_tag =
+        hmac_sha256(mac_key, &[domain, key_bytes, &p_len_raw.to_le_bytes(), payload])?;
+    if !ct_eq(&stored_tag, &expected_tag) {
+        return Err(CustodyError::IntegrityCorruption(
+            "authenticated custody blob HMAC mismatch",
+        ));
+    }
+    Ok(payload.to_vec())
 }
 
 #[allow(clippy::too_many_arguments)]

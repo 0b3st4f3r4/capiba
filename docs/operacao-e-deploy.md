@@ -183,7 +183,7 @@ Todo `push` em `main` e `pull_request` executa automaticamente:
 2. `cargo clippy --workspace --all-targets -- -D warnings`;
 3. `cargo test --workspace`;
 4. `node --check` em `web/app.js`, `web/sw.js`, `web/offline-queue.js` e `web/js/*.js`;
-5. `bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh`;
+5. `bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh deploy/vps-br/gen-mtls-certs.sh`;
 6. `helm dependency build deploy/helm/capiba`, `helm lint` e `helm template` (produção + `values-k3s.yaml`) com validação YAML de todos os manifestos renderizados.
 
 ---
@@ -288,37 +288,47 @@ Para criar ou recriar instâncias `capiba-org-*` (ex.: `capiba-org-01`) na **Mag
 2. **Workflow GitHub Actions ([`.github/workflows/infra-tofu.yml`](../.github/workflows/infra-tofu.yml))**:
    - Em `pull_request`, valida `tofu fmt -check`, `tofu init -backend=false` e `tofu validate`.
    - Em `workflow_dispatch`, executa `validate`, `plan`, `apply`, `replace-vm` ou `destroy` usando o environment `production-br`.
-   - **Secrets obrigatórios**: `MGC_API_KEY`, `TOFU_STATE_BUCKET`, `TOFU_STATE_ACCESS_KEY`, `TOFU_STATE_SECRET_KEY`, `CAPIBA_SALT`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_SIGNING_SEED` (e `MGC_SSH_PUBLIC_KEY` caso não informe `vars.MGC_SSH_KEY_NAME`).
-   - **Secrets/Variables opcionais**: `CAPIBA_SMTP_*` / `CAPIBA_EMAIL_WEBHOOK_*`, `CAPIBA_GOVBR_*`, `CAPIBA_LITESTREAM_S3_*`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, `CAPIBA_DOMAIN`, `CAPIBA_IMAGE`.
+   - **Secrets obrigatórios**: `MGC_API_KEY`, `TOFU_STATE_BUCKET`, `TOFU_STATE_ACCESS_KEY`, `TOFU_STATE_SECRET_KEY`, `CAPIBA_SALT`, `CAPIBA_SIGNING_SEED` (além de `CAPIBA_IDENTITY_PEPPER` **apenas** quando `node_role` for `primary` ou `idp`, e `MGC_SSH_PUBLIC_KEY` caso não informe `vars.MGC_SSH_KEY_NAME`).
+   - **Secrets/Variables opcionais**: `CAPIBA_TRUSTED_IDP_PUBKEYS`, `CAPIBA_MTLS_ALLOWED_FINGERPRINTS`, `CAPIBA_STATIC_GEOJSON_URL`, `CAPIBA_SMTP_*` / `CAPIBA_EMAIL_WEBHOOK_*`, `CAPIBA_GOVBR_*`, `CAPIBA_LITESTREAM_S3_*`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, `CAPIBA_DOMAIN`, `CAPIBA_IMAGE`.
 3. **Renderização local de `user-data` (sem OpenTofu)**:
-   - Execute `./deploy/vps-br/render-cloud-init.sh --env-file .env --environment dev --domain dev.capiba.org` para gerar o YAML e o `.b64` prontos para `mgc` CLI ou painel web.
+   - Execute `./deploy/vps-br/render-cloud-init.sh --env-file .env --environment dev --node-role primary --domain dev.capiba.org` para gerar o YAML e o `.b64` prontos para `mgc` CLI ou painel web.
 
-### 9.7 Ambientes Isolados (`dev`, `uat`, `pre-prod` e `prod`) — Desligados por Padrão
+### 9.7 Ambientes Isolados & Topologia Federada P0–P3 (`envs/*.tfvars`) — Desligados por Padrão
 
-Todos os ambientes em [`deploy/tofu/magalu-cloud/envs/`](../deploy/tofu/magalu-cloud/envs/) iniciam com **`enabled = false`** (0 VMs provisionadas e custo zero na primeira configuração):
+Todos os arquivos em [`deploy/tofu/magalu-cloud/envs/`](../deploy/tofu/magalu-cloud/envs/) iniciam com **`enabled = false`** (0 VMs provisionadas e custo zero na primeira configuração):
 
-| Ambiente | Arquivo `.tfvars` | Flavor sugerido | ETL inicial | Perfil memória | Uso principal |
+| Ambiente / Perfil | Arquivo `.tfvars` | Papel (`CAPIBA_NODE_ROLE`) | Flavor / Região | ETL inicial | Uso principal |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `dev` | `envs/dev.tfvars` | `BV1-1-10` (1 GB) | `offline` | `low_memory_profile = true` | Desenvolvimento isolado na nuvem (`dev.capiba.org`) |
-| `uat` | `envs/uat.tfvars` | `BV1-1-10` (1 GB) | `offline` | `low_memory_profile = true` | Testes E2E e homologação (`uat.capiba.org`) |
-| `pre-prod` | `envs/pre-prod.tfvars` | `BV2-2-40` (2 GB) | `brasil` | `low_memory_profile = false` | Validação final e alvo de canary/swapping (`pre-prod.capiba.org`) |
-| `prod` | `envs/prod.tfvars` | `BV2-2-40` (2 GB) | `brasil` | `low_memory_profile = false` | Produção cidadã (`capiba.org`) |
+| `dev` | `envs/dev.tfvars` | `primary` | `BV1-1-10` (`br-se1`) | `offline` | Desenvolvimento isolado na nuvem (`dev.capiba.org`) |
+| `uat` | `envs/uat.tfvars` | `primary` | `BV1-1-10` (`br-se1`) | `offline` | Testes E2E e homologação (`uat.capiba.org`) |
+| `pre-prod` | `envs/pre-prod.tfvars` | `primary` | `BV2-2-40` (`br-se1`) | `brasil` | Validação final e alvo de canary/cutover (`pre-prod.capiba.org`) |
+| `prod` | `envs/prod.tfvars` | `primary` | `BV2-2-40` (`br-se1`) | `brasil` | Produção cidadã primária (`capiba.org`) |
+| `replica-ne` | `envs/replica-ne.tfvars` | `read_replica` | `BV1-1-10` (`br-ne1`) | `skip` | Réplica somente-leitura Nordeste sem `capiba_identity.db` (`ne.capiba.org`) |
+| `guardian` | `envs/guardian.tfvars` | `frost_guardian` | `BV1-1-10` (`br-se1`) | `skip` | Nó guardião FROST + ML-DSA-65 para quórum P3 (`guardian.capiba.org`) |
+
+Papéis aceitos em `CAPIBA_NODE_ROLE`: `primary`, `idp`, `read_replica`, `regional_s1`, `partner_s1`, `frost_guardian` e `etl_worker`.
+- **Desacoplamento de IdP (P1)**: somente `primary` e `idp` abrem `capiba_identity.db` e exigem `CAPIBA_IDENTITY_PEPPER`; os demais papéis verificam passes territoriais contra `CAPIBA_TRUSTED_IDP_PUBKEYS`.
+- **Cron de ETL exclusivo de `prod` + papel ETL**: `cloud-init.yaml.tpl` instala `/etc/cron.d/capiba-etl` apenas quando `CAPIBA_ENV=prod` e `CAPIBA_NODE_ROLE` é `primary` ou `etl_worker` (eliminando duplicidade em `pre-prod` e réplicas).
+- **Bootstrap GeoJSON & Corpus Bundle**: se `/app/data/static` estiver sem arquivos `.geojson` após o `litestream restore`, `deploy/entrypoint.sh` baixa automaticamente o pacote opcional `static-geojson.zip` do S3 nacional (ou `CAPIBA_STATIC_GEOJSON_URL`), e suporta `--apply-corpus-bundle` / `CAPIBA_CORPUS_BUNDLE_DIR`. O snapshot atômico de custódia/âncoras no shutdown grava em `CAPIBA_BACKUP_DIR` (`/app/data/backups`).
 
 Cada ambiente possui estado OpenTofu isolado no S3 (`tofu/<environment>/terraform.tfstate`) e `environment` próprio no GitHub Actions ([`.github/workflows/infra-tofu.yml`](../.github/workflows/infra-tofu.yml)). Para ligar um ambiente específico manualmente via `workflow_dispatch`, selecione o `environment`, marque `enabled = true` e escolha `action = apply`. Para desligá-lo novamente mantendo custo zero, execute `action = apply` com `enabled = false` (ou `action = destroy`).
 
-### 9.8 Swapping Gradual (`prod` ↔ `pre-prod`) via Caddy Canary
+### 9.8 Swapping de Leituras Canary & Cutover Blue-Green (`prod` ↔ `pre-prod`)
 
-O Caddy em `prod` suporta divisão ponderada de tráfego com healthcheck ativo (`lb_policy weighted_round_robin` em [`deploy/Caddyfile.canary`](../deploy/Caddyfile.canary)) entre a API local (`capiba-api:8000`) e a instância `pre-prod`:
+1. **Canary seguro apenas para leituras (`canary-reads`, padrão)**: [`deploy/Caddyfile.canary`](../deploy/Caddyfile.canary) define `@reads { method GET HEAD OPTIONS; not path /api/auth/* }` com `lb_policy weighted_round_robin` e `header_up Host {upstream_hostport}` para SNI/vhost em upstreams HTTPS externos, mantendo todas as mutações (`POST/PUT/PATCH/DELETE`) e `/api/auth/*` fixas no writer local (`capiba-api:8000`).
+2. **Cutover completo sem split-brain (`blue-green-cutover`)**: congela escritas parando o `capiba-api` blue (`SIGTERM` -> snapshot de custódia/âncoras + `PRAGMA wal_checkpoint(TRUNCATE)`), aguarda sincronização Litestream e promove o Caddy para o alvo green.
 
 ```bash
-# 1. Validar plano sem aplicar (dry-run)
-./deploy/vps-br/swap-traffic.sh --percent 10 --preprod-upstream 10.0.0.12:8000 --dry-run
+# 1. Validar plano canary-reads sem aplicar (dry-run)
+./deploy/vps-br/swap-traffic.sh --mode canary-reads --percent 10 --preprod-upstream https://pre-prod.capiba.org --dry-run
 
-# 2. Subir tráfego gradualmente após verificar /api/health e /api/ledger/verify
-./deploy/vps-br/swap-traffic.sh --percent 10 --preprod-upstream 10.0.0.12:8000
-./deploy/vps-br/swap-traffic.sh --percent 25
+# 2. Subir tráfego de leituras gradualmente após verificar /api/health e /api/ledger/verify
+./deploy/vps-br/swap-traffic.sh --percent 10 --preprod-upstream https://pre-prod.capiba.org
 ./deploy/vps-br/swap-traffic.sh --percent 50
-./deploy/vps-br/swap-traffic.sh --percent 100   # Cutover total para pre-prod
+
+# 3. Cutover blue-green completo (freeze -> checkpoint -> sync -> promote)
+./deploy/vps-br/swap-traffic.sh --mode blue-green-cutover --preprod-upstream https://pre-prod.capiba.org --dry-run
+./deploy/vps-br/swap-traffic.sh --mode blue-green-cutover --preprod-upstream https://pre-prod.capiba.org
 
 # Rollback instantâneo (100% volta para prod local)
 ./deploy/vps-br/swap-traffic.sh --percent 0
@@ -326,7 +336,31 @@ O Caddy em `prod` suporta divisão ponderada de tráfego com healthcheck ativo (
 
 O mesmo ajuste pode ser feito declarativamente pelo workflow `infra-tofu.yml` informando `canary_weight_percent` (`0`..`100`) e `preprod_upstream`.
 
-### 9.9 Otimizações Avançadas de RAM e Disco
+### 9.9 Federação mTLS sobre HTTPS (`:8443` / `fed.<domínio>`)
+
+Para autenticar comunicação S2 (outbox/events) e P3 (cerimônias FROST/governança) entre nós com mTLS sobre HTTPS:
+
+1. **Gerar CA raiz da federação e certificados por nó** (`extendedKeyUsage = serverAuth,clientAuth`, SAN DNS/IP + relatório de fingerprints SHA-256):
+
+```bash
+./deploy/vps-br/gen-mtls-certs.sh --out-dir ./certs/mtls --domain capiba.org --nodes primary,idp,replica-ne,guardian-1
+```
+
+2. **Configurar o nó no `.env`** (usando [`deploy/Caddyfile.mtls`](../deploy/Caddyfile.mtls), que exige `client_auth { mode require_and_verify }`, remove qualquer `X-Capiba-Mtls-*` enviado pelo cliente e injeta `X-Capiba-Mtls-Subject` / `X-Capiba-Mtls-Fingerprint` confiáveis para `capiba-api:8000`):
+
+```env
+CAPIBA_CADDYFILE=./deploy/Caddyfile.mtls
+CAPIBA_MTLS_DIR=./certs/mtls/nodes/primary
+CAPIBA_MTLS_REQUIRED=true
+CAPIBA_MTLS_CA_CERT_PATH=/etc/capiba/mtls/ca.crt
+CAPIBA_MTLS_CLIENT_CERT_PATH=/etc/capiba/mtls/node.crt
+CAPIBA_MTLS_CLIENT_KEY_PATH=/etc/capiba/mtls/node.key
+CAPIBA_MTLS_ALLOWED_FINGERPRINTS=<fp_node_1>,<fp_node_2>
+```
+
+Quando `CAPIBA_MTLS_DIR` não está definido, `docker-compose.yml` monta `./deploy/mtls-empty:/etc/capiba/mtls:ro` para manter o boot funcional sem mTLS.
+
+### 9.10 Otimizações Avançadas de RAM e Disco
 
 1. **Binário Rust enxuto (`Cargo.toml` `[profile.release]`)**: `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` e `panic = "abort"`, reduzindo tamanho do executável/imagem Docker e páginas de código residentes.
 2. **Alocador glibc & Runtime Tokio (`CAPIBA_WORKER_THREADS`, `CAPIBA_MAX_BLOCKING_THREADS`, `MALLOC_ARENA_MAX=2`)**: limita arenas da glibc e reduz o pool de threads bloqueantes do Tokio de `512` (padrão) para `8` (`low_memory_profile`) ou `16` (`prod`), preservando o stack padrão necessário ao `ML-DSA-65`.

@@ -252,15 +252,60 @@ async fn federation_status_hyparview_2pc_frost_3of5_custody_and_peaceful_fork_ma
         "FROST ceremony replay must be rejected: {replay_res}"
     );
 
-    // 4. Peaceful ForkManifest export
-    let (st, _, fork_res) = send(
+    // 4. Peaceful ForkManifest export:
+    // 4a. Read/export (apply_refusal: false) stays open per Cláusula Pétrea IV
+    let fork_id = "capiba-recife-community-fork";
+    let fork_reason = "Auditoria popular independente sem aprisionamento (Cláusula Pétrea 4)";
+    let (st, _, fork_read_res) = send(
         &app,
         Method::POST,
         "/api/federation/fork-manifest",
         &[],
         Some(json!({
-            "fork_id": "capiba-recife-community-fork",
-            "reason": "Auditoria popular independente sem aprisionamento (Cláusula Pétrea 4)",
+            "fork_id": fork_id,
+            "reason": fork_reason,
+            "apply_refusal": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fork manifest read/export failed: {fork_read_res}");
+    assert_eq!(fork_read_res["verified"], true);
+
+    // 4b. Anonymous refusal (apply_refusal: true) MUST be rejected (401/403)
+    let (st, _, anon_refuse_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/fork-manifest",
+        &[],
+        Some(json!({
+            "fork_id": fork_id,
+            "reason": fork_reason,
+            "apply_refusal": true
+        })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN,
+        "anonymous fork refusal must be rejected, got {st}: {anon_refuse_res}"
+    );
+
+    // 4c. Operator-signed refusal (apply_refusal: true) succeeds
+    let target_id_hex = hex::encode(capiba_core::sha256::sha256(fork_id.as_bytes()));
+    let n_fork = "fork-op-1";
+    let msg_fork = format!("capiba:federation:fork-refusal:v1|{fork_id}|{target_id_hex}|{n_fork}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_fork);
+    let (st, _, fork_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/fork-manifest",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_fork),
+        ],
+        Some(json!({
+            "fork_id": fork_id,
+            "reason": fork_reason,
             "apply_refusal": true
         })),
     )

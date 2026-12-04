@@ -463,7 +463,20 @@ pub async fn sync_sipia_cts(
                 parent_unit_id = COALESCE(excluded.parent_unit_id, authority_units.parent_unit_id),
                 name = excluded.name,
                 policy_domain_code = 'infancia_juventude',
-                official_channels_json = excluded.official_channels_json,
+                official_channels_json = json_patch(
+                    CASE
+                        WHEN json_valid(excluded.official_channels_json)
+                         AND json_type(excluded.official_channels_json) = 'object'
+                        THEN excluded.official_channels_json
+                        ELSE '{}'
+                    END,
+                    CASE
+                        WHEN json_valid(authority_units.official_channels_json)
+                         AND json_type(authority_units.official_channels_json) = 'object'
+                        THEN authority_units.official_channels_json
+                        ELSE '{}'
+                    END
+                ),
                 active = 1",
         )?;
 

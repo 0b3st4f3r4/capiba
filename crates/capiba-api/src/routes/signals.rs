@@ -20,8 +20,9 @@ use capiba_store::algedonia_repo::{
 };
 use capiba_store::auth_repo::{
     TerritorialEligibilityPass, check_territory_eligibility, current_epoch_day,
-    verify_territorial_eligibility_pass,
+    verify_territorial_eligibility_pass_against_trusted,
 };
+use capiba_store::db::Connection;
 use capiba_store::error::StoreError;
 use capiba_store::geo_repo::{parse_device_coords, verify_device_in_territory};
 use capiba_store::ledger_repo::utc_now_iso;
@@ -46,11 +47,14 @@ use crate::dto::{
 };
 use crate::error::ApiResult;
 use crate::security::{
-    authorize_operator_or_citizen, header_str, verify_and_consume_ephemeral_pass,
-    verify_operator_headers,
+    authorize_operator_or_citizen, has_operator_headers, header_str,
+    verify_and_consume_ephemeral_pass, verify_operator_headers,
 };
 use crate::state::{
     AppState, extract_session_token, require_citizen_sync, run_db, run_dual_db,
+};
+use crate::sync::{
+    emit_capability_pair_for_pass, emit_consumed_capability_outbox_event, emit_signal_outbox_event,
 };
 
 pub async fn preview_routing_handler(
@@ -102,12 +106,16 @@ pub async fn create_signal_handler(
         .or_else(|| header_str(&headers, "x-capiba-signature"));
     let salt = state.salt.clone();
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let coords = match (body.device_lat, body.device_lon) {
         (Some(lat), Some(lon)) => Some(parse_device_coords(lat, lon, body.device_accuracy_m)?),
         _ => None,
     };
+    let use_pass_only = body.eligibility_pass.is_some();
 
-    let receipt = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_create = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let loc_ver = verify_device_in_territory(
             pub_conn,
             &body.territory_id,
@@ -126,6 +134,7 @@ pub async fn create_signal_handler(
             let ephem_pk = verify_and_consume_ephemeral_pass(
                 pub_conn,
                 kp.as_ref(),
+                &trusted_pks,
                 pass,
                 &body.territory_id,
                 nonce.as_deref(),
@@ -133,8 +142,25 @@ pub async fn create_signal_handler(
                 "signal",
                 msg.as_bytes(),
             )?;
+            let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+            let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                .to_rfc3339();
+            emit_capability_pair_for_pass(
+                pub_conn,
+                &node_id,
+                &ed_seed,
+                "signal",
+                &ephem_pk,
+                nonce_str,
+                &expires_at,
+            )?;
             sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes())
         } else {
+            let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                status: 403,
+                message: String::from("Sessão cidadã indisponível neste papel de nó."),
+            })?;
             let citizen = require_citizen_sync(id_conn, token.as_deref())?;
             let elig = check_territory_eligibility(
                 id_conn,
@@ -158,7 +184,8 @@ pub async fn create_signal_handler(
             pseudonymize_actor(&format!("acct:{}", citizen.id), &body.territory_id, &salt)
         };
 
-        submit_signal(
+        let urgent = body.severity >= 4;
+        let receipt = submit_signal(
             pub_conn,
             &SubmitSignalInput {
                 territory_id: body.territory_id,
@@ -174,9 +201,25 @@ pub async fn create_signal_handler(
                 location_verification_status: String::from(loc_ver.status.as_code()),
             },
             None,
-        )
-    })
-    .await?;
+        )?;
+        let _ = emit_signal_outbox_event(
+            pub_conn,
+            &node_id,
+            &ed_seed,
+            &receipt.signal_id,
+            urgent,
+        )?;
+        Ok(receipt)
+    };
+
+    let receipt = if use_pass_only {
+        run_db(&state, move |pub_conn| exec_create(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_create(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
 
     Ok((StatusCode::CREATED, Json(receipt)))
 }
@@ -242,13 +285,19 @@ pub async fn corroborate_handler(
         .or_else(|| header_str(&headers, "x-capiba-signature"));
     let salt = state.salt.clone();
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
     let op_keys = state.operator_public_keys_hex.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let coords = match (body.device_lat, body.device_lon) {
         (Some(lat), Some(lon)) => Some(parse_device_coords(lat, lon, body.device_accuracy_m)?),
         _ => None,
     };
+    let can_avoid_identity_db = (body.corroborator_type == "citizen"
+        && body.eligibility_pass.is_some())
+        || (body.corroborator_type != "citizen" && has_operator_headers(&headers));
 
-    let receipt = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_corroborate = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let sig_territory: String = pub_conn
             .query_row(
                 "SELECT territory_id FROM algedonic_signals WHERE id = ?1",
@@ -260,14 +309,12 @@ pub async fn corroborate_handler(
         let actor_hash = if body.corroborator_type == "citizen" {
             let _ = verify_device_in_territory(pub_conn, &sig_territory, coords.as_ref(), None)?;
             if let Some(ref pass) = body.eligibility_pass {
-                let msg = format!(
-                    "capiba:corroborate:v1|{}|{}",
-                    signal_id,
-                    nonce.as_deref().unwrap_or("")
-                );
+                let nonce_str = nonce.as_deref().unwrap_or("");
+                let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
                 let ephem_pk = verify_and_consume_ephemeral_pass(
                     pub_conn,
                     kp.as_ref(),
+                    &trusted_pks,
                     pass,
                     &sig_territory,
                     nonce.as_deref(),
@@ -275,8 +322,25 @@ pub async fn corroborate_handler(
                     "corroborate",
                     msg.as_bytes(),
                 )?;
+                let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+                let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                    .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                    .to_rfc3339();
+                emit_capability_pair_for_pass(
+                    pub_conn,
+                    &node_id,
+                    &ed_seed,
+                    "corroborate",
+                    &ephem_pk,
+                    nonce_str,
+                    &expires_at,
+                )?;
                 sha256_hex(format!("{}:{}", ephem_pk, sig_territory).as_bytes())
             } else {
+                let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                    status: 403,
+                    message: String::from("Sessão cidadã indisponível neste papel de nó."),
+                })?;
                 let citizen = require_citizen_sync(id_conn, token.as_deref())?;
                 let elig = check_territory_eligibility(
                     id_conn,
@@ -307,21 +371,38 @@ pub async fn corroborate_handler(
                 org_id,
                 nonce.as_deref().unwrap_or("")
             );
-            authorize_operator_or_citizen(
-                id_conn,
+            if let Some(id_conn) = id_conn_opt {
+                authorize_operator_or_citizen(
+                    id_conn,
+                    pub_conn,
+                    &headers,
+                    &op_keys,
+                    !op_keys.is_empty(),
+                    nonce.as_deref(),
+                    sig_hex.as_deref(),
+                    "corroborate-org",
+                    op_msg.as_bytes(),
+                )?;
+            } else if verify_operator_headers(
                 pub_conn,
                 &headers,
                 &op_keys,
-                !op_keys.is_empty(),
                 nonce.as_deref(),
                 sig_hex.as_deref(),
                 "corroborate-org",
                 op_msg.as_bytes(),
-            )?;
+            )?
+            .is_none()
+            {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+                });
+            }
             pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &salt)
         };
 
-        corroborate_signal(
+        let receipt = corroborate_signal(
             pub_conn,
             &signal_id,
             &body.corroborator_type,
@@ -329,9 +410,25 @@ pub async fn corroborate_handler(
             body.community_org_id.as_deref(),
             body.note.as_deref(),
             None,
-        )
-    })
-    .await?;
+        )?;
+        let _ = emit_signal_outbox_event(
+            pub_conn,
+            &node_id,
+            &ed_seed,
+            &signal_id,
+            receipt.current_escalation_stage >= 2,
+        )?;
+        Ok(receipt)
+    };
+
+    let receipt = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| exec_corroborate(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_corroborate(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
 
     Ok(Json(receipt))
 }
@@ -354,12 +451,16 @@ pub async fn me_too_handler(
         .or_else(|| header_str(&headers, "x-capiba-signature"));
     let salt = state.salt.clone();
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let coords = match (body.device_lat, body.device_lon) {
         (Some(lat), Some(lon)) => Some(parse_device_coords(lat, lon, body.device_accuracy_m)?),
         _ => None,
     };
+    let use_pass_only = body.eligibility_pass.is_some();
 
-    let receipt = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_me_too = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let sig_territory: String = pub_conn
             .query_row(
                 "SELECT territory_id FROM algedonic_signals WHERE id = ?1",
@@ -370,14 +471,12 @@ pub async fn me_too_handler(
         let _ = verify_device_in_territory(pub_conn, &sig_territory, coords.as_ref(), None)?;
 
         let actor_hash = if let Some(ref pass) = body.eligibility_pass {
-            let msg = format!(
-                "capiba:corroborate:v1|{}|{}",
-                signal_id,
-                nonce.as_deref().unwrap_or("")
-            );
+            let nonce_str = nonce.as_deref().unwrap_or("");
+            let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
             let ephem_pk = verify_and_consume_ephemeral_pass(
                 pub_conn,
                 kp.as_ref(),
+                &trusted_pks,
                 pass,
                 &sig_territory,
                 nonce.as_deref(),
@@ -385,8 +484,25 @@ pub async fn me_too_handler(
                 "corroborate",
                 msg.as_bytes(),
             )?;
+            let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+            let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                .to_rfc3339();
+            emit_capability_pair_for_pass(
+                pub_conn,
+                &node_id,
+                &ed_seed,
+                "corroborate",
+                &ephem_pk,
+                nonce_str,
+                &expires_at,
+            )?;
             sha256_hex(format!("{}:{}", ephem_pk, sig_territory).as_bytes())
         } else {
+            let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                status: 403,
+                message: String::from("Sessão cidadã indisponível neste papel de nó."),
+            })?;
             let citizen = require_citizen_sync(id_conn, token.as_deref())?;
             let elig =
                 check_territory_eligibility(id_conn, pub_conn, &citizen, &sig_territory)?;
@@ -401,7 +517,7 @@ pub async fn me_too_handler(
             pseudonymize_actor(&format!("acct:{}", citizen.id), &sig_territory, &salt)
         };
 
-        corroborate_signal(
+        let receipt = corroborate_signal(
             pub_conn,
             &signal_id,
             "citizen",
@@ -409,9 +525,25 @@ pub async fn me_too_handler(
             None,
             body.note.as_deref(),
             None,
-        )
-    })
-    .await?;
+        )?;
+        let _ = emit_signal_outbox_event(
+            pub_conn,
+            &node_id,
+            &ed_seed,
+            &signal_id,
+            receipt.current_escalation_stage >= 2,
+        )?;
+        Ok(receipt)
+    };
+
+    let receipt = if use_pass_only {
+        run_db(&state, move |pub_conn| exec_me_too(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_me_too(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
 
     Ok(Json(receipt))
 }
@@ -423,7 +555,11 @@ pub async fn add_authority_handler(
     Json(body): Json<AddAuthorityReq>,
 ) -> ApiResult<(StatusCode, Json<LedgerEventApiOut>)> {
     let op_keys = state.operator_public_keys_hex.clone();
-    let entry = run_dual_db(&state, move |id_conn, pub_conn| {
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
+    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
+
+    let exec_add = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let nonce = header_str(&headers, "x-capiba-nonce");
         let msg = format!(
             "capiba:add-authority:v1|{}|{}|{}",
@@ -431,18 +567,35 @@ pub async fn add_authority_handler(
             body.authority_unit_id,
             nonce.as_deref().unwrap_or("")
         );
-        authorize_operator_or_citizen(
-            id_conn,
+        if let Some(id_conn) = id_conn_opt {
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                &headers,
+                &op_keys,
+                false,
+                nonce.as_deref(),
+                None,
+                "add-authority",
+                msg.as_bytes(),
+            )?;
+        } else if verify_operator_headers(
             pub_conn,
             &headers,
             &op_keys,
-            false,
             nonce.as_deref(),
             None,
             "add-authority",
             msg.as_bytes(),
-        )?;
-        add_co_responsible_authority(
+        )?
+        .is_none()
+        {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            });
+        }
+        let entry = add_co_responsible_authority(
             pub_conn,
             &signal_id,
             &body.authority_unit_id,
@@ -450,9 +603,19 @@ pub async fn add_authority_handler(
             body.activation_stage,
             &body.added_by_org_id,
             &body.justification,
-        )
-    })
-    .await?;
+        )?;
+        let _ = emit_signal_outbox_event(pub_conn, &node_id, &ed_seed, &signal_id, false)?;
+        Ok(entry)
+    };
+
+    let entry = if use_operator_only {
+        run_db(&state, move |pub_conn| exec_add(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_add(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
     Ok((StatusCode::CREATED, Json(entry.into())))
 }
 
@@ -863,13 +1026,17 @@ pub async fn respond_signal_handler(
 ) -> ApiResult<Json<LedgerEventApiOut>> {
     let token = extract_session_token(&headers);
     let op_keys = state.operator_public_keys_hex.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let nonce = body
         .nonce
         .clone()
         .or_else(|| header_str(&headers, "x-capiba-nonce"));
     let body_sig = body.signature_hex.clone();
+    let can_avoid_identity_db = header_str(&headers, "x-capiba-pubkey").is_some()
+        || (!state.role.has_identity_db() && has_operator_headers(&headers));
 
-    let entry = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_respond = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let channels_raw: Option<String> = pub_conn
             .query_row(
                 "SELECT official_channels_json FROM authority_units WHERE id = ?1",
@@ -938,6 +1105,13 @@ pub async fn respond_signal_handler(
                     message: String::from("Nonce de resposta já utilizado (replay bloqueado)."),
                 });
             }
+            let _ = emit_consumed_capability_outbox_event(
+                pub_conn,
+                &node_id,
+                &ed_seed,
+                &cap_id,
+                &expires_at,
+            )?;
             true
         } else if verify_operator_headers(
             pub_conn,
@@ -952,6 +1126,10 @@ pub async fn respond_signal_handler(
         {
             body.verified_by_authority
         } else {
+            let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                status: 403,
+                message: String::from("Sessão cidadã indisponível neste papel de nó."),
+            })?;
             let _citizen = require_citizen_sync(id_conn, token.as_deref())?;
             let proto_url = body
                 .official_protocol_url
@@ -1005,26 +1183,39 @@ pub async fn respond_signal_handler(
             false
         };
 
-        record_authority_response(
+        let entry = record_authority_response(
             pub_conn,
             &signal_id,
             &body.authority_unit_id,
             &body.summary,
             body.evidence_hash.as_deref(),
             verified_by_authority,
-        )
-    })
-    .await?;
+        )?;
+        let _ = emit_signal_outbox_event(pub_conn, &node_id, &ed_seed, &signal_id, false)?;
+        Ok(entry)
+    };
+
+    let entry = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| exec_respond(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_respond(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
     Ok(Json(entry.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_community_contest_or_confirm(
-    id_conn: &mut capiba_store::db::Connection,
-    pub_conn: &mut capiba_store::db::Connection,
+    id_conn_opt: Option<&Connection>,
+    pub_conn: &mut Connection,
     headers: &HeaderMap,
     kp: &capiba_store::pqc::HybridKeypair,
+    trusted_idp_pubkeys: &[HybridPublicKeyInfo],
     op_keys: &[String],
+    node_id: &str,
+    ed_seed: &[u8; 32],
     signal_id: &str,
     action_kind: &str,
     community_org_id: Option<&str>,
@@ -1058,7 +1249,12 @@ fn run_community_contest_or_confirm(
             .map_err(|_| StoreError::NotFound(format!("Sinal inexistente: {signal_id}")))?;
 
         let resolved_pk = if let Some(pass) = eligibility_pass {
-            if !verify_territorial_eligibility_pass(kp, pass) {
+            let local_pk = kp.public_key_info();
+            if !verify_territorial_eligibility_pass_against_trusted(
+                &local_pk,
+                trusted_idp_pubkeys,
+                pass,
+            ) {
                 return Err(StoreError::Auth {
                     status: 401,
                     message: String::from("Passe territorial efêmero inválido."),
@@ -1112,8 +1308,19 @@ fn run_community_contest_or_confirm(
                     message: String::from("Nonce de atestação já utilizado (replay bloqueado)."),
                 });
             }
+            let _ = emit_consumed_capability_outbox_event(
+                pub_conn,
+                node_id,
+                ed_seed,
+                &cap_id,
+                &expires_at,
+            )?;
             ephem
         } else {
+            let id_conn = id_conn_opt.ok_or_else(|| StoreError::Auth {
+                status: 403,
+                message: String::from("Sessão cidadã indisponível neste papel de nó."),
+            })?;
             let token = extract_session_token(headers);
             let citizen = require_citizen_sync(id_conn, token.as_deref())?;
             let elig =
@@ -1157,6 +1364,13 @@ fn run_community_contest_or_confirm(
                 evidence_hash: evidence_hash.map(str::to_owned),
             },
         )?;
+        let _ = emit_signal_outbox_event(
+            pub_conn,
+            node_id,
+            ed_seed,
+            signal_id,
+            action_kind == "contest",
+        )?;
         Ok(serde_json::to_value(receipt)?)
     } else {
         let org_id = org_opt.unwrap_or("");
@@ -1166,17 +1380,34 @@ fn run_community_contest_or_confirm(
             org_id,
             nonce.unwrap_or("")
         );
-        authorize_operator_or_citizen(
-            id_conn,
+        if let Some(id_conn) = id_conn_opt {
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                headers,
+                op_keys,
+                !op_keys.is_empty(),
+                nonce,
+                None,
+                "osc-attest",
+                op_msg.as_bytes(),
+            )?;
+        } else if verify_operator_headers(
             pub_conn,
             headers,
             op_keys,
-            !op_keys.is_empty(),
             nonce,
             None,
             "osc-attest",
             op_msg.as_bytes(),
-        )?;
+        )?
+        .is_none()
+        {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            });
+        }
 
         let entry = if action_kind == "contest" {
             let contested = contested_authority_id
@@ -1198,6 +1429,13 @@ fn run_community_contest_or_confirm(
         } else {
             confirm_community_resolution(pub_conn, signal_id, org_id, summary, evidence_hash)?
         };
+        let _ = emit_signal_outbox_event(
+            pub_conn,
+            node_id,
+            ed_seed,
+            signal_id,
+            action_kind == "contest",
+        )?;
         Ok(serde_json::to_value(LedgerEventApiOut::from(entry))?)
     }
 }
@@ -1209,18 +1447,32 @@ pub async fn contest_signal_handler(
     Json(body): Json<ContestResponseReq>,
 ) -> ApiResult<Json<Value>> {
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
     let op_keys = state.operator_public_keys_hex.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let nonce = body
         .nonce
         .clone()
         .or_else(|| header_str(&headers, "x-capiba-nonce"));
-    let out = run_dual_db(&state, move |id_conn, pub_conn| {
+    let can_avoid_identity_db = body.eligibility_pass.is_some()
+        || (body
+            .community_org_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            && has_operator_headers(&headers));
+
+    let exec_fn = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         run_community_contest_or_confirm(
-            id_conn,
+            id_conn_opt,
             pub_conn,
             &headers,
             kp.as_ref(),
+            &trusted_pks,
             &op_keys,
+            &node_id,
+            &ed_seed,
             &signal_id,
             "contest",
             body.community_org_id.as_deref(),
@@ -1232,8 +1484,15 @@ pub async fn contest_signal_handler(
             body.eligibility_pass.as_ref(),
             nonce.as_deref(),
         )
-    })
-    .await?;
+    };
+    let out = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| exec_fn(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_fn(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
     Ok(Json(out))
 }
 
@@ -1244,7 +1503,10 @@ pub async fn escalate_signal_handler(
     Json(body): Json<EscalateReq>,
 ) -> ApiResult<Json<LedgerEventApiOut>> {
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
     let op_keys = state.operator_public_keys_hex.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let nonce = body
         .nonce
         .clone()
@@ -1253,8 +1515,10 @@ pub async fn escalate_signal_handler(
         .signature_hex
         .clone()
         .or_else(|| header_str(&headers, "x-capiba-signature"));
+    let can_avoid_identity_db = body.eligibility_pass.is_some()
+        || (!state.role.has_identity_db() && has_operator_headers(&headers));
 
-    let entry = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_escalate = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let sig_territory: String = pub_conn
             .query_row(
                 "SELECT territory_id FROM algedonic_signals WHERE id = ?1",
@@ -1270,9 +1534,10 @@ pub async fn escalate_signal_handler(
         );
 
         if let Some(ref pass) = body.eligibility_pass {
-            verify_and_consume_ephemeral_pass(
+            let ephem_pk = verify_and_consume_ephemeral_pass(
                 pub_conn,
                 kp.as_ref(),
+                &trusted_pks,
                 pass,
                 &sig_territory,
                 nonce.as_deref(),
@@ -1280,7 +1545,20 @@ pub async fn escalate_signal_handler(
                 "escalate",
                 msg.as_bytes(),
             )?;
-        } else {
+            let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+            let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                .to_rfc3339();
+            emit_capability_pair_for_pass(
+                pub_conn,
+                &node_id,
+                &ed_seed,
+                "escalate",
+                &ephem_pk,
+                nonce.as_deref().unwrap_or(""),
+                &expires_at,
+            )?;
+        } else if let Some(id_conn) = id_conn_opt {
             authorize_operator_or_citizen(
                 id_conn,
                 pub_conn,
@@ -1292,11 +1570,36 @@ pub async fn escalate_signal_handler(
                 "escalate",
                 msg.as_bytes(),
             )?;
+        } else if verify_operator_headers(
+            pub_conn,
+            &headers,
+            &op_keys,
+            nonce.as_deref(),
+            sig_hex.as_deref(),
+            "escalate",
+            msg.as_bytes(),
+        )?
+        .is_none()
+        {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            });
         }
 
-        escalate_overdue_signal(pub_conn, &signal_id, &body.summary)
-    })
-    .await?;
+        let entry = escalate_overdue_signal(pub_conn, &signal_id, &body.summary)?;
+        let _ = emit_signal_outbox_event(pub_conn, &node_id, &ed_seed, &signal_id, true)?;
+        Ok(entry)
+    };
+
+    let entry = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| exec_escalate(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_escalate(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
     Ok(Json(entry.into()))
 }
 
@@ -1307,18 +1610,32 @@ pub async fn confirm_resolution_handler(
     Json(body): Json<ConfirmResolutionReq>,
 ) -> ApiResult<Json<Value>> {
     let kp = Arc::clone(&state.keypair);
+    let trusted_pks = state.trusted_idp_pubkeys.clone();
     let op_keys = state.operator_public_keys_hex.clone();
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let nonce = body
         .nonce
         .clone()
         .or_else(|| header_str(&headers, "x-capiba-nonce"));
-    let out = run_dual_db(&state, move |id_conn, pub_conn| {
+    let can_avoid_identity_db = body.eligibility_pass.is_some()
+        || (body
+            .community_org_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            && has_operator_headers(&headers));
+
+    let exec_fn = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         run_community_contest_or_confirm(
-            id_conn,
+            id_conn_opt,
             pub_conn,
             &headers,
             kp.as_ref(),
+            &trusted_pks,
             &op_keys,
+            &node_id,
+            &ed_seed,
             &signal_id,
             "confirm_resolution",
             body.community_org_id.as_deref(),
@@ -1330,7 +1647,14 @@ pub async fn confirm_resolution_handler(
             body.eligibility_pass.as_ref(),
             nonce.as_deref(),
         )
-    })
-    .await?;
+    };
+    let out = if can_avoid_identity_db {
+        run_db(&state, move |pub_conn| exec_fn(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_fn(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
     Ok(Json(out))
 }

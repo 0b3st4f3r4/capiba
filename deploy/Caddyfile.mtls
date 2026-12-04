@@ -1,0 +1,40 @@
+www.{$CAPIBA_DOMAIN:capiba.org} {
+	redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
+}
+
+{$CAPIBA_DOMAIN:capiba.org} {
+	encode zstd gzip
+
+	reverse_proxy {$CAPIBA_PRIMARY_UPSTREAM:capiba-api:8000} {
+		header_up -X-Capiba-Mtls-Subject
+		header_up -X-Capiba-Mtls-Fingerprint
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}
+
+fed.{$CAPIBA_DOMAIN:capiba.org}:8443, :8443 {
+	encode zstd gzip
+
+	tls {$CAPIBA_MTLS_SERVER_CERT:/etc/capiba/mtls/node.crt} {$CAPIBA_MTLS_SERVER_KEY:/etc/capiba/mtls/node.key} {
+		client_auth {
+			mode require_and_verify
+			trust_pool file {
+				pem_file /etc/capiba/mtls/ca.crt
+			}
+		}
+	}
+
+	reverse_proxy capiba-api:8000 {
+		header_up -X-Capiba-Mtls-Subject
+		header_up -X-Capiba-Mtls-Fingerprint
+		header_up X-Capiba-Mtls-Subject {http.request.tls.client.subject}
+		header_up X-Capiba-Mtls-Fingerprint {http.request.tls.client.fingerprint}
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}

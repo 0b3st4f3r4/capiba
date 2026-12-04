@@ -23,12 +23,23 @@ services:
         required: false
     environment:
       CAPIBA_ENV: "${CAPIBA_ENV:-prod}"
+      CAPIBA_NODE_ROLE: "${CAPIBA_NODE_ROLE:-primary}"
+      CAPIBA_NODE_ID: "${CAPIBA_NODE_ID:-}"
+      CAPIBA_TRUSTED_IDP_PUBKEYS: "${CAPIBA_TRUSTED_IDP_PUBKEYS:-}"
       CAPIBA_BIND: "0.0.0.0:8000"
       CAPIBA_DB_PATH: /app/data/capiba_brasil.db
       CAPIBA_IDENTITY_DB_PATH: /app/data/capiba_identity.db
       CAPIBA_STATIC_DATA_DIR: /app/data/static
       CAPIBA_WEB_DIR: /app/web
       CAPIBA_MERKLE_ANCHOR_PATH: /app/data/merkle_anchors.jsonl
+      CAPIBA_BACKUP_DIR: "${CAPIBA_BACKUP_DIR:-/app/data/backups}"
+      CAPIBA_STATIC_GEOJSON_URL: "${CAPIBA_STATIC_GEOJSON_URL:-}"
+      CAPIBA_CORPUS_BUNDLE_DIR: "${CAPIBA_CORPUS_BUNDLE_DIR:-}"
+      CAPIBA_MTLS_REQUIRED: "${CAPIBA_MTLS_REQUIRED:-false}"
+      CAPIBA_MTLS_CA_CERT_PATH: "${CAPIBA_MTLS_CA_CERT_PATH:-}"
+      CAPIBA_MTLS_CLIENT_CERT_PATH: "${CAPIBA_MTLS_CLIENT_CERT_PATH:-}"
+      CAPIBA_MTLS_CLIENT_KEY_PATH: "${CAPIBA_MTLS_CLIENT_KEY_PATH:-}"
+      CAPIBA_MTLS_ALLOWED_FINGERPRINTS: "${CAPIBA_MTLS_ALLOWED_FINGERPRINTS:-}"
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       CAPIBA_WORKER_THREADS: "${CAPIBA_WORKER_THREADS:-}"
       CAPIBA_MAX_BLOCKING_THREADS: "${CAPIBA_MAX_BLOCKING_THREADS:-16}"
@@ -48,6 +59,7 @@ services:
       LITESTREAM_SECRET_ACCESS_KEY: "${LITESTREAM_SECRET_ACCESS_KEY:-}"
     volumes:
       - capiba_data:/app/data
+      - ${CAPIBA_MTLS_DIR:-./deploy/mtls-empty}:/etc/capiba/mtls:ro
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -81,12 +93,16 @@ services:
       CAPIBA_PREPROD_UPSTREAM: "${CAPIBA_PREPROD_UPSTREAM:-}"
       CAPIBA_PROD_WEIGHT: "${CAPIBA_PROD_WEIGHT:-100}"
       CAPIBA_PREPROD_WEIGHT: "${CAPIBA_PREPROD_WEIGHT:-0}"
+      CAPIBA_MTLS_SERVER_CERT: "${CAPIBA_MTLS_SERVER_CERT:-/etc/capiba/mtls/node.crt}"
+      CAPIBA_MTLS_SERVER_KEY: "${CAPIBA_MTLS_SERVER_KEY:-/etc/capiba/mtls/node.key}"
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
+      - "${CAPIBA_MTLS_PORT:-8443}:8443"
     volumes:
       - ${CAPIBA_CADDYFILE:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ${CAPIBA_MTLS_DIR:-./deploy/mtls-empty}:/etc/capiba/mtls:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:

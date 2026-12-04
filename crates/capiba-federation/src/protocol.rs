@@ -4,7 +4,7 @@
 //! post-quantum `ML-DSA-65` hybrid references, strict `Ed25519` peer announcements,
 //! and peaceful zero-lock-in [`ForkManifest`] lineage forks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capiba_core::sha256::{sha256, sha256_hex};
@@ -20,12 +20,14 @@ use frost_ed25519::{Identifier, SigningPackage};
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::custody::CustodyLedger;
 use crate::error::FederationError;
 use crate::frost::{
-    CeremonyKey, SigningOutcome, SingleUseNonceStore, aggregate_with_independent_verification,
-    run_dkg_3_rounds, verify_group_signature,
+    CeremonyKey, GuardianEpochState, SigningOutcome, SingleUseNonceStore,
+    aggregate_with_independent_verification, run_dkg_3_rounds, run_dkg_for_identifiers,
+    verify_group_signature,
 };
 use crate::governance::ForkLocalLineage;
 use crate::hyparview::PeerId;
@@ -776,4 +778,799 @@ fn identifier_to_u16(id: &Identifier) -> Option<u16> {
     } else {
         None
     }
+}
+
+/// Result of an epoch-scoped distributed key generation ceremony containing the committee's
+/// shared public package and each guardian's [`GuardianEpochState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributedDkgResult {
+    /// Epoch number for which keys were generated.
+    pub epoch: u64,
+    /// Threshold `t` (`2 <= threshold <= total_signers`).
+    pub threshold: u16,
+    /// Total committee size `n`.
+    pub total_signers: u16,
+    /// Hex-encoded 32-byte FROST group Ed25519 verifying key.
+    pub group_verifying_key_hex: String,
+    /// Hex-encoded serialized shared `PublicKeyPackage`.
+    pub public_key_package_hex: String,
+    /// Authorized guardians for this epoch (sorted by `frost_identifier`).
+    pub guardians: Vec<GuardianNodeInfo>,
+    /// Per-guardian epoch key states ready for sealed persistence in `GUARDIAN_EPOCH_KEYS`.
+    pub per_guardian_states: BTreeMap<u16, GuardianEpochState>,
+}
+
+impl DistributedDkgResult {
+    /// Persists the [`GuardianEpochState`] for `guardian_id` into `custody_ledger`.
+    pub fn persist_guardian_epoch(
+        &self,
+        custody_ledger: &CustodyLedger,
+        guardian_id: u16,
+    ) -> Result<(), FederationError> {
+        let state = self
+            .per_guardian_states
+            .get(&guardian_id)
+            .ok_or_else(|| {
+                FederationError::FrostProtocol(format!(
+                    "guardian_id {guardian_id} not present in DKG epoch {}",
+                    self.epoch
+                ))
+            })?;
+        state.save_to_custody(custody_ledger)
+    }
+}
+
+/// Runs a 3-round Feldman VSS DKG ceremony for `epoch` across `guardians`, validates every
+/// guardian's ML-DSA-65 public key, and optionally persists `local_guardian_id`'s sealed
+/// [`GuardianEpochState`] into `custody_ledger` (`GUARDIAN_EPOCH_KEYS`).
+pub fn run_distributed_dkg_epoch(
+    epoch: u64,
+    threshold: u16,
+    guardians: &[GuardianNodeInfo],
+    local_guardian_id: Option<u16>,
+    custody_ledger: Option<&CustodyLedger>,
+    deterministic_seed: Option<[u8; 32]>,
+) -> Result<DistributedDkgResult, FederationError> {
+    let total_signers = u16::try_from(guardians.len()).map_err(|_| {
+        FederationError::InvalidConfiguration("guardian committee size exceeds u16::MAX")
+    })?;
+    if threshold < 2 || total_signers < threshold {
+        return Err(FederationError::FrostProtocol(
+            "distributed DKG requires 2 <= threshold <= guardians.len()".to_string(),
+        ));
+    }
+
+    let mut sorted_guardians = guardians.to_vec();
+    sorted_guardians.sort_by_key(|g| g.frost_identifier);
+
+    let mut ids = Vec::with_capacity(sorted_guardians.len());
+    let mut seen_ids = BTreeSet::new();
+    for g in &sorted_guardians {
+        if !g.active {
+            return Err(FederationError::InvalidConfiguration(
+                "distributed DKG epoch guardians must all be active",
+            ));
+        }
+        if !seen_ids.insert(g.frost_identifier) {
+            return Err(FederationError::InvalidConfiguration(
+                "duplicate guardian frost_identifier in DKG epoch",
+            ));
+        }
+        let pk_hex = g.ml_dsa_65_public_key_hex.as_deref().ok_or(
+            FederationError::PqcVerification("DKG guardian missing ml_dsa_65_public_key_hex"),
+        )?;
+        let pk_vec = hex::decode(pk_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("ml_dsa_65_public_key_hex: {e}"))
+        })?;
+        let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_vec
+            .try_into()
+            .map_err(|_| FederationError::PqcVerification("invalid ML-DSA-65 public key length"))?;
+        let _ = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| FederationError::PqcVerification("malformed ML-DSA-65 public key"))?;
+        let _ = decode_hex_32(&g.ed25519_public_key_hex, "ed25519_public_key_hex")?;
+
+        let id = Identifier::try_from(g.frost_identifier)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        ids.push(id);
+    }
+
+    let mut rng = match deterministic_seed {
+        Some(seed) => ChaCha20Rng::from_seed(seed),
+        None => ChaCha20Rng::from_entropy(),
+    };
+    let dkg = run_dkg_for_identifiers(threshold, &ids, &mut rng)?;
+
+    let pub_pkg_bytes = dkg
+        .public_key_package
+        .serialize()
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+    let public_key_package_hex = hex::encode(&pub_pkg_bytes);
+    let group_vk_bytes = dkg
+        .public_key_package
+        .verifying_key()
+        .serialize()
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+    let group_verifying_key_hex = hex::encode(&group_vk_bytes);
+
+    let mut per_guardian_states = BTreeMap::new();
+    for g in &sorted_guardians {
+        let id = Identifier::try_from(g.frost_identifier)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let key_pkg = dkg
+            .key_packages
+            .get(&id)
+            .ok_or_else(|| FederationError::FrostProtocol("missing DKG key package".to_string()))?;
+        let mut kp_bytes = key_pkg
+            .serialize()
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let key_package_hex = hex::encode(&kp_bytes);
+        kp_bytes.zeroize();
+
+        let state = GuardianEpochState {
+            epoch,
+            threshold,
+            total_signers,
+            local_guardian_id: g.frost_identifier,
+            key_package_hex,
+            public_key_package_hex: public_key_package_hex.clone(),
+            group_verifying_key_hex: group_verifying_key_hex.clone(),
+            guardians: sorted_guardians.clone(),
+        };
+        per_guardian_states.insert(g.frost_identifier, state);
+    }
+
+    let result = DistributedDkgResult {
+        epoch,
+        threshold,
+        total_signers,
+        group_verifying_key_hex,
+        public_key_package_hex,
+        guardians: sorted_guardians,
+        per_guardian_states,
+    };
+
+    if let Some(ledger) = custody_ledger {
+        let gid = local_guardian_id.ok_or(FederationError::InvalidConfiguration(
+            "local_guardian_id is required when persisting DKG epoch to custody_ledger",
+        ))?;
+        result.persist_guardian_epoch(ledger, gid)?;
+    }
+
+    Ok(result)
+}
+
+/// Networked FROST Round-1 request sent to a guardian node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrostRound1Request {
+    /// DKG epoch whose sealed `KeyPackage` should be used.
+    pub epoch: u64,
+    /// Hex-encoded 32-byte unique ceremony session identifier.
+    pub ceremony_id_hex: String,
+    /// Hex-encoded 32-byte assembly or group session identifier.
+    pub assembly_id_hex: String,
+    /// Hex-encoded 32-byte linear `UCAN` capability digest.
+    pub ucan_cid_hex: String,
+    /// Strictly monotonic ceremony attempt index (`>= 1`).
+    pub attempt: u64,
+    /// Target guardian's 1-based FROST participant identifier.
+    pub guardian_id: u16,
+}
+
+impl FrostRound1Request {
+    /// Decodes the ceremony identifier and typed [`CeremonyKey`].
+    pub fn to_ceremony_parts(&self) -> Result<([u8; 32], CeremonyKey), FederationError> {
+        let ceremony_id = decode_hex_32(&self.ceremony_id_hex, "ceremony_id_hex")?;
+        let key = CeremonyKey {
+            assembly_id: decode_hex_32(&self.assembly_id_hex, "assembly_id_hex")?,
+            ucan_cid: decode_hex_32(&self.ucan_cid_hex, "ucan_cid_hex")?,
+            attempt: self.attempt,
+        };
+        Ok((ceremony_id, key))
+    }
+}
+
+/// Networked FROST Round-1 response emitted by a guardian node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrostRound1Response {
+    /// DKG epoch used.
+    pub epoch: u64,
+    /// Hex-encoded 32-byte unique ceremony session identifier.
+    pub ceremony_id_hex: String,
+    /// Responding guardian's 1-based FROST participant identifier.
+    pub guardian_id: u16,
+    /// Hex-encoded serialized `frost_ed25519::round1::SigningCommitments`.
+    pub signing_commitments_hex: String,
+}
+
+/// Individual guardian post-quantum FIPS 204 ML-DSA-65 co-signature over a checkpoint message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardianMlDsaCosignature {
+    /// Guardian's 1-based FROST participant identifier.
+    pub guardian_id: u16,
+    /// Guardian node identifier slug.
+    pub node_id: String,
+    /// Hex-encoded FIPS 204 ML-DSA-65 public key (`ml_dsa_65::PK_LEN` bytes).
+    pub ml_dsa_65_public_key_hex: String,
+    /// Hex-encoded SHA-256 fingerprint of the ML-DSA-65 public key.
+    pub key_fingerprint_sha256: String,
+    /// Hex-encoded FIPS 204 ML-DSA-65 signature (`ml_dsa_65::SIG_LEN` bytes) under [`CAPIBA_PQC_CONTEXT`].
+    pub signature_hex: String,
+}
+
+/// Networked FROST Round-2 request delivering the aggregated signing commitments package and
+/// canonical checkpoint message to a guardian node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrostRound2Request {
+    /// DKG epoch whose sealed `KeyPackage` should be used.
+    pub epoch: u64,
+    /// Hex-encoded 32-byte ceremony identifier matching [`FrostRound1Request::ceremony_id_hex`].
+    pub ceremony_id_hex: String,
+    /// Hex-encoded 32-byte assembly or group session identifier.
+    pub assembly_id_hex: String,
+    /// Hex-encoded 32-byte linear `UCAN` capability digest.
+    pub ucan_cid_hex: String,
+    /// Strictly monotonic ceremony attempt index (`>= 1`).
+    pub attempt: u64,
+    /// Target guardian's 1-based FROST participant identifier.
+    pub guardian_id: u16,
+    /// Hex-encoded canonical message bytes to be signed by FROST and ML-DSA-65.
+    pub message_hex: String,
+    /// Hex-encoded serialized `frost_ed25519::SigningPackage`.
+    pub signing_package_hex: String,
+}
+
+impl FrostRound2Request {
+    /// Decodes the ceremony identifier and typed [`CeremonyKey`].
+    pub fn to_ceremony_parts(&self) -> Result<([u8; 32], CeremonyKey), FederationError> {
+        let ceremony_id = decode_hex_32(&self.ceremony_id_hex, "ceremony_id_hex")?;
+        let key = CeremonyKey {
+            assembly_id: decode_hex_32(&self.assembly_id_hex, "assembly_id_hex")?,
+            ucan_cid: decode_hex_32(&self.ucan_cid_hex, "ucan_cid_hex")?,
+            attempt: self.attempt,
+        };
+        Ok((ceremony_id, key))
+    }
+}
+
+/// Networked FROST Round-2 response carrying the guardian's Ed25519 signature share and its
+/// individual FIPS 204 ML-DSA-65 co-signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrostRound2Response {
+    /// DKG epoch used.
+    pub epoch: u64,
+    /// Hex-encoded 32-byte ceremony identifier.
+    pub ceremony_id_hex: String,
+    /// Responding guardian's 1-based FROST participant identifier.
+    pub guardian_id: u16,
+    /// Hex-encoded serialized `frost_ed25519::round2::SignatureShare`.
+    pub signature_share_hex: String,
+    /// Guardian's individual FIPS 204 ML-DSA-65 co-signature over the checkpoint message.
+    pub ml_dsa_cosignature: GuardianMlDsaCosignature,
+}
+
+/// Executes FROST Round-1 on a guardian node using its sealed [`GuardianEpochState`] in
+/// `custody_ledger` and stores the single-use nonces in `nonce_store`.
+pub fn guardian_frost_round1(
+    req: &FrostRound1Request,
+    custody_ledger: &CustodyLedger,
+    nonce_store: &mut SingleUseNonceStore,
+) -> Result<FrostRound1Response, FederationError> {
+    let epoch_state = GuardianEpochState::load_from_custody(custody_ledger, req.epoch)?
+        .ok_or_else(|| {
+            FederationError::FrostProtocol(format!("DKG epoch {} not provisioned", req.epoch))
+        })?;
+    if epoch_state.local_guardian_id != req.guardian_id {
+        return Err(FederationError::FrostProtocol(format!(
+            "guardian_id mismatch: node owns {}, request asked for {}",
+            epoch_state.local_guardian_id, req.guardian_id
+        )));
+    }
+    let key_package = epoch_state.decode_key_package()?;
+    let (ceremony_id, ceremony_key) = req.to_ceremony_parts()?;
+    let mut rng = ChaCha20Rng::from_entropy();
+    let commitments = nonce_store.commit_distributed_round1(
+        ceremony_id,
+        ceremony_key,
+        req.guardian_id,
+        &key_package,
+        custody_ledger,
+        &mut rng,
+    )?;
+    let comm_bytes = commitments
+        .serialize()
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+
+    Ok(FrostRound1Response {
+        epoch: req.epoch,
+        ceremony_id_hex: hex::encode(ceremony_id),
+        guardian_id: req.guardian_id,
+        signing_commitments_hex: hex::encode(comm_bytes),
+    })
+}
+
+/// Executes FROST Round-2 on a guardian node:
+/// 1. Verifies epoch state, `SigningPackage` message binding, and registered ML-DSA-65 identity.
+/// 2. Atomically burns the linear UCAN / single-use nonce token in `SPENT_UCANS` with
+///    `Durability::Immediate` BEFORE computing the FROST signature share.
+/// 3. Computes the guardian's individual FIPS 204 ML-DSA-65 co-signature over the same message.
+pub fn guardian_frost_round2(
+    req: &FrostRound2Request,
+    custody_ledger: &CustodyLedger,
+    nonce_store: &mut SingleUseNonceStore,
+    guardian_pqc_seed: &[u8; 32],
+) -> Result<FrostRound2Response, FederationError> {
+    let epoch_state = GuardianEpochState::load_from_custody(custody_ledger, req.epoch)?
+        .ok_or_else(|| {
+            FederationError::FrostProtocol(format!("DKG epoch {} not provisioned", req.epoch))
+        })?;
+    if epoch_state.local_guardian_id != req.guardian_id {
+        return Err(FederationError::FrostProtocol(format!(
+            "guardian_id mismatch: node owns {}, request asked for {}",
+            epoch_state.local_guardian_id, req.guardian_id
+        )));
+    }
+    let (guardian_info, _, registered_pqc_pk) =
+        epoch_state.authorized_guardian_ml_dsa_pk(req.guardian_id)?;
+    let (pqc_pk, pqc_sk) = ml_dsa_65::KG::keygen_from_seed(guardian_pqc_seed);
+    let pqc_pk_bytes = pqc_pk.into_bytes();
+    if pqc_pk_bytes.as_slice() != registered_pqc_pk.as_slice() {
+        return Err(FederationError::PqcVerification(
+            "local guardian PQC seed does not match registered epoch ML-DSA-65 public key",
+        ));
+    }
+
+    let (ceremony_id, ceremony_key) = req.to_ceremony_parts()?;
+    let message = hex::decode(req.message_hex.trim())
+        .map_err(|e| FederationError::InvalidEncoding(format!("message_hex: {e}")))?;
+    let pkg_bytes = hex::decode(req.signing_package_hex.trim())
+        .map_err(|e| FederationError::InvalidEncoding(format!("signing_package_hex: {e}")))?;
+    let signing_package = SigningPackage::deserialize(&pkg_bytes)
+        .map_err(|e| FederationError::FrostProtocol(format!("invalid SigningPackage: {e}")))?;
+    if signing_package.message() != message.as_slice() {
+        return Err(FederationError::ProtocolInvariant(
+            "SigningPackage message differs from FrostRound2Request message_hex",
+        ));
+    }
+
+    let key_package = epoch_state.decode_key_package()?;
+    let share = nonce_store.consume_and_sign_distributed_round2(
+        ceremony_id,
+        ceremony_key,
+        req.guardian_id,
+        &signing_package,
+        &key_package,
+        custody_ledger,
+    )?;
+
+    let pqc_sig = pqc_sk
+        .try_sign(&message, CAPIBA_PQC_CONTEXT)
+        .map_err(|e| FederationError::FrostProtocol(format!("ML-DSA-65 cosign failed: {e}")))?;
+
+    Ok(FrostRound2Response {
+        epoch: req.epoch,
+        ceremony_id_hex: hex::encode(ceremony_id),
+        guardian_id: req.guardian_id,
+        signature_share_hex: hex::encode(share.serialize()),
+        ml_dsa_cosignature: GuardianMlDsaCosignature {
+            guardian_id: req.guardian_id,
+            node_id: guardian_info.node_id.clone(),
+            ml_dsa_65_public_key_hex: hex::encode(pqc_pk_bytes),
+            key_fingerprint_sha256: sha256_hex(&pqc_pk_bytes),
+            signature_hex: hex::encode(pqc_sig),
+        },
+    })
+}
+
+/// Builds and hex-encodes a FROST [`SigningPackage`] from collected [`FrostRound1Response`]s.
+pub fn build_frost_signing_package(
+    responses: &[FrostRound1Response],
+    message: &[u8],
+) -> Result<(SigningPackage, String), FederationError> {
+    if responses.is_empty() {
+        return Err(FederationError::FrostProtocol(
+            "cannot build SigningPackage from empty Round-1 responses".to_string(),
+        ));
+    }
+    let mut commitments = BTreeMap::new();
+    for resp in responses {
+        let id = Identifier::try_from(resp.guardian_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let raw = hex::decode(resp.signing_commitments_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("signing_commitments_hex: {e}"))
+        })?;
+        let comm = SigningCommitments::deserialize(&raw).map_err(|e| {
+            FederationError::FrostProtocol(format!("invalid SigningCommitments: {e}"))
+        })?;
+        if commitments.insert(id, comm).is_some() {
+            return Err(FederationError::ProtocolInvariant(
+                "duplicate guardian commitment in Round-1 responses",
+            ));
+        }
+    }
+    let pkg = SigningPackage::new(commitments, message);
+    let pkg_bytes = pkg
+        .serialize()
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+    Ok((pkg, hex::encode(pkg_bytes)))
+}
+
+/// Multi-node PQC-hardened super-checkpoint envelope combining an aggregated FROST `t-of-n`
+/// Ed25519 threshold signature with at least `t` distinct valid FIPS 204 ML-DSA-65 guardian
+/// co-signatures for an authorized DKG epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperCheckpointEnvelope {
+    /// Unique checkpoint identifier.
+    pub checkpoint_id: String,
+    /// DKG epoch whose committee generated this super-checkpoint.
+    pub epoch: u64,
+    /// Territorial scope (`"BR"`, `"PE-2611606"`, etc.).
+    pub territory_scope: String,
+    /// Hex-encoded 32-byte SHA-256 Merkle root of the checkpointed ledger entries.
+    pub merkle_root_hex: String,
+    /// Monotonic audit ledger sequence covered by this checkpoint.
+    pub ledger_seq: u64,
+    /// Bitemporal world validity timestamp (`valid_ts <= tx_ts`).
+    pub valid_ts: u64,
+    /// Bitemporal archive transaction availability timestamp.
+    pub tx_ts: u64,
+    /// Sequence number on `CustodyLedger::CONTROL_TAPE` (`>= 1`).
+    pub custody_tape_seq: u64,
+    /// Hex-encoded 32-byte `HMAC-SHA256` seal hash of the `CONTROL_TAPE` entry.
+    pub custody_seal_hash_hex: String,
+    /// Hex-encoded 32-byte FROST ceremony session identifier.
+    pub ceremony_id_hex: String,
+    /// Hex-encoded 32-byte assembly identifier.
+    pub assembly_id_hex: String,
+    /// Hex-encoded 32-byte linear `UCAN` identifier.
+    pub ucan_cid_hex: String,
+    /// Monotonic ceremony attempt index (`>= 1`).
+    pub attempt: u64,
+    /// FROST quorum threshold `t`.
+    pub threshold: u16,
+    /// FROST committee size `n`.
+    pub total_signers: u16,
+    /// Participating 1-based guardian identifiers.
+    pub participating_signers: Vec<u16>,
+    /// Hex-encoded 32-byte FROST group Ed25519 verifying key.
+    pub frost_group_verifying_key_hex: String,
+    /// Hex-encoded 64-byte aggregated FROST Ed25519 signature over [`Self::canonical_message`].
+    pub frost_group_signature_hex: String,
+    /// Distinct guardian FIPS 204 ML-DSA-65 co-signatures (`len >= threshold`).
+    pub guardian_cosignatures: Vec<GuardianMlDsaCosignature>,
+}
+
+impl SuperCheckpointEnvelope {
+    /// Builds the domain-separated canonical byte preimage signed by both FROST and ML-DSA-65.
+    #[must_use]
+    pub fn canonical_message(&self) -> Vec<u8> {
+        format!(
+            "capiba:super-checkpoint:v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}/{}",
+            self.checkpoint_id,
+            self.epoch,
+            self.territory_scope,
+            self.merkle_root_hex.trim(),
+            self.ledger_seq,
+            self.valid_ts,
+            self.tx_ts,
+            self.custody_tape_seq,
+            self.custody_seal_hash_hex.trim(),
+            self.threshold,
+            self.total_signers,
+        )
+        .into_bytes()
+    }
+
+    /// Seals a checkpoint commitment onto `custody_ledger::CONTROL_TAPE` and constructs a draft
+    /// [`SuperCheckpointEnvelope`] ready for multi-node Round-1/Round-2 signing over
+    /// [`Self::canonical_message`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_draft(
+        checkpoint_id: impl Into<String>,
+        epoch_state: &GuardianEpochState,
+        territory_scope: impl Into<String>,
+        merkle_root_hex: impl Into<String>,
+        ledger_seq: u64,
+        valid_ts: u64,
+        tx_ts: u64,
+        ceremony_id: [u8; 32],
+        ceremony_key: CeremonyKey,
+        custody_ledger: &CustodyLedger,
+    ) -> Result<Self, FederationError> {
+        if valid_ts > tx_ts {
+            return Err(FederationError::ProtocolInvariant(
+                "super-checkpoint valid_ts cannot exceed tx_ts",
+            ));
+        }
+        let checkpoint_id = checkpoint_id.into();
+        let territory_scope = territory_scope.into();
+        let merkle_root_hex = merkle_root_hex.into();
+        if checkpoint_id.trim().is_empty() || territory_scope.trim().is_empty() {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint_id and territory_scope must be non-empty",
+            ));
+        }
+        let _ = decode_hex_32(&merkle_root_hex, "merkle_root_hex")?;
+
+        let custody_preimage = format!(
+            "super-checkpoint:{checkpoint_id}|epoch:{}|scope:{territory_scope}|root:{merkle_root_hex}|seq:{ledger_seq}",
+            epoch_state.epoch
+        );
+        let tape_rec =
+            custody_ledger.append_control(valid_ts, tx_ts, custody_preimage.as_bytes())?;
+
+        Ok(Self {
+            checkpoint_id,
+            epoch: epoch_state.epoch,
+            territory_scope,
+            merkle_root_hex,
+            ledger_seq,
+            valid_ts,
+            tx_ts,
+            custody_tape_seq: tape_rec.seq,
+            custody_seal_hash_hex: hex::encode(tape_rec.seal_hash),
+            ceremony_id_hex: hex::encode(ceremony_id),
+            assembly_id_hex: hex::encode(ceremony_key.assembly_id),
+            ucan_cid_hex: hex::encode(ceremony_key.ucan_cid),
+            attempt: ceremony_key.attempt,
+            threshold: epoch_state.threshold,
+            total_signers: epoch_state.total_signers,
+            participating_signers: Vec::new(),
+            frost_group_verifying_key_hex: epoch_state.group_verifying_key_hex.clone(),
+            frost_group_signature_hex: String::new(),
+            guardian_cosignatures: Vec::new(),
+        })
+    }
+
+    /// Serializes this super-checkpoint envelope to JSON.
+    pub fn to_json(&self) -> Result<String, FederationError> {
+        serde_json::to_string(self).map_err(|e| FederationError::Serialization(e.to_string()))
+    }
+
+    /// Deserializes a [`SuperCheckpointEnvelope`] from JSON and strictly verifies it against
+    /// `epoch_state`.
+    pub fn from_json_verified(
+        raw: &str,
+        epoch_state: &GuardianEpochState,
+    ) -> Result<Self, FederationError> {
+        let env: Self = serde_json::from_str(raw)
+            .map_err(|e| FederationError::Serialization(e.to_string()))?;
+        verify_super_checkpoint(&env, epoch_state)?;
+        Ok(env)
+    }
+}
+
+/// Aggregates Round-2 FROST Ed25519 signature shares and `>= threshold` guardian ML-DSA-65
+/// co-signatures into a finalized [`SuperCheckpointEnvelope`], verifies all cryptographic proofs,
+/// and (when `custody_ledger` is supplied) atomically marks the ceremony UCAN spent.
+pub fn aggregate_and_verify_super_checkpoint(
+    draft: &SuperCheckpointEnvelope,
+    epoch_state: &GuardianEpochState,
+    signing_package: &SigningPackage,
+    round2_responses: &[FrostRound2Response],
+    custody_ledger: Option<&CustodyLedger>,
+) -> Result<SuperCheckpointEnvelope, FederationError> {
+    if draft.epoch != epoch_state.epoch {
+        return Err(FederationError::ProtocolInvariant(
+            "super-checkpoint epoch does not match GuardianEpochState",
+        ));
+    }
+    if draft.threshold != epoch_state.threshold || draft.total_signers != epoch_state.total_signers
+    {
+        return Err(FederationError::ProtocolInvariant(
+            "super-checkpoint threshold/total_signers mismatch with GuardianEpochState",
+        ));
+    }
+    if draft.valid_ts > draft.tx_ts {
+        return Err(FederationError::ProtocolInvariant(
+            "invalid bitemporal super-checkpoint order: valid_ts > tx_ts",
+        ));
+    }
+    if draft.custody_tape_seq == 0 {
+        return Err(FederationError::ProtocolInvariant(
+            "custody_tape_seq must be >= 1",
+        ));
+    }
+
+    let canonical = draft.canonical_message();
+    if signing_package.message() != canonical.as_slice() {
+        return Err(FederationError::ProtocolInvariant(
+            "SigningPackage message mismatch with SuperCheckpointEnvelope canonical_message",
+        ));
+    }
+
+    let ceremony_id = decode_hex_32(&draft.ceremony_id_hex, "ceremony_id_hex")?;
+    let assembly_id = decode_hex_32(&draft.assembly_id_hex, "assembly_id_hex")?;
+    let ucan_cid = decode_hex_32(&draft.ucan_cid_hex, "ucan_cid_hex")?;
+    let ceremony_key = CeremonyKey {
+        assembly_id,
+        ucan_cid,
+        attempt: draft.attempt,
+    };
+
+    let mut shares = BTreeMap::new();
+    let mut participating_signers = Vec::with_capacity(round2_responses.len());
+    let mut guardian_cosignatures = Vec::with_capacity(round2_responses.len());
+
+    for resp in round2_responses {
+        if resp.epoch != draft.epoch {
+            return Err(FederationError::ProtocolInvariant(
+                "Round-2 response epoch mismatch",
+            ));
+        }
+        let resp_cid = decode_hex_32(&resp.ceremony_id_hex, "ceremony_id_hex")?;
+        if resp_cid != ceremony_id {
+            return Err(FederationError::ProtocolInvariant(
+                "Round-2 response ceremony_id mismatch",
+            ));
+        }
+        if resp.ml_dsa_cosignature.guardian_id != resp.guardian_id {
+            return Err(FederationError::ProtocolInvariant(
+                "Round-2 response guardian_id mismatch with ML-DSA-65 cosignature",
+            ));
+        }
+        let id = Identifier::try_from(resp.guardian_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let share_bytes = hex::decode(resp.signature_share_hex.trim())
+            .map_err(|e| FederationError::InvalidEncoding(format!("signature_share_hex: {e}")))?;
+        let share = SignatureShare::deserialize(&share_bytes).map_err(|e| {
+            FederationError::FrostProtocol(format!("invalid SignatureShare: {e}"))
+        })?;
+        if shares.insert(id, share).is_some() {
+            return Err(FederationError::ProtocolInvariant(
+                "duplicate guardian signature share in Round-2 responses",
+            ));
+        }
+        participating_signers.push(resp.guardian_id);
+        guardian_cosignatures.push(resp.ml_dsa_cosignature.clone());
+    }
+
+    let public_key_package = epoch_state.decode_public_key_package()?;
+    let outcome = aggregate_with_independent_verification(
+        ceremony_key,
+        signing_package,
+        &shares,
+        &public_key_package,
+    )?;
+
+    let sig = match outcome {
+        SigningOutcome::Aggregated(sig) => sig,
+        SigningOutcome::PeerTimeout { timed_out } => {
+            let missing: Vec<u16> = timed_out
+                .into_iter()
+                .filter_map(|id| identifier_to_u16(&id))
+                .collect();
+            return Err(FederationError::FrostProtocol(format!(
+                "FROST Round-2 peer timeout from guardians {missing:?}"
+            )));
+        }
+        SigningOutcome::CheaterDetected(proof) => {
+            return Err(FederationError::FrostProtocol(format!(
+                "FROST Round-2 Byzantine fraud detected: {proof:?}"
+            )));
+        }
+    };
+
+    let sig_bytes = sig
+        .serialize()
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+    verify_group_signature(&public_key_package, &canonical, &sig_bytes)?;
+
+    let mut finalized = draft.clone();
+    finalized.participating_signers = participating_signers;
+    finalized.frost_group_verifying_key_hex = epoch_state.group_verifying_key_hex.clone();
+    finalized.frost_group_signature_hex = hex::encode(sig_bytes);
+    finalized.guardian_cosignatures = guardian_cosignatures;
+
+    verify_super_checkpoint(&finalized, epoch_state)?;
+
+    if let Some(ledger) = custody_ledger {
+        ledger.consume_ucan(&ucan_cid)?;
+    }
+
+    Ok(finalized)
+}
+
+/// Strictly verifies a [`SuperCheckpointEnvelope`] against an authorized [`GuardianEpochState`]:
+/// - bitemporal ordering, positive custody sequence, and epoch/quorum metadata parity
+/// - strict Ed25519 FROST group signature (`verify_strict`) over [`SuperCheckpointEnvelope::canonical_message`]
+/// - at least `threshold` distinct valid FIPS 204 ML-DSA-65 co-signatures from active guardians
+///   registered in `epoch_state.guardians` (matching both public key and SHA-256 fingerprint).
+pub fn verify_super_checkpoint(
+    envelope: &SuperCheckpointEnvelope,
+    epoch_state: &GuardianEpochState,
+) -> Result<(), FederationError> {
+    if envelope.checkpoint_id.trim().is_empty() || envelope.territory_scope.trim().is_empty() {
+        return Err(FederationError::ProtocolInvariant(
+            "checkpoint_id and territory_scope must be non-empty",
+        ));
+    }
+    if envelope.valid_ts > envelope.tx_ts {
+        return Err(FederationError::ProtocolInvariant(
+            "invalid bitemporal super-checkpoint order: valid_ts > tx_ts",
+        ));
+    }
+    if envelope.custody_tape_seq == 0 {
+        return Err(FederationError::ProtocolInvariant(
+            "custody_tape_seq must be >= 1",
+        ));
+    }
+    if envelope.threshold < 2 || envelope.total_signers < envelope.threshold {
+        return Err(FederationError::ProtocolInvariant(
+            "super-checkpoint threshold requires 2 <= threshold <= total_signers",
+        ));
+    }
+    if envelope.epoch != epoch_state.epoch
+        || envelope.threshold != epoch_state.threshold
+        || envelope.total_signers != epoch_state.total_signers
+    {
+        return Err(FederationError::ProtocolInvariant(
+            "super-checkpoint epoch or quorum parameters disagree with GuardianEpochState",
+        ));
+    }
+
+    let _ = decode_hex_32(&envelope.merkle_root_hex, "merkle_root_hex")?;
+    let _ = decode_hex_32(&envelope.custody_seal_hash_hex, "custody_seal_hash_hex")?;
+    let _ = decode_hex_32(&envelope.ceremony_id_hex, "ceremony_id_hex")?;
+    let _ = decode_hex_32(&envelope.assembly_id_hex, "assembly_id_hex")?;
+    let _ = decode_hex_32(&envelope.ucan_cid_hex, "ucan_cid_hex")?;
+
+    let expected_vk = decode_hex_32(
+        &epoch_state.group_verifying_key_hex,
+        "epoch_state.group_verifying_key_hex",
+    )?;
+    let env_vk = decode_hex_32(
+        &envelope.frost_group_verifying_key_hex,
+        "frost_group_verifying_key_hex",
+    )?;
+    if env_vk != expected_vk {
+        return Err(FederationError::MalformedSignature);
+    }
+
+    let canonical = envelope.canonical_message();
+    let public_key_package = epoch_state.decode_public_key_package()?;
+    let sig_arr = decode_hex_64(&envelope.frost_group_signature_hex, "frost_group_signature_hex")?;
+    verify_group_signature(&public_key_package, &canonical, &sig_arr)?;
+
+    let mut seen_guardians = BTreeSet::new();
+    for cosig in &envelope.guardian_cosignatures {
+        if !seen_guardians.insert(cosig.guardian_id) {
+            return Err(FederationError::PqcVerification(
+                "duplicate guardian_id in SuperCheckpointEnvelope co-signatures",
+            ));
+        }
+        let (_, authorized_pk, authorized_pk_bytes) =
+            epoch_state.authorized_guardian_ml_dsa_pk(cosig.guardian_id)?;
+        let presented_pk_bytes = hex::decode(cosig.ml_dsa_65_public_key_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("cosig.ml_dsa_65_public_key_hex: {e}"))
+        })?;
+        if presented_pk_bytes != authorized_pk_bytes {
+            return Err(FederationError::PqcVerification(
+                "guardian ML-DSA-65 public key does not match epoch registry",
+            ));
+        }
+        if sha256_hex(&authorized_pk_bytes) != cosig.key_fingerprint_sha256.trim() {
+            return Err(FederationError::PqcVerification(
+                "guardian ML-DSA-65 public key fingerprint mismatch",
+            ));
+        }
+        let sig_vec = hex::decode(cosig.signature_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("cosig.signature_hex: {e}"))
+        })?;
+        let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_vec.try_into().map_err(|_| {
+            FederationError::PqcVerification("invalid guardian ML-DSA-65 signature length")
+        })?;
+        if !authorized_pk.verify(&canonical, &sig_arr, CAPIBA_PQC_CONTEXT) {
+            return Err(FederationError::PqcVerification(
+                "guardian ML-DSA-65 co-signature verification failed",
+            ));
+        }
+    }
+
+    if seen_guardians.len() < usize::from(envelope.threshold) {
+        return Err(FederationError::PqcVerification(
+            "insufficient distinct valid ML-DSA-65 guardian co-signatures for threshold",
+        ));
+    }
+
+    Ok(())
 }

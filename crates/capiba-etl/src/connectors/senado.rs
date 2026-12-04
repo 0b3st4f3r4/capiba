@@ -100,7 +100,20 @@ pub async fn ingest_senado_mandates(
                        1, 'senado-br', 20, ?3, 1, ?4, NULL)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
-                official_channels_json = excluded.official_channels_json,
+                official_channels_json = json_patch(
+                    CASE
+                        WHEN json_valid(excluded.official_channels_json)
+                         AND json_type(excluded.official_channels_json) = 'object'
+                        THEN excluded.official_channels_json
+                        ELSE '{}'
+                    END,
+                    CASE
+                        WHEN json_valid(authority_units.official_channels_json)
+                         AND json_type(authority_units.official_channels_json) = 'object'
+                        THEN authority_units.official_channels_json
+                        ELSE '{}'
+                    END
+                ),
                 active = 1",
         )?;
         let mut atstmt = tx.prepare(

@@ -15,6 +15,48 @@ variable "enabled" {
   default     = false
 }
 
+variable "node_role" {
+  description = "Papel cibernético do nó na federação Capiba (primary, idp, read_replica, regional_s1, partner_s1, frost_guardian ou etl_worker)."
+  type        = string
+  default     = "primary"
+
+  validation {
+    condition     = contains(["primary", "idp", "read_replica", "regional_s1", "partner_s1", "frost_guardian", "etl_worker"], var.node_role)
+    error_message = "node_role deve ser primary, idp, read_replica, regional_s1, partner_s1, frost_guardian ou etl_worker."
+  }
+}
+
+variable "node_id" {
+  description = "Identificador único do nó na federação (vazio usa instance_name)."
+  type        = string
+  default     = ""
+}
+
+variable "trusted_idp_pubkeys" {
+  description = "Chaves públicas híbridas confiáveis do IdP soberano (separadas por vírgula) para nós sem banco de identidade."
+  type        = string
+  default     = ""
+}
+
+variable "mtls_enabled" {
+  description = "Habilita terminação e autenticação mTLS sobre HTTPS na porta 8443 (deploy/Caddyfile.mtls)."
+  type        = bool
+  default     = false
+}
+
+variable "mtls_allowed_fingerprints" {
+  description = "Lista de fingerprints SHA-256 hex (separados por vírgula) autorizados para pares mTLS."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "static_geojson_url" {
+  description = "URL opcional do pacote static-geojson.zip para bootstrap geográfico sem ETL completo."
+  type        = string
+  default     = ""
+}
+
 variable "region" {
   description = "Região da Magalu Cloud onde a VM será criada (br-se1 ou br-ne1)."
   type        = string
@@ -139,7 +181,7 @@ variable "capiba_salt" {
 }
 
 variable "capiba_identity_pepper" {
-  description = "Pepper exclusivo do banco isolado de identidade (min. 16 chars aleatórios quando enabled = true)."
+  description = "Pepper exclusivo do banco isolado de identidade (min. 16 chars aleatórios quando enabled = true e node_role for primary ou idp)."
   type        = string
   default     = ""
   sensitive   = true

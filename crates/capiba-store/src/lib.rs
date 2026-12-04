@@ -7,16 +7,20 @@ pub mod algedonia_repo;
 pub mod auth_repo;
 pub mod capital_repo;
 pub mod comparison_repo;
+pub mod conformance;
 pub mod db;
 pub mod env_file;
 pub mod error;
+pub mod federation_sync_repo;
 pub mod geo_repo;
 pub mod ledger_repo;
 pub mod notifications_repo;
 pub mod official_index;
+pub mod ports;
 pub mod pqc;
 pub mod reputation_repo;
 pub mod routing_repo;
+pub mod sqlite_adapter;
 pub mod territory_repo;
 pub mod vault_repo;
 
@@ -1188,6 +1192,35 @@ mod tests {
         )
         .expect("inapplicable");
 
+        // Sem Eixo B ingerido ainda -> public_facilities_per_100k NÃO é sintetizado como 0.0 (Codd P0-7),
+        // enquanto LOA per capita R$ 125/hab (< R$ 500/hab) já sustenta structural_scarcity = 750_000 ppm.
+        let dyn_load_no_axis_b =
+            evaluate_structural_load(&conn, Some("br-ma-caxias")).expect("dyn load no axis b");
+        assert_eq!(dyn_load_no_axis_b.level, "severe_underfunding");
+        assert_eq!(dyn_load_no_axis_b.framing, "structural_scarcity");
+        assert_eq!(dyn_load_no_axis_b.v_struct_ppm, Some(750_000));
+        assert_eq!(
+            dyn_load_no_axis_b.indicators.get("public_facilities_per_100k"),
+            None
+        );
+
+        // Após carimbo oficial de Eixo B (`measured_zero`), 0 equipamentos é dado medido real.
+        upsert_data_provenance(
+            &conn,
+            "br-ma-caxias",
+            "B",
+            "cnes_datasus",
+            "CNES DataSUS",
+            "measured_zero",
+            Some(2025),
+            0,
+            None,
+            None,
+            "Sem unidades CNES registradas",
+            "2026-01-01T00:00:00+00:00",
+        )
+        .expect("axis b measured_zero");
+
         let dyn_load = evaluate_structural_load(&conn, Some("br-ma-caxias")).expect("dyn load");
         assert_eq!(dyn_load.level, "severe_underfunding");
         assert_eq!(dyn_load.framing, "structural_scarcity");
@@ -1200,7 +1233,7 @@ mod tests {
         let idx = caxias_prof.official_outcome_index.expect("official idx");
         assert_eq!(idx.opacity_penalty_ppm, 0);
         assert!(!idx.opacity_alert);
-        assert_eq!(idx.measured_zero_sources, 1);
+        assert_eq!(idx.measured_zero_sources, 2);
         assert_eq!(idx.inapplicable_sources, 1);
         assert!(idx.critical_vital_alert);
         assert_eq!(idx.binding_axis.as_deref(), Some("vital"));

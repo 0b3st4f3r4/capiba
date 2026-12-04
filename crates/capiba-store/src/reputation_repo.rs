@@ -4,8 +4,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::reputation::{
     DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics, SCALE,
-    TemporalDeltas, compute_anti_shadow_reputation,
+    StructuralLoadInput, TemporalDeltas, compute_anti_shadow_reputation,
+    compute_structural_load_metrics,
 };
+use capiba_stoch::core::{
+    self as stoch_core, Bounds as StochBounds, Capacity as StochCapacity,
+    ControlTape as StochControlTape, Guards as StochGuards, Instrument as StochInstrument,
+    MissingSlot as StochMissingSlot, Params as StochParams, SevenReadings as StochSevenReadings,
+    State as StochState, Thresholds as StochThresholds,
+};
+use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -209,6 +217,8 @@ pub struct ReputationRankingItemOut {
     pub reputation: ReputationMetricsOut,
     pub structural_load: StructuralLoadOut,
     pub official_outcome_index: Option<OfficialOutcomeIndexOut>,
+    #[serde(default)]
+    pub disclosure_level1_packed_byte: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +289,7 @@ pub fn evaluate_structural_load(
         });
     };
 
+    let mut metrics_x10000: BTreeMap<String, i64> = BTreeMap::new();
     let mut metrics: BTreeMap<String, f64> = BTreeMap::new();
     let mut mun_tid: Option<String> = None;
     for anc in &ancestry {
@@ -303,15 +314,15 @@ pub fn evaluate_structural_load(
              ORDER BY reference_year DESC",
         )?;
         let rows = stmt.query_map([anc], |r| {
-            let val_x10000: i64 = r.get(1)?;
-            Ok((r.get::<_, String>(0)?, (val_x10000 as f64) / 10_000.0))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         for row in rows {
-            let (k, v) = row?;
-            metrics.entry(k).or_insert(v);
+            let (k, v_x10000) = row?;
+            metrics_x10000.entry(k.clone()).or_insert(v_x10000);
+            metrics.entry(k).or_insert((v_x10000 as f64) / 10_000.0);
         }
-        if (metrics.contains_key("habitantes_por_ct")
-            || metrics.contains_key("indice_cobertura_rede_protecao"))
+        if (metrics_x10000.contains_key("habitantes_por_ct")
+            || metrics_x10000.contains_key("indice_cobertura_rede_protecao"))
             && mun_tid.is_some()
         {
             break;
@@ -339,180 +350,120 @@ pub fn evaluate_structural_load(
         None
     };
 
-    let hab_por_ct = metrics.get("habitantes_por_ct").copied();
-    let cobertura = metrics.get("indice_cobertura_rede_protecao").copied();
-
-    if hab_por_ct.is_some() || cobertura.is_some() {
-        let mut v_struct = 0_i64;
-        if let Some(h) = hab_por_ct
-            && h > 100_000.0
-        {
-            v_struct = v_struct.max((((h - 100_000.0) / 100_000.0) * 500_000.0).round() as i64);
-        }
-        if let Some(c) = cobertura
-            && c < 100.0
-        {
-            v_struct = v_struct.max(((100.0 - c) * 10_000.0).round() as i64);
-        }
-        v_struct = v_struct.clamp(0, SCALE);
-        let v_op = loa_totals
-            .and_then(|(auth, paid)| {
-                (auth > 0).then(|| (SCALE - paid.saturating_mul(SCALE) / auth).clamp(0, SCALE))
-            })
-            .unwrap_or(0);
-        let framing = if v_struct >= 400_000 && v_struct >= v_op {
-            "structural_scarcity"
-        } else if v_op >= 400_000 {
-            "operational_gap"
-        } else {
-            "balanced"
-        };
-
-        if hab_por_ct.is_some_and(|v| v > 180_000.0) || cobertura.is_some_and(|v| v < 40.0) {
-            return Ok(StructuralLoadOut {
-                level: String::from("severe_underfunding"),
-                label: String::from("Subfinanciamento / Sobrecarga Severa"),
-                explanation: String::from(
-                    "Território opera bem acima do parâmetro CONANDA (100 mil hab./CT) ou com baixa cobertura da rede pública — falhas aqui exigem cobrança de orçamento/LOA, não apenas responsabilização da ponta.",
-                ),
-                framing: String::from(framing),
-                v_struct_ppm: Some(v_struct),
-                v_op_ppm: Some(v_op),
-                indicators: metrics,
-            });
-        }
-
-        if hab_por_ct.is_some_and(|v| v > 120_000.0) || cobertura.is_some_and(|v| v < 65.0) {
-            return Ok(StructuralLoadOut {
-                level: String::from("high_load"),
-                label: String::from("Alta Carga Estrutural"),
-                explanation: String::from(
-                    "Demanda populacional acima do parâmetro de referência; monitore junto ao orçamento da pasta se há reforço de equipe e equipamentos.",
-                ),
-                framing: String::from(framing),
-                v_struct_ppm: Some(v_struct),
-                v_op_ppm: Some(v_op),
-                indicators: metrics,
-            });
-        }
-
-        return Ok(StructuralLoadOut {
-            level: String::from("normal"),
-            label: String::from("Carga Dentro da Referência"),
-            explanation: String::from(
-                "Cobertura estrutural dentro da referência territorial; atrasos recorrentes tendem a indicar falha de gestão ou omissão administrativa.",
-            ),
-            framing: String::from(framing),
-            v_struct_ppm: Some(v_struct),
-            v_op_ppm: Some(v_op),
-            indicators: metrics,
-        });
-    }
-
-    // Cálculo dinâmico nacional para os 5.571 municípios a partir de populacao_total,
-    // public_facilities por 100 mil habitantes e budget_execution_loa.
     let f_sql = format!(
         "SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})"
     );
-    let facilities_count: i64 = conn.query_row(&f_sql, [ref_tid], |r| r.get(0))?;
+    let raw_facilities_count: i64 = conn.query_row(&f_sql, [ref_tid], |r| r.get(0))?;
+    let axis_b_ingested: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM territory_data_provenance
+         WHERE territory_id = ?1 AND axis_code = 'B' AND status IN ('ingested', 'measured_zero')",
+        [ref_tid],
+        |r| r.get(0),
+    )?;
+    // Semântica Codd rigorosa (P0-7): contagem 0 sem Eixo B ingerido é ApplicableUnknown (None).
+    let facilities_count_opt =
+        (raw_facilities_count > 0 || axis_b_ingested > 0).then_some(raw_facilities_count);
 
-    let pop_total = metrics.get("populacao_total").copied().filter(|&p| p > 0.0);
-    if pop_total.is_none() && facilities_count == 0 && loa_totals.is_none() {
+    let hab_por_ct_x100 = metrics_x10000
+        .get("habitantes_por_ct")
+        .copied()
+        .map(|v| (v + 50) / 100);
+    let cobertura_pct_x100 = metrics_x10000
+        .get("indice_cobertura_rede_protecao")
+        .copied()
+        .map(|v| (v + 50) / 100);
+    let population_total = metrics_x10000
+        .get("populacao_total")
+        .copied()
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&p| p > 0);
+    let (loa_authorized_cents, loa_paid_cents) = match loa_totals {
+        Some((auth, paid)) if auth > 0 => (Some(auth), Some(paid)),
+        _ => (None, None),
+    };
+
+    let core_load = compute_structural_load_metrics(&StructuralLoadInput {
+        hab_por_ct_x100,
+        cobertura_pct_x100,
+        population_total,
+        facilities_count: facilities_count_opt,
+        loa_authorized_cents,
+        loa_paid_cents,
+    });
+
+    if let Some(fc) = facilities_count_opt {
+        metrics.insert(String::from("public_facilities_count"), fc as f64);
+    }
+
+    if core_load.level == "unknown" {
         return Ok(StructuralLoadOut {
             level: String::from("unknown"),
             label: String::from("Carga em apuração"),
             explanation: String::from(
-                "Indicadores socioeconômicos de carga ainda não carregados para este território.",
+                "Indicadores de Eixo B (equipamentos) e LOA ainda não carregados para este território (A-mark).",
             ),
             framing: String::from("unknown"),
             v_struct_ppm: None,
             v_op_ppm: None,
-            indicators: BTreeMap::new(),
+            indicators: metrics,
         });
     }
-
-    metrics.insert(String::from("public_facilities_count"), facilities_count as f64);
-
-    let fac_per_100k = pop_total.map(|pop| {
-        let rate = ((facilities_count as f64) * 100_000.0 / pop * 100.0).round() / 100.0;
-        metrics.insert(String::from("public_facilities_per_100k"), rate);
-        rate
-    });
-
-    let mut v_struct = 0_i64;
-    if let Some(rate) = fac_per_100k
-        && rate < 25.0
-    {
-        v_struct = (((25.0 - rate) / 25.0) * (SCALE as f64)).round() as i64;
+    if let Some(rate_x100) = core_load.facilities_per_100k_x100 {
+        metrics.insert(
+            String::from("public_facilities_per_100k"),
+            (rate_x100 as f64) / 100.0,
+        );
+    }
+    if let Some(exec_ppm) = core_load.loa_execution_ppm {
+        metrics.insert(
+            String::from("loa_execution_pct"),
+            ((exec_ppm as f64) / 10_000.0 * 10.0).round() / 10.0,
+        );
+    }
+    if let Some(auth_pc_cents) = core_load.loa_authorized_per_capita_cents {
+        metrics.insert(
+            String::from("loa_authorized_per_capita_brl"),
+            (auth_pc_cents as f64) / 100.0,
+        );
     }
 
-    let mut v_op = 0_i64;
-    if let Some((auth_c, paid_c)) = loa_totals
-        && auth_c > 0
-    {
-        let exec_ppm = (paid_c.saturating_mul(SCALE) / auth_c).clamp(0, SCALE);
-        let exec_pct = ((exec_ppm as f64) / 10_000.0 * 10.0).round() / 10.0;
-        metrics.insert(String::from("loa_execution_pct"), exec_pct);
-        v_op = (SCALE - exec_ppm).clamp(0, SCALE);
-        if let Some(pop) = pop_total {
-            let auth_pc = (auth_c as f64) / 100.0 / pop;
-            metrics.insert(
-                String::from("loa_authorized_per_capita_brl"),
-                (auth_pc * 100.0).round() / 100.0,
-            );
-            if auth_pc < 500.0 {
-                let budget_scarcity = (((500.0 - auth_pc) / 500.0) * (SCALE as f64)).round() as i64;
-                v_struct = v_struct.max(budget_scarcity);
-            }
-        }
-    }
-
-    v_struct = v_struct.clamp(0, SCALE);
-    let framing = if v_struct >= 400_000 && v_struct >= v_op {
-        "structural_scarcity"
-    } else if v_op >= 400_000 {
-        "operational_gap"
-    } else {
-        "balanced"
+    let is_pilot = hab_por_ct_x100.is_some() || cobertura_pct_x100.is_some();
+    let (label, explanation) = match (is_pilot, core_load.level) {
+        (true, "severe_underfunding") => (
+            "Subfinanciamento / Sobrecarga Severa",
+            "Território opera bem acima do parâmetro CONANDA (100 mil hab./CT) ou com baixa cobertura da rede pública — falhas aqui exigem cobrança de orçamento/LOA, não apenas responsabilização da ponta.",
+        ),
+        (true, "high_load") => (
+            "Alta Carga Estrutural",
+            "Demanda populacional acima do parâmetro de referência; monitore junto ao orçamento da pasta se há reforço de equipe e equipamentos.",
+        ),
+        (true, _) => (
+            "Carga Dentro da Referência",
+            "Cobertura estrutural dentro da referência territorial; atrasos recorrentes tendem a indicar falha de gestão ou omissão administrativa.",
+        ),
+        (false, "severe_underfunding") => (
+            "Subfinanciamento / Baixa Densidade Estrutural",
+            "Baixa razão de equipamentos públicos por 100 mil habitantes ou subfinanciamento per capita na LOA (v_struct dominante): exige reforço orçamentário e expansão de rede.",
+        ),
+        (false, "high_load") => (
+            "Alta Carga Estrutural",
+            "Densidade da rede física ou dotação per capita abaixo da referência nacional; acompanhe execução da LOA junto à demanda territorial.",
+        ),
+        (false, _) => (
+            "Carga Dentro da Referência",
+            "Capacidade instalada compatível com o porte populacional; eventuais atrasos indicam lacuna operacional/gestão (v_op).",
+        ),
     };
 
-    if v_struct >= 700_000 {
-        Ok(StructuralLoadOut {
-            level: String::from("severe_underfunding"),
-            label: String::from("Subfinanciamento / Baixa Densidade Estrutural"),
-            explanation: String::from(
-                "Baixa razão de equipamentos públicos por 100 mil habitantes ou subfinanciamento per capita na LOA (v_struct dominante): exige reforço orçamentário e expansão de rede.",
-            ),
-            framing: String::from(framing),
-            v_struct_ppm: Some(v_struct),
-            v_op_ppm: Some(v_op),
-            indicators: metrics,
-        })
-    } else if v_struct >= 400_000 {
-        Ok(StructuralLoadOut {
-            level: String::from("high_load"),
-            label: String::from("Alta Carga Estrutural"),
-            explanation: String::from(
-                "Densidade da rede física ou dotação per capita abaixo da referência nacional; acompanhe execução da LOA junto à demanda territorial.",
-            ),
-            framing: String::from(framing),
-            v_struct_ppm: Some(v_struct),
-            v_op_ppm: Some(v_op),
-            indicators: metrics,
-        })
-    } else {
-        Ok(StructuralLoadOut {
-            level: String::from("normal"),
-            label: String::from("Carga Dentro da Referência"),
-            explanation: String::from(
-                "Capacidade instalada compatível com o porte populacional; eventuais atrasos indicam lacuna operacional/gestão (v_op).",
-            ),
-            framing: String::from(framing),
-            v_struct_ppm: Some(v_struct),
-            v_op_ppm: Some(v_op),
-            indicators: metrics,
-        })
-    }
+    Ok(StructuralLoadOut {
+        level: String::from(core_load.level),
+        label: String::from(label),
+        explanation: String::from(explanation),
+        framing: String::from(core_load.framing),
+        v_struct_ppm: core_load.v_struct_ppm,
+        v_op_ppm: core_load.v_op_ppm,
+        indicators: metrics,
+    })
 }
 
 pub(crate) fn signal_ids_for_entity(
@@ -852,6 +803,216 @@ fn cached_official_outcome(
     Ok(val)
 }
 
+/// Calcula o `Level1Cue` (1 byte = 8 bits, <= 10 bits/s) exclusivamente via kernel
+/// [`capiba_stoch::core::step`] e semântica Codd 4-estados, sem sombreamento de `Epistemic`.
+#[must_use]
+pub fn compute_level1_cue_from_profile(
+    reputation: &ReputationMetricsOut,
+    oi: Option<&OfficialOutcomeIndexOut>,
+) -> Level1Cue {
+    let vital_alert = oi.is_some_and(|o| o.critical_vital_alert);
+    let opacity_alert = oi.is_some_and(|o| o.opacity_alert);
+    let blind_spot_warning = oi
+        .and_then(|o| o.epistemic_blind_spot.as_ref())
+        .is_some_and(|b| b.warning);
+
+    let algedonic =
+        vital_alert || reputation.verdict == "collapse" || reputation.rapid_degradation_alert;
+
+    let codd_status = if (reputation.verdict == "insufficient_data"
+        && reputation.total_signals == 0
+        && oi.is_none_or(|o| o.audited_metrics_count == 0))
+        || (reputation.response_integrity_ppm.is_none() && reputation.eligible_signals > 0)
+    {
+        CoddStatusTag::ApplicableUnknown
+    } else if oi.is_some_and(|o| o.inapplicable_sources > 0 && o.ingested_sources == 0) {
+        CoddStatusTag::Inapplicable
+    } else {
+        CoddStatusTag::Known
+    };
+
+    // P0-3: prioriza o eixo limitante real sem permitir que `reputation.binding_axis.is_some()`
+    // sombreie `BindingAxisTag::Epistemic`.
+    let binding_axis =
+        if vital_alert || oi.and_then(|o| o.binding_axis.as_deref()) == Some("vital") {
+            BindingAxisTag::Vital
+        } else if (reputation.eligible_signals > 0 && reputation.verdict == "collapse")
+            || opacity_alert
+            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("governance")
+        {
+            BindingAxisTag::Governance
+        } else if blind_spot_warning
+            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("epistemic")
+        {
+            BindingAxisTag::Epistemic
+        } else if reputation.binding_axis.is_some() {
+            BindingAxisTag::Governance
+        } else {
+            BindingAxisTag::None
+        };
+
+    let capacity_c = 750_000_i64;
+    let is_no_action = reputation.total_signals == 0 && oi.is_none();
+    let is_incomplete = (reputation.verdict == "insufficient_data" && blind_spot_warning)
+        || (reputation.verdict == "insufficient_data"
+            && oi.is_none_or(|o| o.audited_metrics_count == 0));
+
+    let (tts_ms, ttr_eff_ms) = if vital_alert || reputation.verdict == "collapse" {
+        (0_i64, 1_i64)
+    } else {
+        (1_000_i64, 100_i64)
+    };
+
+    let gov_floor_breached = opacity_alert || reputation.rapid_degradation_alert;
+    let instrument = if is_incomplete && !is_no_action {
+        StochInstrument::Incomplete(StochMissingSlot::new(3).expect("T3 slot"))
+    } else {
+        StochInstrument::Sealed(StochSevenReadings::new([INTERIOR_THRESHOLD_PPM; 7]))
+    };
+
+    let (bounds_lo, bounds_hi) = if is_no_action {
+        (0_i64, 500_000_i64)
+    } else if reputation.verdict == "boundary"
+        || oi.is_some_and(|o| o.verdict_code == "moderate_outcomes")
+        || codd_status == CoddStatusTag::ApplicableUnknown
+    {
+        (450_000_i64, 850_000_i64)
+    } else if reputation.verdict == "interior"
+        || oi.is_some_and(|o| o.verdict_code == "strong_outcomes")
+    {
+        (760_000_i64, SCALE)
+    } else {
+        (450_000_i64, 850_000_i64)
+    };
+
+    let regime_tag = StochState::seal(
+        StochControlTape::Attested,
+        StochBounds::new(bounds_lo, bounds_hi, SCALE, 0),
+        StochCapacity::new(capacity_c, 0, SCALE),
+        StochGuards::new(instrument),
+        StochParams::new(
+            tts_ms,
+            ttr_eff_ms,
+            true,
+            vital_alert,
+            gov_floor_breached,
+            false,
+            StochThresholds::new(450_000, 300_000),
+        ),
+    )
+    .and_then(|s| stoch_core::step(&s))
+    .map(|r| RegimeTag::from_regime(&r))
+    .unwrap_or(RegimeTag::Quarantine);
+
+    Level1Cue {
+        regime: regime_tag,
+        binding_axis,
+        algedonic,
+        codd_status,
+    }
+}
+
+/// Atualiza o snapshot estocológico materializado de um território em `territory_stoch_snapshots`.
+pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -> StoreResult<()> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT name, level FROM territories WHERE id = ?1",
+            [territory_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((name, level)) = row else {
+        return Ok(());
+    };
+    let uf_code = territory_id
+        .strip_prefix("br-")
+        .and_then(|s| s.split('-').next())
+        .filter(|uf| uf.len() == 2 && uf.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|uf| uf.to_ascii_uppercase());
+
+    let now_str = utc_now_iso();
+    let sids = signal_ids_for_entity(conn, "territory", territory_id)?;
+    let rep: ReputationMetricsOut =
+        compute_metrics_for_signals(conn, &sids, &now_str, DEFAULT_MIN_QUORUM, false, None)?
+            .into();
+    let load = evaluate_structural_load(conn, Some(territory_id))?;
+    let oi = evaluate_official_outcome_index(conn, Some(territory_id))?;
+    let cue = compute_level1_cue_from_profile(&rep, oi.as_ref());
+
+    conn.execute(
+        "INSERT INTO territory_stoch_snapshots (
+            territory_id, territory_name, territory_level, uf_code, level1_packed_byte,
+            reputation_verdict, leontief_floor_ppm, official_score_ppm,
+            s_epi_ppm, s_vital_ppm, s_gov_ppm, v_struct_ppm, v_op_ppm,
+            critical_vital_alert, opacity_alert, blind_spot_warning, computed_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ON CONFLICT(territory_id) DO UPDATE SET
+            territory_name = excluded.territory_name,
+            territory_level = excluded.territory_level,
+            uf_code = excluded.uf_code,
+            level1_packed_byte = excluded.level1_packed_byte,
+            reputation_verdict = excluded.reputation_verdict,
+            leontief_floor_ppm = excluded.leontief_floor_ppm,
+            official_score_ppm = excluded.official_score_ppm,
+            s_epi_ppm = excluded.s_epi_ppm,
+            s_vital_ppm = excluded.s_vital_ppm,
+            s_gov_ppm = excluded.s_gov_ppm,
+            v_struct_ppm = excluded.v_struct_ppm,
+            v_op_ppm = excluded.v_op_ppm,
+            critical_vital_alert = excluded.critical_vital_alert,
+            opacity_alert = excluded.opacity_alert,
+            blind_spot_warning = excluded.blind_spot_warning,
+            computed_at = excluded.computed_at",
+        params![
+            territory_id,
+            name,
+            level,
+            uf_code,
+            i64::from(cue.pack()),
+            rep.verdict,
+            rep.leontief_floor_ppm,
+            oi.as_ref().and_then(|o| o.final_score_ppm),
+            oi.as_ref().and_then(|o| o.s_epi_ppm),
+            oi.as_ref().and_then(|o| o.s_vital_ppm),
+            oi.as_ref().and_then(|o| o.s_gov_ppm),
+            load.v_struct_ppm,
+            load.v_op_ppm,
+            i64::from(oi.as_ref().is_some_and(|o| o.critical_vital_alert)),
+            i64::from(oi.as_ref().is_some_and(|o| o.opacity_alert)),
+            i64::from(
+                oi.as_ref()
+                    .and_then(|o| o.epistemic_blind_spot.as_ref())
+                    .is_some_and(|b| b.warning)
+            ),
+            now_str,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Materializa snapshots para todos os municípios (ou até `limit`) sem truncamento alfabético.
+pub fn refresh_all_territory_stoch_snapshots(
+    conn: &Connection,
+    limit: Option<usize>,
+) -> StoreResult<usize> {
+    let mut sql = String::from(
+        "SELECT id FROM territories WHERE level = 'municipality' ORDER BY id ASC",
+    );
+    if let Some(lim) = limit {
+        sql.push_str(&format!(" LIMIT {}", lim.max(1)));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let ids: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut updated = 0usize;
+    for id in &ids {
+        refresh_territory_stoch_snapshot(conn, id)?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
 pub fn get_reputation_rankings(
     conn: &Connection,
     entity_type: &str,
@@ -967,15 +1128,18 @@ pub fn get_reputation_rankings_scoped(
                 let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, Some(&id))?;
                 let load = cached_structural_load(conn, &mut load_cache, &pterr)?;
                 let outcome = cached_official_outcome(conn, &mut outcome_cache, &pterr)?;
+                let rep: ReputationMetricsOut = m.into();
+                let packed = compute_level1_cue_from_profile(&rep, outcome.as_ref()).pack();
                 items.push(ReputationRankingItemOut {
                     entity_type: String::from("authority"),
                     entity_id: id,
                     name,
                     subtitle: format!("{branch} · {kind} · {scope}"),
                     territory_id: pterr,
-                    reputation: m.into(),
+                    reputation: rep,
                     structural_load: load,
                     official_outcome_index: outcome,
+                    disclosure_level1_packed_byte: packed,
                 });
             }
         }
@@ -1028,48 +1192,85 @@ pub fn get_reputation_rankings_scoped(
                 let tid_opt = Some(tid.clone());
                 let load = cached_structural_load(conn, &mut load_cache, &tid_opt)?;
                 let loc = tname.unwrap_or_else(|| tid.clone());
+                let rep: ReputationMetricsOut = m.into();
+                let packed = compute_level1_cue_from_profile(&rep, None).pack();
                 items.push(ReputationRankingItemOut {
                     entity_type: String::from("facility"),
                     entity_id: id,
                     name,
                     subtitle: format!("{ftype} ({sphere}) · {loc}"),
                     territory_id: tid_opt,
-                    reputation: m.into(),
+                    reputation: rep,
                     structural_load: load,
                     official_outcome_index: None,
+                    disclosure_level1_packed_byte: packed,
                 });
             }
         }
         "territory" => {
-            let mut sql = String::from(
-                "SELECT id, name, level
-                 FROM territories
-                 WHERE level IN ('municipality', 'rpa_or_district', 'neighborhood')",
+            // Usa snapshots materializados quando presentes (sem truncamento na letra A).
+            let mut snap_sql = String::from(
+                "SELECT territory_id, territory_name, territory_level
+                 FROM territory_stoch_snapshots
+                 WHERE 1=1",
             );
-            let mut bind: Vec<String> = Vec::new();
+            let mut snap_bind: Vec<String> = Vec::new();
             if let Some(scope_id) = scope_id_opt {
-                sql.push_str(&format!(" AND id IN ({TERRITORY_SUBTREE_SQL})"));
-                bind.push(scope_id.to_owned());
-            } else {
-                // Sem escopo municipal, evita varrer 5.571 municípios sem atividade
-                sql.push_str(
-                    " AND (level != 'municipality' OR EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = territories.id))",
-                );
+                snap_sql.push_str(&format!(" AND territory_id IN ({TERRITORY_SUBTREE_SQL})"));
+                snap_bind.push(scope_id.to_owned());
             }
             if let Some(ref ql) = q_like {
-                sql.push_str(" AND LOWER(name) LIKE ?");
-                bind.push(ql.clone());
+                snap_sql.push_str(" AND LOWER(territory_name) LIKE ?");
+                snap_bind.push(ql.clone());
             }
-            sql.push_str(
-                " ORDER BY CASE level WHEN 'municipality' THEN 0 WHEN 'rpa_or_district' THEN 1 ELSE 2 END, name ASC LIMIT 250",
+            snap_sql.push_str(
+                " ORDER BY critical_vital_alert DESC, opacity_alert DESC,
+                           CASE WHEN official_score_ppm IS NULL THEN 1 ELSE 0 END ASC,
+                           official_score_ppm ASC, territory_name ASC
+                  LIMIT ?",
             );
-
-            let mut stmt = conn.prepare(&sql)?;
-            let rows: Vec<(String, String, String)> = stmt
-                .query_map(params_from_iter(bind.iter()), |r| {
+            let mut snap_stmt = conn.prepare(&snap_sql)?;
+            let mut snap_params: Vec<rusqlite::types::Value> =
+                snap_bind.iter().map(|s| rusqlite::types::Value::from(s.clone())).collect();
+            snap_params.push(rusqlite::types::Value::from((limit.max(1) * 2) as i64));
+            let snap_rows: Vec<(String, String, String)> = snap_stmt
+                .query_map(params_from_iter(snap_params.iter()), |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+
+            let rows: Vec<(String, String, String)> = if !snap_rows.is_empty() {
+                snap_rows
+            } else {
+                let mut sql = String::from(
+                    "SELECT id, name, level
+                     FROM territories
+                     WHERE level IN ('municipality', 'rpa_or_district', 'neighborhood')",
+                );
+                let mut bind: Vec<String> = Vec::new();
+                if let Some(scope_id) = scope_id_opt {
+                    sql.push_str(&format!(" AND id IN ({TERRITORY_SUBTREE_SQL})"));
+                    bind.push(scope_id.to_owned());
+                } else {
+                    sql.push_str(
+                        " AND (level != 'municipality' OR EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = territories.id))",
+                    );
+                }
+                if let Some(ref ql) = q_like {
+                    sql.push_str(" AND LOWER(name) LIKE ?");
+                    bind.push(ql.clone());
+                }
+                sql.push_str(
+                    " ORDER BY CASE level WHEN 'municipality' THEN 0 WHEN 'rpa_or_district' THEN 1 ELSE 2 END,
+                               (SELECT COUNT(*) FROM algedonic_signals s WHERE s.territory_id = territories.id) DESC,
+                               name ASC LIMIT 250",
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                stmt.query_map(params_from_iter(bind.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
 
             for (id, name, level) in rows {
                 let sids = signal_ids_for_entity(conn, "territory", &id)?;
@@ -1077,15 +1278,18 @@ pub fn get_reputation_rankings_scoped(
                 let tid_opt = Some(id.clone());
                 let load = cached_structural_load(conn, &mut load_cache, &tid_opt)?;
                 let outcome = cached_official_outcome(conn, &mut outcome_cache, &tid_opt)?;
+                let rep: ReputationMetricsOut = m.into();
+                let packed = compute_level1_cue_from_profile(&rep, outcome.as_ref()).pack();
                 items.push(ReputationRankingItemOut {
                     entity_type: String::from("territory"),
                     entity_id: id,
                     name,
                     subtitle: level,
                     territory_id: tid_opt,
-                    reputation: m.into(),
+                    reputation: rep,
                     structural_load: load,
                     official_outcome_index: outcome,
+                    disclosure_level1_packed_byte: packed,
                 });
             }
         }
@@ -1145,15 +1349,18 @@ pub fn get_reputation_rankings_scoped(
                     Some(p) if !p.is_empty() => format!("{} ({p})", mrow.holder),
                     _ => mrow.holder,
                 };
+                let rep: ReputationMetricsOut = m.into();
+                let packed = compute_level1_cue_from_profile(&rep, None).pack();
                 items.push(ReputationRankingItemOut {
                     entity_type: String::from("mandate"),
                     entity_id: mrow.id,
                     name: display_name,
                     subtitle: format!("{} · {}", mrow.role_title, mrow.office),
                     territory_id: mrow.top_terr,
-                    reputation: m.into(),
+                    reputation: rep,
                     structural_load: load,
                     official_outcome_index: None,
+                    disclosure_level1_packed_byte: packed,
                 });
             }
         }
@@ -1204,15 +1411,18 @@ pub fn get_reputation_rankings_scoped(
                 if has_div {
                     sub.push_str(" · ALERTA DIVERGÊNCIA");
                 }
+                let rep: ReputationMetricsOut = m.into();
+                let packed = compute_level1_cue_from_profile(&rep, None).pack();
                 items.push(ReputationRankingItemOut {
                     entity_type: String::from("contractor"),
                     entity_id: cid,
                     name: trade_name.unwrap_or(legal_name),
                     subtitle: sub,
                     territory_id: first_terr,
-                    reputation: m.into(),
+                    reputation: rep,
                     structural_load: load,
                     official_outcome_index: None,
+                    disclosure_level1_packed_byte: packed,
                 });
             }
         }

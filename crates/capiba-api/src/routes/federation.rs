@@ -8,24 +8,48 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use capiba_core::ledger::GENESIS_HASH;
-use capiba_core::sha256::sha256;
+use capiba_core::sha256::{sha256, sha256_hex};
 use capiba_federation::{
-    CeremonyKey, FederatedCheckpointEnvelope, FederationError, ForkManifest, PeerAnnouncement,
-    SolarState, verify_federated_checkpoint,
+    AllostaticCareLedger, BindingAxisTag, CeremonyKey, CoddStatusTag, EmergencyLease,
+    FederatedCheckpointEnvelope, FederationError, ForkManifest, FrostRound1Request,
+    FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
+    GuardianNodeInfo, Level1Cue, Level2AuditDrilldown, LocalEmergencyController, PeerAnnouncement,
+    RegimeTag, RetrospectiveAudit, SignedEmergencyLease, SolarReading, SolarState,
+    SuperCheckpointEnvelope, aggregate_and_verify_super_checkpoint, build_frost_signing_package,
+    ceremony_attempt_key, guardian_frost_round1, guardian_frost_round2, run_distributed_dkg_epoch,
+    verify_federated_checkpoint, verify_super_checkpoint,
 };
-use capiba_store::error::StoreError;
-use capiba_store::ledger_repo::{append_event, create_signed_checkpoint, latest_checkpoint, verify_chain};
+use capiba_stoch::core::{
+    Bounds, Capacity, ControlTape, Guards, Instrument, MAX_ABS, Params, SCALE, Score,
+    SevenReadings, State as StochState, StepReading, Thresholds, Trajectory, diagnose,
+};
+use capiba_stoch::crdt::{ExilePhase, JoinSemilattice, LeontiefEpochState, RehabLattice, RehabPolicy};
+use capiba_store::db::Connection;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::federation_sync_repo::{
+    FederationOutboxEvent, FederationPeerRow, advance_peer_cursor, apply_federated_event,
+    fetch_outbox_since, trusted_peer_keys_from_db, upsert_federation_peer,
+};
+use capiba_store::ledger_repo::{
+    append_event, create_signed_checkpoint, latest_checkpoint, utc_now_iso, verify_chain,
+};
 use ed25519_dalek::SigningKey;
 use rusqlite::OptionalExtension;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::dto::{ForkManifestReq, FrostCeremonyApiReq};
 use crate::error::{ApiError, ApiResult, federation_err_to_store};
-use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::mtls::{MtlsPeerIdentity, verify_inbound_mtls};
+use crate::security::{
+    authorize_operator_or_citizen, has_operator_headers, header_str, verify_operator_headers,
+};
 use crate::state::{AppState, FederationPeerRecord, run_db, run_dual_db};
 
 fn unix_now_secs() -> u64 {
@@ -118,8 +142,9 @@ pub async fn announce_peer_handler(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let op_keys = state.operator_public_keys_hex.clone();
     let federation = Arc::clone(&state.federation);
+    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
 
-    let out = run_dual_db(&state, move |id_conn, pub_conn| {
+    let exec_announce = move |id_conn_opt: Option<&Connection>, pub_conn: &mut Connection| {
         let nonce = header_str(&headers, "x-capiba-nonce");
         let auth_msg = format!(
             "capiba:federation:announce:v1|{}|{}|{}",
@@ -127,17 +152,34 @@ pub async fn announce_peer_handler(
             body.epoch,
             nonce.as_deref().unwrap_or(""),
         );
-        authorize_operator_or_citizen(
-            id_conn,
+        if let Some(id_conn) = id_conn_opt {
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                &headers,
+                &op_keys,
+                !op_keys.is_empty(),
+                nonce.as_deref(),
+                None,
+                "federation_peer_announce",
+                auth_msg.as_bytes(),
+            )?;
+        } else if verify_operator_headers(
             pub_conn,
             &headers,
             &op_keys,
-            !op_keys.is_empty(),
             nonce.as_deref(),
             None,
             "federation_peer_announce",
             auth_msg.as_bytes(),
-        )?;
+        )?
+        .is_none()
+        {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            });
+        }
 
         let peer_id = body.verify_strict().map_err(federation_err_to_store)?;
         let peer_id_hex = hex::encode(peer_id);
@@ -214,10 +256,35 @@ pub async fn announce_peer_handler(
             .anchors_configured
             .store(rt.peers.len() as u64, Ordering::Relaxed);
 
+        let sync_node_id = body
+            .guardian_info
+            .as_ref()
+            .map(|g| g.node_id.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| peer_id_hex.clone());
+        let sync_role = if body.guardian_info.is_some() {
+            "frost_guardian"
+        } else {
+            "regional_s1"
+        };
+        upsert_federation_peer(
+            pub_conn,
+            &FederationPeerRow {
+                node_id: sync_node_id.clone(),
+                base_url: body.endpoint_url.clone(),
+                role: String::from(sync_role),
+                ed25519_pubkey_hex: body.ed25519_public_key_hex.trim().to_ascii_lowercase(),
+                mtls_fingerprint: None,
+                status: String::from("active"),
+                last_seen_at: utc_now_iso(),
+            },
+        )?;
+
         Ok(json!({
             "committed": true,
             "proposal_id": proposal_id,
             "peer_id_hex": peer_id_hex,
+            "sync_node_id": sync_node_id,
             "endpoint_url": body.endpoint_url,
             "epoch": body.epoch,
             "view": view,
@@ -226,8 +293,16 @@ pub async fn announce_peer_handler(
             "pending_stubs_count": rt.overlay.pending_stubs_count(),
             "active_locks_count": rt.overlay.active_locks_count(),
         }))
-    })
-    .await?;
+    };
+
+    let out = if use_operator_only {
+        run_db(&state, move |pub_conn| exec_announce(None, pub_conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            exec_announce(Some(id_conn), pub_conn)
+        })
+        .await?
+    };
 
     Ok((StatusCode::CREATED, Json(out)))
 }
@@ -308,7 +383,13 @@ pub async fn frost_ceremony_handler(
         };
 
         let pair = (assembly_id, ucan_cid);
-        let prev_attempt = rt.ceremony_attempts.get(&pair).copied().unwrap_or(0);
+        let attempt_key = ceremony_attempt_key(&assembly_id, &ucan_cid);
+        let durable_prev = rt
+            .custody_ledger
+            .get_ceremony_attempt(&attempt_key)
+            .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
+        let mem_prev = rt.ceremony_attempts.get(&pair).copied().unwrap_or(0);
+        let prev_attempt = durable_prev.max(mem_prev);
         let attempt = match req.attempt {
             Some(a) => {
                 if a == 0 {
@@ -380,6 +461,10 @@ pub async fn frost_ceremony_handler(
         verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
         tx.commit()?;
 
+        let _ = rt
+            .custody_ledger
+            .advance_ceremony_attempt(&attempt_key, attempt)
+            .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
         rt.ceremony_attempts.insert(pair, attempt);
         rt.metrics.redb_checkpoints_total.fetch_add(1, Ordering::Relaxed);
 
@@ -412,17 +497,48 @@ pub async fn frost_ceremony_handler(
 /// `POST /api/federation/fork-manifest`: exporta manifesto assinado `ForkManifest` (`ForkLocalLineage`)
 /// com hash gênese, cabeça do `audit_ledger`, raiz Merkle do checkpoint, cabeça de custódia `redb`
 /// e chaves públicas de verificação para forks pacíficos sem aprisionamento (Cláusula Pétrea nº 4).
+///
+/// Exportação/leitura (`apply_refusal == false`) permanece aberta; gravar recusa durável
+/// (`apply_refusal == true`) exige autenticação de operador (`require_operator = true`).
 pub async fn fork_manifest_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<ForkManifestReq>>,
 ) -> ApiResult<Json<Value>> {
     let req = body.map(|j| j.0).unwrap_or_default();
     let kp = Arc::clone(&state.keypair);
     let federation = Arc::clone(&state.federation);
+    let op_keys = state.operator_public_keys_hex.clone();
 
-    let out = run_db(&state, move |conn| {
-        let ver = verify_chain(conn)?;
-        let cp = latest_checkpoint(conn)?;
+    let fork_id = req
+        .fork_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("capiba-fork-{}", Uuid::new_v4()));
+    let target_id = match req.target_id_hex.as_deref() {
+        Some(h) => decode_hex_32_store(h, "target_id_hex")?,
+        None => sha256(fork_id.as_bytes()),
+    };
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            String::from(
+                "Exportação pacífica de linhagem cívica (Cláusula Pétrea nº 4 / ForkLocalLineage).",
+            )
+        });
+    let epoch = req.epoch.unwrap_or_else(unix_now_secs);
+    let apply_refusal = req.apply_refusal;
+    let fork_id_for_auth = fork_id.clone();
+
+    let build_manifest = move |pub_conn: &capiba_store::db::Connection| -> Result<Value, StoreError> {
+        let ver = verify_chain(pub_conn)?;
+        let cp = latest_checkpoint(pub_conn)?;
         let checkpoint_merkle_root = cp
             .as_ref()
             .map(|c| c.merkle_root.clone())
@@ -441,30 +557,6 @@ pub async fn fork_manifest_handler(
                 .seal_hash
         };
 
-        let fork_id = req
-            .fork_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("capiba-fork-{}", Uuid::new_v4()));
-        let target_id = match req.target_id_hex.as_deref() {
-            Some(h) => decode_hex_32_store(h, "target_id_hex")?,
-            None => sha256(fork_id.as_bytes()),
-        };
-        let reason = req
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                String::from(
-                    "Exportação pacífica de linhagem cívica (Cláusula Pétrea nº 4 / ForkLocalLineage).",
-                )
-            });
-        let epoch = req.epoch.unwrap_or_else(unix_now_secs);
-
         let signing_key = SigningKey::from_bytes(&rt.ed_seed);
         let manifest = ForkManifest::sign(
             fork_id,
@@ -479,7 +571,7 @@ pub async fn fork_manifest_handler(
         )
         .map_err(federation_err_to_store)?;
 
-        if req.apply_refusal {
+        if apply_refusal {
             let _ = manifest
                 .apply_peaceful_refusal(&rt.custody_ledger)
                 .map_err(federation_err_to_store)?;
@@ -506,6 +598,1131 @@ pub async fn fork_manifest_handler(
                 "control_total_sealed": heads.control_total_sealed,
             },
             "public_keys": public_keys,
+        }))
+    };
+
+    let out = if apply_refusal {
+        if state.role.is_read_replica() {
+            return Err(ApiError(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Nó ReadReplica (somente leitura) não pode gravar recusa na custódia local.",
+                ),
+            }));
+        }
+        let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
+        if use_operator_only {
+            run_db(&state, move |pub_conn| {
+                let nonce = header_str(&headers, "x-capiba-nonce");
+                let auth_msg = format!(
+                    "capiba:federation:fork-refusal:v1|{}|{}|{}",
+                    fork_id_for_auth,
+                    hex::encode(target_id),
+                    nonce.as_deref().unwrap_or(""),
+                );
+                if verify_operator_headers(
+                    pub_conn,
+                    &headers,
+                    &op_keys,
+                    nonce.as_deref(),
+                    None,
+                    "federation_fork_refusal",
+                    auth_msg.as_bytes(),
+                )?
+                .is_none()
+                {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Assinatura de operador obrigatória para recusa."),
+                    });
+                }
+                build_manifest(pub_conn)
+            })
+            .await?
+        } else {
+            run_dual_db(&state, move |id_conn, pub_conn| {
+                let nonce = header_str(&headers, "x-capiba-nonce");
+                let auth_msg = format!(
+                    "capiba:federation:fork-refusal:v1|{}|{}|{}",
+                    fork_id_for_auth,
+                    hex::encode(target_id),
+                    nonce.as_deref().unwrap_or(""),
+                );
+                authorize_operator_or_citizen(
+                    id_conn,
+                    pub_conn,
+                    &headers,
+                    &op_keys,
+                    true,
+                    nonce.as_deref(),
+                    None,
+                    "federation_fork_refusal",
+                    auth_msg.as_bytes(),
+                )?;
+                build_manifest(pub_conn)
+            })
+            .await?
+        }
+    } else {
+        run_db(&state, move |pub_conn| build_manifest(pub_conn)).await?
+    };
+
+    Ok(Json(out))
+}
+
+fn metrics_snapshot_json(s: capiba_federation::MetricsSnapshot) -> Value {
+    json!({
+        "redb_checkpoints_total": s.redb_checkpoints_total,
+        "anchors_active": s.anchors_active,
+        "anchors_configured": s.anchors_configured,
+        "solar_kappa_scale_millionths": s.solar_kappa_scale_millionths,
+        "r0_rollbacks_total": s.r0_rollbacks_total,
+        "hsm_fault_injections_total": s.hsm_fault_injections_total,
+        "ocap_violations_total": s.ocap_violations_total,
+        "fleet_brownout_ratio_millionths": s.fleet_brownout_ratio_millionths,
+        "local_halt_triggers_total": s.local_halt_triggers_total,
+    })
+}
+
+/// `GET /api/federation/metrics`: exposição OpenMetrics 1.0 estritamente lock-free
+/// a partir de `state.metrics` (`Arc<LockFreeMetrics>`, ZERO aquisição de `Mutex`).
+pub async fn federation_metrics_handler(State(state): State<AppState>) -> Response {
+    let body = state.metrics.render_openmetrics();
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+fn epistemic_ppm_from_snapshot(snap: &capiba_federation::MetricsSnapshot, governance_ppm: i64) -> i64 {
+    let brownout_ppm = snap.fleet_brownout_ratio_millionths.min(1_000_000);
+    if let Some(ratio) = snap
+        .anchors_active
+        .min(snap.anchors_configured)
+        .saturating_mul(1_000_000)
+        .checked_div(snap.anchors_configured)
+    {
+        i64::try_from(ratio).unwrap_or(1_000_000)
+    } else if brownout_ppm == 0 {
+        1_000_000
+    } else {
+        governance_ppm
+    }
+}
+
+/// `GET /api/federation/cue`: resumo síncrono `Level1Cue` (<= 10 bits/s) da frota e
+/// `LeontiefEpochState` lidos de forma lock-free a partir de `state.metrics`.
+pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value> {
+    let snap = state.metrics.snapshot();
+    let vital_ppm = i64::try_from(snap.solar_kappa_scale_millionths.min(1_000_000)).unwrap_or(1_000_000);
+    let brownout_ppm = snap.fleet_brownout_ratio_millionths.min(1_000_000);
+    let governance_ppm = i64::try_from(1_000_000_u64.saturating_sub(brownout_ppm)).unwrap_or(0);
+    let epistemic_ppm = epistemic_ppm_from_snapshot(&snap, governance_ppm);
+
+    let epoch_state = LeontiefEpochState::new(
+        snap.redb_checkpoints_total,
+        epistemic_ppm,
+        vital_ppm,
+        governance_ppm,
+    );
+
+    let (regime, binding_axis, algedonic) = if snap.local_halt_triggers_total > 0 || vital_ppm == 0 {
+        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital, true)
+    } else if vital_ppm <= 350_000 {
+        (RegimeTag::InwardAction, BindingAxisTag::Vital, false)
+    } else if vital_ppm < 1_000_000 || brownout_ppm > 0 {
+        let axis = if brownout_ppm > 0 && governance_ppm <= vital_ppm {
+            BindingAxisTag::Governance
+        } else {
+            BindingAxisTag::Vital
+        };
+        (RegimeTag::ReversibleFractionalProbe, axis, false)
+    } else {
+        (RegimeTag::BufferedAction, BindingAxisTag::None, false)
+    };
+
+    let codd_status = if snap.anchors_configured == 0 {
+        CoddStatusTag::ApplicableUnknown
+    } else {
+        CoddStatusTag::Known
+    };
+
+    let cue = Level1Cue {
+        regime,
+        binding_axis,
+        algedonic,
+        codd_status,
+    };
+    let packed = cue.pack();
+
+    Json(json!({
+        "node_id": state.node_id,
+        "role": state.role.as_str(),
+        "cue": {
+            "regime": format!("{:?}", cue.regime),
+            "binding_axis": format!("{:?}", cue.binding_axis),
+            "algedonic": cue.algedonic,
+            "codd_status": format!("{:?}", cue.codd_status),
+            "packed_byte": packed,
+            "bits_per_cue": 8,
+            "within_10bps_ceiling": Level1Cue::within_throughput_ceiling(1),
+        },
+        "leontief_epoch_state": {
+            "epoch": epoch_state.epoch,
+            "min_s_epi": epoch_state.min_s_epi,
+            "min_s_vital": epoch_state.min_s_vital,
+            "min_s_gov": epoch_state.min_s_gov,
+            "leontief_floor": epoch_state.leontief_floor(),
+        },
+        "metrics": metrics_snapshot_json(snap),
+    }))
+}
+
+/// `GET /api/federation/audit-drilldown`: drilldown forense `Level2AuditDrilldown` e estado
+/// do `AllostaticCareLedger` para auditoria fora de turno.
+pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let snap = state.metrics.snapshot();
+    let federation = Arc::clone(&state.federation);
+    let node_id = state.node_id.clone();
+
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let (heads, tip_hash) = rt.custody_tip().map_err(ApiError::from)?;
+        let care = rt.care_ledger;
+        let care_breached = care.vital_floor_breached(200_000);
+
+        let vital_ppm = i64::try_from(snap.solar_kappa_scale_millionths.min(1_000_000)).unwrap_or(1_000_000);
+        let gov_ppm = i64::try_from(
+            1_000_000_u64.saturating_sub(snap.fleet_brownout_ratio_millionths.min(1_000_000)),
+        )
+        .unwrap_or(0);
+        let epi_ppm = epistemic_ppm_from_snapshot(&snap, gov_ppm);
+        let theta_ppm = epi_ppm.min(vital_ppm).min(gov_ppm);
+        let step_reading = StepReading::new(
+            Score::Present(epi_ppm),
+            Score::Present(vital_ppm),
+            Score::Present(gov_ppm),
+            Score::Present(theta_ppm),
+            care_breached,
+            0,
+        );
+        let diag = diagnose(&Trajectory::seal(&[step_reading]));
+        let retrospective_audit = RetrospectiveAudit::from_diagnosis(&diag);
+        let drilldown = Level2AuditDrilldown {
+            custody_heads: heads.into(),
+            retrospective_audit,
+            metrics: snap.into(),
+        };
+
+        Ok(json!({
+            "node_id": node_id,
+            "level2_audit_drilldown": {
+                "custody_heads": {
+                    "control_active_seq": drilldown.custody_heads.control_active_seq,
+                    "control_total_sealed": drilldown.custody_heads.control_total_sealed,
+                    "contingency_active_seq": drilldown.custody_heads.contingency_active_seq,
+                    "contingency_total_sealed": drilldown.custody_heads.contingency_total_sealed,
+                    "reopen_total": drilldown.custody_heads.reopen_total,
+                    "tip_hash": tip_hash,
+                },
+                "retrospective_audit": {
+                    "binding_axis": drilldown.retrospective_audit.binding_axis().map(|a| format!("{a:?}")),
+                    "is_absorbed": drilldown.retrospective_audit.is_absorbed(),
+                    "theta_basin_raw": match drilldown.retrospective_audit.theta_basin() {
+                        Score::Present(v) => Some(v),
+                        Score::Missing => None,
+                    },
+                },
+                "metrics": metrics_snapshot_json(snap),
+            },
+            "allostatic_care_ledger": {
+                "w_allostatic": care.w_allostatic(),
+                "s_vital_care": care.s_vital_care(),
+                "vital_floor_breached": care_breached,
+            },
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok(Json(payload))
+}
+
+fn require_mtls_for_p3(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<MtlsPeerIdentity>, ApiError> {
+    verify_inbound_mtls(&state.mtls, state.security.trust_proxy, headers).map_err(ApiError)
+}
+
+#[derive(Deserialize)]
+pub struct FrostDkgInitApiReq {
+    pub epoch: Option<u64>,
+    pub threshold: Option<u16>,
+    #[serde(default)]
+    pub guardians: Vec<GuardianNodeInfo>,
+    pub local_guardian_id: Option<u16>,
+    pub deterministic_seed_hex: Option<String>,
+    #[serde(default)]
+    pub include_per_guardian_states: bool,
+    pub epoch_state: Option<GuardianEpochState>,
+}
+
+/// `POST /api/federation/frost/dkg/init` (protegida por mTLS):
+/// inicializa e sela chaves FROST DKG para uma época (`GUARDIAN_EPOCH_KEYS`) ou provisiona
+/// `GuardianEpochState` recebido.
+pub async fn frost_dkg_init_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FrostDkgInitApiReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+
+        if let Some(epoch_state) = req.epoch_state {
+            epoch_state
+                .save_to_custody(&rt.custody_ledger)
+                .map_err(ApiError::from)?;
+            return Ok(json!({
+                "provisioned": true,
+                "epoch": epoch_state.epoch,
+                "threshold": epoch_state.threshold,
+                "total_signers": epoch_state.total_signers,
+                "local_guardian_id": epoch_state.local_guardian_id,
+                "group_verifying_key_hex": epoch_state.group_verifying_key_hex,
+                "mtls_peer": peer,
+            }));
+        }
+
+        let epoch = req.epoch.ok_or_else(|| {
+            ApiError(StoreError::BadRequest(String::from(
+                "epoch obrigatório para run_distributed_dkg_epoch.",
+            )))
+        })?;
+        let threshold = req.threshold.unwrap_or(rt.frost_threshold);
+        let seed_opt = match req.deterministic_seed_hex.as_deref() {
+            Some(h) if !h.trim().is_empty() => Some(decode_hex_32_store(h, "deterministic_seed_hex")?),
+            _ => None,
+        };
+        let persist_ledger = req.local_guardian_id.map(|_| &rt.custody_ledger);
+        let result = run_distributed_dkg_epoch(
+            epoch,
+            threshold,
+            &req.guardians,
+            req.local_guardian_id,
+            persist_ledger,
+            seed_opt,
+        )
+        .map_err(ApiError::from)?;
+
+        let mut val = json!({
+            "epoch": result.epoch,
+            "threshold": result.threshold,
+            "total_signers": result.total_signers,
+            "group_verifying_key_hex": result.group_verifying_key_hex,
+            "public_key_package_hex": result.public_key_package_hex,
+            "guardians": result.guardians,
+            "persisted_guardian_id": req.local_guardian_id,
+            "mtls_peer": peer,
+        });
+        if req.include_per_guardian_states
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                String::from("per_guardian_states"),
+                serde_json::to_value(&result.per_guardian_states)
+                    .map_err(|e| ApiError(StoreError::Serialization(e)))?,
+            );
+        }
+        Ok(val)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// `POST /api/federation/frost/round1` (protegida por mTLS):
+/// gera compromissos FROST Round-1 usando `GuardianEpochState` selado em `GUARDIAN_EPOCH_KEYS`.
+pub async fn frost_round1_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FrostRound1Request>,
+) -> ApiResult<Json<FrostRound1Response>> {
+    let _peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let resp = tokio::task::spawn_blocking(move || -> Result<FrostRound1Response, ApiError> {
+        let mut rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let rt_ref = &mut *rt;
+        guardian_frost_round1(&req, &rt_ref.custody_ledger, &mut rt_ref.nonce_store)
+            .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok(Json(resp))
+}
+
+/// `POST /api/federation/frost/round2` (protegida por mTLS):
+/// queima atomicamente o UCAN/nonce em `SPENT_UCANS` com `Durability::Immediate` antes de emitir
+/// a parcela Ed25519 FROST e a co-assinatura individual FIPS 204 `ML-DSA-65`.
+pub async fn frost_round2_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FrostRound2Request>,
+) -> ApiResult<Json<FrostRound2Response>> {
+    let _peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let resp = tokio::task::spawn_blocking(move || -> Result<FrostRound2Response, ApiError> {
+        let mut rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let rt_ref = &mut *rt;
+        guardian_frost_round2(
+            &req,
+            &rt_ref.custody_ledger,
+            &mut rt_ref.nonce_store,
+            &rt_ref.pqc_seed,
+        )
+        .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SuperCheckpointApiReq {
+    pub checkpoint_id: Option<String>,
+    pub epoch: Option<u64>,
+    pub territory_scope: Option<String>,
+    pub merkle_root_hex: Option<String>,
+    pub ledger_seq: Option<u64>,
+    pub valid_ts: Option<u64>,
+    pub tx_ts: Option<u64>,
+    pub ceremony_id_hex: Option<String>,
+    pub assembly_id_hex: Option<String>,
+    pub ucan_cid_hex: Option<String>,
+    pub attempt: Option<u64>,
+    pub draft: Option<SuperCheckpointEnvelope>,
+    #[serde(default)]
+    pub round1_responses: Vec<FrostRound1Response>,
+    #[serde(default)]
+    pub round2_responses: Vec<FrostRound2Response>,
+    pub envelope: Option<SuperCheckpointEnvelope>,
+}
+
+/// `POST /api/federation/frost/super-checkpoint` (protegida por mTLS):
+/// - Se receber `envelope`: verifica estritamente `SuperCheckpointEnvelope` (`FROST t-of-n` + `>= t` `ML-DSA-65`).
+/// - Se receber `draft` + `round1_responses` + `round2_responses`: agrega e verifica `SuperCheckpointEnvelope`.
+/// - Caso contrário: sela rascunho em `CONTROL_TAPE` (`prepare_draft`) e retorna `draft` + `canonical_message_hex`.
+pub async fn frost_super_checkpoint_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SuperCheckpointApiReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {
+        let rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+
+        if let Some(envelope) = req.envelope {
+            let epoch_state = GuardianEpochState::load_from_custody(&rt.custody_ledger, envelope.epoch)
+                .map_err(ApiError::from)?
+                .ok_or_else(|| {
+                    ApiError(StoreError::NotFound(format!(
+                        "Época FROST {} não provisionada na custódia local.",
+                        envelope.epoch
+                    )))
+                })?;
+            verify_super_checkpoint(&envelope, &epoch_state).map_err(ApiError::from)?;
+            return Ok((
+                StatusCode::OK,
+                json!({
+                    "phase": "verified",
+                    "verified": true,
+                    "envelope": envelope,
+                    "mtls_peer": peer,
+                }),
+            ));
+        }
+
+        if let Some(draft) = req.draft
+            && !req.round2_responses.is_empty()
+        {
+            let epoch_state = GuardianEpochState::load_from_custody(&rt.custody_ledger, draft.epoch)
+                .map_err(ApiError::from)?
+                .ok_or_else(|| {
+                    ApiError(StoreError::NotFound(format!(
+                        "Época FROST {} não provisionada na custódia local.",
+                        draft.epoch
+                    )))
+                })?;
+            let canonical = draft.canonical_message();
+            let (signing_package, _) =
+                build_frost_signing_package(&req.round1_responses, &canonical)
+                    .map_err(ApiError::from)?;
+            let finalized = aggregate_and_verify_super_checkpoint(
+                &draft,
+                &epoch_state,
+                &signing_package,
+                &req.round2_responses,
+                Some(&rt.custody_ledger),
+            )
+            .map_err(ApiError::from)?;
+            rt.metrics
+                .redb_checkpoints_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok((
+                StatusCode::CREATED,
+                json!({
+                    "phase": "finalized",
+                    "verified": true,
+                    "envelope": finalized,
+                    "mtls_peer": peer,
+                }),
+            ));
+        }
+
+        let epoch = req.epoch.ok_or_else(|| {
+            ApiError(StoreError::BadRequest(String::from(
+                "epoch obrigatório para preparar SuperCheckpointEnvelope.",
+            )))
+        })?;
+        let epoch_state = GuardianEpochState::load_from_custody(&rt.custody_ledger, epoch)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError(StoreError::NotFound(format!(
+                    "Época FROST {epoch} não provisionada na custódia local."
+                )))
+            })?;
+
+        let now_ts = unix_now_secs();
+        let valid_ts = req.valid_ts.unwrap_or(now_ts);
+        let tx_ts = req.tx_ts.unwrap_or(now_ts);
+        let checkpoint_id = req
+            .checkpoint_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("super-cp-{}", Uuid::new_v4()));
+        let territory_scope = req
+            .territory_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("BR")
+            .to_owned();
+        let merkle_root_hex = req
+            .merkle_root_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| sha256_hex(checkpoint_id.as_bytes()));
+        let ledger_seq = req.ledger_seq.unwrap_or(1);
+
+        let ceremony_id = match req.ceremony_id_hex.as_deref() {
+            Some(h) => decode_hex_32_store(h, "ceremony_id_hex")?,
+            None => sha256(format!("ceremony:{checkpoint_id}").as_bytes()),
+        };
+        let assembly_id = match req.assembly_id_hex.as_deref() {
+            Some(h) => decode_hex_32_store(h, "assembly_id_hex")?,
+            None => sha256(b"capiba:frost-assembly:v1"),
+        };
+        let ucan_cid = match req.ucan_cid_hex.as_deref() {
+            Some(h) => decode_hex_32_store(h, "ucan_cid_hex")?,
+            None => sha256(format!("ucan:{checkpoint_id}").as_bytes()),
+        };
+        let attempt_key = ceremony_attempt_key(&assembly_id, &ucan_cid);
+        let attempt = match req.attempt {
+            Some(a) => rt
+                .custody_ledger
+                .advance_ceremony_attempt(&attempt_key, a)
+                .map_err(|e| ApiError::from(FederationError::from(e)))?,
+            None => rt
+                .custody_ledger
+                .increment_ceremony_attempt(&attempt_key)
+                .map_err(|e| ApiError::from(FederationError::from(e)))?,
+        };
+        let ceremony_key = CeremonyKey {
+            assembly_id,
+            ucan_cid,
+            attempt,
+        };
+
+        let draft = SuperCheckpointEnvelope::prepare_draft(
+            checkpoint_id,
+            &epoch_state,
+            territory_scope,
+            merkle_root_hex,
+            ledger_seq,
+            valid_ts,
+            tx_ts,
+            ceremony_id,
+            ceremony_key,
+            &rt.custody_ledger,
+        )
+        .map_err(ApiError::from)?;
+        let canonical_message_hex = hex::encode(draft.canonical_message());
+
+        if !req.round1_responses.is_empty() {
+            let (_, signing_package_hex) =
+                build_frost_signing_package(&req.round1_responses, &draft.canonical_message())
+                    .map_err(ApiError::from)?;
+            return Ok((
+                StatusCode::OK,
+                json!({
+                    "phase": "draft_with_package",
+                    "draft": draft,
+                    "canonical_message_hex": canonical_message_hex,
+                    "signing_package_hex": signing_package_hex,
+                    "mtls_peer": peer,
+                }),
+            ));
+        }
+
+        Ok((
+            StatusCode::OK,
+            json!({
+                "phase": "draft",
+                "draft": draft,
+                "canonical_message_hex": canonical_message_hex,
+                "mtls_peer": peer,
+            }),
+        ))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok((status, Json(out)))
+}
+
+#[derive(Deserialize)]
+pub struct EmergencyLeaseApiReq {
+    pub action: Option<String>,
+    pub signed_lease: Option<SignedEmergencyLease>,
+    pub now_epoch: Option<u64>,
+    pub lease_id_hex: Option<String>,
+    pub new_sunset_epoch: Option<u64>,
+    pub external_counter_sig_hex: Option<String>,
+}
+
+/// `POST /api/federation/emergency-lease` (protegida por mTLS):
+/// registra, renova ou lista `EmergencyLease` constitucionais (separação de poderes
+/// `external_forum_pk != custodian_pk`, `sunset_epoch > issued_epoch` e verificação Ed25519).
+pub async fn emergency_lease_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmergencyLeaseApiReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {
+        let rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let action = req.action.as_deref().unwrap_or("issue");
+        let now_epoch = req.now_epoch.unwrap_or_else(unix_now_secs);
+
+        match action {
+            "list" => {
+                let leases = EmergencyLease::list_from_custody(&rt.custody_ledger)
+                    .map_err(ApiError::from)?;
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "leases": leases,
+                        "now_epoch": now_epoch,
+                        "mtls_peer": peer,
+                    }),
+                ))
+            }
+            "renew" => {
+                let lease_id = decode_hex_32_store(
+                    req.lease_id_hex.as_deref().unwrap_or(""),
+                    "lease_id_hex",
+                )?;
+                let new_sunset = req.new_sunset_epoch.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "new_sunset_epoch obrigatório para renovação.",
+                    )))
+                })?;
+                let sig_bytes = hex::decode(
+                    req.external_counter_sig_hex
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim(),
+                )
+                .map_err(|e| ApiError(StoreError::BadRequest(format!("external_counter_sig_hex inválido: {e}"))))?;
+                let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "external_counter_sig_hex deve ter 64 bytes.",
+                    )))
+                })?;
+                let mut lease = EmergencyLease::load_from_custody(&rt.custody_ledger, &lease_id)
+                    .map_err(ApiError::from)?
+                    .ok_or_else(|| {
+                        ApiError(StoreError::NotFound(String::from(
+                            "EmergencyLease não encontrado na custódia.",
+                        )))
+                    })?;
+                lease
+                    .renew_and_persist(new_sunset, &sig_arr, &rt.custody_ledger)
+                    .map_err(ApiError::from)?;
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "renewed": true,
+                        "lease": lease,
+                        "is_active": lease.is_active(now_epoch),
+                        "mtls_peer": peer,
+                    }),
+                ))
+            }
+            _ => {
+                let signed = req.signed_lease.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "signed_lease obrigatório para emissão.",
+                    )))
+                })?;
+                signed.verify(Some(now_epoch)).map_err(ApiError::from)?;
+                signed
+                    .lease
+                    .save_to_custody(&rt.custody_ledger)
+                    .map_err(ApiError::from)?;
+                Ok((
+                    StatusCode::CREATED,
+                    json!({
+                        "issued": true,
+                        "lease": signed.lease,
+                        "is_active": signed.lease.is_active(now_epoch),
+                        "mtls_peer": peer,
+                    }),
+                ))
+            }
+        }
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok((status, Json(out)))
+}
+
+#[derive(Deserialize, Default)]
+pub struct CareLedgerApiReq {
+    pub ledger_key: Option<String>,
+    pub r0_care: Option<u64>,
+    #[serde(default)]
+    pub psi_t: u64,
+    pub floor_threshold: Option<u64>,
+}
+
+/// `POST /api/federation/care-ledger` (protegida por mTLS):
+/// acumula desgaste alostático (`AllostaticCareLedger::record_shift_wear_and_persist`)
+/// e retorna avaliação de violação de piso vital (`vital_floor_breached`).
+pub async fn care_ledger_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CareLedgerApiReq>,
+) -> ApiResult<Json<Value>> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let mut rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let key = req
+            .ledger_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let default_r0 = req.r0_care.unwrap_or(1_000_000);
+        let floor_threshold = req.floor_threshold.unwrap_or(200_000);
+
+        let mut ledger =
+            AllostaticCareLedger::load_or_init_from_custody(&rt.custody_ledger, &key, default_r0)
+                .map_err(ApiError::from)?;
+        let eval = ledger
+            .record_shift_wear_and_persist(&rt.custody_ledger, &key, req.psi_t, floor_threshold)
+            .map_err(ApiError::from)?;
+        if key == "default" {
+            rt.care_ledger = ledger;
+        }
+        Ok(json!({
+            "ledger_key": key,
+            "evaluation": eval,
+            "mtls_peer": peer,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct SolarReadingApiReq {
+    pub voltage_scaled: i64,
+    pub soc_scaled: i64,
+    pub bus_powered: bool,
+    pub valid_ts: Option<u64>,
+    pub tx_ts: Option<u64>,
+    pub fleet_brownout_ratio_millionths: Option<u64>,
+    pub tts: Option<i64>,
+    pub ttr_eff: Option<i64>,
+    pub vital_floor_breached: Option<bool>,
+}
+
+/// `POST /api/federation/solar/reading` (protegida por mTLS):
+/// processa leitura solar via `SolarWatchdogEngine::step_reading` + avalia parada local
+/// `LocalEmergencyController::evaluate_local_survival` (Regime III-B lock-free em brownouts).
+pub async fn solar_reading_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SolarReadingApiReq>,
+) -> ApiResult<Json<Value>> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let mut rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let now_ts = unix_now_secs();
+        let valid_ts = req.valid_ts.unwrap_or(now_ts);
+        let tx_ts = req.tx_ts.unwrap_or(now_ts);
+        let reading = SolarReading {
+            voltage_scaled: req.voltage_scaled,
+            soc_scaled: req.soc_scaled,
+            bus_powered: req.bus_powered,
+        };
+        let rt_ref = &mut *rt;
+        let outcome = rt_ref
+            .solar_watchdog
+            .step_reading(
+                reading,
+                valid_ts,
+                tx_ts,
+                &rt_ref.custody_ledger,
+                &rt_ref.metrics,
+            )
+            .map_err(ApiError::from)?;
+
+        let care_breached = req
+            .vital_floor_breached
+            .unwrap_or_else(|| rt_ref.care_ledger.vital_floor_breached(200_000));
+        let vital_score = outcome.ema_vital_floor.clamp(0, SCALE);
+        let reading_arr = [
+            SCALE,
+            vital_score,
+            SCALE,
+            SCALE,
+            SCALE,
+            SCALE,
+            SCALE,
+        ];
+        let tts = req.tts.unwrap_or(100);
+        let ttr_eff = req
+            .ttr_eff
+            .unwrap_or(if outcome.state == SolarState::PreLvdShutdown { 200 } else { 10 });
+        let sealed = StochState::seal(
+            ControlTape::Attested,
+            Bounds::new(100, 300, 1000, 0),
+            Capacity::new(200, 0, MAX_ABS),
+            Guards::new(Instrument::Sealed(SevenReadings::new(reading_arr))),
+            Params::new(
+                tts,
+                ttr_eff,
+                true,
+                care_breached,
+                false,
+                false,
+                Thresholds::new(1, 1),
+            ),
+        )
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Falha ao selar estado Stoch: {e:?}"))))?;
+
+        let brownout = req.fleet_brownout_ratio_millionths.unwrap_or(0);
+        let regime = LocalEmergencyController::evaluate_local_survival(
+            &sealed,
+            brownout,
+            &rt_ref.metrics,
+        )
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Falha LocalEmergencyController: {e:?}"))))?;
+
+        Ok(json!({
+            "watchdog": {
+                "state": solar_mode_str(outcome.state),
+                "raw_vital_floor": outcome.raw_vital_floor,
+                "ema_vital_floor": outcome.ema_vital_floor,
+                "energy_kappa_scale_millionths": outcome.energy_kappa_scale_millionths,
+                "checkpoint_written": outcome.checkpoint_written,
+            },
+            "local_emergency": {
+                "regime": format!("{regime:?}"),
+                "algedonic_halt": matches!(regime, capiba_stoch::core::Regime::AlgedonicHalt { .. }),
+                "fleet_brownout_ratio_millionths": brownout,
+            },
+            "mtls_peer": peer,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct RehabVoteInput {
+    pub generation: Option<u64>,
+    pub voter_hex: String,
+    pub fraud_digest_hex: Option<String>,
+    pub target_phase: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RehabSnapshotInput {
+    pub generation: u64,
+    pub phase: String,
+    #[serde(default)]
+    pub quarantine_votes: Vec<RehabVoteInput>,
+    #[serde(default)]
+    pub advance_votes: Vec<RehabVoteInput>,
+}
+
+#[derive(Deserialize)]
+pub struct LeontiefSnapshotInput {
+    pub epoch: u64,
+    pub min_s_epi: i64,
+    pub min_s_vital: i64,
+    pub min_s_gov: i64,
+}
+
+#[derive(Deserialize)]
+pub struct S3StarReconcileApiReq {
+    pub subject_id_hex: Option<String>,
+    pub q_fraud: Option<usize>,
+    pub q_rehab: Option<usize>,
+    pub t_base_ticks: Option<u64>,
+    pub observed_vigil_ticks: Option<u64>,
+    #[serde(default)]
+    pub rehab_snapshots: Vec<RehabSnapshotInput>,
+    #[serde(default)]
+    pub leontief_snapshots: Vec<LeontiefSnapshotInput>,
+}
+
+fn parse_exile_phase(raw: &str) -> StoreResult<ExilePhase> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quarantined" => Ok(ExilePhase::Quarantined),
+        "canary" => Ok(ExilePhase::Canary),
+        "pharmacovigilance" => Ok(ExilePhase::Pharmacovigilance),
+        "active" => Ok(ExilePhase::Active),
+        other => Err(StoreError::BadRequest(format!(
+            "Fase RehabLattice inválida '{other}'."
+        ))),
+    }
+}
+
+fn exile_phase_str(phase: ExilePhase) -> &'static str {
+    match phase {
+        ExilePhase::Quarantined => "quarantined",
+        ExilePhase::Canary => "canary",
+        ExilePhase::Pharmacovigilance => "pharmacovigilance",
+        ExilePhase::Active => "active",
+    }
+}
+
+/// `POST /api/federation/s3star/reconcile` (protegida por mTLS):
+/// reconcilia semilatices `RehabLattice::join_with_policy` e `LeontiefEpochState::join`
+/// entre nós S3*/federação de forma determinística e comutativa.
+pub async fn s3star_reconcile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<S3StarReconcileApiReq>,
+) -> ApiResult<Json<Value>> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let subject_id = match req.subject_id_hex.as_deref() {
+        Some(h) if !h.trim().is_empty() => decode_hex_32_store(h, "subject_id_hex")?,
+        _ => [0_u8; 32],
+    };
+    let policy = RehabPolicy::new(
+        req.q_fraud.unwrap_or(2),
+        req.q_rehab.unwrap_or(3),
+        req.t_base_ticks.unwrap_or(10),
+    )
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("RehabPolicy inválida: {e:?}"))))?;
+    let vigil_ticks = req.observed_vigil_ticks.unwrap_or(0);
+
+    let mut merged_rehab = RehabLattice::new_active_for(subject_id);
+    for snap in &req.rehab_snapshots {
+        let mut branch = if subject_id == [0_u8; 32] && snap.quarantine_votes.is_empty() {
+            let phase = parse_exile_phase(&snap.phase)?;
+            RehabLattice::at_state(snap.generation, phase)
+        } else {
+            RehabLattice::new_active_for(subject_id)
+        };
+        for qv in &snap.quarantine_votes {
+            let voter = decode_hex_32_store(&qv.voter_hex, "voter_hex")?;
+            let digest = match qv.fraud_digest_hex.as_deref() {
+                Some(h) => decode_hex_32_store(h, "fraud_digest_hex")?,
+                None => sha256(b"capiba:fraud:default"),
+            };
+            let _ = branch
+                .vote_quarantine(&policy, voter, digest)
+                .map_err(|e| ApiError(StoreError::BadRequest(format!("Voto quarentena inválido: {e:?}"))))?;
+        }
+        for av in &snap.advance_votes {
+            let voter = decode_hex_32_store(&av.voter_hex, "voter_hex")?;
+            let _ = branch
+                .vote_advance(&policy, voter, vigil_ticks)
+                .map_err(|e| ApiError(StoreError::BadRequest(format!("Voto reabilitação inválido: {e:?}"))))?;
+        }
+        merged_rehab
+            .join_with_policy(&branch, &policy, vigil_ticks)
+            .map_err(|e| ApiError(StoreError::BadRequest(format!("Falha ao reconciliar RehabLattice: {e:?}"))))?;
+    }
+
+    let leontief_merged = if let Some(first) = req.leontief_snapshots.first() {
+        let mut acc = LeontiefEpochState::new(
+            first.epoch,
+            first.min_s_epi,
+            first.min_s_vital,
+            first.min_s_gov,
+        );
+        for item in req.leontief_snapshots.iter().skip(1) {
+            let other = LeontiefEpochState::new(
+                item.epoch,
+                item.min_s_epi,
+                item.min_s_vital,
+                item.min_s_gov,
+            );
+            acc.join(&other);
+        }
+        Some(json!({
+            "epoch": acc.epoch,
+            "min_s_epi": acc.min_s_epi,
+            "min_s_vital": acc.min_s_vital,
+            "min_s_gov": acc.min_s_gov,
+            "leontief_floor": acc.leontief_floor(),
+        }))
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "subject_id_hex": hex::encode(subject_id),
+        "rehab_lattice": {
+            "generation": merged_rehab.generation(),
+            "phase": exile_phase_str(merged_rehab.phase()),
+            "witness_weight": merged_rehab.witness_weight(1_000_000),
+            "attested_fraud_count": merged_rehab.attested_fraud_count(),
+        },
+        "leontief_epoch_state": leontief_merged,
+        "mtls_peer": peer,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct FederationEventsQuery {
+    pub since_seq: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/federation/events?since_seq=<n>` (protegida por mTLS):
+/// exporta eventos assinados do outbox local (`federation_outbox_events`) para pull S2.
+pub async fn federation_events_get_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FederationEventsQuery>,
+) -> ApiResult<Json<Value>> {
+    let _peer = verify_inbound_mtls(&state.mtls, state.security.trust_proxy, &headers)?;
+    let since_seq = q.since_seq.unwrap_or(0).max(0);
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let node_id = state.node_id.clone();
+
+    let events = run_db(&state, move |conn| fetch_outbox_since(conn, since_seq, limit)).await?;
+    let next_seq = events.last().map(|e| e.seq).unwrap_or(since_seq);
+
+    Ok(Json(json!({
+        "node_id": node_id,
+        "since_seq": since_seq,
+        "next_seq": next_seq,
+        "count": events.len(),
+        "events": events,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FederationEventsPushReq {
+    #[serde(default)]
+    pub events: Vec<FederationOutboxEvent>,
+}
+
+/// `POST /api/federation/events/push` (protegida por mTLS):
+/// recebe lote de eventos S2 assinados, valida assinaturas contra `federation_peers`,
+/// aplica fusão idempotente/CRDT/paraconsistente via `apply_federated_event` e avança cursores.
+pub async fn federation_events_push_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FederationEventsPushReq>,
+) -> ApiResult<Json<Value>> {
+    let peer = verify_inbound_mtls(&state.mtls, state.security.trust_proxy, &headers)?;
+    if state.role.is_read_replica() {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: String::from("Nó ReadReplica não aceita push de escrita S2."),
+        }));
+    }
+
+    let node_id = state.node_id.clone();
+    let out = run_db(&state, move |conn| {
+        let trusted = trusted_peer_keys_from_db(conn)?;
+        let mut applied_count = 0usize;
+        let mut equivocations_detected = 0usize;
+        let mut outcomes = Vec::with_capacity(req.events.len());
+
+        for ev in &req.events {
+            let outcome = apply_federated_event(conn, ev, &trusted)?;
+            if outcome.applied {
+                applied_count += 1;
+            }
+            if outcome.equivocation_detected {
+                equivocations_detected += 1;
+            }
+            let _ = advance_peer_cursor(conn, &ev.origin_node_id, ev.seq)?;
+            outcomes.push(outcome);
+        }
+
+        Ok(json!({
+            "node_id": node_id,
+            "received": req.events.len(),
+            "applied_count": applied_count,
+            "equivocations_detected": equivocations_detected,
+            "outcomes": outcomes,
+            "mtls_peer": peer,
         }))
     })
     .await?;

@@ -3,6 +3,21 @@ output "environment" {
   value       = var.environment
 }
 
+output "node_role" {
+  description = "Papel cibernético configurado para o nó."
+  value       = var.node_role
+}
+
+output "node_id" {
+  description = "Identificador lógico do nó na federação."
+  value       = local.effective_node_id
+}
+
+output "mtls_enabled" {
+  description = "Indica se mTLS sobre HTTPS na porta 8443 está habilitado."
+  value       = var.mtls_enabled
+}
+
 output "enabled" {
   description = "Indica se o ambiente está ligado (true) ou desligado (false)."
   value       = var.enabled
@@ -45,5 +60,5 @@ output "security_group_id" {
 
 output "dns_record_hint" {
   description = "Registro DNS A recomendado para apontar o domínio para a VM."
-  value       = var.enabled ? "Aponte registro A de ${var.domain} -> ${try(coalesce(mgc_virtual_machine_instances.capiba[0].ipv4, "<pendente>"), "<pendente>")}" : "Ambiente ${var.environment} desligado (enabled = false, 0 VMs / custo zero)."
+  value       = var.enabled ? "Aponte registro A de ${var.domain} -> ${try(coalesce(mgc_virtual_machine_instances.capiba[0].ipv4, "<pendente>"), "<pendente>")}" : "Ambiente ${var.environment} (${var.node_role}) desligado (enabled = false, 0 VMs / custo zero)."
 }

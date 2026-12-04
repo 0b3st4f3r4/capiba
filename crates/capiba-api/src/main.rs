@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
-use capiba_api::scheduler::{checkpoint_wal_on_shutdown, spawn_background_jobs};
+use capiba_api::scheduler::{
+    S2SyncJobContext, backup_custody_and_anchors_once, checkpoint_wal_on_shutdown,
+    spawn_background_jobs_with_sync,
+};
 use capiba_api::security::validate_startup_secrets;
 use capiba_api::{AppState, create_router};
 use capiba_store::env_file::EnvSource;
@@ -146,8 +150,12 @@ async fn run_server(
         }
     };
 
+    let role_for_shutdown = state.role;
     let db_path_for_shutdown = state.db_path.clone();
     let identity_db_path_for_shutdown = state.identity_db_path.clone();
+    let custody_path_for_shutdown = state.custody_path.clone();
+    let federation_for_shutdown = Arc::clone(&state.federation);
+    let scheduler_for_shutdown = state.scheduler.clone();
     let pub_info = state.keypair.public_key_info();
     let env_file_display = env
         .source_path()
@@ -174,10 +182,17 @@ async fn run_server(
         "Capiba API (Rust + Axum + PQC + Hardening) iniciado"
     );
 
-    let bg_handles = spawn_background_jobs(
+    let s2_ctx = (!state.role.is_read_replica()).then(|| S2SyncJobContext {
+        node_id: state.node_id.clone(),
+        ed_seed: state.ed_signing_seed_bytes,
+        mtls: state.mtls.clone(),
+        metrics: Arc::clone(&state.metrics),
+    });
+    let bg_handles = spawn_background_jobs_with_sync(
         state.db_path.clone(),
         Arc::clone(&state.keypair),
         state.scheduler.clone(),
+        s2_ctx,
     );
 
     let app = create_router(state);
@@ -203,9 +218,40 @@ async fn run_server(
     for h in bg_handles {
         h.abort();
     }
-    checkpoint_wal_on_shutdown(&db_path_for_shutdown);
-    if identity_db_path_for_shutdown != db_path_for_shutdown {
+    if !role_for_shutdown.is_read_replica() {
+        checkpoint_wal_on_shutdown(&db_path_for_shutdown);
+    }
+    if role_for_shutdown.has_identity_db()
+        && identity_db_path_for_shutdown != db_path_for_shutdown
+        && identity_db_path_for_shutdown.exists()
+    {
         checkpoint_wal_on_shutdown(&identity_db_path_for_shutdown);
+    }
+    if let Some(backup_dir) = scheduler_for_shutdown.backup_dir.clone().or_else(|| {
+        custody_path_for_shutdown
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("backups"))
+    }) && custody_path_for_shutdown.is_file()
+        && backup_dir != Path::new("")
+    {
+        match backup_custody_and_anchors_once(
+            &federation_for_shutdown,
+            &custody_path_for_shutdown,
+            &scheduler_for_shutdown.merkle_anchor_path,
+            &backup_dir,
+        ) {
+            Ok(receipt) => tracing::info!(
+                custody_backup = %receipt.custody_backup_path.display(),
+                custody_sha256 = %receipt.custody_sha256_hex,
+                control_active_seq = receipt.control_active_seq,
+                "Backup verificado de custódia redb e âncoras Merkle concluído no shutdown"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "Falha ao executar backup de custódia/âncoras no shutdown"
+            ),
+        }
     }
 }
 

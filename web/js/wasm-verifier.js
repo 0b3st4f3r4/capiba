@@ -151,6 +151,44 @@ const REGIME_NAMES = [
 
 const VERDICT_NAMES = ["Interior", "Boundary", "Collapse", "Unparsable"];
 
+export const BINDING_AXIS_NAMES = ["None", "Epistemic", "Vital", "Governance"];
+export const CODD_STATUS_NAMES = [
+  "Known",
+  "ApplicableUnknown",
+  "Inapplicable",
+  "NotAskable"
+];
+
+/**
+ * Decodifica 1 byte empacotado de `capiba_stoch::disclosure::Level1Cue` (LSB -> MSB):
+ * bits 0..=2: regime (3b), bits 3..=4: binding_axis (2b), bit 5: algedonic (1b), bits 6..=7: codd_status (2b).
+ */
+export function decodeLevel1PackedByte(packedByte) {
+  const b = Number(packedByte);
+  if (!Number.isInteger(b) || b < 0 || b > 255) {
+    throw new AbiError("E_UNKNOWN_TAG", `packed_byte ${packedByte} is outside 0..=255`);
+  }
+  const regimeTag = b & 0b111;
+  if (regimeTag > 5) {
+    throw new AbiError("E_UNKNOWN_TAG", `packed_byte regime tag ${regimeTag} is outside 0..=5`);
+  }
+  const bindingAxisTag = (b >> 3) & 0b11;
+  const algedonic = ((b >> 5) & 0b1) === 1;
+  const coddStatusTag = (b >> 6) & 0b11;
+  return {
+    packed_byte: b,
+    bits: 8,
+    within_10bps_ceiling: true,
+    regime_tag: regimeTag,
+    regime: REGIME_NAMES[regimeTag],
+    binding_axis_tag: bindingAxisTag,
+    binding_axis: BINDING_AXIS_NAMES[bindingAxisTag],
+    algedonic,
+    codd_status_tag: coddStatusTag,
+    codd_status: CODD_STATUS_NAMES[coddStatusTag]
+  };
+}
+
 export function actionSet(tag) {
   if (!Number.isInteger(tag) || tag < 0 || tag > 5) {
     throw new AbiError("E_UNKNOWN_TAG", `regime tag ${tag} is outside 0..=5`);
@@ -665,6 +703,268 @@ function jsStepFallback(rec) {
   return decodeRegime(5, 0n, 0);
 }
 
+function siteAxisTag(siteTag) {
+  if (siteTag >= 1 && siteTag <= 3) return 1; // Epistemic (T1..T3)
+  if (siteTag === 4 || siteTag === 5) return 2; // Vital (T4..T5)
+  if (siteTag === 6 || siteTag === 7) return 3; // Governance (T6..T7)
+  return 0;
+}
+
+function axisReading(guard, first, last) {
+  let count = 0;
+  let weakest = null;
+  for (let i = first; i <= last; i += 1) {
+    const val = guard[i];
+    if (val === -1n) continue;
+    if (val < 0n || val > SCALE) {
+      throw new AbiError("E_CORE", "guard margin overflow", -5);
+    }
+    count += 1;
+    if (weakest === null || val < weakest) weakest = val;
+  }
+  return { count, weakest };
+}
+
+function weakestOnSite(axes, siteTag) {
+  const ax = siteAxisTag(siteTag);
+  if (ax === 1) return axes[0].weakest;
+  if (ax === 2) return axes[1].weakest;
+  if (ax === 3) return axes[2].weakest;
+  return null;
+}
+
+/** Fallback JS determinístico compatível bit-a-bit com `capiba_stoch::core::accept`. */
+export function jsAcceptFallback(rec) {
+  if (rec.tape !== 0 && rec.tape !== 1) throw new AbiError("E_CORE", "invalid tape", -14);
+  if (rec.clocksMissing !== 0 && rec.clocksMissing !== 1) {
+    throw new AbiError("E_CORE", "invalid clocks_missing", -14);
+  }
+  if (rec.reopenSealed !== 0 && rec.reopenSealed !== 1) {
+    throw new AbiError("E_CORE", "invalid reopen_sealed", -14);
+  }
+  if (rec.proposition < 0 || rec.proposition > 3) {
+    throw new AbiError("E_CORE", "invalid proposition", -14);
+  }
+  if (rec.site < 0 || rec.site > 7) {
+    throw new AbiError("E_CORE", "invalid site", -14);
+  }
+  if (rec.stepIndex < -1) {
+    throw new AbiError("E_CORE", "invalid step_index", -14);
+  }
+  if (rec.instrument === 1) {
+    if (rec.missingSlot < 1 || rec.missingSlot > 7) {
+      throw new AbiError("E_CORE", "incomplete slot out of range", -14);
+    }
+    if (rec.guard[rec.missingSlot - 1] !== -1n) {
+      throw new AbiError("E_CORE", "incomplete instrument carried present missing slot", -14);
+    }
+  } else if (rec.instrument !== 0 || rec.missingSlot !== 0) {
+    throw new AbiError("E_CORE", "invalid instrument", -14);
+  }
+  if (rec.guard.length !== 7) {
+    throw new AbiError("E_CORE", "guard length != 7", -14);
+  }
+
+  const axes = [
+    axisReading(rec.guard, 0, 2),
+    axisReading(rec.guard, 3, 4),
+    axisReading(rec.guard, 5, 6)
+  ];
+
+  if (rec.l === -1n) throw new AbiError("E_CORE", "extent missing", -6);
+  const boundedFields = [
+    rec.l,
+    rec.u,
+    rec.nEff,
+    rec.defect,
+    rec.c,
+    rec.b,
+    rec.r,
+    rec.budget,
+    rec.elapsed,
+    rec.acceptThreshold,
+    rec.bandWidth
+  ];
+  for (const q of boundedFields) {
+    if (q < -MAX_ABS || q > MAX_ABS) {
+      throw new AbiError("E_CORE", "scale overflow", -5);
+    }
+  }
+
+  if (rec.proposition !== 0 && rec.site !== 0 && rec.proposition !== siteAxisTag(rec.site)) {
+    throw new AbiError("E_CORE", "site proposition mismatch", -11);
+  }
+
+  const unparsable = (reason) =>
+    decodeVerdict(3, { proposition: 0, site: 0, margin: 0n, atStep: -1n, reason });
+
+  // Stage 1: Skeleton
+  if (
+    rec.tape !== 1 ||
+    rec.l > rec.u ||
+    rec.c <= 0n ||
+    rec.r < 0n ||
+    rec.bandWidth <= 0n
+  ) {
+    return unparsable(1);
+  }
+  if (rec.elapsed > rec.budget) {
+    return unparsable(4);
+  }
+  if (rec.reopenSealed === 1) {
+    return unparsable(5);
+  }
+
+  // Stage 2: AxialCoverage
+  for (const ax of axes) {
+    if (ax.count === 0) return unparsable(2);
+  }
+  // Stage 3: MarginMissing
+  for (const ax of axes) {
+    if (ax.weakest === null) return unparsable(3);
+  }
+
+  // Stage 4: Fold
+  let fold = axes[0].weakest;
+  if (axes[1].weakest < fold) fold = axes[1].weakest;
+  if (axes[2].weakest < fold) fold = axes[2].weakest;
+
+  if (fold < rec.acceptThreshold) {
+    if (
+      rec.proposition !== 0 &&
+      rec.site !== 0 &&
+      rec.stepIndex >= 0 &&
+      weakestOnSite(axes, rec.site) === fold
+    ) {
+      return decodeVerdict(2, {
+        proposition: rec.proposition,
+        site: rec.site,
+        margin: 0n,
+        atStep: BigInt(rec.stepIndex),
+        reason: 0
+      });
+    }
+    return unparsable(1);
+  }
+
+  // Stage 5: Boundary band [threshold, threshold + width)
+  const upper = rec.acceptThreshold + rec.bandWidth;
+  if (fold < upper) {
+    if (rec.site !== 0 && weakestOnSite(axes, rec.site) === fold) {
+      return decodeVerdict(1, {
+        proposition: 0,
+        site: rec.site,
+        margin: fold,
+        atStep: -1n,
+        reason: 0
+      });
+    }
+    return unparsable(1);
+  }
+
+  return decodeVerdict(0, { proposition: 0, site: 0, margin: 0n, atStep: -1n, reason: 0 });
+}
+
+function foldStepAxis(scores) {
+  let best = null;
+  for (const score of scores) {
+    if (score === -1n) return -1n;
+    if (best === null || score < best) best = score;
+  }
+  return best === null ? -1n : best;
+}
+
+function normalizeTriples(triples) {
+  if (!Array.isArray(triples)) {
+    throw new AbiError("E_CORE", "triples must be an array", -14);
+  }
+  if (triples.length > MAX_STEPS) {
+    throw new AbiError("E_ARENA_OVERFLOW", `${triples.length} steps exceeds ${MAX_STEPS}`);
+  }
+  return triples.map((raw) => {
+    const t = raw || {};
+    const optScore = (val) => (val === undefined || val === null ? -1n : asBigInt(val, -1n));
+    const absorbedVal =
+      typeof t.absorbed === "boolean" ? (t.absorbed ? 1 : 0) : Number(t.absorbed ?? 0);
+    return {
+      sEpi: optScore(t.sEpi ?? t.s_epi),
+      sVital: optScore(t.sVital ?? t.s_vital),
+      sGov: optScore(t.sGov ?? t.s_gov),
+      thetaBasin: optScore(t.thetaBasin ?? t.theta_basin),
+      absorbed: absorbedVal,
+      reserve: Math.trunc(Number(t.reserve ?? 0))
+    };
+  });
+}
+
+/** Fallback JS determinístico compatível bit-a-bit com `capiba_stoch::core::diagnose`. */
+export function jsDiagnoseFallback(triples) {
+  for (const step of triples) {
+    if (step.absorbed !== 0 && step.absorbed !== 1) {
+      throw new AbiError("E_CORE", "invalid absorbed flag", -14);
+    }
+    for (const v of [step.sEpi, step.sVital, step.sGov, step.thetaBasin]) {
+      if (v !== -1n && (v < 0n || v > SCALE)) {
+        throw new AbiError("E_CORE", "step score scale overflow", -5);
+      }
+    }
+    if (step.absorbed === 1 && step.sVital !== -1n) {
+      throw new AbiError("E_CORE", "absorbed step carried vital reading", -14);
+    }
+  }
+
+  let absorbed = false;
+  let ruinStep = -1n;
+  for (let i = 0; i < triples.length; i += 1) {
+    if (triples[i].absorbed === 1) {
+      absorbed = true;
+      ruinStep = BigInt(i);
+      break;
+    }
+  }
+
+  const sEpi = foldStepAxis(triples.map((s) => s.sEpi));
+  const sVital = foldStepAxis(triples.filter((s) => s.absorbed === 0).map((s) => s.sVital));
+  const sGov = foldStepAxis(triples.map((s) => s.sGov));
+  const thetaBasin = foldStepAxis(triples.map((s) => s.thetaBasin));
+  const terminalReserve =
+    triples.length > 0 ? BigInt(triples[triples.length - 1].reserve) : -1n;
+
+  const read = absorbed
+    ? [
+        [1, sEpi],
+        [3, sGov]
+      ]
+    : [
+        [1, sEpi],
+        [2, sVital],
+        [3, sGov]
+      ];
+  let bindingAxis = 0;
+  let bestVal = null;
+  for (const [axisTag, val] of read) {
+    if (val === -1n) {
+      bindingAxis = 0;
+      break;
+    }
+    if (bestVal === null || val < bestVal) {
+      bestVal = val;
+      bindingAxis = axisTag;
+    }
+  }
+
+  return {
+    bindingAxis,
+    absorbed: absorbed ? 1 : 0,
+    sEpi,
+    sVital,
+    sGov,
+    ruinStep,
+    terminalReserve,
+    thetaBasin
+  };
+}
+
 // ---------------------------------------------------------------------------
 // API Pública Capiba
 // ---------------------------------------------------------------------------
@@ -827,8 +1127,12 @@ export async function wasmVerifyMerkleRoot(leafHexList, expectedRootHex) {
   };
 }
 
-/** Verifica integralmente uma sequência de entradas do `audit_ledger` desde o gênesis. */
-export async function wasmVerifyLedgerChain(entries, expectedLastHash = null) {
+/**
+ * Verifica integralmente uma sequência de entradas do `audit_ledger`.
+ * Por padrão verifica do gênesis (`seq=1`, `GENESIS_HASH`); quando `options.allowSlice === true`,
+ * permite auditar a fatia contígua `[seq_start..=seq_end]` retornada por `/api/ledger/proof/{id}`.
+ */
+export async function wasmVerifyLedgerChain(entries, expectedLastHash = null, options = {}) {
   await ensureLoaded();
   const env = statusEnvelope();
   if (!Array.isArray(entries)) {
@@ -841,12 +1145,19 @@ export async function wasmVerifyLedgerChain(entries, expectedLastHash = null) {
     };
   }
 
+  const allowSlice = Boolean(options?.allowSlice);
+  const firstSeq = entries.length > 0 ? Number(options?.startSeq ?? entries[0]?.seq ?? 1) : 1;
   let expectedPrev = GENESIS_HASH;
+  if (allowSlice && entries.length > 0 && firstSeq > 1) {
+    expectedPrev = options?.initialPrevHash
+      ? String(options.initialPrevHash).trim().toLowerCase()
+      : String(entries[0]?.prev_hash ?? "").trim().toLowerCase();
+  }
   let checked = 0;
 
   for (let idx = 0; idx < entries.length; idx += 1) {
     const r = entries[idx] || {};
-    const expectedSeq = idx + 1;
+    const expectedSeq = (allowSlice && entries.length > 0 ? firstSeq : 1) + idx;
     const seq = Number(r.seq);
     if (seq !== expectedSeq) {
       return {
@@ -921,6 +1232,86 @@ export async function wasmVerifyLedgerChain(entries, expectedLastHash = null) {
   };
 }
 
+/** Verifica um `CheckpointProofBundle` completo de `GET /api/ledger/proof/{checkpoint_id}`. */
+export async function wasmVerifyCheckpointProof(proofBundle) {
+  await ensureLoaded();
+  const env = statusEnvelope();
+  const cp = proofBundle?.checkpoint;
+  const leafHashes = proofBundle?.leaf_hashes;
+  const entries = proofBundle?.entries;
+
+  if (!cp || !Array.isArray(leafHashes) || !Array.isArray(entries) || entries.length === 0) {
+    return {
+      valid: false,
+      checkpoint_id: cp?.id ?? null,
+      seq_start: cp?.seq_start ?? null,
+      seq_end: cp?.seq_end ?? null,
+      entry_count: 0,
+      chain: null,
+      merkle: null,
+      error: "Pacote de prova Merkle incompleto ou vazio.",
+      ...env
+    };
+  }
+
+  if (leafHashes.length !== entries.length) {
+    return {
+      valid: false,
+      checkpoint_id: cp.id,
+      seq_start: cp.seq_start,
+      seq_end: cp.seq_end,
+      entry_count: entries.length,
+      chain: null,
+      merkle: null,
+      error: `Divergência entre folhas Merkle (${leafHashes.length}) e eventos (${entries.length}).`,
+      ...env
+    };
+  }
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const leafHex = String(leafHashes[i] || "").trim().toLowerCase();
+    const entryHex = String(entries[i]?.entry_hash || "").trim().toLowerCase();
+    if (!ctEqHex(leafHex, entryHex)) {
+      return {
+        valid: false,
+        checkpoint_id: cp.id,
+        seq_start: cp.seq_start,
+        seq_end: cp.seq_end,
+        entry_count: entries.length,
+        chain: null,
+        merkle: null,
+        error: `Folha Merkle #${i} diverge de entries[${i}].entry_hash.`,
+        ...env
+      };
+    }
+  }
+
+  const seqStart = Number(cp.seq_start);
+  const chain = await wasmVerifyLedgerChain(entries, cp.last_entry_hash, {
+    allowSlice: seqStart > 1,
+    startSeq: seqStart
+  });
+  const merkle = await wasmVerifyMerkleRoot(leafHashes, cp.merkle_root);
+  const valid = Boolean(chain.valid) && Boolean(merkle.valid);
+  const error = !chain.valid
+    ? chain.error
+    : !merkle.valid
+      ? merkle.error || "Raiz Merkle divergente."
+      : null;
+
+  return {
+    valid,
+    checkpoint_id: cp.id,
+    seq_start: cp.seq_start,
+    seq_end: cp.seq_end,
+    entry_count: entries.length,
+    chain,
+    merkle,
+    error,
+    ...env
+  };
+}
+
 /** Avalia um registro `StateRec` no operador canônico `step` (WASM ou fallback JS). */
 export async function wasmStepRegime(stateRec) {
   await ensureLoaded();
@@ -936,6 +1327,67 @@ export async function wasmStepRegime(stateRec) {
       fraction: regime.fraction === null ? null : toSafeNumber(regime.fraction),
       fraction_i64: regime.fraction === null ? null : regime.fraction.toString(),
       action_set: actionSet(regime.tag),
+      ...env
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: String(err?.message || err),
+      core_code: err instanceof AbiError ? err.coreCode : null,
+      ...env
+    };
+  }
+}
+
+/** Julga um registro `StateRec` no predicado canônico `accept` (WASM ou fallback JS). */
+export async function wasmAcceptVerdict(stateRec) {
+  await ensureLoaded();
+  const env = statusEnvelope();
+  try {
+    const normalized = normalizeStateRecord(stateRec);
+    const verdict = wasmState.core
+      ? wasmState.core.accept(normalized)
+      : jsAcceptFallback(normalized);
+    return {
+      ok: true,
+      ...verdict,
+      margin: toSafeNumber(verdict.margin),
+      margin_i64: verdict.margin.toString(),
+      atStep: toSafeNumber(verdict.atStep),
+      at_step: toSafeNumber(verdict.atStep),
+      ...env
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: String(err?.message || err),
+      core_code: err instanceof AbiError ? err.coreCode : null,
+      ...env
+    };
+  }
+}
+
+/** Dobra uma trajetória finalizada no diagnóstico canônico `diagnose` (WASM ou fallback JS). */
+export async function wasmDiagnoseTrajectory(triples) {
+  await ensureLoaded();
+  const env = statusEnvelope();
+  try {
+    const normalized = normalizeTriples(triples);
+    const diag = wasmState.core
+      ? wasmState.core.diagnose(normalized)
+      : jsDiagnoseFallback(normalized);
+    return {
+      ok: true,
+      bindingAxis: diag.bindingAxis,
+      binding_axis: BINDING_AXIS_NAMES[diag.bindingAxis] || "None",
+      absorbed: diag.absorbed === 1,
+      sEpi: diag.sEpi === -1n ? null : toSafeNumber(diag.sEpi),
+      sVital: diag.sVital === -1n ? null : toSafeNumber(diag.sVital),
+      sGov: diag.sGov === -1n ? null : toSafeNumber(diag.sGov),
+      ruinStep: diag.ruinStep === -1n ? null : toSafeNumber(diag.ruinStep),
+      terminalReserve:
+        diag.terminalReserve === -1n ? null : toSafeNumber(diag.terminalReserve),
+      thetaBasin: diag.thetaBasin === -1n ? null : toSafeNumber(diag.thetaBasin),
       ...env
     };
   } catch (err) {

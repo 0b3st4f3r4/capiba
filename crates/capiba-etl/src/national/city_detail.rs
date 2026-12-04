@@ -52,6 +52,27 @@ pub struct EnrichCityResult {
     pub geojson_path: String,
 }
 
+pub fn is_rural_locality_name(name: &str) -> bool {
+    let norm = normalize_pt_ascii(name);
+    [
+        "zona rural",
+        "rural",
+        "povoado",
+        "sitio ",
+        "sitio",
+        "fazenda",
+        "assentamento",
+        "quilombo",
+        "aldeia",
+        "comunidade rural",
+        "vila rural",
+        "engenho",
+        "distrito rural",
+    ]
+    .iter()
+    .any(|kw| norm == *kw || norm.contains(kw))
+}
+
 /// Verifica se o município já passou pela auditoria oficial de proveniência (incluindo Emendas TransfereGov).
 pub fn municipality_has_full_detail(conn: &Connection, mun_tid: &str) -> StoreResult<bool> {
     let has_prov: i64 = conn.query_row(
@@ -137,11 +158,14 @@ pub async fn enrich_municipality_full_detail(
     let mut conn = open_connection(db_path)?;
     let tx = conn.transaction()?;
 
-    // A. Eixo E — Cascata Territorial 100% Oficial do IBGE (distritos/subdistritos oficiais + bairros reais CNES)
+    // A. Eixo E — Cascata Territorial 100% Oficial do IBGE (distritos/subdistritos oficiais + bairros/localidades reais CNES)
     let mut subregions_count = 0_usize;
     let mut neighborhoods_count = 0_usize;
     let mut nb_by_norm: HashMap<String, String> = HashMap::new();
     let mut seen_nb: BTreeSet<String> = BTreeSet::new();
+    let mut dist_by_norm: HashMap<String, String> = HashMap::new();
+    let mut seat_dist_id: Option<String> = None;
+    let city_norm = normalize_pt_ascii(params_in.city_name);
 
     {
         let mut tstmt = tx.prepare(
@@ -167,6 +191,15 @@ pub async fn enrich_municipality_full_detail(
                 // Insere cada distrito/subdistrito oficial diretamente como `rpa_or_district`
                 for (ocode, oname) in *pool {
                     let sub_id = format!("{mun_tid}-dist-{}", slugify(oname));
+                    let oname_norm = normalize_pt_ascii(oname);
+                    let is_seat = oname_norm == city_norm;
+                    let zone_kind = if *kind_label == "distrito" && !is_seat {
+                        "rural"
+                    } else if is_seat {
+                        "mixed"
+                    } else {
+                        "urban"
+                    };
                     tstmt.execute(params![
                         sub_id,
                         mun_tid,
@@ -180,11 +213,19 @@ pub async fn enrich_municipality_full_detail(
                             "uf": st.uf,
                             "short_name": oname,
                             "ibge_division_kind": kind_label,
+                            "is_seat_district": is_seat,
+                            "zone_kind": zone_kind,
                             "source": "IBGE Localidades (Oficial)"
                         })
                         .to_string(),
                         now
                     ])?;
+                    if !oname_norm.is_empty() {
+                        dist_by_norm.insert(oname_norm, sub_id.clone());
+                    }
+                    if is_seat {
+                        seat_dist_id = Some(sub_id);
+                    }
                     subregions_count += 1;
                 }
             } else {
@@ -196,6 +237,11 @@ pub async fn enrich_municipality_full_detail(
                         continue;
                     }
                     let nid = format!("{mun_tid}-ibge-{}", slugify(oname));
+                    let zone_kind = if is_rural_locality_name(oname) {
+                        "rural"
+                    } else {
+                        "urban"
+                    };
                     tstmt.execute(params![
                         nid,
                         mun_tid,
@@ -208,6 +254,7 @@ pub async fn enrich_municipality_full_detail(
                         json!({
                             "uf": st.uf,
                             "ibge_division_kind": kind_label,
+                            "zone_kind": zone_kind,
                             "source": "IBGE Localidades (Oficial)"
                         })
                         .to_string(),
@@ -219,20 +266,36 @@ pub async fn enrich_municipality_full_detail(
             }
         }
 
-        // Bairros reais reportados no CNES/DataSUS
+        // Bairros e localidades rurais reais reportados no CNES/DataSUS
         if let OfficialFetchOutcome::Ingested { ref items, .. } = cnes_out {
             for cf in items {
                 let Some(ref bname) = cf.neighborhood else {
                     continue;
                 };
                 let norm = normalize_pt_ascii(bname);
-                if norm.len() < 2 || !seen_nb.insert(norm.clone()) {
+                if norm.len() < 2 {
                     continue;
                 }
+                if let Some(dist_id) = dist_by_norm.get(&norm) {
+                    nb_by_norm.entry(norm).or_insert_with(|| dist_id.clone());
+                    continue;
+                }
+                if !seen_nb.insert(norm.clone()) {
+                    continue;
+                }
+                let is_rural = is_rural_locality_name(bname);
+                let matched_dist = dist_by_norm
+                    .iter()
+                    .find(|(dnorm, _)| dnorm.len() >= 4 && norm.contains(dnorm.as_str()))
+                    .map(|(_, did)| did.clone());
+                let parent_tid = matched_dist
+                    .or_else(|| if !is_rural { seat_dist_id.clone() } else { None })
+                    .unwrap_or_else(|| mun_tid.to_owned());
+                let zone_kind = if is_rural { "rural" } else { "urban" };
                 let nid = format!("{mun_tid}-b-{}", slugify(bname));
                 tstmt.execute(params![
                     nid,
-                    mun_tid,
+                    parent_tid,
                     "neighborhood",
                     bname,
                     Option::<String>::None,
@@ -241,7 +304,12 @@ pub async fn enrich_municipality_full_detail(
                     cf.lon.unwrap_or(params_in.center_lon),
                     json!({
                         "uf": st.uf,
-                        "source": "CNES / DataSUS (Bairro Oficial)"
+                        "zone_kind": zone_kind,
+                        "source": if is_rural {
+                            "CNES / DataSUS (Localidade Rural Oficial)"
+                        } else {
+                            "CNES / DataSUS (Bairro Oficial)"
+                        }
                     })
                     .to_string(),
                     now

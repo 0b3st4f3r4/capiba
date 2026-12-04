@@ -1,0 +1,14 @@
+environment           = "prod"
+enabled               = false
+node_role             = "read_replica"
+node_id               = "replica-ne1"
+region                = "br-ne1"
+instance_name         = "capiba-org-replica-ne"
+machine_type          = "BV1-1-10"
+domain                = "ne.capiba.org"
+repo_branch           = "main"
+bootstrap_etl_mode    = "skip"
+low_memory_profile    = true
+litestream_s3_prefix  = "capiba-prod"
+mtls_enabled          = true
+canary_weight_percent = 0

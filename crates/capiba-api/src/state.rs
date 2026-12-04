@@ -8,26 +8,136 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::http::HeaderMap;
-use capiba_core::sha256::hmac_sha256;
+use capiba_core::sha256::{hmac_sha256, sha256};
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
 use capiba_federation::{
-    CustodyHeads, CustodyLedger, FederationError, GuardianNodeInfo, HyParViewOverlay,
-    LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig, SolarWatchdogEngine,
+    AllostaticCareLedger, CustodyHeads, CustodyLedger, FederationError, GuardianNodeInfo,
+    HyParViewOverlay, LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig, SolarWatchdogEngine,
+};
+use capiba_lakehouse::CapibaLakehouse;
+use capiba_lakehouse::vector::{
+    DeterministicHashEmbedder, EmbeddingPort, HttpEmbeddingAdapter, HttpEmbeddingDialect,
 };
 use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy, get_citizen_by_token};
 use capiba_store::db::{
     Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
+    open_readonly_connection,
 };
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::pqc::HybridKeypair;
+use capiba_store::ports::{CivicOltpStore, IdentityVaultStore};
+use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
+use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
 
 use crate::email::EmailConfig;
 use crate::error::{ApiError, ApiResult};
 use crate::govbr::GovBrConfig;
 use crate::llm::LlmProvider;
+use crate::mtls::MtlsConfig;
 use crate::scheduler::SchedulerConfig;
 use crate::security::SecurityConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    #[default]
+    Primary,
+    Idp,
+    ReadReplica,
+    RegionalS1,
+    PartnerS1,
+    FrostGuardian,
+    EtlWorker,
+}
+
+impl NodeRole {
+    pub fn parse(raw: &str) -> StoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "" | "primary" => Ok(Self::Primary),
+            "idp" => Ok(Self::Idp),
+            "read_replica" | "readreplica" | "replica" => Ok(Self::ReadReplica),
+            "regional_s1" | "regionals1" => Ok(Self::RegionalS1),
+            "partner_s1" | "partners1" => Ok(Self::PartnerS1),
+            "frost_guardian" | "frostguardian" | "guardian" => Ok(Self::FrostGuardian),
+            "etl_worker" | "etlworker" | "etl" => Ok(Self::EtlWorker),
+            other => Err(StoreError::BadRequest(format!(
+                "CAPIBA_NODE_ROLE inválido '{other}'. Valores válidos: primary, idp, read_replica, regional_s1, partner_s1, frost_guardian, etl_worker."
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Idp => "idp",
+            Self::ReadReplica => "read_replica",
+            Self::RegionalS1 => "regional_s1",
+            Self::PartnerS1 => "partner_s1",
+            Self::FrostGuardian => "frost_guardian",
+            Self::EtlWorker => "etl_worker",
+        }
+    }
+
+    pub const fn has_identity_db(self) -> bool {
+        matches!(self, Self::Primary | Self::Idp)
+    }
+
+    pub const fn is_read_replica(self) -> bool {
+        matches!(self, Self::ReadReplica)
+    }
+}
+
+pub fn parse_trusted_idp_pubkeys(raw: &str) -> StoreResult<Vec<HybridPublicKeyInfo>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        return serde_json::from_str::<Vec<HybridPublicKeyInfo>>(trimmed).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "CAPIBA_TRUSTED_IDP_PUBKEYS JSON array inválido: {e}"
+            ))
+        });
+    }
+    if trimmed.starts_with('{') {
+        let one = serde_json::from_str::<HybridPublicKeyInfo>(trimmed).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "CAPIBA_TRUSTED_IDP_PUBKEYS JSON objeto inválido: {e}"
+            ))
+        })?;
+        return Ok(vec![one]);
+    }
+
+    let mut out = Vec::new();
+    for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = entry.split(':').map(str::trim).collect();
+        let (ed_hex, pqc_hex) = match parts.as_slice() {
+            [ed, pqc] => (*ed, *pqc),
+            [_fp, ed, pqc] => (*ed, *pqc),
+            _ => {
+                return Err(StoreError::BadRequest(String::from(
+                    "CAPIBA_TRUSTED_IDP_PUBKEYS inválido: use JSON ou '<ed25519_hex>:<ml_dsa_65_hex>' separados por vírgula.",
+                )));
+            }
+        };
+        let ed_bytes = hex::decode(ed_hex).map_err(|e| {
+            StoreError::BadRequest(format!("ed25519 hex inválido em CAPIBA_TRUSTED_IDP_PUBKEYS: {e}"))
+        })?;
+        let pqc_bytes = hex::decode(pqc_hex).map_err(|e| {
+            StoreError::BadRequest(format!("ml-dsa-65 hex inválido em CAPIBA_TRUSTED_IDP_PUBKEYS: {e}"))
+        })?;
+        let mut fp_input = Vec::with_capacity(ed_bytes.len() + pqc_bytes.len());
+        fp_input.extend_from_slice(&ed_bytes);
+        fp_input.extend_from_slice(&pqc_bytes);
+        out.push(HybridPublicKeyInfo {
+            signature_scheme: String::from(HYBRID_SIGNATURE_SCHEME),
+            ed25519_public_key_hex: hex::encode(&ed_bytes),
+            ml_dsa_65_public_key_hex: hex::encode(&pqc_bytes),
+            key_fingerprint_sha256: hex::encode(sha256(&fp_input)),
+        });
+    }
+    Ok(out)
+}
 
 pub const DEFAULT_DEV_SALT: &str = "capiba-dev-salt-brasil-v1";
 pub const DEFAULT_DEV_IDENTITY_PEPPER: &str = "capiba-dev-identity-pepper-brasil-v1";
@@ -246,7 +356,8 @@ pub struct FederationRuntime {
     pub nonce_store: SingleUseNonceStore,
     pub solar_watchdog: SolarWatchdogEngine,
     pub custody_ledger: CustodyLedger,
-    pub metrics: LockFreeMetrics,
+    pub care_ledger: AllostaticCareLedger,
+    pub metrics: Arc<LockFreeMetrics>,
     pub frost_threshold: u16,
     pub frost_total_signers: u16,
     pub peers: BTreeMap<String, FederationPeerRecord>,
@@ -357,7 +468,8 @@ impl FederationRuntime {
             nonce_store: SingleUseNonceStore::new(),
             solar_watchdog,
             custody_ledger,
-            metrics: LockFreeMetrics::new(),
+            care_ledger: AllostaticCareLedger::new(1_000_000),
+            metrics: Arc::new(LockFreeMetrics::new()),
             frost_threshold: 3,
             frost_total_signers: 5,
             peers: BTreeMap::new(),
@@ -382,6 +494,8 @@ impl FederationRuntime {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub role: NodeRole,
+    pub node_id: String,
     pub db_path: PathBuf,
     pub identity_db_path: PathBuf,
     pub custody_path: PathBuf,
@@ -390,8 +504,16 @@ pub struct AppState {
     pub salt: String,
     pub identity_pepper: String,
     pub operator_public_keys_hex: Vec<String>,
+    pub trusted_idp_pubkeys: Vec<HybridPublicKeyInfo>,
     pub keypair: Arc<HybridKeypair>,
+    pub ed_signing_seed_bytes: [u8; 32],
+    pub metrics: Arc<LockFreeMetrics>,
     pub federation: Arc<Mutex<FederationRuntime>>,
+    pub oltp: Arc<dyn CivicOltpStore>,
+    pub identity_store: Option<Arc<dyn IdentityVaultStore>>,
+    pub lakehouse: Arc<CapibaLakehouse>,
+    pub embedder: Arc<dyn EmbeddingPort>,
+    pub mtls: MtlsConfig,
     pub security: SecurityConfig,
     pub scheduler: SchedulerConfig,
     pub search: SearchConfig,
@@ -433,9 +555,18 @@ impl AppState {
         let salt = env
             .get("CAPIBA_SALT")
             .unwrap_or_else(|| String::from(DEFAULT_DEV_SALT));
-        let identity_pepper = env
-            .get("CAPIBA_IDENTITY_PEPPER")
-            .unwrap_or_else(|| salt.clone());
+        let role = env
+            .get("CAPIBA_NODE_ROLE")
+            .map(|r| NodeRole::parse(&r))
+            .transpose()?
+            .unwrap_or(NodeRole::Primary);
+        let identity_pepper = env.get("CAPIBA_IDENTITY_PEPPER").unwrap_or_else(|| {
+            if role.has_identity_db() {
+                salt.clone()
+            } else {
+                String::new()
+            }
+        });
         let signing_seed = env
             .get("CAPIBA_SIGNING_SEED")
             .unwrap_or_else(|| String::from(DEFAULT_DEV_SIGNING_SEED));
@@ -449,7 +580,14 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let mut state = Self::new_with_paths(
+        let trusted_idp_pubkeys = env
+            .get("CAPIBA_TRUSTED_IDP_PUBKEYS")
+            .map(|raw| parse_trusted_idp_pubkeys(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let mtls = MtlsConfig::from_env_source(env);
+
+        let mut state = Self::new_with_paths_and_role(
             db_path,
             identity_db_path,
             custody_path,
@@ -458,8 +596,49 @@ impl AppState {
             salt,
             identity_pepper,
             &signing_seed,
+            role,
         )?;
+        if let Some(lk_dir) = env
+            .get("CAPIBA_LAKEHOUSE_DIR")
+            .map(PathBuf::from)
+        {
+            state.lakehouse = Arc::new(CapibaLakehouse::open_local(lk_dir));
+        }
+        if let Some(emb_url) = env
+            .get("CAPIBA_EMBEDDING_URL")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            let prov = env
+                .get("CAPIBA_EMBEDDING_PROVIDER")
+                .unwrap_or_else(|| String::from("ollama"));
+            let model = env
+                .get("CAPIBA_EMBEDDING_MODEL")
+                .unwrap_or_else(|| String::from("nomic-embed-text"));
+            let dims = env
+                .get("CAPIBA_EMBEDDING_DIMS")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(768);
+            let dialect = match prov.to_ascii_lowercase().as_str() {
+                "gemini" => HttpEmbeddingDialect::Gemini,
+                "openai" | "lmstudio" => HttpEmbeddingDialect::OpenAiCompatible,
+                _ => HttpEmbeddingDialect::Ollama,
+            };
+            let api_key = env.get("CAPIBA_EMBEDDING_API_KEY");
+            if let Ok(adapter) = HttpEmbeddingAdapter::new(dialect, &prov, &model, emb_url, api_key, dims) {
+                state.embedder = Arc::new(adapter);
+            }
+        }
+        if let Some(nid) = env
+            .get("CAPIBA_NODE_ID")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            state.node_id = nid;
+        }
         state.operator_public_keys_hex = operator_public_keys_hex;
+        state.trusted_idp_pubkeys = trusted_idp_pubkeys;
+        state.mtls = mtls;
         state.security = SecurityConfig::from_env_source(env);
         state.scheduler = SchedulerConfig::from_env_source(env);
         state.search = SearchConfig::from_env_source(env);
@@ -522,18 +701,79 @@ impl AppState {
         identity_pepper: String,
         signing_seed: &str,
     ) -> StoreResult<Self> {
-        let conn = open_connection(&db_path)?;
-        init_schema(&conn)?;
-        ensure_national_foundation(&conn)?;
-        seed_fallback_municipalities_catalog(&conn)?;
-        let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
+        Self::new_with_paths_and_role(
+            db_path,
+            identity_db_path,
+            custody_path,
+            static_data_dir,
+            web_dir,
+            salt,
+            identity_pepper,
+            signing_seed,
+            NodeRole::Primary,
+        )
+    }
 
-        let id_conn = open_identity_connection(&identity_db_path)?;
-        init_identity_schema(&id_conn)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_paths_and_role(
+        db_path: PathBuf,
+        identity_db_path: PathBuf,
+        custody_path: PathBuf,
+        static_data_dir: PathBuf,
+        web_dir: PathBuf,
+        salt: String,
+        identity_pepper: String,
+        signing_seed: &str,
+        role: NodeRole,
+    ) -> StoreResult<Self> {
+        if role.is_read_replica() {
+            let _ro = open_readonly_connection(&db_path)?;
+        } else {
+            let conn = open_connection(&db_path)?;
+            init_schema(&conn)?;
+            ensure_national_foundation(&conn)?;
+            seed_fallback_municipalities_catalog(&conn)?;
+            let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
+        }
 
+        if role.has_identity_db() {
+            let id_conn = open_identity_connection(&identity_db_path)?;
+            init_identity_schema(&id_conn)?;
+        }
+
+        let ed_signing_seed_bytes = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
         let keypair = Arc::new(HybridKeypair::from_seed_material(signing_seed)?);
+        let default_node_id = format!(
+            "capiba-node-{}",
+            &keypair.public_key_info().key_fingerprint_sha256[..12]
+        );
         let federation = FederationRuntime::open_shared(&custody_path, signing_seed)?;
+        let metrics = {
+            let rt = federation
+                .lock()
+                .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
+            Arc::clone(&rt.metrics)
+        };
+        let oltp: Arc<dyn CivicOltpStore> =
+            Arc::new(SqliteCivicStore::new(db_path.clone(), role.is_read_replica()));
+        let identity_store: Option<Arc<dyn IdentityVaultStore>> = role
+            .has_identity_db()
+            .then(|| {
+                Arc::new(SqliteIdentityStore::new(
+                    identity_db_path.clone(),
+                    db_path.clone(),
+                )) as Arc<dyn IdentityVaultStore>
+            });
+        let lakehouse_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("lakehouse"))
+            .unwrap_or_else(|| PathBuf::from("data/lakehouse"));
+        let lakehouse = Arc::new(CapibaLakehouse::open_local(lakehouse_dir));
+        let embedder: Arc<dyn EmbeddingPort> = Arc::new(DeterministicHashEmbedder::default());
         Ok(Self {
+            role,
+            node_id: default_node_id,
             db_path,
             identity_db_path,
             custody_path,
@@ -542,8 +782,16 @@ impl AppState {
             salt,
             identity_pepper,
             operator_public_keys_hex: Vec::new(),
+            trusted_idp_pubkeys: Vec::new(),
             keypair,
+            ed_signing_seed_bytes,
+            metrics,
             federation,
+            oltp,
+            identity_store,
+            lakehouse,
+            embedder,
+            mtls: MtlsConfig::default(),
             security: SecurityConfig::default(),
             scheduler: SchedulerConfig::default(),
             search: SearchConfig::default(),
@@ -560,8 +808,13 @@ where
     F: FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
 {
     let db_path = state.db_path.clone();
+    let read_only = state.role.is_read_replica();
     tokio::task::spawn_blocking(move || {
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = if read_only {
+            open_readonly_connection(&db_path)?
+        } else {
+            open_connection(&db_path)?
+        };
         f(&mut conn)
     })
     .await
@@ -574,6 +827,15 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
 {
+    if !state.role.has_identity_db() {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Banco de identidade (capiba_identity.db) indisponível no papel '{}'.",
+                state.role.as_str()
+            ),
+        }));
+    }
     let id_path = state.identity_db_path.clone();
     tokio::task::spawn_blocking(move || {
         let mut id_conn = open_identity_connection(&id_path)?;
@@ -589,6 +851,15 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Connection, &mut Connection) -> StoreResult<T> + Send + 'static,
 {
+    if !state.role.has_identity_db() {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Sessão cidadã direta indisponível no papel '{}'; utilize passe territorial ou chave de operador.",
+                state.role.as_str()
+            ),
+        }));
+    }
     let id_path = state.identity_db_path.clone();
     let pub_path = state.db_path.clone();
     tokio::task::spawn_blocking(move || {

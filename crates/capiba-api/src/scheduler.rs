@@ -6,32 +6,45 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use capiba_core::sha256::sha256_hex;
+use capiba_federation::LockFreeMetrics;
+use capiba_stoch::crdt::StoreCarryQueue;
 use capiba_store::capital_repo::evaluate_qsa_risk_alerts;
 use capiba_store::db::open_connection;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::federation_sync_repo::FederationOutboxEvent;
 use capiba_store::ledger_repo::{create_signed_checkpoint, utc_now_iso};
 use capiba_store::pqc::{HybridKeypair, HybridSignatureEnvelope};
 use serde::{Deserialize, Serialize};
 
+use crate::error::federation_err_to_store;
+use crate::mtls::MtlsConfig;
+use crate::state::FederationRuntime;
+use crate::sync::run_s2_sync_cycle;
+
 pub const DEFAULT_MERKLE_ANCHOR_PATH: &str = "data/merkle_anchors.jsonl";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SchedulerConfig {
     pub etl_cron_hours: u64,
     pub merkle_anchor_hours: u64,
     pub merkle_anchor_path: PathBuf,
+    pub backup_dir: Option<PathBuf>,
+    pub s2_sync_interval_secs: u64,
 }
 
-impl Default for SchedulerConfig {
-    fn default() -> Self {
+impl SchedulerConfig {
+    pub fn new_default() -> Self {
         Self {
             etl_cron_hours: 0,
             merkle_anchor_hours: 0,
             merkle_anchor_path: PathBuf::from(DEFAULT_MERKLE_ANCHOR_PATH),
+            backup_dir: None,
+            s2_sync_interval_secs: 0,
         }
     }
 }
@@ -44,11 +57,19 @@ impl SchedulerConfig {
             .get("CAPIBA_MERKLE_ANCHOR_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_MERKLE_ANCHOR_PATH));
+        let backup_dir = env
+            .get("CAPIBA_BACKUP_DIR")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let s2_sync_interval_secs = env.get_u64("CAPIBA_S2_SYNC_INTERVAL_SECS", 0);
 
         Self {
             etl_cron_hours,
             merkle_anchor_hours,
             merkle_anchor_path,
+            backup_dir,
+            s2_sync_interval_secs,
         }
     }
 
@@ -172,6 +193,25 @@ pub fn spawn_background_jobs(
     keypair: Arc<HybridKeypair>,
     cfg: SchedulerConfig,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    spawn_background_jobs_with_sync(db_path, keypair, cfg, None)
+}
+
+#[derive(Clone)]
+pub struct S2SyncJobContext {
+    pub node_id: String,
+    pub ed_seed: [u8; 32],
+    pub mtls: MtlsConfig,
+    pub metrics: Arc<LockFreeMetrics>,
+}
+
+/// Inicia os jobs periódicos internos em background + sincronizador S2 (pull periódico +
+/// push urgente via `StoreCarryQueue`) quando `s2_sync_interval_secs > 0`.
+pub fn spawn_background_jobs_with_sync(
+    db_path: PathBuf,
+    keypair: Arc<HybridKeypair>,
+    cfg: SchedulerConfig,
+    s2_ctx: Option<S2SyncJobContext>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
 
     if cfg.etl_cron_hours > 0 {
@@ -215,7 +255,7 @@ pub fn spawn_background_jobs(
     }
 
     if cfg.merkle_anchor_hours > 0 {
-        let db = db_path;
+        let db = db_path.clone();
         let anchor_path = cfg.merkle_anchor_path;
         let hours = cfg.merkle_anchor_hours;
         tracing::info!(
@@ -258,7 +298,154 @@ pub fn spawn_background_jobs(
         }));
     }
 
+    if cfg.s2_sync_interval_secs > 0
+        && let Some(ctx) = s2_ctx
+    {
+        let interval_secs = cfg.s2_sync_interval_secs;
+        let db = db_path;
+        tracing::info!(
+            interval_secs,
+            node_id = %ctx.node_id,
+            "Sincronizador periódico S2 (pull + StoreCarryQueue push) habilitado"
+        );
+        handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.tick().await;
+            let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
+                StoreCarryQueue::new(256, 192).expect("valid StoreCarryQueue bounds");
+            loop {
+                ticker.tick().await;
+                match run_s2_sync_cycle(
+                    &db,
+                    &ctx.node_id,
+                    ctx.ed_seed,
+                    &ctx.mtls,
+                    &ctx.metrics,
+                    &mut dtn_queue,
+                )
+                .await
+                {
+                    Ok(stats) if stats.pulled_events > 0 || stats.pushed_events > 0 => {
+                        tracing::info!(
+                            pulled = stats.pulled_events,
+                            pushed = stats.pushed_events,
+                            equivocations = stats.equivocations_detected,
+                            "Ciclo S2 concluído"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Erro no ciclo de sincronização S2");
+                    }
+                }
+            }
+        }));
+    }
+
     handles
+}
+
+/// Recibo de backup atômico in-process de `capiba_custody.redb` e `merkle_anchors.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustodyAndAnchorsBackupReceipt {
+    pub backed_up_at: String,
+    pub custody_backup_path: PathBuf,
+    pub custody_sha256_hex: String,
+    pub control_active_seq: u64,
+    pub control_total_sealed: u64,
+    pub anchors_backup_path: Option<PathBuf>,
+    pub anchors_sha256_hex: Option<String>,
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> StoreResult<String> {
+    let bytes = fs::read(src).map_err(|e| {
+        StoreError::BadRequest(format!("Falha ao ler arquivo para backup {}: {e}", src.display()))
+    })?;
+    let digest = sha256_hex(&bytes);
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "Falha ao criar diretório de backup {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dst.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup"),
+        std::process::id()
+    );
+    let tmp_path = dst.with_file_name(tmp_name);
+    fs::write(&tmp_path, &bytes).map_err(|e| {
+        StoreError::BadRequest(format!(
+            "Falha ao gravar arquivo temporário de backup {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    fs::rename(&tmp_path, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        StoreError::BadRequest(format!(
+            "Falha ao mover backup atômico para {}: {e}",
+            dst.display()
+        ))
+    })?;
+    Ok(digest)
+}
+
+/// Verifica e realiza snapshot atômico in-process da custódia `redb` (sob o `Mutex<FederationRuntime>`)
+/// via `CustodyLedger::snapshot_verified_to` e copia `merkle_anchors.jsonl` atomicamente para `backup_dir`.
+pub fn backup_custody_and_anchors_once(
+    federation: &Arc<Mutex<FederationRuntime>>,
+    custody_path: &Path,
+    anchor_path: &Path,
+    backup_dir: &Path,
+) -> StoreResult<CustodyAndAnchorsBackupReceipt> {
+    fs::create_dir_all(backup_dir).map_err(|e| {
+        StoreError::BadRequest(format!(
+            "Falha ao criar diretório de backup {}: {e}",
+            backup_dir.display()
+        ))
+    })?;
+
+    let receipt = {
+        let rt = federation
+            .lock()
+            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
+        let custody_filename = custody_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("capiba_custody.redb");
+        let dest = backup_dir.join(custody_filename);
+        rt.custody_ledger
+            .snapshot_verified_to(&dest)
+            .map_err(|e| federation_err_to_store(capiba_federation::FederationError::from(e)))?
+    };
+
+    let (anchors_backup_path, anchors_sha256_hex) = if anchor_path.is_file() {
+        let anchor_filename = anchor_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("merkle_anchors.jsonl");
+        let dest = backup_dir.join(anchor_filename);
+        let digest = atomic_copy_file(anchor_path, &dest)?;
+        (Some(dest), Some(digest))
+    } else {
+        (None, None)
+    };
+
+    Ok(CustodyAndAnchorsBackupReceipt {
+        backed_up_at: utc_now_iso(),
+        custody_backup_path: receipt.destination_path.into(),
+        custody_sha256_hex: receipt.sha256_hex,
+        control_active_seq: receipt.heads.control_active_seq,
+        control_total_sealed: receipt.heads.control_total_sealed,
+        anchors_backup_path,
+        anchors_sha256_hex,
+    })
 }
 
 /// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do servidor.

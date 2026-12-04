@@ -14,6 +14,7 @@ base64 = "0.22"
 capiba-core = { path = "../capiba-core" }
 capiba-etl = { path = "../capiba-etl" }
 capiba-federation = { path = "../capiba-federation" }
+capiba-lakehouse = { path = "../capiba-lakehouse" }
 capiba-stoch = { path = "../capiba-stoch" }
 capiba-store = { path = "../capiba-store" }
 chrono.workspace = true

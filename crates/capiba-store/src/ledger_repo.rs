@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use capiba_core::ledger::{
     ChainVerification, GENESIS_HASH, LedgerRecord, compute_entry_hash, compute_merkle_root,
-    verify_records,
+    verify_records, verify_records_from,
 };
 use capiba_core::sha256::sha256_hex;
 use chrono::Utc;
@@ -25,6 +25,26 @@ pub struct LedgerEntryOut {
     pub prev_hash: String,
     pub entry_hash: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalLedgerVerification {
+    pub valid: bool,
+    pub checked_entries: usize,
+    pub delta_checked_entries: usize,
+    pub last_entry_hash: String,
+    pub error: Option<String>,
+    pub checkpoint_seq_end: Option<i64>,
+    pub verify_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointProofBundle {
+    pub checkpoint: LedgerCheckpointOut,
+    pub leaf_hashes: Vec<String>,
+    pub entries: Vec<LedgerEntryOut>,
+    pub merkle_root_matches: bool,
+    pub chain_valid: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,4 +277,236 @@ pub fn latest_checkpoint(conn: &Connection) -> StoreResult<Option<LedgerCheckpoi
         )
         .optional()?;
     Ok(row)
+}
+
+/// Verifica apenas o delta do `audit_ledger` desde o último checkpoint assinado,
+/// evitando varredura O(N) síncrona em healthchecks e mutações.
+pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLedgerVerification> {
+    let Some(cp) = latest_checkpoint(conn)? else {
+        let ver = verify_chain(conn)?;
+        return Ok(IncrementalLedgerVerification {
+            valid: ver.valid,
+            checked_entries: ver.checked_entries,
+            delta_checked_entries: ver.checked_entries,
+            last_entry_hash: ver.last_entry_hash,
+            error: ver.error,
+            checkpoint_seq_end: None,
+            verify_mode: String::from("full"),
+        });
+    };
+
+    let cp_hash_in_ledger: Option<String> = conn
+        .query_row(
+            "SELECT entry_hash FROM audit_ledger WHERE seq = ?1",
+            [cp.seq_end],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let Some(actual_cp_hash) = cp_hash_in_ledger else {
+        return Ok(IncrementalLedgerVerification {
+            valid: false,
+            checked_entries: 0,
+            delta_checked_entries: 0,
+            last_entry_hash: String::from(GENESIS_HASH),
+            error: Some(format!(
+                "Checkpoint #{} aponta para seq_end={} ausente no audit_ledger.",
+                cp.id, cp.seq_end
+            )),
+            checkpoint_seq_end: Some(cp.seq_end),
+            verify_mode: String::from("incremental"),
+        });
+    };
+
+    if actual_cp_hash != cp.last_entry_hash {
+        return Ok(IncrementalLedgerVerification {
+            valid: false,
+            checked_entries: usize::try_from(cp.seq_end.max(0)).unwrap_or(0),
+            delta_checked_entries: 0,
+            last_entry_hash: actual_cp_hash,
+            error: Some(format!(
+                "Divergência no checkpoint #{} (seq_end={}): last_entry_hash não confere.",
+                cp.id, cp.seq_end
+            )),
+            checkpoint_seq_end: Some(cp.seq_end),
+            verify_mode: String::from("incremental"),
+        });
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT seq, event_type, entity_id, payload_json,
+                payload_hash, prev_hash, entry_hash, created_at
+         FROM audit_ledger
+         WHERE seq > ?1
+         ORDER BY seq ASC",
+    )?;
+    let delta: Vec<LedgerRecord> = stmt
+        .query_map([cp.seq_end], |r| {
+            Ok(LedgerRecord {
+                seq: r.get(0)?,
+                event_type: r.get(1)?,
+                entity_id: r.get(2)?,
+                payload_json: r.get(3)?,
+                payload_hash: r.get(4)?,
+                prev_hash: r.get(5)?,
+                entry_hash: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let base_count = usize::try_from(cp.seq_end.max(0)).unwrap_or(0);
+    if delta.is_empty() {
+        return Ok(IncrementalLedgerVerification {
+            valid: true,
+            checked_entries: base_count,
+            delta_checked_entries: 0,
+            last_entry_hash: cp.last_entry_hash,
+            error: None,
+            checkpoint_seq_end: Some(cp.seq_end),
+            verify_mode: String::from("incremental"),
+        });
+    }
+
+    let delta_ver = verify_records_from(&delta, cp.seq_end + 1, &cp.last_entry_hash);
+    Ok(IncrementalLedgerVerification {
+        valid: delta_ver.valid,
+        checked_entries: base_count.saturating_add(delta_ver.checked_entries),
+        delta_checked_entries: delta_ver.checked_entries,
+        last_entry_hash: delta_ver.last_entry_hash,
+        error: delta_ver.error,
+        checkpoint_seq_end: Some(cp.seq_end),
+        verify_mode: String::from("incremental"),
+    })
+}
+
+/// Retorna o pacote completo de prova Merkle + entradas do intervalo de um checkpoint
+/// para verificação client-side zero-trust em `capiba_wasm.wasm`.
+pub fn get_checkpoint_proof(
+    conn: &Connection,
+    checkpoint_id: i64,
+) -> StoreResult<CheckpointProofBundle> {
+    let cp = conn
+        .query_row(
+            "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                    external_anchor_ref, signature_scheme, signature_hex, created_at
+             FROM ledger_checkpoints
+             WHERE id = ?1",
+            [checkpoint_id],
+            |r| {
+                Ok(LedgerCheckpointOut {
+                    id: r.get(0)?,
+                    seq_start: r.get(1)?,
+                    seq_end: r.get(2)?,
+                    entry_count: r.get(3)?,
+                    merkle_root: r.get(4)?,
+                    last_entry_hash: r.get(5)?,
+                    external_anchor_ref: r.get(6)?,
+                    signature_scheme: r.get(7)?,
+                    signature_hex: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("Checkpoint #{checkpoint_id} não encontrado.")))?;
+
+    let expected_prev = if cp.seq_start <= 1 {
+        String::from(GENESIS_HASH)
+    } else {
+        conn.query_row(
+            "SELECT entry_hash FROM audit_ledger WHERE seq = ?1",
+            [cp.seq_start - 1],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default()
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT seq, event_type, entity_id, payload_json,
+                payload_hash, prev_hash, entry_hash, created_at
+         FROM audit_ledger
+         WHERE seq BETWEEN ?1 AND ?2
+         ORDER BY seq ASC",
+    )?;
+    let entries: Vec<LedgerEntryOut> = stmt
+        .query_map(params![cp.seq_start, cp.seq_end], |r| {
+            Ok(LedgerEntryOut {
+                seq: r.get(0)?,
+                event_type: r.get(1)?,
+                entity_id: r.get(2)?,
+                payload_json: r.get(3)?,
+                payload_hash: r.get(4)?,
+                prev_hash: r.get(5)?,
+                entry_hash: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let leaf_hashes: Vec<String> = entries.iter().map(|e| e.entry_hash.clone()).collect();
+    let merkle_root_matches = compute_merkle_root(&leaf_hashes).as_deref() == Some(cp.merkle_root.as_str());
+
+    let records: Vec<LedgerRecord> = entries
+        .iter()
+        .map(|e| LedgerRecord {
+            seq: e.seq,
+            event_type: e.event_type.clone(),
+            entity_id: e.entity_id.clone(),
+            payload_json: e.payload_json.clone(),
+            payload_hash: e.payload_hash.clone(),
+            prev_hash: e.prev_hash.clone(),
+            entry_hash: e.entry_hash.clone(),
+            created_at: e.created_at.clone(),
+        })
+        .collect();
+    let chain_valid = !expected_prev.is_empty()
+        && records.len() as i64 == cp.entry_count
+        && verify_records_from(&records, cp.seq_start, &expected_prev).valid;
+
+    Ok(CheckpointProofBundle {
+        checkpoint: cp,
+        leaf_hashes,
+        entries,
+        merkle_root_matches,
+        chain_valid,
+    })
+}
+
+/// Exporta lote append-only de eventos públicos sanitizados (zero PII) para a Prata Iceberg.
+pub fn export_public_cdc_since(
+    conn: &Connection,
+    last_exported_seq: i64,
+    limit: usize,
+) -> StoreResult<(Vec<LedgerEntryOut>, bool)> {
+    let clamped_limit = limit.clamp(1, 5_000);
+    let fetch_limit = i64::try_from(clamped_limit + 1).unwrap_or(5_001);
+    let mut stmt = conn.prepare(
+        "SELECT seq, event_type, entity_id, payload_json,
+                payload_hash, prev_hash, entry_hash, created_at
+         FROM audit_ledger
+         WHERE seq > ?1
+         ORDER BY seq ASC
+         LIMIT ?2",
+    )?;
+    let mut entries: Vec<LedgerEntryOut> = stmt
+        .query_map(params![last_exported_seq, fetch_limit], |r| {
+            Ok(LedgerEntryOut {
+                seq: r.get(0)?,
+                event_type: r.get(1)?,
+                entity_id: r.get(2)?,
+                payload_json: r.get(3)?,
+                payload_hash: r.get(4)?,
+                prev_hash: r.get(5)?,
+                entry_hash: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let has_more = entries.len() > clamped_limit;
+    if has_more {
+        entries.truncate(clamped_limit);
+    }
+    Ok((entries, has_more))
 }

@@ -6,6 +6,7 @@
 data/raw/
 data/processed/
 data/static/
+data/geojson-cache/
 data/merkle_anchors.jsonl
 *.db
 *.db-shm

@@ -9,16 +9,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::SerDes;
 use frost_ed25519::keys::dkg::{part1, part2, part3, round1 as dkg_round1, round2 as dkg_round2};
 use frost_ed25519::keys::{KeyPackage, PublicKeyPackage};
 use frost_ed25519::rand_core::{CryptoRng, RngCore};
 use frost_ed25519::round1::{self, SigningCommitments, SigningNonces};
 use frost_ed25519::round2::{self, SignatureShare};
-use frost_ed25519::{aggregate, Identifier, Signature, SigningPackage};
+use frost_ed25519::{Identifier, Signature, SigningPackage, aggregate};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::custody::CustodyLedger;
 use crate::error::FederationError;
+use crate::protocol::GuardianNodeInfo;
 
 const DOMAIN_CEREMONY_NONCE: &[u8] = b"stoch-host/frost-nonce-consumption/v1";
 
@@ -54,6 +58,8 @@ impl CeremonyKey {
 pub struct SingleUseNonceStore {
     nonces: BTreeMap<CeremonyKey, SigningNonces>,
     highest_attempt: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    distributed_nonces: BTreeMap<([u8; 32], u16), (CeremonyKey, SigningNonces)>,
+    distributed_highest_attempt: BTreeMap<([u8; 32], [u8; 32], u16), u64>,
 }
 
 impl SingleUseNonceStore {
@@ -100,10 +106,87 @@ impl SingleUseNonceStore {
         key_package: &KeyPackage,
         ledger: &CustodyLedger,
     ) -> Result<SignatureShare, FederationError> {
-        let mut nonces = self
+        let nonces = self
             .nonces
             .remove(&ceremony)
             .ok_or(FederationError::NonceReplayRejected(ceremony))?;
+        Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+    }
+
+    /// Networked Round-1 commitment generator keyed by `(ceremony_id, guardian_id)` alongside
+    /// strict monotonic attempt and durable `SPENT_UCANS` anti-replay enforcement.
+    pub fn commit_distributed_round1<R: RngCore + CryptoRng>(
+        &mut self,
+        ceremony_id: [u8; 32],
+        ceremony: CeremonyKey,
+        guardian_id: u16,
+        key_package: &KeyPackage,
+        ledger: &CustodyLedger,
+        rng: &mut R,
+    ) -> Result<SigningCommitments, FederationError> {
+        if ceremony.attempt == 0 {
+            return Err(FederationError::ProtocolInvariant(
+                "FROST ceremony attempt must be >= 1",
+            ));
+        }
+        if self
+            .distributed_nonces
+            .contains_key(&(ceremony_id, guardian_id))
+        {
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        let attempt_key = (ceremony.assembly_id, ceremony.ucan_cid, guardian_id);
+        if let Some(&prev) = self.distributed_highest_attempt.get(&attempt_key)
+            && ceremony.attempt <= prev
+        {
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        let nonce_cid = ceremony.nonce_consumption_id(*key_package.identifier());
+        if ledger.is_ucan_spent(&ceremony.ucan_cid)? || ledger.is_ucan_spent(&nonce_cid)? {
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
+        self.distributed_highest_attempt
+            .insert(attempt_key, ceremony.attempt);
+        self.distributed_nonces
+            .insert((ceremony_id, guardian_id), (ceremony, nonces));
+        Ok(commitments)
+    }
+
+    /// Networked Round-2 signing: atomically consumes `(ceremony_id, guardian_id)` from RAM,
+    /// verifies the bound [`CeremonyKey`], burns its linear UCAN/nonce marker in `SPENT_UCANS`
+    /// (`Durability::Immediate`) BEFORE signing, and zeroizes the nonce buffer.
+    pub fn consume_and_sign_distributed_round2(
+        &mut self,
+        ceremony_id: [u8; 32],
+        ceremony: CeremonyKey,
+        guardian_id: u16,
+        signing_package: &SigningPackage,
+        key_package: &KeyPackage,
+        ledger: &CustodyLedger,
+    ) -> Result<SignatureShare, FederationError> {
+        let (bound_ceremony, mut nonces) = self
+            .distributed_nonces
+            .remove(&(ceremony_id, guardian_id))
+            .ok_or(FederationError::NonceReplayRejected(ceremony))?;
+        if bound_ceremony != ceremony {
+            nonces.zeroize();
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        if ledger.is_ucan_spent(&ceremony.ucan_cid)? {
+            nonces.zeroize();
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+    }
+
+    fn burn_ucan_and_sign(
+        ceremony: CeremonyKey,
+        mut nonces: SigningNonces,
+        signing_package: &SigningPackage,
+        key_package: &KeyPackage,
+        ledger: &CustodyLedger,
+    ) -> Result<SignatureShare, FederationError> {
         let cid = ceremony.nonce_consumption_id(*key_package.identifier());
         // Durable commit MUST succeed before emitting any round-two signature share.
         if let Err(err) = ledger.consume_ucan(&cid) {
@@ -151,6 +234,113 @@ pub enum SigningOutcome {
     },
 }
 
+/// Sealed per-epoch guardian cryptographic state persisted in [`crate::custody::GUARDIAN_EPOCH_KEYS`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GuardianEpochState {
+    /// Epoch number (`>= 0`).
+    pub epoch: u64,
+    /// Signing threshold `t` (`2 <= threshold <= total_signers`).
+    pub threshold: u16,
+    /// Committee size `n`.
+    pub total_signers: u16,
+    /// Local guardian's 1-based FROST participant identifier.
+    pub local_guardian_id: u16,
+    /// Hex-encoded serialized `frost_ed25519::keys::KeyPackage` for `local_guardian_id`.
+    pub key_package_hex: String,
+    /// Hex-encoded serialized shared `frost_ed25519::keys::PublicKeyPackage`.
+    pub public_key_package_hex: String,
+    /// Hex-encoded 32-byte FROST group Ed25519 verifying key.
+    pub group_verifying_key_hex: String,
+    /// Authorized committee guardians for this epoch (including ML-DSA-65 public keys).
+    pub guardians: Vec<GuardianNodeInfo>,
+}
+
+impl GuardianEpochState {
+    /// Decodes the local guardian's [`KeyPackage`].
+    pub fn decode_key_package(&self) -> Result<KeyPackage, FederationError> {
+        let mut bytes = hex::decode(self.key_package_hex.trim())
+            .map_err(|e| FederationError::InvalidEncoding(format!("key_package_hex: {e}")))?;
+        let res = KeyPackage::deserialize(&bytes)
+            .map_err(|e| FederationError::FrostProtocol(format!("invalid KeyPackage: {e}")));
+        bytes.zeroize();
+        res
+    }
+
+    /// Decodes the shared committee [`PublicKeyPackage`].
+    pub fn decode_public_key_package(&self) -> Result<PublicKeyPackage, FederationError> {
+        let bytes = hex::decode(self.public_key_package_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("public_key_package_hex: {e}"))
+        })?;
+        PublicKeyPackage::deserialize(&bytes)
+            .map_err(|e| FederationError::FrostProtocol(format!("invalid PublicKeyPackage: {e}")))
+    }
+
+    /// Looks up an active authorized guardian for this epoch and decodes its FIPS 204 ML-DSA-65
+    /// public key and raw public key bytes.
+    pub fn authorized_guardian_ml_dsa_pk(
+        &self,
+        guardian_id: u16,
+    ) -> Result<(&GuardianNodeInfo, ml_dsa_65::PublicKey, Vec<u8>), FederationError> {
+        let info = self
+            .guardians
+            .iter()
+            .find(|g| g.frost_identifier == guardian_id && g.active)
+            .ok_or(FederationError::PqcVerification(
+                "guardian not authorized or inactive in epoch",
+            ))?;
+        let pk_hex = info.ml_dsa_65_public_key_hex.as_deref().ok_or(
+            FederationError::PqcVerification("authorized guardian missing ML-DSA-65 public key"),
+        )?;
+        let pk_vec = hex::decode(pk_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("ml_dsa_65_public_key_hex: {e}"))
+        })?;
+        let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_vec
+            .clone()
+            .try_into()
+            .map_err(|_| FederationError::PqcVerification("invalid ML-DSA-65 public key length"))?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| FederationError::PqcVerification("malformed ML-DSA-65 public key"))?;
+        Ok((info, pk, pk_vec))
+    }
+
+    /// Encrypts (HMAC-derived XOR keystream + HMAC tag) and persists this epoch state into
+    /// `ledger` (`GUARDIAN_EPOCH_KEYS`) with 2PC + `Durability::Immediate`.
+    pub fn save_to_custody(&self, ledger: &CustodyLedger) -> Result<(), FederationError> {
+        let mut plaintext =
+            serde_json::to_vec(self).map_err(|e| FederationError::Serialization(e.to_string()))?;
+        let res = ledger.seal_guardian_epoch_blob(self.epoch, &plaintext);
+        plaintext.zeroize();
+        res.map_err(FederationError::from)
+    }
+
+    /// Loads, HMAC-verifies, and decrypts the [`GuardianEpochState`] for `epoch` from `ledger`.
+    pub fn load_from_custody(
+        ledger: &CustodyLedger,
+        epoch: u64,
+    ) -> Result<Option<Self>, FederationError> {
+        match ledger.unseal_guardian_epoch_blob(epoch)? {
+            Some(mut plaintext) => {
+                let parsed: Result<Self, FederationError> = serde_json::from_slice(&plaintext)
+                    .map_err(|e| FederationError::Serialization(e.to_string()));
+                plaintext.zeroize();
+                let state = parsed?;
+                if state.epoch != epoch {
+                    return Err(FederationError::FrostProtocol(
+                        "persisted GuardianEpochState epoch mismatch".to_string(),
+                    ));
+                }
+                Ok(Some(state))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Zeroizes sensitive hex key material held in memory.
+    pub fn clear_secrets(&mut self) {
+        self.key_package_hex.zeroize();
+    }
+}
+
 /// Complete participant output from a 3-round Feldman VSS DKG execution.
 pub struct DkgOutcome {
     /// Per-participant long-lived secret/public key share packages.
@@ -178,10 +368,35 @@ pub fn run_dkg_3_rounds<R: RngCore + CryptoRng>(
         ids.push(id);
     }
 
+    run_dkg_for_identifiers(min_signers, &ids, rng)
+}
+
+/// Executes a genuine 3-round Feldman VSS distributed key generation across arbitrary unique
+/// non-zero [`Identifier`]s.
+pub fn run_dkg_for_identifiers<R: RngCore + CryptoRng>(
+    min_signers: u16,
+    ids: &[Identifier],
+    rng: &mut R,
+) -> Result<DkgOutcome, FederationError> {
+    let max_signers = u16::try_from(ids.len()).map_err(|_| {
+        FederationError::InvalidConfiguration("FROST committee size exceeds u16::MAX")
+    })?;
+    if min_signers < 2 || max_signers < min_signers {
+        return Err(FederationError::FrostProtocol(
+            "FROST DKG requires 2 <= min_signers <= max_signers".to_string(),
+        ));
+    }
+    let unique: BTreeSet<Identifier> = ids.iter().copied().collect();
+    if unique.len() != ids.len() {
+        return Err(FederationError::FrostProtocol(
+            "FROST DKG requires unique participant identifiers".to_string(),
+        ));
+    }
+
     // Round 1: each participant runs Feldman commitment + PoK generation.
     let mut r1_secrets: BTreeMap<Identifier, dkg_round1::SecretPackage> = BTreeMap::new();
     let mut r1_packages: BTreeMap<Identifier, dkg_round1::Package> = BTreeMap::new();
-    for &id in &ids {
+    for &id in ids {
         let (sec, pkg) = part1(id, max_signers, min_signers, &mut *rng)
             .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
         r1_secrets.insert(id, sec);
@@ -192,10 +407,10 @@ pub fn run_dkg_3_rounds<R: RngCore + CryptoRng>(
     let mut r2_secrets: BTreeMap<Identifier, dkg_round2::SecretPackage> = BTreeMap::new();
     let mut r2_inboxes: BTreeMap<Identifier, BTreeMap<Identifier, dkg_round2::Package>> =
         BTreeMap::new();
-    for &id in &ids {
+    for &id in ids {
         r2_inboxes.insert(id, BTreeMap::new());
     }
-    for &sender in &ids {
+    for &sender in ids {
         let sec1 = r1_secrets
             .remove(&sender)
             .ok_or_else(|| FederationError::FrostProtocol("missing r1 secret".to_string()))?;
@@ -217,7 +432,7 @@ pub fn run_dkg_3_rounds<R: RngCore + CryptoRng>(
     // Round 3: each participant verifies Feldman commitments & derives KeyPackage + PublicKeyPackage.
     let mut key_packages = BTreeMap::new();
     let mut group_public: Option<PublicKeyPackage> = None;
-    for &id in &ids {
+    for &id in ids {
         let sec2 = r2_secrets
             .get(&id)
             .ok_or_else(|| FederationError::FrostProtocol("missing r2 secret".to_string()))?;

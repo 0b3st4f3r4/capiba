@@ -535,11 +535,14 @@ CREATE TABLE IF NOT EXISTS contractor_partners_qsa (
     partner_doc_hash TEXT NOT NULL,
     role_description TEXT NOT NULL DEFAULT 'Sócio-Administrador',
     reference_year INTEGER NOT NULL,
-    source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA'
+    source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA',
+    UNIQUE (contractor_id, partner_doc_hash, reference_year)
 );
 
 CREATE INDEX IF NOT EXISTS idx_qsa_contractor ON contractor_partners_qsa(contractor_id);
 CREATE INDEX IF NOT EXISTS idx_qsa_partner_hash ON contractor_partners_qsa(partner_doc_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
+    ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);
 
 -- 22. Contratos Públicos (valores em centavos inteiros — zero ponto flutuante)
 CREATE TABLE IF NOT EXISTS public_contracts (
@@ -761,3 +764,80 @@ BEFORE DELETE ON algedonic_notifications
 BEGIN
     SELECT RAISE(ABORT, 'algedonic_notifications is permanent: DELETE is forbidden');
 END;
+
+-- 31. Snapshots Estocológicos Materializados por Território (fundação anti-N+1 e ranking nacional)
+CREATE TABLE IF NOT EXISTS territory_stoch_snapshots (
+    territory_id TEXT PRIMARY KEY REFERENCES territories(id) ON DELETE CASCADE,
+    territory_name TEXT NOT NULL,
+    territory_level TEXT NOT NULL,
+    uf_code TEXT,
+    level1_packed_byte INTEGER NOT NULL DEFAULT 0,
+    reputation_verdict TEXT NOT NULL,
+    leontief_floor_ppm INTEGER,
+    official_score_ppm INTEGER,
+    s_epi_ppm INTEGER,
+    s_vital_ppm INTEGER,
+    s_gov_ppm INTEGER,
+    v_struct_ppm INTEGER,
+    v_op_ppm INTEGER,
+    critical_vital_alert INTEGER NOT NULL DEFAULT 0 CHECK (critical_vital_alert IN (0, 1)),
+    opacity_alert INTEGER NOT NULL DEFAULT 0 CHECK (opacity_alert IN (0, 1)),
+    blind_spot_warning INTEGER NOT NULL DEFAULT 0 CHECK (blind_spot_warning IN (0, 1)),
+    computed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_level_score
+    ON territory_stoch_snapshots(territory_level, official_score_ppm DESC, territory_name ASC);
+CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_uf_level
+    ON territory_stoch_snapshots(uf_code, territory_level);
+CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_alerts
+    ON territory_stoch_snapshots(critical_vital_alert DESC, opacity_alert DESC, territory_name ASC);
+
+-- 32. Federação S2: Registro de pares, outbox de eventos e cursores idempotentes
+CREATE TABLE IF NOT EXISTS federation_peers (
+    node_id TEXT PRIMARY KEY,
+    base_url TEXT NOT NULL,
+    role TEXT NOT NULL,
+    ed25519_pubkey_hex TEXT NOT NULL,
+    mtls_fingerprint TEXT,
+    status TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS federation_outbox_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_node_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    natural_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    actor_proof_json TEXT NOT NULL DEFAULT '{}',
+    urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0, 1)),
+    created_at TEXT NOT NULL,
+    node_sig_hex TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_fed_outbox_origin
+    ON federation_outbox_events(origin_node_id, origin_seq);
+CREATE INDEX IF NOT EXISTS idx_fed_outbox_urgent
+    ON federation_outbox_events(urgent DESC, seq ASC);
+
+CREATE TABLE IF NOT EXISTS federation_peer_cursors (
+    peer_node_id TEXT PRIMARY KEY,
+    last_applied_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS federation_applied_events (
+    event_id TEXT PRIMARY KEY,
+    origin_node_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fed_applied_origin
+    ON federation_applied_events(origin_node_id, origin_seq);

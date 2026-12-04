@@ -250,12 +250,25 @@ export async function countPendingSignals() {
 export async function getQueueStats() {
   const items = await listPendingSignals();
   const vital = items.filter((item) => isVitalSignal(item)).length;
+  const utilizationPct = Math.round((items.length / MAX_QUEUE_ITEMS) * 100);
+  const kingmanPressureLevel =
+    utilizationPct >= 85 ? "critical" : utilizationPct >= 50 ? "elevated" : "nominal";
+  let oldestQueuedAt = null;
+  for (const item of items) {
+    if (item?.queued_at && (!oldestQueuedAt || item.queued_at < oldestQueuedAt)) {
+      oldestQueuedAt = item.queued_at;
+    }
+  }
   return {
     total: items.length,
     vital,
     non_vital: items.length - vital,
     max_items: MAX_QUEUE_ITEMS,
-    utilization_pct: Math.round((items.length / MAX_QUEUE_ITEMS) * 100)
+    utilization_pct: utilizationPct,
+    rho_pct: utilizationPct,
+    kingman_pressure_level: kingmanPressureLevel,
+    shed_risk: utilizationPct >= 80,
+    oldest_queued_at: oldestQueuedAt
   };
 }
 

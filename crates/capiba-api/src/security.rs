@@ -17,20 +17,23 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use capiba_core::sha256::sha256_hex;
 use capiba_store::auth_repo::{
-    TerritorialEligibilityPass, current_epoch_day, verify_territorial_eligibility_pass,
+    TerritorialEligibilityPass, current_epoch_day,
+    verify_territorial_eligibility_pass_against_trusted,
 };
 use capiba_store::db::Connection;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::pqc::{HybridKeypair, consume_capability, verify_ed25519_strict_hex};
+use capiba_store::pqc::{
+    HybridKeypair, HybridPublicKeyInfo, consume_capability, verify_ed25519_strict_hex,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Url;
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::state::{
-    DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, extract_session_token,
-    require_citizen_sync,
+    DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, NodeRole,
+    extract_session_token, require_citizen_sync,
 };
 
 pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
@@ -250,17 +253,26 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
         return Ok(());
     }
 
+    let role = env
+        .get("CAPIBA_NODE_ROLE")
+        .map(|r| NodeRole::parse(&r))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(NodeRole::Primary);
+
     let mut problems: Vec<&'static str> = Vec::new();
     match env.get("CAPIBA_SALT") {
         Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SALT => {}
         _ => problems.push("CAPIBA_SALT"),
     }
-    match env.get("CAPIBA_IDENTITY_PEPPER") {
-        Some(v)
-            if !v.trim().is_empty()
-                && v.trim() != DEFAULT_DEV_IDENTITY_PEPPER
-                && v.trim() != DEFAULT_DEV_SALT => {}
-        _ => problems.push("CAPIBA_IDENTITY_PEPPER"),
+    if role.has_identity_db() {
+        match env.get("CAPIBA_IDENTITY_PEPPER") {
+            Some(v)
+                if !v.trim().is_empty()
+                    && v.trim() != DEFAULT_DEV_IDENTITY_PEPPER
+                    && v.trim() != DEFAULT_DEV_SALT => {}
+            _ => problems.push("CAPIBA_IDENTITY_PEPPER"),
+        }
     }
     match env.get("CAPIBA_SIGNING_SEED") {
         Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SIGNING_SEED => {}
@@ -286,12 +298,18 @@ pub fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Verifica passe territorial efêmero PQC, janela de `epoch_day` (+/-1), território alvo,
-/// assinatura Ed25519 estrita e consome o nonce em `consumed_capabilities` (anti-replay).
+pub fn has_operator_headers(headers: &HeaderMap) -> bool {
+    header_str(headers, "x-capiba-operator-pubkey").is_some()
+        || header_str(headers, "x-capiba-operator-sig").is_some()
+}
+
+/// Verifica passe territorial efêmero PQC (chave local ou IdPs confiáveis), janela de `epoch_day` (+/-1),
+/// território alvo, assinatura Ed25519 estrita e consome o nonce em `consumed_capabilities` (anti-replay).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_and_consume_ephemeral_pass(
     pub_conn: &Connection,
     kp: &HybridKeypair,
+    trusted_idp_pubkeys: &[HybridPublicKeyInfo],
     pass: &TerritorialEligibilityPass,
     expected_territory_id: &str,
     nonce: Option<&str>,
@@ -299,7 +317,8 @@ pub fn verify_and_consume_ephemeral_pass(
     scope: &str,
     canonical_message: &[u8],
 ) -> StoreResult<String> {
-    if !verify_territorial_eligibility_pass(kp, pass) {
+    let local_pk = kp.public_key_info();
+    if !verify_territorial_eligibility_pass_against_trusted(&local_pk, trusted_idp_pubkeys, pass) {
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("Passe territorial efêmero com assinatura PQC inválida."),
@@ -664,4 +683,31 @@ pub async fn security_headers_middleware(
     }
 
     resp
+}
+
+pub async fn read_replica_guard_middleware(
+    State(role): State<NodeRole>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if role.is_read_replica()
+        && matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
+        && !matches!(
+            req.uri().path(),
+            "/api/location/resolve" | "/api/federation/fork-manifest"
+        )
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "detail": "Nó em modo ReadReplica (somente leitura): mutações de escrita são rejeitadas.",
+                "code": "read_replica_readonly",
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }

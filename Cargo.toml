@@ -4,6 +4,7 @@ members = [
     "crates/capiba-stoch",
     "crates/capiba-core",
     "crates/capiba-store",
+    "crates/capiba-lakehouse",
     "crates/capiba-etl",
     "crates/capiba-api",
     "crates/capiba-federation",

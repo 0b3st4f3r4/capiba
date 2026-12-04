@@ -25,6 +25,9 @@ global:
 
 capiba-api:
   enabled: true
+  service:
+    type: LoadBalancer
+    port: 8000
   bootstrapInit:
     enabled: true
     mode: "offline"

@@ -40,9 +40,16 @@ pub struct VitalHaltAssessment {
     pub regime: Regime,
 }
 
-fn is_vital_domain(domain_code: &str) -> bool {
+/// Verifica se um código de macrocampo LOA ou alias pertence a domínio vital (saúde, infância,
+/// saneamento/habitação, assistência social, defesa civil e segurança alimentar).
+#[must_use]
+pub fn is_vital_domain(domain_code: &str) -> bool {
     let trimmed = domain_code.trim();
     trimmed.eq_ignore_ascii_case("saude")
+        || trimmed.eq_ignore_ascii_case("infancia_juventude")
+        || trimmed.eq_ignore_ascii_case("infraestrutura_saneamento_habitacao")
+        || trimmed.eq_ignore_ascii_case("meio_ambiente_defesa_civil")
+        || trimmed.eq_ignore_ascii_case("assistencia_social")
         || trimmed.eq_ignore_ascii_case("health")
         || trimmed.eq_ignore_ascii_case("agua")
         || trimmed.eq_ignore_ascii_case("water")
@@ -124,9 +131,41 @@ pub fn evaluate_vital_halt(
     }
 }
 
-/// Calcula o score algedônico em centésimos inteiros (`800` = `8.00`, zero float).
-///
-/// Fórmula: `severity * (100 + 50 * min(citizens, cap) + 200 * orgs) * (100 + sla_overdue_pct) / 100`
+/// Tabela monotônica explícita para severidade em escala `ScaleKind::Ordinal` (`1..=5`),
+/// evitando tratar graus ordinais como razão cardinal sem calibração declarada.
+#[must_use]
+pub const fn ordinal_severity_weight(severity: i64) -> i64 {
+    match severity {
+        i64::MIN..=1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5..=i64::MAX => 5,
+    }
+}
+
+/// Chave lexicográfica estrita em escala ordinal (`ScaleKind::Ordinal`) para priorização de sinais.
+#[must_use]
+pub const fn algedonic_priority_key(
+    vital_halt: bool,
+    severity: i64,
+    corroborated: bool,
+    sla_overdue_pct: i64,
+) -> (u8, i64, u8, i64) {
+    (
+        if vital_halt { 1 } else { 0 },
+        ordinal_severity_weight(severity),
+        if corroborated { 1 } else { 0 },
+        if sla_overdue_pct > 0 {
+            sla_overdue_pct
+        } else {
+            0
+        },
+    )
+}
+
+/// Calcula o score algedônico em centésimos inteiros (`800` = `8.00`, zero float),
+/// usando peso monotônico ordinal (`1..=5`) × fator de corroboração × fator SLA.
 pub fn compute_algedonic_score_x100(
     severity: i64,
     citizen_corroborations: i64,
@@ -134,11 +173,12 @@ pub fn compute_algedonic_score_x100(
     sla_overdue_pct: i64,
     citizen_score_cap: i64,
 ) -> i64 {
+    let sev_weight = ordinal_severity_weight(severity);
     let capped_citizens = citizen_corroborations.clamp(0, citizen_score_cap);
     let orgs = org_corroborations.max(0);
     let corr_x100 = 100 + (50 * capped_citizens) + (200 * orgs);
     let sla_x100 = 100 + sla_overdue_pct.max(0);
-    (severity * corr_x100 * sla_x100) / 100
+    (sev_weight * corr_x100 * sla_x100) / 100
 }
 
 /// Avalia a próxima camada de confiança protegendo contra enxames de bots (`flagged_anomaly`).
@@ -219,5 +259,24 @@ mod tests {
         assert_eq!(safe.headroom_seconds, 0);
         assert_eq!(safe.survival_outcome, SurvivalOutcome::RecoversInTime);
         assert_eq!(safe.halt_cause, None);
+    }
+
+    #[test]
+    fn canonical_loa_vital_domains_and_ordinal_priority_work() {
+        for code in [
+            "saude",
+            "infancia_juventude",
+            "infraestrutura_saneamento_habitacao",
+            "meio_ambiente_defesa_civil",
+            "assistencia_social",
+        ] {
+            assert!(is_vital_domain(code), "{code} must be vital");
+        }
+        assert!(!is_vital_domain("educacao"));
+        assert_eq!(ordinal_severity_weight(99), 5);
+        assert_eq!(ordinal_severity_weight(-3), 1);
+        assert!(
+            algedonic_priority_key(true, 3, false, 0) > algedonic_priority_key(false, 5, true, 100)
+        );
     }
 }

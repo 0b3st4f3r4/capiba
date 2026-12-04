@@ -10,35 +10,63 @@ mod error;
 mod hmac_sha256;
 mod tables;
 
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use capiba_core::sha256::{Sha256, hex_encode};
+use rand_chacha::ChaCha20Rng;
+use rand_chacha::rand_core::{RngCore, SeedableRng};
 use redb::{Database, Durability, ReadableTable};
 
-pub use self::codec::{CounterInductiveReopen, CustodyHeads, TapeRecord};
+pub use self::codec::{
+    CounterInductiveReopen, CustodyBackupReceipt, CustodyHeads, TapeRecord,
+};
 pub use self::error::CustodyError;
 pub use self::tables::{
-    CONTINGENCY_TAPE, CONTROL_TAPE, DELEGATION_SEQS, META, R0_SNAPSHOTS, REFUSED_R2_TARGETS,
-    REOPEN_LOG, SPENT_UCANS,
+    CARE_LEDGER_STATE, CEREMONY_ATTEMPTS, CONTINGENCY_TAPE, CONTROL_TAPE, DELEGATION_SEQS,
+    EMERGENCY_LEASES, GUARDIAN_EPOCH_KEYS, META, R0_SNAPSHOTS, REFUSED_R2_TARGETS, REOPEN_LOG,
+    SPENT_UCANS,
 };
 
 use self::codec::{
-    build_reopen_record, build_tape_record, compute_key_tag, decode_heads, decode_reopen_record,
-    decode_snapshot, decode_tape_record, encode_deleg_seq, encode_heads, encode_reopen_record,
-    encode_snapshot, encode_tape_record, ensure_bitemporal, verify_deleg_seq, verify_prev_link,
-    verify_tag, SnapshotRecord,
+    SnapshotRecord, build_reopen_record, build_tape_record, compute_key_tag,
+    decode_authenticated_blob, decode_heads, decode_reopen_record, decode_snapshot,
+    decode_tape_record, encode_authenticated_blob, encode_ceremony_attempt, encode_deleg_seq,
+    encode_heads, encode_reopen_record, encode_snapshot, encode_tape_record, ensure_bitemporal,
+    seal_guardian_epoch_payload, verify_and_unseal_guardian_epoch_payload, verify_ceremony_attempt,
+    verify_deleg_seq, verify_prev_link, verify_tag,
 };
 use self::error::map_storage;
 use self::tables::{
-    DOMAIN_CONTINGENCY, DOMAIN_CONTROL, DOMAIN_R2_REFUSAL, DOMAIN_UCAN, META_HEADS_KEY,
+    DOMAIN_CARE_LEDGER, DOMAIN_CONTINGENCY, DOMAIN_CONTROL, DOMAIN_EMERGENCY_LEASE,
+    DOMAIN_R2_REFUSAL, DOMAIN_UCAN, META_HEADS_KEY,
 };
 
 #[cfg(test)]
 const DEFAULT_LOCAL_MAC_KEY: [u8; 32] = *b"stoch-custody:default-mac-key-v1";
 
+static SNAPSHOT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Encodes `(domain_hash, epoch_hash)` (e.g., `(assembly_id, ucan_cid)`) into a 64-byte key
+/// for [`CEREMONY_ATTEMPTS`].
+#[must_use]
+pub fn ceremony_attempt_key(domain_hash: &[u8; 32], epoch_hash: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0_u8; 64];
+    out[..32].copy_from_slice(domain_hash);
+    out[32..].copy_from_slice(epoch_hash);
+    out
+}
+
 /// Host custody ledger wrapping `redb` (2PC + `Durability::Immediate`) and keyed `HMAC-SHA256`.
 pub struct CustodyLedger {
     db: Database,
+    db_path: PathBuf,
     mac_key: [u8; 32],
+    io_gate: RwLock<()>,
 }
 
 impl CustodyLedger {
@@ -52,7 +80,8 @@ impl CustodyLedger {
     /// Opens or initializes a custody database at `path` authenticated with `mac_key`
     /// (`RFC 2104` `HMAC-SHA256`), verifying existing metadata integrity under that key.
     pub fn open_with_key(path: impl AsRef<Path>, mac_key: [u8; 32]) -> Result<Self, CustodyError> {
-        let db = Database::create(path.as_ref()).map_err(map_storage)?;
+        let db_path = path.as_ref().to_path_buf();
+        let db = Database::create(&db_path).map_err(map_storage)?;
         {
             let mut tx = db.begin_write().map_err(map_storage)?;
             tx.set_durability(Durability::Immediate);
@@ -65,6 +94,10 @@ impl CustodyLedger {
                 let _ = tx.open_table(REFUSED_R2_TARGETS).map_err(map_storage)?;
                 let _ = tx.open_table(R0_SNAPSHOTS).map_err(map_storage)?;
                 let _ = tx.open_table(DELEGATION_SEQS).map_err(map_storage)?;
+                let _ = tx.open_table(CEREMONY_ATTEMPTS).map_err(map_storage)?;
+                let _ = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
+                let _ = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
+                let _ = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
                 let mut meta = tx.open_table(META).map_err(map_storage)?;
                 let existing = meta
                     .get(META_HEADS_KEY)
@@ -90,14 +123,25 @@ impl CustodyLedger {
             }
             tx.commit().map_err(map_storage)?;
         }
-        Ok(Self { db, mac_key })
+        Ok(Self {
+            db,
+            db_path,
+            mac_key,
+            io_gate: RwLock::new(()),
+        })
     }
 
-    fn begin_durable_write(&self) -> Result<redb::WriteTransaction, CustodyError> {
+    fn begin_durable_write(
+        &self,
+    ) -> Result<(redb::WriteTransaction, std::sync::RwLockReadGuard<'_, ()>), CustodyError> {
+        let gate = self
+            .io_gate
+            .read()
+            .map_err(|_| CustodyError::Storage("custody io_gate poisoned".to_string()))?;
         let mut tx = self.db.begin_write().map_err(map_storage)?;
         tx.set_durability(Durability::Immediate);
         tx.set_two_phase_commit(true);
-        Ok(tx)
+        Ok((tx, gate))
     }
 
     /// Reads and `HMAC`-verifies the current operational heads and seal totals.
@@ -144,7 +188,7 @@ impl CustodyLedger {
         } else {
             DOMAIN_CONTINGENCY
         };
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         let record = {
             let mut meta = tx.open_table(META).map_err(map_storage)?;
             let mut heads = {
@@ -249,7 +293,7 @@ impl CustodyLedger {
 
     /// Atomically consumes a linear `UCAN` identifier if unseen, returning `ReplayRejected` if spent.
     pub fn consume_ucan(&self, ucan_id: &[u8; 32]) -> Result<(), CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         {
             let mut table = tx.open_table(SPENT_UCANS).map_err(map_storage)?;
             let existing = table.get(ucan_id).map_err(map_storage)?.map(|g| *g.value());
@@ -279,7 +323,7 @@ impl CustodyLedger {
 
     /// Records a persistent peaceful lineage refusal target (`REFUSED_R2_TARGETS`).
     pub fn refuse_r2_target(&self, target_id: &[u8; 32]) -> Result<(), CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         {
             let mut table = tx.open_table(REFUSED_R2_TARGETS).map_err(map_storage)?;
             let existing = table
@@ -315,7 +359,7 @@ impl CustodyLedger {
     ///
     /// Returns `Ok(true)` if an existing verified refusal entry was removed, `Ok(false)` if absent.
     pub fn unrefuse_r2_target(&self, target_id: &[u8; 32]) -> Result<bool, CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         let removed = {
             let mut table = tx.open_table(REFUSED_R2_TARGETS).map_err(map_storage)?;
             let existing = table
@@ -353,7 +397,7 @@ impl CustodyLedger {
         sovereign_id: &[u8; 32],
         next_seq: u64,
     ) -> Result<(), CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         {
             let mut table = tx.open_table(DELEGATION_SEQS).map_err(map_storage)?;
             let existing = table
@@ -376,7 +420,7 @@ impl CustodyLedger {
 
     /// Persists an authenticated `R0` recovery checkpoint capturing active control/contingency heads.
     pub fn create_r0_snapshot(&self, snapshot_id: u64) -> Result<CustodyHeads, CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         let heads = {
             let meta = tx.open_table(META).map_err(map_storage)?;
             let heads = {
@@ -436,7 +480,7 @@ impl CustodyLedger {
     /// Rewinds active operational heads to `snapshot_id` without clearing `SPENT_UCANS`,
     /// `REFUSED_R2_TARGETS`, `REOPEN_LOG`, or historical sealed tape records.
     pub fn rollback_r0(&self, snapshot_id: u64) -> Result<CustodyHeads, CustodyError> {
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         let new_heads = {
             let mut meta = tx.open_table(META).map_err(map_storage)?;
             let mut heads = {
@@ -514,7 +558,7 @@ impl CustodyLedger {
         if escrow_deposit == 0 {
             return Err(CustodyError::ZeroEscrow);
         }
-        let tx = self.begin_durable_write()?;
+        let (tx, _gate) = self.begin_durable_write()?;
         let rec = {
             let mut meta = tx.open_table(META).map_err(map_storage)?;
             let mut heads = {
@@ -678,6 +722,340 @@ impl CustodyLedger {
             let _ = verify_deleg_seq(&self.mac_key, k.value(), v.value())?;
         }
 
+        let ceremony_attempts = tx.open_table(CEREMONY_ATTEMPTS).map_err(map_storage)?;
+        for entry in ceremony_attempts.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let _ = verify_ceremony_attempt(&self.mac_key, k.value(), v.value())?;
+        }
+
+        let guardian_epochs = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
+        for entry in guardian_epochs.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let _ = verify_and_unseal_guardian_epoch_payload(&self.mac_key, k.value(), v.value())?;
+        }
+
+        let leases = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
+        for entry in leases.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let _ = decode_authenticated_blob(&self.mac_key, DOMAIN_EMERGENCY_LEASE, k.value(), v.value())?;
+        }
+
+        let care_ledgers = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
+        for entry in care_ledgers.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let _ = decode_authenticated_blob(
+                &self.mac_key,
+                DOMAIN_CARE_LEDGER,
+                k.value().as_bytes(),
+                v.value(),
+            )?;
+        }
+
         Ok(heads)
+    }
+
+    /// Reads and `HMAC`-verifies the durable FROST ceremony retry counter for `key`
+    /// (`0` if no attempt has been recorded yet).
+    pub fn get_ceremony_attempt(&self, key: &[u8; 64]) -> Result<u64, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(CEREMONY_ATTEMPTS).map_err(map_storage)?;
+        match table.get(key).map_err(map_storage)? {
+            Some(raw) => verify_ceremony_attempt(&self.mac_key, key, raw.value()),
+            None => Ok(0),
+        }
+    }
+
+    /// Atomically increments and persists the durable FROST ceremony retry counter for `key`
+    /// under 2PC + `Durability::Immediate`, returning the newly committed attempt number.
+    pub fn increment_ceremony_attempt(&self, key: &[u8; 64]) -> Result<u64, CustodyError> {
+        let (tx, _gate) = self.begin_durable_write()?;
+        let next = {
+            let mut table = tx.open_table(CEREMONY_ATTEMPTS).map_err(map_storage)?;
+            let existing = table.get(key).map_err(map_storage)?.map(|g| *g.value());
+            let current = match existing {
+                Some(raw) => verify_ceremony_attempt(&self.mac_key, key, &raw)?,
+                None => 0,
+            };
+            let next = current.checked_add(1).ok_or(CustodyError::Overflow)?;
+            let encoded = encode_ceremony_attempt(&self.mac_key, key, next)?;
+            table.insert(key, &encoded).map_err(map_storage)?;
+            next
+        };
+        tx.commit().map_err(map_storage)?;
+        Ok(next)
+    }
+
+    /// Atomically advances the durable ceremony attempt for `key` to `next_attempt > current`,
+    /// rejecting stale or replayed attempts with [`CustodyError::ReplayRejected`].
+    pub fn advance_ceremony_attempt(
+        &self,
+        key: &[u8; 64],
+        next_attempt: u64,
+    ) -> Result<u64, CustodyError> {
+        let (tx, _gate) = self.begin_durable_write()?;
+        {
+            let mut table = tx.open_table(CEREMONY_ATTEMPTS).map_err(map_storage)?;
+            let existing = table.get(key).map_err(map_storage)?.map(|g| *g.value());
+            let current = match existing {
+                Some(raw) => verify_ceremony_attempt(&self.mac_key, key, &raw)?,
+                None => 0,
+            };
+            if next_attempt <= current {
+                let mut key_prefix = [0_u8; 32];
+                key_prefix.copy_from_slice(&key[..32]);
+                return Err(CustodyError::ReplayRejected(key_prefix));
+            }
+            let encoded = encode_ceremony_attempt(&self.mac_key, key, next_attempt)?;
+            table.insert(key, &encoded).map_err(map_storage)?;
+        }
+        tx.commit().map_err(map_storage)?;
+        Ok(next_attempt)
+    }
+
+    /// Verifies the full custody chain, reads active heads/tips, and atomically snapshots the
+    /// custody `redb` database file to `dest_path` via a same-directory temporary file +
+    /// `fs::rename`, returning a SHA-256 integrity receipt.
+    pub fn snapshot_verified_to(&self, dest_path: &Path) -> Result<CustodyBackupReceipt, CustodyError> {
+        if dest_path == self.db_path {
+            return Err(CustodyError::Storage(
+                "snapshot destination cannot equal live custody db path".to_string(),
+            ));
+        }
+        if let (Ok(src_canon), Ok(dst_canon)) =
+            (fs::canonicalize(&self.db_path), fs::canonicalize(dest_path))
+            && src_canon == dst_canon
+        {
+            return Err(CustodyError::Storage(
+                "snapshot destination cannot resolve to live custody db path".to_string(),
+            ));
+        }
+
+        let _snapshot_guard = self
+            .io_gate
+            .write()
+            .map_err(|_| CustodyError::Storage("custody snapshot lock poisoned".to_string()))?;
+
+        let heads = self.verify_full_chain()?;
+        let control_tip_hash_hex = if heads.control_active_seq == 0 {
+            hex_encode(&[0_u8; 32])
+        } else {
+            let rec = self.read_control(heads.control_active_seq)?;
+            hex_encode(&rec.seal_hash)
+        };
+        let contingency_tip_hash_hex = if heads.contingency_active_seq == 0 {
+            hex_encode(&[0_u8; 32])
+        } else {
+            let rec = self.read_contingency(heads.contingency_active_seq)?;
+            hex_encode(&rec.seal_hash)
+        };
+
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(map_storage)?;
+
+        let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custody.redb");
+        let tmp_path = parent.join(format!(".{file_name}.snap.{}.{seq}.tmp", std::process::id()));
+
+        let copy_res: Result<(String, u64), CustodyError> = (|| {
+            let mut src = File::open(&self.db_path).map_err(map_storage)?;
+            let mut tmp = File::create(&tmp_path).map_err(map_storage)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0_u8; 64 * 1024];
+            let mut total_bytes: u64 = 0;
+
+            loop {
+                let n = src.read(&mut buf).map_err(map_storage)?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &buf[..n];
+                hasher.update(slice);
+                tmp.write_all(slice).map_err(map_storage)?;
+                let n_u64 = u64::try_from(n).map_err(|_| CustodyError::Overflow)?;
+                total_bytes = total_bytes.checked_add(n_u64).ok_or(CustodyError::Overflow)?;
+            }
+            tmp.flush().map_err(map_storage)?;
+            tmp.sync_all().map_err(map_storage)?;
+            drop(tmp);
+
+            fs::rename(&tmp_path, dest_path).map_err(map_storage)?;
+            let digest = hasher.finalize();
+            Ok((hex_encode(&digest), total_bytes))
+        })();
+
+        match copy_res {
+            Ok((sha256_hex, byte_size)) => {
+                let timestamp_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Ok(CustodyBackupReceipt {
+                    destination_path: dest_path.display().to_string(),
+                    sha256_hex,
+                    byte_size,
+                    timestamp_unix,
+                    heads,
+                    control_tip_hash_hex,
+                    contingency_tip_hash_hex,
+                })
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Encrypts (XOR keystream + HMAC-SHA256 derived from `mac_key`) and persists a
+    /// serialized guardian epoch key state in [`GUARDIAN_EPOCH_KEYS`] under 2PC durability.
+    pub fn seal_guardian_epoch_blob(&self, epoch: u64, plaintext: &[u8]) -> Result<(), CustodyError> {
+        let mut nonce = [0_u8; 32];
+        let mut rng = ChaCha20Rng::from_entropy();
+        rng.fill_bytes(&mut nonce);
+        let sealed = seal_guardian_epoch_payload(&self.mac_key, epoch, nonce, plaintext);
+
+        let (tx, _gate) = self.begin_durable_write()?;
+        {
+            let mut table = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
+            table.insert(epoch, sealed.as_slice()).map_err(map_storage)?;
+        }
+        tx.commit().map_err(map_storage)?;
+        Ok(())
+    }
+
+    /// Reads, HMAC-verifies, and decrypts the sealed guardian epoch state for `epoch`.
+    pub fn unseal_guardian_epoch_blob(&self, epoch: u64) -> Result<Option<Vec<u8>>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
+        match table.get(epoch).map_err(map_storage)? {
+            Some(guard) => {
+                let pt = verify_and_unseal_guardian_epoch_payload(
+                    &self.mac_key,
+                    epoch,
+                    guard.value(),
+                )?;
+                Ok(Some(pt))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all persisted guardian epoch identifiers after verifying their HMAC tags.
+    pub fn list_guardian_epochs(&self) -> Result<Vec<u64>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
+        let mut epochs = Vec::new();
+        for entry in table.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let epoch = k.value();
+            let _ = verify_and_unseal_guardian_epoch_payload(&self.mac_key, epoch, v.value())?;
+            epochs.push(epoch);
+        }
+        Ok(epochs)
+    }
+
+    /// Persists an HMAC-authenticated serialized emergency lease into [`EMERGENCY_LEASES`].
+    pub fn put_emergency_lease_bytes(
+        &self,
+        lease_id: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<(), CustodyError> {
+        let encoded =
+            encode_authenticated_blob(&self.mac_key, DOMAIN_EMERGENCY_LEASE, lease_id, payload)?;
+        let (tx, _gate) = self.begin_durable_write()?;
+        {
+            let mut table = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
+            table
+                .insert(lease_id, encoded.as_slice())
+                .map_err(map_storage)?;
+        }
+        tx.commit().map_err(map_storage)?;
+        Ok(())
+    }
+
+    /// Reads and HMAC-verifies a serialized emergency lease from [`EMERGENCY_LEASES`].
+    pub fn get_emergency_lease_bytes(
+        &self,
+        lease_id: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
+        match table.get(lease_id).map_err(map_storage)? {
+            Some(guard) => {
+                let pt = decode_authenticated_blob(
+                    &self.mac_key,
+                    DOMAIN_EMERGENCY_LEASE,
+                    lease_id,
+                    guard.value(),
+                )?;
+                Ok(Some(pt))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists and HMAC-verifies all stored emergency lease byte records from [`EMERGENCY_LEASES`].
+    pub fn list_emergency_lease_bytes(&self) -> Result<Vec<Vec<u8>>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let pt = decode_authenticated_blob(
+                &self.mac_key,
+                DOMAIN_EMERGENCY_LEASE,
+                k.value(),
+                v.value(),
+            )?;
+            out.push(pt);
+        }
+        Ok(out)
+    }
+
+    /// Persists an HMAC-authenticated serialized [`CARE_LEDGER_STATE`] record under `ledger_key`.
+    pub fn put_care_ledger_bytes(
+        &self,
+        ledger_key: &str,
+        payload: &[u8],
+    ) -> Result<(), CustodyError> {
+        let encoded = encode_authenticated_blob(
+            &self.mac_key,
+            DOMAIN_CARE_LEDGER,
+            ledger_key.as_bytes(),
+            payload,
+        )?;
+        let (tx, _gate) = self.begin_durable_write()?;
+        {
+            let mut table = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
+            table
+                .insert(ledger_key, encoded.as_slice())
+                .map_err(map_storage)?;
+        }
+        tx.commit().map_err(map_storage)?;
+        Ok(())
+    }
+
+    /// Reads and HMAC-verifies a serialized [`CARE_LEDGER_STATE`] record under `ledger_key`.
+    pub fn get_care_ledger_bytes(&self, ledger_key: &str) -> Result<Option<Vec<u8>>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
+        match table.get(ledger_key).map_err(map_storage)? {
+            Some(guard) => {
+                let pt = decode_authenticated_blob(
+                    &self.mac_key,
+                    DOMAIN_CARE_LEDGER,
+                    ledger_key.as_bytes(),
+                    guard.value(),
+                )?;
+                Ok(Some(pt))
+            }
+            None => Ok(None),
+        }
     }
 }

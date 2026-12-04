@@ -91,6 +91,7 @@ import {
   stopSpeechReading
 } from "./js/accessibility.js";
 import { bindVaultEvents } from "./js/vault.js";
+import { bindFederationEvents, loadFederationAndLakehousePanel } from "./js/federation.js";
 import { loadCapibaWasm, verifyWasmAbiHandshake } from "./js/wasm-verifier.js";
 
 let suppressHashUpdate = false;
@@ -199,6 +200,8 @@ function ensureCurSubtabData(subtab) {
     loadSignalsList();
   } else if (subtab === "canais") {
     loadOfficialChannelFormOptions();
+  } else if (subtab === "federacao") {
+    loadFederationAndLakehousePanel();
   }
 }
 
@@ -223,7 +226,7 @@ export function switchRepSubtab(subtabName, { updateHash = true } = {}) {
 }
 
 export function switchCurSubtab(subtabName, { updateHash = true } = {}) {
-  const valid = ["sinais", "cofre", "canais"];
+  const valid = ["sinais", "cofre", "canais", "federacao"];
   const normalized = valid.includes(subtabName) ? subtabName : "sinais";
   state.activeCurSubtab = normalized;
 
@@ -339,6 +342,7 @@ registerNav({
   loadSignalsList,
   loadSignalDetail,
   loadOfficialChannelFormOptions,
+  loadFederationAndLakehousePanel,
   refreshAlgedonicNotifications,
   openA11yDock: () => {
     setServiceDockOpen(false);
@@ -704,6 +708,7 @@ async function init() {
   bindCapitalEvents();
   bindCurationEvents();
   bindVaultEvents();
+  bindFederationEvents();
   bindMapBrEvents();
   updateHousingFieldsVisibility();
   updateEditHousingFieldsVisibility();

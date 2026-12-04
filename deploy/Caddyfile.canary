@@ -5,17 +5,40 @@ www.{$CAPIBA_DOMAIN:capiba.org} {
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
 
-	reverse_proxy capiba-api:8000 {$CAPIBA_PREPROD_UPSTREAM} {
-		lb_policy weighted_round_robin {$CAPIBA_PROD_WEIGHT:90} {$CAPIBA_PREPROD_WEIGHT:10}
-		health_uri /api/health
-		health_interval 10s
-		health_timeout 3s
-		fail_duration 30s
-		max_fails 2
-		unhealthy_status 5xx
-		header_up Host {host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-		flush_interval -1
+	@reads {
+		method GET HEAD OPTIONS
+		not path /api/auth/*
+	}
+
+	# Apenas leituras idempotentes (exceto /api/auth/*) participam do canary ponderado;
+	# quando {$CAPIBA_PREPROD_UPSTREAM} for HTTPS externo, Host usa {upstream_hostport} para SNI/vhost.
+	handle @reads {
+		reverse_proxy capiba-api:8000 {$CAPIBA_PREPROD_UPSTREAM} {
+			lb_policy weighted_round_robin {$CAPIBA_PROD_WEIGHT:90} {$CAPIBA_PREPROD_WEIGHT:10}
+			health_uri /api/health
+			health_interval 10s
+			health_timeout 3s
+			fail_duration 30s
+			max_fails 2
+			unhealthy_status 5xx
+			header_up -X-Capiba-Mtls-Subject
+			header_up -X-Capiba-Mtls-Fingerprint
+			header_up Host {upstream_hostport}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			flush_interval -1
+		}
+	}
+
+	# Todas as mutações (POST/PUT/PATCH/DELETE) e /api/auth/* ficam fixas no writer primário local.
+	handle {
+		reverse_proxy capiba-api:8000 {
+			header_up -X-Capiba-Mtls-Subject
+			header_up -X-Capiba-Mtls-Fingerprint
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			flush_interval -1
+		}
 	}
 }

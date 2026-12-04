@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "description": "Banco curado local para imagens de fundo do hero por codigo IBGE (7 digitos) ou UF.",
+  "cities": {},
+  "ufs": {}
+}

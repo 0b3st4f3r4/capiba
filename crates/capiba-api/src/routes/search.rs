@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::error::{ApiError, ApiResult};
 use crate::harness::{
     HarnessReport, build_algedonic_redirect_report, build_stochological_system_prompt,
-    build_territory_evidence_bundle, verify_llm_output,
+    build_territory_evidence_bundle, enrich_bundle_with_vector_lakehouse, verify_llm_output,
 };
 use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
@@ -417,7 +417,7 @@ pub async fn assistant_ask_handler(
     let mun_id = body.municipality_id.clone();
     let city_name = body.city_name.clone();
     let uf = body.uf.clone();
-    let bundle = run_db(&state, move |conn| {
+    let mut bundle = run_db(&state, move |conn| {
         build_territory_evidence_bundle(
             conn,
             terr_id.as_deref(),
@@ -427,6 +427,14 @@ pub async fn assistant_ask_handler(
         )
     })
     .await?;
+
+    enrich_bundle_with_vector_lakehouse(
+        &mut bundle,
+        &prompt,
+        &state.lakehouse.vector,
+        state.embedder.as_ref(),
+    )
+    .await;
 
     let system_prompt = build_stochological_system_prompt(
         &bundle,

@@ -11,6 +11,7 @@ DOMAIN="capiba.org"
 REPO_URL="https://github.com/0b3st4f3r4/capiba.git"
 REPO_BRANCH="main"
 ETL_MODE="brasil"
+NODE_ROLE="primary"
 OUT_PATH="/tmp/capiba-org-cloud-init.yaml"
 
 usage() {
@@ -22,6 +23,7 @@ Gera o arquivo user-data (YAML + Base64) para provisionar instâncias capiba-org
 Opções:
   --env-file <caminho>       Arquivo .env a embutir (padrão: .env)
   --environment <ambiente>   dev | uat | pre-prod | prod (padrão: dev)
+  --node-role <papel>        primary | idp | read_replica | regional_s1 | partner_s1 | frost_guardian | etl_worker (padrão: primary)
   --domain <domínio>         Domínio principal (padrão: capiba.org)
   --repo-url <url>           Repositório Git (padrão: https://github.com/0b3st4f3r4/capiba.git)
   --repo-branch <branch>     Branch Git (padrão: main)
@@ -39,6 +41,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --environment)
             ENVIRONMENT="$2"
+            shift 2
+            ;;
+        --node-role)
+            NODE_ROLE="$2"
             shift 2
             ;;
         --domain)
@@ -81,6 +87,14 @@ case "$ENVIRONMENT" in
         ;;
 esac
 
+case "$NODE_ROLE" in
+    primary|idp|read_replica|regional_s1|partner_s1|frost_guardian|etl_worker) ;;
+    *)
+        echo "Erro: --node-role deve ser primary, idp, read_replica, regional_s1, partner_s1, frost_guardian ou etl_worker." >&2
+        exit 2
+        ;;
+esac
+
 case "$ETL_MODE" in
     brasil|offline|skip) ;;
     *)
@@ -101,12 +115,12 @@ fi
 
 mkdir -p "$(dirname "$OUT_PATH")"
 
-python3 - "$TPL_PATH" "$ENV_FILE" "$OUT_PATH" "$ENVIRONMENT" "$DOMAIN" "$REPO_URL" "$REPO_BRANCH" "$ETL_MODE" <<'EOF'
+python3 - "$TPL_PATH" "$ENV_FILE" "$OUT_PATH" "$ENVIRONMENT" "$DOMAIN" "$REPO_URL" "$REPO_BRANCH" "$ETL_MODE" "$NODE_ROLE" <<'EOF'
 import base64
 import os
 import sys
 
-tpl_path, env_path, out_path, environment, domain, repo_url, repo_branch, etl_mode = sys.argv[1:]
+tpl_path, env_path, out_path, environment, domain, repo_url, repo_branch, etl_mode, node_role = sys.argv[1:]
 
 with open(tpl_path, "r", encoding="utf-8") as fh:
     tpl = fh.read()
@@ -120,6 +134,7 @@ rendered = (
     .replace("${repo_url}", repo_url)
     .replace("${repo_branch}", repo_branch)
     .replace("${bootstrap_etl_mode}", etl_mode)
+    .replace("${node_role}", node_role)
     .replace("$${", "${")
 )
 

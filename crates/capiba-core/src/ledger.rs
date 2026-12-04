@@ -43,10 +43,20 @@ pub fn compute_entry_hash(
 
 /// Verifica integralmente uma sequência de registros do `audit_ledger` desde o gênesis.
 pub fn verify_records(records: &[LedgerRecord]) -> ChainVerification {
-    let mut expected_prev = String::from(GENESIS_HASH);
+    verify_records_from(records, 1, GENESIS_HASH)
+}
+
+/// Verifica uma fatia contígua de registros do `audit_ledger` a partir de `start_seq` e
+/// `expected_prev_hash` (usado para auditoria incremental a partir de checkpoints e provas Merkle).
+pub fn verify_records_from(
+    records: &[LedgerRecord],
+    start_seq: i64,
+    expected_prev_hash: &str,
+) -> ChainVerification {
+    let mut expected_prev = String::from(expected_prev_hash);
     let mut checked = 0usize;
 
-    for (expected_seq, r) in (1_i64..).zip(records.iter()) {
+    for (expected_seq, r) in (start_seq..).zip(records.iter()) {
         if r.seq != expected_seq {
             return ChainVerification {
                 valid: false,
@@ -168,7 +178,16 @@ mod tests {
         let ok = verify_records(&recs);
         assert!(ok.valid);
         assert_eq!(ok.checked_entries, 2);
-        assert_eq!(compute_merkle_root(&[h1, h2]).expect("root").len(), 64);
+        assert_eq!(compute_merkle_root(&[h1.clone(), h2.clone()]).expect("root").len(), 64);
+
+        // Verifica sufixo a partir de seq=2 usando expected_prev_hash=h1
+        let suffix_ok = verify_records_from(&recs[1..], 2, &h1);
+        assert!(suffix_ok.valid);
+        assert_eq!(suffix_ok.checked_entries, 1);
+        assert_eq!(suffix_ok.last_entry_hash, h2);
+
+        let suffix_bad = verify_records_from(&recs[1..], 2, GENESIS_HASH);
+        assert!(!suffix_bad.valid);
 
         // Simula adulteração em seq=1
         recs[0].payload_json = String::from(r#"{"a":999}"#);

@@ -465,7 +465,12 @@
 
     <!-- TAB 1: TERRITÓRIO -->
     <section id="panel-territorio" class="tab-panel" role="tabpanel" aria-labelledby="tab-territorio">
-      <section id="city-hero-stage" class="city-hero" aria-label="Panorama da cidade ativa">
+      <section id="city-hero-stage" class="city-hero" aria-label="Panorama da cidade ativa" data-hero-biome="brasil" data-hero-photo="none">
+        <div class="city-hero-media" aria-hidden="true">
+          <div id="city-hero-biome-art" class="city-hero-biome-art"></div>
+          <img id="city-hero-bg-img" class="city-hero-bg-img" alt="" decoding="async" loading="eager" hidden />
+          <div class="city-hero-scrim"></div>
+        </div>
         <div class="city-hero-main">
           <div class="city-hero-eyebrow">
             <span class="uf-flag-swatch" aria-hidden="true"></span>
@@ -477,6 +482,12 @@
           <div class="city-hero-meta">
             <span id="hero-scope-pill" class="badge badge-primary">Município inteiro</span>
             <span id="hero-ibge-code" class="hero-ibge-pill mono">IBGE —</span>
+          </div>
+          <div id="city-hero-atmosphere" class="city-hero-atmosphere" aria-label="Ambiente físico, fuso horário e ciclo solar da cidade" hidden>
+            <span id="hero-atmo-meso" class="hero-atmo-pill"></span>
+            <span id="hero-atmo-climate" class="hero-atmo-pill"></span>
+            <span id="hero-atmo-tz" class="hero-atmo-pill"></span>
+            <span id="hero-atmo-sun" class="hero-atmo-pill hero-atmo-pill--solar"></span>
           </div>
           <div class="city-hero-actions">
             <button type="button" id="hero-btn-signal" class="btn btn-primary" data-signal-i18n="hero-btn-send">
@@ -509,6 +520,10 @@
             <span id="hero-kpi-signals-sub" class="bento-kpi-sub">Zero dado sintético</span>
           </div>
         </div>
+        <div id="city-hero-credit" class="city-hero-credit" hidden>
+          <span id="city-hero-credit-text" class="city-hero-credit-text"></span>
+          <a id="city-hero-credit-link" class="city-hero-credit-link" target="_blank" rel="noopener noreferrer" hidden></a>
+        </div>
       </section>
 
       <div class="split-grid">
@@ -516,7 +531,7 @@
           <article class="card map-stage-card">
             <h2 id="map-card-title" class="card-title">Mapa Territorial</h2>
             <p id="map-card-subtitle" class="card-subtitle">
-              Toque em uma região/distrito no mapa ou escolha um bairro para consultar dados do Censo IBGE 2022, rede pública e Conselho Tutelar.
+              Alterne entre visão por RPA/Distrito ou Bairro/Zona Rural no mapa, ou use os filtros abaixo para consultar Censo IBGE 2022, rede pública e Conselho Tutelar.
             </p>
             <div id="rpa-map-container" class="map-frame" aria-label="Mapa vetorial interativo do município selecionado">
               <p class="empty-state">Aguardando seleção do município…</p>
@@ -524,7 +539,7 @@
             <div id="rpa-chips" class="chip-list" aria-label="Seleção rápida de região ou distrito"></div>
             <div class="section-block" id="bairro-filter-block">
               <div class="field">
-                <label for="bairro-select">Filtrar por bairro da região selecionada</label>
+                <label for="bairro-select">Filtrar por bairro, localidade ou zona rural</label>
                 <select id="bairro-select">
                   <option value="">Ver toda a região selecionada</option>
                 </select>
@@ -540,6 +555,13 @@
           </article>
         </div>
       </div>
+
+      <section id="city-wiki-section" class="city-wiki-section" aria-label="Enciclopédia Viva do Território — 3 Superfícies" aria-live="polite">
+        <article class="card city-wiki-card">
+          <h2 class="card-title">Enciclopédia Viva do Território</h2>
+          <p class="empty-state">Selecione um município para carregar a wiki completa das superfícies Vital, Epistêmica e de Governança.</p>
+        </article>
+      </section>
     </section>
 
     <!-- TAB 0: REPUTAÇÃO & RANKING ("RECLAME AQUI DO SERVIÇO PÚBLICO") -->
@@ -894,6 +916,7 @@
         <button type="button" role="tab" id="subtab-cur-sinais" class="chip active js-cur-subtab" data-cur-subtab="sinais" aria-selected="true" aria-controls="cur-subpanel-sinais" tabindex="0">Sinais &amp; Peças</button>
         <button type="button" role="tab" id="subtab-cur-cofre" class="chip js-cur-subtab" data-cur-subtab="cofre" aria-selected="false" aria-controls="cur-subpanel-cofre" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
         <button type="button" role="tab" id="subtab-cur-canais" class="chip js-cur-subtab" data-cur-subtab="canais" aria-selected="false" aria-controls="cur-subpanel-canais" tabindex="-1">Canais .gov.br</button>
+        <button type="button" role="tab" id="subtab-cur-federacao" class="chip js-cur-subtab" data-cur-subtab="federacao" aria-selected="false" aria-controls="cur-subpanel-federacao" tabindex="-1">Federação &amp; Lakehouse</button>
       </div>
 
       <div id="cur-subpanel-sinais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-sinais">
@@ -1101,6 +1124,64 @@
           </form>
           <div id="official-channel-feedback" hidden aria-live="polite" class="u-mt-md"></div>
         </article>
+      </div>
+
+      <!-- FEDERAÇÃO HYPARVIEW/FROST, MANIFESTO LAKEHOUSE, GRAFO CSR & REHABLATTICE -->
+      <div id="cur-subpanel-federacao" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-federacao" hidden>
+        <div class="btn-row u-mt-0 u-mb-md">
+          <button type="button" id="btn-refresh-federation-panel" class="btn btn-secondary btn-sm">
+            Atualizar Federação &amp; Lakehouse
+          </button>
+        </div>
+
+        <div class="federation-grid">
+          <article class="card" id="federation-status-card" aria-live="polite">
+            <h2 class="card-title">Federação &amp; Custódia Bitemporal</h2>
+            <p class="empty-state">Abra esta aba para carregar o estado HyParView, FROST e Level1Cue.</p>
+          </article>
+
+          <article class="card" id="lakehouse-manifest-card" aria-live="polite">
+            <h2 class="card-title">Lakehouse Estocológico &amp; ForkManifest</h2>
+            <p class="empty-state">Carregando manifesto público verificável…</p>
+          </article>
+
+          <article class="card" id="csr-graph-card">
+            <h2 class="card-title u-mb-xs">Inspetor de Grafo Societário Determinístico (CSR)</h2>
+            <p class="card-subtitle">
+              Consulte vizinhanças de 1 a 4 saltos entre contratadas, sócios QSA, mandatos TSE e territórios. Coincidências nominais sempre sinalizam conferência contra homonímia.
+            </p>
+            <form id="csr-graph-form" class="filter-bar" novalidate>
+              <div class="field">
+                <label for="csr-entity-kind">Tipo de nó</label>
+                <select id="csr-entity-kind">
+                  <option value="contractor">Contratada / CNPJ</option>
+                  <option value="partner">Sócio (QSA)</option>
+                  <option value="mandate">Mandato Parlamentar (TSE)</option>
+                  <option value="territory">Território (IBGE)</option>
+                </select>
+              </div>
+              <div class="field field-span-2">
+                <label for="csr-entity-id">Identificador ou nome do nó</label>
+                <input type="text" id="csr-entity-id" placeholder="Ex.: CNPJ 00.000.000/0001-91 ou br-pe-recife">
+              </div>
+              <div class="field">
+                <label for="csr-max-hops">Saltos máx. (1–4)</label>
+                <input type="number" id="csr-max-hops" min="1" max="4" value="3">
+              </div>
+              <div class="field u-justify-end">
+                <button type="submit" id="btn-csr-inspect" class="btn btn-primary btn-sm">Inspecionar Grafo</button>
+              </div>
+            </form>
+            <div id="csr-graph-result" class="u-mt-md" aria-live="polite">
+              <p class="empty-state">Informe um identificador acima para consultar o grafo CSR em memória.</p>
+            </div>
+          </article>
+
+          <article class="card" id="rehab-lattice-card" aria-live="polite">
+            <h2 class="card-title">Governança de OSCs — RehabLattice CRDT</h2>
+            <p class="empty-state">Carregando estado de reabilitação das organizações populares…</p>
+          </article>
+        </div>
       </div>
     </section>
   </main>

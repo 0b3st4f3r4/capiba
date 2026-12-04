@@ -1,6 +1,6 @@
 //! Consultas de territórios, dossiê territorial, domínios LOA, equipamentos, autoridades e OSCs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use capiba_core::civic_stoch::{ExilePhase, RehabLattice, RehabPolicy};
 use capiba_core::cpf::normalize_pt_ascii;
@@ -236,8 +236,17 @@ pub fn get_territory_dossier(
         )));
     };
 
-    let mut cstmt =
-        conn.prepare("SELECT * FROM territories WHERE parent_id = ?1 ORDER BY name ASC")?;
+    let mut cstmt = conn.prepare(
+        "SELECT * FROM territories
+         WHERE parent_id = ?1
+         ORDER BY CASE level
+             WHEN 'rpa_or_district' THEN 1
+             WHEN 'neighborhood' THEN 2
+             WHEN 'census_tract' THEN 3
+             WHEN 'custom_zone' THEN 4
+             ELSE 5
+         END, name ASC",
+    )?;
     let children = cstmt
         .query_map([territory_id], row_to_territory)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -248,7 +257,7 @@ pub fn get_territory_dossier(
          WHERE territory_id = ?1
          ORDER BY metric_key ASC, reference_year DESC",
     )?;
-    let indicators = istmt
+    let mut indicators = istmt
         .query_map([territory_id], |r| {
             let val_x10000: i64 = r.get(1)?;
             Ok(TerritoryIndicatorOut {
@@ -262,6 +271,8 @@ pub fn get_territory_dossier(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    append_aggregated_descendant_indicators(conn, territory_id, &mut indicators)?;
 
     let fac_sql = format!(
         "SELECT * FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
@@ -1101,15 +1112,15 @@ pub struct OscRehabStateOut {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredRehabLogEntry {
-    kind: String, // "quarantine" | "advance"
-    voter_id_hex: String,
-    fraud_digest_hex: Option<String>,
-    vigil_ticks: u64,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StoredRehabLogEntry {
+    pub(crate) kind: String, // "quarantine" | "advance"
+    pub(crate) voter_id_hex: String,
+    pub(crate) fraud_digest_hex: Option<String>,
+    pub(crate) vigil_ticks: u64,
 }
 
-fn phase_to_str(phase: ExilePhase) -> &'static str {
+pub(crate) fn phase_to_str(phase: ExilePhase) -> &'static str {
     match phase {
         ExilePhase::Quarantined => "quarantined",
         ExilePhase::Canary => "canary",
@@ -1126,7 +1137,7 @@ fn decode_hex32(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
         .map_err(|_| StoreError::BadRequest(format!("{label} deve ter exatamente 32 bytes.")))
 }
 
-fn load_and_replay_rehab_lattice(
+pub(crate) fn load_and_replay_rehab_lattice(
     conn: &Connection,
     org_id: &str,
     policy: RehabPolicy,
@@ -1187,7 +1198,7 @@ fn load_and_replay_rehab_lattice(
     Ok((lattice, logs, vigil_ticks_i64.max(0) as u64, updated_at))
 }
 
-fn persist_rehab_lattice(
+pub(crate) fn persist_rehab_lattice(
     conn: &Connection,
     org_id: &str,
     lattice: &RehabLattice,
@@ -1495,4 +1506,201 @@ pub fn list_top_territory_mandates(
         }
     }
     Ok(Vec::new())
+}
+
+fn is_summable_indicator(metric_key: &str, unit: &str) -> bool {
+    let key_low = metric_key.trim().to_ascii_lowercase();
+    let unit_low = unit.trim().to_ascii_lowercase();
+    let non_summable = [
+        "%",
+        "pct",
+        "taxa",
+        "rate",
+        "ratio",
+        "ideb",
+        "index",
+        "indice",
+        "per_capita",
+        "media",
+        "avg",
+    ];
+    if non_summable
+        .iter()
+        .any(|tok| key_low.contains(tok) || unit_low.contains(tok))
+    {
+        return false;
+    }
+    let summable_units = [
+        "habitantes",
+        "domicilios",
+        "domicílios",
+        "unidades",
+        "pessoas",
+        "alunos",
+        "escolas",
+        "estabelecimentos",
+        "leitos",
+        "familias",
+        "famílias",
+        "km2",
+        "km²",
+    ];
+    if summable_units.iter().any(|u| unit_low.contains(u)) {
+        return true;
+    }
+    key_low.contains("population")
+        || key_low.contains("populacao")
+        || key_low.contains("households")
+        || key_low.contains("domicilios")
+        || key_low.ends_with("_count")
+        || key_low.ends_with("_total")
+        || key_low.contains("area_km2")
+}
+
+fn append_aggregated_descendant_indicators(
+    conn: &Connection,
+    territory_id: &str,
+    indicators: &mut Vec<TerritoryIndicatorOut>,
+) -> StoreResult<()> {
+    let direct_keys: HashSet<String> = indicators.iter().map(|i| i.metric_key.clone()).collect();
+    let sql = format!(
+        "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, source_url
+         FROM territory_indicators
+         WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+           AND territory_id != ?1
+         ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([territory_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+
+    struct AggBucket {
+        sum_x10000: i64,
+        unit: String,
+        max_year: i64,
+        source_name: String,
+        source_url: Option<String>,
+        child_count: usize,
+    }
+
+    let mut seen_child_metric: HashSet<(String, String)> = HashSet::new();
+    let mut agg: BTreeMap<String, AggBucket> = BTreeMap::new();
+
+    for row in rows {
+        let (child_tid, metric_key, val_x10000, unit, ref_year, source_name, source_url) = row?;
+        if direct_keys.contains(&metric_key) || !is_summable_indicator(&metric_key, &unit) {
+            continue;
+        }
+        if !seen_child_metric.insert((child_tid, metric_key.clone())) {
+            continue;
+        }
+        let entry = agg.entry(metric_key).or_insert_with(|| AggBucket {
+            sum_x10000: 0,
+            unit,
+            max_year: ref_year,
+            source_name,
+            source_url,
+            child_count: 0,
+        });
+        entry.sum_x10000 = entry.sum_x10000.saturating_add(val_x10000);
+        if ref_year > entry.max_year {
+            entry.max_year = ref_year;
+        }
+        entry.child_count += 1;
+    }
+
+    for (metric_key, bucket) in agg {
+        if bucket.child_count == 0 {
+            continue;
+        }
+        indicators.push(TerritoryIndicatorOut {
+            metric_key,
+            metric_value: (bucket.sum_x10000 as f64) / 10_000.0,
+            metric_value_x10000: bucket.sum_x10000,
+            unit: bucket.unit,
+            reference_year: bucket.max_year,
+            source_name: format!(
+                "{} (Agregado de {} subdivisões)",
+                bucket.source_name, bucket.child_count
+            ),
+            source_url: bucket.source_url,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{init_schema, open_connection};
+
+    #[test]
+    fn dossier_aggregates_summable_descendant_indicators_and_orders_children() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_store_terr_agg_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let conn = open_connection(&tmp).expect("open");
+        init_schema(&conn).expect("schema");
+        let now = "2026-12-04T00:00:00Z";
+
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+             ('br-pe-jatauba', NULL, 'municipality', 'Jataúba', ?1),
+             ('br-pe-jatauba-dist-sede', 'br-pe-jatauba', 'rpa_or_district', 'Jataúba (Sede)', ?1),
+             ('br-pe-jatauba-b-centro', 'br-pe-jatauba-dist-sede', 'neighborhood', 'Centro', ?1),
+             ('br-pe-jatauba-b-boavista', 'br-pe-jatauba-dist-sede', 'neighborhood', 'Boa Vista', ?1),
+             ('br-pe-jatauba-setor-rural1', 'br-pe-jatauba-dist-sede', 'census_tract', 'Zona Rural · Setor 0001', ?1)",
+            [now],
+        )
+        .expect("insert territories");
+
+        conn.execute(
+            "INSERT INTO territory_indicators
+             (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES
+             ('br-pe-jatauba-b-centro', 'ibge_population', 12000000, 'habitantes', 2022, 'IBGE Censo 2022', ?1),
+             ('br-pe-jatauba-b-boavista', 'ibge_population', 8000000, 'habitantes', 2022, 'IBGE Censo 2022', ?1),
+             ('br-pe-jatauba-setor-rural1', 'ibge_population', 3500000, 'habitantes', 2022, 'IBGE Censo 2022', ?1),
+             ('br-pe-jatauba-b-centro', 'ideb_iniciais', 54000, 'indice', 2023, 'INEP', ?1)",
+            [now],
+        )
+        .expect("insert indicators");
+
+        let dossier = get_territory_dossier(&conn, "br-pe-jatauba-dist-sede").expect("dossier");
+        assert_eq!(dossier.children.len(), 3);
+        assert_eq!(dossier.children[0].name, "Boa Vista");
+        assert_eq!(dossier.children[1].name, "Centro");
+        assert_eq!(dossier.children[2].level, "census_tract");
+
+        let pop = dossier
+            .indicators
+            .iter()
+            .find(|i| i.metric_key == "ibge_population")
+            .expect("aggregated population");
+        assert_eq!(pop.metric_value_x10000, 23_500_000);
+        assert!(pop.source_name.contains("Agregado de 3 subdivisões"));
+        assert!(
+            !dossier
+                .indicators
+                .iter()
+                .any(|i| i.metric_key == "ideb_iniciais")
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

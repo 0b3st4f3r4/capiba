@@ -1,5 +1,7 @@
 environment           = "dev"
 enabled               = false
+node_role             = "primary"
+node_id               = "capiba-org-dev"
 region                = "br-se1"
 instance_name         = "capiba-org-dev"
 machine_type          = "BV1-1-10"
@@ -7,6 +9,8 @@ image                 = "cloud-ubuntu-24.04 LTS"
 domain                = "dev.capiba.org"
 bootstrap_etl_mode    = "offline"
 low_memory_profile    = true
+mtls_enabled          = false
+trusted_idp_pubkeys   = ""
 preprod_upstream      = ""
 canary_weight_percent = 0
 ssh_key_name          = "minha-chave-ssh-mgc"

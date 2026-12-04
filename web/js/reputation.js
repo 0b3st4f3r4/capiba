@@ -12,6 +12,7 @@ import {
 } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
+import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 
 export async function loadReputationRankings() {
   const listEl = $("#reputation-list");
@@ -167,6 +168,29 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     };
 
     const d1 = p.disclosure_level1 || null;
+    let decodedCue = null;
+    if (d1?.packed_byte !== undefined && d1?.packed_byte !== null) {
+      try {
+        decodedCue = decodeLevel1PackedByte(d1.packed_byte);
+      } catch {
+        decodedCue = null;
+      }
+    }
+
+    let wasmDiag = null;
+    if (oi && (oi.s_epi_ppm != null || oi.s_vital_ppm != null || oi.s_gov_ppm != null)) {
+      const absorbedStep = Boolean(oi.critical_vital_alert);
+      wasmDiag = await wasmDiagnoseTrajectory([
+        {
+          s_epi: oi.s_epi_ppm ?? null,
+          s_vital: absorbedStep ? null : (oi.s_vital_ppm ?? null),
+          s_gov: oi.s_gov_ppm ?? null,
+          theta_basin: null,
+          absorbed: absorbedStep,
+          reserve: 0
+        }
+      ]);
+    }
     const level1RegimeLabel = d1?.regime_label || rep.verdict_label || "Em apuração";
     const level1RegimeBadgeClass = (() => {
       const r = String(d1?.regime || rep.verdict || "").toLowerCase();
@@ -213,6 +237,10 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
 
     const hasInstitutionalResponse =
       rep.response_integrity_ppm !== null && rep.response_integrity_ppm !== undefined;
+    const decision2ACoddNotice =
+      !hasInstitutionalResponse && Number(rep.eligible_signals || 0) > 0
+        ? `<span class="badge badge-gold" title="Decisão 2-A: sem resposta oficial auditável, o teto permanece em Boundary.">Decisão 2-A (Codd A-mark): teto limitado a Boundary até resposta oficial auditável</span>`
+        : "";
     const integrityVerdictLabel = hasInstitutionalResponse
       ? rep.axis_verdicts?.response_integrity || "—"
       : "Sem resposta institucional";
@@ -312,13 +340,20 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           <h2 class="card-title" style="margin-bottom:0.15rem;">${escapeHtml(p.name)}</h2>
           <p class="card-subtitle" style="margin:0;">${escapeHtml(p.subtitle)}</p>
         </div>
-        <span class="badge ${level1RegimeBadgeClass}">${escapeHtml(level1RegimeLabel)}</span>
       </div>
 
       <section class="level1-cue-panel" aria-label="Nível 1 — Leitura Rápida (<=10 bits/s)">
         <div class="level1-cue-header">
           <strong>Nível 1 · 1 Olhar (&le;10 bits/s)</strong>
-          <span class="badge badge-muted">Decisão Síncrona</span>
+          <div class="chip-list u-m-0">
+            <span class="badge ${decodedCue ? "badge-primary" : "badge-muted"}">
+              ${
+                decodedCue
+                  ? `WASM Paridade · 8 bits/cue · ${escapeHtml(decodedCue.regime)} (${escapeHtml(decodedCue.binding_axis)})`
+                  : "Decisão Síncrona"
+              }
+            </span>
+          </div>
         </div>
         <div class="level1-cue-grid">
           <div class="level1-cue-item">
@@ -363,6 +398,8 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
               ${rep.shadow_masking_risk ? `<span class="badge badge-danger">Alerta de Zona de Sombra: outros eixos degradam acima do piso</span>` : `<span class="badge badge-primary">Sem mascaramento por zona de sombra</span>`}
               ${rep.rapid_degradation_alert ? `<span class="badge badge-danger">Alerta de Queda Rápida (Δ &le; -15 p.p.)</span>` : ""}
               ${rep.spread_pct !== null && rep.spread_pct !== undefined ? `<span class="badge badge-muted">Amplitude entre eixos: ${escapeHtml(rep.spread_pct)} p.p.</span>` : ""}
+              ${decision2ACoddNotice}
+              ${wasmDiag && wasmDiag.ok ? `<span class="badge ${wasmDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM Diagnose: ${escapeHtml(wasmDiag.binding_axis)} (${wasmDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmDiag.abi_version)}` : "JS Fallback"})</span>` : ""}
             </div>
             <div class="axis-list">
               ${renderAxisBar(`Resolução Confirmada (${rep.axis_verdicts?.resolution_confirmed || "—"})`, rep.resolution_confirmed_pct, rep.binding_axis === "resolution_confirmed")}

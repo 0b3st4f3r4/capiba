@@ -115,10 +115,20 @@ html[data-a11y-contrast="high"] .level2-drilldown,
 html[data-a11y-contrast="high"] .vault-dropzone,
 html[data-a11y-contrast="high"] .algedonic-notif-item,
 html[data-a11y-contrast="high"] .omnibox-ai-offline-notice,
+html[data-a11y-contrast="high"] .wiki-article,
+html[data-a11y-contrast="high"] .wiki-infobox,
+html[data-a11y-contrast="high"] .solar-kpi-card,
+html[data-a11y-contrast="high"] .species-card,
+html[data-a11y-contrast="high"] .hero-atmo-pill,
 html[data-a11y-contrast="high"] input,
 html[data-a11y-contrast="high"] select,
 html[data-a11y-contrast="high"] textarea {
   border: 2px solid var(--border);
+}
+
+html[data-a11y-contrast="high"] .city-hero-media,
+html[data-a11y-contrast="high"] .city-hero-credit {
+  display: none !important;
 }
 
 html[data-a11y-contrast="high"][data-theme="dark"] .btn-govbr {

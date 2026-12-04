@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-pub use rusqlite::Connection;
+pub use rusqlite::{Connection, OpenFlags};
 use rusqlite::params;
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 
 pub const SCHEMA_SQL: &str = include_str!("../../../sql/schema.sql");
 pub const IDENTITY_SCHEMA_SQL: &str = include_str!("../../../sql/identity_schema.sql");
@@ -139,6 +139,23 @@ pub fn open_connection(path: &Path) -> StoreResult<Connection> {
     Ok(conn)
 }
 
+/// Abre conexão SQLite estritamente somente-leitura (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
+/// com `query_only = ON`, `mmap_size = 0`, `busy_timeout = 5000` e `cache_size` limitado.
+pub fn open_readonly_connection(path: &Path) -> StoreResult<Connection> {
+    if path.to_str() == Some(":memory:") {
+        return Err(StoreError::BadRequest(String::from(
+            "open_readonly_connection não suporta banco ':memory:' efêmero.",
+        )));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let cache_kb = parse_clamped_env_u64("CAPIBA_SQLITE_CACHE_KB", 2048, 512, 65_536);
+    conn.execute_batch(&format!(
+        "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -{cache_kb}; PRAGMA mmap_size = 0;"
+    ))?;
+    Ok(conn)
+}
+
 pub fn open_identity_connection(path: &Path) -> StoreResult<Connection> {
     let conn = open_connection(path)?;
     #[cfg(unix)]
@@ -193,7 +210,36 @@ fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+fn deduplicate_qsa_partners_if_needed(conn: &Connection) -> StoreResult<()> {
+    let qsa_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contractor_partners_qsa')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if !qsa_exists {
+        return Ok(());
+    }
+    let idx_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_qsa_contractor_partner_unique')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if !idx_exists {
+        conn.execute(
+            "DELETE FROM contractor_partners_qsa
+             WHERE id NOT IN (
+                 SELECT MIN(id)
+                 FROM contractor_partners_qsa
+                 GROUP BY contractor_id, partner_doc_hash, reference_year
+             )",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn init_schema(conn: &Connection) -> StoreResult<()> {
+    deduplicate_qsa_partners_if_needed(conn)?;
     migrate_table_rebuilds(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(
@@ -597,6 +643,77 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_mandates_cycle ON mandates(election_year, term_status)",
         [],
     )?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
+            ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);
+        CREATE TABLE IF NOT EXISTS territory_stoch_snapshots (
+            territory_id TEXT PRIMARY KEY REFERENCES territories(id) ON DELETE CASCADE,
+            territory_name TEXT NOT NULL,
+            territory_level TEXT NOT NULL,
+            uf_code TEXT,
+            level1_packed_byte INTEGER NOT NULL DEFAULT 0,
+            reputation_verdict TEXT NOT NULL,
+            leontief_floor_ppm INTEGER,
+            official_score_ppm INTEGER,
+            s_epi_ppm INTEGER,
+            s_vital_ppm INTEGER,
+            s_gov_ppm INTEGER,
+            v_struct_ppm INTEGER,
+            v_op_ppm INTEGER,
+            critical_vital_alert INTEGER NOT NULL DEFAULT 0 CHECK (critical_vital_alert IN (0, 1)),
+            opacity_alert INTEGER NOT NULL DEFAULT 0 CHECK (opacity_alert IN (0, 1)),
+            blind_spot_warning INTEGER NOT NULL DEFAULT 0 CHECK (blind_spot_warning IN (0, 1)),
+            computed_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_level_score
+            ON territory_stoch_snapshots(territory_level, official_score_ppm DESC, territory_name ASC);
+        CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_uf_level
+            ON territory_stoch_snapshots(uf_code, territory_level);
+        CREATE INDEX IF NOT EXISTS idx_stoch_snapshots_alerts
+            ON territory_stoch_snapshots(critical_vital_alert DESC, opacity_alert DESC, territory_name ASC);
+        CREATE TABLE IF NOT EXISTS federation_peers (
+            node_id TEXT PRIMARY KEY,
+            base_url TEXT NOT NULL,
+            role TEXT NOT NULL,
+            ed25519_pubkey_hex TEXT NOT NULL,
+            mtls_fingerprint TEXT,
+            status TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS federation_outbox_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            origin_node_id TEXT NOT NULL,
+            origin_seq INTEGER NOT NULL,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            natural_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            actor_proof_json TEXT NOT NULL DEFAULT '{}',
+            urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0, 1)),
+            created_at TEXT NOT NULL,
+            node_sig_hex TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_fed_outbox_origin
+            ON federation_outbox_events(origin_node_id, origin_seq);
+        CREATE INDEX IF NOT EXISTS idx_fed_outbox_urgent
+            ON federation_outbox_events(urgent DESC, seq ASC);
+        CREATE TABLE IF NOT EXISTS federation_peer_cursors (
+            peer_node_id TEXT PRIMARY KEY,
+            last_applied_seq INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS federation_applied_events (
+            event_id TEXT PRIMARY KEY,
+            origin_node_id TEXT NOT NULL,
+            origin_seq INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fed_applied_origin
+            ON federation_applied_events(origin_node_id, origin_seq);",
+    )?;
     Ok(())
 }
 
@@ -615,7 +732,9 @@ pub fn seed_policy_domains(conn: &Connection) -> StoreResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_u64_option, open_connection};
+    use super::{
+        clamp_u64_option, init_schema, open_connection, open_readonly_connection,
+    };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -666,5 +785,106 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn open_readonly_connection_enforces_query_only_and_pragmas() {
+        let db_path = unique_temp_db_path();
+        {
+            let conn = open_connection(&db_path).expect("abre SQLite RW");
+            init_schema(&conn).expect("init_schema");
+            conn.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .expect("seed territory");
+        }
+        {
+            let ro = open_readonly_connection(&db_path).expect("abre SQLite RO");
+            let query_only: i64 = ro
+                .query_row("PRAGMA query_only;", [], |r| r.get(0))
+                .expect("PRAGMA query_only");
+            let mmap_size: i64 = ro
+                .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+                .expect("PRAGMA mmap_size");
+            let cache_size: i64 = ro
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .expect("PRAGMA cache_size");
+            let busy_timeout: i64 = ro
+                .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                .expect("PRAGMA busy_timeout");
+
+            assert_eq!(query_only, 1);
+            assert_eq!(mmap_size, 0);
+            assert!(cache_size < 0);
+            assert_eq!(busy_timeout, 5000);
+
+            let count: i64 = ro
+                .query_row("SELECT COUNT(*) FROM territories", [], |r| r.get(0))
+                .expect("read query");
+            assert_eq!(count, 1);
+
+            assert!(
+                ro.execute(
+                    "INSERT INTO territories (id, parent_id, level, name, created_at)
+                     VALUES ('x', NULL, 'country', 'X', '2026-01-01T00:00:00+00:00')",
+                    []
+                )
+                .is_err()
+            );
+        }
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn init_schema_deduplicates_legacy_qsa_before_unique_index() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("open mem");
+        conn.execute_batch(
+            "CREATE TABLE contractors (
+                id TEXT PRIMARY KEY,
+                cnpj TEXT NOT NULL UNIQUE,
+                legal_name TEXT NOT NULL,
+                trade_name TEXT,
+                entity_kind TEXT NOT NULL DEFAULT 'empresa_privada',
+                source_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE contractor_partners_qsa (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contractor_id TEXT NOT NULL REFERENCES contractors(id) ON DELETE CASCADE,
+                partner_name TEXT NOT NULL,
+                partner_doc_hash TEXT NOT NULL,
+                role_description TEXT NOT NULL DEFAULT 'Sócio-Administrador',
+                reference_year INTEGER NOT NULL,
+                source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA'
+            );
+            INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+            VALUES ('c1', '11.222.333/0001-81', 'Empresa X', 'RFB', '2026-01-01T00:00:00+00:00');
+            INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name)
+            VALUES
+                ('c1', 'MARIA', 'hash-maria', 'Sócio-Administrador', 2026, 'RFB'),
+                ('c1', 'MARIA', 'hash-maria', 'Sócio-Administrador', 2026, 'RFB');",
+        )
+        .expect("seed legacy qsa duplicates");
+
+        init_schema(&conn).expect("init_schema migrates legacy qsa cleanly");
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM contractor_partners_qsa", [], |r| r.get(0))
+            .expect("count qsa");
+        assert_eq!(count, 1);
+
+        assert!(
+            conn.execute(
+                "INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name)
+                 VALUES ('c1', 'MARIA', 'hash-maria', 'Sócio-Administrador', 2026, 'RFB')",
+                [],
+            )
+            .is_err(),
+            "duplicate insert must fail unique constraint"
+        );
     }
 }

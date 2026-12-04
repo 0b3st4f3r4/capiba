@@ -58,7 +58,15 @@ pub fn seed_verified_federal_channels(conn: &Connection) -> StoreResult<usize> {
         }
         let changed = conn.execute(
             "UPDATE authority_units
-             SET official_channels_json = ?1
+             SET official_channels_json = json_patch(
+                 ?1,
+                 CASE
+                     WHEN json_valid(official_channels_json)
+                      AND json_type(official_channels_json) = 'object'
+                     THEN official_channels_json
+                     ELSE '{}'
+                 END
+             )
              WHERE id = ?2",
             params![
                 json!({
@@ -112,5 +120,33 @@ mod tests {
             "https://gov.br.phishing.com/"
         ));
         assert!(!is_official_brazilian_domain("contato@empresa.com.br"));
+    }
+
+    #[test]
+    fn seed_verified_federal_channels_preserves_runtime_keys() {
+        let conn = capiba_store::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        capiba_store::db::init_schema(&conn).expect("schema");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, created_at)
+             VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00+00:00');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, official_channels_json, created_at)
+             VALUES ('cgu-br', 'CGU', 'audit_and_control', 'comptroller_or_ombudsman', 'federal',
+                     '{\"authority_ed25519_pubkey_hex\":\"deadbeef\",\"verified_by_org\":\"org-1\"}',
+                     '2026-01-01T00:00:00+00:00');",
+        )
+        .expect("seed");
+        let n = seed_verified_federal_channels(&conn).expect("seed channels");
+        assert_eq!(n, 1);
+        let raw: String = conn
+            .query_row(
+                "SELECT official_channels_json FROM authority_units WHERE id = 'cgu-br'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("select");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["falabr"], "https://falabr.cgu.gov.br/");
+        assert_eq!(v["authority_ed25519_pubkey_hex"], "deadbeef");
+        assert_eq!(v["verified_by_org"], "org-1");
     }
 }

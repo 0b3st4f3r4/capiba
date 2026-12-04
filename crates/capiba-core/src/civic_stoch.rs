@@ -57,7 +57,8 @@ pub fn evaluate_archive_blind_spot(
     sigma_y_ppm: i64,
     observed_level_ppm: i64,
 ) -> Result<BlindSpotAssessment, OperatorError> {
-    let chao2_total_lower_bound = chao2_two_list_lower_bound(list_a_only, list_b_only, both_lists)
+    // `chao2_two_list_lower_bound` retorna unidades NÃO observadas escaladas por `UNIT = 1_000_000`.
+    let chao2_unseen_scaled = chao2_two_list_lower_bound(list_a_only, list_b_only, both_lists)
         .map_err(|err| match err {
             MathError::InvalidDomain(msg) => OperatorError::OutOfRange(msg),
             MathError::Overflow => OperatorError::Overflow,
@@ -66,7 +67,8 @@ pub fn evaluate_archive_blind_spot(
         .saturating_add(list_b_only)
         .saturating_add(both_lists);
     let observed_i64 = i64::try_from(observed_union).map_err(|_| OperatorError::Overflow)?;
-    let unobserved_lower_bound = chao2_total_lower_bound.saturating_sub(observed_i64).max(0);
+    let unobserved_lower_bound = (chao2_unseen_scaled / UNIT).max(0);
+    let chao2_total_lower_bound = observed_i64.saturating_add(unobserved_lower_bound);
 
     let effective_n = if observed_i64 == 0 {
         0
@@ -74,10 +76,10 @@ pub fn evaluate_archive_blind_spot(
         epistemic::effective_sample(observed_i64, design_effect_ppm)?
     };
 
-    let fraction_ppm = if chao2_total_lower_bound > 0 && observed_i64 > 0 {
-        let num = i128::from(observed_i64) * i128::from(UNIT);
-        let den = i128::from(chao2_total_lower_bound);
-        i64::try_from((num / den).clamp(1, i128::from(UNIT)))
+    let total_scaled = i128::from(observed_i64) * i128::from(UNIT) + i128::from(chao2_unseen_scaled);
+    let fraction_ppm = if total_scaled > 0 && observed_i64 > 0 {
+        let num = i128::from(observed_i64) * i128::from(UNIT) * i128::from(UNIT);
+        i64::try_from((num / total_scaled).clamp(1, i128::from(UNIT)))
             .map_err(|_| OperatorError::Overflow)?
     } else {
         UNIT
@@ -484,16 +486,16 @@ pub fn step(state: &SealedState) -> Regime {
         }
     };
 
-    // Em Capiba, falha de canal de governança com folga de sobrevivência gera InwardAction;
-    // com latência expirada (tts < ttr_eff), sinaliza SurvivalAndGovernance.
-    let latency_corrupt_combo = state.tts_ms < state.ttr_eff_ms && !state.gov_channel_ok;
+    // Preserva exatamente a precedência do kernel `capiba_stoch::core::step`:
+    // `!gov_channel_ok` sempre aciona `AlgedonicHalt(GovernanceChannel)` (ou `SurvivalAndGovernance`
+    // se `tts_ms < ttr_eff_ms`).
     let params = core::Params::new(
         state.tts_ms.min(core::MAX_ABS),
         state.ttr_eff_ms.min(core::MAX_ABS),
         true,
         vital_breached,
         gov_breached,
-        latency_corrupt_combo,
+        !state.gov_channel_ok,
         core::Thresholds::new(
             state.thresholds.accept_ppm,
             state.thresholds.band_width_ppm,
@@ -761,12 +763,16 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
         _ => (None, None, None),
     };
 
-    // Caso degenerado band_width_ppm == 0: sem banda de fronteira (não aciona erro de Skeleton)
+    // Preserva estágios não-comutativos 2 (AxialCoverage) e 3 (MarginMissing) antes de tratar
+    // `band_width_ppm == 0` para nunca emitir `Interior` indevidamente.
     let core_band_width = if transcript.thresholds.band_width_ppm == 0 {
-        if let (Some(fold), Some(site)) = (fold_ppm, weakest_site)
-            && fold >= transcript.thresholds.accept_ppm
-        {
-            let _ = site;
+        if r.epi.count == 0 || r.vital.count == 0 || r.gov.count == 0 {
+            return Verdict::Unparsable(UnparsableReason::AxialCoverage);
+        }
+        let Some(fold) = fold_ppm else {
+            return Verdict::Unparsable(UnparsableReason::MarginMissing);
+        };
+        if fold >= transcript.thresholds.accept_ppm {
             return Verdict::Interior { fold_ppm: fold };
         }
         1
@@ -1047,6 +1053,46 @@ mod tests {
             }
         );
 
+        // Canal de governança corrompido com folga de latência -> AlgedonicHalt(GovernanceCorruption)
+        let gov_corrupt = SealedState::seal(
+            ControlTape::Attested,
+            Bounds {
+                lower_ppm: 600_000,
+                upper_ppm: 900_000,
+                capacity_ppm: 300_000,
+            },
+            sealed_ok,
+            th,
+            500,
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            step(&gov_corrupt),
+            Regime::AlgedonicHalt(HaltCause::GovernanceCorruption)
+        );
+
+        // Canal de governança corrompido + latência expirada -> SurvivalAndGovernance
+        let gov_and_lat = SealedState::seal(
+            ControlTape::Attested,
+            Bounds {
+                lower_ppm: 600_000,
+                upper_ppm: 900_000,
+                capacity_ppm: 300_000,
+            },
+            sealed_ok,
+            th,
+            50,
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            step(&gov_and_lat),
+            Regime::AlgedonicHalt(HaltCause::SurvivalAndGovernance)
+        );
+
         // Q3c: U <= C -> NoAction
         let no_act = SealedState::seal(
             ControlTape::Attested,
@@ -1109,6 +1155,30 @@ mod tests {
         assert_eq!(
             accept(&bad_cite),
             Verdict::Unparsable(UnparsableReason::UnverifiedCitation)
+        );
+
+        // Estágio 2 com band_width == 0 nunca pode bypassar AxialCoverage
+        let th_zero_band = Thresholds {
+            accept_ppm: 400_000,
+            band_width_ppm: 0,
+        };
+        let missing_axis_readings = AxialReadings::new(
+            AxisReading::new(0, Score::Present(800_000), GuardSite::T1Framing),
+            readings_interior.vital,
+            readings_interior.gov,
+        );
+        let bypass_tx = SealedTranscript::seal(
+            ControlTape::Attested,
+            budget_ok,
+            missing_axis_readings,
+            th_zero_band,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            accept(&bypass_tx),
+            Verdict::Unparsable(UnparsableReason::AxialCoverage)
         );
 
         // Estágio 3: ausência não é zero -> MarginMissing
@@ -1215,10 +1285,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bs.observed_union, 30);
-        assert!(bs.chao2_total_lower_bound >= 30);
-        assert!(bs.unobserved_lower_bound > 0);
-        assert!(bs.meng_abs_bias_ppm > 0);
-        assert!(bs.debiased_level_ppm < 800_000);
+        // f1 = 25, m = 5 -> Chao2 unseen = 25^2 / 20 = 31.25 -> floor = 31; total = 30 + 31 = 61
+        assert_eq!(bs.unobserved_lower_bound, 31);
+        assert_eq!(bs.chao2_total_lower_bound, 61);
+        assert!(bs.meng_abs_bias_ppm > 0 && bs.meng_abs_bias_ppm < 200_000);
+        assert!(bs.debiased_level_ppm < 800_000 && bs.debiased_level_ppm > 600_000);
 
         let mut caps = SpentCapabilities::new();
         assert!(caps.consume([7u8; 32]));

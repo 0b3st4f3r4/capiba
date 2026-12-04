@@ -268,7 +268,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         tce_prof["reputation"]["response_integrity_ppm"]
     );
 
-    // 5. National structural load for Salvador/BA (non-pilot municipality) + Meng/Chao2 blind spot
+    // 5. National structural load for Salvador/BA (Codd P0-4 / P0-7) + Meng/Chao2 blind spot (P0-1 / P0-2)
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         conn.execute_batch(
@@ -277,6 +277,40 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                 ('br-ba-salvador', 'taxa_mortalidade_infantil', 280000, 'obitos/1000', 2024, 'SIM', '2026-12-04T00:00:00Z');",
         )
         .expect("seed ssa indicators");
+    }
+
+    // Sem Eixo B ingerido e sem LOA -> Codd rigoroso: unknown / null (nunca v_struct=100% nem v_op=0)
+    let (st, ssa_prof_before) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/territory/br-ba-salvador",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ssa prof before failed: {ssa_prof_before}");
+    assert_eq!(ssa_prof_before["structural_load"]["level"], "unknown");
+    assert!(ssa_prof_before["structural_load"]["v_struct_ppm"].is_null());
+    assert!(ssa_prof_before["structural_load"]["v_op_ppm"].is_null());
+
+    // Após carimbo oficial de Eixo B (`ingested`), 0 equipamentos gera v_struct, mas v_op (sem LOA) continua null
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("db");
+        upsert_data_provenance(
+            &conn,
+            "br-ba-salvador",
+            "B",
+            "cnes_datasus",
+            "CNES DataSUS",
+            "ingested",
+            Some(2025),
+            0,
+            None,
+            None,
+            "Eixo B auditado",
+            "2026-12-04T00:00:00Z",
+        )
+        .expect("ssa axis B provenance");
     }
 
     let (st, ssa_prof) = send(
@@ -290,6 +324,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     assert_eq!(st, StatusCode::OK, "ssa prof failed: {ssa_prof}");
     assert_ne!(ssa_prof["structural_load"]["level"], "unknown");
     assert!(ssa_prof["structural_load"]["v_struct_ppm"].is_i64());
+    assert!(ssa_prof["structural_load"]["v_op_ppm"].is_null());
     assert!(ssa_prof["structural_load"]["framing"].is_string());
 
     // Salvador has high infant mortality (critical_vital_alert) and 0 signals -> Meng/Chao2 blind-spot warning!
@@ -307,12 +342,127 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         ssa_dossier["epistemic_blind_spot"]["reason_code"],
         "high_vulnerability_zero_signals_blind_spot"
     );
+    let chao2_lb = ssa_dossier["epistemic_blind_spot"]["chao2_total_lower_bound"]
+        .as_i64()
+        .unwrap();
     assert!(
-        ssa_dossier["epistemic_blind_spot"]["chao2_total_lower_bound"]
-            .as_i64()
-            .unwrap()
-            >= 2
+        (2..1_000).contains(&chao2_lb),
+        "Chao2 lower bound must be in real unit scale (not 1_000_000x), got {chao2_lb}"
     );
+    let meng_abs = ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"]
+        .as_i64()
+        .unwrap();
+    assert!(meng_abs > 0);
+    let debiased = ssa_dossier["epistemic_blind_spot"]["debiased_level_ppm"]
+        .as_i64()
+        .unwrap();
+    let observed = ssa_prof["official_outcome_index"]["final_score_ppm"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        debiased <= observed,
+        "Meng debiasing must subtract bias ({debiased} <= {observed})"
+    );
+
+    // 6. Decisão Normativa 2-A: co-alvo com >= 3 sinais confirmados (>= 75% nos 2 eixos) e 0 respostas próprias -> limitado a "boundary"
+    let co_target_id: String = {
+        let mut conn = capiba_store::db::open_connection(&db_path).expect("db");
+        let mut chosen_co_target: Option<String> = None;
+        for i in 1..=3 {
+            let s = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("br-pe-recife-ibura"),
+                    summary: format!("Falta crônica de medicamento básico na unidade ({i})."),
+                    severity: 3,
+                    reporter_pseudonym_hash: format!("codd-2a-rep-{i}"),
+                    policy_domain_code: Some(String::from("saude")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    facility_id: Some(String::from("fac-ubs-ibura")),
+                    external_protocol_channel: None,
+                    external_protocol_code: None,
+                    location_verification_status: String::from("not_provided"),
+                },
+                None,
+            )
+            .expect("submit saude");
+            if chosen_co_target.is_none() {
+                chosen_co_target = s
+                    .resolved_targets
+                    .iter()
+                    .find(|t| t.authority_unit_id != s.primary_authority_unit_id)
+                    .map(|t| t.authority_unit_id.clone());
+            }
+            corroborate_signal(
+                &mut conn,
+                &s.signal_id,
+                "community_org",
+                &format!("codd-2a-org-{i}"),
+                Some("org-rpa6-ibura-em-rede"),
+                None,
+                None,
+            )
+            .expect("corr saude");
+            record_authority_response(
+                &mut conn,
+                &s.signal_id,
+                &s.primary_authority_unit_id,
+                "Abastecimento regularizado na unidade.",
+                None,
+                true,
+            )
+            .expect("resp saude");
+            capiba_store::algedonia_repo::confirm_community_resolution(
+                &mut conn,
+                &s.signal_id,
+                "org-rpa6-ibura-em-rede",
+                "Comunidade confirmou entrega na unidade.",
+                None,
+            )
+            .expect("confirm saude");
+        }
+        // Materializa snapshot de Salvador para validar ranking sem truncamento
+        capiba_store::reputation_repo::refresh_territory_stoch_snapshot(&conn, "br-ba-salvador")
+            .expect("refresh salvador snapshot");
+        chosen_co_target.expect("at least one co-target on saude signal")
+    };
+    let (st, co_prof) = send(
+        &app,
+        Method::GET,
+        &format!("/api/reputation/authority/{co_target_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "co-target prof failed: {co_prof}");
+    assert_eq!(co_prof["reputation"]["responses_total"], 0);
+    assert!(co_prof["reputation"]["response_integrity_ppm"].is_null());
+    assert!(
+        co_prof["reputation"]["leontief_floor_ppm"].as_i64().unwrap() >= 750_000,
+        "expected >= 75% on present axes, got: {}",
+        co_prof["reputation"]
+    );
+    assert_eq!(co_prof["reputation"]["verdict"], "boundary");
+
+    // 7. Snapshot materializado em ranking territorial + packed_byte Level-1 válido
+    let (st, ssa_rank) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/rankings?entity_type=territory&q=Salvador",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = ssa_rank.as_array().expect("rankings array");
+    let ssa_item = arr
+        .iter()
+        .find(|item| item["entity_id"] == "br-ba-salvador")
+        .expect("Salvador present in materialized ranking");
+    let packed = u8::try_from(ssa_item["disclosure_level1_packed_byte"].as_u64().unwrap()).unwrap();
+    let cue = capiba_stoch::disclosure::Level1Cue::unpack(packed).expect("valid Level1Cue byte");
+    assert_eq!(cue.binding_axis, capiba_stoch::disclosure::BindingAxisTag::Vital);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

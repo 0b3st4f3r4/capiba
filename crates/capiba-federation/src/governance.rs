@@ -3,16 +3,18 @@
 //! allostatic load (`W_allostatic_t`) feeding online `Params.vital_floor_breached`, and
 //! contestatory peaceful lineage branching (`ForkLocalLineage`).
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 
 use crate::custody::CustodyLedger;
 use crate::error::FederationError;
 
+const DOMAIN_LEASE_ISSUE: &[u8] = b"stoch-host/lease-issue/v1";
 const DOMAIN_LEASE_RENEW: &[u8] = b"stoch-host/lease-renew/v1";
 const DOMAIN_CONTESTATION: &[u8] = b"stoch-host/contestation/v1";
 
 /// Constitutional time-bounded emergency authorization lease (`sunset` strictly finite).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct EmergencyLease {
     /// Unique lease identifier.
     pub lease_id: [u8; 32],
@@ -106,6 +108,239 @@ impl EmergencyLease {
         self.sunset_epoch = new_sunset_epoch;
         Ok(())
     }
+
+    /// Validates constitutional separation-of-powers, epoch ordering, renewal bounds, and
+    /// Ed25519 public key syntax without checking clock expiration.
+    pub fn validate_invariants(&self) -> Result<(), FederationError> {
+        if self.sunset_epoch <= self.issued_epoch {
+            return Err(FederationError::LeaseViolation(
+                "sunset_epoch must exceed issued_epoch",
+            ));
+        }
+        if self.custodian_pk == self.external_forum_pk {
+            return Err(FederationError::LeaseViolation(
+                "emergency lease cannot self-countersign with identical custodian key",
+            ));
+        }
+        if self.renewals_used > self.max_renewals {
+            return Err(FederationError::LeaseViolation(
+                "renewals_used exceeds max_renewals",
+            ));
+        }
+        let _ = VerifyingKey::from_bytes(&self.custodian_pk).map_err(|_| {
+            FederationError::LeaseViolation("invalid custodian Ed25519 verifying key")
+        })?;
+        let _ = VerifyingKey::from_bytes(&self.external_forum_pk).map_err(|_| {
+            FederationError::LeaseViolation("invalid external forum Ed25519 verifying key")
+        })?;
+        Ok(())
+    }
+
+    /// Validates invariants and ensures the lease is active at `now_epoch`
+    /// (`issued_epoch <= now_epoch < sunset_epoch`).
+    pub fn ensure_active(&self, now_epoch: u64) -> Result<(), FederationError> {
+        self.validate_invariants()?;
+        if !self.is_active(now_epoch) {
+            return Err(FederationError::LeaseViolation(
+                "emergency lease expired or not yet active",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonical issuance message co-signed by both `custodian_pk` and `external_forum_pk`.
+    #[must_use]
+    pub fn issuance_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(DOMAIN_LEASE_ISSUE.len() + 32 + 8 + 8 + 1 + 32 + 32);
+        msg.extend_from_slice(DOMAIN_LEASE_ISSUE);
+        msg.extend_from_slice(&self.lease_id);
+        msg.extend_from_slice(&self.issued_epoch.to_le_bytes());
+        msg.extend_from_slice(&self.sunset_epoch.to_le_bytes());
+        msg.push(self.max_renewals);
+        msg.extend_from_slice(&self.custodian_pk);
+        msg.extend_from_slice(&self.external_forum_pk);
+        msg
+    }
+
+    /// Strictly verifies lease invariants and dual Ed25519 issuance signatures from both
+    /// `custodian_pk` and `external_forum_pk`.
+    pub fn verify_issuance_signatures(
+        &self,
+        custodian_sig: &[u8; 64],
+        external_forum_sig: &[u8; 64],
+    ) -> Result<(), FederationError> {
+        self.validate_invariants()?;
+        let custodian_vk = VerifyingKey::from_bytes(&self.custodian_pk).map_err(|_| {
+            FederationError::LeaseViolation("invalid custodian Ed25519 verifying key")
+        })?;
+        let forum_vk = VerifyingKey::from_bytes(&self.external_forum_pk).map_err(|_| {
+            FederationError::LeaseViolation("invalid external forum Ed25519 verifying key")
+        })?;
+        let msg = self.issuance_message();
+        custodian_vk
+            .verify_strict(&msg, &Signature::from_bytes(custodian_sig))
+            .map_err(|_| FederationError::LeaseViolation("invalid custodian lease signature"))?;
+        forum_vk
+            .verify_strict(&msg, &Signature::from_bytes(external_forum_sig))
+            .map_err(|_| {
+                FederationError::LeaseViolation("invalid external forum lease signature")
+            })?;
+        Ok(())
+    }
+
+    /// Serializes this [`EmergencyLease`] to JSON after validating constitutional invariants.
+    pub fn to_json(&self) -> Result<String, FederationError> {
+        self.validate_invariants()?;
+        serde_json::to_string(self).map_err(|e| FederationError::Serialization(e.to_string()))
+    }
+
+    /// Deserializes an [`EmergencyLease`] from JSON and validates invariants (and optional active epoch).
+    pub fn from_json_validated(
+        raw: &str,
+        now_epoch: Option<u64>,
+    ) -> Result<Self, FederationError> {
+        let lease: Self = serde_json::from_str(raw)
+            .map_err(|e| FederationError::Serialization(e.to_string()))?;
+        lease.validate_invariants()?;
+        if let Some(now) = now_epoch {
+            lease.ensure_active(now)?;
+        }
+        Ok(lease)
+    }
+
+    /// Validates invariants and persists this lease to `ledger::EMERGENCY_LEASES` with HMAC-SHA256.
+    pub fn save_to_custody(&self, ledger: &CustodyLedger) -> Result<(), FederationError> {
+        self.validate_invariants()?;
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| FederationError::Serialization(e.to_string()))?;
+        ledger.put_emergency_lease_bytes(&self.lease_id, &bytes)?;
+        Ok(())
+    }
+
+    /// Loads, HMAC-verifies, and validates an [`EmergencyLease`] from `ledger::EMERGENCY_LEASES`.
+    pub fn load_from_custody(
+        ledger: &CustodyLedger,
+        lease_id: &[u8; 32],
+    ) -> Result<Option<Self>, FederationError> {
+        match ledger.get_emergency_lease_bytes(lease_id)? {
+            Some(bytes) => {
+                let lease: Self = serde_json::from_slice(&bytes)
+                    .map_err(|e| FederationError::Serialization(e.to_string()))?;
+                lease.validate_invariants()?;
+                Ok(Some(lease))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists and validates all persisted [`EmergencyLease`] records in `ledger::EMERGENCY_LEASES`.
+    pub fn list_from_custody(ledger: &CustodyLedger) -> Result<Vec<Self>, FederationError> {
+        let raw_entries = ledger.list_emergency_lease_bytes()?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for bytes in raw_entries {
+            let lease: Self = serde_json::from_slice(&bytes)
+                .map_err(|e| FederationError::Serialization(e.to_string()))?;
+            lease.validate_invariants()?;
+            out.push(lease);
+        }
+        Ok(out)
+    }
+
+    /// Atomically renews this lease with an external accountability-forum signature and persists
+    /// the updated lease to `ledger`.
+    pub fn renew_and_persist(
+        &mut self,
+        new_sunset_epoch: u64,
+        external_counter_sig: &[u8; 64],
+        ledger: &CustodyLedger,
+    ) -> Result<(), FederationError> {
+        self.renew(new_sunset_epoch, external_counter_sig)?;
+        self.save_to_custody(ledger)
+    }
+}
+
+/// Verifiable dual-signed [`EmergencyLease`] envelope bound by strict Ed25519 signatures from
+/// both the custodian and an independent external accountability forum.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignedEmergencyLease {
+    /// Underlying time-bounded emergency lease.
+    pub lease: EmergencyLease,
+    /// Hex-encoded 64-byte strict Ed25519 signature by `lease.custodian_pk`.
+    pub custodian_signature_hex: String,
+    /// Hex-encoded 64-byte strict Ed25519 signature by `lease.external_forum_pk`.
+    pub external_forum_signature_hex: String,
+}
+
+impl SignedEmergencyLease {
+    /// Signs an [`EmergencyLease`] with both `custodian_sk` and `external_forum_sk`, rejecting
+    /// mismatched or identical keys.
+    pub fn sign(
+        lease: EmergencyLease,
+        custodian_sk: &SigningKey,
+        external_forum_sk: &SigningKey,
+    ) -> Result<Self, FederationError> {
+        lease.validate_invariants()?;
+        if custodian_sk.verifying_key().to_bytes() != lease.custodian_pk {
+            return Err(FederationError::LeaseViolation(
+                "custodian signing key does not match lease.custodian_pk",
+            ));
+        }
+        if external_forum_sk.verifying_key().to_bytes() != lease.external_forum_pk {
+            return Err(FederationError::LeaseViolation(
+                "external forum signing key does not match lease.external_forum_pk",
+            ));
+        }
+        let msg = lease.issuance_message();
+        let custodian_sig = custodian_sk.sign(&msg);
+        let forum_sig = external_forum_sk.sign(&msg);
+        Ok(Self {
+            lease,
+            custodian_signature_hex: hex::encode(custodian_sig.to_bytes()),
+            external_forum_signature_hex: hex::encode(forum_sig.to_bytes()),
+        })
+    }
+
+    /// Strictly verifies invariants, both Ed25519 signatures, and optional active epoch check.
+    pub fn verify(&self, now_epoch: Option<u64>) -> Result<(), FederationError> {
+        let cust_vec = hex::decode(self.custodian_signature_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("custodian_signature_hex: {e}"))
+        })?;
+        let cust_arr: [u8; 64] = cust_vec
+            .try_into()
+            .map_err(|_| FederationError::MalformedSignature)?;
+
+        let forum_vec = hex::decode(self.external_forum_signature_hex.trim()).map_err(|e| {
+            FederationError::InvalidEncoding(format!("external_forum_signature_hex: {e}"))
+        })?;
+        let forum_arr: [u8; 64] = forum_vec
+            .try_into()
+            .map_err(|_| FederationError::MalformedSignature)?;
+
+        self.lease
+            .verify_issuance_signatures(&cust_arr, &forum_arr)?;
+        if let Some(now) = now_epoch {
+            self.lease.ensure_active(now)?;
+        }
+        Ok(())
+    }
+
+    /// Serializes this signed lease envelope to JSON after verification.
+    pub fn to_json(&self) -> Result<String, FederationError> {
+        self.verify(None)?;
+        serde_json::to_string(self).map_err(|e| FederationError::Serialization(e.to_string()))
+    }
+
+    /// Deserializes a [`SignedEmergencyLease`] from JSON and strictly verifies its signatures
+    /// and invariants (plus active window if `now_epoch` is provided).
+    pub fn from_json_verified(
+        raw: &str,
+        now_epoch: Option<u64>,
+    ) -> Result<Self, FederationError> {
+        let env: Self = serde_json::from_str(raw)
+            .map_err(|e| FederationError::Serialization(e.to_string()))?;
+        env.verify(now_epoch)?;
+        Ok(env)
+    }
 }
 
 /// Signed frontline contestation record requiring zero status discounting (`delta_status_zero`).
@@ -159,10 +394,25 @@ impl ContestationRecord {
 /// Monotonically accumulates emergency strain `psi_t >= 0` (`W_{t+1} = W_t + psi_t`) so online
 /// `Params.vital_floor_breached` fires before human operators cross exhaustion even while
 /// physical equipment reserves look intact.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct AllostaticCareLedger {
     r0_care: u64,
     w_allostatic: u64,
+}
+
+/// Evaluation snapshot of caregiver allostatic load and vital-floor status.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CareEvaluation {
+    /// Baseline caregiver capacity `R_0^care`.
+    pub r0_care: u64,
+    /// Cumulative recorded wear `W_allostatic,t`.
+    pub w_allostatic: u64,
+    /// Remaining caregiver vital endurance `S_vital,t^care`.
+    pub s_vital_care: u64,
+    /// Threshold below which `Params.vital_floor_breached` triggers.
+    pub floor_threshold: u64,
+    /// Whether `s_vital_care < floor_threshold`.
+    pub vital_floor_breached: bool,
 }
 
 impl AllostaticCareLedger {
@@ -178,6 +428,12 @@ impl AllostaticCareLedger {
     /// Accumulates non-negative step strain `psi_t` monotonically (`W_{t+1} = W_t + psi_t`).
     pub fn record_shift_wear(&mut self, psi_t: u64) {
         self.w_allostatic = self.w_allostatic.saturating_add(psi_t);
+    }
+
+    /// Baseline caregiver capacity `R_0^care`.
+    #[must_use]
+    pub const fn r0_care(&self) -> u64 {
+        self.r0_care
     }
 
     /// Cumulative recorded wear `W_allostatic,t`.
@@ -197,6 +453,75 @@ impl AllostaticCareLedger {
     #[must_use]
     pub const fn vital_floor_breached(&self, floor_threshold: u64) -> bool {
         self.s_vital_care() < floor_threshold
+    }
+
+    /// Computes a [`CareEvaluation`] snapshot against `floor_threshold`.
+    #[must_use]
+    pub const fn evaluate(&self, floor_threshold: u64) -> CareEvaluation {
+        let s_vital_care = self.s_vital_care();
+        CareEvaluation {
+            r0_care: self.r0_care,
+            w_allostatic: self.w_allostatic,
+            s_vital_care,
+            floor_threshold,
+            vital_floor_breached: s_vital_care < floor_threshold,
+        }
+    }
+
+    /// Persists this care ledger into `ledger::CARE_LEDGER_STATE` under `ledger_key` with HMAC-SHA256.
+    pub fn save_to_custody(
+        &self,
+        ledger: &CustodyLedger,
+        ledger_key: &str,
+    ) -> Result<(), FederationError> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| FederationError::Serialization(e.to_string()))?;
+        ledger.put_care_ledger_bytes(ledger_key, &bytes)?;
+        Ok(())
+    }
+
+    /// Loads and HMAC-verifies an [`AllostaticCareLedger`] from `ledger::CARE_LEDGER_STATE`.
+    pub fn load_from_custody(
+        ledger: &CustodyLedger,
+        ledger_key: &str,
+    ) -> Result<Option<Self>, FederationError> {
+        match ledger.get_care_ledger_bytes(ledger_key)? {
+            Some(bytes) => {
+                let state: Self = serde_json::from_slice(&bytes)
+                    .map_err(|e| FederationError::Serialization(e.to_string()))?;
+                Ok(Some(state))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Loads an existing [`AllostaticCareLedger`] for `ledger_key` or initializes and persists
+    /// a new one with `default_r0_care`.
+    pub fn load_or_init_from_custody(
+        ledger: &CustodyLedger,
+        ledger_key: &str,
+        default_r0_care: u64,
+    ) -> Result<Self, FederationError> {
+        if let Some(existing) = Self::load_from_custody(ledger, ledger_key)? {
+            return Ok(existing);
+        }
+        let created = Self::new(default_r0_care);
+        created.save_to_custody(ledger, ledger_key)?;
+        Ok(created)
+    }
+
+    /// Accumulates `psi_t`, persists the updated ledger to `custody_ledger`, and returns the
+    /// resulting [`CareEvaluation`].
+    pub fn record_shift_wear_and_persist(
+        &mut self,
+        ledger: &CustodyLedger,
+        ledger_key: &str,
+        psi_t: u64,
+        floor_threshold: u64,
+    ) -> Result<CareEvaluation, FederationError> {
+        self.record_shift_wear(psi_t);
+        self.save_to_custody(ledger, ledger_key)?;
+        Ok(self.evaluate(floor_threshold))
     }
 }
 

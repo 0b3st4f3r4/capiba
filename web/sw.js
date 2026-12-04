@@ -1,5 +1,7 @@
-const CACHE_NAME = "capiba-shell-v51";
+const CACHE_NAME = "capiba-shell-v61";
 const API_READ_CACHE = "capiba-api-readonly-v1";
+const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
+const MAX_HERO_CACHE_ENTRIES = 40;
 
 const APP_SHELL_ASSETS = [
   "./",
@@ -22,11 +24,16 @@ const APP_SHELL_ASSETS = [
   "./js/accessibility.js",
   "./js/auth.js",
   "./js/territory.js",
+  "./js/city-hero-bank.js",
+  "./js/solar-ephemeris.js",
+  "./js/city-wiki.js",
+  "./assets/hero/manifest.json",
   "./js/signals.js",
   "./js/reputation.js",
   "./js/capital.js",
   "./js/curation.js",
   "./js/vault.js",
+  "./js/federation.js",
   "./js/wasm-verifier.js",
   "./js/map-br.js",
   "./js/notifications.js",
@@ -36,6 +43,13 @@ const APP_SHELL_ASSETS = [
   "./icon.svg",
   "./logo.webp"
 ];
+
+function isHeroImagePath(pathname) {
+  return (
+    (pathname.startsWith("/api/territories/") && pathname.endsWith("/hero-image")) ||
+    pathname.startsWith("/assets/hero/cities/")
+  );
+}
 
 function isDtnCatalogReadPath(pathname) {
   return (
@@ -90,7 +104,9 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME && key !== API_READ_CACHE)
+          .filter(
+            (key) => key !== CACHE_NAME && key !== API_READ_CACHE && key !== HERO_IMAGE_CACHE
+          )
           .map((key) => caches.delete(key))
       )
     ).then(() => self.clients.claim())
@@ -130,8 +146,11 @@ async function staleWhileRevalidateShell(request, { isNavigate = false } = {}) {
 
 async function networkFirstApiCatalog(request) {
   const cache = await caches.open(API_READ_CACHE);
+  const pathname = new URL(request.url).pathname;
+  const timeoutMs =
+    pathname.endsWith("/wiki") || pathname.endsWith("/geojson") ? 15000 : 6000;
   try {
-    const response = await fetchWithTimeout(request, 6000);
+    const response = await fetchWithTimeout(request, timeoutMs);
     const ct = response.headers.get("content-type") || "";
     if (response && response.ok && ct.includes("application/json")) {
       cache.put(request, response.clone()).catch(() => {});
@@ -143,6 +162,29 @@ async function networkFirstApiCatalog(request) {
       return cached;
     }
     return jsonOfflineResponse();
+  }
+}
+
+async function cacheFirstHeroImage(request) {
+  const cache = await caches.open(HERO_IMAGE_CACHE);
+  const cached = await cache.match(request);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const response = await fetchWithTimeout(request, 8500);
+    const ct = response.headers.get("content-type") || "";
+    if (response && response.ok && ct.startsWith("image/")) {
+      await cache.put(request, response.clone());
+      const keys = await cache.keys();
+      if (keys.length > MAX_HERO_CACHE_ENTRIES) {
+        const overflow = keys.length - MAX_HERO_CACHE_ENTRIES;
+        await Promise.all(keys.slice(0, overflow).map((k) => cache.delete(k)));
+      }
+    }
+    return response;
+  } catch {
+    return new Response("", { status: 404 });
   }
 }
 
@@ -158,6 +200,10 @@ self.addEventListener("fetch", (event) => {
     if (request.method !== "GET") {
       return;
     }
+    if (isHeroImagePath(url.pathname)) {
+      event.respondWith(cacheFirstHeroImage(request));
+      return;
+    }
     if (isDtnCatalogReadPath(url.pathname)) {
       event.respondWith(networkFirstApiCatalog(request));
       return;
@@ -169,6 +215,11 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (request.method !== "GET") {
+    return;
+  }
+
+  if (isHeroImagePath(url.pathname)) {
+    event.respondWith(cacheFirstHeroImage(request));
     return;
   }
 

@@ -11,20 +11,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use capiba_core::sha256::sha256_hex;
-use capiba_federation::custody::CustodyLedger;
+use capiba_federation::custody::{CustodyError, CustodyLedger, GUARDIAN_EPOCH_KEYS};
 use capiba_federation::emergency::LocalEmergencyController;
 use capiba_federation::frost::{
-    CeremonyKey, SignedFraudProof, SigningOutcome, SingleUseNonceStore,
+    CeremonyKey, GuardianEpochState, SignedFraudProof, SigningOutcome, SingleUseNonceStore,
     aggregate_with_independent_verification, run_dkg_3_rounds, verify_group_signature,
 };
 use capiba_federation::governance::{
     AllostaticCareLedger, ContestationRecord, EmergencyLease, ForkLocalLineage,
+    SignedEmergencyLease,
 };
 use capiba_federation::hyparview::HyParViewOverlay;
 use capiba_federation::metrics::LockFreeMetrics;
 use capiba_federation::protocol::{
-    FederatedCheckpointEnvelope, ForkManifest, FrostCeremonyRequest, GuardianNodeInfo,
-    PeerAnnouncement, run_local_quorum_ceremony, verify_federated_checkpoint,
+    FederatedCheckpointEnvelope, ForkManifest, FrostCeremonyRequest, FrostRound1Request,
+    FrostRound2Request, GuardianNodeInfo, PeerAnnouncement, SuperCheckpointEnvelope,
+    aggregate_and_verify_super_checkpoint, build_frost_signing_package, guardian_frost_round1,
+    guardian_frost_round2, run_distributed_dkg_epoch, run_local_quorum_ceremony,
+    verify_federated_checkpoint, verify_super_checkpoint,
 };
 use capiba_federation::solar::{
     SolarReading, SolarState, SolarWatchdogConfig, SolarWatchdogEngine,
@@ -39,10 +43,13 @@ use capiba_stoch::disclosure::{
 };
 use capiba_stoch::math::{CoddValue, UNIT};
 use ed25519_dalek::{Signer, SigningKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use frost_ed25519::round2::SignatureShare;
 use frost_ed25519::{Identifier, SigningPackage};
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
+use redb::{Database, Durability, ReadableTable};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -689,4 +696,443 @@ fn protocol_peer_announcement_hyparview_2pc_and_fork_manifest() {
         tampered_manifest.verify(),
         Err(FederationError::LeaseViolation(_))
     ));
+}
+
+fn make_guardian_committee(count: u16) -> (Vec<GuardianNodeInfo>, Vec<[u8; 32]>) {
+    let mut guardians = Vec::with_capacity(usize::from(count));
+    let mut pqc_seeds = Vec::with_capacity(usize::from(count));
+    for idx in 1..=count {
+        let idx_u8 = u8::try_from(idx).expect("small guardian index");
+        let ed_sk = SigningKey::from_bytes(&[0x20_u8.wrapping_add(idx_u8); 32]);
+        let pqc_seed = [0x60_u8.wrapping_add(idx_u8); 32];
+        let (pqc_pk, _) = ml_dsa_65::KG::keygen_from_seed(&pqc_seed);
+        guardians.push(GuardianNodeInfo {
+            node_id: format!("guardian-{idx}"),
+            frost_identifier: idx,
+            endpoint_url: format!("https://guardian-{idx}.capiba.local:8443"),
+            ed25519_public_key_hex: hex::encode(ed_sk.verifying_key().to_bytes()),
+            ml_dsa_65_public_key_hex: Some(hex::encode(pqc_pk.into_bytes())),
+            region_uf: Some(String::from("PE")),
+            active: true,
+        });
+        pqc_seeds.push(pqc_seed);
+    }
+    (guardians, pqc_seeds)
+}
+
+#[test]
+fn persistent_dkg_epoch_keys_sealed_and_tamper_detected() {
+    let tmp = TempDb::new("dkg_epoch_keys");
+    let mac_key = [0x4D_u8; 32];
+    let (guardians, _) = make_guardian_committee(5);
+    let seed = [0x77_u8; 32];
+
+    let dkg_res = run_distributed_dkg_epoch(7, 3, &guardians, None, None, Some(seed))
+        .expect("3-of-5 distributed DKG");
+    assert_eq!(dkg_res.per_guardian_states.len(), 5);
+
+    let expected_state = dkg_res.per_guardian_states[&2].clone();
+    {
+        let ledger = CustodyLedger::open_with_key(&tmp.path, mac_key).expect("open");
+        dkg_res
+            .persist_guardian_epoch(&ledger, 2)
+            .expect("persist epoch 7 for guardian 2");
+        assert_eq!(ledger.list_guardian_epochs().expect("epochs"), vec![7]);
+        let _ = ledger.verify_full_chain().expect("chain ok");
+    }
+
+    // Confirm stored blob in GUARDIAN_EPOCH_KEYS is encrypted (no plaintext key_package_hex).
+    {
+        let raw_db = Database::open(&tmp.path).expect("raw redb");
+        let rtx = raw_db.begin_read().expect("rtx");
+        let tbl = rtx.open_table(GUARDIAN_EPOCH_KEYS).expect("tbl");
+        let raw_blob = tbl.get(7).expect("get").expect("present").value().to_vec();
+        assert!(
+            !raw_blob
+                .windows(expected_state.key_package_hex.len())
+                .any(|w| w == expected_state.key_package_hex.as_bytes()),
+            "key_package_hex must be encrypted on disk"
+        );
+    }
+
+    // Reopen and verify GuardianEpochState roundtrips cleanly.
+    {
+        let reopened = CustodyLedger::open_with_key(&tmp.path, mac_key).expect("reopen");
+        let loaded = GuardianEpochState::load_from_custody(&reopened, 7)
+            .expect("unseal")
+            .expect("epoch 7 present");
+        assert_eq!(loaded, expected_state);
+        assert!(
+            GuardianEpochState::load_from_custody(&reopened, 8)
+                .expect("missing epoch")
+                .is_none()
+        );
+        let _ = loaded.decode_key_package().expect("decode key package");
+        let _ = loaded
+            .decode_public_key_package()
+            .expect("decode pub key package");
+    }
+
+    // Wrong MAC key cannot open or unseal.
+    assert!(matches!(
+        CustodyLedger::open_with_key(&tmp.path, [0x99_u8; 32]),
+        Err(CustodyError::IntegrityCorruption(_))
+    ));
+
+    // Bitflip in ciphertext is caught by HMAC tag on load and verify_full_chain.
+    {
+        let raw_db = Database::open(&tmp.path).expect("raw redb");
+        let mut wtx = raw_db.begin_write().expect("wtx");
+        wtx.set_durability(Durability::Immediate);
+        {
+            let mut tbl = wtx.open_table(GUARDIAN_EPOCH_KEYS).expect("tbl");
+            let mut raw = tbl.get(7).expect("get").expect("exists").value().to_vec();
+            let last_idx = raw.len() - 1;
+            raw[last_idx] ^= 0x01;
+            tbl.insert(7, raw.as_slice()).expect("corrupt");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let corrupted = CustodyLedger::open_with_key(&tmp.path, mac_key).expect("reopen");
+    assert!(matches!(
+        GuardianEpochState::load_from_custody(&corrupted, 7),
+        Err(FederationError::Custody(CustodyError::IntegrityCorruption(_)))
+    ));
+    assert!(matches!(
+        corrupted.verify_full_chain(),
+        Err(CustodyError::IntegrityCorruption(_))
+    ));
+}
+
+#[test]
+fn distributed_3_of_5_frost_plus_mldsa65_super_checkpoint_and_failures() {
+    let coordinator_tmp = TempDb::new("coord_super");
+    let coordinator_ledger =
+        CustodyLedger::open_with_key(&coordinator_tmp.path, [0x33_u8; 32]).expect("coord ledger");
+
+    let (guardians, pqc_seeds) = make_guardian_committee(5);
+    let epoch = 11_u64;
+    let dkg = run_distributed_dkg_epoch(epoch, 3, &guardians, None, None, Some([0x51_u8; 32]))
+        .expect("3-of-5 DKG");
+
+    let mut node_dbs = Vec::new();
+    let mut node_ledgers = Vec::new();
+    let mut node_nonces = Vec::new();
+    for g in &guardians {
+        let db = TempDb::new(&format!("guardian_{}", g.frost_identifier));
+        let mac = [0x40_u8.wrapping_add(u8::try_from(g.frost_identifier).expect("u8")); 32];
+        let ledger = CustodyLedger::open_with_key(&db.path, mac).expect("node ledger");
+        dkg.persist_guardian_epoch(&ledger, g.frost_identifier)
+            .expect("persist node epoch");
+        node_dbs.push(db);
+        node_ledgers.push(ledger);
+        node_nonces.push(SingleUseNonceStore::new());
+    }
+
+    let ceremony_id = [0xA1_u8; 32];
+    let assembly_id = [0xB2_u8; 32];
+    let ucan_cid = [0xC3_u8; 32];
+    let ceremony_key = CeremonyKey {
+        assembly_id,
+        ucan_cid,
+        attempt: 1,
+    };
+    let coord_epoch_state = &dkg.per_guardian_states[&1];
+    let draft = SuperCheckpointEnvelope::prepare_draft(
+        "super-cp-pe-01",
+        coord_epoch_state,
+        "PE-2611606",
+        sha256_hex(b"merkle-root-epoch-11"),
+        42,
+        1_700_000_000,
+        1_700_000_010,
+        ceremony_id,
+        ceremony_key,
+        &coordinator_ledger,
+    )
+    .expect("prepare draft");
+    let canonical_msg = draft.canonical_message();
+    let canonical_hex = hex::encode(&canonical_msg);
+
+    // Quorum subset {1, 3, 5} (3-of-5).
+    let quorum = [1_u16, 3, 5];
+    let mut r1_responses = Vec::new();
+    for &gid in &quorum {
+        let idx = usize::from(gid - 1);
+        let req1 = FrostRound1Request {
+            epoch,
+            ceremony_id_hex: hex::encode(ceremony_id),
+            assembly_id_hex: hex::encode(assembly_id),
+            ucan_cid_hex: hex::encode(ucan_cid),
+            attempt: 1,
+            guardian_id: gid,
+        };
+        let resp1 = guardian_frost_round1(&req1, &node_ledgers[idx], &mut node_nonces[idx])
+            .expect("round 1");
+        r1_responses.push(resp1);
+    }
+
+    let (signing_package, signing_package_hex) =
+        build_frost_signing_package(&r1_responses, &canonical_msg).expect("build signing package");
+
+    let mut r2_responses = Vec::new();
+    for &gid in &quorum {
+        let idx = usize::from(gid - 1);
+        let req2 = FrostRound2Request {
+            epoch,
+            ceremony_id_hex: hex::encode(ceremony_id),
+            assembly_id_hex: hex::encode(assembly_id),
+            ucan_cid_hex: hex::encode(ucan_cid),
+            attempt: 1,
+            guardian_id: gid,
+            message_hex: canonical_hex.clone(),
+            signing_package_hex: signing_package_hex.clone(),
+        };
+        let resp2 = guardian_frost_round2(
+            &req2,
+            &node_ledgers[idx],
+            &mut node_nonces[idx],
+            &pqc_seeds[idx],
+        )
+        .expect("round 2");
+        let signer_id = Identifier::try_from(gid).expect("id");
+        assert!(
+            node_ledgers[idx]
+                .is_ucan_spent(&ceremony_key.nonce_consumption_id(signer_id))
+                .expect("spent check"),
+            "guardian must burn single-use nonce in SPENT_UCANS before returning share"
+        );
+        r2_responses.push(resp2);
+    }
+
+    let envelope = aggregate_and_verify_super_checkpoint(
+        &draft,
+        coord_epoch_state,
+        &signing_package,
+        &r2_responses,
+        Some(&coordinator_ledger),
+    )
+    .expect("aggregate and verify 3-of-5 super-checkpoint");
+    assert_eq!(envelope.guardian_cosignatures.len(), 3);
+    assert!(coordinator_ledger.is_ucan_spent(&ucan_cid).expect("ucan burned"));
+
+    let json = envelope.to_json().expect("to json");
+    let verified = SuperCheckpointEnvelope::from_json_verified(&json, coord_epoch_state)
+        .expect("from_json_verified");
+    assert_eq!(verified, envelope);
+
+    // 1. Insufficient ML-DSA-65 co-signatures (< threshold = 3) must fail.
+    let mut insufficient = envelope.clone();
+    insufficient.guardian_cosignatures.pop();
+    assert!(matches!(
+        verify_super_checkpoint(&insufficient, coord_epoch_state),
+        Err(FederationError::PqcVerification(_))
+    ));
+
+    // 2. Duplicate guardian co-signature cannot inflate count to threshold.
+    let mut duplicate_cosig = envelope.clone();
+    duplicate_cosig.guardian_cosignatures[2] = duplicate_cosig.guardian_cosignatures[0].clone();
+    assert!(matches!(
+        verify_super_checkpoint(&duplicate_cosig, coord_epoch_state),
+        Err(FederationError::PqcVerification(_))
+    ));
+
+    // 3. Tampered ML-DSA-65 co-signature must fail.
+    let mut tampered_pqc = envelope.clone();
+    let mut sig_raw = hex::decode(&tampered_pqc.guardian_cosignatures[0].signature_hex).expect("hex");
+    sig_raw[17] ^= 0x01;
+    tampered_pqc.guardian_cosignatures[0].signature_hex = hex::encode(sig_raw);
+    assert!(matches!(
+        verify_super_checkpoint(&tampered_pqc, coord_epoch_state),
+        Err(FederationError::PqcVerification(_))
+    ));
+
+    // 4. Unauthorized ML-DSA-65 key (swapped guardian 2's key under guardian 1's slot) must fail.
+    let mut swapped_pk = envelope.clone();
+    swapped_pk.guardian_cosignatures[0].ml_dsa_65_public_key_hex =
+        guardians[1].ml_dsa_65_public_key_hex.clone().expect("pk");
+    assert!(matches!(
+        verify_super_checkpoint(&swapped_pk, coord_epoch_state),
+        Err(FederationError::PqcVerification(_))
+    ));
+
+    // 5. Tampered payload or FROST Ed25519 signature must fail.
+    let mut tampered_msg = envelope.clone();
+    tampered_msg.ledger_seq = 999;
+    assert!(matches!(
+        verify_super_checkpoint(&tampered_msg, coord_epoch_state),
+        Err(FederationError::MalformedSignature)
+    ));
+
+    // 6. UCAN double-spend rejection:
+    // (a) Replaying Round 2 on guardian 1 immediately fails.
+    let replay_req2 = FrostRound2Request {
+        epoch,
+        ceremony_id_hex: hex::encode(ceremony_id),
+        assembly_id_hex: hex::encode(assembly_id),
+        ucan_cid_hex: hex::encode(ucan_cid),
+        attempt: 1,
+        guardian_id: 1,
+        message_hex: canonical_hex,
+        signing_package_hex,
+    };
+    assert!(matches!(
+        guardian_frost_round2(
+            &replay_req2,
+            &node_ledgers[0],
+            &mut node_nonces[0],
+            &pqc_seeds[0],
+        ),
+        Err(FederationError::NonceReplayRejected(_))
+    ));
+
+    // (b) Reopening guardian 1's CustodyLedger (fresh RAM NonceStore) still rejects attempt 1.
+    drop(node_ledgers);
+    let reopened_g1 = CustodyLedger::open_with_key(&node_dbs[0].path, [0x41_u8; 32]).expect("reopen g1");
+    let mut fresh_nonces_g1 = SingleUseNonceStore::new();
+    let replay_req1 = FrostRound1Request {
+        epoch,
+        ceremony_id_hex: hex::encode([0xDD_u8; 32]),
+        assembly_id_hex: hex::encode(assembly_id),
+        ucan_cid_hex: hex::encode(ucan_cid),
+        attempt: 1,
+        guardian_id: 1,
+    };
+    assert!(matches!(
+        guardian_frost_round1(&replay_req1, &reopened_g1, &mut fresh_nonces_g1),
+        Err(FederationError::NonceReplayRejected(_))
+    ));
+
+    // (c) Finalized UCAN double-spend on coordinator ledger is rejected even with new attempt.
+    assert!(matches!(
+        aggregate_and_verify_super_checkpoint(
+            &draft,
+            coord_epoch_state,
+            &signing_package,
+            &r2_responses,
+            Some(&coordinator_ledger),
+        ),
+        Err(FederationError::Custody(CustodyError::ReplayRejected(_)))
+    ));
+}
+
+#[test]
+fn emergency_lease_separation_of_powers_signed_persistence_and_allostatic_care_ledger() {
+    let tmp = TempDb::new("governance_persist");
+    let mac_key = [0x2A_u8; 32];
+    let custodian_sk = SigningKey::from_bytes(&[0x11_u8; 32]);
+    let forum_sk = SigningKey::from_bytes(&[0x22_u8; 32]);
+    let custodian_pk = custodian_sk.verifying_key().to_bytes();
+    let forum_pk = forum_sk.verifying_key().to_bytes();
+    let lease_id = [0x90_u8; 32];
+
+    // Separation of powers: external_forum_pk == custodian_pk rejected.
+    assert!(matches!(
+        EmergencyLease::new(lease_id, 100, 200, 1, custodian_pk, custodian_pk),
+        Err(FederationError::LeaseViolation(_))
+    ));
+    // Inverted sunset <= issued rejected.
+    assert!(matches!(
+        EmergencyLease::new(lease_id, 200, 200, 1, custodian_pk, forum_pk),
+        Err(FederationError::LeaseViolation(_))
+    ));
+
+    let lease = EmergencyLease::new(lease_id, 100, 200, 1, custodian_pk, forum_pk)
+        .expect("valid emergency lease");
+    lease.ensure_active(150).expect("active at 150");
+    assert!(matches!(
+        lease.ensure_active(99),
+        Err(FederationError::LeaseViolation(_))
+    ));
+    assert!(matches!(
+        lease.ensure_active(200),
+        Err(FederationError::LeaseViolation(_))
+    ));
+
+    // Dual-signed lease verification + tamper checks + JSON validation.
+    let signed = SignedEmergencyLease::sign(lease, &custodian_sk, &forum_sk).expect("sign");
+    signed.verify(Some(150)).expect("verified active");
+    assert!(matches!(
+        signed.verify(Some(250)),
+        Err(FederationError::LeaseViolation(_))
+    ));
+    let signed_json = signed.to_json().expect("json");
+    let parsed = SignedEmergencyLease::from_json_verified(&signed_json, Some(150))
+        .expect("from_json_verified");
+    assert_eq!(parsed, signed);
+
+    // Self-signed impersonation rejected even via raw JSON deserialization.
+    let mut forged_lease = lease;
+    forged_lease.external_forum_pk = custodian_pk;
+    let forged_json = serde_json::to_string(&forged_lease).expect("raw json");
+    assert!(matches!(
+        EmergencyLease::from_json_validated(&forged_json, Some(150)),
+        Err(FederationError::LeaseViolation(_))
+    ));
+
+    // Persistence + renewal in CustodyLedger across restart.
+    {
+        let ledger = CustodyLedger::open_with_key(&tmp.path, mac_key).expect("open");
+        let mut persisted = lease;
+        persisted.save_to_custody(&ledger).expect("save lease");
+
+        // Custodian cannot self-renew.
+        let bad_msg = persisted.renewal_message(300);
+        let bad_sig = custodian_sk.sign(&bad_msg).to_bytes();
+        assert!(matches!(
+            persisted.renew_and_persist(300, &bad_sig, &ledger),
+            Err(FederationError::LeaseViolation(_))
+        ));
+
+        // External forum counter-signature renews and persists cleanly.
+        let good_sig = forum_sk.sign(&bad_msg).to_bytes();
+        persisted
+            .renew_and_persist(300, &good_sig, &ledger)
+            .expect("external renewal");
+        assert_eq!(persisted.sunset_epoch, 300);
+        assert_eq!(persisted.renewals_used, 1);
+
+        // Second renewal exceeds max_renewals = 1.
+        let msg2 = persisted.renewal_message(400);
+        let sig2 = forum_sk.sign(&msg2).to_bytes();
+        assert!(matches!(
+            persisted.renew_and_persist(400, &sig2, &ledger),
+            Err(FederationError::LeaseViolation(_))
+        ));
+
+        // AllostaticCareLedger persistence and evaluation.
+        let mut care = AllostaticCareLedger::load_or_init_from_custody(&ledger, "shift-pe-1", 100)
+            .expect("init care");
+        let eval1 = care
+            .record_shift_wear_and_persist(&ledger, "shift-pe-1", 70, 25)
+            .expect("wear 1");
+        assert_eq!(eval1.s_vital_care, 30);
+        assert!(!eval1.vital_floor_breached);
+    }
+
+    let reopened = CustodyLedger::open_with_key(&tmp.path, mac_key).expect("reopen");
+    let _ = reopened.verify_full_chain().expect("full chain valid");
+
+    let loaded_lease = EmergencyLease::load_from_custody(&reopened, &lease_id)
+        .expect("load lease")
+        .expect("lease exists");
+    assert_eq!(loaded_lease.sunset_epoch, 300);
+    assert_eq!(loaded_lease.renewals_used, 1);
+    loaded_lease.ensure_active(250).expect("active after renewal");
+    assert_eq!(
+        EmergencyLease::list_from_custody(&reopened).expect("list").len(),
+        1
+    );
+
+    let mut loaded_care = AllostaticCareLedger::load_from_custody(&reopened, "shift-pe-1")
+        .expect("load care")
+        .expect("care exists");
+    assert_eq!(loaded_care.r0_care(), 100);
+    assert_eq!(loaded_care.w_allostatic(), 70);
+    let eval2 = loaded_care
+        .record_shift_wear_and_persist(&reopened, "shift-pe-1", 10, 25)
+        .expect("wear 2");
+    assert_eq!(eval2.s_vital_care, 20);
+    assert!(eval2.vital_floor_breached);
 }

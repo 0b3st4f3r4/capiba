@@ -568,7 +568,15 @@ export async function refreshOfflineQueueBar() {
   bar.hidden = false;
   bar.classList.toggle("is-offline", offline);
   const t = getSignalTerm();
-  const capacityText = ` (${count}/${stats.max_items}${stats.vital > 0 ? ` · ${stats.vital} vital(is) protegido(s)` : ""})`;
+  const pressureLabels = {
+    nominal: "nominal",
+    elevated: "elevado",
+    critical: "crítico"
+  };
+  const pressureLabel = pressureLabels[stats.kingman_pressure_level] || "nominal";
+  const kingmanNote =
+    count > 0 ? ` · Kingman: ${pressureLabel} (${stats.rho_pct ?? stats.utilization_pct}% — proteção vital ativa)` : "";
+  const capacityText = ` (${count}/${stats.max_items}${stats.vital > 0 ? ` · ${stats.vital} vital(is) protegido(s)` : ""}${kingmanNote})`;
 
   if (offline) {
     titleEl.textContent = "Modo Offline DTN Ativo";

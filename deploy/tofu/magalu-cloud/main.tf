@@ -3,8 +3,10 @@ provider "mgc" {
 }
 
 locals {
-  create_ssh_key     = var.ssh_key_name == "" && var.ssh_public_key != ""
-  effective_ssh_name = var.ssh_key_name != "" ? var.ssh_key_name : (var.enabled && local.create_ssh_key ? mgc_ssh_keys.capiba[0].name : "")
+  create_ssh_key           = var.ssh_key_name == "" && var.ssh_public_key != ""
+  effective_ssh_name       = var.ssh_key_name != "" ? var.ssh_key_name : (var.enabled && local.create_ssh_key ? mgc_ssh_keys.capiba[0].name : "")
+  effective_node_id        = var.node_id != "" ? var.node_id : var.instance_name
+  requires_identity_pepper = contains(["primary", "idp"], var.node_role)
 
   worker_threads       = var.low_memory_profile ? 1 : 2
   max_blocking_threads = var.low_memory_profile ? 8 : 16
@@ -19,20 +21,25 @@ locals {
 
   use_canary       = var.canary_weight_percent > 0 && var.canary_weight_percent < 100 && var.preprod_upstream != ""
   full_preprod     = var.canary_weight_percent == 100 && var.preprod_upstream != ""
-  caddyfile_path   = local.use_canary ? "./deploy/Caddyfile.canary" : "./deploy/Caddyfile"
+  caddyfile_path   = var.mtls_enabled ? "./deploy/Caddyfile.mtls" : (local.use_canary ? "./deploy/Caddyfile.canary" : "./deploy/Caddyfile")
   primary_upstream = local.full_preprod ? var.preprod_upstream : "capiba-api:8000"
   prod_weight      = local.full_preprod ? 0 : (100 - var.canary_weight_percent)
   preprod_weight   = local.use_canary || local.full_preprod ? var.canary_weight_percent : 0
 
   env_lines = compact([
     "CAPIBA_ENV=${var.environment}",
+    "CAPIBA_NODE_ROLE=${var.node_role}",
+    "CAPIBA_NODE_ID=${local.effective_node_id}",
+    var.trusted_idp_pubkeys != "" ? "CAPIBA_TRUSTED_IDP_PUBKEYS=${var.trusted_idp_pubkeys}" : "",
     "CAPIBA_DOMAIN=${var.domain}",
     "CAPIBA_BIND=0.0.0.0:8000",
     "CAPIBA_DB_PATH=/app/data/capiba_brasil.db",
-    "CAPIBA_IDENTITY_DB_PATH=/app/data/capiba_identity.db",
+    local.requires_identity_pepper ? "CAPIBA_IDENTITY_DB_PATH=/app/data/capiba_identity.db" : "",
     "CAPIBA_STATIC_DATA_DIR=/app/data/static",
     "CAPIBA_WEB_DIR=/app/web",
     "CAPIBA_MERKLE_ANCHOR_PATH=/app/data/merkle_anchors.jsonl",
+    "CAPIBA_BACKUP_DIR=/app/data/backups",
+    var.static_geojson_url != "" ? "CAPIBA_STATIC_GEOJSON_URL=${var.static_geojson_url}" : "",
     "RUST_LOG=warn,capiba_api=info",
     "MALLOC_ARENA_MAX=2",
     "CAPIBA_WORKER_THREADS=${local.worker_threads}",
@@ -53,8 +60,13 @@ locals {
     "CAPIBA_PREPROD_WEIGHT=${local.preprod_weight}",
     "CAPIBA_CANARY_WEIGHT_PERCENT=${var.canary_weight_percent}",
     var.preprod_upstream != "" ? "CAPIBA_PREPROD_UPSTREAM=${var.preprod_upstream}" : "",
+    "CAPIBA_MTLS_REQUIRED=${var.mtls_enabled}",
+    var.mtls_enabled ? "CAPIBA_MTLS_CA_CERT_PATH=/etc/capiba/mtls/ca.crt" : "",
+    var.mtls_enabled ? "CAPIBA_MTLS_CLIENT_CERT_PATH=/etc/capiba/mtls/node.crt" : "",
+    var.mtls_enabled ? "CAPIBA_MTLS_CLIENT_KEY_PATH=/etc/capiba/mtls/node.key" : "",
+    var.mtls_allowed_fingerprints != "" ? "CAPIBA_MTLS_ALLOWED_FINGERPRINTS=${var.mtls_allowed_fingerprints}" : "",
     "CAPIBA_SALT=${var.capiba_salt}",
-    "CAPIBA_IDENTITY_PEPPER=${var.capiba_identity_pepper}",
+    local.requires_identity_pepper || var.capiba_identity_pepper != "" ? "CAPIBA_IDENTITY_PEPPER=${var.capiba_identity_pepper}" : "",
     "CAPIBA_SIGNING_SEED=${var.capiba_signing_seed}",
     "CAPIBA_ALLOW_INSECURE_DEV_SECRETS=false",
     "CAPIBA_HSTS_ENABLED=true",
@@ -87,6 +99,7 @@ locals {
   cloud_init_yaml = templatefile("${path.module}/../../vps-br/cloud-init.yaml.tpl", {
     env_file_b64       = base64encode(local.env_file_content)
     environment        = var.environment
+    node_role          = var.node_role
     domain             = var.domain
     repo_url           = var.repo_url
     repo_branch        = var.repo_branch
@@ -103,7 +116,7 @@ resource "mgc_ssh_keys" "capiba" {
 resource "mgc_network_security_groups" "capiba" {
   count       = var.enabled ? 1 : 0
   name        = "${var.instance_name}-sg"
-  description = "Firewall de entrada para Capiba ${var.environment} (${var.domain})"
+  description = "Firewall de entrada para Capiba ${var.environment}/${var.node_role} (${var.domain})"
 }
 
 resource "mgc_network_security_groups_rules" "allow_ssh" {
@@ -154,6 +167,18 @@ resource "mgc_network_security_groups_rules" "allow_https_udp" {
   remote_cidr_ip    = "0.0.0.0/0"
 }
 
+resource "mgc_network_security_groups_rules" "allow_mtls_tcp" {
+  count             = var.enabled && var.mtls_enabled ? 1 : 0
+  security_group_id = mgc_network_security_groups.capiba[0].id
+  description       = "Permitir mTLS Federation HTTPS TCP"
+  direction         = "ingress"
+  ethertype         = "IPv4"
+  protocol          = "tcp"
+  port_range_min    = 8443
+  port_range_max    = 8443
+  remote_cidr_ip    = "0.0.0.0/0"
+}
+
 resource "mgc_virtual_machine_instances" "capiba" {
   count                = var.enabled ? 1 : 0
   name                 = var.instance_name
@@ -176,8 +201,13 @@ resource "mgc_virtual_machine_instances" "capiba" {
     }
 
     precondition {
-      condition     = length(var.capiba_salt) >= 16 && length(var.capiba_identity_pepper) >= 16 && length(var.capiba_signing_seed) >= 16
-      error_message = "capiba_salt, capiba_identity_pepper e capiba_signing_seed devem ter pelo menos 16 caracteres quando enabled = true."
+      condition     = length(var.capiba_salt) >= 16 && length(var.capiba_signing_seed) >= 16
+      error_message = "capiba_salt e capiba_signing_seed devem ter pelo menos 16 caracteres quando enabled = true."
+    }
+
+    precondition {
+      condition     = !local.requires_identity_pepper || length(var.capiba_identity_pepper) >= 16
+      error_message = "capiba_identity_pepper deve ter pelo menos 16 caracteres quando node_role for primary ou idp e enabled = true."
     }
 
     precondition {

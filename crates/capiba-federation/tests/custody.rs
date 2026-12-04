@@ -5,7 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use capiba_federation::custody::{CONTROL_TAPE, CustodyError, CustodyLedger};
+use capiba_core::sha256::sha256_hex;
+use capiba_federation::custody::{
+    CEREMONY_ATTEMPTS, CONTROL_TAPE, CustodyError, CustodyLedger, ceremony_attempt_key,
+};
 use redb::{Database, Durability, ReadableTable};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -280,4 +283,132 @@ fn keyed_hmac_rejects_opening_or_reading_under_wrong_mac_key() {
         reopened.read_control(1).expect("read").payload,
         b"authenticated-seal"
     );
+}
+
+#[test]
+fn ceremony_attempts_persist_across_reopen_and_reject_stale_replay() {
+    let tmp = TempDb::new("ceremony_attempts");
+    let key = ceremony_attempt_key(&[0x12_u8; 32], &[0x34_u8; 32]);
+    let other_key = ceremony_attempt_key(&[0x12_u8; 32], &[0x35_u8; 32]);
+
+    {
+        let ledger = CustodyLedger::open_with_key(&tmp.db_path, [0x5A_u8; 32]).expect("open");
+        assert_eq!(ledger.get_ceremony_attempt(&key).expect("init 0"), 0);
+        assert_eq!(ledger.increment_ceremony_attempt(&key).expect("inc 1"), 1);
+        assert_eq!(ledger.increment_ceremony_attempt(&key).expect("inc 2"), 2);
+        assert_eq!(
+            ledger.advance_ceremony_attempt(&key, 5).expect("adv 5"),
+            5
+        );
+        assert!(matches!(
+            ledger.advance_ceremony_attempt(&key, 5),
+            Err(CustodyError::ReplayRejected(_))
+        ));
+        assert!(matches!(
+            ledger.advance_ceremony_attempt(&key, 3),
+            Err(CustodyError::ReplayRejected(_))
+        ));
+        assert_eq!(ledger.get_ceremony_attempt(&other_key).expect("other 0"), 0);
+    }
+
+    // Simulate process restart and verify durable attempt survives and advances cleanly.
+    {
+        let reopened =
+            CustodyLedger::open_with_key(&tmp.db_path, [0x5A_u8; 32]).expect("reopen");
+        assert_eq!(reopened.get_ceremony_attempt(&key).expect("persisted 5"), 5);
+        assert_eq!(reopened.increment_ceremony_attempt(&key).expect("inc 6"), 6);
+        let _ = reopened.verify_full_chain().expect("full chain valid");
+    }
+
+    // Corrupt stored CEREMONY_ATTEMPTS HMAC tag and verify detection.
+    {
+        let raw_db = Database::open(&tmp.db_path).expect("raw redb open");
+        let mut wtx = raw_db.begin_write().expect("begin write");
+        wtx.set_durability(Durability::Immediate);
+        {
+            let mut tbl = wtx.open_table(CEREMONY_ATTEMPTS).expect("open table");
+            let mut val = *tbl.get(&key).expect("get").expect("exists").value();
+            val[39] ^= 0x80;
+            tbl.insert(&key, &val).expect("corrupt");
+        }
+        wtx.commit().expect("commit corruption");
+    }
+
+    let corrupted = CustodyLedger::open_with_key(&tmp.db_path, [0x5A_u8; 32]).expect("reopen");
+    assert!(matches!(
+        corrupted.get_ceremony_attempt(&key),
+        Err(CustodyError::IntegrityCorruption(_))
+    ));
+    assert!(matches!(
+        corrupted.verify_full_chain(),
+        Err(CustodyError::IntegrityCorruption(_))
+    ));
+}
+
+#[test]
+fn snapshot_verified_to_produces_atomic_sha256_receipt_and_rejects_corrupt_db() {
+    let tmp = TempDb::new("snapshot");
+    let mac_key = [0x5A_u8; 32];
+    let attempt_key = ceremony_attempt_key(&[0xAA_u8; 32], &[0xBB_u8; 32]);
+    let backup_path = tmp.dir.join("backups").join("custody.verified.redb");
+
+    let ledger = CustodyLedger::open_with_key(&tmp.db_path, mac_key).expect("open");
+    let c1 = ledger.append_control(10, 12, b"ctrl-1").expect("c1");
+    let w1 = ledger.append_contingency(11, 12, b"world-1").expect("w1");
+    ledger.consume_ucan(&[0xCC_u8; 32]).expect("ucan");
+    assert_eq!(ledger.increment_ceremony_attempt(&attempt_key).expect("inc"), 1);
+
+    // Reject snapshotting onto the live database path.
+    assert!(matches!(
+        ledger.snapshot_verified_to(&tmp.db_path),
+        Err(CustodyError::Storage(_))
+    ));
+
+    let receipt = ledger
+        .snapshot_verified_to(&backup_path)
+        .expect("verified snapshot");
+    let backup_bytes = fs::read(&backup_path).expect("read backup");
+    assert_eq!(receipt.sha256_hex, sha256_hex(&backup_bytes));
+    assert_eq!(
+        receipt.byte_size,
+        u64::try_from(backup_bytes.len()).expect("len u64")
+    );
+    assert_eq!(receipt.heads.control_active_seq, 1);
+    assert_eq!(receipt.heads.contingency_active_seq, 1);
+    assert_eq!(receipt.control_tip_hash_hex, hex::encode(c1.seal_hash));
+    assert_eq!(receipt.contingency_tip_hash_hex, hex::encode(w1.seal_hash));
+
+    // Open the snapshot as an independent CustodyLedger and verify full chain + records.
+    let restored = CustodyLedger::open_with_key(&backup_path, mac_key).expect("open snapshot");
+    let restored_heads = restored.verify_full_chain().expect("snapshot chain ok");
+    assert_eq!(restored_heads, receipt.heads);
+    assert_eq!(restored.read_control(1).expect("c1").payload, b"ctrl-1");
+    assert_eq!(
+        restored.get_ceremony_attempt(&attempt_key).expect("attempt"),
+        1
+    );
+    assert!(restored.is_ucan_spent(&[0xCC_u8; 32]).expect("ucan spent"));
+    drop(ledger);
+
+    // Corrupt live DB and verify snapshot_verified_to refuses to produce a backup.
+    {
+        let raw_db = Database::open(&tmp.db_path).expect("raw redb");
+        let mut wtx = raw_db.begin_write().expect("wtx");
+        wtx.set_durability(Durability::Immediate);
+        {
+            let mut tbl = wtx.open_table(CONTROL_TAPE).expect("tbl");
+            let mut rec = tbl.get(1).expect("get").expect("exists").value().to_vec();
+            rec[0] ^= 0xFF;
+            tbl.insert(1, rec.as_slice()).expect("corrupt");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let corrupt_ledger = CustodyLedger::open_with_key(&tmp.db_path, mac_key).expect("reopen");
+    let refused_backup = tmp.dir.join("backups").join("should_not_exist.redb");
+    assert!(matches!(
+        corrupt_ledger.snapshot_verified_to(&refused_backup),
+        Err(CustodyError::IntegrityCorruption(_))
+    ));
+    assert!(!refused_backup.exists());
 }

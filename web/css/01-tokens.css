@@ -82,12 +82,14 @@
   --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 
-  --text-xs: clamp(0.75rem, 0.72rem + 0.12vw, 0.8125rem);
-  --text-sm: clamp(0.8125rem, 0.79rem + 0.14vw, 0.875rem);
-  --text-base: clamp(0.9375rem, 0.91rem + 0.15vw, 1rem);
-  --text-lg: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
-  --text-xl: clamp(1.25rem, 1.1rem + 0.8vw, 1.625rem);
-  --text-hero: clamp(1.55rem, 1.2rem + 1.8vw, 2.45rem);
+  --ui-scale: 1;
+
+  --text-xs: calc(clamp(0.75rem, 0.72rem + 0.12vw, 0.8125rem) * var(--ui-scale));
+  --text-sm: calc(clamp(0.8125rem, 0.79rem + 0.14vw, 0.875rem) * var(--ui-scale));
+  --text-base: calc(clamp(0.9375rem, 0.91rem + 0.15vw, 1rem) * var(--ui-scale));
+  --text-lg: calc(clamp(1.0625rem, 1rem + 0.35vw, 1.25rem) * var(--ui-scale));
+  --text-xl: calc(clamp(1.25rem, 1.1rem + 0.8vw, 1.625rem) * var(--ui-scale));
+  --text-hero: calc(clamp(1.55rem, 1.2rem + 1.8vw, 2.45rem) * var(--ui-scale));
 
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -97,6 +99,34 @@
   --space-6: clamp(1.25rem, 1rem + 1.2vw, 2rem);
 
   --touch-min: 44px;
+
+  --shell-max-w: min(95vw, 2400px);
+  --shell-pad-x: clamp(0.75rem, 2.2vw, 2.25rem);
+  --prose-max-w: 82ch;
+}
+
+@media (min-width: 2560px) {
+  :root {
+    --ui-scale: 1.12;
+    --shell-max-w: min(94vw, 3000px);
+    --shell-pad-x: clamp(1.5rem, 2.5vw, 3.5rem);
+  }
+}
+
+@media (min-width: 3840px) {
+  :root {
+    --ui-scale: 1.32;
+    --shell-max-w: min(93vw, 3600px);
+    --shell-pad-x: clamp(2rem, 3vw, 4.5rem);
+  }
+}
+
+@media (min-width: 5120px) {
+  :root {
+    --ui-scale: 1.75;
+    --shell-max-w: min(92vw, 5600px);
+    --shell-pad-x: clamp(3rem, 3.5vw, 6rem);
+  }
 }
 
 :root[data-theme="dark"] {

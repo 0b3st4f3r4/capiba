@@ -6,6 +6,7 @@
 
 pub mod common;
 pub mod connectors;
+pub mod corpus_bundle;
 pub mod maintenance;
 pub mod national;
 pub mod offline_fixture;
@@ -51,7 +52,7 @@ pub mod fase2 {
     pub use crate::connectors::channels::is_official_brazilian_domain;
     pub use crate::connectors::ibge::{IbgeBairrosReport, ingest_ibge_official_bairros};
     pub use crate::connectors::ibge_malhas_bairros::{
-        IbgeBairrosGeoJsonReport, sync_ibge_bairros_geojson,
+        IbgeBairrosGeoJsonReport, ensure_municipality_multilayer_geojson, sync_ibge_bairros_geojson,
     };
     pub use crate::connectors::inep::import_inep_schools_csv;
     pub use crate::connectors::qsa::{

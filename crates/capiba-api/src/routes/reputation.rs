@@ -4,17 +4,15 @@
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
-use capiba_store::capital_repo::list_equivocation_certificates;
+use capiba_stoch::disclosure::{BindingAxisTag, Level1Cue, RegimeTag};
 use capiba_store::reputation_repo::{
-    ReputationProfileOut, ReputationRankingItemOut, get_entity_reputation_profile,
-    get_reputation_rankings_scoped,
+    ReputationProfileOut, ReputationRankingItemOut, compute_level1_cue_from_profile,
 };
 use serde_json::{Value, json};
 
 use crate::dto::RankingQuery;
 use crate::error::ApiResult;
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
     let oi = profile.official_outcome_index.as_ref();
@@ -24,67 +22,9 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         .and_then(|o| o.epistemic_blind_spot.as_ref())
         .is_some_and(|b| b.warning);
 
-    let algedonic = vital_alert
-        || profile.reputation.verdict == "collapse"
-        || profile.reputation.rapid_degradation_alert;
+    let cue = compute_level1_cue_from_profile(&profile.reputation, oi);
 
-    let codd_status = if (profile.reputation.verdict == "insufficient_data"
-        && profile.reputation.total_signals == 0
-        && oi.is_none_or(|o| o.audited_metrics_count == 0))
-        || (profile.reputation.response_integrity_ppm.is_none()
-            && profile.reputation.eligible_signals > 0)
-    {
-        CoddStatusTag::ApplicableUnknown
-    } else if oi.is_some_and(|o| o.inapplicable_sources > 0 && o.ingested_sources == 0) {
-        CoddStatusTag::Inapplicable
-    } else {
-        CoddStatusTag::Known
-    };
-
-    let binding_axis_tag =
-        if vital_alert || oi.and_then(|o| o.binding_axis.as_deref()) == Some("vital") {
-            BindingAxisTag::Vital
-        } else if opacity_alert
-            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("governance")
-            || profile.reputation.binding_axis.is_some()
-        {
-            BindingAxisTag::Governance
-        } else if blind_spot_warning
-            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("epistemic")
-        {
-            BindingAxisTag::Epistemic
-        } else {
-            BindingAxisTag::None
-        };
-
-    let regime_tag = if vital_alert || profile.reputation.verdict == "collapse" {
-        RegimeTag::AlgedonicHalt
-    } else if opacity_alert || profile.reputation.rapid_degradation_alert {
-        RegimeTag::InwardAction
-    } else if profile.reputation.verdict == "boundary"
-        || oi.is_some_and(|o| o.verdict_code == "moderate_outcomes")
-    {
-        RegimeTag::ReversibleFractionalProbe
-    } else if profile.reputation.verdict == "insufficient_data" && blind_spot_warning {
-        RegimeTag::Quarantine
-    } else if profile.reputation.verdict == "interior"
-        || oi.is_some_and(|o| o.verdict_code == "strong_outcomes")
-    {
-        RegimeTag::BufferedAction
-    } else if profile.reputation.total_signals == 0 && oi.is_none() {
-        RegimeTag::NoAction
-    } else {
-        RegimeTag::Quarantine
-    };
-
-    let cue = Level1Cue {
-        regime: regime_tag,
-        binding_axis: binding_axis_tag,
-        algedonic,
-        codd_status,
-    };
-
-    let (regime, regime_label) = match regime_tag {
+    let (regime, regime_label) = match cue.regime {
         RegimeTag::AlgedonicHalt => ("algedonic_halt", "Parada Algedônica (Risco Vital/Colapso)"),
         RegimeTag::InwardAction => ("inward_action", "Ação Interna de Recuperação / Opacidade"),
         RegimeTag::ReversibleFractionalProbe => {
@@ -95,7 +35,7 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         RegimeTag::NoAction => ("no_action", "Sem Ocorrências Registradas"),
     };
 
-    let binding_axis = match binding_axis_tag {
+    let binding_axis = match cue.binding_axis {
         BindingAxisTag::Vital => "vital",
         BindingAxisTag::Governance => "governance",
         BindingAxisTag::Epistemic => "epistemic",
@@ -142,17 +82,16 @@ pub async fn reputation_rankings_handler(
     Query(q): Query<RankingQuery>,
 ) -> ApiResult<Json<Vec<ReputationRankingItemOut>>> {
     let limit = q.limit.clamp(1, 100);
-    let items = run_db(&state, move |conn| {
-        get_reputation_rankings_scoped(
-            conn,
+    let items = state
+        .oltp
+        .list_reputation_rankings(
             &q.entity_type,
             q.q.as_deref(),
             q.territory_id.as_deref(),
             limit,
             None,
         )
-    })
-    .await?;
+        .await?;
     Ok(Json(items))
 }
 
@@ -160,32 +99,146 @@ pub async fn reputation_profile_handler(
     State(state): State<AppState>,
     AxumPath((entity_type, entity_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let out = run_db(&state, move |conn| {
-        let profile = get_entity_reputation_profile(conn, &entity_type, &entity_id, None)?;
-        let disclosure_level1 = build_level1_disclosure(&profile);
-        let blind_spot = profile
-            .official_outcome_index
-            .as_ref()
-            .and_then(|oi| oi.epistemic_blind_spot.clone());
-        let equivocations = if entity_type == "territory" {
-            list_equivocation_certificates(conn, None, None, Some(&entity_id))?
-        } else {
-            list_equivocation_certificates(conn, Some(&entity_type), Some(&entity_id), None)?
-        };
-        let mut val = serde_json::to_value(&profile)?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(String::from("disclosure_level1"), disclosure_level1);
-            obj.insert(
-                String::from("epistemic_blind_spot"),
-                serde_json::to_value(blind_spot)?,
-            );
-            obj.insert(
-                String::from("equivocation_certificates"),
-                serde_json::to_value(equivocations)?,
-            );
+    let profile = state
+        .oltp
+        .get_reputation_profile(&entity_type, &entity_id, None)
+        .await?;
+    let disclosure_level1 = build_level1_disclosure(&profile);
+    let blind_spot = profile
+        .official_outcome_index
+        .as_ref()
+        .and_then(|oi| oi.epistemic_blind_spot.clone());
+    let equivocations = if entity_type == "territory" {
+        state
+            .oltp
+            .list_equivocation_certificates(None, None, Some(&entity_id))
+            .await?
+    } else {
+        state
+            .oltp
+            .list_equivocation_certificates(Some(&entity_type), Some(&entity_id), None)
+            .await?
+    };
+    let mut val = serde_json::to_value(&profile).map_err(capiba_store::error::StoreError::from)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(String::from("disclosure_level1"), disclosure_level1);
+        obj.insert(
+            String::from("epistemic_blind_spot"),
+            serde_json::to_value(blind_spot).map_err(capiba_store::error::StoreError::from)?,
+        );
+        obj.insert(
+            String::from("equivocation_certificates"),
+            serde_json::to_value(equivocations).map_err(capiba_store::error::StoreError::from)?,
+        );
+    }
+    Ok(Json(val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capiba_store::official_index::{OfficialOutcomeIndexOut, OfficialOutcomeIndicatorsOut};
+    use capiba_store::reputation_repo::{ReputationMetricsOut, StructuralLoadOut};
+    use std::collections::BTreeMap;
+
+    fn sample_profile(verdict: &str, oi_binding: Option<&str>, critical_vital: bool) -> ReputationProfileOut {
+        ReputationProfileOut {
+            entity_type: String::from("territory"),
+            entity_id: String::from("br-pe-recife"),
+            name: String::from("Recife"),
+            subtitle: String::from("municipality"),
+            territory_id: Some(String::from("br-pe-recife")),
+            reputation: ReputationMetricsOut {
+                total_signals: 5,
+                eligible_signals: 5,
+                open_signals: 1,
+                confirmed_resolutions: 4,
+                responses_total: 4,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                resolution_confirmed_ppm: Some(800_000),
+                resolution_confirmed_pct: Some(80.0),
+                sla_compliance_ppm: Some(1_000_000),
+                sla_compliance_pct: Some(100.0),
+                response_integrity_ppm: Some(1_000_000),
+                response_integrity_pct: Some(100.0),
+                leontief_floor_ppm: Some(800_000),
+                leontief_floor_pct: Some(80.0),
+                binding_axis: Some(String::from("resolution_confirmed")),
+                binding_axis_label: Some(String::from("Resolução Confirmada")),
+                verdict: String::from(verdict),
+                verdict_label: String::from("Regular"),
+                min_quorum: 3,
+                axis_verdicts: BTreeMap::new(),
+                spread_ppm: Some(200_000),
+                spread_pct: Some(20.0),
+                degraded_non_binding_axes: Vec::new(),
+                shadow_masking_risk: false,
+                recent_delta_ppm: BTreeMap::new(),
+                rapid_degradation_alert: false,
+            },
+            structural_load: StructuralLoadOut {
+                level: String::from("normal"),
+                label: String::from("Normal"),
+                explanation: String::new(),
+                framing: String::from("balanced"),
+                v_struct_ppm: Some(100_000),
+                v_op_ppm: Some(100_000),
+                indicators: BTreeMap::new(),
+            },
+            official_outcome_index: oi_binding.map(|b| OfficialOutcomeIndexOut {
+                base_outcome_ppm: Some(600_000),
+                base_outcome_pct: Some(60.0),
+                opacity_penalty_ppm: 0,
+                opacity_penalty_pct: 0.0,
+                final_score_ppm: Some(600_000),
+                final_score_pct: Some(60.0),
+                audited_metrics_count: 3,
+                ingested_sources: 3,
+                measured_zero_sources: 0,
+                inapplicable_sources: 0,
+                entity_omissions_verified: 0,
+                pending_connectors: 0,
+                unavailable_sources: 0,
+                not_audited_sources_count: 0,
+                opacity_alert: false,
+                verdict_code: String::from(if critical_vital {
+                    "critical_outcomes"
+                } else {
+                    "moderate_outcomes"
+                }),
+                verdict_label: String::from("Moderado"),
+                binding_axis: Some(String::from(b)),
+                s_vital_ppm: Some(800_000),
+                s_epi_ppm: Some(600_000),
+                s_gov_ppm: Some(850_000),
+                s_vital_pct: Some(80.0),
+                s_epi_pct: Some(60.0),
+                s_gov_pct: Some(85.0),
+                critical_vital_alert: critical_vital,
+                epistemic_blind_spot: None,
+                zero_synthetic_policy: true,
+                indicators: OfficialOutcomeIndicatorsOut::default(),
+            }),
+            related: serde_json::json!({}),
+            recent_signals: Vec::new(),
         }
-        Ok(val)
-    })
-    .await?;
-    Ok(Json(out))
+    }
+
+    #[test]
+    fn level1_disclosure_does_not_shadow_epistemic_and_roundtrips_packed_byte() {
+        let prof = sample_profile("interior", Some("epistemic"), false);
+        let d = build_level1_disclosure(&prof);
+        assert_eq!(d["binding_axis"], "epistemic");
+        assert_eq!(d["regime"], "reversible_fractional_probe");
+        let packed = u8::try_from(d["packed_byte"].as_u64().unwrap()).unwrap();
+        let unpacked = Level1Cue::unpack(packed).expect("valid Level1Cue byte");
+        assert_eq!(unpacked.binding_axis, BindingAxisTag::Epistemic);
+        assert_eq!(unpacked.regime, RegimeTag::ReversibleFractionalProbe);
+
+        let vital_prof = sample_profile("interior", Some("vital"), true);
+        let dv = build_level1_disclosure(&vital_prof);
+        assert_eq!(dv["binding_axis"], "vital");
+        assert_eq!(dv["regime"], "algedonic_halt");
+    }
 }

@@ -1,0 +1,14 @@
+environment           = "prod"
+enabled               = false
+node_role             = "frost_guardian"
+node_id               = "guardian-se1"
+region                = "br-se1"
+instance_name         = "capiba-org-guardian"
+machine_type          = "BV1-1-10"
+domain                = "guardian.capiba.org"
+repo_branch           = "main"
+bootstrap_etl_mode    = "skip"
+low_memory_profile    = true
+litestream_s3_prefix  = "capiba-guardian"
+mtls_enabled          = true
+canary_weight_percent = 0

@@ -1,8 +1,7 @@
 name: Deploy Capiba Web (GitHub Pages)
 
 on:
-  push:
-    branches: [main]
+  # Disparo sob demanda; adicione `push: branches: [main]` após ativar GitHub Pages em Settings -> Pages.
   workflow_dispatch:
 
 permissions:

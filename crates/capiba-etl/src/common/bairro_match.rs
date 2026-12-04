@@ -257,8 +257,11 @@ fn match_bairro_against_map(
         return municipality_id.to_owned();
     }
 
-    // 1. Match exato após normalização PT-ASCII
+    // 1. Match exato após normalização PT-ASCII (permite casar "Zona Rural" se cadastrado no município)
     let key = normalize_bairro_key(raw);
+    if let Some(tid) = bairros.get(&key) {
+        return tid.clone();
+    }
     if key.is_empty()
         || matches!(
             key.as_str(),
@@ -266,9 +269,6 @@ fn match_bairro_against_map(
         )
     {
         return municipality_id.to_owned();
-    }
-    if let Some(tid) = bairros.get(&key) {
-        return tid.clone();
     }
 
     // 2. Match inequívoco em bairros compostos separados por `-`, `/` ou `,`
@@ -423,6 +423,20 @@ mod tests {
         assert_eq!(
             match_official_bairro(&conn, "br-sp-campinas", Some("ZONA RURAL")),
             "br-sp-campinas"
+        );
+
+        // Quando município possui território rural explícito cadastrado, casa diretamente
+        let rural_map = HashMap::from([(
+            String::from("zona rural"),
+            String::from("br-pe-jatauba-zona-rural"),
+        )]);
+        assert_eq!(
+            match_bairro_against_map("br-pe-jatauba", &rural_map, Some("Zona Rural")),
+            "br-pe-jatauba-zona-rural"
+        );
+        assert_eq!(
+            match_bairro_against_map("br-pe-jatauba", &rural_map, Some("Sede")),
+            "br-pe-jatauba"
         );
 
         let _ = std::fs::remove_dir_all(&base);

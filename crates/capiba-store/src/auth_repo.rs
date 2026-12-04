@@ -1386,6 +1386,8 @@ pub struct TerritorialEligibilityPass {
     pub ephemeral_pubkey_hex: String,
     pub epoch_day: i64,
     pub signature: HybridSignatureEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_key_fingerprint_sha256: Option<String>,
 }
 
 pub fn current_epoch_day() -> i64 {
@@ -1451,12 +1453,14 @@ pub fn issue_territorial_eligibility_pass(
 
     let msg = eligibility_pass_message(territory_id, &clean_ephem, epoch_day);
     let signature = kp.sign(msg.as_bytes())?;
+    let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
     Ok(TerritorialEligibilityPass {
         territory_id: String::from(territory_id),
         ephemeral_pubkey_hex: clean_ephem,
         epoch_day,
         signature,
+        issuer_key_fingerprint_sha256,
     })
 }
 
@@ -1471,6 +1475,15 @@ pub fn verify_territorial_eligibility_pass_with_public_key(
     pub_info: &HybridPublicKeyInfo,
     pass: &TerritorialEligibilityPass,
 ) -> bool {
+    if let Some(expected_fp) = pass
+        .issuer_key_fingerprint_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !pub_info.key_fingerprint_sha256.eq_ignore_ascii_case(expected_fp)
+    {
+        return false;
+    }
     let clean_ephem = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
     let Ok(pk_vec) = hex::decode(&clean_ephem) else {
         return false;
@@ -1483,6 +1496,26 @@ pub fn verify_territorial_eligibility_pass_with_public_key(
     }
     let msg = eligibility_pass_message(&pass.territory_id, &clean_ephem, pass.epoch_day);
     verify_with_public_key(pub_info, msg.as_bytes(), &pass.signature)
+}
+
+/// Verifica um passe territorial contra a chave pública local e uma lista de chaves públicas confiáveis (IdP).
+pub fn verify_territorial_eligibility_pass_against_trusted(
+    local_pk: &HybridPublicKeyInfo,
+    trusted_pks: &[HybridPublicKeyInfo],
+    pass: &TerritorialEligibilityPass,
+) -> bool {
+    let mut candidates = std::iter::once(local_pk).chain(trusted_pks.iter());
+    if let Some(expected_fp) = pass
+        .issuer_key_fingerprint_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return candidates
+            .filter(|pk| pk.key_fingerprint_sha256.eq_ignore_ascii_case(expected_fp))
+            .any(|pk| verify_territorial_eligibility_pass_with_public_key(pk, pass));
+    }
+    candidates.any(|pk| verify_territorial_eligibility_pass_with_public_key(pk, pass))
 }
 
 pub fn build_citizen_profile_json(
@@ -2824,5 +2857,95 @@ mod tests {
         assert_eq!(gov_acc.govbr_level.as_deref(), Some("prata"));
         assert!(gov_acc.email_verified);
         assert!(gov_acc.two_factor_email_enabled);
+    }
+
+    #[test]
+    fn eligibility_pass_verifies_against_trusted_idp_keys_and_fingerprint() {
+        let (id_conn, pub_conn) = setup_dual_dbs_with_territories();
+        let salt = "test-salt-trusted-pass";
+        let idp_kp = HybridKeypair::from_seed_material("idp-primary-seed").expect("idp kp");
+        let local_kp = HybridKeypair::from_seed_material("regional-s1-seed").expect("local kp");
+        let untrusted_kp = HybridKeypair::from_seed_material("untrusted-seed").expect("untrusted kp");
+
+        let (acc, _, _) = register_citizen(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("SenhaForte#123"),
+                display_name: String::from("Joana Recife"),
+                email: None,
+                two_factor_email_enabled: None,
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("51020-000")),
+                address_street: Some(String::from("Av Boa Viagem, 100")),
+                address_neighborhood: String::from("Boa Viagem"),
+                address_city: String::from("Recife"),
+                address_state: String::from("PE"),
+                territory_id: Some(String::from("br-pe-recife-bv")),
+                reference_facility_id: None,
+            },
+            salt,
+        )
+        .expect("register");
+
+        let ephem_sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let ephem_pk_hex = hex::encode(ephem_sk.verifying_key().to_bytes());
+        let epoch_day = current_epoch_day();
+
+        let pass = issue_territorial_eligibility_pass(
+            &id_conn,
+            &pub_conn,
+            &idp_kp,
+            &acc,
+            "br-pe-recife-bv",
+            &ephem_pk_hex,
+            epoch_day,
+        )
+        .expect("issue pass");
+
+        let idp_pk = idp_kp.public_key_info();
+        let local_pk = local_kp.public_key_info();
+        let untrusted_pk = untrusted_kp.public_key_info();
+
+        assert_eq!(
+            pass.issuer_key_fingerprint_sha256.as_deref(),
+            Some(idp_pk.key_fingerprint_sha256.as_str())
+        );
+
+        // Regional node accepts pass signed by trusted IdP key
+        assert!(verify_territorial_eligibility_pass_against_trusted(
+            &local_pk,
+            std::slice::from_ref(&idp_pk),
+            &pass,
+        ));
+        // Rejects when IdP key is NOT in trusted list
+        assert!(!verify_territorial_eligibility_pass_against_trusted(
+            &local_pk,
+            &[untrusted_pk],
+            &pass,
+        ));
+
+        // Tampered fingerprint hint must fail even when IdP key is in trusted list
+        let mut bad_fp = pass.clone();
+        bad_fp.issuer_key_fingerprint_sha256 = Some(local_pk.key_fingerprint_sha256.clone());
+        assert!(!verify_territorial_eligibility_pass_against_trusted(
+            &local_pk,
+            std::slice::from_ref(&idp_pk),
+            &bad_fp,
+        ));
+
+        // Legacy pass JSON without issuer_key_fingerprint_sha256 still verifies
+        let mut legacy = pass.clone();
+        legacy.issuer_key_fingerprint_sha256 = None;
+        let legacy_json = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(!legacy_json.contains("issuer_key_fingerprint_sha256"));
+        let decoded: TerritorialEligibilityPass =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy");
+        assert!(verify_territorial_eligibility_pass_against_trusted(
+            &local_pk,
+            &[idp_pk],
+            &decoded,
+        ));
     }
 }

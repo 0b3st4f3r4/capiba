@@ -4,6 +4,10 @@
 //! comparador intermunicipal, dossiê territorial, proveniência dos 6 eixos, GeoJSON,
 //! equipamentos públicos, autoridades, canais oficiais (.gov.br) e organizações populares.
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -11,6 +15,7 @@ use capiba_etl::brazil::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality,
     extract_municipality_geojson_from_state, sync_ibge_national_catalog,
 };
+use capiba_etl::fase2::ensure_municipality_multilayer_geojson;
 use capiba_store::capital_repo::list_equivocation_certificates;
 use capiba_store::error::StoreError;
 use capiba_store::ledger_repo::{append_event, utc_now_iso};
@@ -20,10 +25,11 @@ use capiba_store::reputation_repo::{
 };
 use capiba_store::territory_repo::{
     AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
-    PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut, count_municipalities_catalog,
-    get_territory_dossier, get_territory_provenance, list_active_municipalities,
-    list_authorities, list_community_orgs, list_facilities, list_territories,
-    list_territories_in_subtree, search_municipalities_catalog, upsert_data_provenance,
+    OscRehabStateOut, PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut,
+    count_municipalities_catalog, get_territory_dossier, get_territory_provenance,
+    list_active_municipalities, list_authorities, list_community_orgs, list_facilities,
+    list_territories, list_territories_in_subtree, search_municipalities_catalog,
+    upsert_data_provenance,
 };
 use serde_json::{Value, json};
 
@@ -32,8 +38,11 @@ use crate::dto::{
     FacilityQuery, MunicipalitySearchQuery, OfficialChannelReq, TerritoryQuery,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::security::{authorize_operator_or_citizen, header_str};
+use crate::security::{
+    authorize_operator_or_citizen, has_operator_headers, header_str, verify_operator_headers,
+};
 use crate::state::{AppState, run_db, run_dual_db};
+use crate::sync::emit_outbox_event;
 
 pub async fn list_states_handler() -> Json<Vec<Value>> {
     let states: Vec<Value> = BRAZIL_STATES
@@ -164,25 +173,54 @@ pub async fn activate_municipality_handler(
     let ibge_str = body.ibge_code.as_deref().unwrap_or("").to_owned();
     let name_str = body.name.as_deref().unwrap_or("").to_owned();
     let uf_str = body.uf.as_deref().unwrap_or("").to_owned();
-    run_dual_db(&state, move |id_conn, pub_conn| {
-        let nonce = header_str(&headers, "x-capiba-nonce");
-        let msg = format!(
-            "capiba:activate:v1|{ibge_str}|{name_str}|{uf_str}|{}",
-            nonce.as_deref().unwrap_or("")
-        );
-        authorize_operator_or_citizen(
-            id_conn,
-            pub_conn,
-            &headers,
-            &op_keys,
-            !op_keys.is_empty(),
-            nonce.as_deref(),
-            None,
-            "activate-municipality",
-            msg.as_bytes(),
-        )
-    })
-    .await?;
+    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
+    if use_operator_only {
+        run_db(&state, move |pub_conn| {
+            let nonce = header_str(&headers, "x-capiba-nonce");
+            let msg = format!(
+                "capiba:activate:v1|{ibge_str}|{name_str}|{uf_str}|{}",
+                nonce.as_deref().unwrap_or("")
+            );
+            if verify_operator_headers(
+                pub_conn,
+                &headers,
+                &op_keys,
+                nonce.as_deref(),
+                None,
+                "activate-municipality",
+                msg.as_bytes(),
+            )?
+            .is_none()
+            {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+                });
+            }
+            Ok(())
+        })
+        .await?;
+    } else {
+        run_dual_db(&state, move |id_conn, pub_conn| {
+            let nonce = header_str(&headers, "x-capiba-nonce");
+            let msg = format!(
+                "capiba:activate:v1|{ibge_str}|{name_str}|{uf_str}|{}",
+                nonce.as_deref().unwrap_or("")
+            );
+            authorize_operator_or_citizen(
+                id_conn,
+                pub_conn,
+                &headers,
+                &op_keys,
+                !op_keys.is_empty(),
+                nonce.as_deref(),
+                None,
+                "activate-municipality",
+                msg.as_bytes(),
+            )
+        })
+        .await?;
+    }
 
     let report = activate_municipality(
         &state.db_path,
@@ -196,11 +234,37 @@ pub async fn activate_municipality_handler(
     )
     .await?;
     let mun_id_for_notif = report.territory_id.clone();
+    let mun_name_sync = report.name.clone();
+    let mun_uf_sync = report.uf.clone();
+    let mun_ibge_sync = report.ibge_code.clone();
+    let already_active = report.already_active;
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
     let _ = run_db(&state, move |conn| {
-        capiba_store::notifications_repo::sync_notifications_from_data(
+        let _ = capiba_store::notifications_repo::sync_notifications_from_data(
             conn,
             Some(&mun_id_for_notif),
-        )
+        )?;
+        if !already_active {
+            let parent_id = format!("br-{}", mun_uf_sync.to_ascii_lowercase());
+            let _ = emit_outbox_event(
+                conn,
+                &node_id,
+                &ed_seed,
+                "municipality_activated",
+                &mun_id_for_notif,
+                &mun_id_for_notif,
+                &json!({
+                    "territory_id": mun_id_for_notif,
+                    "name": mun_name_sync,
+                    "uf": mun_uf_sync,
+                    "parent_id": parent_id,
+                    "ibge_code": mun_ibge_sync,
+                }),
+                false,
+            )?;
+        }
+        Ok(())
     })
     .await;
 
@@ -212,16 +276,73 @@ pub async fn activate_municipality_handler(
     Ok((code, Json(report)))
 }
 
+static GEOJSON_ENRICH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn geojson_enrich_lock(tid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let map = GEOJSON_ENRICH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match map.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.len() > 2048 {
+        guard.retain(|_, l| Arc::strong_count(l) > 1);
+    }
+    guard
+        .entry(tid.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 pub async fn territory_geojson_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    // 1. Malha GeoJSON do município (bairros, subdistritos, distritos ou setores oficiais IBGE)
+    // 1. Malha GeoJSON multi-camada (distritos + bairros + setores rurais) em cache gravável ou static_data_dir
     let safe_id = territory_id.replace(['/', '\\', '.'], "");
+    let db_dir = state
+        .db_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"))
+        .to_path_buf();
+    let cache_geo = db_dir.join("geojson-cache").join(format!("{safe_id}.geojson"));
     let p = state
         .static_data_dir
         .join("municipalities")
         .join(format!("{safe_id}.geojson"));
+
+    for candidate in [&cache_geo, &p] {
+        if let Ok(raw) = std::fs::read_to_string(candidate)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && (v.get("layers").is_some()
+                || v.get("multilayer_checked").and_then(Value::as_bool) == Some(true))
+        {
+            return Ok(Json(v));
+        }
+    }
+
+    // 1.5. Enriquecimento oficial sob demanda (distritos + setores rurais do IBGE GPKG)
+    let enrich_disabled = capiba_store::env_file::get_env_var("CAPIBA_GEOJSON_ON_DEMAND_ENRICH")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
+    if !enrich_disabled {
+        let lock = geojson_enrich_lock(&safe_id);
+        let _guard = lock.lock().await;
+        let online = state.search.online_server_override != Some(false);
+        let raw_cache_dir = db_dir.join("raw");
+        if let Ok(Some(enriched)) = ensure_municipality_multilayer_geojson(
+            &state.db_path,
+            &state.static_data_dir,
+            &raw_cache_dir,
+            &territory_id,
+            online,
+        )
+        .await
+        {
+            return Ok(Json(enriched));
+        }
+    }
+
     if let Ok(raw) = std::fs::read_to_string(&p)
         && let Ok(v) = serde_json::from_str::<Value>(&raw)
     {
@@ -491,23 +612,46 @@ pub async fn register_official_channel_handler(
     }
 
     let op_keys = state.operator_public_keys_hex.clone();
-    let out = run_dual_db(&state, move |id_conn, conn| {
+    let node_id = state.node_id.clone();
+    let ed_seed = state.ed_signing_seed_bytes;
+    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
+
+    let register_channel_fn = move |id_conn_opt: Option<&capiba_store::db::Connection>,
+                                    conn: &mut capiba_store::db::Connection|
+          -> Result<Value, StoreError> {
         let nonce = header_str(&headers, "x-capiba-nonce");
         let msg = format!(
             "capiba:official-channel:v1|{authority_id}|{channel_type}|{channel_value}|{}",
             nonce.as_deref().unwrap_or("")
         );
-        authorize_operator_or_citizen(
-            id_conn,
+        if let Some(id_conn) = id_conn_opt {
+            authorize_operator_or_citizen(
+                id_conn,
+                conn,
+                &headers,
+                &op_keys,
+                !op_keys.is_empty(),
+                nonce.as_deref(),
+                None,
+                "official-channels",
+                msg.as_bytes(),
+            )?;
+        } else if verify_operator_headers(
             conn,
             &headers,
             &op_keys,
-            !op_keys.is_empty(),
             nonce.as_deref(),
             None,
             "official-channels",
             msg.as_bytes(),
-        )?;
+        )?
+        .is_none()
+        {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            });
+        }
 
         let org_status: Option<String> = conn
             .query_row(
@@ -593,14 +737,47 @@ pub async fn register_official_channel_handler(
         )?;
         tx.commit()?;
 
+        let _ = emit_outbox_event(
+            conn,
+            &node_id,
+            &ed_seed,
+            "authority_official_channel_registered",
+            &authority_id,
+            &format!("{authority_id}:{channel_type}"),
+            &json!({
+                "authority_unit_id": authority_id,
+                "channel_type": channel_type,
+                "channel_value": channel_value,
+                "community_org_id": body.community_org_id,
+                "verified_at": now,
+            }),
+            false,
+        )?;
+
         Ok(json!({
             "authority_unit_id": authority_id,
             "official_channels": serde_json::from_str::<Value>(&new_json).unwrap_or_else(|_| json!({})),
             "ledger_seq": entry.seq,
             "entry_hash": entry.entry_hash,
         }))
-    })
-    .await?;
+    };
+
+    let out = if use_operator_only {
+        run_db(&state, move |conn| register_channel_fn(None, conn)).await?
+    } else {
+        run_dual_db(&state, move |id_conn, conn| {
+            register_channel_fn(Some(id_conn), conn)
+        })
+        .await?
+    };
 
     Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn community_org_rehab_handler(
+    State(state): State<AppState>,
+    AxumPath(org_id): AxumPath<String>,
+) -> ApiResult<Json<OscRehabStateOut>> {
+    let rehab = state.oltp.get_osc_rehab_state(&org_id).await?;
+    Ok(Json(rehab))
 }

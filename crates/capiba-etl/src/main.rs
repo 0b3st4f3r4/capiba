@@ -16,6 +16,7 @@ use capiba_etl::connectors::suas::sync_suas_mds;
 use capiba_etl::connectors::tse::{
     TseDumpSyncInput, import_tse_candidates_csv, sync_tse_cycles, sync_tse_dump,
 };
+use capiba_etl::corpus_bundle::{apply_corpus_bundle, export_corpus_bundle};
 use capiba_etl::maintenance::{
     migrate_identity, purge_synthetic, re_enrich_offline,
 };
@@ -213,6 +214,9 @@ async fn main() {
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
     let mut import_inep: Option<PathBuf> = None;
+    let mut export_corpus_dir: Option<PathBuf> = None;
+    let mut apply_corpus_dir: Option<PathBuf> = None;
+    let mut signing_seed_arg: Option<String> = None;
 
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -254,6 +258,9 @@ async fn main() {
             }
             "--import-tse-cand" => import_tse_cand = args.next().map(PathBuf::from),
             "--import-inep" => import_inep = args.next().map(PathBuf::from),
+            "--export-corpus-bundle" => export_corpus_dir = args.next().map(PathBuf::from),
+            "--apply-corpus-bundle" => apply_corpus_dir = args.next().map(PathBuf::from),
+            "--signing-seed" => signing_seed_arg = args.next(),
             "--db-path" => {
                 if let Some(v) = args.next() {
                     opts.db_path = PathBuf::from(v);
@@ -274,6 +281,35 @@ async fn main() {
 
     if !explicit_db_path && PathBuf::from("data/capiba_brasil.db").exists() {
         opts.db_path = PathBuf::from("data/capiba_brasil.db");
+    }
+
+    if let Some(out_dir) = export_corpus_dir {
+        let seed = signing_seed_arg
+            .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_CORPUS_SIGNING_SEED"))
+            .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_SIGNING_SEED"));
+        match export_corpus_bundle(&opts.db_path, &opts.static_dir, &out_dir, seed.as_deref()) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao exportar pacote corpus: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(in_dir) = apply_corpus_dir {
+        match apply_corpus_bundle(&opts.db_path, &opts.static_dir, &in_dir, &[]) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao aplicar pacote corpus: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if let Some(min_pop) = activate_above_pop {

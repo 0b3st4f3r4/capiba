@@ -26,14 +26,216 @@ import {
   outcomeBadgeClass,
   renderAxisBar,
   shortHash,
-  tierBadgeClass
+  tierBadgeClass,
+  verdictBadgeClass
 } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme, formatSignalCount, getSignalTerm, UF_THEMES } from "./uf-theme.js";
+import { updateCityHeroVisual } from "./city-hero-bank.js";
+import { loadCityWiki } from "./city-wiki.js";
+import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
+
+export function normalizeTerrName(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function isRuralTerritory(terr) {
+  if (!terr) return false;
+  const meta = terr.metadata || {};
+  if (meta.zone_kind === "rural") return true;
+  if (String(meta.situacao || "").toLowerCase().includes("rural")) return true;
+  if (meta.layer_kind === "rural") return true;
+  const name = normalizeTerrName(terr.name || "");
+  return /\b(zona rural|rural|povoado|sitio|fazenda|assentamento|quilombo|aldeia|comunidade rural|engenho|distrito rural)\b/.test(
+    name
+  );
+}
+
+function isRuralFeature(feature) {
+  const props = feature?.properties || {};
+  if (props.zone_kind === "rural" || props.layer_kind === "rural") return true;
+  const tid = extractFeatureTerritoryId(feature);
+  const terr = getGranularDivisions().find((d) => d.id === tid);
+  if (terr) return isRuralTerritory(terr);
+  return isRuralTerritory({ name: props.name || props.short_name || "", metadata: props });
+}
+
+export function getGranularDivisions(
+  neighborhoods = state.neighborhoods,
+  censusTracts = state.censusTracts
+) {
+  const map = new Map();
+  for (const item of [...(neighborhoods || []), ...(censusTracts || [])]) {
+    if (item && item.id && !map.has(item.id)) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const ra = isRuralTerritory(a) ? 1 : 0;
+    const rb = isRuralTerritory(b) ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    return String(a.name || "").localeCompare(String(b.name || ""), "pt-BR");
+  });
+}
+
+export function resolveParentRpaId(item, rpasList = state.rpas, granularList = null) {
+  if (!item || !Array.isArray(rpasList) || rpasList.length === 0) return null;
+  const rpaById = new Map(rpasList.map((r) => [r.id, r]));
+  const rpaByCode = new Map(
+    rpasList
+      .filter((r) => r.ibge_code)
+      .map((r) => [String(r.ibge_code).trim(), r.id])
+  );
+  const rpaByNormName = new Map(
+    rpasList
+      .filter((r) => r.name)
+      .map((r) => [normalizeTerrName(r.name), r.id])
+  );
+
+  const props = item.properties || null;
+  const tid = props ? extractFeatureTerritoryId(item) : String(item.id || "");
+  if (tid && rpaById.has(tid)) {
+    return tid;
+  }
+
+  const allGranular = granularList || getGranularDivisions();
+  const terrObj = props ? allGranular.find((d) => d.id === tid) || null : item;
+  const meta = terrObj?.metadata || {};
+
+  const directParentCandidates = [
+    terrObj?.parent_id,
+    props?.district_id,
+    props?.parent_id
+  ];
+  for (const cand of directParentCandidates) {
+    if (cand && rpaById.has(cand)) return cand;
+  }
+
+  const ibgeRaw = String(terrObj?.ibge_code || props?.ibge_code || "").trim();
+  const distCodeCandidates = [
+    meta.cd_dist,
+    props?.cd_dist,
+    ibgeRaw.length >= 15 ? ibgeRaw.slice(0, 9) : ""
+  ];
+  for (const code of distCodeCandidates) {
+    const clean = String(code || "").trim();
+    if (clean && rpaByCode.has(clean)) return rpaByCode.get(clean);
+  }
+
+  const distNameCandidates = [meta.distrito, props?.district_name];
+  for (const dname of distNameCandidates) {
+    const norm = normalizeTerrName(dname);
+    if (norm && rpaByNormName.has(norm)) return rpaByNormName.get(norm);
+  }
+
+  return null;
+}
+
+export function getDivisionsForRpa(rpaId) {
+  const granular = getGranularDivisions();
+  if (!rpaId || rpaId === state.activeMunicipality?.id) {
+    return granular;
+  }
+  return granular.filter((d) => resolveParentRpaId(d, state.rpas, granular) === rpaId);
+}
+
+function getGeoJsonLayerBuckets() {
+  const gj = state.geoJson || {};
+  const layers = gj.layers || null;
+  const rawFeatures = Array.isArray(gj.features) ? gj.features : [];
+  const districtFeatures =
+    Array.isArray(layers?.districts) && layers.districts.length >= 2
+      ? layers.districts
+      : rawFeatures.filter(
+          (f) =>
+            f?.properties?.level === "rpa_or_district" ||
+            f?.properties?.level === "distritos" ||
+            f?.properties?.level === "subdistritos" ||
+            f?.properties?.layer_kind === "district"
+        );
+  const granularFeatures = layers
+    ? [...(layers.neighborhoods || []), ...(layers.rural || [])]
+    : rawFeatures.filter(
+        (f) =>
+          f?.properties?.level !== "rpa_or_district" &&
+          f?.properties?.level !== "distritos" &&
+          f?.properties?.level !== "subdistritos" &&
+          f?.properties?.layer_kind !== "district"
+      );
+  return {
+    districtFeatures,
+    granularFeatures,
+    allRawFeatures: rawFeatures
+  };
+}
+
+function canClusterFeaturesIntoRpas(granularFeatures, granularList) {
+  if (!state.rpas.length || !Array.isArray(granularFeatures) || granularFeatures.length === 0) {
+    return false;
+  }
+  const distinctRpas = new Set();
+  granularFeatures.forEach((f) => {
+    const rid = resolveParentRpaId(f, state.rpas, granularList);
+    if (rid) distinctRpas.add(rid);
+  });
+  return distinctRpas.size >= 2;
+}
+
+function resolveFeatureCanonicalId(feature) {
+  const rawId = extractFeatureTerritoryId(feature);
+  if (!feature) return rawId;
+  const props = feature.properties || {};
+  const isDistFeat =
+    props.level === "rpa_or_district" ||
+    props.level === "distritos" ||
+    props.level === "subdistritos" ||
+    props.layer_kind === "district";
+  if (!isDistFeat || !state.rpas.length) return rawId;
+  if (state.rpas.some((r) => r.id === rawId)) return rawId;
+  const code = String(props.ibge_code || "").trim();
+  if (code) {
+    const byCode = state.rpas.find((r) => String(r.ibge_code || "").trim() === code);
+    if (byCode) return byCode.id;
+  }
+  const norm = normalizeTerrName(props.name || props.short_name || "");
+  if (norm) {
+    const byName = state.rpas.find((r) => normalizeTerrName(r.name) === norm);
+    if (byName) return byName.id;
+  }
+  return rawId;
+}
+
+function getEffectiveMapLayerMode() {
+  const { districtFeatures, granularFeatures } = getGeoJsonLayerBuckets();
+  const granular = getGranularDivisions();
+  const canClusterFromGranular = canClusterFeaturesIntoRpas(granularFeatures, granular);
+  const hasDistrictLayer =
+    (state.rpas.length > 0 && districtFeatures.length >= 2) || canClusterFromGranular;
+  const hasGranularLayer = granularFeatures.length > 0;
+
+  if (!hasDistrictLayer) return "neighborhood";
+  if (!hasGranularLayer) return "district";
+  if (state.mapLayerMode === "district" || state.mapLayerMode === "neighborhood") {
+    return state.mapLayerMode;
+  }
+  const activeId = state.selectedTerritoryId || state.selectedRpaId;
+  const isGranularActive = granular.some((d) => d.id === activeId);
+  if (isGranularActive) return "neighborhood";
+  if (districtFeatures.length >= 2 || granularFeatures.length > 18) {
+    return "district";
+  }
+  return "neighborhood";
+}
 
 export function renderCityHeroStage(dossier = null, provenance = null) {
   const mun = state.activeMunicipality;
   if (!mun) return;
+
+  updateCityHeroVisual(mun);
 
   const ufMeta = UF_THEMES[String(mun.uf || "").toUpperCase()];
   const stateLabelEl = $("#hero-state-label");
@@ -53,18 +255,27 @@ export function renderCityHeroStage(dossier = null, provenance = null) {
     ibgeEl.textContent = mun.ibge_code ? `IBGE ${mun.ibge_code}` : "Brasil";
   }
 
+  const granular = getGranularDivisions();
   const scopePill = $("#hero-scope-pill");
   if (scopePill) {
     const activeId = state.selectedTerritoryId || state.selectedRpaId || mun.id;
     if (activeId === mun.id) {
       scopePill.textContent = "Município inteiro";
     } else {
-      const subName =
-        dossier?.territory?.name ||
-        state.rpas.find((r) => r.id === activeId)?.name ||
-        state.neighborhoods.find((n) => n.id === activeId)?.name ||
-        "Recorte territorial";
-      scopePill.textContent = `Recorte: ${subName}`;
+      const activeDiv = granular.find((d) => d.id === activeId);
+      if (activeDiv) {
+        const parentRpaId = resolveParentRpaId(activeDiv, state.rpas, granular);
+        const parentRpa = state.rpas.find((r) => r.id === parentRpaId);
+        const ruralTag = isRuralTerritory(activeDiv) && !/rural/i.test(activeDiv.name) ? " · Zona Rural" : "";
+        scopePill.textContent = parentRpa
+          ? `Recorte: ${parentRpa.name} › ${activeDiv.name}${ruralTag}`
+          : `Recorte: ${activeDiv.name}${ruralTag}`;
+      } else {
+        const activeRpa = state.rpas.find((r) => r.id === activeId);
+        const subName = dossier?.territory?.name || activeRpa?.name || "Recorte territorial";
+        const rpaRuralTag = activeRpa && isRuralTerritory(activeRpa) ? " · Distrito Rural" : "";
+        scopePill.textContent = `Recorte: ${subName}${rpaRuralTag}`;
+      }
     }
   }
 
@@ -80,16 +291,30 @@ export function renderCityHeroStage(dossier = null, provenance = null) {
   const divCount = Array.isArray(state.geoJson?.features) ? state.geoJson.features.length : 0;
   const divEl = $("#hero-kpi-divisions");
   const divSubEl = $("#hero-kpi-divisions-sub");
+  const ruralCount = granular.filter(isRuralTerritory).length;
+  const urbanCount = granular.length - ruralCount;
   if (divEl) {
-    divEl.textContent = divCount > 0 ? formatNumber(divCount, 0) : "1";
+    const totalShown = granular.length > 0 || state.rpas.length > 0
+      ? Math.max(granular.length, state.rpas.length, divCount)
+      : Math.max(divCount, 1);
+    divEl.textContent = formatNumber(totalShown, 0);
   }
   if (divSubEl) {
-    if (state.rpas.length > 0 && state.rpas.length === divCount) {
-      divSubEl.textContent = "regiões / distritos (IBGE)";
+    if (state.rpas.length > 0 && granular.length > 0) {
+      const parts = [`${state.rpas.length} regiões/distritos`];
+      if (urbanCount > 0) parts.push(`${urbanCount} urbanos`);
+      if (ruralCount > 0) parts.push(`${ruralCount} rurais`);
+      divSubEl.textContent = parts.join(" · ");
+    } else if (state.rpas.length > 0) {
+      divSubEl.textContent = `${state.rpas.length} regiões / distritos (IBGE)`;
+    } else if (ruralCount > 0 && urbanCount === 0) {
+      divSubEl.textContent = "setores / localidades rurais (IBGE)";
     } else if (state.neighborhoods[0]?.level === "census_tract") {
       divSubEl.textContent = "setores censitários (IBGE)";
-    } else if (state.neighborhoods.length > 0) {
-      divSubEl.textContent = "bairros oficiais (IBGE)";
+    } else if (granular.length > 0) {
+      divSubEl.textContent = ruralCount > 0
+        ? `${urbanCount} bairros · ${ruralCount} rurais (IBGE)`
+        : "bairros oficiais (IBGE)";
     } else {
       divSubEl.textContent = "malha municipal (IBGE)";
     }
@@ -139,8 +364,14 @@ export function renderRpaSvgMap() {
   const container = $("#rpa-map-container");
   if (!container) return;
 
-  const features = state.geoJson?.features;
-  if (!Array.isArray(features) || features.length === 0) {
+  const { districtFeatures, granularFeatures, allRawFeatures } = getGeoJsonLayerBuckets();
+  const granular = getGranularDivisions();
+  const boundsPool =
+    districtFeatures.length > 0 || granularFeatures.length > 0
+      ? [...districtFeatures, ...granularFeatures]
+      : allRawFeatures;
+
+  if (!Array.isArray(boundsPool) || boundsPool.length === 0) {
     container.innerHTML = `<p class="empty-state">Use os botões de região abaixo para explorar o território.</p>`;
     return;
   }
@@ -150,7 +381,7 @@ export function renderRpaSvgMap() {
   let minLat = Infinity;
   let maxLat = -Infinity;
 
-  features.forEach((f) => {
+  boundsPool.forEach((f) => {
     iterCoords(f.geometry, ([lon, lat]) => {
       if (lon < minLon) minLon = lon;
       if (lon > maxLon) maxLon = lon;
@@ -189,80 +420,311 @@ export function renderRpaSvgMap() {
       })
       .join(" ") + " Z";
 
-  const denseMap = features.length > 18;
-  const ultraDenseMap = features.length > 120;
+  const featurePathD = (geom) => {
+    if (geom?.type === "Polygon") {
+      return geom.coordinates.map(ringToPath).join(" ");
+    }
+    if (geom?.type === "MultiPolygon") {
+      return geom.coordinates.map((poly) => poly.map(ringToPath).join(" ")).join(" ");
+    }
+    return "";
+  };
+
+  const featureCentroid = (geom) => {
+    let sumX = 0;
+    let sumY = 0;
+    let count = 0;
+    iterCoords(geom, (coord) => {
+      const [x, y] = project(coord);
+      sumX += x;
+      sumY += y;
+      count += 1;
+    });
+    return count ? [sumX / count, sumY / count] : [svgWidth / 2, svgHeight / 2];
+  };
+
+  const canClusterFromGranular = canClusterFeaturesIntoRpas(granularFeatures, granular);
+  const hasDistrictLayer =
+    (state.rpas.length > 0 && districtFeatures.length >= 2) || canClusterFromGranular;
+  const hasGranularLayer = granularFeatures.length > 0;
+  const canToggleLayers = hasDistrictLayer && hasGranularLayer;
+  const effectiveMode = getEffectiveMapLayerMode();
+
   const activeTargetId = state.selectedTerritoryId || state.selectedRpaId;
   const isWholeMunicipality = Boolean(
     state.activeMunicipality && activeTargetId === state.activeMunicipality.id
   );
+  const activeGranularObj = granular.find((d) => d.id === activeTargetId);
+  const selectedRpaForHighlight =
+    state.rpas.find((r) => r.id === state.selectedRpaId)?.id ||
+    (activeGranularObj ? resolveParentRpaId(activeGranularObj, state.rpas, granular) : null);
 
-  const hasActiveFeatureInMap = features.some((ft) => {
-    const ftId = extractFeatureTerritoryId(ft);
-    return ftId === activeTargetId || ftId === state.selectedRpaId;
-  });
+  const mappedRpaIds = new Set();
+  let shapesHtml = "";
+  let renderedCount = 0;
+  let hasRuralRendered = false;
+  let hasUrbanRendered = false;
 
-  const shapesHtml = features
-    .map((f, idx) => {
-      const id = extractFeatureTerritoryId(f);
-      const label = extractFeatureLabel(f);
-      const active = id === activeTargetId || id === state.selectedRpaId;
-      const geom = f.geometry;
-      let d = "";
-      if (geom?.type === "Polygon") {
-        d = geom.coordinates.map(ringToPath).join(" ");
-      } else if (geom?.type === "MultiPolygon") {
-        d = geom.coordinates.map((poly) => poly.map(ringToPath).join(" ")).join(" ");
-      }
+  if (effectiveMode === "district" && hasDistrictLayer) {
+    if (districtFeatures.length >= 2) {
+      renderedCount = districtFeatures.length;
+      const denseMap = districtFeatures.length > 18;
+      const ultraDenseMap = districtFeatures.length > 120;
+      const hasActive = districtFeatures.some((ft) => {
+        const ftId = resolveFeatureCanonicalId(ft);
+        return ftId === activeTargetId || ftId === selectedRpaForHighlight;
+      });
+      shapesHtml = districtFeatures
+        .map((f, idx) => {
+          const id = resolveFeatureCanonicalId(f);
+          mappedRpaIds.add(id);
+          const label = extractFeatureLabel(f);
+          const active = id === activeTargetId || id === selectedRpaForHighlight;
+          const rpaObj = state.rpas.find((r) => r.id === id);
+          const ruralCls =
+            (f.properties?.zone_kind === "rural" || (rpaObj && isRuralTerritory(rpaObj)))
+              ? "is-rural"
+              : "";
+          if (ruralCls) hasRuralRendered = true;
+          else hasUrbanRendered = true;
+          const d = featurePathD(f.geometry);
+          const [cx, cy] = featureCentroid(f.geometry);
+          const labelCls = denseMap
+            ? "rpa-label dense-selected"
+            : `rpa-label ${active ? "active" : ""}`;
+          const labelMarkup =
+            !denseMap || active
+              ? `<text class="${labelCls}" x="${cx.toFixed(1)}" y="${cy.toFixed(1)}">${escapeHtml(label)}</text>`
+              : "";
+          const hasTabStop = (hasActive && active) || (!hasActive && idx === 0);
+          return `
+            <g data-rpa-id="${escapeHtml(id)}">
+              <path
+                class="rpa-shape ${denseMap ? "dense" : ""} ${ultraDenseMap ? "ultra-dense" : ""} ${ruralCls} ${active ? "active" : ""}"
+                d="${escapeHtml(d)}"
+                role="button"
+                tabindex="${hasTabStop ? "0" : "-1"}"
+                aria-label="Selecionar ${escapeHtml(label)}"
+                data-rpa-id="${escapeHtml(id)}"
+                data-label="${escapeHtml(label)}"
+              ><title>${escapeHtml(label)}</title></path>
+              ${labelMarkup}
+            </g>
+          `;
+        })
+        .join("");
+    } else {
+      // Agrega bairros por RPA/Distrito em clusters clicáveis no mapa
+      const clusters = new Map();
+      const unassigned = [];
+      granularFeatures.forEach((f) => {
+        const parentRpa = resolveParentRpaId(f, state.rpas, granular);
+        if (parentRpa) {
+          mappedRpaIds.add(parentRpa);
+          if (!clusters.has(parentRpa)) clusters.set(parentRpa, []);
+          clusters.get(parentRpa).push(f);
+        } else {
+          unassigned.push(f);
+        }
+      });
 
-      let labelMarkup = "";
-      if (!denseMap || active) {
-        let sumX = 0;
-        let sumY = 0;
-        let count = 0;
-        iterCoords(geom, (coord) => {
-          const [x, y] = project(coord);
-          sumX += x;
-          sumY += y;
-          count += 1;
-        });
-        const cx = count ? (sumX / count).toFixed(1) : svgWidth / 2;
-        const cy = count ? (sumY / count).toFixed(1) : svgHeight / 2;
-        const labelCls = denseMap ? "rpa-label dense-selected" : `rpa-label ${active ? "active" : ""}`;
-        labelMarkup = `<text class="${labelCls}" x="${cx}" y="${cy}">${escapeHtml(label)}</text>`;
-      }
+      const rpaById = new Map(state.rpas.map((r) => [r.id, r]));
+      const clusterEntries = Array.from(clusters.entries());
+      renderedCount = clusterEntries.length + unassigned.length;
+      const hasActiveCluster =
+        clusterEntries.some(([rid]) => rid === selectedRpaForHighlight || rid === activeTargetId) ||
+        unassigned.some((f) => extractFeatureTerritoryId(f) === activeTargetId);
 
-    const hasSelectedTabStop =
-      (hasActiveFeatureInMap && active) || (!hasActiveFeatureInMap && idx === 0);
+      const clusterMarkup = clusterEntries
+        .map(([rid, feats], idx) => {
+          const rpaObj = rpaById.get(rid);
+          const rpaName = rpaObj?.name || rid;
+          const active = rid === selectedRpaForHighlight || rid === activeTargetId;
+          let sumX = 0;
+          let sumY = 0;
+          const paths = feats
+            .map((f) => {
+              const d = featurePathD(f.geometry);
+              const [fx, fy] = featureCentroid(f.geometry);
+              sumX += fx;
+              sumY += fy;
+              return `<path class="rpa-shape ultra-dense ${active ? "active" : ""}" d="${escapeHtml(d)}"/>`;
+            })
+            .join("");
+          const cx = feats.length ? (sumX / feats.length).toFixed(1) : (svgWidth / 2).toFixed(1);
+          const cy = feats.length ? (sumY / feats.length).toFixed(1) : (svgHeight / 2).toFixed(1);
+          const shortRpa = rpaName.split("—")[0].trim();
+          const hasTabStop = (hasActiveCluster && active) || (!hasActiveCluster && idx === 0);
+          return `
+            <g
+              class="rpa-cluster ${active ? "active" : ""}"
+              role="button"
+              tabindex="${hasTabStop ? "0" : "-1"}"
+              aria-label="Selecionar ${escapeHtml(rpaName)} (${feats.length} divisões)"
+              data-rpa-id="${escapeHtml(rid)}"
+              data-label="${escapeHtml(rpaName)}"
+            >
+              <title>${escapeHtml(rpaName)} (${feats.length} divisões)</title>
+              ${paths}
+              <text class="rpa-label dense-selected ${active ? "active" : ""}" x="${cx}" y="${cy}">${escapeHtml(shortRpa)}</text>
+            </g>
+          `;
+        })
+        .join("");
 
-    return `
-        <g data-rpa-id="${escapeHtml(id)}">
-          <path
-            class="rpa-shape ${denseMap ? "dense" : ""} ${ultraDenseMap ? "ultra-dense" : ""} ${active ? "active" : ""}"
-            d="${escapeHtml(d)}"
-            role="button"
-            tabindex="${hasSelectedTabStop ? "0" : "-1"}"
-            aria-label="Selecionar ${escapeHtml(label)}"
-            data-rpa-id="${escapeHtml(id)}"
-            data-label="${escapeHtml(label)}"
-          ><title>${escapeHtml(label)}</title></path>
-          ${labelMarkup}
-        </g>
-      `;
-    })
-    .join("");
+      const unassignedMarkup = unassigned
+        .map((f, uIdx) => {
+          const id = extractFeatureTerritoryId(f);
+          const label = extractFeatureLabel(f);
+          const active = id === activeTargetId;
+          const d = featurePathD(f.geometry);
+          const hasTabStop = !hasActiveCluster && clusterEntries.length === 0 && uIdx === 0;
+          return `
+            <g data-rpa-id="${escapeHtml(id)}">
+              <path
+                class="rpa-shape ultra-dense ${isRuralFeature(f) ? "is-rural" : ""} ${active ? "active" : ""}"
+                d="${escapeHtml(d)}"
+                role="button"
+                tabindex="${hasTabStop ? "0" : "-1"}"
+                aria-label="Selecionar ${escapeHtml(label)}"
+                data-rpa-id="${escapeHtml(id)}"
+                data-label="${escapeHtml(label)}"
+              ><title>${escapeHtml(label)}</title></path>
+            </g>
+          `;
+        })
+        .join("");
+
+      shapesHtml = clusterMarkup + unassignedMarkup;
+    }
+  } else {
+    // Visão detalhada: Bairros Urbanos + Zona Rural / Setores (e distritos sem subdivisões)
+    const renderFeatures = granularFeatures.length > 0 ? [...granularFeatures] : [...allRawFeatures];
+    if (districtFeatures.length >= 2 && granularFeatures.length > 0) {
+      const coveredDists = new Set();
+      granularFeatures.forEach((f) => {
+        const pid = resolveParentRpaId(f, state.rpas, granular);
+        if (pid) coveredDists.add(pid);
+      });
+      districtFeatures.forEach((df) => {
+        const did = resolveFeatureCanonicalId(df);
+        if (did && !coveredDists.has(did)) renderFeatures.push(df);
+      });
+    }
+
+    // Painter's algorithm: distritos sem subdivisão -> setores rurais (grandes) -> bairros urbanos (menores no centro, acima)
+    const paintOrder = (f) => {
+      const p = f?.properties || {};
+      if (p.level === "rpa_or_district" || p.layer_kind === "district") return 0;
+      if (isRuralFeature(f)) return 1;
+      return 2;
+    };
+    renderFeatures.sort((a, b) => paintOrder(a) - paintOrder(b));
+
+    renderedCount = renderFeatures.length;
+    const denseMap = renderFeatures.length > 18;
+    const ultraDenseMap = renderFeatures.length > 120;
+    const hasActiveFeatureInMap = renderFeatures.some((ft) => {
+      const ftId = resolveFeatureCanonicalId(ft);
+      return ftId === activeTargetId || ftId === state.selectedRpaId;
+    });
+
+    shapesHtml = renderFeatures
+      .map((f, idx) => {
+        const id = resolveFeatureCanonicalId(f);
+        const label = extractFeatureLabel(f);
+        const parentRpa = resolveParentRpaId(f, state.rpas, granular);
+        if (parentRpa) mappedRpaIds.add(parentRpa);
+        if (state.rpas.some((r) => r.id === id)) mappedRpaIds.add(id);
+
+        const active = id === activeTargetId || id === state.selectedRpaId;
+        const inSelectedRpa =
+          !active &&
+          selectedRpaForHighlight &&
+          parentRpa === selectedRpaForHighlight;
+        const ruralFlag = isRuralFeature(f);
+        if (ruralFlag) hasRuralRendered = true;
+        else hasUrbanRendered = true;
+        const ruralCls = ruralFlag ? "is-rural" : "";
+        const d = featurePathD(f.geometry);
+
+        let labelMarkup = "";
+        if (!denseMap || active) {
+          const [cx, cy] = featureCentroid(f.geometry);
+          const labelCls = denseMap
+            ? "rpa-label dense-selected"
+            : `rpa-label ${active ? "active" : ""}`;
+          labelMarkup = `<text class="${labelCls}" x="${cx.toFixed(1)}" y="${cy.toFixed(1)}">${escapeHtml(label)}</text>`;
+        }
+
+        const hasSelectedTabStop =
+          (hasActiveFeatureInMap && active) || (!hasActiveFeatureInMap && idx === 0);
+
+        return `
+          <g data-rpa-id="${escapeHtml(id)}">
+            <path
+              class="rpa-shape ${denseMap ? "dense" : ""} ${ultraDenseMap ? "ultra-dense" : ""} ${ruralCls} ${inSelectedRpa ? "in-selected-rpa" : ""} ${active ? "active" : ""}"
+              d="${escapeHtml(d)}"
+              role="button"
+              tabindex="${hasSelectedTabStop ? "0" : "-1"}"
+              aria-label="Selecionar ${escapeHtml(label)}"
+              data-rpa-id="${escapeHtml(id)}"
+              data-label="${escapeHtml(label)}"
+            ><title>${escapeHtml(label)}</title></path>
+            ${labelMarkup}
+          </g>
+        `;
+      })
+      .join("");
+  }
 
   const cityLabel = state.activeMunicipality
     ? `${state.activeMunicipality.name}/${state.activeMunicipality.uf}`
     : "território";
   const layerSource = state.geoJson?.source ? ` · ${state.geoJson.source}` : "";
+  const activeRpaObj = selectedRpaForHighlight
+    ? state.rpas.find((r) => r.id === selectedRpaForHighlight)
+    : null;
   const scopeHudHtml =
-    !isWholeMunicipality && state.activeMunicipality
-      ? `<button type="button" class="map-hud-pill map-hud-reset-scope" id="btn-map-whole-city" title="Voltar para visão do município inteiro">← Município inteiro</button>`
-      : `<span class="map-hud-pill map-hud-status">Município inteiro · Clique em uma divisão</span>`;
+    activeGranularObj && activeRpaObj
+      ? `<button type="button" class="map-hud-pill map-hud-reset-scope" id="btn-map-back-rpa" data-target-id="${escapeHtml(activeRpaObj.id)}" title="Voltar para ${escapeHtml(activeRpaObj.name)}">← ${escapeHtml(activeRpaObj.name)}</button>`
+      : !isWholeMunicipality && state.activeMunicipality
+        ? `<button type="button" class="map-hud-pill map-hud-reset-scope" id="btn-map-whole-city" title="Voltar para visão do município inteiro">← Município inteiro</button>`
+        : `<span class="map-hud-pill map-hud-status">Município inteiro · Clique no mapa</span>`;
+
+  const layerSwitchHtml = canToggleLayers
+    ? `<div class="map-layer-switch" role="group" aria-label="Nível do mapa">
+         <button type="button" class="map-layer-btn ${effectiveMode === "district" ? "active" : ""}" data-layer-mode="district" aria-pressed="${effectiveMode === "district"}">RPA / Distrito</button>
+         <button type="button" class="map-layer-btn ${effectiveMode === "neighborhood" ? "active" : ""}" data-layer-mode="neighborhood" aria-pressed="${effectiveMode === "neighborhood"}">Bairro / Rural</button>
+       </div>`
+    : "";
+
+  const unmappedRpas =
+    state.rpas.length > 0
+      ? state.rpas.filter((r) => !mappedRpaIds.has(r.id))
+      : [];
+  const coverageNoteHtml =
+    unmappedRpas.length > 0 && unmappedRpas.length < state.rpas.length
+      ? `<p class="map-coverage-note">
+           A malha vetorial atual cobre apenas parte da área urbana/sede. Os demais distritos e áreas rurais (<strong>${escapeHtml(unmappedRpas.map((r) => r.name).join(", "))}</strong>) podem ser abertos nos botões abaixo ou no seletor.
+         </p>`
+      : "";
+
+  const zoneLegendHtml =
+    hasRuralRendered && hasUrbanRendered
+      ? `<div class="map-zone-legend" aria-label="Legenda de zonas">
+           <span class="map-zone-legend-item"><span class="map-zone-swatch is-urban" aria-hidden="true"></span>Sede / Urbano</span>
+           <span class="map-zone-legend-item"><span class="map-zone-swatch is-rural" aria-hidden="true"></span>Zona Rural / Distrito</span>
+         </div>`
+      : "";
+
+  const captionEntity =
+    effectiveMode === "district" ? "regiões / distritos agregados" : "divisões territoriais";
 
   container.innerHTML = `
     <div class="map-hud-top">
       ${scopeHudHtml}
+      ${layerSwitchHtml}
       <div class="map-hud-controls" role="group" aria-label="Controles de zoom do mapa">
         <button type="button" class="map-hud-btn" data-map-zoom="in" aria-label="Aproximar mapa" title="Aproximar">+</button>
         <button type="button" class="map-hud-btn" data-map-zoom="out" aria-label="Afastar mapa" title="Afastar">−</button>
@@ -275,7 +737,9 @@ export function renderRpaSvgMap() {
       </g>
     </svg>
     <div id="map-hover-tooltip" class="map-hover-tooltip" hidden role="status"></div>
-    <p class="map-layer-caption">${escapeHtml(features.length)} divisões oficiais${escapeHtml(layerSource)}</p>
+    <p class="map-layer-caption">${escapeHtml(renderedCount)} ${escapeHtml(captionEntity)}${escapeHtml(layerSource)}</p>
+    ${zoneLegendHtml}
+    ${coverageNoteHtml}
   `;
 
   const svgEl = container.querySelector(".territory-svg");
@@ -295,6 +759,16 @@ export function renderRpaSvgMap() {
 
   container.querySelector("#btn-map-whole-city")?.addEventListener("click", () => {
     if (state.activeMunicipality) selectRpa(state.activeMunicipality.id);
+  });
+  container.querySelector("#btn-map-back-rpa")?.addEventListener("click", (ev) => {
+    const targetId = ev.currentTarget.dataset.targetId;
+    if (targetId) selectRpa(targetId);
+  });
+  container.querySelectorAll("[data-layer-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mapLayerMode = btn.dataset.layerMode || "auto";
+      renderRpaSvgMap();
+    });
   });
 
   container.querySelectorAll("[data-map-zoom]").forEach((btn) => {
@@ -400,7 +874,7 @@ export function renderRpaSvgMap() {
         return;
       }
 
-      const shape = ev.target?.closest?.(".rpa-shape");
+      const shape = ev.target?.closest?.(".rpa-cluster, .rpa-shape");
       if (shape && tooltipEl) {
         const label = shape.dataset.label || "";
         const rect = container.getBoundingClientRect();
@@ -432,7 +906,7 @@ export function renderRpaSvgMap() {
     });
   }
 
-  const shapeNodes = Array.from(container.querySelectorAll(".rpa-shape"));
+  const shapeNodes = Array.from(container.querySelectorAll(".rpa-cluster, path.rpa-shape[data-rpa-id]"));
   shapeNodes.forEach((shape, idx) => {
     const handleSelect = () => {
       if (suppressClickAfterDrag) {
@@ -472,6 +946,7 @@ export function renderRpaChips() {
 
   const mun = state.activeMunicipality;
   const activeId = state.selectedTerritoryId || state.selectedRpaId;
+  const granular = getGranularDivisions();
   const chips = [];
 
   if (mun) {
@@ -488,41 +963,56 @@ export function renderRpaChips() {
 
   if (state.rpas.length > 0) {
     state.rpas.forEach((rpa) => {
+      const isSelected = rpa.id === activeId || rpa.id === state.selectedRpaId;
+      const isRuralDist =
+        isRuralTerritory(rpa) &&
+        !(rpa.metadata && rpa.metadata.is_seat_district === true) &&
+        normalizeTerrName(rpa.name) !== normalizeTerrName(mun?.name || "");
+      const subCount = getDivisionsForRpa(rpa.id).length;
+      const tag = isRuralDist
+        ? `<span class="chip-zone-tag">Rural</span>`
+        : subCount > 0
+          ? `<span class="chip-zone-tag">${escapeHtml(subCount)}</span>`
+          : "";
       chips.push(`
         <button
           type="button"
-          class="chip ${rpa.id === activeId || rpa.id === state.selectedRpaId ? "active" : ""}"
+          class="chip ${isSelected ? "active" : ""}"
           data-rpa-id="${escapeHtml(rpa.id)}"
         >
-          ${escapeHtml(rpa.name)}
+          ${escapeHtml(rpa.name)}${tag}
         </button>
       `);
     });
-  } else if (state.neighborhoods.length > 0) {
+  } else if (granular.length > 0) {
     const maxChips = 18;
-    const subset = state.neighborhoods.slice(0, maxChips);
-    const activeNb = state.neighborhoods.find((b) => b.id === activeId);
+    const subset = granular.slice(0, maxChips);
+    const activeNb = granular.find((b) => b.id === activeId);
     if (activeNb && !subset.some((b) => b.id === activeNb.id)) {
       subset.unshift(activeNb);
     }
     subset.forEach((nb) => {
+      const ruralTag =
+        isRuralTerritory(nb) && !/rural/i.test(nb.name)
+          ? `<span class="chip-zone-tag">Rural</span>`
+          : "";
       chips.push(`
         <button
           type="button"
           class="chip ${nb.id === activeId ? "active" : ""}"
           data-rpa-id="${escapeHtml(nb.id)}"
         >
-          ${escapeHtml(nb.name)}
+          ${escapeHtml(nb.name)}${ruralTag}
         </button>
       `);
     });
-    if (state.neighborhoods.length > maxChips) {
+    if (granular.length > maxChips) {
       const subUnitLabel =
-        state.neighborhoods[0]?.level === "census_tract"
+        granular[0]?.level === "census_tract"
           ? "setores no seletor abaixo"
-          : "bairros no seletor abaixo";
+          : "bairros/localidades no seletor abaixo";
       chips.push(
-        `<span class="badge badge-muted">+${escapeHtml(state.neighborhoods.length - maxChips)} ${escapeHtml(subUnitLabel)}</span>`
+        `<span class="badge badge-muted">+${escapeHtml(granular.length - maxChips)} ${escapeHtml(subUnitLabel)}</span>`
       );
     }
   }
@@ -534,30 +1024,151 @@ export function renderRpaChips() {
   });
 }
 
-export async function selectRpa(rpaId) {
-  const isRpa = state.rpas.some((r) => r.id === rpaId);
-  const nbObj = state.neighborhoods.find((n) => n.id === rpaId);
-  const isNeighborhood = Boolean(nbObj);
-  if (isRpa || (state.activeMunicipality && rpaId === state.activeMunicipality.id)) {
-    state.selectedRpaId = rpaId;
-  } else if (isNeighborhood) {
-    if (state.rpas.length === 0) {
-      state.selectedRpaId = rpaId;
-    } else if (nbObj.parent_id && state.rpas.some((r) => r.id === nbObj.parent_id)) {
-      state.selectedRpaId = nbObj.parent_id;
+export function syncBairroSelectOptions() {
+  const bairroBlock = $("#bairro-filter-block");
+  const bairroSelect = $("#bairro-select");
+  if (!bairroSelect) return;
+
+  const mun = state.activeMunicipality;
+  const granular = getGranularDivisions();
+  if (bairroBlock) {
+    bairroBlock.hidden = granular.length === 0;
+    const lbl = bairroBlock.querySelector('label[for="bairro-select"]');
+    if (lbl) {
+      const hasRural = granular.some(isRuralTerritory);
+      if (granular.length > 0 && granular.every((d) => d.level === "census_tract")) {
+        lbl.textContent = hasRural
+          ? "Filtrar por setor urbano ou zona rural (IBGE)"
+          : "Filtrar por setor censitário oficial (IBGE)";
+      } else {
+        lbl.textContent = "Filtrar por bairro, localidade ou zona rural";
+      }
     }
   }
-  state.selectedTerritoryId = rpaId;
-  const bairroSelect = $("#bairro-select");
-  if (bairroSelect) {
-    bairroSelect.value = isNeighborhood ? rpaId : "";
+
+  if (granular.length === 0) {
+    bairroSelect.innerHTML = `<option value="">Sem subdivisões de bairro cadastradas</option>`;
+    return;
   }
-  renderRpaSvgMap();
-  renderRpaChips();
-  await loadTerritoryDossier(rpaId, isRpa || rpaId === state.activeMunicipality?.id);
+
+  const activeRpa = state.rpas.find((r) => r.id === state.selectedRpaId) || null;
+  const activeGranular = granular.find((d) => d.id === state.selectedTerritoryId) || null;
+  const scopeRpa =
+    activeRpa ||
+    (activeGranular
+      ? state.rpas.find((r) => r.id === resolveParentRpaId(activeGranular, state.rpas, granular)) || null
+      : null);
+
+  const renderGroupOpts = (items) =>
+    items
+      .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`)
+      .join("");
+
+  const parts = [];
+  if (scopeRpa) {
+    const scoped = getDivisionsForRpa(scopeRpa.id);
+    if (scoped.length === 0) {
+      parts.push(
+        `<option value="">Todo o recorte: ${escapeHtml(scopeRpa.name)} (área rural / sem subdivisões de bairro)</option>`
+      );
+      bairroSelect.innerHTML = parts.join("");
+      bairroSelect.value = "";
+      return;
+    }
+    const urban = scoped.filter((d) => !isRuralTerritory(d));
+    const rural = scoped.filter(isRuralTerritory);
+    parts.push(
+      `<option value="">Todos de ${escapeHtml(scopeRpa.name)} (${escapeHtml(scoped.length)} divisões)</option>`
+    );
+    if (urban.length > 0 && rural.length > 0) {
+      parts.push(`<optgroup label="Bairros Urbanos">${renderGroupOpts(urban)}</optgroup>`);
+      parts.push(
+        `<optgroup label="Zona Rural · Povoados e Setores">${renderGroupOpts(rural)}</optgroup>`
+      );
+    } else {
+      parts.push(renderGroupOpts(scoped));
+    }
+  } else {
+    const munName = mun?.name || "Município";
+    parts.push(
+      `<option value="">Todo o município: ${escapeHtml(munName)} (${escapeHtml(granular.length)} bairros e localidades)</option>`
+    );
+    if (state.rpas.length > 0) {
+      const grouped = new Map(state.rpas.map((r) => [r.id, []]));
+      const unassigned = [];
+      for (const d of granular) {
+        const pid = resolveParentRpaId(d, state.rpas, granular);
+        if (pid && grouped.has(pid)) grouped.get(pid).push(d);
+        else unassigned.push(d);
+      }
+      for (const rpa of state.rpas) {
+        const list = grouped.get(rpa.id) || [];
+        if (list.length > 0) {
+          parts.push(
+            `<optgroup label="${escapeHtml(rpa.name)} (${escapeHtml(list.length)})">${renderGroupOpts(list)}</optgroup>`
+          );
+        }
+      }
+      if (unassigned.length > 0) {
+        const unUrban = unassigned.filter((d) => !isRuralTerritory(d));
+        const unRural = unassigned.filter(isRuralTerritory);
+        if (unUrban.length > 0) {
+          parts.push(
+            `<optgroup label="Bairros sem distrito vinculado">${renderGroupOpts(unUrban)}</optgroup>`
+          );
+        }
+        if (unRural.length > 0) {
+          parts.push(
+            `<optgroup label="Zona Rural · Povoados e Setores">${renderGroupOpts(unRural)}</optgroup>`
+          );
+        }
+      }
+    } else {
+      const urban = granular.filter((d) => !isRuralTerritory(d));
+      const rural = granular.filter(isRuralTerritory);
+      if (urban.length > 0 && rural.length > 0) {
+        parts.push(`<optgroup label="Bairros Urbanos">${renderGroupOpts(urban)}</optgroup>`);
+        parts.push(
+          `<optgroup label="Zona Rural · Povoados e Setores">${renderGroupOpts(rural)}</optgroup>`
+        );
+      } else {
+        parts.push(renderGroupOpts(granular));
+      }
+    }
+  }
+
+  bairroSelect.innerHTML = parts.join("");
+  bairroSelect.value =
+    activeGranular && bairroSelect.querySelector(`option[value="${CSS.escape(activeGranular.id)}"]`)
+      ? activeGranular.id
+      : "";
 }
 
-export async function loadTerritoryDossier(territoryId, updateBairros = false) {
+export async function selectRpa(rpaId) {
+  const munId = state.activeMunicipality?.id || null;
+  const isRpa = state.rpas.some((r) => r.id === rpaId);
+  const granular = getGranularDivisions();
+  const granObj = granular.find((n) => n.id === rpaId) || null;
+  const targetId = rpaId || munId;
+
+  if (isRpa || (munId && targetId === munId)) {
+    state.selectedRpaId = targetId;
+  } else if (granObj) {
+    const resolvedParent = resolveParentRpaId(granObj, state.rpas, granular);
+    state.selectedRpaId = resolvedParent || (state.rpas.length === 0 ? targetId : munId);
+  }
+  state.selectedTerritoryId = targetId;
+
+  syncBairroSelectOptions();
+  renderRpaChips();
+  renderRpaSvgMap();
+  renderCityHeroStage();
+  if (targetId) {
+    await loadTerritoryDossier(targetId);
+  }
+}
+
+export async function loadTerritoryDossier(territoryId) {
   const card = $("#territory-dossier-card");
   if (!card) return;
   renderSkeletonRows(card, 4);
@@ -582,23 +1193,6 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
       amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
     const territoryRep = repRes.status === "fulfilled" ? repRes.value : null;
     const t = dossier.territory;
-
-    if (updateBairros) {
-      const bairroSelect = $("#bairro-select");
-      if (bairroSelect) {
-        const directChildren = dossier.children || [];
-        const listForSelect = directChildren.length > 0 ? directChildren : state.neighborhoods;
-        const scopeLabel = t.level === "municipality" ? `${t.name} (todo o município)` : t.name;
-        bairroSelect.innerHTML =
-          `<option value="">Ver toda a ${escapeHtml(scopeLabel)} (${escapeHtml(listForSelect.length)} divisões)</option>` +
-          listForSelect
-            .map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)}</option>`)
-            .join("");
-        if (state.neighborhoods.some((b) => b.id === state.selectedTerritoryId)) {
-          bairroSelect.value = state.selectedTerritoryId;
-        }
-      }
-    }
 
     const indicatorsHtml =
       dossier.indicators && dossier.indicators.length > 0
@@ -806,8 +1400,84 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
     const repOi = territoryRep?.official_outcome_index || null;
     const repLoad = territoryRep?.structural_load || null;
     const repBlind = repOi?.epistemic_blind_spot || null;
+    const repD1 = territoryRep?.disclosure_level1 || null;
+    const repData = territoryRep?.reputation || null;
     const ppmToPctStr = (ppm) =>
       ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
+
+    let decodedCue = null;
+    if (repD1?.packed_byte !== undefined && repD1?.packed_byte !== null) {
+      try {
+        decodedCue = decodeLevel1PackedByte(repD1.packed_byte);
+      } catch {
+        decodedCue = null;
+      }
+    }
+
+    let wasmDiag = null;
+    if (
+      repOi &&
+      (repOi.s_epi_ppm != null || repOi.s_vital_ppm != null || repOi.s_gov_ppm != null)
+    ) {
+      const absorbedStep = Boolean(repOi.critical_vital_alert);
+      wasmDiag = await wasmDiagnoseTrajectory([
+        {
+          s_epi: repOi.s_epi_ppm ?? null,
+          s_vital: absorbedStep ? null : (repOi.s_vital_ppm ?? null),
+          s_gov: repOi.s_gov_ppm ?? null,
+          theta_basin: null,
+          absorbed: absorbedStep,
+          reserve: 0
+        }
+      ]);
+    }
+
+    const level1DossierHtml = repD1
+      ? `
+        <section class="level1-cue-panel" aria-label="Nível 1 — Leitura Rápida do Território (<=10 bits/s)">
+          <div class="level1-cue-header">
+            <strong>Nível 1 · 1 Olhar (&le;10 bits/s)</strong>
+            <span class="badge badge-muted">
+              ${
+                decodedCue
+                  ? `8 bits/cue · ${escapeHtml(decodedCue.regime)} · Eixo ${escapeHtml(decodedCue.binding_axis)}`
+                  : "Decisão Síncrona"
+              }
+            </span>
+          </div>
+          <div class="level1-cue-grid">
+            <div class="level1-cue-item">
+              <span class="level1-cue-label">Regime / Veredicto</span>
+              <strong class="level1-cue-value">
+                <span class="badge ${repData ? verdictBadgeClass(repData.verdict) : "badge-muted"}">${escapeHtml(repD1.regime_label || repData?.verdict_label || "Em apuração")}</span>
+              </strong>
+            </div>
+            <div class="level1-cue-item">
+              <span class="level1-cue-label">Eixo Limitante</span>
+              <strong class="level1-cue-value">${escapeHtml(repD1.binding_axis || repOi?.binding_axis || "Sem gargalo ativo")}</strong>
+            </div>
+            <div class="level1-cue-item">
+              <span class="level1-cue-label">Alerta Vital / Opacidade</span>
+              <strong class="level1-cue-value">
+                ${
+                  repD1.vital_alert
+                    ? `<span class="badge badge-danger">Alerta Vital Crítico</span>`
+                    : repD1.opacity_alert
+                      ? `<span class="badge badge-danger">Opacidade Verificada${repOi?.opacity_penalty_pct ? ` (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)` : ""}</span>`
+                      : repD1.blind_spot_warning
+                        ? `<span class="badge badge-gold">Ponto Cego Epistêmico</span>`
+                        : `<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`
+                }
+              </strong>
+            </div>
+            <div class="level1-cue-item">
+              <span class="level1-cue-label">Cobertura Codd</span>
+              <strong class="level1-cue-value">${escapeHtml(repD1.codd_coverage_label || "Não auditado")}</strong>
+            </div>
+          </div>
+        </section>
+      `
+      : "";
 
     const blindSpotDossierHtml =
       repBlind && repBlind.warning
@@ -827,12 +1497,19 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
     const leontiefDossierHtml = repOi
       ? `
         <div class="section-block">
-          <h3>Dobra Leontief 3 Eixos &amp; Carga Estrutural (v_struct × v_op)</h3>
+          <h3>Superfícies Não-Compensáveis (Dobra Leontief) &amp; Carga Estrutural</h3>
           <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
-            <span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? ` · ${escapeHtml(repOi.final_score_pct)}%` : ""}</span>
-            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
-            ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
+            ${
+              repD1
+                ? repOi.final_score_pct !== null && repOi.final_score_pct !== undefined
+                  ? `<span class="badge ${outcomeBadgeClass(repOi)}">Piso Oficial: ${escapeHtml(repOi.final_score_pct)}%</span>`
+                  : ""
+                : `<span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? ` · ${escapeHtml(repOi.final_score_pct)}%` : ""}</span>
+                   ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+                   ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}`
+            }
             ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · v_struct ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × v_op ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}</span>` : ""}
+            ${wasmDiag && wasmDiag.ok ? `<span class="badge ${wasmDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM Diagnose: ${escapeHtml(wasmDiag.binding_axis)} (${wasmDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmDiag.abi_version)}` : "JS Fallback"})</span>` : ""}
           </div>
           <div class="axis-list">
             ${renderAxisBar("Eixo Vital (S_vital)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
@@ -877,6 +1554,8 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
           Enviar ${escapeHtml(sigTerm.singular)} aqui
         </button>
       </div>
+
+      ${level1DossierHtml}
 
       <div class="section-block">
         <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM)</h3>
@@ -965,6 +1644,7 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
     `;
 
     renderCityHeroStage(dossier, provenance);
+    loadCityWiki(state.activeMunicipality, dossier, provenance, territoryRep);
 
     card.querySelector(".js-new-signal-territory")?.addEventListener("click", (ev) => {
       const tid = ev.currentTarget.dataset.territoryId;
@@ -996,14 +1676,20 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
       title: "Erro ao carregar dossiê territorial",
       message: err.message,
       kind: err?.kind || "",
-      onRetry: () => loadTerritoryDossier(territoryId, updateBairros)
+      onRetry: () => loadTerritoryDossier(territoryId)
     });
+    if (state.activeMunicipality) {
+      loadCityWiki(state.activeMunicipality, null, null, null);
+    }
   }
 }
 
 export function populateTerritorySelects() {
   const mun = state.activeMunicipality;
   const munLabel = mun ? `${mun.name}/${mun.uf}` : "Município";
+  const granular = getGranularDivisions();
+  const rpaById = new Map(state.rpas.map((r) => [r.id, r]));
+
   const buildOptions = (includeAll) => {
     const parts = [];
     if (includeAll) {
@@ -1027,18 +1713,33 @@ export function populateTerritorySelects() {
           `</optgroup>`
       );
     }
-    if (state.neighborhoods.length) {
-      const nbGroupLabel =
-        state.neighborhoods[0]?.level === "census_tract"
-          ? "Setores Censitários de"
-          : "Bairros de";
-      parts.push(
-        `<optgroup label="${nbGroupLabel} ${escapeHtml(mun ? mun.name : "Município")}">` +
-          state.neighborhoods
-            .map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)}</option>`)
-            .join("") +
-          `</optgroup>`
-      );
+    if (granular.length) {
+      const urban = granular.filter((d) => !isRuralTerritory(d));
+      const rural = granular.filter(isRuralTerritory);
+      const formatDivOpt = (d) => {
+        const pid = resolveParentRpaId(d, state.rpas, granular);
+        const parentName = pid ? rpaById.get(pid)?.name : null;
+        const suffix = parentName ? ` (${parentName})` : "";
+        return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${escapeHtml(suffix)}</option>`;
+      };
+      if (urban.length) {
+        const urbanLabel =
+          urban[0]?.level === "census_tract"
+            ? "Setores Urbanos de"
+            : "Bairros Urbanos de";
+        parts.push(
+          `<optgroup label="${urbanLabel} ${escapeHtml(mun ? mun.name : "Município")}">` +
+            urban.map(formatDivOpt).join("") +
+            `</optgroup>`
+        );
+      }
+      if (rural.length) {
+        parts.push(
+          `<optgroup label="Zona Rural · Povoados e Setores">` +
+            rural.map(formatDivOpt).join("") +
+            `</optgroup>`
+        );
+      }
     }
     return parts.join("");
   };
@@ -1286,9 +1987,10 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
 
   beginAppLoading(`Carregando ${mun.name}/${mun.uf}…`);
   try {
-    const [rpasRes, nbRes, orgsRes, geoRes, refFacRes] = await Promise.allSettled([
+    const [rpasRes, nbRes, tractsRes, orgsRes, geoRes, refFacRes] = await Promise.allSettled([
       apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=rpa_or_district`),
       apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=neighborhood`),
+      apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=census_tract`),
       apiRequest(`/api/community-orgs?territory_id=${encodeURIComponent(mun.id)}&verified_only=true`),
       apiRequest(`/api/territories/${encodeURIComponent(mun.id)}/geojson`),
       apiRequest(`/api/facilities?territory_id=${encodeURIComponent(mun.id)}&facility_type=cras`)
@@ -1296,20 +1998,32 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
 
     state.rpas = rpasRes.status === "fulfilled" ? rpasRes.value : [];
     state.neighborhoods = nbRes.status === "fulfilled" ? nbRes.value : [];
-    if (state.rpas.length === 0 && state.neighborhoods.length === 0) {
-      try {
-        const tracts = await apiRequest(
-          `/api/territories?root_id=${encodeURIComponent(mun.id)}&level=census_tract`
-        );
-        if (Array.isArray(tracts) && tracts.length > 0) {
-          state.neighborhoods = tracts;
-        }
-      } catch {
-        // Sem setores cadastrados ainda
-      }
-    }
+    state.censusTracts =
+      tractsRes.status === "fulfilled" && Array.isArray(tractsRes.value) ? tractsRes.value : [];
     state.verifiedOrgs = orgsRes.status === "fulfilled" ? orgsRes.value : [];
     state.geoJson = geoRes.status === "fulfilled" ? geoRes.value : null;
+
+    if (
+      state.geoJson?.territories_updated === true ||
+      ((state.geoJson?.layers?.rural?.length || 0) > 0 && state.censusTracts.length === 0)
+    ) {
+      const [rpas2Res, nb2Res, tracts2Res] = await Promise.allSettled([
+        apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=rpa_or_district`),
+        apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=neighborhood`),
+        apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=census_tract`)
+      ]);
+      if (rpas2Res.status === "fulfilled" && Array.isArray(rpas2Res.value)) {
+        state.rpas = rpas2Res.value;
+      }
+      if (nb2Res.status === "fulfilled" && Array.isArray(nb2Res.value)) {
+        state.neighborhoods = nb2Res.value;
+      }
+      if (tracts2Res.status === "fulfilled" && Array.isArray(tracts2Res.value)) {
+        state.censusTracts = tracts2Res.value;
+      }
+    }
+
+    state.mapLayerMode = "auto";
     state.mapZoom = 1;
     state.mapPanX = 0;
     state.mapPanY = 0;
@@ -1336,18 +2050,7 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
       }
     }
 
-    const bairroBlock = $("#bairro-filter-block");
-    if (bairroBlock) {
-      bairroBlock.hidden = state.neighborhoods.length === 0;
-      const lbl = bairroBlock.querySelector('label[for="bairro-select"]');
-      if (lbl) {
-        lbl.textContent =
-          state.neighborhoods[0]?.level === "census_tract"
-            ? "Filtrar por setor censitário oficial (IBGE)"
-            : "Filtrar por bairro da região selecionada";
-      }
-    }
-
+    syncBairroSelectOptions();
     populateTerritorySelects();
     renderActiveCitiesChips();
     renderRpaChips();
@@ -1357,10 +2060,11 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
       Boolean(state.detectedLocationCityId) && state.detectedLocationCityId === mun.id;
     const locationPreferredId =
       preferredTerritoryId || (isUserLocationCity ? state.detectedLocationTerritoryId : null);
+    const granularAll = getGranularDivisions();
     const hasValidLocationTarget =
       Boolean(locationPreferredId) &&
       (state.rpas.some((r) => r.id === locationPreferredId) ||
-        state.neighborhoods.some((n) => n.id === locationPreferredId));
+        granularAll.some((n) => n.id === locationPreferredId));
     const initialTarget = hasValidLocationTarget ? locationPreferredId : mun.id;
     await selectRpa(initialTarget);
     const sigTerr = $("#signal-territory");
@@ -1784,22 +2488,14 @@ export function bindTerritoryEvents() {
   $("#bairro-select")?.addEventListener("change", (ev) => {
     const bairroId = ev.target.value;
     if (bairroId) {
-      state.selectedTerritoryId = bairroId;
-      if (state.rpas.length === 0) state.selectedRpaId = bairroId;
-      renderRpaSvgMap();
-      renderRpaChips();
-      loadTerritoryDossier(bairroId, false);
+      selectRpa(bairroId);
     } else {
       const fallbackId =
         (state.rpas.some((r) => r.id === state.selectedRpaId) && state.selectedRpaId) ||
         state.activeMunicipality?.id ||
         state.selectedRpaId;
       if (fallbackId) {
-        state.selectedTerritoryId = fallbackId;
-        state.selectedRpaId = fallbackId;
-        renderRpaSvgMap();
-        renderRpaChips();
-        loadTerritoryDossier(fallbackId, false);
+        selectRpa(fallbackId);
       }
     }
   });

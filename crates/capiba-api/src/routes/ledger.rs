@@ -5,11 +5,13 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_store::ledger_repo::{
-    LedgerCheckpointOut, create_signed_checkpoint, latest_checkpoint, verify_chain,
+    CheckpointProofBundle, LedgerCheckpointOut, create_signed_checkpoint, latest_checkpoint,
+    verify_chain,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::dto::CreateCheckpointReq;
@@ -18,20 +20,51 @@ use crate::scheduler::read_merkle_anchors;
 use crate::security::{authorize_operator_or_citizen, header_str};
 use crate::state::{AppState, run_db, run_dual_db};
 
-pub async fn ledger_verify_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let out = run_db(&state, |conn| {
-        let res = verify_chain(conn)?;
-        let cp = latest_checkpoint(conn)?;
-        Ok(json!({
+#[derive(Deserialize, Default)]
+pub struct LedgerVerifyQuery {
+    pub full: Option<bool>,
+}
+
+pub async fn ledger_verify_handler(
+    State(state): State<AppState>,
+    Query(q): Query<LedgerVerifyQuery>,
+) -> ApiResult<Json<Value>> {
+    let cp = state.oltp.latest_checkpoint().await?;
+    let proof_url = cp.as_ref().map(|c| format!("/api/ledger/proof/{}", c.id));
+    if q.full == Some(true) {
+        let res = state.oltp.verify_full_chain().await?;
+        Ok(Json(json!({
             "valid": res.valid,
             "checked_entries": res.checked_entries,
+            "delta_checked_entries": res.checked_entries,
+            "verify_mode": "full",
             "last_entry_hash": res.last_entry_hash,
             "error": res.error,
             "latest_checkpoint": cp,
-        }))
-    })
-    .await?;
-    Ok(Json(out))
+            "latest_checkpoint_proof_url": proof_url,
+        })))
+    } else {
+        let res = state.oltp.verify_incremental_from_checkpoint().await?;
+        Ok(Json(json!({
+            "valid": res.valid,
+            "checked_entries": res.checked_entries,
+            "delta_checked_entries": res.delta_checked_entries,
+            "verify_mode": res.verify_mode,
+            "checkpoint_seq_end": res.checkpoint_seq_end,
+            "last_entry_hash": res.last_entry_hash,
+            "error": res.error,
+            "latest_checkpoint": cp,
+            "latest_checkpoint_proof_url": proof_url,
+        })))
+    }
+}
+
+pub async fn ledger_checkpoint_proof_handler(
+    State(state): State<AppState>,
+    AxumPath(checkpoint_id): AxumPath<i64>,
+) -> ApiResult<Json<CheckpointProofBundle>> {
+    let proof = state.oltp.get_checkpoint_proof(checkpoint_id).await?;
+    Ok(Json(proof))
 }
 
 pub async fn ledger_checkpoint_handler(

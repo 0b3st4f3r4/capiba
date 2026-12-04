@@ -754,10 +754,24 @@ pub fn build_territory_evidence_bundle(
     let max_site_score = [t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score]
         .into_iter()
         .max()
-        .unwrap_or(850_000);
+        .unwrap_or(850_000)
+        .max(min_site_score);
+    let meng_bias_abs = epistemic_blind_spot
+        .as_ref()
+        .filter(|b| b.warning && b.meng_abs_bias_ppm > 0)
+        .map(|b| b.meng_abs_bias_ppm)
+        .unwrap_or(0);
+    let widened_bounds = if meng_bias_abs > 0 {
+        capiba_stoch::math::Interval::new(min_site_score, max_site_score)
+            .and_then(|raw| capiba_stoch::math::widen_before_seal(raw, meng_bias_abs, 1_500_000, 0))
+            .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
+            .unwrap_or((min_site_score, max_site_score))
+    } else {
+        (min_site_score, max_site_score)
+    };
     let bounds = Bounds {
-        lower_ppm: min_site_score,
-        upper_ppm: max_site_score.max(min_site_score),
+        lower_ppm: widened_bounds.0,
+        upper_ppm: widened_bounds.1.max(widened_bounds.0),
         capacity_ppm: DEFAULT_ACCEPT_PPM,
     };
 
@@ -832,6 +846,91 @@ pub fn build_territory_evidence_bundle(
         equivocation_certificates,
         regime,
     })
+}
+
+/// Enriquece `EvidenceBundle` via busca híbrida BM25 + vetorial no Lakehouse sob as 4 travas
+/// estocológicas (Zero PII, `NoGroundedEvidence` -> `FdeState::Neither`, Stevens Ordinal e
+/// `EmbeddingSpec` selado no `receipt_sha256`), sem jamais alterar `step(&State)` ou `Leontief`.
+pub async fn enrich_bundle_with_vector_lakehouse(
+    bundle: &mut EvidenceBundle,
+    prompt: &str,
+    vector_store: &dyn capiba_lakehouse::vector::HybridVectorLakehousePort,
+    embedder: &dyn capiba_lakehouse::vector::EmbeddingPort,
+) {
+    use capiba_lakehouse::vector::{
+        EvidenceProvenanceClass, HybridRetrievalOutcome, VectorCollection, VectorScopeFilter,
+    };
+
+    let Ok(versions) = vector_store.collection_versions() else {
+        return;
+    };
+    let active_cols: Vec<VectorCollection> = VectorCollection::ALL
+        .into_iter()
+        .filter(|col| versions.get(col.as_str()).copied().unwrap_or(0) > 0)
+        .collect();
+    if active_cols.is_empty() {
+        return;
+    }
+
+    let Ok(vecs) = embedder.embed_batch(&[prompt]).await else {
+        return;
+    };
+    let Some(query_vec) = vecs.into_iter().next() else {
+        return;
+    };
+
+    let filter = VectorScopeFilter {
+        territory_id: bundle.territory_id.clone(),
+        ..VectorScopeFilter::default()
+    };
+
+    for col in active_cols {
+        match vector_store
+            .hybrid_search(col, embedder.spec(), prompt, &query_vec, &filter, 3)
+            .await
+        {
+            Ok(HybridRetrievalOutcome::Hits {
+                dataset_version,
+                embedding_spec_sha256,
+                hits,
+            }) => {
+                bundle.tools_used = bundle.tools_used.saturating_add(1);
+                for hit in hits {
+                    let ref_id = format!("VEC:{}", hit.ref_id);
+                    bundle.valid_ref_ids.insert(ref_id.clone());
+                    let fde = match hit.provenance {
+                        EvidenceProvenanceClass::OfficialPrimary
+                        | EvidenceProvenanceClass::CorroboratedField => FdeState::True,
+                        EvidenceProvenanceClass::UnverifiedLead => FdeState::Neither,
+                    };
+                    bundle.sources_consulted.push(EvidenceSourceRef {
+                        ref_id: ref_id.clone(),
+                        label: format!("{} (#{}, v{})", col.as_str(), hit.rank_ordinal, dataset_version),
+                        fde: String::from(fde.as_str()),
+                        sha256: Some(hit.source_sha256_hex.clone()),
+                    });
+                    bundle.context_lines.push(format!("[{ref_id}] {}", hit.excerpt));
+                    bundle.evidence_hashes.push(format!(
+                        "vec:v{dataset_version}:{embedding_spec_sha256}:{}",
+                        hit.source_sha256_hex
+                    ));
+                    if matches!(hit.provenance, EvidenceProvenanceClass::UnverifiedLead) {
+                        bundle.fde_summary.neither_gaps += 1;
+                    } else {
+                        bundle.fde_summary.true_count += 1;
+                    }
+                }
+            }
+            Ok(HybridRetrievalOutcome::NoGroundedEvidence { .. }) => {
+                bundle.fde_summary.neither_gaps += 1;
+                bundle.archive_gaps.push(format!(
+                    "Busca vetorial híbrida em '{}' não encontrou evidência aterrada acima do corte mínimo (Codd ApplicableUnknown).",
+                    col.as_str()
+                ));
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Constrói o `system` prompt estocológico com grounding no SQLite e contrato de evidencialidade.

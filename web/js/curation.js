@@ -34,6 +34,7 @@ import {
   loadCapibaWasm,
   verifyWasmAbiHandshake,
   wasmSha256Hex,
+  wasmVerifyCheckpointProof,
   wasmVerifyLedgerChain,
   wasmVerifyMerkleRoot
 } from "./wasm-verifier.js";
@@ -67,21 +68,38 @@ export async function refreshLedgerAudit() {
     const res = await apiRequest("/api/ledger/verify");
 
     let localChainResult = null;
-    if (Array.isArray(res.entries) && res.entries.length > 0) {
-      localChainResult = await wasmVerifyLedgerChain(res.entries, res.last_entry_hash);
+    let localMerkleResult = null;
+    let localProofResult = null;
+    const cp = res.latest_checkpoint;
+    const proofUrl =
+      res.latest_checkpoint_proof_url ||
+      (cp?.id ? `/api/ledger/proof/${encodeURIComponent(cp.id)}` : null);
+
+    if (proofUrl) {
+      try {
+        const proofBundle = await apiRequest(proofUrl);
+        localProofResult = await wasmVerifyCheckpointProof(proofBundle);
+        localChainResult = localProofResult.chain;
+        localMerkleResult = localProofResult.merkle;
+      } catch {
+        localProofResult = null;
+      }
     }
 
-    let localMerkleResult = null;
-    const cp = res.latest_checkpoint;
-    if (cp && Array.isArray(cp.leaf_hashes) && cp.leaf_hashes.length > 0 && cp.merkle_root) {
-      localMerkleResult = await wasmVerifyMerkleRoot(cp.leaf_hashes, cp.merkle_root);
-    } else if (
-      cp &&
-      Number(cp.entry_count) === 1 &&
-      cp.last_entry_hash &&
-      cp.merkle_root
-    ) {
-      localMerkleResult = await wasmVerifyMerkleRoot([cp.last_entry_hash], cp.merkle_root);
+    if (!localProofResult) {
+      if (Array.isArray(res.entries) && res.entries.length > 0) {
+        localChainResult = await wasmVerifyLedgerChain(res.entries, res.last_entry_hash);
+      }
+      if (cp && Array.isArray(cp.leaf_hashes) && cp.leaf_hashes.length > 0 && cp.merkle_root) {
+        localMerkleResult = await wasmVerifyMerkleRoot(cp.leaf_hashes, cp.merkle_root);
+      } else if (
+        cp &&
+        Number(cp.entry_count) === 1 &&
+        cp.last_entry_hash &&
+        cp.merkle_root
+      ) {
+        localMerkleResult = await wasmVerifyMerkleRoot([cp.last_entry_hash], cp.merkle_root);
+      }
     }
 
     const digestProbe = await wasmSha256Hex(
@@ -89,9 +107,10 @@ export async function refreshLedgerAudit() {
     );
 
     const serverValid = Boolean(res.valid);
-    const localValid =
-      (localChainResult ? localChainResult.valid : true) &&
-      (localMerkleResult ? localMerkleResult.valid : true);
+    const localValid = localProofResult
+      ? Boolean(localProofResult.valid)
+      : (localChainResult ? localChainResult.valid : true) &&
+        (localMerkleResult ? localMerkleResult.valid : true);
     const valid = serverValid && localValid;
 
     if (headerDot) {
@@ -107,9 +126,13 @@ export async function refreshLedgerAudit() {
       banner.classList.toggle("invalid", !valid);
     }
     if (summaryEl) {
+      const modeLabel =
+        res.verify_mode === "incremental"
+          ? `verificação incremental desde checkpoint #${cp?.id ?? "?"}`
+          : "verificação completa";
       summaryEl.innerHTML = valid
-        ? `<span class="badge badge-success">Cadeia SHA-256 Íntegra</span> · ${escapeHtml(res.checked_entries)} registros verificados sem adulteração.`
-        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(localChainResult?.error || localMerkleResult?.error || res.error || "Divergência detectada")}`;
+        ? `<span class="badge badge-success">Cadeia SHA-256 Íntegra</span> · ${escapeHtml(res.checked_entries)} registros verificados (${escapeHtml(modeLabel)}).`
+        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(localProofResult?.error || localChainResult?.error || localMerkleResult?.error || res.error || "Divergência detectada")}`;
     }
     if (hashesEl) {
       hashesEl.textContent = cp
@@ -118,6 +141,11 @@ export async function refreshLedgerAudit() {
     }
     if (wasmStatusEl) {
       const checkDetails = [];
+      if (localProofResult) {
+        checkDetails.push(
+          `Prova #${localProofResult.checkpoint_id} (seq ${localProofResult.seq_start}–${localProofResult.seq_end}): ${localProofResult.valid ? "OK" : "Falha"}`
+        );
+      }
       if (localChainResult) {
         checkDetails.push(
           `Cadeia local: ${localChainResult.valid ? "OK" : "Falha"} (${localChainResult.checked_entries})`
