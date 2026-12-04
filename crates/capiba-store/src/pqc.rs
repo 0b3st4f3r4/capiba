@@ -9,11 +9,18 @@
 
 use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
+use capiba_core::civic_stoch::SpentCapabilities;
+use capiba_core::cpf::RawCpf;
 use capiba_core::sha256::{hmac_sha256, sha256};
-use ed25519_dalek::{Signature as EdSig, Signer as EdSigner, SigningKey as EdSigningKey, Verifier as EdVerifier, VerifyingKey as EdVerifyingKey};
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{
+    Signature as EdSig, Signer as EdSigner, SigningKey as EdSigningKey,
+    VerifyingKey as EdVerifyingKey,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as PqcSigner, Verifier as PqcVerifier};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
@@ -130,7 +137,7 @@ pub fn verify_with_public_key(
         return false;
     };
     let ed_sig = EdSig::from_bytes(&ed_sig_arr);
-    if ed_vk.verify(message, &ed_sig).is_err() {
+    if ed_vk.verify_strict(message, &ed_sig).is_err() {
         return false;
     }
 
@@ -153,6 +160,91 @@ pub fn verify_with_public_key(
 
     pqc_pk.verify(message, &pqc_sig_arr, HYBRID_CONTEXT)
 }
+
+/// Verifica estritamente uma assinatura Ed25519 codificada em hex (rejeita assinaturas maleáveis).
+pub fn verify_ed25519_strict_hex(pubkey_hex: &str, message: &[u8], sig_hex: &str) -> bool {
+    let Ok(pk_vec) = hex::decode(pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(vk) = EdVerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+
+    let Ok(sig_vec) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    let sig = EdSig::from_bytes(&sig_arr);
+    vk.verify_strict(message, &sig).is_ok()
+}
+
+/// Deriva hash de busca determinístico do CPF com Argon2id (OWASP m=19456, t=2, p=1)
+/// chaveado com `pepper`.
+pub fn derive_cpf_lookup_argon2id(raw_cpf: &RawCpf, pepper: &str) -> StoreResult<String> {
+    let pre_hmac = raw_cpf.to_hmac_hash(pepper);
+    let salt_bytes = hmac_sha256(pepper.as_bytes(), b"capiba:cpf-argon2id-salt:v1");
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|e| StoreError::Crypto(format!("Parâmetros Argon2id inválidos: {e}")))?;
+    let argon2 = Argon2::new_with_secret(
+        pepper.as_bytes(),
+        Algorithm::Argon2id,
+        Version::V0x13,
+        params,
+    )
+    .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar Argon2id keyed: {e}")))?;
+
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(pre_hmac.as_str().as_bytes(), &salt_bytes[..16], &mut out)
+        .map_err(|e| StoreError::Crypto(format!("Falha Argon2id CPF lookup: {e}")))?;
+    Ok(hex::encode(out))
+}
+
+/// Consome uma capacidade linear de uso único (`G-Set CRDT`) persistida em `consumed_capabilities`.
+///
+/// Retorna `Ok(true)` quando consumida pela primeira vez e `Ok(false)` em replay.
+/// Rejeita `capability_id_hex` inválido (não-32 bytes) ou `expires_at` inválido/expirado.
+pub fn consume_capability(
+    conn: &Connection,
+    capability_id_hex: &str,
+    expires_at: &str,
+) -> StoreResult<bool> {
+    let decoded = hex::decode(capability_id_hex.trim())
+        .map_err(|_| StoreError::BadRequest(String::from("capability_id_hex inválido.")))?;
+    let cap_bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+        StoreError::BadRequest(String::from(
+            "capability_id_hex deve representar exatamente 32 bytes.",
+        ))
+    })?;
+    let canonical_id = hex::encode(cap_bytes);
+
+    let exp_dt = DateTime::parse_from_rfc3339(expires_at.trim()).map_err(|_| {
+        StoreError::BadRequest(String::from("expires_at inválido (esperado RFC3339)."))
+    })?;
+    if exp_dt.with_timezone(&Utc) <= Utc::now() {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Capacidade expirada."),
+        });
+    }
+
+    let mut set = SpentCapabilities::new();
+    let _ = set.consume(cap_bytes);
+    let rows = conn.execute(
+        "INSERT OR IGNORE INTO consumed_capabilities (capability_id, expires_at) VALUES (?1, ?2)",
+        params![canonical_id, expires_at.trim()],
+    )?;
+    Ok(rows > 0)
+}
+
+/// Hash Argon2id fictício (OWASP m=19456, t=2, p=1) para mitigação de timing oracle no login.
+pub const DUMMY_ARGON2ID_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$Y2FwaWJhZHVtbXlzYWx0$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// Deriva hash de senha usando **Argon2id** (padrão OWASP memória-duro, resistente a GPU/quânticos).
 pub fn hash_password_argon2id(password: &str) -> StoreResult<String> {
@@ -199,5 +291,44 @@ mod tests {
         assert!(h.starts_with("$argon2id$"));
         assert!(verify_password_argon2id("senha-super-segura", &h));
         assert!(!verify_password_argon2id("senha-errada", &h));
+        // Dummy hash must parse cleanly as Argon2id PHC
+        assert!(PasswordHash::new(DUMMY_ARGON2ID_HASH).is_ok());
+        assert!(!verify_password_argon2id("any-password", DUMMY_ARGON2ID_HASH));
+    }
+
+    #[test]
+    fn ed25519_strict_hex_and_argon2id_cpf_lookup_and_capability_replay() {
+        use crate::db::{init_schema, open_connection};
+        let sk = EdSigningKey::from_bytes(&[7u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let msg = b"capiba:test:strict";
+        let sig_hex = hex::encode(sk.sign(msg).to_bytes());
+        assert!(verify_ed25519_strict_hex(&pk_hex, msg, &sig_hex));
+        assert!(!verify_ed25519_strict_hex(&pk_hex, b"tampered", &sig_hex));
+        assert!(!verify_ed25519_strict_hex("badhex", msg, &sig_hex));
+
+        // Malleable signature (high-order bit flipped on S -> S >= L) must fail verify_strict
+        let mut bad_sig = sk.sign(msg).to_bytes();
+        bad_sig[63] |= 0x80;
+        assert!(!verify_ed25519_strict_hex(&pk_hex, msg, &hex::encode(bad_sig)));
+
+        let cpf1 = RawCpf::parse("529.982.247-25").expect("cpf1");
+        let cpf2 = RawCpf::parse("52998224725").expect("cpf2");
+        let h1 = derive_cpf_lookup_argon2id(&cpf1, "pepper-a").expect("h1");
+        let h2 = derive_cpf_lookup_argon2id(&cpf2, "pepper-a").expect("h2");
+        let h3 = derive_cpf_lookup_argon2id(&cpf1, "pepper-b").expect("h3");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, cpf1.to_hmac_hash("pepper-a").as_str());
+        assert!(!h1.contains("52998224725"));
+
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let cap_hex = hex::encode([0x42u8; 32]);
+        assert!(consume_capability(&conn, &cap_hex, "2099-01-01T00:00:00+00:00").expect("first"));
+        assert!(!consume_capability(&conn, &cap_hex, "2099-01-01T00:00:00+00:00").expect("replay"));
+        let exp_err = consume_capability(&conn, &hex::encode([0x43u8; 32]), "2020-01-01T00:00:00+00:00")
+            .unwrap_err();
+        assert!(matches!(exp_err, StoreError::Auth { status: 401, .. }));
     }
 }

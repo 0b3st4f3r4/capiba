@@ -1,10 +1,16 @@
 //! Motor algedônico completo: submissão, corroboração, dossiê assinado (PQC), anti-maquiagem e escalonamento.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use capiba_core::algedonia::{
-    AlgedoniaConfig, compute_algedonic_score_x100, evaluate_next_trust_tier,
+    AlgedoniaConfig, compute_algedonic_score_x100, evaluate_next_trust_tier, evaluate_vital_halt,
+};
+use capiba_core::civic_stoch::{
+    ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
 };
 use capiba_core::privacy::sanitize_signal_text;
-use capiba_core::sha256::sha256_hex;
+use capiba_core::reputation::SCALE;
+use capiba_core::sha256::{sha256, sha256_hex};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -12,15 +18,126 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::capital_repo::get_signal_capital_context;
+use crate::capital_repo::{get_signal_capital_context, persist_equivocation_certificate};
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_iso};
-use crate::pqc::HybridKeypair;
+use crate::pqc::{HybridKeypair, verify_ed25519_strict_hex};
 use crate::reputation_repo::render_formal_letter_text;
 use crate::routing_repo::{
     ResolvedTarget, get_territory_descendants, infer_dimensions_from_facility,
     initial_target_status, resolve_matrix_targets,
 };
+use crate::territory_repo::ensure_verified_active_osc;
+
+pub const COMMUNITY_QUORUM_THRESHOLD: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalTransitionAction {
+    AuthorityResponse,
+    ContestResponse,
+    EscalateOverdue,
+    ConfirmResolution,
+}
+
+/// Guarda estrita de transição de estados do Motor Algedônico.
+pub fn ensure_valid_transition(
+    current_tier: &str,
+    action: SignalTransitionAction,
+    sla_overdue: bool,
+    vital_halt: bool,
+) -> StoreResult<()> {
+    match action {
+        SignalTransitionAction::AuthorityResponse => {
+            if matches!(
+                current_tier,
+                "corroborated"
+                    | "alert_ready"
+                    | "dispatched"
+                    | "escalated"
+                    | "contested"
+                    | "response_under_review"
+            ) {
+                Ok(())
+            } else {
+                Err(StoreError::Conflict(format!(
+                    "Transição inválida: resposta oficial recusada no estado '{current_tier}'."
+                )))
+            }
+        }
+        SignalTransitionAction::ContestResponse => {
+            if current_tier == "response_under_review" {
+                Ok(())
+            } else {
+                Err(StoreError::Conflict(format!(
+                    "Transição inválida: contestação exige trust_tier == 'response_under_review' (atual: '{current_tier}')."
+                )))
+            }
+        }
+        SignalTransitionAction::ConfirmResolution => {
+            if current_tier == "response_under_review" {
+                Ok(())
+            } else {
+                Err(StoreError::Conflict(format!(
+                    "Transição inválida: confirmação de resolução exige trust_tier == 'response_under_review' (atual: '{current_tier}')."
+                )))
+            }
+        }
+        SignalTransitionAction::EscalateOverdue => {
+            if matches!(
+                current_tier,
+                "flagged_anomaly" | "logged" | "resolved_confirmed"
+            ) || !matches!(
+                current_tier,
+                "corroborated"
+                    | "alert_ready"
+                    | "dispatched"
+                    | "response_under_review"
+                    | "escalated"
+            ) {
+                return Err(StoreError::Conflict(format!(
+                    "Transição inválida: escalonamento recusado no estado '{current_tier}'."
+                )));
+            }
+            if !sla_overdue && !vital_halt {
+                return Err(StoreError::Conflict(String::from(
+                    "Escalonamento recusado: prazo SLA ainda vigente (sla_due_at >= now) e sem parada algedônica vital.",
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn map_policy_domain_for_vital_halt(domain_code: &str) -> &str {
+    match domain_code.trim() {
+        "infraestrutura_saneamento_habitacao" => "saneamento",
+        "meio_ambiente_defesa_civil" => "defesa_civil",
+        "infancia_juventude" => "eca",
+        other => other,
+    }
+}
+
+fn assess_signal_vital_halt(
+    policy_domain_code: &str,
+    severity: i64,
+    sla_due_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> (bool, bool) {
+    let remaining_secs = sla_due_at
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds());
+    let sla_overdue = remaining_secs.is_some_and(|secs| secs < 0);
+    let mapped_domain = map_policy_domain_for_vital_halt(policy_domain_code);
+    let probe = evaluate_vital_halt(3_600, 7_200, severity, mapped_domain);
+    let (tts_secs, ttr_secs) = if probe.domain_code_is_vital && severity >= 5 {
+        // Emergência vital grau 5: janela de sobrevivência (1h) menor que prazo burocrático restante.
+        (3_600, remaining_secs.unwrap_or(86_400).max(7_200))
+    } else {
+        (remaining_secs.unwrap_or(86_400), 0)
+    };
+    let vital_assessment = evaluate_vital_halt(tts_secs, ttr_secs, severity, mapped_domain);
+    (sla_overdue, vital_assessment.halt_triggered)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalReceiptOut {
@@ -228,7 +345,7 @@ fn is_burst_anomaly(
 }
 
 pub fn submit_signal(
-    conn: &Connection,
+    conn: &mut Connection,
     input: &SubmitSignalInput,
     cfg: Option<AlgedoniaConfig>,
 ) -> StoreResult<SignalReceiptOut> {
@@ -249,15 +366,17 @@ pub fn submit_signal(
         )));
     }
 
+    let tx = conn.transaction()?;
+
     let (domain_code, sphere, managing_auth_id) = infer_dimensions_from_facility(
-        conn,
+        &tx,
         input.facility_id.as_deref(),
         input.policy_domain_code.as_deref(),
         input.federative_sphere.as_deref(),
     )?;
 
     let targets = resolve_matrix_targets(
-        conn,
+        &tx,
         &input.territory_id,
         &domain_code,
         &input.demand_nature,
@@ -266,7 +385,7 @@ pub fn submit_signal(
     )?;
     let primary_auth_id = select_primary_authority(&targets);
 
-    let sla_days: i64 = conn
+    let sla_days: i64 = tx
         .query_row(
             "SELECT sla_days FROM authority_units WHERE id = ?1",
             [&primary_auth_id],
@@ -281,7 +400,7 @@ pub fn submit_signal(
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
 
-    let burst = is_burst_anomaly(conn, &input.territory_id, &domain_code, now, cfg)?;
+    let burst = is_burst_anomaly(&tx, &input.territory_id, &domain_code, now, cfg)?;
     let trust_tier = if burst { "flagged_anomaly" } else { "logged" };
     let score_x100 = compute_algedonic_score_x100(input.severity, 0, 0, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
@@ -305,7 +424,7 @@ pub fn submit_signal(
         ext_channel = Some(String::from("outro"));
     }
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO algedonic_signals (
             id, protocol_code, territory_id, facility_id,
             policy_domain_code, demand_nature, federative_sphere,
@@ -339,7 +458,7 @@ pub fn submit_signal(
 
     for t in &targets {
         let st = initial_target_status(&t.raci_role, t.can_receive_direct_dispatch, t.activation_stage, 1);
-        conn.execute(
+        tx.execute(
             "INSERT INTO signal_authority_targets (
                 id, signal_id, authority_unit_id, mandate_id, raci_role,
                 activation_stage, assignment_origin, added_by_org_id,
@@ -374,7 +493,7 @@ pub fn submit_signal(
         .collect();
 
     let entry = append_event(
-        conn,
+        &tx,
         "signal_created",
         &signal_id,
         &json!({
@@ -397,6 +516,8 @@ pub fn submit_signal(
         Some(&now_str),
     )?;
 
+    tx.commit()?;
+
     Ok(SignalReceiptOut {
         signal_id,
         protocol_code,
@@ -412,7 +533,7 @@ pub fn submit_signal(
 }
 
 pub fn corroborate_signal(
-    conn: &Connection,
+    conn: &mut Connection,
     signal_id: &str,
     corroborator_type: &str,
     corroborator_ref_hash: &str,
@@ -433,19 +554,39 @@ pub fn corroborate_signal(
         None
     };
 
-    let sig: Option<(String, i64, String, String, i64)> = conn
+    let tx = conn.transaction()?;
+
+    let sig: Option<(String, i64, String, String, i64, String)> = tx
         .query_row(
-            "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id, current_escalation_stage
+            "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
+                    current_escalation_stage, reporter_pseudonym_hash
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((protocol_code, severity, current_tier, primary_auth_id, current_stage)) = sig else {
+    let Some((protocol_code, severity, current_tier, primary_auth_id, current_stage, reporter_hash)) =
+        sig
+    else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
     };
+
+    if corroborator_ref_hash == reporter_hash {
+        return Err(StoreError::Conflict(String::from(
+            "Auto-corroboração do autor original não é permitida.",
+        )));
+    }
 
     if corroborator_type == "community_org" {
         let Some(oid) = community_org_id.filter(|s| !s.trim().is_empty()) else {
@@ -453,22 +594,11 @@ pub fn corroborate_signal(
                 "community_org_id é obrigatório para corroborator_type='community_org'.",
             )));
         };
-        let status: Option<String> = conn
-            .query_row(
-                "SELECT verification_status FROM community_orgs WHERE id = ?1",
-                [oid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if status.as_deref() != Some("verified") {
-            return Err(StoreError::BadRequest(String::from(
-                "Apenas organizações populares verificadas podem corroborar sinais.",
-            )));
-        }
+        ensure_verified_active_osc(&tx, oid)?;
     }
 
     let now_str = utc_now_iso();
-    conn.execute(
+    tx.execute(
         "INSERT INTO signal_corroborations (
             signal_id, corroborator_type, corroborator_ref_hash,
             community_org_id, note, created_at
@@ -491,7 +621,7 @@ pub fn corroborate_signal(
         other => StoreError::Db(other),
     })?;
 
-    let (cit_cnt, org_cnt): (i64, i64) = conn.query_row(
+    let (cit_cnt, org_cnt): (i64, i64) = tx.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN corroborator_type = 'citizen' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN corroborator_type = 'community_org' THEN 1 ELSE 0 END), 0)
@@ -507,13 +637,13 @@ pub fn corroborate_signal(
     let new_tier =
         evaluate_next_trust_tier(&current_tier, cit_cnt, org_cnt, new_score_x100, cfg);
 
-    conn.execute(
+    tx.execute(
         "UPDATE algedonic_signals SET trust_tier = ?1, algedonic_score = ?2, updated_at = ?3 WHERE id = ?4",
         params![new_tier, new_score, now_str, signal_id],
     )?;
 
     let entry = append_event(
-        conn,
+        &tx,
         "signal_corroborated",
         signal_id,
         &json!({
@@ -527,6 +657,8 @@ pub fn corroborate_signal(
         }),
         Some(&now_str),
     )?;
+
+    tx.commit()?;
 
     Ok(SignalReceiptOut {
         signal_id: String::from(signal_id),
@@ -872,7 +1004,7 @@ fn activate_escalation_stage(
 }
 
 pub fn record_authority_response(
-    conn: &Connection,
+    conn: &mut Connection,
     signal_id: &str,
     authority_unit_id: &str,
     summary_raw: &str,
@@ -880,23 +1012,32 @@ pub fn record_authority_response(
     verified_by_authority: bool,
 ) -> StoreResult<LedgerEntryOut> {
     let clean_summary = sanitize_signal_text(summary_raw)?;
-    let stage: Option<i64> = conn
+    let tx = conn.transaction()?;
+
+    let sig: Option<(i64, String)> = tx
         .query_row(
-            "SELECT current_escalation_stage FROM algedonic_signals WHERE id = ?1",
+            "SELECT current_escalation_stage, trust_tier FROM algedonic_signals WHERE id = ?1",
             [signal_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(stage) = stage else {
+    let Some((stage, current_tier)) = sig else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
     };
 
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::AuthorityResponse,
+        false,
+        false,
+    )?;
+
     let now_str = utc_now_iso();
     let event_id = Uuid::new_v4().to_string();
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO authority_events (
             id, signal_id, authority_unit_id, community_org_id,
             event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
@@ -913,20 +1054,20 @@ pub fn record_authority_response(
         ],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE signal_authority_targets
          SET status = 'responded', updated_at = ?1
          WHERE signal_id = ?2 AND authority_unit_id = ?3 AND status IN ('active', 'notified')",
         params![now_str, signal_id, authority_unit_id],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE algedonic_signals SET trust_tier = 'response_under_review', updated_at = ?1 WHERE id = ?2",
         params![now_str, signal_id],
     )?;
 
-    append_event(
-        conn,
+    let entry = append_event(
+        &tx,
         "authority_response_recorded",
         signal_id,
         &json!({
@@ -935,61 +1076,40 @@ pub fn record_authority_response(
             "stage": stage,
             "evidence_hash": evidence_hash,
             "verified_by_authority": verified_by_authority,
+            "previous_tier": current_tier,
             "trust_tier": "response_under_review",
         }),
         Some(&now_str),
-    )
+    )?;
+    tx.commit()?;
+    Ok(entry)
 }
 
-pub fn contest_authority_response(
-    conn: &Connection,
+#[allow(clippy::too_many_arguments)]
+fn apply_community_contest(
+    tx: &Connection,
     signal_id: &str,
-    community_org_id: &str,
+    current_stage: i64,
+    community_org_id: Option<&str>,
     contested_authority_id: &str,
-    summary_raw: &str,
+    clean_summary: &str,
     evidence_hash: Option<&str>,
+    quorum_kind: &str,
+    quorum_count: usize,
+    now_str: &str,
 ) -> StoreResult<LedgerEntryOut> {
-    let clean_summary = sanitize_signal_text(summary_raw)?;
-
-    let org_status: Option<String> = conn
-        .query_row(
-            "SELECT verification_status FROM community_orgs WHERE id = ?1",
-            [community_org_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if org_status.as_deref() != Some("verified") {
-        return Err(StoreError::BadRequest(String::from(
-            "Apenas organizações populares verificadas podem contestar respostas.",
-        )));
-    }
-
-    let current_stage: Option<i64> = conn
-        .query_row(
-            "SELECT current_escalation_stage FROM algedonic_signals WHERE id = ?1",
-            [signal_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(current_stage) = current_stage else {
-        return Err(StoreError::NotFound(format!(
-            "Sinal inexistente: {signal_id}"
-        )));
-    };
-
     let next_stage = (current_stage + 1).min(4);
-    let now_str = utc_now_iso();
     let event_id = Uuid::new_v4().to_string();
 
-    conn.execute(
+    tx.execute(
         "UPDATE signal_authority_targets SET status = 'contested', updated_at = ?1
          WHERE signal_id = ?2 AND authority_unit_id = ?3",
         params![now_str, signal_id, contested_authority_id],
     )?;
 
-    let activated_units = activate_escalation_stage(conn, signal_id, next_stage, &now_str)?;
+    let activated_units = activate_escalation_stage(tx, signal_id, next_stage, now_str)?;
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO authority_events (
             id, signal_id, authority_unit_id, community_org_id,
             event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
@@ -1000,19 +1120,19 @@ pub fn contest_authority_response(
             contested_authority_id,
             community_org_id,
             next_stage,
-            clean_summary.as_str(),
+            clean_summary,
             evidence_hash,
             now_str
         ],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = ?1, updated_at = ?2 WHERE id = ?3",
         params![next_stage, now_str, signal_id],
     )?;
 
     append_event(
-        conn,
+        tx,
         "response_contested_and_escalated",
         signal_id,
         &json!({
@@ -1023,43 +1143,187 @@ pub fn contest_authority_response(
             "new_stage": next_stage,
             "activated_authority_units": activated_units,
             "evidence_hash": evidence_hash,
+            "quorum_kind": quorum_kind,
+            "quorum_count": quorum_count,
+            "delta_status_zero": true,
         }),
-        Some(&now_str),
+        Some(now_str),
     )
 }
 
-pub fn escalate_overdue_signal(
-    conn: &Connection,
+#[allow(clippy::too_many_arguments)]
+fn apply_community_resolution_confirm(
+    tx: &Connection,
     signal_id: &str,
+    stage: i64,
+    primary_auth_id: &str,
+    community_org_id: Option<&str>,
+    clean_summary: &str,
+    evidence_hash: Option<&str>,
+    quorum_kind: &str,
+    quorum_count: usize,
+    now_str: &str,
+) -> StoreResult<LedgerEntryOut> {
+    let event_id = Uuid::new_v4().to_string();
+
+    tx.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 'community_resolution_confirmed', ?5, ?6, ?7, 0, ?8)",
+        params![
+            event_id,
+            signal_id,
+            primary_auth_id,
+            community_org_id,
+            stage,
+            clean_summary,
+            evidence_hash,
+            now_str
+        ],
+    )?;
+
+    tx.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'resolved_confirmed', updated_at = ?1 WHERE id = ?2",
+        params![now_str, signal_id],
+    )?;
+
+    append_event(
+        tx,
+        "community_resolution_confirmed",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "community_org_id": community_org_id,
+            "stage": stage,
+            "evidence_hash": evidence_hash,
+            "trust_tier": "resolved_confirmed",
+            "quorum_kind": quorum_kind,
+            "quorum_count": quorum_count,
+            "delta_status_zero": true,
+        }),
+        Some(now_str),
+    )
+}
+
+pub fn contest_authority_response(
+    conn: &mut Connection,
+    signal_id: &str,
+    community_org_id: &str,
+    contested_authority_id: &str,
     summary_raw: &str,
+    evidence_hash: Option<&str>,
 ) -> StoreResult<LedgerEntryOut> {
     let clean_summary = sanitize_signal_text(summary_raw)?;
-    let sig: Option<(i64, String)> = conn
+    let tx = conn.transaction()?;
+
+    ensure_verified_active_osc(&tx, community_org_id)?;
+
+    let sig: Option<(i64, String)> = tx
         .query_row(
-            "SELECT current_escalation_stage, primary_authority_unit_id FROM algedonic_signals WHERE id = ?1",
+            "SELECT current_escalation_stage, trust_tier FROM algedonic_signals WHERE id = ?1",
             [signal_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((current_stage, primary_auth_id)) = sig else {
+    let Some((current_stage, current_tier)) = sig else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
     };
 
-    let next_stage = (current_stage + 1).min(4);
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::ContestResponse,
+        false,
+        false,
+    )?;
+
+    // Reconcilia testemunho da OSC via kernel CRDT cross_witness_reconcile
+    let subject = sha256(signal_id.as_bytes());
+    let witness = SignedWitness {
+        issuer: sha256(community_org_id.as_bytes()),
+        subject,
+        epoch: current_stage.max(1) as u64,
+        conductance_millionths: 0,
+        digest: sha256(
+            format!(
+                "contest|{}|{}",
+                clean_summary.as_str(),
+                evidence_hash.unwrap_or("")
+            )
+            .as_bytes(),
+        ),
+    };
+    let refs = [(&witness, ExilePhase::Active)];
+    cross_witness_reconcile(&subject, witness.epoch, &refs)
+        .map_err(|e| StoreError::Conflict(format!("Falha CRDT cross_witness_reconcile: {e:?}")))?;
+
     let now_str = utc_now_iso();
+    let entry = apply_community_contest(
+        &tx,
+        signal_id,
+        current_stage,
+        Some(community_org_id),
+        contested_authority_id,
+        clean_summary.as_str(),
+        evidence_hash,
+        "verified_real_osc",
+        1,
+        &now_str,
+    )?;
+    tx.commit()?;
+    Ok(entry)
+}
+
+pub fn escalate_overdue_signal(
+    conn: &mut Connection,
+    signal_id: &str,
+    summary_raw: &str,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary_raw)?;
+    let tx = conn.transaction()?;
+
+    let sig: Option<(i64, String, String, String, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT current_escalation_stage, primary_authority_unit_id, trust_tier,
+                    policy_domain_code, severity, sla_due_at
+             FROM algedonic_signals WHERE id = ?1",
+            [signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((current_stage, primary_auth_id, current_tier, domain_code, severity, sla_due_at)) =
+        sig
+    else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+
+    let now = Utc::now();
+    let (sla_overdue, vital_halt) =
+        assess_signal_vital_halt(&domain_code, severity, sla_due_at.as_deref(), now);
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::EscalateOverdue,
+        sla_overdue,
+        vital_halt,
+    )?;
+
+    let next_stage = (current_stage + 1).min(4);
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
     let event_id = Uuid::new_v4().to_string();
 
-    conn.execute(
+    tx.execute(
         "UPDATE signal_authority_targets SET status = 'overdue', updated_at = ?1
          WHERE signal_id = ?2 AND activation_stage = ?3 AND status IN ('active', 'notified')",
         params![now_str, signal_id, current_stage],
     )?;
 
-    let activated_units = activate_escalation_stage(conn, signal_id, next_stage, &now_str)?;
+    let activated_units = activate_escalation_stage(&tx, signal_id, next_stage, &now_str)?;
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO authority_events (
             id, signal_id, authority_unit_id, community_org_id,
             event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
@@ -1074,13 +1338,13 @@ pub fn escalate_overdue_signal(
         ],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = ?1, updated_at = ?2 WHERE id = ?3",
         params![next_stage, now_str, signal_id],
     )?;
 
-    append_event(
-        conn,
+    let entry = append_event(
+        &tx,
         "signal_escalated",
         signal_id,
         &json!({
@@ -1088,83 +1352,369 @@ pub fn escalate_overdue_signal(
             "previous_stage": current_stage,
             "new_stage": next_stage,
             "activated_authority_units": activated_units,
+            "sla_overdue": sla_overdue,
+            "vital_halt": vital_halt,
         }),
         Some(&now_str),
-    )
+    )?;
+    tx.commit()?;
+    Ok(entry)
 }
 
 pub fn confirm_community_resolution(
-    conn: &Connection,
+    conn: &mut Connection,
     signal_id: &str,
     community_org_id: &str,
     summary_raw: &str,
     evidence_hash: Option<&str>,
 ) -> StoreResult<LedgerEntryOut> {
     let clean_summary = sanitize_signal_text(summary_raw)?;
-    let org_status: Option<String> = conn
-        .query_row(
-            "SELECT verification_status FROM community_orgs WHERE id = ?1",
-            [community_org_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if org_status.as_deref() != Some("verified") {
-        return Err(StoreError::BadRequest(String::from(
-            "Apenas organizações populares verificadas podem confirmar resolução.",
-        )));
-    }
+    let tx = conn.transaction()?;
 
-    let sig: Option<(i64, String)> = conn
+    ensure_verified_active_osc(&tx, community_org_id)?;
+
+    let sig: Option<(i64, String, String)> = tx
         .query_row(
-            "SELECT current_escalation_stage, primary_authority_unit_id FROM algedonic_signals WHERE id = ?1",
+            "SELECT current_escalation_stage, primary_authority_unit_id, trust_tier
+             FROM algedonic_signals WHERE id = ?1",
             [signal_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((stage, primary_auth_id)) = sig else {
+    let Some((stage, primary_auth_id, current_tier)) = sig else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
     };
 
-    let now_str = utc_now_iso();
-    let event_id = Uuid::new_v4().to_string();
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::ConfirmResolution,
+        false,
+        false,
+    )?;
 
-    conn.execute(
-        "INSERT INTO authority_events (
-            id, signal_id, authority_unit_id, community_org_id,
-            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
-        ) VALUES (?1, ?2, ?3, ?4, 'community_resolution_confirmed', ?5, ?6, ?7, 0, ?8)",
+    let subject = sha256(signal_id.as_bytes());
+    let witness = SignedWitness {
+        issuer: sha256(community_org_id.as_bytes()),
+        subject,
+        epoch: stage.max(1) as u64,
+        conductance_millionths: SCALE,
+        digest: sha256(
+            format!(
+                "confirm_resolution|{}|{}",
+                clean_summary.as_str(),
+                evidence_hash.unwrap_or("")
+            )
+            .as_bytes(),
+        ),
+    };
+    let refs = [(&witness, ExilePhase::Active)];
+    cross_witness_reconcile(&subject, witness.epoch, &refs)
+        .map_err(|e| StoreError::Conflict(format!("Falha CRDT cross_witness_reconcile: {e:?}")))?;
+
+    let now_str = utc_now_iso();
+    let entry = apply_community_resolution_confirm(
+        &tx,
+        signal_id,
+        stage,
+        &primary_auth_id,
+        Some(community_org_id),
+        clean_summary.as_str(),
+        evidence_hash,
+        "verified_real_osc",
+        1,
+        &now_str,
+    )?;
+    tx.commit()?;
+    Ok(entry)
+}
+
+#[derive(Debug, Clone)]
+pub struct CommunityAttestationInput {
+    pub signal_id: String,
+    pub action_kind: String, // "contest" | "confirm_resolution"
+    pub contested_authority_id: Option<String>,
+    pub actor_pubkey_hex: String,
+    pub actor_signature_hex: String,
+    pub summary: String,
+    pub evidence_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityAttestationReceipt {
+    pub attestation_id: String,
+    pub signal_id: String,
+    pub action_kind: String,
+    pub quorum_count: usize,
+    pub quorum_required: usize,
+    pub transitioned: bool,
+    pub new_trust_tier: String,
+    pub equivocation_detected: bool,
+    pub ledger_entry: Option<LedgerEntryOut>,
+}
+
+pub fn community_attestation_message(
+    signal_id: &str,
+    action_kind: &str,
+    contested_authority_id: Option<&str>,
+    summary_sha256: &str,
+    evidence_hash: Option<&str>,
+) -> String {
+    format!(
+        "capiba:witness:v1|{}|{}|{}|{}|{}",
+        signal_id,
+        action_kind,
+        contested_authority_id.unwrap_or(""),
+        summary_sha256,
+        evidence_hash.unwrap_or("")
+    )
+}
+
+/// Registra atestação cidadã assinada (Ed25519 strict) em `signal_community_attestations`
+/// e reconcilia via `capiba_stoch::crdt::cross_witness_reconcile`.
+///
+/// Ao atingir `>= 3` chaves independentes válidas (e não-autor), transiciona o sinal
+/// e registra `delta_status_zero: true` no `audit_ledger`. Se a mesma chave atestar
+/// ações conflitantes para o mesmo sinal, emite `EquivocationCertificate`.
+pub fn submit_community_attestation(
+    conn: &mut Connection,
+    input: &CommunityAttestationInput,
+) -> StoreResult<CommunityAttestationReceipt> {
+    if !matches!(input.action_kind.as_str(), "contest" | "confirm_resolution") {
+        return Err(StoreError::BadRequest(String::from(
+            "action_kind deve ser 'contest' ou 'confirm_resolution'.",
+        )));
+    }
+    let clean_summary = sanitize_signal_text(&input.summary)?;
+    let summary_sha = sha256_hex(clean_summary.as_str().as_bytes());
+    let norm_pk = input.actor_pubkey_hex.trim().to_ascii_lowercase();
+    let norm_sig = input.actor_signature_hex.trim().to_ascii_lowercase();
+    let pk_arr: [u8; 32] = hex::decode(&norm_pk)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| StoreError::BadRequest(String::from("actor_pubkey_hex inválido.")))?;
+
+    let msg = community_attestation_message(
+        &input.signal_id,
+        &input.action_kind,
+        input.contested_authority_id.as_deref(),
+        &summary_sha,
+        input.evidence_hash.as_deref(),
+    );
+    if !verify_ed25519_strict_hex(&norm_pk, msg.as_bytes(), &norm_sig) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da testemunha cidadã inválida."),
+        });
+    }
+
+    let tx = conn.transaction()?;
+
+    let sig: Option<(i64, String, String, String, String)> = tx
+        .query_row(
+            "SELECT current_escalation_stage, trust_tier, primary_authority_unit_id,
+                    territory_id, reporter_pseudonym_hash
+             FROM algedonic_signals WHERE id = ?1",
+            [&input.signal_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((current_stage, current_tier, primary_auth_id, territory_id, reporter_hash)) = sig
+    else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {}",
+            input.signal_id
+        )));
+    };
+
+    if norm_pk == reporter_hash || sha256_hex(norm_pk.as_bytes()) == reporter_hash {
+        return Err(StoreError::Conflict(String::from(
+            "Auto-testemunho do autor original é proibido.",
+        )));
+    }
+
+    let transition_action = if input.action_kind == "contest" {
+        SignalTransitionAction::ContestResponse
+    } else {
+        SignalTransitionAction::ConfirmResolution
+    };
+    ensure_valid_transition(&current_tier, transition_action, false, false)?;
+
+    let now_str = utc_now_iso();
+    let att_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO signal_community_attestations (
+            id, signal_id, action_kind, contested_authority_id,
+            actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            event_id,
-            signal_id,
-            primary_auth_id,
-            community_org_id,
-            stage,
+            att_id,
+            input.signal_id,
+            input.action_kind,
+            input.contested_authority_id,
+            norm_pk,
+            norm_sig,
             clean_summary.as_str(),
-            evidence_hash,
+            input.evidence_hash,
             now_str
         ],
-    )?;
-
-    conn.execute(
-        "UPDATE algedonic_signals SET trust_tier = 'resolved_confirmed', updated_at = ?1 WHERE id = ?2",
-        params![now_str, signal_id],
-    )?;
-
-    append_event(
-        conn,
-        "community_resolution_confirmed",
-        signal_id,
-        &json!({
-            "authority_event_id": event_id,
-            "community_org_id": community_org_id,
-            "stage": stage,
-            "evidence_hash": evidence_hash,
-            "trust_tier": "resolved_confirmed",
-        }),
-        Some(&now_str),
     )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::Conflict(String::from(
+                "Esta chave testemunha já atestou esta ação neste sinal.",
+            ))
+        }
+        other => StoreError::Db(other),
+    })?;
+
+    // Carrega todas as atestações para reconciliação CRDT paraconsistente (detecta equivocação!)
+    let mut stmt = tx.prepare(
+        "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash
+         FROM signal_community_attestations
+         WHERE signal_id = ?1
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let all_rows: Vec<(String, String, String, String, Option<String>)> = stmt
+        .query_map([&input.signal_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let subject = sha256(input.signal_id.as_bytes());
+    let epoch = current_stage.max(1) as u64;
+    let mut witnesses: Vec<(String, SignedWitness)> = Vec::with_capacity(all_rows.len());
+    for (row_id, kind, pk_hex, sum, ev_h) in &all_rows {
+        let Some(issuer_bytes) = hex::decode(pk_hex)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let cond = if kind == "confirm_resolution" {
+            SCALE
+        } else {
+            0
+        };
+        let dig = sha256(
+            format!("{kind}|{sum}|{}", ev_h.as_deref().unwrap_or("")).as_bytes(),
+        );
+        witnesses.push((
+            row_id.clone(),
+            SignedWitness {
+                issuer: issuer_bytes,
+                subject,
+                epoch,
+                conductance_millionths: cond,
+                digest: dig,
+            },
+        ));
+    }
+
+    let refs: Vec<(&SignedWitness, ExilePhase)> = witnesses
+        .iter()
+        .map(|(_, w)| (w, ExilePhase::Active))
+        .collect();
+    let outcome = cross_witness_reconcile(&subject, epoch, &refs)
+        .map_err(|e| StoreError::Conflict(format!("Falha CRDT cross_witness_reconcile: {e:?}")))?;
+
+    let mut equivocating_issuers: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut equivocation_detected = false;
+    if let WitnessOutcome::Conflicted { certificates, .. } = outcome {
+        equivocation_detected = true;
+        for cert in certificates {
+            equivocating_issuers.insert(cert.issuer);
+            let issuer_hex = hex::encode(cert.issuer);
+            persist_equivocation_certificate(
+                &tx,
+                "signal",
+                &input.signal_id,
+                &territory_id,
+                &format!("witness:{issuer_hex}:claim_a"),
+                &format!("witness:{issuer_hex}:claim_b"),
+                "citizen_witness_equivocation",
+                &cert,
+                &now_str,
+            )?;
+        }
+    }
+
+    let valid_for_action: BTreeSet<[u8; 32]> = all_rows
+        .iter()
+        .filter(|(_, kind, _, _, _)| kind == &input.action_kind)
+        .filter_map(|(_, _, pk_hex, _, _)| {
+            hex::decode(pk_hex)
+                .ok()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        })
+        .filter(|pk| !equivocating_issuers.contains(pk))
+        .collect();
+
+    let quorum_count = valid_for_action.len();
+    let mut transitioned = false;
+    let mut new_tier = current_tier;
+    let mut ledger_entry = None;
+
+    if !equivocating_issuers.contains(&pk_arr) && quorum_count >= COMMUNITY_QUORUM_THRESHOLD {
+        transitioned = true;
+        if input.action_kind == "contest" {
+            let contested_auth = input
+                .contested_authority_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&primary_auth_id);
+            let entry = apply_community_contest(
+                &tx,
+                &input.signal_id,
+                current_stage,
+                None,
+                contested_auth,
+                clean_summary.as_str(),
+                input.evidence_hash.as_deref(),
+                "citizen_witness_quorum",
+                quorum_count,
+                &now_str,
+            )?;
+            new_tier = String::from("escalated");
+            ledger_entry = Some(entry);
+        } else {
+            let entry = apply_community_resolution_confirm(
+                &tx,
+                &input.signal_id,
+                current_stage,
+                &primary_auth_id,
+                None,
+                clean_summary.as_str(),
+                input.evidence_hash.as_deref(),
+                "citizen_witness_quorum",
+                quorum_count,
+                &now_str,
+            )?;
+            new_tier = String::from("resolved_confirmed");
+            ledger_entry = Some(entry);
+        }
+    }
+
+    // Evita warning de variável não lida em BTreeMap importado
+    let _ = BTreeMap::<String, ()>::new();
+
+    tx.commit()?;
+
+    Ok(CommunityAttestationReceipt {
+        attestation_id: att_id,
+        signal_id: input.signal_id.clone(),
+        action_kind: input.action_kind.clone(),
+        quorum_count,
+        quorum_required: COMMUNITY_QUORUM_THRESHOLD,
+        transitioned,
+        new_trust_tier: new_tier,
+        equivocation_detected,
+        ledger_entry,
+    })
 }
 
 pub fn list_signals(

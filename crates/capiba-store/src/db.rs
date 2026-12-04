@@ -8,6 +8,7 @@ use rusqlite::params;
 use crate::error::StoreResult;
 
 pub const SCHEMA_SQL: &str = include_str!("../../../sql/schema.sql");
+pub const IDENTITY_SCHEMA_SQL: &str = include_str!("../../../sql/identity_schema.sql");
 
 /// 10 Macrocampos alinhados às Funções Orçamentárias oficiais (Portaria MOG nº 42/1999).
 pub const DEFAULT_POLICY_DOMAINS: &[(&str, &str, &str, &str, i64, &str)] = &[
@@ -111,12 +112,164 @@ pub fn open_connection(path: &Path) -> StoreResult<Connection> {
     Ok(conn)
 }
 
+pub fn open_identity_connection(path: &Path) -> StoreResult<Connection> {
+    let conn = open_connection(path)?;
+    #[cfg(unix)]
+    if path.to_str() != Some(":memory:") {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            crate::error::StoreError::Crypto(format!(
+                "Falha ao aplicar permissão 0o600 no banco de identidade: {e}"
+            ))
+        })?;
+    }
+    Ok(conn)
+}
+
+pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
+    conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
 pub fn init_schema(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     ensure_idempotent_columns(conn)?;
+    migrate_table_rebuilds(conn)?;
     seed_policy_domains(conn)?;
     Ok(())
+}
+
+fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
+    let prov_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'territory_data_provenance'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_prov_rebuild = prov_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("measured_zero") || !s.contains("inapplicable"));
+
+    let mut s3_stmt = conn.prepare("PRAGMA table_info(field_audits_s3star)")?;
+    let s3_cols: Vec<(String, i64)> = s3_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(s3_stmt);
+
+    let org_col_notnull = s3_cols
+        .iter()
+        .find(|(name, _)| name == "community_org_id")
+        .is_some_and(|(_, notnull)| *notnull != 0);
+    let has_actor_pk = s3_cols.iter().any(|(name, _)| name == "actor_pubkey_hex");
+    let has_actor_sig = s3_cols.iter().any(|(name, _)| name == "actor_signature_hex");
+    let has_quorum = s3_cols.iter().any(|(name, _)| name == "quorum_count");
+    let needs_s3star_rebuild = !s3_cols.is_empty()
+        && (org_col_notnull || !has_actor_pk || !has_actor_sig || !has_quorum);
+
+    if !needs_prov_rebuild && !needs_s3star_rebuild {
+        return Ok(());
+    }
+
+    let prev_fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap_or(1);
+    if conn.is_autocommit() {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+
+    let res = (|| -> StoreResult<()> {
+        let tx = conn.unchecked_transaction()?;
+
+        if needs_prov_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE territory_data_provenance_new (
+                    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+                    axis_code TEXT NOT NULL CHECK (axis_code IN ('A', 'B', 'C', 'D', 'E', 'F')),
+                    source_code TEXT NOT NULL,
+                    source_label TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'ingested',
+                            'measured_zero',
+                            'inapplicable',
+                            'entity_omission_verified',
+                            'connector_pending',
+                            'source_unavailable'
+                        )
+                    ),
+                    reference_year INTEGER,
+                    records_count INTEGER NOT NULL DEFAULT 0 CHECK (records_count >= 0),
+                    source_url TEXT,
+                    payload_sha256 TEXT,
+                    detail TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (territory_id, source_code)
+                );
+                INSERT INTO territory_data_provenance_new (
+                    territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, source_url, payload_sha256, detail, checked_at
+                )
+                SELECT
+                    territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, source_url, payload_sha256, detail, checked_at
+                FROM territory_data_provenance;
+                DROP TABLE territory_data_provenance;
+                ALTER TABLE territory_data_provenance_new RENAME TO territory_data_provenance;
+                CREATE INDEX IF NOT EXISTS idx_provenance_territory_axis
+                    ON territory_data_provenance(territory_id, axis_code, status);",
+            )?;
+        }
+
+        if needs_s3star_rebuild {
+            let pk_expr = if has_actor_pk { "actor_pubkey_hex" } else { "NULL" };
+            let sig_expr = if has_actor_sig { "actor_signature_hex" } else { "NULL" };
+            let quorum_expr = if has_quorum { "COALESCE(quorum_count, 1)" } else { "1" };
+            let rebuild_sql = format!(
+                "CREATE TABLE field_audits_s3star_new (
+                    id TEXT PRIMARY KEY,
+                    contract_id TEXT REFERENCES public_contracts(id) ON DELETE SET NULL,
+                    facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
+                    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+                    community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
+                    actor_pubkey_hex TEXT,
+                    actor_signature_hex TEXT,
+                    quorum_count INTEGER NOT NULL DEFAULT 1,
+                    finding_status TEXT NOT NULL CHECK (
+                        finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')
+                    ),
+                    summary TEXT NOT NULL,
+                    evidence_hash TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO field_audits_s3star_new (
+                    id, contract_id, facility_id, territory_id, community_org_id,
+                    actor_pubkey_hex, actor_signature_hex, quorum_count,
+                    finding_status, summary, evidence_hash, created_at
+                )
+                SELECT
+                    id, contract_id, facility_id, territory_id, community_org_id,
+                    {pk_expr}, {sig_expr}, {quorum_expr},
+                    finding_status, summary, evidence_hash, created_at
+                FROM field_audits_s3star;
+                DROP TABLE field_audits_s3star;
+                ALTER TABLE field_audits_s3star_new RENAME TO field_audits_s3star;
+                CREATE INDEX IF NOT EXISTS idx_s3star_contract ON field_audits_s3star(contract_id);
+                CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);"
+            );
+            tx.execute_batch(&rebuild_sql)?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if conn.is_autocommit() && prev_fk != 0 {
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+    res
 }
 
 fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {

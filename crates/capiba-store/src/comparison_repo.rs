@@ -10,7 +10,9 @@ use serde_json::Value;
 use crate::capital_repo::evaluate_qsa_risk_alerts;
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
-use crate::official_index::{OfficialOutcomeIndexOut, compute_official_outcome_bundle};
+use crate::official_index::{
+    EpistemicBlindSpotOut, OfficialOutcomeIndexOut, compute_official_outcome_bundle,
+};
 use crate::reputation_repo::{
     ReputationMetricsOut, compute_metrics_for_signals, signal_ids_for_entity,
 };
@@ -64,8 +66,11 @@ pub struct MunicipalityComparisonItem {
     pub qsa_alerts_count: i64,
     pub facilities_count: i64,
     pub ingested_sources: u32,
+    pub measured_zero_sources: u32,
+    pub inapplicable_sources: u32,
     pub entity_omissions_verified: u32,
     pub pending_connectors: u32,
+    pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +164,8 @@ pub fn compare_municipalities(
 
         let sids = signal_ids_for_entity(conn, "territory", &id)?;
         let rep_metrics: ReputationMetricsOut =
-            compute_metrics_for_signals(conn, &sids, &now_str, DEFAULT_MIN_QUORUM, true)?.into();
+            compute_metrics_for_signals(conn, &sids, &now_str, DEFAULT_MIN_QUORUM, true, None)?
+                .into();
 
         let bundle = compute_official_outcome_bundle(conn, &id)?;
         let desc = get_territory_descendants(conn, &id)?;
@@ -212,8 +218,11 @@ pub fn compare_municipalities(
             qsa_alerts_count,
             facilities_count,
             ingested_sources: bundle.index.ingested_sources,
+            measured_zero_sources: bundle.index.measured_zero_sources,
+            inapplicable_sources: bundle.index.inapplicable_sources,
             entity_omissions_verified: bundle.index.entity_omissions_verified,
             pending_connectors: bundle.index.pending_connectors,
+            epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
             official_outcome_index: bundle.index,
         });
     }

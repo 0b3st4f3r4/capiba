@@ -2,13 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use capiba_core::reputation::{OfficialOutcomeInput, SCALE, compute_official_outcome_index};
-use rusqlite::{Connection, OptionalExtension, params};
+use capiba_core::civic_stoch::{epistemic, evaluate_archive_blind_spot};
+use capiba_core::reputation::{
+    MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput, OfficialOutcomeScore, SCALE,
+    compute_official_outcome_index,
+};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
-use crate::routing_repo::get_territory_ancestry;
+use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
 
 fn cents_to_brl(cents: i64) -> f64 {
     ((cents as f64) / 100.0 * 100.0).round() / 100.0
@@ -28,6 +32,20 @@ pub struct OfficialOutcomeIndicatorsOut {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpistemicBlindSpotOut {
+    pub warning: bool,
+    pub reason_code: String,
+    pub label: String,
+    pub detail: String,
+    pub signals_count: i64,
+    pub official_vulnerability_markers: u64,
+    pub chao2_total_lower_bound: i64,
+    pub unobserved_lower_bound: i64,
+    pub meng_abs_bias_ppm: i64,
+    pub debiased_level_ppm: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfficialOutcomeIndexOut {
     pub base_outcome_ppm: Option<i64>,
     pub base_outcome_pct: Option<f64>,
@@ -37,6 +55,8 @@ pub struct OfficialOutcomeIndexOut {
     pub final_score_pct: Option<f64>,
     pub audited_metrics_count: u32,
     pub ingested_sources: u32,
+    pub measured_zero_sources: u32,
+    pub inapplicable_sources: u32,
     pub entity_omissions_verified: u32,
     pub pending_connectors: u32,
     pub unavailable_sources: u32,
@@ -44,6 +64,15 @@ pub struct OfficialOutcomeIndexOut {
     pub opacity_alert: bool,
     pub verdict_code: String,
     pub verdict_label: String,
+    pub binding_axis: Option<String>,
+    pub s_vital_ppm: Option<i64>,
+    pub s_epi_ppm: Option<i64>,
+    pub s_gov_ppm: Option<i64>,
+    pub s_vital_pct: Option<f64>,
+    pub s_epi_pct: Option<f64>,
+    pub s_gov_pct: Option<f64>,
+    pub critical_vital_alert: bool,
+    pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub zero_synthetic_policy: bool,
     pub indicators: OfficialOutcomeIndicatorsOut,
 }
@@ -57,6 +86,8 @@ pub(crate) struct OfficialOutcomeBundle {
 #[derive(Default)]
 struct ProvenanceCounts {
     ingested_sources: u32,
+    measured_zero_sources: u32,
+    inapplicable_sources: u32,
     entity_omissions_verified: u32,
     pending_connectors: u32,
     unavailable_sources: u32,
@@ -181,6 +212,8 @@ fn load_territory_provenance_counts(
         let c = u32::try_from(cnt.max(0)).unwrap_or(u32::MAX);
         match status.as_str() {
             "ingested" => counts.ingested_sources = c,
+            "measured_zero" => counts.measured_zero_sources = c,
+            "inapplicable" => counts.inapplicable_sources = c,
             "entity_omission_verified" => counts.entity_omissions_verified = c,
             "connector_pending" => counts.pending_connectors = c,
             "source_unavailable" => counts.unavailable_sources = c,
@@ -188,6 +221,127 @@ fn load_territory_provenance_counts(
         }
     }
     Ok(counts)
+}
+
+fn compute_epistemic_blind_spot(
+    conn: &Connection,
+    territory_id: &str,
+    indicator_chain: &[String],
+    score: &OfficialOutcomeScore,
+    prov: &ProvenanceCounts,
+) -> StoreResult<Option<EpistemicBlindSpotOut>> {
+    let desc = get_territory_descendants(conn, territory_id)?;
+    let (signals_count, facilities_count): (i64, i64) = if desc.is_empty() {
+        (0, 0)
+    } else {
+        let ph = vec!["?"; desc.len()].join(",");
+        let sig_sql = format!("SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN ({ph})");
+        let sig_cnt: i64 =
+            conn.query_row(&sig_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
+        let fac_sql = format!("SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({ph})");
+        let fac_cnt: i64 =
+            conn.query_row(&fac_sql, params_from_iter(desc.iter()), |r| r.get(0))?;
+        (sig_cnt, fac_cnt)
+    };
+
+    let mut pop_total: Option<f64> = None;
+    for tid in indicator_chain {
+        let p: Option<f64> = conn
+            .query_row(
+                "SELECT metric_value FROM territory_indicators
+                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+                 ORDER BY reference_year DESC LIMIT 1",
+                [tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if p.is_some() {
+            pop_total = p;
+            break;
+        }
+    }
+
+    let mut vuln_markers: u64 = 0;
+    if score.critical_vital_alert {
+        vuln_markers += 2;
+    }
+    if score
+        .s_epi_ppm
+        .is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM)
+    {
+        vuln_markers += 1;
+    }
+    if score
+        .s_gov_ppm
+        .is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM)
+    {
+        vuln_markers += 1;
+    }
+    if prov.entity_omissions_verified > 0 {
+        vuln_markers += u64::from(prov.entity_omissions_verified);
+    }
+    if let Some(pop) = pop_total
+        && pop >= 5_000.0
+    {
+        let fac_per_100k = (facilities_count as f64 * 100_000.0) / pop;
+        if fac_per_100k < 10.0 {
+            vuln_markers += 1;
+        }
+    }
+
+    if signals_count == 0 && vuln_markers > 0 {
+        let observed_level_ppm = score.final_score_ppm.unwrap_or(500_000).clamp(0, SCALE);
+        let response_fraction_ppm = (SCALE / (vuln_markers as i64 + 2)).clamp(50_000, 400_000);
+        let nr = epistemic::Nonresponse::new(-600_000, 250_000, response_fraction_ppm)
+            .ok();
+        let meng_abs_bias_ppm = nr
+            .and_then(|n| epistemic::meng_bias(n).ok())
+            .unwrap_or(150_000);
+        let debiased_level_ppm = nr
+            .and_then(|n| epistemic::corrected_level(observed_level_ppm, n).ok())
+            .unwrap_or_else(|| observed_level_ppm.saturating_sub(meng_abs_bias_ppm).max(0));
+        let blind = evaluate_archive_blind_spot(
+            vuln_markers,
+            1,
+            0,
+            1_500_000,
+            -600_000,
+            250_000,
+            observed_level_ppm,
+        )
+        .ok();
+        let chao2_lb = blind
+            .map(|b| b.chao2_total_lower_bound)
+            .unwrap_or((vuln_markers as i64) + 1);
+
+        return Ok(Some(EpistemicBlindSpotOut {
+            warning: true,
+            reason_code: String::from("high_vulnerability_zero_signals_blind_spot"),
+            label: String::from("Alerta de Ponto Cego Epistêmico (Meng / Chao2)"),
+            detail: format!(
+                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade e 0 sinais cívicos: viés de não-resposta (Meng) e subnotificação estimada (Chao2 >= {chao2_lb}) indicam silêncio epistêmico, não ausência de falhas."
+            ),
+            signals_count,
+            official_vulnerability_markers: vuln_markers,
+            chao2_total_lower_bound: chao2_lb,
+            unobserved_lower_bound: chao2_lb.saturating_sub(signals_count).max(1),
+            meng_abs_bias_ppm,
+            debiased_level_ppm,
+        }));
+    }
+
+    Ok(Some(EpistemicBlindSpotOut {
+        warning: false,
+        reason_code: String::from("none"),
+        label: String::from("Sem alerta de silêncio epistêmico"),
+        detail: String::from("Sem combinação crítica de alta vulnerabilidade oficial com zero sinais."),
+        signals_count,
+        official_vulnerability_markers: vuln_markers,
+        chao2_total_lower_bound: signals_count.max(vuln_markers as i64),
+        unobserved_lower_bound: 0,
+        meng_abs_bias_ppm: 0,
+        debiased_level_ppm: score.final_score_ppm.unwrap_or(0),
+    }))
 }
 
 pub(crate) fn compute_official_outcome_bundle(
@@ -227,9 +381,13 @@ pub(crate) fn compute_official_outcome_bundle(
         entity_omissions_verified: prov.entity_omissions_verified,
         pending_connectors: prov.pending_connectors,
         unavailable_sources: prov.unavailable_sources,
+        measured_zero_sources: prov.measured_zero_sources,
+        inapplicable_sources: prov.inapplicable_sources,
     };
 
     let score = compute_official_outcome_index(&core_input);
+    let epistemic_blind_spot =
+        compute_epistemic_blind_spot(conn, &prov_and_loa_tid, &indicator_chain, &score, &prov)?;
     let index = OfficialOutcomeIndexOut {
         base_outcome_ppm: score.base_outcome_ppm,
         base_outcome_pct: ppm_to_pct_opt(score.base_outcome_ppm),
@@ -239,6 +397,8 @@ pub(crate) fn compute_official_outcome_bundle(
         final_score_pct: ppm_to_pct_opt(score.final_score_ppm),
         audited_metrics_count: score.audited_metrics_count,
         ingested_sources: prov.ingested_sources,
+        measured_zero_sources: prov.measured_zero_sources,
+        inapplicable_sources: prov.inapplicable_sources,
         entity_omissions_verified: prov.entity_omissions_verified,
         pending_connectors: prov.pending_connectors,
         unavailable_sources: prov.unavailable_sources,
@@ -246,6 +406,15 @@ pub(crate) fn compute_official_outcome_bundle(
         opacity_alert: score.opacity_alert,
         verdict_code: String::from(score.verdict_code),
         verdict_label: String::from(score.verdict_label_pt()),
+        binding_axis: score.binding_axis.map(String::from),
+        s_vital_ppm: score.s_vital_ppm,
+        s_epi_ppm: score.s_epi_ppm,
+        s_gov_ppm: score.s_gov_ppm,
+        s_vital_pct: ppm_to_pct_opt(score.s_vital_ppm),
+        s_epi_pct: ppm_to_pct_opt(score.s_epi_ppm),
+        s_gov_pct: ppm_to_pct_opt(score.s_gov_ppm),
+        critical_vital_alert: score.critical_vital_alert,
+        epistemic_blind_spot,
         zero_synthetic_policy: true,
         indicators: OfficialOutcomeIndicatorsOut {
             ideb_anos_iniciais: ideb_ai,

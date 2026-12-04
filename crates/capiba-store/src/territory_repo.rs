@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 
+use capiba_core::civic_stoch::{ExilePhase, RehabLattice, RehabPolicy};
 use capiba_core::cpf::normalize_pt_ascii;
+use capiba_core::sha256::sha256;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::algedonia_repo::{SignalSummaryOut, list_signals};
 use crate::error::{StoreError, StoreResult};
+use crate::ledger_repo::{append_event, utc_now_iso};
 use crate::routing_repo::{get_territory_ancestry, get_territory_descendants};
 
 fn parse_json_obj(raw: Option<String>) -> Value {
@@ -846,6 +849,8 @@ pub struct AxisProvenanceSummary {
     pub axis_code: String,
     pub axis_label: String,
     pub ingested: usize,
+    pub measured_zero: usize,
+    pub inapplicable: usize,
     pub entity_omissions_verified: usize,
     pub pending_connectors: usize,
     pub unavailable: usize,
@@ -858,6 +863,8 @@ pub struct TerritoryProvenanceReportOut {
     pub zero_synthetic_policy: bool,
     pub total_sources: usize,
     pub ingested_sources: usize,
+    pub measured_zero_sources: usize,
+    pub inapplicable_sources: usize,
     pub entity_omissions_verified: usize,
     pub pending_connectors: usize,
     pub unavailable_sources: usize,
@@ -962,12 +969,16 @@ pub fn get_territory_provenance(
     let mut axes_summary = Vec::with_capacity(axis_defs.len());
     for &(code, label) in axis_defs {
         let mut ingested = 0;
+        let mut measured_zero = 0;
+        let mut inapplicable = 0;
         let mut omissions = 0;
         let mut pending = 0;
         let mut unavailable = 0;
         for s in sources.iter().filter(|x| x.axis_code == code) {
             match s.status.as_str() {
                 "ingested" => ingested += 1,
+                "measured_zero" => measured_zero += 1,
+                "inapplicable" => inapplicable += 1,
                 "entity_omission_verified" => omissions += 1,
                 "connector_pending" => pending += 1,
                 "source_unavailable" => unavailable += 1,
@@ -978,6 +989,8 @@ pub fn get_territory_provenance(
             axis_code: String::from(code),
             axis_label: String::from(label),
             ingested,
+            measured_zero,
+            inapplicable,
             entity_omissions_verified: omissions,
             pending_connectors: pending,
             unavailable,
@@ -985,6 +998,8 @@ pub fn get_territory_provenance(
     }
 
     let ingested_sources = sources.iter().filter(|s| s.status == "ingested").count();
+    let measured_zero_sources = sources.iter().filter(|s| s.status == "measured_zero").count();
+    let inapplicable_sources = sources.iter().filter(|s| s.status == "inapplicable").count();
     let entity_omissions_verified = sources
         .iter()
         .filter(|s| s.status == "entity_omission_verified")
@@ -1004,10 +1019,365 @@ pub fn get_territory_provenance(
         zero_synthetic_policy: true,
         total_sources: sources.len(),
         ingested_sources,
+        measured_zero_sources,
+        inapplicable_sources,
         entity_omissions_verified,
         pending_connectors,
         unavailable_sources,
         axes_summary,
         sources,
     })
+}
+
+pub fn is_synthetic_community_org(org_id: &str) -> bool {
+    org_id.ends_with("-forum-cidadao") || org_id == "org-rpa4-pendente-demo"
+}
+
+pub fn ensure_verified_active_osc(conn: &Connection, org_id: &str) -> StoreResult<()> {
+    if is_synthetic_community_org(org_id) {
+        return Err(StoreError::BadRequest(String::from(
+            "Organizações sintéticas não possuem poder testemunhal no Capiba.",
+        )));
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT verification_status FROM community_orgs WHERE id = ?1",
+            [org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if status.as_deref() != Some("verified") {
+        return Err(StoreError::BadRequest(String::from(
+            "Apenas organizações populares reais verificadas possuem poder testemunhal.",
+        )));
+    }
+    let phase: Option<String> = conn
+        .query_row(
+            "SELECT phase FROM community_org_rehab_states WHERE org_id = ?1",
+            [org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(p) = phase
+        && p != "active"
+    {
+        return Err(StoreError::Conflict(format!(
+            "Organização '{org_id}' está em fase '{p}' (sem poder testemunhal)."
+        )));
+    }
+    Ok(())
+}
+
+pub fn default_osc_rehab_policy() -> RehabPolicy {
+    RehabPolicy::new(2, 3, 1).expect("valid RehabPolicy")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OscRehabStateOut {
+    pub org_id: String,
+    pub generation: u64,
+    pub phase: String,
+    pub has_witness_power: bool,
+    pub conductance_cap_millionths: i64,
+    pub attested_fraud_count: usize,
+    pub vigil_ticks: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRehabLogEntry {
+    kind: String, // "quarantine" | "advance"
+    voter_id_hex: String,
+    fraud_digest_hex: Option<String>,
+    vigil_ticks: u64,
+}
+
+fn phase_to_str(phase: ExilePhase) -> &'static str {
+    match phase {
+        ExilePhase::Quarantined => "quarantined",
+        ExilePhase::Canary => "canary",
+        ExilePhase::Pharmacovigilance => "pharmacovigilance",
+        ExilePhase::Active => "active",
+    }
+}
+
+fn decode_hex32(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|_| StoreError::BadRequest(format!("{label} inválido (esperado hex 32 bytes).")))?;
+    bytes
+        .try_into()
+        .map_err(|_| StoreError::BadRequest(format!("{label} deve ter exatamente 32 bytes.")))
+}
+
+fn load_and_replay_rehab_lattice(
+    conn: &Connection,
+    org_id: &str,
+    policy: RehabPolicy,
+) -> StoreResult<(RehabLattice, Vec<StoredRehabLogEntry>, u64, String)> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM community_orgs WHERE id = ?1",
+            [org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound(format!("OSC inexistente: {org_id}")));
+    }
+
+    let subject_id = sha256(org_id.as_bytes());
+    let mut lattice = RehabLattice::new_active_for(subject_id);
+
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT fraud_votes_json, rehab_votes_json, vigil_ticks, updated_at
+             FROM community_org_rehab_states WHERE org_id = ?1",
+            [org_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((fv_raw, _rv_raw, vigil_ticks_i64, updated_at)) = row else {
+        return Ok((lattice, Vec::new(), 0, utc_now_iso()));
+    };
+
+    let logs: Vec<StoredRehabLogEntry> = serde_json::from_str(&fv_raw).unwrap_or_default();
+    for ev in &logs {
+        let voter_id = decode_hex32(&ev.voter_id_hex, "voter_id_hex")?;
+        match ev.kind.as_str() {
+            "quarantine" => {
+                let d_hex = ev.fraud_digest_hex.as_deref().unwrap_or("");
+                let digest = decode_hex32(d_hex, "fraud_digest_hex")?;
+                let _ = lattice.vote_quarantine_verified(
+                    &policy,
+                    voter_id,
+                    ExilePhase::Active,
+                    digest,
+                );
+            }
+            "advance" => {
+                let _ = lattice.vote_advance_verified(
+                    &policy,
+                    voter_id,
+                    ExilePhase::Active,
+                    ev.vigil_ticks,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok((lattice, logs, vigil_ticks_i64.max(0) as u64, updated_at))
+}
+
+fn persist_rehab_lattice(
+    conn: &Connection,
+    org_id: &str,
+    lattice: &RehabLattice,
+    logs: &[StoredRehabLogEntry],
+    vigil_ticks: u64,
+    now_str: &str,
+) -> StoreResult<()> {
+    let subject_hex = hex::encode(lattice.subject_id());
+    let phase_str = phase_to_str(lattice.phase());
+    let logs_json = serde_json::to_string(logs)?;
+    let fraud_digests: Vec<String> = logs
+        .iter()
+        .filter_map(|e| e.fraud_digest_hex.clone())
+        .collect();
+    let fraud_digests_json = serde_json::to_string(&fraud_digests)?;
+
+    conn.execute(
+        "INSERT INTO community_org_rehab_states (
+            org_id, subject_id_hex, generation, phase,
+            attested_fraud_logs_json, fraud_votes_json, rehab_votes_json,
+            vigil_ticks, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8)
+         ON CONFLICT(org_id) DO UPDATE SET
+            generation = excluded.generation,
+            phase = excluded.phase,
+            attested_fraud_logs_json = excluded.attested_fraud_logs_json,
+            fraud_votes_json = excluded.fraud_votes_json,
+            vigil_ticks = excluded.vigil_ticks,
+            updated_at = excluded.updated_at",
+        params![
+            org_id,
+            subject_hex,
+            lattice.generation() as i64,
+            phase_str,
+            fraud_digests_json,
+            logs_json,
+            vigil_ticks as i64,
+            now_str
+        ],
+    )?;
+
+    let next_verif = if lattice.phase() == ExilePhase::Active {
+        "verified"
+    } else {
+        "suspended"
+    };
+    conn.execute(
+        "UPDATE community_orgs SET verification_status = ?1 WHERE id = ?2",
+        params![next_verif, org_id],
+    )?;
+    Ok(())
+}
+
+fn to_osc_rehab_out(org_id: &str, lattice: &RehabLattice, vigil_ticks: u64, updated_at: String) -> OscRehabStateOut {
+    let phase = lattice.phase();
+    OscRehabStateOut {
+        org_id: String::from(org_id),
+        generation: lattice.generation(),
+        phase: String::from(phase_to_str(phase)),
+        has_witness_power: phase.has_witness_power(),
+        conductance_cap_millionths: phase.conductance_cap_millionths(),
+        attested_fraud_count: lattice.attested_fraud_count(),
+        vigil_ticks,
+        updated_at,
+    }
+}
+
+pub fn get_osc_rehab_state(conn: &Connection, org_id: &str) -> StoreResult<OscRehabStateOut> {
+    let (lattice, _logs, vigil_ticks, updated_at) =
+        load_and_replay_rehab_lattice(conn, org_id, default_osc_rehab_policy())?;
+    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, updated_at))
+}
+
+pub fn endorse_real_osc(
+    conn: &mut Connection,
+    org_id: &str,
+    endorser_ref: &str,
+) -> StoreResult<OscRehabStateOut> {
+    if is_synthetic_community_org(org_id) {
+        return Err(StoreError::BadRequest(String::from(
+            "Recusado: não é permitido endossar organização sintética.",
+        )));
+    }
+    let tx = conn.transaction()?;
+    let (lattice, logs, vigil_ticks, _) =
+        load_and_replay_rehab_lattice(&tx, org_id, default_osc_rehab_policy())?;
+    if lattice.phase() != ExilePhase::Active {
+        return Err(StoreError::Conflict(format!(
+            "OSC '{org_id}' está em fase '{}' e deve cumprir quórum de reabilitação CRDT.",
+            phase_to_str(lattice.phase())
+        )));
+    }
+    let now_str = utc_now_iso();
+    persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
+    append_event(
+        &tx,
+        "osc_endorsed",
+        org_id,
+        &json!({
+            "org_id": org_id,
+            "endorser_ref": endorser_ref,
+            "generation": lattice.generation(),
+            "phase": phase_to_str(lattice.phase()),
+        }),
+        Some(&now_str),
+    )?;
+    tx.commit()?;
+    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+}
+
+pub fn vote_osc_quarantine(
+    conn: &mut Connection,
+    org_id: &str,
+    voter_org_id: &str,
+    fraud_digest_hex: &str,
+    policy: Option<RehabPolicy>,
+) -> StoreResult<OscRehabStateOut> {
+    if org_id == voter_org_id {
+        return Err(StoreError::Conflict(String::from(
+            "Auto-atestação proibida no RehabLattice.",
+        )));
+    }
+    let pol = policy.unwrap_or_else(default_osc_rehab_policy);
+    let digest = decode_hex32(fraud_digest_hex, "fraud_digest_hex")?;
+
+    let tx = conn.transaction()?;
+    ensure_verified_active_osc(&tx, voter_org_id)?;
+    let (mut lattice, mut logs, vigil_ticks, _) =
+        load_and_replay_rehab_lattice(&tx, org_id, pol)?;
+
+    let voter_id = sha256(voter_org_id.as_bytes());
+    let quarantined = lattice
+        .vote_quarantine_verified(&pol, voter_id, ExilePhase::Active, digest)
+        .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
+
+    logs.push(StoredRehabLogEntry {
+        kind: String::from("quarantine"),
+        voter_id_hex: hex::encode(voter_id),
+        fraud_digest_hex: Some(hex::encode(digest)),
+        vigil_ticks,
+    });
+
+    let now_str = utc_now_iso();
+    persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
+    append_event(
+        &tx,
+        "osc_quarantine_voted",
+        org_id,
+        &json!({
+            "org_id": org_id,
+            "voter_org_id": voter_org_id,
+            "fraud_digest_hex": hex::encode(digest),
+            "quarantined_now": quarantined,
+            "generation": lattice.generation(),
+            "phase": phase_to_str(lattice.phase()),
+        }),
+        Some(&now_str),
+    )?;
+    tx.commit()?;
+    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+}
+
+pub fn vote_osc_rehab_advance(
+    conn: &mut Connection,
+    org_id: &str,
+    voter_org_id: &str,
+    vigil_ticks: u64,
+    policy: Option<RehabPolicy>,
+) -> StoreResult<OscRehabStateOut> {
+    if org_id == voter_org_id {
+        return Err(StoreError::Conflict(String::from(
+            "Auto-atestação proibida no RehabLattice.",
+        )));
+    }
+    let pol = policy.unwrap_or_else(default_osc_rehab_policy);
+
+    let tx = conn.transaction()?;
+    ensure_verified_active_osc(&tx, voter_org_id)?;
+    let (mut lattice, mut logs, _, _) = load_and_replay_rehab_lattice(&tx, org_id, pol)?;
+
+    let voter_id = sha256(voter_org_id.as_bytes());
+    let next_phase = lattice
+        .vote_advance_verified(&pol, voter_id, ExilePhase::Active, vigil_ticks)
+        .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
+
+    logs.push(StoredRehabLogEntry {
+        kind: String::from("advance"),
+        voter_id_hex: hex::encode(voter_id),
+        fraud_digest_hex: None,
+        vigil_ticks,
+    });
+
+    let now_str = utc_now_iso();
+    persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
+    append_event(
+        &tx,
+        "osc_rehab_advance_voted",
+        org_id,
+        &json!({
+            "org_id": org_id,
+            "voter_org_id": voter_org_id,
+            "vigil_ticks": vigil_ticks,
+            "generation": lattice.generation(),
+            "phase": phase_to_str(next_phase),
+        }),
+        Some(&now_str),
+    )?;
+    tx.commit()?;
+    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
 }

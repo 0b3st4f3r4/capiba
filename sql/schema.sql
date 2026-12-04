@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS territories (
 CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
 CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
 CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
+CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);
 
 -- 2. Macrocampos de Política Pública alinhados às Funções Orçamentárias (Portaria MOG 42/1999)
 CREATE TABLE IF NOT EXISTS policy_domains (
@@ -446,81 +447,64 @@ CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     CHECK (seq_end >= seq_start)
 );
 
--- 17. Contas Cidadãs (CPF único via HMAC-SHA256 + Vínculo Territorial / Moradia — LGPD)
-CREATE TABLE IF NOT EXISTS citizen_accounts (
-    id TEXT PRIMARY KEY,
-    cpf_hash TEXT NOT NULL UNIQUE,
-    cpf_masked TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    housing_status TEXT NOT NULL DEFAULT 'fixed_residence' CHECK (
-        housing_status IN (
-            'fixed_residence',
-            'unhoused_vulnerability',
-            'unhoused_nomadic_choice'
-        )
-    ),
-    cep TEXT,
-    address_neighborhood TEXT NOT NULL,
-    address_city TEXT NOT NULL DEFAULT 'Recife',
-    address_state TEXT NOT NULL DEFAULT 'PE',
-    address_hash TEXT,
-    reference_facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
-    home_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
-    home_rpa_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+-- 17-19. Identidade cidadã (citizen_accounts, citizen_sessions, citizen_temporary_stays,
+-- citizen_profile_updates) foi isolada em sql/identity_schema.sql (banco PII separado).
 
-CREATE INDEX IF NOT EXISTS idx_citizen_accounts_home ON citizen_accounts(home_territory_id);
-CREATE INDEX IF NOT EXISTS idx_citizen_accounts_rpa ON citizen_accounts(home_rpa_id);
-
--- 18. Sessões autenticadas (Bearer token armazenado apenas como SHA-256)
-CREATE TABLE IF NOT EXISTS citizen_sessions (
-    token_hash TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
+-- 17. Capacidades lineares consumidas (anti-replay — G-Set CRDT)
+CREATE TABLE IF NOT EXISTS consumed_capabilities (
+    capability_id TEXT PRIMARY KEY,
     expires_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
-
--- 19. Estadias Temporárias / Viagens / Deslocamentos (direito de sinalização fora da região base)
-CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
+-- 18. Atestações comunitárias individuais (quórum cidadão Ed25519 para contestação/confirmação)
+CREATE TABLE IF NOT EXISTS signal_community_attestations (
     id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
-    rpa_id TEXT REFERENCES territories(id) ON DELETE RESTRICT,
-    stay_reason TEXT NOT NULL CHECK (
-        stay_reason IN (
-            'travel',
-            'work_or_study',
-            'family_care',
-            'medical_treatment',
-            'temporary_residence',
-            'unhoused_mobility'
-        )
+    signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('contest', 'confirm_resolution')),
+    contested_authority_id TEXT,
+    actor_pubkey_hex TEXT NOT NULL,
+    actor_signature_hex TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    evidence_hash TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (signal_id, action_kind, actor_pubkey_hex)
+);
+
+CREATE INDEX IF NOT EXISTS idx_signal_attestations_signal
+    ON signal_community_attestations(signal_id, action_kind);
+
+-- 19. Certificados de Equivocação (provas paraconsistentes de contradição entre alegação e campo)
+CREATE TABLE IF NOT EXISTS equivocation_certificates (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    territory_id TEXT NOT NULL,
+    claim_a_ref TEXT NOT NULL,
+    claim_b_ref TEXT NOT NULL,
+    certificate_json TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_equivocation_entity
+    ON equivocation_certificates(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_equivocation_territory
+    ON equivocation_certificates(territory_id);
+
+-- 19b. Estado CRDT de reabilitação/quarentena para OSCs reais (RehabLattice)
+CREATE TABLE IF NOT EXISTS community_org_rehab_states (
+    org_id TEXT PRIMARY KEY REFERENCES community_orgs(id) ON DELETE CASCADE,
+    subject_id_hex TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    phase TEXT NOT NULL DEFAULT 'active' CHECK (
+        phase IN ('quarantined', 'canary', 'pharmacovigilance', 'active')
     ),
-    cep TEXT,
-    starts_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-    created_at TEXT NOT NULL
+    attested_fraud_logs_json TEXT NOT NULL DEFAULT '[]',
+    fraud_votes_json TEXT NOT NULL DEFAULT '[]',
+    rehab_votes_json TEXT NOT NULL DEFAULT '[]',
+    vigil_ticks INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_temp_stays_account_active
-    ON citizen_temporary_stays(account_id, active, expires_at);
-
--- 19b. Histórico de Atualizações Cadastrais (controle de cota por janela configurável — zero PII)
-CREATE TABLE IF NOT EXISTS citizen_profile_updates (
-    id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES citizen_accounts(id) ON DELETE CASCADE,
-    changed_fields_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_profile_updates_account_created
-    ON citizen_profile_updates(account_id, created_at DESC);
 
 -- 20. Fornecedores / Contratadas / OSs / Concessionárias (5º Perfil Público Factual — CNPJ)
 CREATE TABLE IF NOT EXISTS contractors (
@@ -636,7 +620,10 @@ CREATE TABLE IF NOT EXISTS field_audits_s3star (
     contract_id TEXT REFERENCES public_contracts(id) ON DELETE SET NULL,
     facility_id TEXT REFERENCES public_facilities(id) ON DELETE SET NULL,
     territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
-    community_org_id TEXT NOT NULL REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
+    actor_pubkey_hex TEXT,
+    actor_signature_hex TEXT,
+    quorum_count INTEGER NOT NULL DEFAULT 1,
     finding_status TEXT NOT NULL CHECK (
         finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')
     ),
@@ -673,6 +660,8 @@ CREATE TABLE IF NOT EXISTS territory_data_provenance (
     status TEXT NOT NULL CHECK (
         status IN (
             'ingested',
+            'measured_zero',
+            'inapplicable',
             'entity_omission_verified',
             'connector_pending',
             'source_unavailable'

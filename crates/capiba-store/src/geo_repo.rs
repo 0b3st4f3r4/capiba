@@ -4,7 +4,7 @@ use capiba_core::geo::{
     LocationVerificationStatus, MAX_ACCEPTABLE_ACCURACY_M, MUNICIPALITY_MAX_RADIUS_M,
     RawDeviceCoords, level_match_radius_meters,
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
@@ -69,26 +69,107 @@ fn meters_to_km_rounded(m: u64) -> f64 {
     ((m as f64) / 10.0).round() / 100.0
 }
 
+/// Estima em memória a caixa delimitadora `(min_lat, max_lat, min_lon, max_lon)` em torno de
+/// `coords` usando apenas consultas de distância do tipo opaco `RawDeviceCoords`.
+fn compute_bounding_box(coords: &RawDeviceCoords, radius_m: u64) -> (f64, f64, f64, f64) {
+    let mut best_lon_micro: i64 = 0;
+    let mut best_d = u64::MAX;
+    for deg in (-180..=180).step_by(10) {
+        let lon_m = deg * 1_000_000;
+        let d = coords.distance_meters_to(0, lon_m);
+        if d < best_d {
+            best_d = d;
+            best_lon_micro = lon_m;
+        }
+    }
+    let lo_lon = (best_lon_micro - 10_000_000).max(-180_000_000);
+    let hi_lon = (best_lon_micro + 10_000_000).min(180_000_000);
+    for lon_m in (lo_lon..=hi_lon).step_by(500_000) {
+        let d = coords.distance_meters_to(0, lon_m);
+        if d < best_d {
+            best_d = d;
+            best_lon_micro = lon_m;
+        }
+    }
+    let lo_lon2 = (best_lon_micro - 500_000).max(-180_000_000);
+    let hi_lon2 = (best_lon_micro + 500_000).min(180_000_000);
+    for lon_m in (lo_lon2..=hi_lon2).step_by(50_000) {
+        let d = coords.distance_meters_to(0, lon_m);
+        if d < best_d {
+            best_d = d;
+            best_lon_micro = lon_m;
+        }
+    }
+
+    let mut best_lat_micro: i64 = 0;
+    let mut best_d_lat = u64::MAX;
+    for deg in (-90..=90).step_by(10) {
+        let lat_m = deg * 1_000_000;
+        let d = coords.distance_meters_to(lat_m, best_lon_micro);
+        if d < best_d_lat {
+            best_d_lat = d;
+            best_lat_micro = lat_m;
+        }
+    }
+    let lo_lat = (best_lat_micro - 10_000_000).max(-90_000_000);
+    let hi_lat = (best_lat_micro + 10_000_000).min(90_000_000);
+    for lat_m in (lo_lat..=hi_lat).step_by(500_000) {
+        let d = coords.distance_meters_to(lat_m, best_lon_micro);
+        if d < best_d_lat {
+            best_d_lat = d;
+            best_lat_micro = lat_m;
+        }
+    }
+    let lo_lat2 = (best_lat_micro - 500_000).max(-90_000_000);
+    let hi_lat2 = (best_lat_micro + 500_000).min(90_000_000);
+    for lat_m in (lo_lat2..=hi_lat2).step_by(50_000) {
+        let d = coords.distance_meters_to(lat_m, best_lon_micro);
+        if d < best_d_lat {
+            best_d_lat = d;
+            best_lat_micro = lat_m;
+        }
+    }
+
+    let lat_deg = (best_lat_micro as f64) / 1_000_000.0;
+    let lon_deg = (best_lon_micro as f64) / 1_000_000.0;
+    let delta_lat = (radius_m as f64) / 111_000.0 + 0.15;
+    let cos_lat = lat_deg.to_radians().cos().abs().max(0.2);
+    let delta_lon = (delta_lat / cos_lat).min(180.0);
+
+    (
+        (lat_deg - delta_lat).max(-90.0),
+        (lat_deg + delta_lat).min(90.0),
+        (lon_deg - delta_lon).max(-180.0),
+        (lon_deg + delta_lon).min(180.0),
+    )
+}
+
 pub fn resolve_device_location(
     conn: &Connection,
     coords: &RawDeviceCoords,
 ) -> StoreResult<DeviceLocationResolution> {
+    let (mun_min_lat, mun_max_lat, mun_min_lon, mun_max_lon) =
+        compute_bounding_box(coords, MUNICIPALITY_MAX_RADIUS_M);
     let mut mun_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
          WHERE level = 'municipality'
-           AND centroid_lat IS NOT NULL AND centroid_lon IS NOT NULL",
+           AND centroid_lat BETWEEN ?1 AND ?2
+           AND centroid_lon BETWEEN ?3 AND ?4",
     )?;
     let mut best_mun: Option<(u64, NearestPlace)> = None;
-    for row in mun_stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, f64>(3)?,
-            r.get::<_, f64>(4)?,
-        ))
-    })? {
+    for row in mun_stmt.query_map(
+        params![mun_min_lat, mun_max_lat, mun_min_lon, mun_max_lon],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        },
+    )? {
         let (id, parent_id, name, clat, clon) = row?;
         let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
         if best_mun.as_ref().is_none_or(|(d, _)| dist < *d) {
@@ -104,22 +185,28 @@ pub fn resolve_device_location(
         }
     }
 
+    let (rpa_min_lat, rpa_max_lat, rpa_min_lon, rpa_max_lon) =
+        compute_bounding_box(coords, 20_000);
     let mut rpa_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
          WHERE level = 'rpa_or_district'
-           AND centroid_lat IS NOT NULL AND centroid_lon IS NOT NULL",
+           AND centroid_lat BETWEEN ?1 AND ?2
+           AND centroid_lon BETWEEN ?3 AND ?4",
     )?;
     let mut best_rpa: Option<(u64, NearestPlace)> = None;
-    let rpa_iter = rpa_stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, f64>(3)?,
-            r.get::<_, f64>(4)?,
-        ))
-    })?;
+    let rpa_iter = rpa_stmt.query_map(
+        params![rpa_min_lat, rpa_max_lat, rpa_min_lon, rpa_max_lon],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        },
+    )?;
     for row in rpa_iter {
         let (id, parent_id, name, clat, clon) = row?;
         let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
@@ -136,22 +223,28 @@ pub fn resolve_device_location(
         }
     }
 
+    let (nb_min_lat, nb_max_lat, nb_min_lon, nb_max_lon) =
+        compute_bounding_box(coords, 15_000);
     let mut nb_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
          WHERE level = 'neighborhood'
-           AND centroid_lat IS NOT NULL AND centroid_lon IS NOT NULL",
+           AND centroid_lat BETWEEN ?1 AND ?2
+           AND centroid_lon BETWEEN ?3 AND ?4",
     )?;
     let mut best_nb: Option<(u64, NearestPlace)> = None;
-    let nb_iter = nb_stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, f64>(3)?,
-            r.get::<_, f64>(4)?,
-        ))
-    })?;
+    let nb_iter = nb_stmt.query_map(
+        params![nb_min_lat, nb_max_lat, nb_min_lon, nb_max_lon],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        },
+    )?;
     for row in nb_iter {
         let (id, parent_id, name, clat, clon) = row?;
         let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
@@ -338,13 +431,15 @@ pub fn find_nearest_catalog_municipality(
     coords: &RawDeviceCoords,
     max_radius_m: u64,
 ) -> StoreResult<Option<CatalogCityMatch>> {
+    let (min_lat, max_lat, min_lon, max_lon) = compute_bounding_box(coords, max_radius_m);
     let mut stmt = conn.prepare(
         "SELECT ibge_code, name, uf, state_name, centroid_lat, centroid_lon
          FROM municipalities_catalog
-         WHERE centroid_lat IS NOT NULL AND centroid_lon IS NOT NULL",
+         WHERE centroid_lat BETWEEN ?1 AND ?2
+           AND centroid_lon BETWEEN ?3 AND ?4",
     )?;
     let mut best: Option<(u64, CatalogCityMatch)> = None;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(params![min_lat, max_lat, min_lon, max_lon], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,

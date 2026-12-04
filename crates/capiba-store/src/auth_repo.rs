@@ -3,6 +3,7 @@
 use capiba_core::cpf::{RawCpf, hash_address, normalize_cep, normalize_pt_ascii};
 use capiba_core::sha256::sha256_hex;
 use chrono::{DateTime, Duration, Utc};
+use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -12,13 +13,18 @@ use uuid::Uuid;
 use crate::env_file::{EnvSource, get_env_var};
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
-use crate::pqc::{hash_password_argon2id, verify_password_argon2id};
+use crate::pqc::{
+    DUMMY_ARGON2ID_HASH, HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope,
+    derive_cpf_lookup_argon2id, hash_password_argon2id, verify_password_argon2id,
+    verify_with_public_key,
+};
 use crate::routing_repo::get_territory_ancestry;
 
 pub const SESSION_TTL_DAYS: i64 = 14;
 pub const MAX_TEMP_STAY_DAYS: i64 = 90;
 pub const DEFAULT_PROFILE_UPDATES_MAX: u32 = 2;
 pub const DEFAULT_PROFILE_UPDATES_WINDOW_DAYS: u32 = 30;
+pub const MAX_DAILY_ELIGIBILITY_PASSES: i64 = 16;
 
 /// Política configurável via `.env` para controle de alterações no cadastro cidadão.
 ///
@@ -326,13 +332,15 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenAccount> {
 }
 
 pub fn register_citizen(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     input: RegisterCitizenInput,
     secret_salt: &str,
 ) -> StoreResult<(CitizenAccount, String, String)> {
     // RawCpf é opaco: valida módulo 11 e jamais pode ser logado ou serializado!
     let raw_cpf = RawCpf::parse(&input.cpf_raw)?;
-    let cpf_hash = raw_cpf.to_hmac_hash(secret_salt);
+    let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
+    let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
     let cpf_masked = raw_cpf.to_masked();
 
     if !matches!(
@@ -377,7 +385,7 @@ pub fn register_citizen(
     if let Some(ref fac_id) = input.reference_facility_id
         && !fac_id.trim().is_empty()
     {
-        let fac_terr: Option<String> = conn
+        let fac_terr: Option<String> = pub_conn
             .query_row(
                 "SELECT territory_id FROM public_facilities WHERE id = ?1",
                 [fac_id],
@@ -396,15 +404,15 @@ pub fn register_citizen(
     }
 
     let (home_territory_id, home_rpa_id, canonical_nb) = resolve_address_to_territory(
-        conn,
+        pub_conn,
         &input.address_neighborhood,
         resolved_terr_id.as_deref(),
     )?;
 
-    let dup: Option<String> = conn
+    let dup: Option<String> = id_conn
         .query_row(
-            "SELECT id FROM citizen_accounts WHERE cpf_hash = ?1",
-            [cpf_hash.as_str()],
+            "SELECT id FROM citizen_accounts WHERE cpf_hash = ?1 OR cpf_hash = ?2",
+            params![cpf_hash, legacy_hmac.as_str()],
             |r| r.get(0),
         )
         .optional()?;
@@ -433,7 +441,8 @@ pub fn register_citizen(
     let now_str = utc_now_iso();
 
     // Deriva cidade e UF automaticamente da ancestralidade territorial caso não informados
-    let (derived_city, derived_uf) = derive_city_and_uf_from_territory(conn, &home_territory_id)?;
+    let (derived_city, derived_uf) =
+        derive_city_and_uf_from_territory(pub_conn, &home_territory_id)?;
     let city_owned = if input.address_city.trim().is_empty() {
         derived_city
     } else {
@@ -446,7 +455,7 @@ pub fn register_citizen(
         input.address_state.trim().to_uppercase()
     };
 
-    conn.execute(
+    id_conn.execute(
         "INSERT INTO citizen_accounts (
             id, cpf_hash, cpf_masked, display_name, password_hash,
             housing_status, cep, address_neighborhood, address_city, address_state,
@@ -455,7 +464,7 @@ pub fn register_citizen(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             account_id,
-            cpf_hash.as_str(),
+            cpf_hash,
             cpf_masked.as_str(),
             clean_name,
             pw_hash,
@@ -473,8 +482,8 @@ pub fn register_citizen(
         ],
     )?;
 
-    let (token, expires_at) = create_session(conn, &account_id)?;
-    let account = conn.query_row(
+    let (token, expires_at) = create_session(id_conn, &account_id)?;
+    let account = id_conn.query_row(
         "SELECT * FROM citizen_accounts WHERE id = ?1",
         [&account_id],
         row_to_account,
@@ -483,23 +492,38 @@ pub fn register_citizen(
 }
 
 pub fn authenticate_citizen(
-    conn: &Connection,
+    id_conn: &Connection,
     cpf_raw: &str,
     password: &str,
     secret_salt: &str,
 ) -> StoreResult<(CitizenAccount, String, String)> {
     let raw_cpf = RawCpf::parse(cpf_raw)?;
-    let cpf_hash = raw_cpf.to_hmac_hash(secret_salt);
+    let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
+    let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
 
-    let row: Option<(CitizenAccount, String)> = conn
+    let mut matched_legacy = false;
+    let mut row: Option<(CitizenAccount, String)> = id_conn
         .query_row(
             "SELECT * FROM citizen_accounts WHERE cpf_hash = ?1",
-            [cpf_hash.as_str()],
+            [&cpf_hash],
             |r| Ok((row_to_account(r)?, r.get::<_, String>("password_hash")?)),
         )
         .optional()?;
 
+    if row.is_none() {
+        row = id_conn
+            .query_row(
+                "SELECT * FROM citizen_accounts WHERE cpf_hash = ?1",
+                [legacy_hmac.as_str()],
+                |r| Ok((row_to_account(r)?, r.get::<_, String>("password_hash")?)),
+            )
+            .optional()?;
+        matched_legacy = row.is_some();
+    }
+
     let Some((account, stored_pw)) = row else {
+        // Mitiga timing oracle executando verificação Argon2id fictícia quando o CPF não existe.
+        let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("CPF ou senha inválidos."),
@@ -513,12 +537,19 @@ pub fn authenticate_citizen(
         });
     }
 
-    let (token, expires_at) = create_session(conn, &account.id)?;
+    if matched_legacy {
+        id_conn.execute(
+            "UPDATE citizen_accounts SET cpf_hash = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cpf_hash, utc_now_iso(), account.id],
+        )?;
+    }
+
+    let (token, expires_at) = create_session(id_conn, &account.id)?;
     Ok((account, token, expires_at))
 }
 
 pub fn get_citizen_by_token(
-    conn: &Connection,
+    id_conn: &Connection,
     raw_token: &str,
 ) -> StoreResult<Option<CitizenAccount>> {
     if raw_token.is_empty() {
@@ -526,7 +557,7 @@ pub fn get_citizen_by_token(
     }
     let now_str = utc_now_iso();
     let token_hash = sha256_hex(raw_token.as_bytes());
-    let acc = conn
+    let acc = id_conn
         .query_row(
             "SELECT ca.*
              FROM citizen_sessions cs
@@ -539,9 +570,9 @@ pub fn get_citizen_by_token(
     Ok(acc)
 }
 
-pub fn revoke_session(conn: &Connection, raw_token: &str) -> StoreResult<bool> {
+pub fn revoke_session(id_conn: &Connection, raw_token: &str) -> StoreResult<bool> {
     let token_hash = sha256_hex(raw_token.as_bytes());
-    let rows = conn.execute(
+    let rows = id_conn.execute(
         "DELETE FROM citizen_sessions WHERE token_hash = ?1",
         [token_hash],
     )?;
@@ -549,7 +580,8 @@ pub fn revoke_session(conn: &Connection, raw_token: &str) -> StoreResult<bool> {
 }
 
 pub fn create_temporary_stay(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     account_id: &str,
     territory_id: &str,
     stay_reason: &str,
@@ -579,7 +611,7 @@ pub fn create_temporary_stay(
         });
     }
 
-    let terr_name: Option<String> = conn
+    let terr_name: Option<String> = pub_conn
         .query_row(
             "SELECT name FROM territories WHERE id = ?1",
             [territory_id],
@@ -596,7 +628,7 @@ pub fn create_temporary_stay(
         Some(c) => Some(normalize_cep(c)?),
         None => None,
     };
-    let rpa_id = find_rpa_for_territory(conn, territory_id)?;
+    let rpa_id = find_rpa_for_territory(pub_conn, territory_id)?;
 
     let now = Utc::now();
     let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
@@ -605,7 +637,7 @@ pub fn create_temporary_stay(
         .to_string();
     let stay_id = Uuid::new_v4().to_string();
 
-    conn.execute(
+    id_conn.execute(
         "INSERT INTO citizen_temporary_stays (
             id, account_id, territory_id, rpa_id, stay_reason,
             cep, starts_at, expires_at, active, created_at
@@ -637,42 +669,51 @@ pub fn create_temporary_stay(
 }
 
 pub fn list_active_temporary_stays(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     account_id: &str,
 ) -> StoreResult<Vec<TemporaryStayOut>> {
     let now_str = utc_now_iso();
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.territory_id, t.name, s.rpa_id, s.stay_reason,
-                s.cep, s.starts_at, s.expires_at, s.active
-         FROM citizen_temporary_stays s
-         LEFT JOIN territories t ON t.id = s.territory_id
-         WHERE s.account_id = ?1 AND s.active = 1 AND s.expires_at > ?2
-         ORDER BY s.expires_at DESC",
+    let mut stmt = id_conn.prepare(
+        "SELECT id, territory_id, rpa_id, stay_reason,
+                cep, starts_at, expires_at, active
+         FROM citizen_temporary_stays
+         WHERE account_id = ?1 AND active = 1 AND expires_at > ?2
+         ORDER BY expires_at DESC",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![account_id, now_str], |r| {
             Ok(TemporaryStayOut {
                 id: r.get(0)?,
                 territory_id: r.get(1)?,
-                territory_name: r.get(2)?,
-                rpa_id: r.get(3)?,
-                stay_reason: r.get(4)?,
-                cep: r.get(5)?,
-                starts_at: r.get(6)?,
-                expires_at: r.get(7)?,
-                active: r.get::<_, i64>(8)? != 0,
+                territory_name: None,
+                rpa_id: r.get(2)?,
+                stay_reason: r.get(3)?,
+                cep: r.get(4)?,
+                starts_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                active: r.get::<_, i64>(7)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    for row in &mut rows {
+        row.territory_name = pub_conn
+            .query_row(
+                "SELECT name FROM territories WHERE id = ?1",
+                [&row.territory_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
     Ok(rows)
 }
 
 pub fn cancel_temporary_stay(
-    conn: &Connection,
+    id_conn: &Connection,
     account_id: &str,
     stay_id: &str,
 ) -> StoreResult<bool> {
-    let rows = conn.execute(
+    let rows = id_conn.execute(
         "UPDATE citizen_temporary_stays SET active = 0
          WHERE id = ?1 AND account_id = ?2 AND active = 1",
         params![stay_id, account_id],
@@ -766,13 +807,14 @@ fn validate_reference_facility(conn: &Connection, fac_id: &str) -> StoreResult<S
 }
 
 pub fn update_citizen_profile(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     account_id: &str,
     input: UpdateCitizenProfileInput,
     secret_salt: &str,
     policy: ProfileUpdatePolicy,
 ) -> StoreResult<(CitizenAccount, ProfileUpdateQuota)> {
-    let row: Option<(CitizenAccount, String, Option<String>)> = conn
+    let row: Option<(CitizenAccount, String, Option<String>)> = id_conn
         .query_row(
             "SELECT * FROM citizen_accounts WHERE id = ?1",
             [account_id],
@@ -900,7 +942,7 @@ pub fn update_citizen_profile(
     {
         None
     } else if let Some(ref fac_id) = requested_ref_fac {
-        fac_fallback_territory = Some(validate_reference_facility(conn, fac_id)?);
+        fac_fallback_territory = Some(validate_reference_facility(pub_conn, fac_id)?);
         Some(fac_id.clone())
     } else {
         current.reference_facility_id.clone()
@@ -927,8 +969,9 @@ pub fn update_citizen_profile(
             let terr_target = explicit_terr.or(fac_fallback_territory);
             let nb_query = nb_input.unwrap_or_else(|| current.address_neighborhood.clone());
             let (home_terr, home_rpa, canonical_nb) =
-                resolve_address_to_territory(conn, &nb_query, terr_target.as_deref())?;
-            let (derived_city, derived_uf) = derive_city_and_uf_from_territory(conn, &home_terr)?;
+                resolve_address_to_territory(pub_conn, &nb_query, terr_target.as_deref())?;
+            let (derived_city, derived_uf) =
+                derive_city_and_uf_from_territory(pub_conn, &home_terr)?;
             let city = input
                 .address_city
                 .as_deref()
@@ -997,7 +1040,7 @@ pub fn update_citizen_profile(
         });
     }
 
-    let quota = get_profile_update_quota(conn, account_id, policy)?;
+    let quota = get_profile_update_quota(id_conn, account_id, policy)?;
     if !quota.allowed_now {
         let retry_hint = quota
             .next_available_at
@@ -1014,7 +1057,7 @@ pub fn update_citizen_profile(
     }
 
     let now_str = utc_now_iso();
-    conn.execute(
+    id_conn.execute(
         "UPDATE citizen_accounts
          SET display_name = ?1,
              password_hash = ?2,
@@ -1048,28 +1091,29 @@ pub fn update_citizen_profile(
 
     let update_id = Uuid::new_v4().to_string();
     let fields_json = json!(changed_fields).to_string();
-    conn.execute(
+    id_conn.execute(
         "INSERT INTO citizen_profile_updates (id, account_id, changed_fields_json, created_at)
          VALUES (?1, ?2, ?3, ?4)",
         params![update_id, account_id, fields_json, now_str],
     )?;
 
-    let updated_account = conn.query_row(
+    let updated_account = id_conn.query_row(
         "SELECT * FROM citizen_accounts WHERE id = ?1",
         [account_id],
         row_to_account,
     )?;
-    let updated_quota = get_profile_update_quota(conn, account_id, policy)?;
+    let updated_quota = get_profile_update_quota(id_conn, account_id, policy)?;
     Ok((updated_account, updated_quota))
 }
 
 pub fn check_territory_eligibility(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     account: &CitizenAccount,
     target_territory_id: &str,
 ) -> StoreResult<EligibilityResult> {
-    let target_anc = get_territory_ancestry(conn, target_territory_id)?;
-    let home_anc = get_territory_ancestry(conn, &account.home_territory_id)?;
+    let target_anc = get_territory_ancestry(pub_conn, target_territory_id)?;
+    let home_anc = get_territory_ancestry(pub_conn, &account.home_territory_id)?;
     let home_anchor = account
         .home_rpa_id
         .as_deref()
@@ -1086,10 +1130,10 @@ pub fn check_territory_eligibility(
         });
     }
 
-    let stays = list_active_temporary_stays(conn, &account.id)?;
+    let stays = list_active_temporary_stays(id_conn, pub_conn, &account.id)?;
     for stay in stays {
         let stay_anchor = stay.rpa_id.as_deref().unwrap_or(&stay.territory_id);
-        let stay_anc = get_territory_ancestry(conn, &stay.territory_id)?;
+        let stay_anc = get_territory_ancestry(pub_conn, &stay.territory_id)?;
         if stay_anc.iter().any(|t| t == target_territory_id)
             || target_anc
                 .iter()
@@ -1117,16 +1161,132 @@ pub fn check_territory_eligibility(
     })
 }
 
-pub fn build_citizen_profile_json(conn: &Connection, account: &CitizenAccount) -> StoreResult<Value> {
-    build_citizen_profile_json_with_policy(conn, account, ProfileUpdatePolicy::from_env())
+/// Passe efêmero não-vinculável de elegibilidade territorial (zero PII, zero account_id).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritorialEligibilityPass {
+    pub territory_id: String,
+    pub ephemeral_pubkey_hex: String,
+    pub epoch_day: i64,
+    pub signature: HybridSignatureEnvelope,
+}
+
+pub fn current_epoch_day() -> i64 {
+    Utc::now().timestamp().div_euclid(86_400)
+}
+
+fn eligibility_pass_message(territory_id: &str, ephemeral_pubkey_hex: &str, epoch_day: i64) -> String {
+    format!("capiba:elig-pass:v1|{territory_id}|{ephemeral_pubkey_hex}|{epoch_day}")
+}
+
+/// Emite um passe efêmero assinado PQC atestando elegibilidade territorial sem vincular
+/// `ephemeral_pubkey_hex` a `account_id` em nenhuma tabela (cota diária cega apenas por `(account_id, epoch_day)`).
+pub fn issue_territorial_eligibility_pass(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    kp: &HybridKeypair,
+    account: &CitizenAccount,
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+    epoch_day: i64,
+) -> StoreResult<TerritorialEligibilityPass> {
+    let clean_ephem = ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    let pk_vec = hex::decode(&clean_ephem).map_err(|_| {
+        StoreError::BadRequest(String::from("ephemeral_pubkey_hex inválido."))
+    })?;
+    let pk_arr: [u8; 32] = pk_vec.try_into().map_err(|_| {
+        StoreError::BadRequest(String::from(
+            "ephemeral_pubkey_hex deve representar 32 bytes Ed25519.",
+        ))
+    })?;
+    if EdVerifyingKey::from_bytes(&pk_arr).is_err() {
+        return Err(StoreError::BadRequest(String::from(
+            "ephemeral_pubkey_hex não é uma chave pública Ed25519 válida.",
+        )));
+    }
+
+    let elig = check_territory_eligibility(id_conn, pub_conn, account, territory_id)?;
+    if !elig.allowed {
+        return Err(StoreError::TerritoryNotEligible {
+            detail: elig.reason,
+            home_territory_id: account.home_territory_id.clone(),
+            home_rpa_id: account.home_rpa_id.clone(),
+            target_territory_id: String::from(territory_id),
+        });
+    }
+
+    let updated = id_conn.execute(
+        "INSERT INTO territorial_pass_daily_counters (account_id, epoch_day, issued_count)
+         VALUES (?1, ?2, 1)
+         ON CONFLICT(account_id, epoch_day) DO UPDATE
+         SET issued_count = issued_count + 1
+         WHERE issued_count < ?3",
+        params![account.id, epoch_day, MAX_DAILY_ELIGIBILITY_PASSES],
+    )?;
+    if updated == 0 {
+        return Err(StoreError::Auth {
+            status: 429,
+            message: format!(
+                "Limite diário de {MAX_DAILY_ELIGIBILITY_PASSES} passes territoriais efêmeros atingido."
+            ),
+        });
+    }
+
+    let msg = eligibility_pass_message(territory_id, &clean_ephem, epoch_day);
+    let signature = kp.sign(msg.as_bytes())?;
+
+    Ok(TerritorialEligibilityPass {
+        territory_id: String::from(territory_id),
+        ephemeral_pubkey_hex: clean_ephem,
+        epoch_day,
+        signature,
+    })
+}
+
+pub fn verify_territorial_eligibility_pass(
+    kp: &HybridKeypair,
+    pass: &TerritorialEligibilityPass,
+) -> bool {
+    verify_territorial_eligibility_pass_with_public_key(&kp.public_key_info(), pass)
+}
+
+pub fn verify_territorial_eligibility_pass_with_public_key(
+    pub_info: &HybridPublicKeyInfo,
+    pass: &TerritorialEligibilityPass,
+) -> bool {
+    let clean_ephem = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    let Ok(pk_vec) = hex::decode(&clean_ephem) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    if EdVerifyingKey::from_bytes(&pk_arr).is_err() {
+        return false;
+    }
+    let msg = eligibility_pass_message(&pass.territory_id, &clean_ephem, pass.epoch_day);
+    verify_with_public_key(pub_info, msg.as_bytes(), &pass.signature)
+}
+
+pub fn build_citizen_profile_json(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account: &CitizenAccount,
+) -> StoreResult<Value> {
+    build_citizen_profile_json_with_policy(
+        id_conn,
+        pub_conn,
+        account,
+        ProfileUpdatePolicy::from_env(),
+    )
 }
 
 pub fn build_citizen_profile_json_with_policy(
-    conn: &Connection,
+    id_conn: &Connection,
+    pub_conn: &Connection,
     account: &CitizenAccount,
     policy: ProfileUpdatePolicy,
 ) -> StoreResult<Value> {
-    let home_t: Option<(String, String, String)> = conn
+    let home_t: Option<(String, String, String)> = pub_conn
         .query_row(
             "SELECT id, name, level FROM territories WHERE id = ?1",
             [&account.home_territory_id],
@@ -1134,7 +1294,7 @@ pub fn build_citizen_profile_json_with_policy(
         )
         .optional()?;
     let home_rpa: Option<(String, String, String)> = match account.home_rpa_id.as_deref() {
-        Some(rid) => conn
+        Some(rid) => pub_conn
             .query_row(
                 "SELECT id, name, level FROM territories WHERE id = ?1",
                 [rid],
@@ -1144,8 +1304,8 @@ pub fn build_citizen_profile_json_with_policy(
         None => None,
     };
 
-    let stays = list_active_temporary_stays(conn, &account.id)?;
-    let quota = get_profile_update_quota(conn, &account.id, policy)?;
+    let stays = list_active_temporary_stays(id_conn, pub_conn, &account.id)?;
+    let quota = get_profile_update_quota(id_conn, &account.id, policy)?;
     let mut eligible_regions = Vec::new();
     let mut seen = Vec::new();
 
@@ -1171,7 +1331,7 @@ pub fn build_citizen_profile_json_with_policy(
         let anchor_id = st.rpa_id.as_deref().unwrap_or(&st.territory_id);
         if !seen.iter().any(|s| s == anchor_id) {
             seen.push(String::from(anchor_id));
-            let anchor_name: Option<String> = conn
+            let anchor_name: Option<String> = pub_conn
                 .query_row(
                     "SELECT name FROM territories WHERE id = ?1",
                     [anchor_id],
@@ -1280,12 +1440,14 @@ pub fn govbr_oidc_status_from_env() -> GovBrOidcStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{init_schema, open_connection};
+    use crate::db::{init_identity_schema, init_schema, open_connection, open_identity_connection};
 
-    fn setup_db_with_territories() -> Connection {
-        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem db");
-        init_schema(&conn).expect("schema");
-        conn.execute(
+    fn setup_dual_dbs_with_territories() -> (Connection, Connection) {
+        let id_conn = open_identity_connection(std::path::Path::new(":memory:")).expect("id db");
+        init_identity_schema(&id_conn).expect("id schema");
+        let pub_conn = open_connection(std::path::Path::new(":memory:")).expect("pub db");
+        init_schema(&pub_conn).expect("pub schema");
+        pub_conn.execute(
             "INSERT INTO territories (
                 id, parent_id, level, name, ibge_code, metadata_json, created_at
             ) VALUES
@@ -1299,7 +1461,7 @@ mod tests {
             [],
         )
         .expect("seed territories");
-        conn
+        (id_conn, pub_conn)
     }
 
     #[test]
@@ -1325,10 +1487,11 @@ mod tests {
 
     #[test]
     fn update_profile_enforces_quota_noop_and_window_expiration() {
-        let conn = setup_db_with_territories();
+        let (id_conn, pub_conn) = setup_dual_dbs_with_territories();
         let salt = "test-salt-quota";
         let (acc, _, _) = register_citizen(
-            &conn,
+            &id_conn,
+            &pub_conn,
             RegisterCitizenInput {
                 cpf_raw: String::from("52998224725"),
                 password: String::from("senha-inicial"),
@@ -1353,7 +1516,8 @@ mod tests {
 
         // 0. No-op não altera e não consome cota
         let err = update_citizen_profile(
-            &conn,
+            &id_conn,
+            &pub_conn,
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: Some(String::from("Maria da Várzea")),
@@ -1365,7 +1529,7 @@ mod tests {
         .expect_err("noop should fail");
         assert!(matches!(err, StoreError::Auth { status: 422, .. }));
         assert_eq!(
-            get_profile_update_quota(&conn, &acc.id, policy)
+            get_profile_update_quota(&id_conn, &acc.id, policy)
                 .expect("quota")
                 .used_in_window,
             0
@@ -1373,7 +1537,8 @@ mod tests {
 
         // 1. Primeira atualização (nome)
         let (acc1, q1) = update_citizen_profile(
-            &conn,
+            &id_conn,
+            &pub_conn,
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: Some(String::from("Maria do Cordeiro")),
@@ -1390,7 +1555,8 @@ mod tests {
 
         // 2. Segunda atualização (território + CEP + senha)
         let (acc2, q2) = update_citizen_profile(
-            &conn,
+            &id_conn,
+            &pub_conn,
             &acc.id,
             UpdateCitizenProfileInput {
                 territory_id: Some(String::from("br-pe-recife-bv")),
@@ -1411,11 +1577,12 @@ mod tests {
         assert!(!q2.allowed_now);
         assert!(q2.next_available_at.is_some());
 
-        authenticate_citizen(&conn, "52998224725", "nova-senha-123", salt).expect("new pw login");
+        authenticate_citizen(&id_conn, "52998224725", "nova-senha-123", salt).expect("new pw login");
 
         // 3. Terceira tentativa bloqueada com HTTP 429
         let blocked = update_citizen_profile(
-            &conn,
+            &id_conn,
+            &pub_conn,
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: Some(String::from("Tentativa Bloqueada")),
@@ -1429,7 +1596,8 @@ mod tests {
 
         // 4. Modo ilimitado (max_updates = 0) permite mesmo com 2 no histórico
         let (_, q_unlim) = update_citizen_profile(
-            &conn,
+            &id_conn,
+            &pub_conn,
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: Some(String::from("Modo Ilimitado")),
@@ -1449,12 +1617,12 @@ mod tests {
         let old_ts = (Utc::now() - Duration::days(35))
             .format("%Y-%m-%dT%H:%M:%S+00:00")
             .to_string();
-        conn.execute(
+        id_conn.execute(
             "UPDATE citizen_profile_updates SET created_at = ?1 WHERE account_id = ?2",
             params![old_ts, acc.id],
         )
         .expect("age records");
-        let q_fresh = get_profile_update_quota(&conn, &acc.id, policy).expect("fresh quota");
+        let q_fresh = get_profile_update_quota(&id_conn, &acc.id, policy).expect("fresh quota");
         assert_eq!(q_fresh.used_in_window, 0);
         assert_eq!(q_fresh.remaining, Some(2));
         assert!(q_fresh.allowed_now);
