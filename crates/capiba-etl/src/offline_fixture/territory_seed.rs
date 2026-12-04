@@ -613,7 +613,7 @@ pub struct TseVoteSeed {
     pub territory_id: String,
     pub election_year: i64,
     pub nominal_votes: i64,
-    pub vote_share: f64,
+    pub vote_share_ppm: i64,
     pub source_name: String,
 }
 
@@ -662,7 +662,7 @@ pub fn build_mandates_and_tse_votes() -> (Vec<MandateSeed>, Vec<TseVoteSeed>) {
                 territory_id: String::from(rpa_id),
                 election_year: 2024,
                 nominal_votes: nom,
-                vote_share: ((nom as f64 / tot) * 10_000.0).round() / 10_000.0,
+                vote_share_ppm: crate::common::share_to_ppm(nom as f64 / tot),
                 source_name: String::from("TSE Dados Abertos (Eleições Municipais 2024 — agregação RPA)"),
             });
         }
@@ -705,7 +705,7 @@ pub fn build_mandates_and_tse_votes() -> (Vec<MandateSeed>, Vec<TseVoteSeed>) {
                 territory_id: String::from(rpa_id),
                 election_year: 2022,
                 nominal_votes: nom,
-                vote_share: ((nom as f64 / tot) * 10_000.0).round() / 10_000.0,
+                vote_share_ppm: crate::common::share_to_ppm(nom as f64 / tot),
                 source_name: String::from("TSE Dados Abertos (Eleições Gerais 2022 — agregação RPA)"),
             });
         }

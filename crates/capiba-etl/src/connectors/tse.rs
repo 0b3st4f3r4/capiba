@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::{Sha256, hex_encode};
 use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::env_file::get_env_var;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::ledger_repo::{append_event, utc_now_iso};
 use capiba_store::territory_repo::upsert_data_provenance;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,88 @@ pub const TSE_CDN_CAND_BASE: &str =
     "https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand";
 pub const TSE_CDN_VOTES_BASE: &str =
     "https://cdn.tse.jus.br/estatistica/sead/odsele/votacao_candidato_munzona";
+pub const TSE_MIRROR_ENV_VAR: &str = "CAPIBA_TSE_MIRROR_BASE";
+
+/// Constrói URLs candidatas de mirror para um dataset do TSE (`consulta_cand` ou
+/// `votacao_candidato_munzona`) a partir de `CAPIBA_TSE_MIRROR_BASE`.
+pub fn build_tse_mirror_urls(
+    mirror_base: Option<&str>,
+    prefix: &str,
+    year: i64,
+) -> Vec<String> {
+    let Some(base) = mirror_base.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let clean = base.trim_end_matches('/');
+    vec![
+        format!("{clean}/{prefix}_{year}.zip"),
+        format!("{clean}/{prefix}/{prefix}_{year}.zip"),
+    ]
+}
+
+enum MirrorDownloadOutcome {
+    Downloaded {
+        path: PathBuf,
+        sha256: String,
+    },
+    Failed(String),
+}
+
+async fn stream_zip_from_response(
+    mut resp: reqwest::Response,
+    url: &str,
+    part_path: &Path,
+    dest_zip: &Path,
+) -> StoreResult<MirrorDownloadOutcome> {
+    let mut out_file = File::create(part_path).map_err(|e| {
+        StoreError::BadRequest(format!(
+            "Erro ao criar arquivo temporário {}: {e}",
+            part_path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let _ = fs::remove_file(part_path);
+        StoreError::BadRequest(format!("Erro durante download streaming de {url}: {e}"))
+    })? {
+        out_file.write_all(&chunk).map_err(|e| {
+            let _ = fs::remove_file(part_path);
+            StoreError::BadRequest(format!("Erro de escrita em {}: {e}", part_path.display()))
+        })?;
+        hasher.update(&chunk);
+        total_bytes += chunk.len() as u64;
+    }
+    out_file.flush().map_err(|e| {
+        let _ = fs::remove_file(part_path);
+        StoreError::BadRequest(format!(
+            "Erro ao finalizar escrita em {}: {e}",
+            part_path.display()
+        ))
+    })?;
+    drop(out_file);
+
+    if total_bytes < 22 || !is_valid_zip_file(part_path) {
+        let _ = fs::remove_file(part_path);
+        return Ok(MirrorDownloadOutcome::Failed(format!(
+            "Payload baixado de {url} ({total_bytes} bytes) não é um arquivo ZIP válido do TSE."
+        )));
+    }
+
+    fs::rename(part_path, dest_zip).map_err(|e| {
+        let _ = fs::remove_file(part_path);
+        StoreError::BadRequest(format!(
+            "Erro ao promover cache atômico {}: {e}",
+            dest_zip.display()
+        ))
+    })?;
+
+    Ok(MirrorDownloadOutcome::Downloaded {
+        path: dest_zip.to_path_buf(),
+        sha256: hex_encode(&hasher.finalize()),
+    })
+}
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,7 +388,8 @@ async fn resolve_or_download_tse_dataset(
         }
     };
 
-    let mut resp = match client.get(url).send().await {
+    let part_path = raw_cache_dir.join(format!("{prefix}_{year}.zip.part"));
+    let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
             return Ok(CachedDataset::Unavailable {
@@ -325,10 +409,37 @@ async fn resolve_or_download_tse_dataset(
         });
     }
     if http_status.as_u16() == 403 {
+        // Fallback para espelho comunitário/institucional quando `CAPIBA_TSE_MIRROR_BASE` estiver definido.
+        let mirror_base = get_env_var(TSE_MIRROR_ENV_VAR);
+        let mirror_urls = build_tse_mirror_urls(mirror_base.as_deref(), prefix, year);
+        let mut mirror_errors: Vec<String> = Vec::new();
+        for m_url in &mirror_urls {
+            match client.get(m_url).send().await {
+                Ok(m_resp) if m_resp.status().is_success() => {
+                    match stream_zip_from_response(m_resp, m_url, &part_path, &national_zip).await? {
+                        MirrorDownloadOutcome::Downloaded { path, sha256 } => {
+                            return Ok(CachedDataset::ZipFile { path, sha256 });
+                        }
+                        MirrorDownloadOutcome::Failed(msg) => mirror_errors.push(msg),
+                    }
+                }
+                Ok(m_resp) => {
+                    mirror_errors.push(format!("{m_url} -> HTTP {}", m_resp.status()));
+                }
+                Err(e) => {
+                    mirror_errors.push(format!("{m_url} -> {e}"));
+                }
+            }
+        }
+        let mirror_note = if mirror_errors.is_empty() {
+            String::new()
+        } else {
+            format!(" Fallback {TSE_MIRROR_ENV_VAR} falhou ({}).", mirror_errors.join("; "))
+        };
         return Ok(CachedDataset::Unavailable {
             status: "source_unavailable",
             detail: format!(
-                "HTTP 403 (Akamai WAF / restrição de acesso em cdn.tse.jus.br) ao consultar {url}; para ingestão local, salve o ZIP oficial em {}.",
+                "HTTP 403 (Akamai WAF / restrição de acesso em cdn.tse.jus.br) ao consultar {url};{mirror_note} para ingestão local verificada, use `capiba-etl sync-tse-dump` ou salve o ZIP oficial em {}.",
                 national_zip.display()
             ),
         });
@@ -340,53 +451,15 @@ async fn resolve_or_download_tse_dataset(
         });
     }
 
-    // Download streaming em arquivo temporário `.part` com SHA-256 incremental
-    let part_path = raw_cache_dir.join(format!("{prefix}_{year}.zip.part"));
-    let mut out_file = File::create(&part_path).map_err(|e| {
-        StoreError::BadRequest(format!("Erro ao criar arquivo temporário {}: {e}", part_path.display()))
-    })?;
-    let mut hasher = Sha256::new();
-    let mut total_bytes: u64 = 0;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        StoreError::BadRequest(format!("Erro durante download streaming de {url}: {e}"))
-    })? {
-        out_file.write_all(&chunk).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            StoreError::BadRequest(format!("Erro de escrita em {}: {e}", part_path.display()))
-        })?;
-        hasher.update(&chunk);
-        total_bytes += chunk.len() as u64;
-    }
-    out_file.flush().map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        StoreError::BadRequest(format!("Erro ao finalizar escrita em {}: {e}", part_path.display()))
-    })?;
-    drop(out_file);
-
-    if total_bytes < 22 || !is_valid_zip_file(&part_path) {
-        let _ = fs::remove_file(&part_path);
-        return Ok(CachedDataset::Unavailable {
+    match stream_zip_from_response(resp, url, &part_path, &national_zip).await? {
+        MirrorDownloadOutcome::Downloaded { path, sha256 } => {
+            Ok(CachedDataset::ZipFile { path, sha256 })
+        }
+        MirrorDownloadOutcome::Failed(detail) => Ok(CachedDataset::Unavailable {
             status: "source_unavailable",
-            detail: format!(
-                "Payload baixado de {url} ({total_bytes} bytes) não é um arquivo ZIP válido do TSE."
-            ),
-        });
+            detail,
+        }),
     }
-
-    fs::rename(&part_path, &national_zip).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        StoreError::BadRequest(format!(
-            "Erro ao promover cache atômico {}: {e}",
-            national_zip.display()
-        ))
-    })?;
-
-    Ok(CachedDataset::ZipFile {
-        path: national_zip,
-        sha256: hex_encode(&hasher.finalize()),
-    })
 }
 
 
@@ -1220,26 +1293,27 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
     let source_name = format!("TSE Dados Abertos — Votação Nominal Município/Zona {year}");
     let mut upsert_vote_stmt = tx.prepare(
         "INSERT INTO mandate_territory_votes (
-            mandate_id, territory_id, election_year, nominal_votes, vote_share, source_name
+            mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
             nominal_votes = excluded.nominal_votes,
-            vote_share = excluded.vote_share,
+            vote_share_ppm = excluded.vote_share_ppm,
             source_name = excluded.source_name",
     )?;
 
     for ((mandate_id, terr_id), (turno, votes, role_key)) in best_by_pair {
-        let share = role_totals
+        let share_ppm: i64 = role_totals
             .get(&(terr_id.clone(), role_key, turno))
             .copied()
             .filter(|&tot| tot > 0)
-            .map(|tot| ((votes as f64) / (tot as f64)).clamp(0.0, 1.0));
+            .map(|tot| crate::common::share_to_ppm((votes as f64) / (tot as f64)))
+            .unwrap_or(0);
         upsert_vote_stmt.execute(params![
             mandate_id,
             terr_id,
             year,
             votes,
-            share,
+            share_ppm,
             source_name
         ])?;
         stats.votes_upserted += 1;
@@ -1648,6 +1722,261 @@ pub async fn sync_tse_cycles(
         total_mandates_upserted: total_mandates,
         total_votes_upserted: total_votes,
         total_territories_touched: all_touched.len(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct TseDumpSyncInput<'a> {
+    pub cand_zip: &'a Path,
+    pub votes_zip: Option<&'a Path>,
+    pub year: i64,
+    pub expected_cand_sha256: Option<&'a str>,
+    pub expected_votes_sha256: Option<&'a str>,
+    pub uf_filter: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TseDumpSyncReport {
+    pub year: i64,
+    pub source_code: String,
+    pub cand_zip_path: String,
+    pub votes_zip_path: Option<String>,
+    pub cand_sha256: String,
+    pub votes_sha256: Option<String>,
+    pub candidates_rows_read: usize,
+    pub mandates_upserted: usize,
+    pub votes_rows_read: usize,
+    pub votes_upserted: usize,
+    pub territories_touched: usize,
+    pub ledger_seq: i64,
+}
+
+fn verify_zip_sha256(
+    path: &Path,
+    expected_hex: Option<&str>,
+    label: &str,
+) -> StoreResult<String> {
+    if !path.is_file() {
+        return Err(StoreError::BadRequest(format!(
+            "Arquivo ZIP TSE ({label}) não encontrado: {}",
+            path.display()
+        )));
+    }
+    if !is_valid_zip_file(path) {
+        return Err(StoreError::BadRequest(format!(
+            "Arquivo {label} ({}) não é um ZIP válido.",
+            path.display()
+        )));
+    }
+    let actual = sha256_file_streaming(path)?;
+    if let Some(exp_raw) = expected_hex {
+        let exp = exp_raw.trim().to_ascii_lowercase();
+        if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::BadRequest(format!(
+                "Hash SHA-256 esperado inválido para {label}: '{exp_raw}' (esperados 64 hex)."
+            )));
+        }
+        if actual != exp {
+            return Err(StoreError::BadRequest(format!(
+                "SHA-256 mismatch para {label} ({}): esperado {exp}, obtido {actual}. Ingestão abortada.",
+                path.display()
+            )));
+        }
+    }
+    Ok(actual)
+}
+
+/// Ingere dumps locais ou de espelho (`consulta_cand_<year>.zip` + opcionalmente
+/// `votacao_candidato_munzona_<year>.zip`) com verificação estrita de `SHA-256` antes de abrir
+/// qualquer transação, atualizando `mandates`, `mandate_territory_votes` (`vote_share_ppm`),
+/// `territory_data_provenance` e `audit_ledger`.
+pub fn sync_tse_dump(
+    db_path: &Path,
+    input: &TseDumpSyncInput<'_>,
+) -> StoreResult<TseDumpSyncReport> {
+    if !matches!(input.year, 2022 | 2024 | 2026) {
+        return Err(StoreError::BadRequest(format!(
+            "Ano eleitoral TSE inválido: {} (esperado 2022, 2024 ou 2026).",
+            input.year
+        )));
+    }
+    if input.votes_zip.is_none() && input.expected_votes_sha256.is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "--expected-votes-sha256 informado sem --votes-zip.",
+        )));
+    }
+
+    // 1. Verificação estrita de integridade SHA-256 ANTES de qualquer escrita no banco.
+    let cand_hash = verify_zip_sha256(
+        input.cand_zip,
+        input.expected_cand_sha256,
+        "consulta_cand",
+    )?;
+    let votes_hash = match input.votes_zip {
+        Some(vp) => Some(verify_zip_sha256(
+            vp,
+            input.expected_votes_sha256,
+            "votacao_candidato_munzona",
+        )?),
+        None => None,
+    };
+
+    let normalized_uf = input
+        .uf_filter
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2);
+    let (source_code, source_label) = provenance_meta_for_year(input.year);
+    let cand_url = tse_cand_url(input.year);
+    let ref_date = current_reference_date_ymd();
+    let now = utc_now_iso();
+
+    let mut conn = open_connection(db_path)?;
+    init_schema(&conn)?;
+    let tx = conn.transaction()?;
+
+    let mut cand_stats = CandidatesStreamStats::default();
+    {
+        let zip_file = File::open(input.cand_zip).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "Erro ao abrir ZIP TSE {}: {e}",
+                input.cand_zip.display()
+            ))
+        })?;
+        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "ZIP TSE inválido {}: {e}",
+                input.cand_zip.display()
+            ))
+        })?;
+        let entries = select_zip_csv_entries(
+            &mut archive,
+            normalized_uf.as_deref(),
+            input.year != 2024,
+        );
+        for entry_name in entries {
+            let entry = archive.by_name(&entry_name).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "Erro ao ler entrada {entry_name} em {}: {e}",
+                    input.cand_zip.display()
+                ))
+            })?;
+            let mut reader = BufReader::with_capacity(64 * 1024, entry);
+            let part = ingest_tse_candidates_stream(
+                &tx,
+                &mut reader,
+                input.year,
+                normalized_uf.as_deref(),
+                &cand_url,
+                &ref_date,
+                &now,
+            )?;
+            cand_stats.rows_read += part.rows_read;
+            cand_stats.mandates_upserted += part.mandates_upserted;
+            for (tid, c) in part.territory_counts {
+                *cand_stats.territory_counts.entry(tid).or_insert(0) += c;
+            }
+        }
+    }
+
+    let mut votes_stats = VotesStreamStats::default();
+    if let Some(vp) = input.votes_zip {
+        let zip_file = File::open(vp).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "Erro ao abrir ZIP votação TSE {}: {e}",
+                vp.display()
+            ))
+        })?;
+        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "ZIP votação TSE inválido {}: {e}",
+                vp.display()
+            ))
+        })?;
+        let entries = select_zip_csv_entries(&mut archive, normalized_uf.as_deref(), false);
+        for entry_name in entries {
+            let entry = archive.by_name(&entry_name).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "Erro ao ler entrada {entry_name} em {}: {e}",
+                    vp.display()
+                ))
+            })?;
+            let mut reader = BufReader::with_capacity(64 * 1024, entry);
+            let part =
+                ingest_tse_votes_stream(&tx, &mut reader, input.year, normalized_uf.as_deref())?;
+            votes_stats.rows_read += part.rows_read;
+            votes_stats.votes_upserted += part.votes_upserted;
+            for (tid, c) in part.territory_counts {
+                *votes_stats.territory_counts.entry(tid).or_insert(0) += c;
+            }
+        }
+    }
+
+    let mut touched_counts = cand_stats.territory_counts.clone();
+    for (tid, c) in &votes_stats.territory_counts {
+        *touched_counts.entry(tid.clone()).or_insert(0) += *c;
+    }
+
+    let votes_note = match &votes_hash {
+        Some(vh) => format!(
+            "Votação nominal ingerida ({} registros; SHA-256 {vh}).",
+            votes_stats.votes_upserted
+        ),
+        None => String::from("Somente mandatos (consulta_cand) ingeridos."),
+    };
+
+    for (tid, rec_cnt) in &touched_counts {
+        upsert_data_provenance(
+            &tx,
+            tid,
+            "D",
+            source_code,
+            source_label,
+            "ingested",
+            Some(input.year),
+            *rec_cnt as i64,
+            Some(&cand_url),
+            Some(&cand_hash),
+            &format!(
+                "Dump TSE {} verificado via SHA-256: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
+                input.year, cand_stats.mandates_upserted, votes_stats.votes_upserted
+            ),
+            &now,
+        )?;
+    }
+
+    let ledger_entry = append_event(
+        &tx,
+        "tse_dump_ingested",
+        &format!("tse:{}", input.year),
+        &json!({
+            "year": input.year,
+            "source_code": source_code,
+            "cand_zip": input.cand_zip.file_name().and_then(|s| s.to_str()).unwrap_or("consulta_cand.zip"),
+            "cand_sha256": cand_hash,
+            "votes_zip": input.votes_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            "votes_sha256": votes_hash,
+            "mandates_upserted": cand_stats.mandates_upserted,
+            "votes_upserted": votes_stats.votes_upserted,
+            "territories_touched": touched_counts.len(),
+        }),
+        Some(&now),
+    )?;
+
+    tx.commit()?;
+
+    Ok(TseDumpSyncReport {
+        year: input.year,
+        source_code: String::from(source_code),
+        cand_zip_path: input.cand_zip.display().to_string(),
+        votes_zip_path: input.votes_zip.map(|p| p.display().to_string()),
+        cand_sha256: cand_hash,
+        votes_sha256: votes_hash,
+        candidates_rows_read: cand_stats.rows_read,
+        mandates_upserted: cand_stats.mandates_upserted,
+        votes_rows_read: votes_stats.rows_read,
+        votes_upserted: votes_stats.votes_upserted,
+        territories_touched: touched_counts.len(),
+        ledger_seq: ledger_entry.seq,
     })
 }
 
@@ -2108,17 +2437,17 @@ mod tests {
         let conn = open_connection(&db).expect("open db");
 
         // Confirma votos agregados do 2º turno (180k + 120k = 300k, sem somar os 100k do 1º turno!)
-        let (gov_votes, gov_share): (i64, Option<f64>) = conn
+        let (gov_votes, gov_share_ppm): (i64, i64) = conn
             .query_row(
-                "SELECT nominal_votes, vote_share FROM mandate_territory_votes
+                "SELECT nominal_votes, vote_share_ppm FROM mandate_territory_votes
                  WHERE mandate_id = 'mand-tse-2022-170001600001' AND territory_id = 'br-pe-recife' AND election_year = 2022",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("gov votes");
         assert_eq!(gov_votes, 300_000);
-        // 300k / (300k + 200k) = 0.6
-        assert!((gov_share.unwrap_or(0.0) - 0.6).abs() < 1e-6);
+        // 300k / (300k + 200k) = 0.6 -> 600_000 ppm
+        assert_eq!(gov_share_ppm, 600_000);
 
         // Confirma Senador 2022 até 2031-01-31
         let (sen22_end, sen22_ts): (String, String) = conn
@@ -2276,6 +2605,158 @@ mod tests {
         assert!(alerts.iter().any(|a| a.alert_kind == "potential_mandate_homonymy_review"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_tse_mirror_fallback_urls_cleanly() {
+        assert!(build_tse_mirror_urls(None, "consulta_cand", 2024).is_empty());
+        assert!(build_tse_mirror_urls(Some("   "), "consulta_cand", 2024).is_empty());
+        assert_eq!(
+            build_tse_mirror_urls(
+                Some("https://mirror.capiba.org/tse/"),
+                "votacao_candidato_munzona",
+                2024
+            ),
+            vec![
+                "https://mirror.capiba.org/tse/votacao_candidato_munzona_2024.zip",
+                "https://mirror.capiba.org/tse/votacao_candidato_munzona/votacao_candidato_munzona_2024.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_tse_dump_verifies_sha256_ingests_votes_ppm_and_rejects_mismatch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba-tse-dump-verified-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let db = tmp.join("test.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db, &stat).expect("seed fixture");
+
+        let cand_zip = tmp.join("consulta_cand_2024.zip");
+        let votes_zip = tmp.join("votacao_candidato_munzona_2024.zip");
+
+        let cand_csv = encode_latin1_test(
+            "\"ANO_ELEICAO\";\"SG_UF\";\"NM_UE\";\"DS_CARGO\";\"SQ_CANDIDATO\";\"NM_URNA_CANDIDATO\";\"NM_CANDIDATO\";\"SG_PARTIDO\";\"DS_SIT_TOT_TURNO\"\n\
+             \"2024\";\"PE\";\"RECIFE\";\"VEREADOR\";\"170009900001\";\"ANA VERIFICADA\";\"ANA VERIFICADA SILVA\";\"PSOL\";\"ELEITO POR QP\"\n\
+             \"2024\";\"PE\";\"RECIFE\";\"VEREADOR\";\"170009900002\";\"CARLOS VERIFICADO\";\"CARLOS VERIFICADO LIMA\";\"PT\";\"ELEITO POR MEDIA\"\n",
+        );
+        write_test_zip(&cand_zip, &[("consulta_cand_2024_PE.csv", &cand_csv)]);
+
+        let votes_csv = encode_latin1_test(
+            "\"ANO_ELEICAO\";\"NR_TURNO\";\"SG_UF\";\"NM_MUNICIPIO\";\"NR_ZONA\";\"CD_CARGO\";\"SQ_CANDIDATO\";\"QT_VOTOS_NOMINAIS_VALIDOS\"\n\
+             \"2024\";\"1\";\"PE\";\"RECIFE\";\"1\";\"13\";\"170009900001\";\"30000\"\n\
+             \"2024\";\"1\";\"PE\";\"RECIFE\";\"2\";\"13\";\"170009900001\";\"10000\"\n\
+             \"2024\";\"1\";\"PE\";\"RECIFE\";\"1\";\"13\";\"170009900002\";\"60000\"\n",
+        );
+        write_test_zip(
+            &votes_zip,
+            &[("votacao_candidato_munzona_2024_PE.csv", &votes_csv)],
+        );
+
+        let cand_sha = sha256_file_streaming(&cand_zip).expect("cand sha");
+        let votes_sha = sha256_file_streaming(&votes_zip).expect("votes sha");
+        let bad_sha = "0".repeat(64);
+
+        // 1. Mismatch de hash em cand-zip deve falhar ANTES de alterar o banco
+        let err_cand = sync_tse_dump(
+            &db,
+            &TseDumpSyncInput {
+                cand_zip: &cand_zip,
+                votes_zip: Some(&votes_zip),
+                year: 2024,
+                expected_cand_sha256: Some(&bad_sha),
+                expected_votes_sha256: Some(&votes_sha),
+                uf_filter: None,
+            },
+        )
+        .expect_err("cand hash mismatch must abort");
+        assert!(err_cand.to_string().contains("SHA-256 mismatch"));
+
+        // 2. Mismatch de hash em votes-zip deve falhar ANTES de inserir mandatos de cand-zip
+        let err_votes = sync_tse_dump(
+            &db,
+            &TseDumpSyncInput {
+                cand_zip: &cand_zip,
+                votes_zip: Some(&votes_zip),
+                year: 2024,
+                expected_cand_sha256: Some(&cand_sha),
+                expected_votes_sha256: Some(&bad_sha),
+                uf_filter: None,
+            },
+        )
+        .expect_err("votes hash mismatch must abort");
+        assert!(err_votes.to_string().contains("SHA-256 mismatch"));
+
+        let conn = open_connection(&db).expect("open db");
+        let count_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mandates WHERE id = 'mand-tse-2024-170009900001'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count before");
+        assert_eq!(count_before, 0);
+
+        // 3. Hashes válidos: ingere mandatos, calcula vote_share_ppm, grava proveniência e audit_ledger
+        let rep = sync_tse_dump(
+            &db,
+            &TseDumpSyncInput {
+                cand_zip: &cand_zip,
+                votes_zip: Some(&votes_zip),
+                year: 2024,
+                expected_cand_sha256: Some(&cand_sha),
+                expected_votes_sha256: Some(&votes_sha),
+                uf_filter: None,
+            },
+        )
+        .expect("verified dump ingestion succeeds");
+
+        assert_eq!(rep.year, 2024);
+        assert_eq!(rep.cand_sha256, cand_sha);
+        assert_eq!(rep.votes_sha256.as_deref(), Some(votes_sha.as_str()));
+        assert_eq!(rep.mandates_upserted, 2);
+        assert_eq!(rep.votes_upserted, 2);
+        assert!(rep.ledger_seq > 0);
+
+        let (ana_votes, ana_ppm): (i64, i64) = conn
+            .query_row(
+                "SELECT nominal_votes, vote_share_ppm FROM mandate_territory_votes
+                 WHERE mandate_id = 'mand-tse-2024-170009900001'
+                   AND territory_id = 'br-pe-recife'
+                   AND election_year = 2024",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("ana votes");
+        assert_eq!(ana_votes, 40_000);
+        // 40_000 / 100_000 = 0.40 -> 400_000 ppm
+        assert_eq!(ana_ppm, 400_000);
+
+        let prov_status: String = conn
+            .query_row(
+                "SELECT status FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'tse_eleicoes_2024_municipal'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("provenance");
+        assert_eq!(prov_status, "ingested");
+
+        let ledger_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_ledger WHERE event_type = 'tse_dump_ingested' AND seq = ?1",
+                [rep.ledger_seq],
+                |r| r.get(0),
+            )
+            .expect("ledger");
+        assert_eq!(ledger_cnt, 1);
+        assert!(capiba_store::ledger_repo::verify_chain(&conn).expect("verify chain").valid);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
 }

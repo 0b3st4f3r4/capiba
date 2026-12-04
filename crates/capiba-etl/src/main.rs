@@ -13,9 +13,11 @@ use capiba_etl::connectors::qsa::sync_qsa_for_contractors;
 use capiba_etl::connectors::senado::ingest_senado_mandates;
 use capiba_etl::connectors::sipia::sync_sipia_cts;
 use capiba_etl::connectors::suas::sync_suas_mds;
-use capiba_etl::connectors::tse::{import_tse_candidates_csv, sync_tse_cycles};
+use capiba_etl::connectors::tse::{
+    TseDumpSyncInput, import_tse_candidates_csv, sync_tse_cycles, sync_tse_dump,
+};
 use capiba_etl::maintenance::{
-    migrate_identity, purge_synthetic,
+    migrate_identity, purge_synthetic, re_enrich_offline,
 };
 use capiba_etl::national::orchestrator::{
     ActivateMunicipalityInput, DEFAULT_MIN_ACTIVATION_POPULATION,
@@ -24,65 +26,165 @@ use capiba_etl::national::orchestrator::{
 };
 use capiba_etl::EtlOptions;
 
-fn parse_maintenance_subcommand() -> Option<i32> {
+async fn handle_subcommand() -> Option<i32> {
     let mut raw_args = std::env::args().skip(1).peekable();
     let first = raw_args.peek()?.clone();
-    if first != "purge-synthetic" && first != "migrate-identity" {
+    if !matches!(
+        first.as_str(),
+        "purge-synthetic" | "migrate-identity" | "sync-tse-dump" | "re-enrich-offline"
+    ) {
         return None;
     }
     let cmd = raw_args.next()?;
-    let mut db_path: Option<PathBuf> = None;
-    let mut identity_db_path: Option<PathBuf> = None;
 
-    while let Some(arg) = raw_args.next() {
-        match arg.as_str() {
-            "--db" | "--db-path" => {
-                db_path = raw_args.next().map(PathBuf::from);
+    match cmd.as_str() {
+        "purge-synthetic" | "migrate-identity" => {
+            let mut db_path: Option<PathBuf> = None;
+            let mut identity_db_path: Option<PathBuf> = None;
+
+            while let Some(arg) = raw_args.next() {
+                match arg.as_str() {
+                    "--db" | "--db-path" => {
+                        db_path = raw_args.next().map(PathBuf::from);
+                    }
+                    "--identity-db" => {
+                        identity_db_path = raw_args.next().map(PathBuf::from);
+                    }
+                    _ => {}
+                }
             }
-            "--identity-db" => {
-                identity_db_path = raw_args.next().map(PathBuf::from);
+
+            let Some(db) = db_path else {
+                eprintln!("Uso: capiba-etl {cmd} --db <caminho_db>");
+                return Some(1);
+            };
+
+            if cmd == "purge-synthetic" {
+                return match purge_synthetic(&db) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                        Some(0)
+                    }
+                    Err(err) => {
+                        eprintln!("Erro ao executar purge-synthetic: {err}");
+                        Some(1)
+                    }
+                };
             }
-            _ => {}
+
+            let Some(id_db) = identity_db_path else {
+                eprintln!(
+                    "Uso: capiba-etl migrate-identity --db <public_db> --identity-db <identity_db>"
+                );
+                return Some(1);
+            };
+            match migrate_identity(&db, &id_db) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Erro ao executar migrate-identity: {err}");
+                    Some(1)
+                }
+            }
         }
-    }
+        "sync-tse-dump" => {
+            let mut db_path: Option<PathBuf> = None;
+            let mut cand_zip: Option<PathBuf> = None;
+            let mut votes_zip: Option<PathBuf> = None;
+            let mut year: Option<i64> = None;
+            let mut expected_cand_sha256: Option<String> = None;
+            let mut expected_votes_sha256: Option<String> = None;
+            let mut uf_filter: Option<String> = None;
 
-    let Some(db) = db_path else {
-        eprintln!("Uso: capiba-etl {cmd} --db <caminho_db>");
-        return Some(1);
-    };
-
-    if cmd == "purge-synthetic" {
-        return match purge_synthetic(&db) {
-            Ok(rep) => {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-                Some(0)
+            while let Some(arg) = raw_args.next() {
+                match arg.as_str() {
+                    "--db" | "--db-path" => db_path = raw_args.next().map(PathBuf::from),
+                    "--cand-zip" => cand_zip = raw_args.next().map(PathBuf::from),
+                    "--votes-zip" => votes_zip = raw_args.next().map(PathBuf::from),
+                    "--year" => {
+                        year = raw_args.next().and_then(|v| v.trim().parse::<i64>().ok());
+                    }
+                    "--expected-cand-sha256" => expected_cand_sha256 = raw_args.next(),
+                    "--expected-votes-sha256" => expected_votes_sha256 = raw_args.next(),
+                    "--uf" => uf_filter = raw_args.next(),
+                    _ => {}
+                }
             }
-            Err(err) => {
-                eprintln!("Erro ao executar purge-synthetic: {err}");
-                Some(1)
-            }
-        };
-    }
 
-    let Some(id_db) = identity_db_path else {
-        eprintln!("Uso: capiba-etl migrate-identity --db <public_db> --identity-db <identity_db>");
-        return Some(1);
-    };
-    match migrate_identity(&db, &id_db) {
-        Ok(rep) => {
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-            Some(0)
+            let (Some(db), Some(cand), Some(yr)) = (db_path, cand_zip, year) else {
+                eprintln!(
+                    "Uso: capiba-etl sync-tse-dump --db <path> --cand-zip <zip> [--votes-zip <zip>] --year <2022|2024|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>]"
+                );
+                return Some(1);
+            };
+
+            let input = TseDumpSyncInput {
+                cand_zip: &cand,
+                votes_zip: votes_zip.as_deref(),
+                year: yr,
+                expected_cand_sha256: expected_cand_sha256.as_deref(),
+                expected_votes_sha256: expected_votes_sha256.as_deref(),
+                uf_filter: uf_filter.as_deref(),
+            };
+            match sync_tse_dump(&db, &input) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Erro ao executar sync-tse-dump: {err}");
+                    Some(1)
+                }
+            }
         }
-        Err(err) => {
-            eprintln!("Erro ao executar migrate-identity: {err}");
-            Some(1)
+        "re-enrich-offline" => {
+            let mut db_path: Option<PathBuf> = None;
+            let mut static_dir: Option<PathBuf> = None;
+            let mut limit: Option<usize> = None;
+            let mut online = false;
+            let mut dry_run = false;
+
+            while let Some(arg) = raw_args.next() {
+                match arg.as_str() {
+                    "--db" | "--db-path" => db_path = raw_args.next().map(PathBuf::from),
+                    "--static-dir" => static_dir = raw_args.next().map(PathBuf::from),
+                    "--limit" => {
+                        limit = raw_args.next().and_then(|v| v.trim().parse::<usize>().ok());
+                    }
+                    "--online" => online = true,
+                    "--dry-run" => dry_run = true,
+                    _ => {}
+                }
+            }
+
+            let Some(db) = db_path else {
+                eprintln!(
+                    "Uso: capiba-etl re-enrich-offline --db <path> --static-dir <dir> [--limit <N>] [--online] [--dry-run]"
+                );
+                return Some(1);
+            };
+            let stat = static_dir.unwrap_or_else(|| EtlOptions::default().static_dir);
+
+            match re_enrich_offline(&db, &stat, limit, online, dry_run).await {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Erro ao executar re-enrich-offline: {err}");
+                    Some(1)
+                }
+            }
         }
+        _ => None,
     }
 }
 
 #[tokio::main]
 async fn main() {
-    if let Some(code) = parse_maintenance_subcommand() {
+    if let Some(code) = handle_subcommand().await {
         if code != 0 {
             std::process::exit(code);
         }

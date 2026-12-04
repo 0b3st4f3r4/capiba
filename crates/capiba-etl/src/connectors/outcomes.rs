@@ -195,11 +195,11 @@ pub fn persist_city_outcomes(
 ) -> StoreResult<usize> {
     let mut istmt = tx.prepare(
         "INSERT INTO territory_indicators (
-            territory_id, metric_key, metric_value, unit, reference_year,
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-            metric_value = excluded.metric_value,
+            metric_value_x10000 = excluded.metric_value_x10000,
             updated_at = excluded.updated_at",
     )?;
     let mut cnt = 0_usize;
@@ -207,7 +207,7 @@ pub fn persist_city_outcomes(
         istmt.execute(params![
             mun_tid,
             "ideb_anos_iniciais",
-            v,
+            crate::common::scale_metric_x10000(v),
             "nota_0_10",
             2023,
             "INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)",
@@ -220,7 +220,7 @@ pub fn persist_city_outcomes(
         istmt.execute(params![
             mun_tid,
             "ideb_anos_finais",
-            v,
+            crate::common::scale_metric_x10000(v),
             "nota_0_10",
             2023,
             "INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)",
@@ -233,7 +233,7 @@ pub fn persist_city_outcomes(
         istmt.execute(params![
             mun_tid,
             "taxa_mortalidade_infantil",
-            v,
+            crate::common::scale_metric_x10000(v),
             "obitos_por_1000_nv",
             2022,
             "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil 2022 (Oficial)",
@@ -246,7 +246,7 @@ pub fn persist_city_outcomes(
         istmt.execute(params![
             mun_tid,
             "pib_per_capita_brl",
-            v,
+            crate::common::scale_metric_x10000(v),
             "BRL",
             2021,
             "IBGE Contas Municipais — PIB per capita 2021 (Oficial)",
@@ -374,11 +374,14 @@ pub async fn sync_outcomes_batch(
         // Carrega população Censo 2022 para derivar PIB per capita oficial quando Pesquisas v1 estiver fora
         let pop_by_tid: HashMap<String, f64> = {
             let mut ps = conn.prepare(
-                "SELECT territory_id, metric_value FROM territory_indicators
+                "SELECT territory_id, metric_value_x10000 FROM territory_indicators
                  WHERE metric_key = 'populacao_total' AND reference_year = 2022",
             )?;
             let rows: Vec<(String, f64)> = ps
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| {
+                    let val_x10000: i64 = r.get(1)?;
+                    Ok((r.get(0)?, crate::common::unscale_metric_x10000(val_x10000)))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.into_iter().collect()
         };
@@ -390,18 +393,23 @@ pub async fn sync_outcomes_batch(
             if !renda_map.is_empty() {
                 let mut rstmt = tx.prepare(
                     "INSERT INTO territory_indicators (
-                        territory_id, metric_key, metric_value, unit, reference_year,
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
                         source_name, source_url, updated_at
                      ) VALUES (?1, 'renda_domiciliar_per_capita_brl', ?2, 'BRL', 2022,
                                'IBGE Censo Demográfico 2022 — Rendimento Domiciliar per capita (Tabela 10295)',
                                ?3, ?4)
                      ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                        metric_value = excluded.metric_value,
+                        metric_value_x10000 = excluded.metric_value_x10000,
                         updated_at = excluded.updated_at",
                 )?;
                 for (tid, ibge7) in &targets {
                     if let Some(&v) = renda_map.get(ibge7) {
-                        rstmt.execute(params![tid, v, IBGE_RENDA_2022_ALL_URL, now])?;
+                        rstmt.execute(params![
+                            tid,
+                            crate::common::scale_metric_x10000(v),
+                            IBGE_RENDA_2022_ALL_URL,
+                            now
+                        ])?;
                         renda_inserted += 1;
                         upsert_data_provenance(
                             &tx,
@@ -428,13 +436,13 @@ pub async fn sync_outcomes_batch(
             if !pib_map.is_empty() {
                 let mut pstmt = tx.prepare(
                     "INSERT INTO territory_indicators (
-                        territory_id, metric_key, metric_value, unit, reference_year,
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
                         source_name, source_url, updated_at
                      ) VALUES (?1, ?2, ?3, ?4, 2021,
                                'IBGE Contas Municipais — PIB 2021 (Tabela 5938)',
                                ?5, ?6)
                      ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                        metric_value = excluded.metric_value,
+                        metric_value_x10000 = excluded.metric_value_x10000,
                         updated_at = excluded.updated_at",
                 )?;
                 for (tid, ibge7) in &targets {
@@ -442,7 +450,7 @@ pub async fn sync_outcomes_batch(
                         pstmt.execute(params![
                             tid,
                             "pib_municipal_mil_brl",
-                            pib_mil,
+                            crate::common::scale_metric_x10000(pib_mil),
                             "mil_BRL",
                             IBGE_PIB_5938_ALL_URL,
                             now
@@ -455,7 +463,7 @@ pub async fn sync_outcomes_batch(
                             pstmt.execute(params![
                                 tid,
                                 "pib_per_capita_brl",
-                                pib_pc,
+                                crate::common::scale_metric_x10000(pib_pc),
                                 "BRL",
                                 IBGE_PIB_5938_ALL_URL,
                                 now

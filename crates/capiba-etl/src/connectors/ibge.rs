@@ -400,11 +400,11 @@ pub async fn ingest_ibge_official_bairros(
         )?;
         let mut istmt = tx.prepare(
             "INSERT INTO territory_indicators (
-                territory_id, metric_key, metric_value, unit, reference_year,
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
              ) VALUES (?1, ?2, ?3, ?4, 2022, 'IBGE Censo 2022 — Agregados por Bairro (Oficial)', ?5, ?6)
              ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                metric_value = excluded.metric_value,
+                metric_value_x10000 = excluded.metric_value_x10000,
                 updated_at = excluded.updated_at",
         )?;
 
@@ -478,7 +478,14 @@ pub async fn ingest_ibge_official_bairros(
             if let Some(pop) = cols.get(i_v1).and_then(|s| s.trim().parse::<f64>().ok())
                 && pop >= 0.0
             {
-                istmt.execute(params![tid, "populacao_total", pop, "hab", IBGE_BAIRROS_ZIP_URL, now])?;
+                istmt.execute(params![
+                    tid,
+                    "populacao_total",
+                    crate::common::scale_metric_x10000(pop),
+                    "hab",
+                    IBGE_BAIRROS_ZIP_URL,
+                    now
+                ])?;
             }
             if let Some(dom) = cols.get(i_v7).and_then(|s| s.trim().parse::<f64>().ok())
                 && dom >= 0.0
@@ -486,7 +493,7 @@ pub async fn ingest_ibge_official_bairros(
                 istmt.execute(params![
                     tid,
                     "domicilios_ocupados",
-                    dom,
+                    crate::common::scale_metric_x10000(dom),
                     "domicilios",
                     IBGE_BAIRROS_ZIP_URL,
                     now

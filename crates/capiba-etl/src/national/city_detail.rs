@@ -349,15 +349,27 @@ pub async fn enrich_municipality_full_detail(
     {
         let mut istmt = tx.prepare(
             "INSERT INTO territory_indicators (
-                territory_id, metric_key, metric_value, unit, reference_year,
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
              ) VALUES (?1, ?2, ?3, 'hab', 2022, 'IBGE Censo Demográfico 2022 (Tabela 9514 Oficial)', ?4, ?5)
              ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                metric_value = excluded.metric_value,
+                metric_value_x10000 = excluded.metric_value_x10000,
                 updated_at = excluded.updated_at",
         )?;
-        istmt.execute(params![mun_tid, "populacao_0_17", items.pop_0_17, source_url, now])?;
-        istmt.execute(params![mun_tid, "populacao_0_3", items.pop_0_3, source_url, now])?;
+        istmt.execute(params![
+            mun_tid,
+            "populacao_0_17",
+            crate::common::scale_metric_x10000(items.pop_0_17),
+            source_url,
+            now
+        ])?;
+        istmt.execute(params![
+            mun_tid,
+            "populacao_0_3",
+            crate::common::scale_metric_x10000(items.pop_0_3),
+            source_url,
+            now
+        ])?;
         indicators_count += 2;
     }
     if let OfficialFetchOutcome::Ingested { ref items, .. } = outcomes_out {

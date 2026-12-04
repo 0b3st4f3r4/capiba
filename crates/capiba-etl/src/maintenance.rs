@@ -10,8 +10,12 @@ use capiba_store::db::{
     Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
 };
 use capiba_store::error::{StoreError, StoreResult};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+use crate::common::unscale_metric_x10000;
+use crate::national::city_detail::{EnrichCityParams, enrich_municipality_full_detail};
+use crate::national::orchestrator::{find_state_by_ibge_prefix, find_state_by_uf};
 
 const SYNTHETIC_ORG_WHERE: &str = "
     id LIKE 'org-%-forum-cidadao'
@@ -405,6 +409,237 @@ pub fn migrate_identity(
     Ok(rep)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineMunicipalityCandidate {
+    pub territory_id: String,
+    pub ibge_code: String,
+    pub name: String,
+    pub uf: String,
+    pub offline_sources_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReEnrichOfflineReport {
+    pub db_path: String,
+    pub static_dir: String,
+    pub dry_run: bool,
+    pub online: bool,
+    pub matching_municipalities_count: usize,
+    pub limit_applied: Option<usize>,
+    pub municipalities_processed: usize,
+    pub municipalities_succeeded: usize,
+    pub municipalities_failed: usize,
+    pub sample_municipalities: Vec<OfflineMunicipalityCandidate>,
+    pub errors: Vec<String>,
+}
+
+struct OfflineMunTarget {
+    cand: OfflineMunicipalityCandidate,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    population: f64,
+    households: f64,
+}
+
+/// Identifica municípios cuja proveniência contém `detail LIKE 'Modo offline%'` em
+/// `territory_data_provenance` e reexecuta o enriquecimento completo (`enrich_municipality_full_detail`).
+///
+/// Quando `dry_run == true`, garante `init_schema` e retorna a contagem e lista amostral em JSON
+/// sem modificar dados nem consultar APIs externas.
+pub async fn re_enrich_offline(
+    db_path: &Path,
+    static_dir: &Path,
+    limit: Option<usize>,
+    online: bool,
+    dry_run: bool,
+) -> StoreResult<ReEnrichOfflineReport> {
+    if !db_path.exists() {
+        return Err(StoreError::BadRequest(format!(
+            "Banco SQLite não encontrado: {}",
+            db_path.display()
+        )));
+    }
+
+    let targets: Vec<OfflineMunTarget> = {
+        let conn = open_connection(db_path)?;
+        init_schema(&conn)?;
+
+        let mut stmt = conn.prepare(
+            "SELECT t.id,
+                    COALESCE(t.ibge_code, ''),
+                    t.name,
+                    COALESCE(t.parent_id, ''),
+                    t.centroid_lat,
+                    t.centroid_lon,
+                    COUNT(DISTINCT p.source_code) AS offline_sources
+             FROM territories t
+             JOIN territory_data_provenance p ON p.territory_id = t.id
+             WHERE t.level = 'municipality'
+               AND p.detail LIKE 'Modo offline%'
+             GROUP BY t.id, t.ibge_code, t.name, t.parent_id, t.centroid_lat, t.centroid_lon
+             ORDER BY offline_sources DESC, t.id ASC",
+        )?;
+
+        struct OfflineMunRow {
+            tid: String,
+            ibge_code: String,
+            name: String,
+            parent_id: String,
+            lat: Option<f64>,
+            lon: Option<f64>,
+            offline_cnt: i64,
+        }
+
+        let rows: Vec<OfflineMunRow> = stmt
+            .query_map([], |r| {
+                Ok(OfflineMunRow {
+                    tid: r.get(0)?,
+                    ibge_code: r.get(1)?,
+                    name: r.get(2)?,
+                    parent_id: r.get(3)?,
+                    lat: r.get(4)?,
+                    lon: r.get(5)?,
+                    offline_cnt: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut pop_stmt = conn.prepare(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+             ORDER BY reference_year DESC LIMIT 1",
+        )?;
+        let mut dom_stmt = conn.prepare(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id = ?1 AND metric_key = 'domicilios_ocupados'
+             ORDER BY reference_year DESC LIMIT 1",
+        )?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let OfflineMunRow {
+                tid,
+                ibge_code,
+                name,
+                parent_id,
+                lat,
+                lon,
+                offline_cnt,
+            } = row;
+            let uf = parent_id
+                .strip_prefix("br-")
+                .filter(|s| s.len() == 2)
+                .map(str::to_uppercase)
+                .or_else(|| find_state_by_ibge_prefix(&ibge_code).map(|s| s.uf.to_owned()))
+                .unwrap_or_else(|| String::from("BR"));
+
+            let pop = pop_stmt
+                .query_row([&tid], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(unscale_metric_x10000)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(50_000.0);
+            let dom = dom_stmt
+                .query_row([&tid], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(unscale_metric_x10000)
+                .filter(|&v| v > 0.0)
+                .unwrap_or_else(|| (pop / 2.85).round());
+
+            out.push(OfflineMunTarget {
+                cand: OfflineMunicipalityCandidate {
+                    territory_id: tid,
+                    ibge_code,
+                    name,
+                    uf,
+                    offline_sources_count: offline_cnt.max(0) as usize,
+                },
+                lat,
+                lon,
+                population: pop,
+                households: dom,
+            });
+        }
+        out
+    };
+
+    let total_matching = targets.len();
+    let max_items = limit.unwrap_or(total_matching).min(total_matching);
+    let selected = &targets[..max_items];
+    let sample_limit = 20_usize.min(selected.len());
+
+    let mut report = ReEnrichOfflineReport {
+        db_path: db_path.display().to_string(),
+        static_dir: static_dir.display().to_string(),
+        dry_run,
+        online,
+        matching_municipalities_count: total_matching,
+        limit_applied: limit,
+        municipalities_processed: 0,
+        municipalities_succeeded: 0,
+        municipalities_failed: 0,
+        sample_municipalities: selected[..sample_limit]
+            .iter()
+            .map(|t| t.cand.clone())
+            .collect(),
+        errors: Vec::new(),
+    };
+
+    if dry_run {
+        return Ok(report);
+    }
+
+    for target in selected {
+        report.municipalities_processed += 1;
+        let Some(st) = find_state_by_uf(&target.cand.uf)
+            .or_else(|| find_state_by_ibge_prefix(&target.cand.ibge_code))
+        else {
+            report.municipalities_failed += 1;
+            report.errors.push(format!(
+                "{}: UF desconhecida ('{}' / IBGE '{}')",
+                target.cand.territory_id, target.cand.uf, target.cand.ibge_code
+            ));
+            continue;
+        };
+        if target.cand.ibge_code.len() != 7 {
+            report.municipalities_failed += 1;
+            report.errors.push(format!(
+                "{}: código IBGE inválido '{}'",
+                target.cand.territory_id, target.cand.ibge_code
+            ));
+            continue;
+        }
+
+        let params_in = EnrichCityParams {
+            mun_tid: &target.cand.territory_id,
+            ibge_code: &target.cand.ibge_code,
+            city_name: &target.cand.name,
+            st,
+            center_lat: target.lat.unwrap_or(st.lat),
+            center_lon: target.lon.unwrap_or(st.lon),
+            population: target.population,
+            households: target.households,
+            online,
+            static_dir,
+            preloaded_divisions: None,
+        };
+
+        match enrich_municipality_full_detail(db_path, &params_in).await {
+            Ok(_) => {
+                report.municipalities_succeeded += 1;
+            }
+            Err(err) => {
+                report.municipalities_failed += 1;
+                report
+                    .errors
+                    .push(format!("{}: {err}", target.cand.territory_id));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_chain};
@@ -511,11 +746,11 @@ mod tests {
                 "INSERT INTO algedonic_signals (
                     id, protocol_code, territory_id, facility_id, policy_domain_code, demand_nature,
                     federative_sphere, primary_authority_unit_id, current_escalation_stage, severity,
-                    summary, reporter_pseudonym_hash, trust_tier, algedonic_score, created_at, updated_at
+                    summary, reporter_pseudonym_hash, trust_tier, algedonic_score_x100, created_at, updated_at
                  ) VALUES (
                     'sig-purge-1', 'CAP-PURGE-1', 'br-pe-recife-rpa1', NULL, 'educacao',
                     'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 1, 4,
-                    'Sinal de teste operacional', 'hash_rep_1', 'corroborated', 10.0, ?1, ?1
+                    'Sinal de teste operacional', 'hash_rep_1', 'corroborated', 1000, ?1, ?1
                  )",
                 [&now],
             )
@@ -819,6 +1054,98 @@ mod tests {
         assert_eq!(rep2.accounts_migrated, 0);
         assert!(rep2.tables_dropped.is_empty());
         assert_eq!(rep2.remaining_citizen_tables_in_public_db, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn re_enrich_offline_dry_run_initializes_schema_and_lists_matching_municipalities() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba-re-enrich-dry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let db = tmp.join("public.db");
+        let stat = tmp.join("static");
+
+        crate::run_offline_fixture(&db, &stat).expect("seed offline fixture");
+
+        let conn = open_connection(&db).expect("open db");
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp', 'br', 'state', 'São Paulo', '35', ?1),
+                    ('br-sp-campinas', 'br-sp', 'municipality', 'Campinas', '3509502', ?1),
+                    ('br-ba', 'br', 'state', 'Bahia', '29', ?1),
+                    ('br-ba-salvador', 'br-ba', 'municipality', 'Salvador', '2927408', ?1)",
+            [&now],
+        )
+        .expect("insert municipalities");
+
+        // Campinas com proveniência "Modo offline..." (deve ser encontrada)
+        upsert_data_provenance(
+            &conn,
+            "br-sp-campinas",
+            "A",
+            "pncp_contracts",
+            "PNCP",
+            "source_unavailable",
+            None,
+            0,
+            None,
+            None,
+            "Modo offline ou sem conexão com PNCP.",
+            &now,
+        )
+        .expect("campinas prov 1");
+        upsert_data_provenance(
+            &conn,
+            "br-sp-campinas",
+            "C",
+            "ibge_censo2022_detalhado",
+            "IBGE 9514",
+            "source_unavailable",
+            None,
+            0,
+            None,
+            None,
+            "Modo offline sem consulta IBGE.",
+            &now,
+        )
+        .expect("campinas prov 2");
+
+        // Salvador já ingerida (não deve entrar no filtro)
+        upsert_data_provenance(
+            &conn,
+            "br-ba-salvador",
+            "A",
+            "pncp_contracts",
+            "PNCP",
+            "ingested",
+            Some(2025),
+            12,
+            Some("https://pncp.gov.br"),
+            Some("abc"),
+            "12 contratos públicos reais ingeridos.",
+            &now,
+        )
+        .expect("salvador prov");
+        drop(conn);
+
+        let rep = re_enrich_offline(&db, &stat, Some(5), false, true)
+            .await
+            .expect("dry-run re-enrich");
+
+        assert!(rep.dry_run);
+        assert_eq!(rep.matching_municipalities_count, 1);
+        assert_eq!(rep.limit_applied, Some(5));
+        assert_eq!(rep.municipalities_processed, 0);
+        assert_eq!(rep.sample_municipalities.len(), 1);
+        assert_eq!(rep.sample_municipalities[0].territory_id, "br-sp-campinas");
+        assert_eq!(rep.sample_municipalities[0].ibge_code, "3509502");
+        assert_eq!(rep.sample_municipalities[0].uf, "SP");
+        assert_eq!(rep.sample_municipalities[0].offline_sources_count, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

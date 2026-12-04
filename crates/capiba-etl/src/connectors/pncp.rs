@@ -31,8 +31,22 @@ pub const PNCP_ORGAOS_BASE: &str = "https://pncp.gov.br/api/pncp/v1/orgaos";
 
 /// Limite máximo inclusivo (em dias corridos) aceito por `/api/consulta/v1/contratos`.
 pub const PNCP_MAX_INCLUSIVE_DAYS: i64 = 365;
+/// Janela padrão conservadora (`<= 360` dias) para evitar rejeição HTTP 422 por borda de fuso/bissexto.
+pub const PNCP_DEFAULT_WINDOW_DAYS: i64 = 360;
+/// Subjanela de fallback automático (`<= 180` dias) acionada quando o PNCP responde HTTP 422.
+pub const PNCP_HALF_WINDOW_DAYS: i64 = 180;
 /// Tamanho de página dentro dos limites OpenAPI do PNCP (`10..=500`).
 const PNCP_PAGE_SIZE: usize = 50;
+/// Tamanho de página reduzido usado no fallback automático após HTTP 422.
+pub const PNCP_FALLBACK_PAGE_SIZE: usize = 20;
+/// Limite superior de páginas ingeridas por janela (`pagina = 1..=totalPaginas.min(5)`).
+pub const PNCP_MAX_PAGES: usize = 5;
+/// Número máximo de tentativas extras em respostas `HTTP 429 Too Many Requests`.
+pub const PNCP_MAX_429_RETRIES: usize = 3;
+/// Base do backoff exponencial em milissegundos para `HTTP 429`.
+const PNCP_BACKOFF_BASE_MS: u64 = 500;
+/// Teto máximo de espera por tentativa (respeitando `Retry-After` sem travar o ETL).
+const PNCP_MAX_RETRY_DELAY_MS: u64 = 30_000;
 /// Timeout adequado à latência real observada no Serpro/PNCP (20–50s por consulta).
 const PNCP_HTTP_TIMEOUT_SECS: u64 = 60;
 /// Pausa cortês entre consultas externas de QSA (BrasilAPI / Minha Receita).
@@ -59,8 +73,21 @@ pub async fn fetch_pncp_contracts(
     ibge_code: &str,
     online: bool,
 ) -> OfficialFetchOutcome<Vec<PncpContract>> {
+    let today = Utc::now().date_naive();
+    let win = build_valid_pncp_windows(today).into_iter().next().unwrap_or_else(|| {
+        let end_s = today.format("%Y%m%d").to_string();
+        let start_s = (today - chrono::Duration::days(PNCP_DEFAULT_WINDOW_DAYS - 1))
+            .format("%Y%m%d")
+            .to_string();
+        PncpDateWindow {
+            fiscal_year: i64::from(today.year()),
+            start_yyyymmdd: start_s,
+            end_yyyymmdd: end_s,
+        }
+    });
     let url = format!(
-        "{PNCP_CONTRACTS_BASE}?dataInicial=20240101&dataFinal=20251231&codigoMunicipioIbge={ibge_code}&pagina=1&tamanhoPagina=25"
+        "{PNCP_CONTRACTS_BASE}?dataInicial={}&dataFinal={}&codigoMunicipioIbge={ibge_code}&pagina=1&tamanhoPagina={PNCP_FALLBACK_PAGE_SIZE}",
+        win.start_yyyymmdd, win.end_yyyymmdd
     );
     if !online || ibge_code.len() != 7 {
         return OfficialFetchOutcome::SourceUnavailable {
@@ -68,32 +95,40 @@ pub async fn fetch_pncp_contracts(
             detail: String::from("Modo offline ou código IBGE inválido."),
         };
     }
-    let Ok(client) = build_http_client(4) else {
+    let Ok(client) = build_http_client(PNCP_HTTP_TIMEOUT_SECS) else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
             detail: String::from("Falha ao inicializar cliente HTTP PNCP."),
         };
     };
-    let Ok(resp) = client.get(&url).send().await else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from(
-                "API PNCP (pncp.gov.br) excedeu o tempo limite ou está indisponível — não penaliza o ente.",
-            ),
-        };
+    let resp = match execute_pncp_get_with_retry(
+        &url,
+        |req_url| {
+            let c = client.clone();
+            async move { send_reqwest_pncp(&c, &req_url).await }
+        },
+        tokio::time::sleep,
+        PncpRetryPolicy::default(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return OfficialFetchOutcome::SourceUnavailable {
+                source_url: url,
+                detail: format!(
+                    "API PNCP (pncp.gov.br) excedeu o tempo limite ou está indisponível ({err}) — não penaliza o ente."
+                ),
+            };
+        }
     };
-    if !resp.status().is_success() {
+    if !(200..300).contains(&resp.status) {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
-            detail: format!("API PNCP respondeu HTTP {} — não penaliza o ente.", resp.status()),
+            detail: format!("API PNCP respondeu HTTP {} — não penaliza o ente.", resp.status),
         };
     }
-    let Ok(raw_bytes) = resp.bytes().await else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("Erro ao ler resposta da API PNCP."),
-        };
-    };
+    let raw_bytes = resp.body;
     let hash = sha256_hex(&raw_bytes);
     let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) else {
         return OfficialFetchOutcome::SourceUnavailable {
@@ -267,6 +302,16 @@ pub struct PncpQsaSyncReport {
     pub qsa_municipalities_enriched: usize,
 }
 
+/// Normaliza um CNPJ (`cnpjOrgao`) para exatamente 14 dígitos ASCII (preenchendo zeros à esquerda
+/// quando necessário), rejeitando entradas vazias ou com mais de 14 dígitos.
+pub fn normalize_cnpj_14(raw: &str) -> Option<String> {
+    let digits: String = raw.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+    if digits.is_empty() || digits.len() > 14 {
+        return None;
+    }
+    Some(format!("{digits:0>14}"))
+}
+
 /// Valida uma janela `(dataInicial, dataFinal)` no formato `yyyyMMdd` contra a regra oficial do PNCP
 /// (`1..=365` dias inclusivos, sem intervalo invertido).
 pub fn validate_pncp_window(start_yyyymmdd: &str, end_yyyymmdd: &str) -> Result<i64, String> {
@@ -288,26 +333,79 @@ pub fn validate_pncp_window(start_yyyymmdd: &str, end_yyyymmdd: &str) -> Result<
     Ok(inclusive_days)
 }
 
-/// Constrói janelas anuais válidas (`<= 365` dias inclusivos) para o ano atual e os dois anos
-/// anteriores (ex.: 2026, 2025, 2024), tratando anos bissextos com segurança (`Jan 02..Dez 31`).
+/// Garante `dataFinal <= today` e janela válida (`<= PNCP_MAX_INCLUSIVE_DAYS`).
+pub fn clamp_pncp_window(
+    win: &PncpDateWindow,
+    today: NaiveDate,
+) -> Result<PncpDateWindow, String> {
+    let start = NaiveDate::parse_from_str(&win.start_yyyymmdd, "%Y%m%d")
+        .map_err(|_| format!("dataInicial inválida: '{}'", win.start_yyyymmdd))?;
+    let parsed_end = NaiveDate::parse_from_str(&win.end_yyyymmdd, "%Y%m%d")
+        .map_err(|_| format!("dataFinal inválida: '{}'", win.end_yyyymmdd))?;
+    let end = parsed_end.min(today);
+    if end < start {
+        return Err(format!(
+            "Janela PNCP fora do intervalo após clamp dataFinal <= {today}: {}..{}",
+            start.format("%Y%m%d"),
+            end.format("%Y%m%d")
+        ));
+    }
+    let start_s = start.format("%Y%m%d").to_string();
+    let end_s = end.format("%Y%m%d").to_string();
+    validate_pncp_window(&start_s, &end_s)?;
+    Ok(PncpDateWindow {
+        fiscal_year: win.fiscal_year,
+        start_yyyymmdd: start_s,
+        end_yyyymmdd: end_s,
+    })
+}
+
+/// Divide uma janela PNCP em subjanelas de no máximo `PNCP_HALF_WINDOW_DAYS` (180 dias inclusivos),
+/// garantindo `dataFinal <= today` (usada como fallback automático em respostas `HTTP 422`).
+pub fn split_pncp_window_half(
+    win: &PncpDateWindow,
+    today: NaiveDate,
+) -> Result<Vec<PncpDateWindow>, String> {
+    let clamped = clamp_pncp_window(win, today)?;
+    let start = NaiveDate::parse_from_str(&clamped.start_yyyymmdd, "%Y%m%d")
+        .map_err(|_| String::from("dataInicial inválida"))?;
+    let end = NaiveDate::parse_from_str(&clamped.end_yyyymmdd, "%Y%m%d")
+        .map_err(|_| String::from("dataFinal inválida"))?;
+    let mut parts = Vec::new();
+    let mut cur = start;
+    while cur <= end {
+        let part_end = (cur + chrono::Duration::days(PNCP_HALF_WINDOW_DAYS - 1)).min(end);
+        parts.push(PncpDateWindow {
+            fiscal_year: clamped.fiscal_year,
+            start_yyyymmdd: cur.format("%Y%m%d").to_string(),
+            end_yyyymmdd: part_end.format("%Y%m%d").to_string(),
+        });
+        cur = part_end + chrono::Duration::days(1);
+    }
+    Ok(parts)
+}
+
+/// Constrói janelas anuais válidas (`<= 360` dias inclusivos, `dataFinal <= today`) para o ano atual
+/// e os dois anos anteriores (ex.: 2026, 2025, 2024).
 pub fn build_valid_pncp_windows(today: NaiveDate) -> Vec<PncpDateWindow> {
     let current_year = today.year();
     let mut windows = Vec::with_capacity(3);
 
     for offset in 0..3_i32 {
         let year = current_year - offset;
-        let Some(end) = (if offset == 0 {
+        let Some(end_raw) = (if offset == 0 {
             Some(today)
         } else {
             NaiveDate::from_ymd_opt(year, 12, 31)
         }) else {
             continue;
         };
+        let end = end_raw.min(today);
         let Some(jan1) = NaiveDate::from_ymd_opt(year, 1, 1) else {
             continue;
         };
-        // Em anos bissextos completos (366 dias), ajusta o início para garantir <= 365 dias inclusivos.
-        let min_start = end - chrono::Duration::days(PNCP_MAX_INCLUSIVE_DAYS - 1);
+        // Mantém janela padrão <= 360 dias inclusivos para evitar rejeições HTTP 422 no Serpro/PNCP.
+        let min_start = end - chrono::Duration::days(PNCP_DEFAULT_WINDOW_DAYS - 1);
         let start = if jan1 < min_start { min_start } else { jan1 };
 
         let start_s = start.format("%Y%m%d").to_string();
@@ -322,6 +420,34 @@ pub fn build_valid_pncp_windows(today: NaiveDate) -> Vec<PncpDateWindow> {
     }
 
     windows
+}
+
+/// Faz o parsing do cabeçalho `Retry-After` (segundos inteiros ou HTTP-date RFC 2822) em milissegundos,
+/// limitado a `PNCP_MAX_RETRY_DELAY_MS`.
+pub fn parse_retry_after_ms(header_val: Option<&str>) -> Option<u64> {
+    let raw = header_val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.saturating_mul(1000).min(PNCP_MAX_RETRY_DELAY_MS));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta_ms = (dt.with_timezone(&Utc) - Utc::now()).num_milliseconds();
+        return Some(delta_ms.clamp(0, PNCP_MAX_RETRY_DELAY_MS as i64) as u64);
+    }
+    None
+}
+
+/// Calcula o atraso (em ms) para retry de `HTTP 429`: combina backoff exponencial
+/// (`base_ms * 2^attempt`) com `Retry-After` quando presente.
+pub fn compute_429_backoff_ms(attempt: usize, retry_after_header: Option<&str>, base_ms: u64) -> u64 {
+    let exp = base_ms
+        .saturating_mul(1_u64 << attempt.min(6))
+        .min(PNCP_MAX_RETRY_DELAY_MS);
+    parse_retry_after_ms(retry_after_header)
+        .map(|ra| ra.max(exp).min(PNCP_MAX_RETRY_DELAY_MS))
+        .unwrap_or(exp)
 }
 
 /// Classifica um contrato PNCP em um dos 10 macrocampos LOA oficiais (`policy_domains.code`),
@@ -799,6 +925,510 @@ pub async fn fetch_city_pncp_contracts(
     fetch_city_pncp_contracts_with_pop(ibge_code, mun_name, uf, None, online).await
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PncpHttpResponse {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PncpRetryPolicy {
+    pub max_429_retries: usize,
+    pub base_backoff_ms: u64,
+}
+
+impl Default for PncpRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_429_retries: PNCP_MAX_429_RETRIES,
+            base_backoff_ms: PNCP_BACKOFF_BASE_MS,
+        }
+    }
+}
+
+async fn send_reqwest_pncp(client: &reqwest::Client, url: &str) -> Result<PncpHttpResponse, String> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Erro ao ler corpo PNCP: {e}"))?
+        .to_vec();
+    Ok(PncpHttpResponse {
+        status,
+        retry_after,
+        body,
+    })
+}
+
+pub(crate) async fn execute_pncp_get_with_retry<Req, FutReq, Sleep, FutSleep>(
+    url: &str,
+    mut do_req: Req,
+    mut sleep_fn: Sleep,
+    policy: PncpRetryPolicy,
+) -> Result<PncpHttpResponse, String>
+where
+    Req: FnMut(String) -> FutReq,
+    FutReq: std::future::Future<Output = Result<PncpHttpResponse, String>>,
+    Sleep: FnMut(Duration) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+{
+    for attempt in 0..=policy.max_429_retries {
+        let resp = do_req(url.to_owned()).await?;
+        if resp.status != 429 || attempt == policy.max_429_retries {
+            return Ok(resp);
+        }
+        let delay_ms = compute_429_backoff_ms(
+            attempt,
+            resp.retry_after.as_deref(),
+            policy.base_backoff_ms,
+        );
+        sleep_fn(Duration::from_millis(delay_ms)).await;
+    }
+    unreachable!("loop always returns on attempt == max_429_retries")
+}
+
+enum WindowPageOutcome {
+    Contracts {
+        contracts: Vec<RealPncpContract>,
+        raw_bytes: Vec<u8>,
+        total_reported: i64,
+        first_url: String,
+    },
+    Empty {
+        url: String,
+        hash: String,
+        explicit_json: bool,
+    },
+    Http422 {
+        url: String,
+        detail: String,
+    },
+    Unavailable {
+        url: String,
+        detail: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_pncp_window_paginated<Req, FutReq, Sleep, FutSleep>(
+    cnpj_orgao: &str,
+    ibge_code: &str,
+    win: &PncpDateWindow,
+    page_size: usize,
+    today: NaiveDate,
+    do_req: &mut Req,
+    sleep_fn: &mut Sleep,
+    policy: PncpRetryPolicy,
+) -> WindowPageOutcome
+where
+    Req: FnMut(String) -> FutReq,
+    FutReq: std::future::Future<Output = Result<PncpHttpResponse, String>>,
+    Sleep: FnMut(Duration) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+{
+    let clamped = match clamp_pncp_window(win, today) {
+        Ok(w) => w,
+        Err(err) => {
+            return WindowPageOutcome::Unavailable {
+                url: format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_orgao}"),
+                detail: err,
+            };
+        }
+    };
+
+    let mut page_contracts: Vec<RealPncpContract> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut combined_bytes: Vec<u8> = Vec::new();
+    let mut total_reported: i64 = 0;
+    let mut first_url: Option<String> = None;
+    let mut max_pages: usize = 1;
+    let mut pagina: usize = 1;
+
+    while pagina <= max_pages {
+        let url = format!(
+            "{PNCP_CONTRACTS_BASE}?dataInicial={}&dataFinal={}&cnpjOrgao={cnpj_orgao}&pagina={pagina}&tamanhoPagina={page_size}",
+            clamped.start_yyyymmdd, clamped.end_yyyymmdd
+        );
+        if first_url.is_none() {
+            first_url = Some(url.clone());
+        }
+
+        let resp = match execute_pncp_get_with_retry(&url, &mut *do_req, &mut *sleep_fn, policy).await {
+            Ok(r) => r,
+            Err(e) => {
+                return WindowPageOutcome::Unavailable {
+                    url,
+                    detail: format!(
+                        "Timeout ou erro de rede na API PNCP ({}–{}): {e} — não penaliza o ente.",
+                        clamped.start_yyyymmdd, clamped.end_yyyymmdd
+                    ),
+                };
+            }
+        };
+
+        if resp.status == 422 {
+            let body_snippet: String = String::from_utf8_lossy(&resp.body)
+                .chars()
+                .take(180)
+                .collect();
+            return WindowPageOutcome::Http422 {
+                url,
+                detail: format!(
+                    "API PNCP respondeu HTTP 422 ({body_snippet}) — não penaliza o ente."
+                ),
+            };
+        }
+
+        if resp.status == 204 {
+            if pagina == 1 {
+                let marker = format!("PNCP_HTTP_204|{url}");
+                return WindowPageOutcome::Empty {
+                    url,
+                    hash: sha256_hex(marker.as_bytes()),
+                    explicit_json: false,
+                };
+            }
+            break;
+        }
+
+        if !(200..300).contains(&resp.status) {
+            let body_snippet: String = String::from_utf8_lossy(&resp.body)
+                .chars()
+                .take(180)
+                .collect();
+            return WindowPageOutcome::Unavailable {
+                url,
+                detail: format!(
+                    "API PNCP respondeu HTTP {} ({body_snippet}) — não penaliza o ente.",
+                    resp.status
+                ),
+            };
+        }
+
+        if resp.body.is_empty() {
+            if pagina == 1 {
+                let marker = format!("PNCP_EMPTY_200|{url}");
+                return WindowPageOutcome::Empty {
+                    url,
+                    hash: sha256_hex(marker.as_bytes()),
+                    explicit_json: false,
+                };
+            }
+            break;
+        }
+
+        let parsed = match parse_pncp_contracts_payload(&resp.body, Some(ibge_code)) {
+            Ok(items) => items,
+            Err(e) => {
+                return WindowPageOutcome::Unavailable { url, detail: e };
+            }
+        };
+
+        let meta = serde_json::from_slice::<Value>(&resp.body).ok();
+        let json_total_registros = meta
+            .as_ref()
+            .and_then(|v| v.get("totalRegistros").and_then(Value::as_i64));
+        let json_total_paginas = meta
+            .as_ref()
+            .and_then(|v| v.get("totalPaginas").and_then(Value::as_u64))
+            .map(|p| (p as usize).clamp(1, PNCP_MAX_PAGES));
+        let raw_items_empty = meta
+            .as_ref()
+            .and_then(|v| v.get("data").and_then(Value::as_array))
+            .is_none_or(Vec::is_empty);
+
+        if pagina == 1 {
+            if let Some(tp) = json_total_paginas {
+                max_pages = tp;
+            }
+            if let Some(tr) = json_total_registros {
+                total_reported = tr;
+            }
+            if parsed.is_empty() && raw_items_empty && max_pages <= 1 {
+                return WindowPageOutcome::Empty {
+                    url,
+                    hash: sha256_hex(&resp.body),
+                    explicit_json: json_total_registros.is_none_or(|t| t == 0),
+                };
+            }
+        }
+
+        if raw_items_empty {
+            break;
+        }
+
+        combined_bytes.extend_from_slice(&resp.body);
+        for ct in parsed {
+            if seen_ids.insert(ct.pncp_id.clone()) {
+                page_contracts.push(ct);
+            }
+        }
+        pagina += 1;
+    }
+
+    if page_contracts.is_empty() {
+        return WindowPageOutcome::Empty {
+            url: first_url.unwrap_or_else(|| format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_orgao}")),
+            hash: sha256_hex(&combined_bytes),
+            explicit_json: true,
+        };
+    }
+
+    WindowPageOutcome::Contracts {
+        contracts: page_contracts,
+        raw_bytes: combined_bytes,
+        total_reported,
+        first_url: first_url.unwrap_or_else(|| format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_orgao}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_pncp_window_with_422_fallback<Req, FutReq, Sleep, FutSleep>(
+    cnpj_orgao: &str,
+    ibge_code: &str,
+    win: &PncpDateWindow,
+    today: NaiveDate,
+    do_req: &mut Req,
+    sleep_fn: &mut Sleep,
+    policy: PncpRetryPolicy,
+) -> WindowPageOutcome
+where
+    Req: FnMut(String) -> FutReq,
+    FutReq: std::future::Future<Output = Result<PncpHttpResponse, String>>,
+    Sleep: FnMut(Duration) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+{
+    let first = fetch_pncp_window_paginated(
+        cnpj_orgao,
+        ibge_code,
+        win,
+        PNCP_PAGE_SIZE,
+        today,
+        do_req,
+        sleep_fn,
+        policy,
+    )
+    .await;
+
+    let WindowPageOutcome::Http422 { url, detail } = first else {
+        return first;
+    };
+
+    let Ok(halves) = split_pncp_window_half(win, today) else {
+        return WindowPageOutcome::Unavailable { url, detail };
+    };
+    if halves.is_empty() {
+        return WindowPageOutcome::Unavailable { url, detail };
+    }
+
+    let mut merged_contracts: Vec<RealPncpContract> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut merged_bytes: Vec<u8> = Vec::new();
+    let mut total_reported: i64 = 0;
+    let mut first_ok_url: Option<String> = None;
+    let mut last_empty: Option<(String, String, bool)> = None;
+    let mut all_explicit_json = true;
+    let mut any_unavailable: Option<(String, String)> = None;
+
+    for half in &halves {
+        match fetch_pncp_window_paginated(
+            cnpj_orgao,
+            ibge_code,
+            half,
+            PNCP_FALLBACK_PAGE_SIZE,
+            today,
+            do_req,
+            sleep_fn,
+            policy,
+        )
+        .await
+        {
+            WindowPageOutcome::Contracts {
+                contracts,
+                raw_bytes,
+                total_reported: tr,
+                first_url,
+            } => {
+                if first_ok_url.is_none() {
+                    first_ok_url = Some(first_url);
+                }
+                total_reported += tr;
+                merged_bytes.extend_from_slice(&raw_bytes);
+                for ct in contracts {
+                    if seen_ids.insert(ct.pncp_id.clone()) {
+                        merged_contracts.push(ct);
+                    }
+                }
+            }
+            WindowPageOutcome::Empty {
+                url: eu,
+                hash,
+                explicit_json,
+            } => {
+                all_explicit_json &= explicit_json;
+                if last_empty.is_none() {
+                    last_empty = Some((eu, hash, explicit_json));
+                }
+            }
+            WindowPageOutcome::Http422 { url: u, detail: d }
+            | WindowPageOutcome::Unavailable { url: u, detail: d } => {
+                any_unavailable = Some((u, d));
+            }
+        }
+    }
+
+    if !merged_contracts.is_empty() {
+        return WindowPageOutcome::Contracts {
+            contracts: merged_contracts,
+            raw_bytes: merged_bytes,
+            total_reported,
+            first_url: first_ok_url.unwrap_or(url),
+        };
+    }
+
+    if let Some((u, d)) = any_unavailable {
+        return WindowPageOutcome::Unavailable { url: u, detail: d };
+    }
+
+    if let Some((eu, hash, _)) = last_empty {
+        return WindowPageOutcome::Empty {
+            url: eu,
+            hash,
+            explicit_json: all_explicit_json,
+        };
+    }
+
+    WindowPageOutcome::Unavailable { url, detail }
+}
+
+pub(crate) async fn collect_pncp_windows_with_transport<Req, FutReq, Sleep, FutSleep>(
+    ibge_code: &str,
+    cnpj_orgao: &str,
+    population: Option<f64>,
+    today: NaiveDate,
+    mut do_req: Req,
+    mut sleep_fn: Sleep,
+    policy: PncpRetryPolicy,
+) -> OfficialFetchOutcome<Vec<RealPncpContract>>
+where
+    Req: FnMut(String) -> FutReq,
+    FutReq: std::future::Future<Output = Result<PncpHttpResponse, String>>,
+    Sleep: FnMut(Duration) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+{
+    let Some(cnpj_norm) = normalize_cnpj_14(cnpj_orgao) else {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: format!("{PNCP_CONTRACTS_BASE}?codigoMunicipioIbge={ibge_code}"),
+            detail: format!("CNPJ do órgão inválido para consulta PNCP: '{cnpj_orgao}'."),
+        };
+    };
+
+    let windows = build_valid_pncp_windows(today);
+    let mut collected: Vec<RealPncpContract> = Vec::new();
+    let mut seen_pncp_ids: BTreeSet<String> = BTreeSet::new();
+    let mut combined_bytes: Vec<u8> = Vec::new();
+    let mut best_year: Option<i64> = None;
+    let mut best_url: Option<String> = None;
+    let mut total_reported: i64 = 0;
+    let mut verified_empty_windows: Vec<(i64, String, String, bool)> = Vec::new();
+    let mut had_unavailable_window = false;
+    let mut last_error_url = format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_norm}");
+    let mut last_error_detail = String::from("API PNCP temporariamente indisponível.");
+
+    for win in &windows {
+        match fetch_pncp_window_with_422_fallback(
+            &cnpj_norm,
+            ibge_code,
+            win,
+            today,
+            &mut do_req,
+            &mut sleep_fn,
+            policy,
+        )
+        .await
+        {
+            WindowPageOutcome::Contracts {
+                contracts,
+                raw_bytes,
+                total_reported: tr,
+                first_url,
+            } => {
+                total_reported += tr;
+                combined_bytes.extend_from_slice(&raw_bytes);
+                if best_year.is_none() {
+                    best_year = Some(win.fiscal_year);
+                    best_url = Some(first_url);
+                }
+                for ct in contracts {
+                    if seen_pncp_ids.insert(ct.pncp_id.clone()) {
+                        collected.push(ct);
+                    }
+                }
+                if collected.len() >= PNCP_ENOUGH_RECENT_CONTRACTS {
+                    break;
+                }
+            }
+            WindowPageOutcome::Empty {
+                url,
+                hash,
+                explicit_json,
+            } => {
+                verified_empty_windows.push((win.fiscal_year, url, hash, explicit_json));
+            }
+            WindowPageOutcome::Http422 { url, detail }
+            | WindowPageOutcome::Unavailable { url, detail } => {
+                had_unavailable_window = true;
+                last_error_url = url;
+                last_error_detail = detail;
+            }
+        }
+    }
+
+    if !collected.is_empty() {
+        let hash = sha256_hex(&combined_bytes);
+        let cnt = collected.len();
+        let src_url = best_url.unwrap_or(last_error_url);
+        let detail = if total_reported > cnt as i64 {
+            format!(
+                "{cnt} contratos públicos reais ingeridos do PNCP (CNPJ {cnpj_norm}; {total_reported} registros totais nas janelas consultadas)."
+            )
+        } else {
+            format!(
+                "{cnt} contratos públicos reais ingeridos do PNCP (CNPJ {cnpj_norm})."
+            )
+        };
+        return OfficialFetchOutcome::Ingested {
+            items: collected,
+            reference_year: best_year,
+            source_url: src_url,
+            payload_sha256: hash,
+            detail,
+        };
+    }
+
+    classify_pncp_empty_windows(
+        &cnpj_norm,
+        population,
+        windows.len(),
+        &verified_empty_windows,
+        had_unavailable_window,
+        &last_error_url,
+        &last_error_detail,
+    )
+}
+
 pub async fn fetch_city_pncp_contracts_with_pop(
     ibge_code: &str,
     mun_name: &str,
@@ -831,155 +1461,19 @@ pub async fn fetch_city_pncp_contracts_with_pop(
     };
 
     let today = Utc::now().date_naive();
-    let windows = build_valid_pncp_windows(today);
-    let mut collected: Vec<RealPncpContract> = Vec::new();
-    let mut seen_pncp_ids: BTreeSet<String> = BTreeSet::new();
-    let mut combined_bytes: Vec<u8> = Vec::new();
-    let mut best_year: Option<i64> = None;
-    let mut best_url: Option<String> = None;
-    let mut total_reported: i64 = 0;
-    let mut verified_empty_windows: Vec<(i64, String, String, bool)> = Vec::new();
-    let mut had_unavailable_window = false;
-    let mut last_error_url = format!("{PNCP_CONTRACTS_BASE}?cnpjOrgao={cnpj_orgao}");
-    let mut last_error_detail = String::from("API PNCP temporariamente indisponível.");
-
-    for win in &windows {
-        if let Err(err) = validate_pncp_window(&win.start_yyyymmdd, &win.end_yyyymmdd) {
-            had_unavailable_window = true;
-            last_error_detail = err;
-            continue;
-        }
-        let url = format!(
-            "{PNCP_CONTRACTS_BASE}?dataInicial={}&dataFinal={}&cnpjOrgao={cnpj_orgao}&pagina=1&tamanhoPagina={PNCP_PAGE_SIZE}",
-            win.start_yyyymmdd, win.end_yyyymmdd
-        );
-        last_error_url = url.clone();
-
-        let resp = match client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                had_unavailable_window = true;
-                last_error_detail = format!(
-                    "Timeout ou erro de rede na API PNCP ({}–{}): {e} — não penaliza o ente.",
-                    win.start_yyyymmdd, win.end_yyyymmdd
-                );
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        if status.as_u16() == 204 {
-            let marker = format!("PNCP_HTTP_204|{url}");
-            let h = sha256_hex(marker.as_bytes());
-            verified_empty_windows.push((win.fiscal_year, url, h, false));
-            continue;
-        }
-
-        if !status.is_success() {
-            had_unavailable_window = true;
-            let body_snippet = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(180)
-                .collect::<String>();
-            last_error_detail = format!(
-                "API PNCP respondeu HTTP {status} ({body_snippet}) — não penaliza o ente."
-            );
-            continue;
-        }
-
-        let Ok(raw_bytes) = resp.bytes().await else {
-            had_unavailable_window = true;
-            last_error_detail = String::from("Erro ao ler resposta da API PNCP.");
-            continue;
-        };
-
-        if raw_bytes.is_empty() {
-            let marker = format!("PNCP_EMPTY_200|{url}");
-            let h = sha256_hex(marker.as_bytes());
-            verified_empty_windows.push((win.fiscal_year, url, h, false));
-            continue;
-        }
-
-        let parsed = match parse_pncp_contracts_payload(&raw_bytes, Some(ibge_code)) {
-            Ok(items) => items,
-            Err(e) => {
-                had_unavailable_window = true;
-                last_error_detail = e;
-                continue;
-            }
-        };
-
-        let json_total_registros = serde_json::from_slice::<Value>(&raw_bytes)
-            .ok()
-            .and_then(|v| v.get("totalRegistros").and_then(Value::as_i64));
-
-        if parsed.is_empty() {
-            let h = sha256_hex(&raw_bytes);
-            let explicit_zero = json_total_registros.is_none_or(|t| t == 0);
-            verified_empty_windows.push((win.fiscal_year, url, h, explicit_zero));
-            continue;
-        }
-
-        if let Some(tr) = json_total_registros {
-            total_reported += tr;
-        }
-
-        combined_bytes.extend_from_slice(&raw_bytes);
-        if best_year.is_none() {
-            best_year = Some(win.fiscal_year);
-            best_url = Some(url);
-        }
-
-        for ct in parsed {
-            if seen_pncp_ids.insert(ct.pncp_id.clone()) {
-                collected.push(ct);
-            }
-        }
-
-        if collected.len() >= PNCP_ENOUGH_RECENT_CONTRACTS {
-            break;
-        }
-    }
-
-    if !collected.is_empty() {
-        let hash = sha256_hex(&combined_bytes);
-        let cnt = collected.len();
-        let src_url = best_url.unwrap_or(last_error_url);
-        let detail = if total_reported > cnt as i64 {
-            format!(
-                "{cnt} contratos públicos reais ingeridos do PNCP (CNPJ {cnpj_orgao}; {total_reported} registros totais nas janelas consultadas)."
-            )
-        } else {
-            format!(
-                "{cnt} contratos públicos reais ingeridos do PNCP (CNPJ {cnpj_orgao})."
-            )
-        };
-        return OfficialFetchOutcome::Ingested {
-            items: collected,
-            reference_year: best_year,
-            source_url: src_url,
-            payload_sha256: hash,
-            detail,
-        };
-    }
-
-    classify_pncp_empty_windows(
+    collect_pncp_windows_with_transport(
+        ibge_code,
         &cnpj_orgao,
         population,
-        windows.len(),
-        &verified_empty_windows,
-        had_unavailable_window,
-        &last_error_url,
-        &last_error_detail,
+        today,
+        |url| {
+            let c = client.clone();
+            async move { send_reqwest_pncp(&c, &url).await }
+        },
+        tokio::time::sleep,
+        PncpRetryPolicy::default(),
     )
+    .await
 }
 
 /// Resolve uma `authority_unit_id` existente no banco para o município e macrocampo LOA,
@@ -1216,7 +1710,7 @@ fn load_active_municipalities(
     let mut rows = Vec::new();
     if let Some(ref parent_id) = uf_parent {
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value) AS pop
+            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value_x10000) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
              LEFT JOIN territory_indicators ti
@@ -1234,12 +1728,13 @@ fn load_active_municipalities(
                 .strip_prefix("br-")
                 .unwrap_or("BR")
                 .to_uppercase();
+            let pop_x10000: Option<i64> = r.get(4)?;
             Ok(ActiveCityTarget {
                 territory_id: r.get(0)?,
                 name: r.get(1)?,
                 ibge_code: r.get(2)?,
                 uf,
-                population: r.get(4)?,
+                population: pop_x10000.map(crate::common::unscale_metric_x10000),
             })
         })?;
         for item in iter {
@@ -1247,7 +1742,7 @@ fn load_active_municipalities(
         }
     } else {
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value) AS pop
+            "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value_x10000) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
              LEFT JOIN territory_indicators ti
@@ -1264,12 +1759,13 @@ fn load_active_municipalities(
                 .strip_prefix("br-")
                 .unwrap_or("BR")
                 .to_uppercase();
+            let pop_x10000: Option<i64> = r.get(4)?;
             Ok(ActiveCityTarget {
                 territory_id: r.get(0)?,
                 name: r.get(1)?,
                 ibge_code: r.get(2)?,
                 uf,
-                population: r.get(4)?,
+                population: pop_x10000.map(crate::common::unscale_metric_x10000),
             })
         })?;
         for item in iter {
@@ -1585,14 +2081,15 @@ mod tests {
         assert_eq!(wins[0].start_yyyymmdd, "20260101");
         assert_eq!(wins[0].end_yyyymmdd, "20261203");
         assert_eq!(wins[1].fiscal_year, 2025);
-        assert_eq!(wins[1].start_yyyymmdd, "20250101");
+        assert_eq!(wins[1].start_yyyymmdd, "20250106");
         assert_eq!(wins[1].end_yyyymmdd, "20251231");
         assert_eq!(wins[2].fiscal_year, 2024);
-        assert_eq!(wins[2].start_yyyymmdd, "20240102");
+        assert_eq!(wins[2].start_yyyymmdd, "20240107");
         assert_eq!(wins[2].end_yyyymmdd, "20241231");
 
         for w in &wins {
             let days = validate_pncp_window(&w.start_yyyymmdd, &w.end_yyyymmdd).expect("valid");
+            assert!(days <= PNCP_DEFAULT_WINDOW_DAYS);
             assert!(days <= PNCP_MAX_INCLUSIVE_DAYS);
         }
     }
@@ -1885,6 +2382,159 @@ mod tests {
             omission,
             OfficialFetchOutcome::EntityOmissionVerified { .. }
         ));
+    }
+
+    #[test]
+    fn normalizes_cnpj_orgao_and_clamps_and_splits_windows() {
+        assert_eq!(
+            normalize_cnpj_14("10.565.000/0001-92").as_deref(),
+            Some("10565000000192")
+        );
+        assert_eq!(
+            normalize_cnpj_14("565000000192").as_deref(),
+            Some("00565000000192")
+        );
+        assert_eq!(normalize_cnpj_14(""), None);
+        assert_eq!(normalize_cnpj_14("123456789012345"), None);
+
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
+        let future_win = PncpDateWindow {
+            fiscal_year: 2026,
+            start_yyyymmdd: String::from("20260101"),
+            end_yyyymmdd: String::from("20261231"),
+        };
+        let clamped = clamp_pncp_window(&future_win, today).expect("clamp");
+        assert_eq!(clamped.end_yyyymmdd, "20260615");
+
+        let full_win = PncpDateWindow {
+            fiscal_year: 2025,
+            start_yyyymmdd: String::from("20250106"),
+            end_yyyymmdd: String::from("20251231"),
+        };
+        let halves = split_pncp_window_half(&full_win, today).expect("split");
+        assert_eq!(halves.len(), 2);
+        for h in &halves {
+            let days = validate_pncp_window(&h.start_yyyymmdd, &h.end_yyyymmdd).expect("valid half");
+            assert!(days <= PNCP_HALF_WINDOW_DAYS);
+        }
+    }
+
+    #[test]
+    fn parses_retry_after_and_computes_exponential_backoff() {
+        assert_eq!(parse_retry_after_ms(Some("4")), Some(4_000));
+        assert_eq!(parse_retry_after_ms(Some("999")), Some(PNCP_MAX_RETRY_DELAY_MS));
+        assert_eq!(parse_retry_after_ms(None), None);
+
+        // Exponential backoff sem Retry-After: 500 -> 1000 -> 2000
+        assert_eq!(compute_429_backoff_ms(0, None, 500), 500);
+        assert_eq!(compute_429_backoff_ms(1, None, 500), 1_000);
+        assert_eq!(compute_429_backoff_ms(2, None, 500), 2_000);
+        // Com Retry-After maior que o backoff exponencial, respeita Retry-After
+        assert_eq!(compute_429_backoff_ms(0, Some("3"), 500), 3_000);
+    }
+
+    #[tokio::test]
+    async fn retries_429_splits_422_half_windows_and_bounds_pagination_to_5() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
+        let mut seen_urls: Vec<String> = Vec::new();
+        let mut recorded_sleeps: Vec<Duration> = Vec::new();
+        let mut first_call = true;
+
+        let make_page_json = |page: usize, total_pages: usize| -> Vec<u8> {
+            serde_json::json!({
+                "data": [{
+                    "anoContrato": 2026,
+                    "sequencialContrato": page,
+                    "numeroControlePNCP": format!("10565000000192-2-{page:06}/2026"),
+                    "numeroContratoEmpenho": format!("{page}/2026"),
+                    "niFornecedor": "57423612000104",
+                    "nomeRazaoSocialFornecedor": "EMPRESA TESTE LTDA",
+                    "objetoContrato": "Fornecimento de merenda escolar",
+                    "valorInicial": 1000.0,
+                    "valorGlobal": 1000.0,
+                    "dataVigenciaInicio": "2026-02-01",
+                    "orgaoEntidade": {"cnpj": "10565000000192", "razaoSocial": "MUNICIPIO TESTE"},
+                    "unidadeOrgao": {"codigoIbge": "2611606", "nomeUnidade": "SECRETARIA DE EDUCACAO"}
+                }],
+                "totalRegistros": 140,
+                "totalPaginas": total_pages
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        let outcome = collect_pncp_windows_with_transport(
+            "2611606",
+            "10.565.000/0001-92",
+            Some(500_000.0),
+            today,
+            |url| {
+                seen_urls.push(url.clone());
+                let is_first = first_call;
+                first_call = false;
+                async move {
+                    // 1ª tentativa da janela principal: HTTP 429 com Retry-After: 2
+                    if is_first {
+                        return Ok(PncpHttpResponse {
+                            status: 429,
+                            retry_after: Some(String::from("2")),
+                            body: Vec::new(),
+                        });
+                    }
+                    // 2ª tentativa na janela grande (tamanhoPagina=50): HTTP 422 -> dispara split <= 180d + tamanhoPagina=20
+                    if url.contains("tamanhoPagina=50") {
+                        return Ok(PncpHttpResponse {
+                            status: 422,
+                            retry_after: None,
+                            body: b"janela invalida".to_vec(),
+                        });
+                    }
+                    // Subjanelas com tamanhoPagina=20: primeira subjanela tem totalPaginas=8 (deve limitar em 5!)
+                    if url.contains("dataInicial=20260101") {
+                        let pagina = url
+                            .split("pagina=")
+                            .nth(1)
+                            .and_then(|s| s.split('&').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        return Ok(PncpHttpResponse {
+                            status: 200,
+                            retry_after: None,
+                            body: make_page_json(pagina, 8),
+                        });
+                    }
+                    // Segunda subjanela retorna 0 registros
+                    Ok(PncpHttpResponse {
+                        status: 200,
+                        retry_after: None,
+                        body: br#"{"data":[],"totalRegistros":0,"totalPaginas":1}"#.to_vec(),
+                    })
+                }
+            },
+            |d| {
+                recorded_sleeps.push(d);
+                async {}
+            },
+            PncpRetryPolicy {
+                max_429_retries: 2,
+                base_backoff_ms: 500,
+            },
+        )
+        .await;
+
+        assert_eq!(recorded_sleeps, vec![Duration::from_millis(2_000)]);
+        assert!(seen_urls.iter().all(|u| u.contains("cnpjOrgao=10565000000192")));
+        assert!(seen_urls.iter().any(|u| u.contains("tamanhoPagina=20")));
+        // Paginação limitada a 1..=5 apesar de totalPaginas=8
+        assert!(seen_urls.iter().any(|u| u.contains("pagina=5&tamanhoPagina=20")));
+        assert!(!seen_urls.iter().any(|u| u.contains("pagina=6")));
+
+        match outcome {
+            OfficialFetchOutcome::Ingested { items, .. } => {
+                assert_eq!(items.len(), 5);
+            }
+            other => panic!("expected Ingested with 5 paginated items, got {other:?}"),
+        }
     }
 }
 

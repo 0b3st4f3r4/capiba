@@ -837,12 +837,13 @@ pub async fn activate_municipality(
             )?;
             let pop_val: f64 = conn
                 .query_row(
-                    "SELECT metric_value FROM territory_indicators
+                    "SELECT metric_value_x10000 FROM territory_indicators
                      WHERE territory_id = ?1 AND metric_key = 'populacao_total'
                      ORDER BY reference_year DESC LIMIT 1",
                     [&existing_id],
-                    |r| r.get(0),
+                    |r| r.get::<_, i64>(0),
                 )
+                .map(crate::common::unscale_metric_x10000)
                 .unwrap_or(fallback_pop);
             let geo_path_str = static_dir
                 .join("municipalities")
@@ -972,22 +973,24 @@ pub async fn activate_municipality(
     };
     let existing_pop: Option<f64> = conn
         .query_row(
-            "SELECT metric_value FROM territory_indicators
+            "SELECT metric_value_x10000 FROM territory_indicators
              WHERE territory_id = ?1 AND metric_key = 'populacao_total'
              ORDER BY reference_year DESC LIMIT 1",
             [&mun_tid],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
-        .optional()?;
+        .optional()?
+        .map(crate::common::unscale_metric_x10000);
     let existing_dom: Option<f64> = conn
         .query_row(
-            "SELECT metric_value FROM territory_indicators
+            "SELECT metric_value_x10000 FROM territory_indicators
              WHERE territory_id = ?1 AND metric_key = 'domicilios_ocupados'
              ORDER BY reference_year DESC LIMIT 1",
             [&mun_tid],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
-        .optional()?;
+        .optional()?
+        .map(crate::common::unscale_metric_x10000);
     let final_pop = if snap.live {
         snap.population
     } else {
@@ -1061,12 +1064,12 @@ pub async fn activate_municipality(
     if existing_pop.is_none() && known_censo_pop && snap.population > 0.0 {
         tx.execute(
             "INSERT OR IGNORE INTO territory_indicators (
-                territory_id, metric_key, metric_value, unit, reference_year,
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
              ) VALUES (?1, 'populacao_total', ?2, 'hab', 2022,
                        'IBGE Censo Demográfico 2022 (Tabela 4714)',
                        'https://servicodados.ibge.gov.br/api/v3/agregados/4714', ?3)",
-            params![mun_tid, snap.population, now],
+            params![mun_tid, crate::common::scale_metric_x10000(snap.population), now],
         )?;
     }
 
@@ -1362,11 +1365,12 @@ pub async fn activate_municipalities_above_population(
                AND t.ibge_code IS NOT NULL
                AND ti.metric_key = 'populacao_total'
              GROUP BY t.id
-             HAVING MAX(ti.metric_value) >= ?1
-             ORDER BY MAX(ti.metric_value) DESC, t.name ASC",
+             HAVING MAX(ti.metric_value_x10000) >= ?1
+             ORDER BY MAX(ti.metric_value_x10000) DESC, t.name ASC",
         )?;
         let mut rows_out = Vec::new();
-        let mapped = stmt.query_map([min_population], |r| {
+        let min_pop_x10000 = crate::common::scale_metric_x10000(min_population);
+        let mapped = stmt.query_map([min_pop_x10000], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1697,7 +1701,7 @@ pub async fn run_national_brazil_etl(
         )?;
         let mut istmt = tx.prepare(
             "INSERT OR IGNORE INTO territory_indicators (
-                territory_id, metric_key, metric_value, unit, reference_year,
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
@@ -1764,22 +1768,58 @@ pub async fn run_national_brazil_etl(
             if let Some(&pop) = pop_by_ibge.get(code)
                 && pop > 0.0
             {
-                istmt.execute(params![tid, "populacao_total", pop, "hab", 2022, src, url, now])?;
+                istmt.execute(params![
+                    tid,
+                    "populacao_total",
+                    crate::common::scale_metric_x10000(pop),
+                    "hab",
+                    2022,
+                    src,
+                    url,
+                    now
+                ])?;
             }
             if let Some(&dom) = dom_by_ibge.get(code)
                 && dom > 0.0
             {
-                istmt.execute(params![tid, "domicilios_ocupados", dom, "domicilios", 2022, src, url, now])?;
+                istmt.execute(params![
+                    tid,
+                    "domicilios_ocupados",
+                    crate::common::scale_metric_x10000(dom),
+                    "domicilios",
+                    2022,
+                    src,
+                    url,
+                    now
+                ])?;
             }
             if let Some(&san) = san_by_ibge.get(code)
                 && san >= 0.0
             {
-                istmt.execute(params![tid, "saneamento_adequado_pct", san, "%", 2022, src, url, now])?;
+                istmt.execute(params![
+                    tid,
+                    "saneamento_adequado_pct",
+                    crate::common::scale_metric_x10000(san),
+                    "%",
+                    2022,
+                    src,
+                    url,
+                    now
+                ])?;
             }
             if let Some(&lit) = lit_by_ibge.get(code)
                 && lit > 0.0
             {
-                istmt.execute(params![tid, "taxa_alfabetizacao_pct", lit, "%", 2022, src, url, now])?;
+                istmt.execute(params![
+                    tid,
+                    "taxa_alfabetizacao_pct",
+                    crate::common::scale_metric_x10000(lit),
+                    "%",
+                    2022,
+                    src,
+                    url,
+                    now
+                ])?;
             }
         }
     }

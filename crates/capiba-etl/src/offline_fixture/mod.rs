@@ -430,7 +430,7 @@ fn run_offline_fixture_inner(
 
         let mut vstmt = tx.prepare(
             "INSERT OR REPLACE INTO mandate_territory_votes (
-                mandate_id, territory_id, election_year, nominal_votes, vote_share, source_name
+                mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for v in &tse_votes {
@@ -439,7 +439,7 @@ fn run_offline_fixture_inner(
                 v.territory_id,
                 v.election_year,
                 v.nominal_votes,
-                v.vote_share,
+                v.vote_share_ppm,
                 v.source_name
             ])?;
         }
@@ -554,13 +554,22 @@ fn run_offline_fixture_inner(
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO territory_indicators (
-                territory_id, metric_key, metric_value, unit, reference_year,
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
 
         let mut ins_ind = |tid: &str, key: &str, val: f64, unit: &str, yr: i64, src: &str, url: &str| -> StoreResult<()> {
-            stmt.execute(params![tid, key, val, unit, yr, src, url, now_iso])?;
+            stmt.execute(params![
+                tid,
+                key,
+                crate::common::scale_metric_x10000(val),
+                unit,
+                yr,
+                src,
+                url,
+                now_iso
+            ])?;
             indicators_count += 1;
             Ok(())
         };
