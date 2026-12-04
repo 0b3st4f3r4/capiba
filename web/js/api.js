@@ -1,6 +1,4 @@
-/* Capiba PWA — Cliente HTTP JSON + headers de autenticação e pseudônimo local */
-
-import { state } from "./state.js";
+/* Capiba PWA — Cliente HTTP JSON (autenticação por cookie HttpOnly same-origin) */
 
 export function getLocalPseudonymId() {
   const key = "capiba_citizen_token";
@@ -14,21 +12,18 @@ export function getLocalPseudonymId() {
 }
 
 export function buildApiHeaders(options = {}) {
-  const headers = {
+  return {
     Accept: "application/json",
     ...(options.body ? { "Content-Type": "application/json" } : {}),
     ...(options.headers || {})
   };
-  if (state.authToken) {
-    headers.Authorization = `Bearer ${state.authToken}`;
-  }
-  return headers;
 }
 
 export async function apiRequest(path, options = {}) {
   const headers = buildApiHeaders(options);
   const fetchOptions = {
     method: options.method || "GET",
+    credentials: options.credentials || "same-origin",
     headers,
     ...(options.body ? { body: JSON.stringify(options.body) } : {})
   };

@@ -6,6 +6,8 @@ import { apiRequest } from "./api.js";
 import { getSignalTerm, toggleColorMode, UF_THEMES } from "./uf-theme.js";
 
 const SESSION_KEY_STORAGE = "capiba_deepseek_session_key";
+const SESSION_BASE_URL_STORAGE = "capiba_llm_base_url";
+const SESSION_MODEL_STORAGE = "capiba_llm_model";
 
 const OMNI_ICON_PATHS = {
   arrowRight: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
@@ -64,25 +66,49 @@ function formatAiAnswerHtml(raw) {
     .join("");
 }
 
-function getSessionApiKey() {
+function getSessionStorageVal(storageKey) {
   try {
-    return window.sessionStorage.getItem(SESSION_KEY_STORAGE) || "";
+    return window.sessionStorage.getItem(storageKey) || "";
   } catch {
     return "";
   }
 }
 
-function saveSessionApiKey(val) {
+function saveSessionStorageVal(storageKey, val) {
   try {
     const trimmed = String(val || "").trim();
     if (trimmed) {
-      window.sessionStorage.setItem(SESSION_KEY_STORAGE, trimmed);
+      window.sessionStorage.setItem(storageKey, trimmed);
     } else {
-      window.sessionStorage.removeItem(SESSION_KEY_STORAGE);
+      window.sessionStorage.removeItem(storageKey);
     }
   } catch {
     // Storage opcional
   }
+}
+
+function getSessionApiKey() {
+  return getSessionStorageVal(SESSION_KEY_STORAGE);
+}
+
+function saveSessionApiKey(val) {
+  saveSessionStorageVal(SESSION_KEY_STORAGE, val);
+}
+
+function getSessionBaseUrl() {
+  return getSessionStorageVal(SESSION_BASE_URL_STORAGE);
+}
+
+function saveSessionBaseUrl(val) {
+  saveSessionStorageVal(SESSION_BASE_URL_STORAGE, val);
+}
+
+function getSessionModel() {
+  return getSessionStorageVal(SESSION_MODEL_STORAGE);
+}
+
+function saveSessionModel(val) {
+  saveSessionStorageVal(SESSION_MODEL_STORAGE, val);
 }
 
 async function ensureAssistantConfig() {
@@ -101,20 +127,27 @@ async function ensureAssistantConfig() {
 function syncAiKeyBarVisibility() {
   const bar = $("#omnibox-ai-key-bar");
   const keyInput = $("#omnibox-deepseek-key");
+  const urlInput = $("#omnibox-llm-base-url");
+  const modelInput = $("#omnibox-llm-model");
   if (!bar) return;
 
   if (currentMode !== "ai") {
     bar.hidden = true;
     return;
   }
-  if (assistantConfig && assistantConfig.server_key_configured) {
-    bar.hidden = true;
-    return;
-  }
+  // BYOK é sempre o caminho principal sem custo para o projeto
   bar.hidden = false;
   if (keyInput && !keyInput.value) {
     const saved = getSessionApiKey();
     if (saved) keyInput.value = saved;
+  }
+  if (urlInput && !urlInput.value) {
+    const savedUrl = getSessionBaseUrl();
+    if (savedUrl) urlInput.value = savedUrl;
+  }
+  if (modelInput && !modelInput.value) {
+    const savedModel = getSessionModel();
+    if (savedModel) modelInput.value = savedModel;
   }
 }
 
@@ -734,19 +767,29 @@ async function runAiAssistant(rawPrompt) {
   syncAiKeyBarVisibility();
 
   const keyInputVal = $("#omnibox-deepseek-key")?.value?.trim() || "";
-  if (keyInputVal) {
-    saveSessionApiKey(keyInputVal);
-  }
+  const baseUrlVal = $("#omnibox-llm-base-url")?.value?.trim() || "";
+  const modelVal = $("#omnibox-llm-model")?.value?.trim() || "";
+  if (keyInputVal) saveSessionApiKey(keyInputVal);
+  if (baseUrlVal) saveSessionBaseUrl(baseUrlVal);
+  if (modelVal) saveSessionModel(modelVal);
+
   const sessionKey = keyInputVal || getSessionApiKey();
+  const sessionBaseUrl = baseUrlVal || getSessionBaseUrl();
+  const sessionModel = modelVal || getSessionModel();
+
+  const customHeaders = {};
+  if (sessionKey) customHeaders["x-deepseek-api-key"] = sessionKey;
+  if (sessionBaseUrl) customHeaders["x-llm-base-url"] = sessionBaseUrl;
+  if (sessionModel) customHeaders["x-llm-model"] = sessionModel;
 
   box.hidden = false;
   box.innerHTML = `
     <div class="omnibox-results-header">
-      <span>IA · DeepSeek${assistantConfig?.model ? ` (${escapeHtml(assistantConfig.model)})` : ""}</span>
+      <span>IA · ${sessionKey ? "BYOK (Sessão)" : "Servidor"}${sessionModel || assistantConfig?.model ? ` (${escapeHtml(sessionModel || assistantConfig.model)})` : ""}</span>
       <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
     </div>
     <div class="omnibox-answer-card">
-      <p class="empty-state" style="padding:0.4rem 0;">Consultando DeepSeek com contexto territorial…</p>
+      <p class="empty-state" style="padding:0.4rem 0;">Consultando modelo com contexto territorial…</p>
     </div>
   `;
   $("#omnibox-close-results")?.addEventListener("click", closeResults);
@@ -762,7 +805,7 @@ async function runAiAssistant(rawPrompt) {
   try {
     const res = await apiRequest("/api/assistant/ask", {
       method: "POST",
-      headers: sessionKey ? { "X-DeepSeek-Api-Key": sessionKey } : {},
+      headers: customHeaders,
       body: {
         prompt,
         city_name: mun?.name || null,
@@ -778,7 +821,7 @@ async function runAiAssistant(rawPrompt) {
     const harnessHtml = renderHarnessBlock(res.harness);
     box.innerHTML = `
       <div class="omnibox-results-header">
-        <span>IA · DeepSeek (${escapeHtml(res.model)})${tokenNote} · Harness Estocológico</span>
+        <span>IA · ${sessionKey ? "BYOK" : "DeepSeek"} (${escapeHtml(res.model)})${tokenNote} · Harness Estocológico</span>
         <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
       </div>
       <div class="omnibox-answer-card">
@@ -811,23 +854,26 @@ async function runAiAssistant(rawPrompt) {
       runWebSearch(prompt);
     });
   } catch (err) {
+    const extraHint =
+      err.status === 401 && !sessionKey
+        ? `<p style="margin:0.35rem 0 0;">Dica: informe uma chave <strong>BYOK</strong> acima (custo zero, sem login) ou entre com sua conta cidadã CPF para usar a cota do servidor.</p>`
+        : "";
     box.innerHTML = `
       <div class="omnibox-results-header">
-        <span>IA · DeepSeek</span>
+        <span>IA · BYOK / DeepSeek</span>
         <button type="button" class="omnibox-clear-btn" id="omnibox-close-results">${OMNI_ICONS.close}<span>Fechar</span></button>
       </div>
       <div class="omnibox-answer-card">
         <div class="error-box" style="margin:0;">
-          <h3 style="margin:0 0 0.25rem;">Não foi possível consultar o DeepSeek</h3>
+          <h3 style="margin:0 0 0.25rem;">Não foi possível consultar o assistente de IA</h3>
           <p style="margin:0;">${escapeHtml(err.message)}</p>
+          ${extraHint}
         </div>
       </div>
     `;
     $("#omnibox-close-results")?.addEventListener("click", closeResults);
-    if (!assistantConfig?.server_key_configured) {
-      const bar = $("#omnibox-ai-key-bar");
-      if (bar) bar.hidden = false;
-    }
+    const bar = $("#omnibox-ai-key-bar");
+    if (bar) bar.hidden = false;
   }
 }
 
@@ -982,8 +1028,16 @@ export function bindOmniboxEvents() {
 
   saveKeyBtn?.addEventListener("click", () => {
     const val = $("#omnibox-deepseek-key")?.value?.trim() || "";
+    const urlVal = $("#omnibox-llm-base-url")?.value?.trim() || "";
+    const modelVal = $("#omnibox-llm-model")?.value?.trim() || "";
     saveSessionApiKey(val);
-    showToast(val ? "Chave DeepSeek salva apenas nesta sessão." : "Chave de sessão removida.");
+    saveSessionBaseUrl(urlVal);
+    saveSessionModel(modelVal);
+    showToast(
+      val
+        ? "Configuração BYOK salva apenas nesta aba (sessionStorage)."
+        : "Chave BYOK da sessão removida."
+    );
   });
 
   form?.addEventListener("submit", (ev) => {

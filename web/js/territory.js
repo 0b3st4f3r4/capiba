@@ -17,6 +17,9 @@ import {
   escapeHtml,
   formatIndicatorLabel,
   formatNumber,
+  loadBadgeClass,
+  outcomeBadgeClass,
+  renderAxisBar,
   shortHash,
   tierBadgeClass
 } from "./format.js";
@@ -486,10 +489,11 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
 
   try {
     const munId = state.activeMunicipality?.id || territoryId;
-    const [dossierRes, provRes, amendRes] = await Promise.allSettled([
+    const [dossierRes, provRes, amendRes, repRes] = await Promise.allSettled([
       apiRequest(`/api/territories/${encodeURIComponent(territoryId)}/dossier`),
       apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`),
-      apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`)
+      apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`),
+      apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`)
     ]);
     if (dossierRes.status !== "fulfilled") {
       throw dossierRes.reason;
@@ -498,6 +502,7 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
     const provenance = provRes.status === "fulfilled" ? provRes.value : null;
     const amendments =
       amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
+    const territoryRep = repRes.status === "fulfilled" ? repRes.value : null;
     const t = dossier.territory;
 
     if (updateBairros) {
@@ -656,12 +661,16 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
       ? (() => {
           const provStatusLabel = {
             ingested: "Ingerido",
+            measured_zero: "Zero medido (sem penalidade)",
+            inapplicable: "Não aplicável",
             entity_omission_verified: "Omissão verificada",
             connector_pending: "Não auditado",
             source_unavailable: "Fonte indisponível"
           };
           const provStatusClass = {
             ingested: "badge-success",
+            measured_zero: "badge-primary",
+            inapplicable: "badge-muted",
             entity_omission_verified: "badge-danger",
             connector_pending: "badge-muted",
             source_unavailable: "badge-gold"
@@ -672,8 +681,8 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
               <li class="item-row">
                 <div class="item-head">
                   <strong>${escapeHtml(ax.axis_label)}</strong>
-                  <span class="badge ${ax.entity_omissions_verified > 0 ? "badge-danger" : ax.ingested > 0 ? "badge-success" : "badge-muted"}">
-                    ${escapeHtml(ax.ingested)} ingeridas${ax.entity_omissions_verified > 0 ? ` · ${escapeHtml(ax.entity_omissions_verified)} omissões` : ""}${ax.pending_connectors > 0 ? ` · ${escapeHtml(ax.pending_connectors)} pendentes` : ""}
+                  <span class="badge ${ax.entity_omissions_verified > 0 ? "badge-danger" : ax.ingested > 0 || ax.measured_zero > 0 ? "badge-success" : "badge-muted"}">
+                    ${escapeHtml(ax.ingested)} ingeridas${ax.measured_zero > 0 ? ` · ${escapeHtml(ax.measured_zero)} zero medido` : ""}${ax.inapplicable > 0 ? ` · ${escapeHtml(ax.inapplicable)} não aplicável` : ""}${ax.entity_omissions_verified > 0 ? ` · ${escapeHtml(ax.entity_omissions_verified)} omissões` : ""}${ax.pending_connectors > 0 ? ` · ${escapeHtml(ax.pending_connectors)} pendentes` : ""}
                   </span>
                 </div>
               </li>`
@@ -700,6 +709,8 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
           return `
             <div class="chip-list" style="margin-bottom:0.5rem;">
               <span class="badge badge-success">Ingeridas: ${escapeHtml(provenance.ingested_sources)}</span>
+              <span class="badge badge-primary">Zero medido (sem penalidade): ${escapeHtml(provenance.measured_zero_sources ?? 0)}</span>
+              <span class="badge badge-muted">Não aplicável: ${escapeHtml(provenance.inapplicable_sources ?? 0)}</span>
               <span class="badge ${provenance.entity_omissions_verified > 0 ? "badge-danger" : "badge-muted"}">Omissões verificadas: ${escapeHtml(provenance.entity_omissions_verified)}</span>
               <span class="badge badge-muted">Pendentes (não penalizam nota): ${escapeHtml(provenance.pending_connectors)}</span>
               ${provenance.unavailable_sources > 0 ? `<span class="badge badge-gold">Indisponíveis: ${escapeHtml(provenance.unavailable_sources)}</span>` : ""}
@@ -709,6 +720,47 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
           `;
         })()
       : `<p class="empty-state">Proveniência oficial ainda não carregada para este município.</p>`;
+
+    const repOi = territoryRep?.official_outcome_index || null;
+    const repLoad = territoryRep?.structural_load || null;
+    const repBlind = repOi?.epistemic_blind_spot || null;
+    const ppmToPctStr = (ppm) =>
+      ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
+
+    const blindSpotDossierHtml =
+      repBlind && repBlind.warning
+        ? `
+        <div class="eca-banner" style="margin-bottom:0.85rem;" role="note">
+          <h3 style="margin:0 0 0.25rem;">${escapeHtml(repBlind.label || "Alerta de Ponto Cego Epistêmico (Meng / Chao2)")}</h3>
+          <p style="margin:0 0 0.35rem;">${escapeHtml(repBlind.detail)}</p>
+          <div class="chip-list" style="margin:0;">
+            <span class="badge badge-danger">Vulnerabilidade oficial: ${escapeHtml(repBlind.official_vulnerability_markers)}</span>
+            <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(repBlind.signals_count)}</span>
+            <span class="badge badge-muted">Chao2 ≥ ${escapeHtml(repBlind.chao2_total_lower_bound)} · Viés Meng: -${escapeHtml(ppmToPctStr(repBlind.meng_abs_bias_ppm))}</span>
+          </div>
+        </div>
+      `
+        : "";
+
+    const leontiefDossierHtml = repOi
+      ? `
+        <div class="section-block">
+          <h3>Dobra Leontief 3 Eixos &amp; Carga Estrutural (v_struct × v_op)</h3>
+          <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
+            <span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? ` · ${escapeHtml(repOi.final_score_pct)}%` : ""}</span>
+            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+            ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
+            ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · v_struct ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × v_op ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}</span>` : ""}
+          </div>
+          <div class="axis-list">
+            ${renderAxisBar("Eixo Vital (S_vital)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
+            ${renderAxisBar("Eixo Epistêmico (S_epi)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
+            ${renderAxisBar("Eixo Governança (S_gov)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
+          </div>
+          ${repLoad?.explanation ? `<p class="item-meta" style="margin-top:0.4rem;">${escapeHtml(repLoad.explanation)}</p>` : ""}
+        </div>
+      `
+      : "";
 
     const amendmentsHtml =
       amendments.length > 0
@@ -747,6 +799,9 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
         <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM)</h3>
         ${indicatorsHtml}
       </div>
+
+      ${blindSpotDossierHtml}
+      ${leontiefDossierHtml}
 
       <details class="dossier-accordion">
         <summary class="dossier-accordion-summary">

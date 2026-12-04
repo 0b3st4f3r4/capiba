@@ -177,7 +177,12 @@ export function loadBadgeClass(level) {
 
 export function outcomeBadgeClass(oi) {
   if (!oi) return "badge-muted";
-  if (oi.opacity_alert || oi.verdict_code === "opacity_penalized" || oi.verdict_code === "critical_outcomes") {
+  if (
+    oi.critical_vital_alert ||
+    oi.opacity_alert ||
+    oi.verdict_code === "opacity_penalized" ||
+    oi.verdict_code === "critical_outcomes"
+  ) {
     return "badge-danger";
   }
   if (oi.verdict_code === "strong_outcomes") return "badge-success";
@@ -192,8 +197,8 @@ export function axisFillClass(pct) {
   return "";
 }
 
-export function renderAxisBar(label, pct, isBinding) {
-  const display = pct === null || pct === undefined ? "—" : `${pct}%`;
+export function renderAxisBar(label, pct, isBinding, nullDisplay = "—") {
+  const display = pct === null || pct === undefined ? nullDisplay : `${pct}%`;
   const width = pct === null || pct === undefined ? 0 : Math.min(100, Math.max(0, pct));
   return `
     <div class="axis-row">

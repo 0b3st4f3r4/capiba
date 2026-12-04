@@ -3,16 +3,11 @@
 import { $, nav, showToast, state } from "./state.js";
 import { escapeHtml, formatDateTime } from "./format.js";
 import { apiRequest } from "./api.js";
+import { clearCachedEligibilityPasses } from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
 
-export function setAuthSession(token, citizen) {
-  state.authToken = token || null;
+export function setAuthSession(citizen) {
   state.citizen = citizen || null;
-  if (token) {
-    window.localStorage.setItem("capiba_auth_token", token);
-  } else {
-    window.localStorage.removeItem("capiba_auth_token");
-  }
   renderAuthHeader();
   renderAuthDrawerState();
   renderSignalAuthBar();
@@ -256,16 +251,11 @@ export function openAuthDrawer(mode = "login", preselectStayTerritoryId = "") {
 }
 
 export async function restoreAuthSession() {
-  if (!state.authToken) {
-    renderAuthHeader();
-    renderSignalAuthBar();
-    return;
-  }
   try {
     const citizen = await apiRequest("/api/auth/me");
-    setAuthSession(state.authToken, citizen);
+    setAuthSession(citizen);
   } catch {
-    setAuthSession(null, null);
+    setAuthSession(null);
   }
 }
 
@@ -281,7 +271,7 @@ export async function handleLoginSubmit(ev) {
         password: $("#login-password").value
       }
     });
-    setAuthSession(res.access_token, res.citizen);
+    setAuthSession(res.citizen || res);
     if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
     showToast(`Bem-vindo(a), ${res.citizen.display_name}!`);
     const homeTerrId = res.citizen.home_territory?.id || res.citizen.home_rpa?.id;
@@ -321,7 +311,7 @@ export async function handleRegisterSubmit(ev) {
           housing_status !== "fixed_residence" ? $("#reg-ref-facility")?.value || null : null
       }
     });
-    setAuthSession(res.access_token, res.citizen);
+    setAuthSession(res.citizen || res);
     if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
     showToast(`Conta criada! Região habilitada: ${res.citizen.home_rpa?.name || res.citizen.home_territory?.name}`);
     const homeTerrId = res.citizen.home_territory?.id || res.citizen.home_rpa?.id;
@@ -375,7 +365,7 @@ export async function handleUpdateProfileSubmit(ev) {
       method: "PATCH",
       body
     });
-    setAuthSession(state.authToken, updated);
+    setAuthSession(updated);
     const quota = updated.profile_update_quota;
     const quotaNote =
       quota && quota.max_updates > 0
@@ -415,7 +405,7 @@ export async function handleCreateStaySubmit(ev) {
       }
     });
     const refreshed = await apiRequest("/api/auth/me");
-    setAuthSession(state.authToken, refreshed);
+    setAuthSession(refreshed);
     const t = getSignalTerm();
     showToast(`Estadia temporária registrada! Região liberada para enviar ${t.plural}.`);
   } catch (err) {
@@ -429,7 +419,7 @@ export async function handleCancelStay(stayId) {
       method: "DELETE"
     });
     const refreshed = await apiRequest("/api/auth/me");
-    setAuthSession(state.authToken, refreshed);
+    setAuthSession(refreshed);
     showToast("Estadia temporária encerrada.");
   } catch (err) {
     showToast(`Erro ao encerrar estadia: ${err.message}`);
@@ -442,7 +432,8 @@ export async function handleLogout() {
   } catch {
     // ignore network errors on logout
   }
-  setAuthSession(null, null);
+  clearCachedEligibilityPasses();
+  setAuthSession(null);
   showToast("Você saiu da conta.");
 }
 

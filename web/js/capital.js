@@ -3,6 +3,12 @@
 import { $, nav, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatNumber, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
+import {
+  buildS3StarAuditMessage,
+  getOrCreateEligibilityPass,
+  hashFileSha256,
+  signMessageHex
+} from "./device-crypto.js";
 
 export function switchCapitalSubtab(tabName) {
   state.activeCapitalTab = tabName;
@@ -131,11 +137,11 @@ export async function loadSilentHighValueAuditQueue() {
       listEl.innerHTML = `<li class="empty-state">Todos os contratos de alto valor já possuem relatos ou vistorias em campo.</li>`;
       return;
     }
-    const defaultOrgId = state.verifiedOrgs[0]?.id || "";
+
     listEl.innerHTML = items
       .map(
-        (c) => `
-        <li class="item-row">
+        (c, idx) => `
+        <li class="item-row" data-s3-card="${escapeHtml(c.id)}">
           <div class="item-head">
             <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
             <span class="badge badge-gold">${escapeHtml(c.observability_label)}</span>
@@ -144,43 +150,142 @@ export async function loadSilentHighValueAuditQueue() {
             CNPJ ${escapeHtml(c.contractor_cnpj)} · Órgão: ${escapeHtml(c.authority_name)} ·
             Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) · 0 relatos / 0 vistorias
           </div>
-          <div class="btn-row" style="margin-top:0.45rem;">
-            <button type="button" class="btn btn-primary btn-sm js-s3-audit" data-contract-id="${escapeHtml(c.id)}" data-territory-id="${escapeHtml(c.territory_id)}" data-finding="regular_verified" data-org-id="${escapeHtml(defaultOrgId)}">
-              Registrar vistoria 3* (Regular)
-            </button>
-            <button type="button" class="btn btn-accent btn-sm js-s3-audit" data-contract-id="${escapeHtml(c.id)}" data-territory-id="${escapeHtml(c.territory_id)}" data-finding="irregularity_found" data-org-id="${escapeHtml(defaultOrgId)}">
-              Apontar irregularidade 3*
-            </button>
-          </div>
+          <details class="dossier-accordion" style="margin-top:0.5rem;">
+            <summary class="dossier-accordion-summary">
+              <span>Assinar Vistoria Cidadã Sistema 3* (Quórum 3 testemunhas · Zero PII)</span>
+              <span class="badge badge-primary">Ed25519 Efêmero</span>
+            </summary>
+            <div class="dossier-accordion-body">
+              ${
+                !state.citizen
+                  ? `<div class="auth-inline-bar" style="margin-bottom:0.5rem;">
+                      <span>Entre com seu <strong>CPF único</strong> para emitir passe territorial e assinar vistoria 3*.</span>
+                      <button type="button" class="btn btn-primary btn-sm js-s3-login">Entrar com CPF</button>
+                    </div>`
+                  : `<p class="item-meta" style="margin:0 0 0.45rem;">Sessão cidadã ativa: <strong>${escapeHtml(state.citizen.display_name)}</strong>. A evidência é transformada em hash SHA-256 localmente (arquivo nunca enviado).</p>`
+              }
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s3-finding-${idx}">Resultado da vistoria em campo *</label>
+                  <select id="s3-finding-${idx}" class="js-s3-finding">
+                    <option value="regular_verified">Execução regular verificada em campo</option>
+                    <option value="irregularity_found">Irregularidade material / divergência em campo</option>
+                    <option value="access_denied">Acesso negado à fiscalização</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="s3-summary-${idx}">Relato de campo (mín. 10 caracteres, zero PII) *</label>
+                  <input type="text" id="s3-summary-${idx}" class="js-s3-summary" placeholder="Ex.: Equipamento visitado na data atual apresenta divergência na entrega prevista em contrato.">
+                </div>
+                <div class="field">
+                  <label for="s3-file-${idx}">Arquivo de evidência local (foto/PDF/ata — apenas SHA-256 local, obrigatório p/ quórum cidadão) *</label>
+                  <input type="file" id="s3-file-${idx}" class="js-s3-file">
+                  <span class="field-hint mono js-s3-hash-preview">Nenhum arquivo selecionado (arquivo permanece apenas no seu dispositivo).</span>
+                </div>
+              </div>
+              <div class="btn-row" style="margin-top:0.55rem;">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm js-s3-submit"
+                  data-contract-id="${escapeHtml(c.id)}"
+                  data-territory-id="${escapeHtml(c.territory_id)}"
+                >
+                  Assinar e Enviar Vistoria 3*
+                </button>
+              </div>
+            </div>
+          </details>
         </li>
       `
       )
       .join("");
 
-    listEl.querySelectorAll(".js-s3-audit").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const orgId = btn.dataset.orgId;
-        if (!orgId) {
-          showToast("Nenhuma organização verificada disponível.");
+    listEl.querySelectorAll(".js-s3-login").forEach((btn) => {
+      btn.addEventListener("click", () => nav.openAuthDrawer("login"));
+    });
+
+    listEl.querySelectorAll("[data-s3-card]").forEach((cardEl) => {
+      const fileInput = cardEl.querySelector(".js-s3-file");
+      const hashPreview = cardEl.querySelector(".js-s3-hash-preview");
+      let computedHash = "";
+
+      fileInput?.addEventListener("change", async (ev) => {
+        const file = ev.target.files?.[0];
+        if (!file) {
+          computedHash = "";
+          if (hashPreview) {
+            hashPreview.textContent = "Nenhum arquivo selecionado (arquivo permanece apenas no seu dispositivo).";
+          }
           return;
         }
-        const finding = btn.dataset.finding;
-        const summary =
-          finding === "regular_verified"
-            ? "Vistoria comunitária Sistema 3* confirmou execução regular do contrato no território."
-            : "Vistoria comunitária Sistema 3* identificou divergência material na entrega prevista em contrato.";
         try {
+          computedHash = await hashFileSha256(file);
+          if (hashPreview) {
+            hashPreview.textContent = `SHA-256 local (${file.name}): ${computedHash}`;
+          }
+        } catch (err) {
+          computedHash = "";
+          if (hashPreview) hashPreview.textContent = `Erro SHA-256: ${err.message}`;
+        }
+      });
+
+      const submitBtn = cardEl.querySelector(".js-s3-submit");
+      submitBtn?.addEventListener("click", async () => {
+        if (!state.citizen) {
+          showToast("Entre com seu CPF único para assinar vistoria Sistema 3*.");
+          nav.openAuthDrawer("login");
+          return;
+        }
+        const finding = cardEl.querySelector(".js-s3-finding")?.value || "regular_verified";
+        const summary = (cardEl.querySelector(".js-s3-summary")?.value || "").trim();
+        if (summary.length < 10) {
+          showToast("Descreva o relato da vistoria com pelo menos 10 caracteres (zero PII).");
+          return;
+        }
+        const file = fileInput?.files?.[0];
+        if (!computedHash && file) {
+          computedHash = await hashFileSha256(file);
+        }
+        if (!computedHash) {
+          showToast("Selecione um arquivo de evidência local para gerar o hash SHA-256.");
+          return;
+        }
+
+        const contractId = submitBtn.dataset.contractId;
+        const territoryId = submitBtn.dataset.territoryId;
+        submitBtn.disabled = true;
+        try {
+          const eligibilityPass = await getOrCreateEligibilityPass(territoryId, apiRequest);
+          const msg = buildS3StarAuditMessage(
+            territoryId,
+            contractId,
+            null,
+            finding,
+            summary,
+            computedHash
+          );
+          const signed = await signMessageHex(territoryId, msg, {
+            eligibilityPass,
+            apiRequestFn: apiRequest
+          });
+
           await apiRequest("/api/audit/field-audits", {
             method: "POST",
             body: {
-              community_org_id: orgId,
-              territory_id: btn.dataset.territoryId,
-              contract_id: btn.dataset.contractId,
+              territory_id: territoryId,
+              contract_id: contractId,
+              facility_id: null,
               finding_status: finding,
-              summary
+              summary,
+              evidence_hash: computedHash,
+              actor_pubkey_hex: signed.ephemeral_pubkey_hex,
+              actor_signature_hex: signed.signature_hex,
+              eligibility_pass: signed.eligibility_pass,
+              nonce: signed.nonce,
+              signature_hex: signed.signature_hex
             }
           });
-          showToast("Vistoria Sistema 3* registrada no ledger SHA-256!");
+          showToast("Vistoria cidadã Sistema 3* assinada e registrada no ledger SHA-256!");
           await Promise.all([
             loadSilentHighValueAuditQueue(),
             nav.loadReputationRankings(),
@@ -188,6 +293,8 @@ export async function loadSilentHighValueAuditQueue() {
           ]);
         } catch (err) {
           showToast(`Erro na vistoria 3*: ${err.message}`);
+        } finally {
+          submitBtn.disabled = false;
         }
       });
     });

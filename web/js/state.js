@@ -17,7 +17,6 @@ export const state = {
   selectedSignalId: null,
   selectedSignalDetail: null,
   lastDossier: null,
-  authToken: window.localStorage.getItem("capiba_auth_token") || null,
   citizen: null,
   deviceLocation: null,
   detectedLocationCityId: null,

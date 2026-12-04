@@ -40,6 +40,15 @@ export async function loadReputationRankings() {
         const oiBadgeHtml = oi
           ? `<span class="badge ${outcomeBadgeClass(oi)}">Resultado Oficial: ${escapeHtml(oi.verdict_label)}${oi.final_score_pct !== null && oi.final_score_pct !== undefined ? ` · ${escapeHtml(oi.final_score_pct)}%` : ""}</span>`
           : "";
+        const vitalAlertBadge = oi?.critical_vital_alert
+          ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>`
+          : "";
+        const opacityAlertBadge = oi?.opacity_alert
+          ? `<span class="badge badge-danger">Opacidade Verificada (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)</span>`
+          : "";
+        const blindSpotBadge = oi?.epistemic_blind_spot?.warning
+          ? `<span class="badge badge-gold">Ponto Cego Meng/Chao2</span>`
+          : "";
         return `
           <li class="item-row clickable ${state.selectedReputationKey === key ? "selected" : ""}" tabindex="0" data-rep-type="${escapeHtml(item.entity_type)}" data-rep-id="${escapeHtml(item.entity_id)}" ${state.selectedReputationKey === key ? 'aria-current="true"' : ""}>
             <div class="item-head">
@@ -49,6 +58,9 @@ export async function loadReputationRankings() {
             <div class="item-meta">${escapeHtml(item.subtitle)}</div>
             <div class="chip-list" style="margin-top:0.35rem;">
               ${oiBadgeHtml}
+              ${vitalAlertBadge}
+              ${opacityAlertBadge}
+              ${blindSpotBadge}
               <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
               <span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
             </div>
@@ -111,6 +123,74 @@ export async function loadReputationProfile(entityType, entityId) {
     const oi = p.official_outcome_index;
     const signals = p.recent_signals || [];
 
+    const ppmToPctText = (ppm) =>
+      ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
+
+    const structuralFramingLabel = (framing) => {
+      switch (framing) {
+        case "structural_scarcity":
+          return "Escassez estrutural dominante (v_struct ≥ v_op)";
+        case "operational_gap":
+          return "Lacuna operacional / execução LOA (v_op dominante)";
+        case "balanced":
+          return "Carga estrutural e operacional equilibradas";
+        default:
+          return "Carga estrutural em apuração";
+      }
+    };
+
+    const hasInstitutionalResponse =
+      rep.response_integrity_ppm !== null && rep.response_integrity_ppm !== undefined;
+    const integrityVerdictLabel = hasInstitutionalResponse
+      ? rep.axis_verdicts?.response_integrity || "—"
+      : "Sem resposta institucional";
+
+    const renderOfficialAxesHtml = (official) => {
+      if (!official) return "";
+      const sVitalPct =
+        official.s_vital_pct !== null && official.s_vital_pct !== undefined
+          ? official.s_vital_pct
+          : official.s_vital_ppm !== null && official.s_vital_ppm !== undefined
+            ? Number((official.s_vital_ppm / 10000).toFixed(1))
+            : null;
+      const sEpiPct =
+        official.s_epi_pct !== null && official.s_epi_pct !== undefined
+          ? official.s_epi_pct
+          : official.s_epi_ppm !== null && official.s_epi_ppm !== undefined
+            ? Number((official.s_epi_ppm / 10000).toFixed(1))
+            : null;
+      const sGovPct =
+        official.s_gov_pct !== null && official.s_gov_pct !== undefined
+          ? official.s_gov_pct
+          : official.s_gov_ppm !== null && official.s_gov_ppm !== undefined
+            ? Number((official.s_gov_ppm / 10000).toFixed(1))
+            : null;
+      return `
+        <div class="axis-list" style="margin-top:0.55rem;">
+          ${renderAxisBar("Eixo Vital (S_vital · Mortalidade & Saneamento)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
+          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB & Alfabetização)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
+          ${renderAxisBar("Eixo Governança (S_gov · LOA pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
+        </div>
+      `;
+    };
+
+    const blindSpot = oi?.epistemic_blind_spot;
+    const blindSpotHtml =
+      blindSpot && blindSpot.warning
+        ? `
+        <div class="eca-banner" style="margin-top:0.65rem;" role="note">
+          <h4 style="margin:0 0 0.25rem;">${escapeHtml(blindSpot.label || "Alerta de Ponto Cego Epistêmico (Meng / Chao2)")}</h4>
+          <p style="margin:0 0 0.35rem;">${escapeHtml(blindSpot.detail)}</p>
+          <div class="chip-list" style="margin:0;">
+            <span class="badge badge-danger">Marcadores de vulnerabilidade: ${escapeHtml(blindSpot.official_vulnerability_markers)}</span>
+            <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(blindSpot.signals_count)}</span>
+            <span class="badge badge-muted">Chao2 limite inferior: ≥ ${escapeHtml(blindSpot.chao2_total_lower_bound)} (não observados ≥ ${escapeHtml(blindSpot.unobserved_lower_bound)})</span>
+            <span class="badge badge-muted">Viés Meng: -${escapeHtml(ppmToPctText(blindSpot.meng_abs_bias_ppm))} · Nível corrigido: ${escapeHtml(ppmToPctText(blindSpot.debiased_level_ppm))}</span>
+          </div>
+        </div>
+      `
+        : "";
+
     const dualIndicesHtml = oi
       ? `
       <div class="section-block">
@@ -124,14 +204,17 @@ export async function loadReputationProfile(entityType, entityId) {
             </div>
             <div class="item-meta">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s) em campo</div>
           </div>
-          <div class="index-card ${oi.opacity_alert ? "opacity-alert" : ""}">
-            <h4 class="index-card-title">2. Resultado &amp; Transparência Oficial</h4>
+          <div class="index-card ${oi.opacity_alert || oi.critical_vital_alert ? "opacity-alert" : ""}">
+            <h4 class="index-card-title">2. Resultado &amp; Transparência Oficial (Dobra Leontief 3 Eixos)</h4>
             <div class="index-card-value">${oi.final_score_pct !== null && oi.final_score_pct !== undefined ? `${escapeHtml(oi.final_score_pct)}%` : "Não auditado"}</div>
-            <div class="item-meta">
+            <div class="chip-list" style="margin-top:0.25rem;">
               <span class="badge ${outcomeBadgeClass(oi)}">${escapeHtml(oi.verdict_label)}</span>
-              ${oi.base_outcome_pct !== null && oi.base_outcome_pct !== undefined ? ` · Base: ${escapeHtml(oi.base_outcome_pct)}%` : ""}
+              ${oi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+              ${oi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)</span>` : ""}
+              ${oi.base_outcome_pct !== null && oi.base_outcome_pct !== undefined ? `<span class="badge badge-muted">Base pré-opacidade: ${escapeHtml(oi.base_outcome_pct)}%</span>` : ""}
             </div>
-            <div class="item-meta">
+            ${renderOfficialAxesHtml(oi)}
+            <div class="item-meta" style="margin-top:0.45rem;">
               ${escapeHtml(oi.audited_metrics_count)} métrica(s) oficiais · ${escapeHtml(oi.ingested_sources)} fonte(s) ingerida(s)
               ${
                 oi.entity_omissions_verified > 0
@@ -139,11 +222,14 @@ export async function loadReputationProfile(entityType, entityId) {
                   : ` · <strong>Penalidade de opacidade: 0 p.p.</strong>`
               }
             </div>
-            <div class="item-meta">
-              Conectores pendentes/indisponíveis (${escapeHtml(oi.not_audited_sources_count)}): <strong>nunca penalizam</strong> a nota (Política Zero Dado Sintético).
+            <div class="chip-list" style="margin-top:0.35rem;">
+              <span class="badge badge-primary">Zero medido (sem penalidade): ${escapeHtml(oi.measured_zero_sources ?? 0)}</span>
+              <span class="badge badge-muted">Não aplicável: ${escapeHtml(oi.inapplicable_sources ?? 0)}</span>
+              <span class="badge badge-muted">Não auditado / pendente (sem penalidade): ${escapeHtml(oi.not_audited_sources_count ?? 0)}</span>
             </div>
           </div>
         </div>
+        ${blindSpotHtml}
       </div>
       `
       : "";
@@ -169,7 +255,7 @@ export async function loadReputationProfile(entityType, entityId) {
         <div class="axis-list">
           ${renderAxisBar(`Resolução Confirmada (${rep.axis_verdicts?.resolution_confirmed || "—"})`, rep.resolution_confirmed_pct, rep.binding_axis === "resolution_confirmed")}
           ${renderAxisBar(`Cumprimento de SLA (${rep.axis_verdicts?.sla_compliance || "—"})`, rep.sla_compliance_pct, rep.binding_axis === "sla_compliance")}
-          ${renderAxisBar(`Integridade Anti-Maquiagem (${rep.axis_verdicts?.response_integrity || "—"})`, rep.response_integrity_pct, rep.binding_axis === "response_integrity")}
+          ${renderAxisBar(`Integridade Anti-Maquiagem (${integrityVerdictLabel})`, hasInstitutionalResponse ? rep.response_integrity_pct : null, rep.binding_axis === "response_integrity", "Sem resposta institucional")}
         </div>
         <p class="item-meta" style="margin-top:0.5rem;">
           Total: <strong>${escapeHtml(rep.total_signals)}</strong> ${escapeHtml(Number(rep.total_signals) === 1 ? getSignalTerm().singular : getSignalTerm().plural)} · Elegíveis (corroborados): <strong>${escapeHtml(rep.eligible_signals)}</strong> ·
@@ -210,8 +296,13 @@ export async function loadReputationProfile(entityType, entityId) {
       }
 
       <div class="section-block">
-        <h3>Contexto de Carga Estrutural (Omissão vs Subfinanciamento)</h3>
-        <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
+        <h3>Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)</h3>
+        <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
+          <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
+          <span class="badge badge-muted">${escapeHtml(structuralFramingLabel(load.framing))}</span>
+          <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
+          <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
+        </div>
         <p class="item-meta" style="margin-top:0.35rem;">${escapeHtml(load.explanation)}</p>
       </div>
 

@@ -442,7 +442,7 @@
               <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
               </svg>
-              <span>IA · DeepSeek</span>
+              <span>IA · BYOK / DeepSeek</span>
             </button>
           </div>
           <span class="omnibox-kbd-hint">Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd></span>
@@ -484,21 +484,35 @@
 
         <div id="omnibox-ai-key-bar" class="omnibox-ai-key-bar" hidden>
           <label for="omnibox-deepseek-key" class="omnibox-ai-key-label">
-            Chave DeepSeek da sessão (opcional — não enviada se o servidor já estiver configurado):
+            <strong>BYOK (caminho principal · custo zero):</strong> informe sua chave API (<code>x-deepseek-api-key</code> ou compatível OpenAI) nesta aba — sem necessidade de conta nem custo para a infraestrutura comunitária:
           </label>
-          <div class="omnibox-ai-key-controls">
+          <div class="omnibox-ai-key-controls" style="flex-wrap:wrap;gap:0.4rem;">
             <input
               type="password"
               id="omnibox-deepseek-key"
               class="omnibox-ai-key-input"
-              placeholder="sk-… (salva apenas nesta aba)"
+              placeholder="sk-… (chave BYOK salva apenas nesta aba)"
+              autocomplete="off"
+            >
+            <input
+              type="url"
+              id="omnibox-llm-base-url"
+              class="omnibox-ai-key-input"
+              placeholder="URL base OpenAI-compatível (opcional, ex.: https://api.openai.com/v1)"
+              autocomplete="off"
+            >
+            <input
+              type="text"
+              id="omnibox-llm-model"
+              class="omnibox-ai-key-input"
+              placeholder="Modelo opcional (ex.: deepseek-chat)"
               autocomplete="off"
             >
             <button type="button" id="omnibox-save-key-btn" class="btn btn-secondary btn-sm">
               <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
               </svg>
-              <span>Usar na sessão</span>
+              <span>Usar BYOK na sessão</span>
             </button>
           </div>
         </div>

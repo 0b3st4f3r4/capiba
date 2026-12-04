@@ -247,9 +247,11 @@ export async function handleCompareMunicipalities() {
         score !== null && score !== undefined
           ? `${score}% (${oi.verdict_label})`
           : oi.verdict_label || "Não auditado";
-      return oi.opacity_alert
-        ? `${base} · -${oi.opacity_penalty_pct} p.p. opacidade`
-        : base;
+      const flags = [];
+      if (oi.critical_vital_alert) flags.push("Alerta Vital (S_vital)");
+      if (oi.opacity_alert) flags.push(`-${oi.opacity_penalty_pct} p.p. opacidade`);
+      if (oi.epistemic_blind_spot?.warning) flags.push("Ponto Cego Meng/Chao2");
+      return flags.length ? `${base} · ${flags.join(" · ")}` : base;
     };
 
     const fmtCivic = (item) => {

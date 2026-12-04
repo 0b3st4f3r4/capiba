@@ -6,6 +6,7 @@ import {
   SPHERE_LABELS,
   TIER_LABELS,
   $,
+  nav,
   showToast,
   state
 } from "./state.js";
@@ -17,8 +18,18 @@ import {
   shortHash,
   tierBadgeClass
 } from "./format.js";
-import { apiRequest, getLocalPseudonymId } from "./api.js";
+import { apiRequest } from "./api.js";
+import {
+  buildCommunityAttestationMessage,
+  buildCorroborateMessage,
+  generateNonceHex,
+  getOrCreateEligibilityPass,
+  hashFileSha256,
+  signMessageHex
+} from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
+
+const attestationProgress = new Map();
 
 export async function refreshLedgerAudit() {
   const headerDot = $("#header-ledger-dot");
@@ -62,10 +73,15 @@ export async function refreshLedgerAudit() {
 }
 
 export async function handleCreateCheckpoint() {
+  if (!state.citizen) {
+    showToast("Entre com sua conta cidadã para solicitar checkpoint Merkle.");
+    nav.openAuthDrawer("login");
+    return;
+  }
   try {
     const cp = await apiRequest("/api/ledger/checkpoints", {
       method: "POST",
-      body: { external_anchor_ref: "pwa-auditoria-recife" }
+      body: { external_anchor_ref: "pwa-auditoria-capiba" }
     });
     showToast(`Checkpoint Merkle #${cp.id} gerado (${cp.entry_count} eventos).`);
     await refreshLedgerAudit();
@@ -150,23 +166,17 @@ export async function loadSignalDetail(signalId) {
     const detail = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}`);
     state.selectedSignalDetail = detail;
 
-    const orgOptions =
-      state.verifiedOrgs.length > 0
-        ? state.verifiedOrgs
-            .map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)}</option>`)
-            .join("")
-        : `<option value="">Nenhuma organização verificada cadastrada</option>`;
-
-    const dispatchableTargets = (detail.targets || []).filter((t) => t.can_receive_direct_dispatch);
-    const authOptions =
-      dispatchableTargets.length > 0
-        ? dispatchableTargets
-            .map(
-              (t) =>
-                `<option value="${escapeHtml(t.authority_unit_id)}">${escapeHtml(t.authority_name)} (Estágio ${escapeHtml(t.activation_stage)})</option>`
-            )
-            .join("")
-        : `<option value="${escapeHtml(detail.primary_authority_unit_id)}">${escapeHtml(detail.primary_authority_name || detail.primary_authority_unit_id)}</option>`;
+    const progress = attestationProgress.get(signalId) || {};
+    const contestQuorum = Number(
+      detail.contest_quorum_count ?? progress.contest_quorum_count ?? 0
+    );
+    const confirmQuorum = Number(
+      detail.confirm_quorum_count ?? progress.confirm_quorum_count ?? 0
+    );
+    const quorumRequired = Number(detail.quorum_required ?? progress.quorum_required ?? 3);
+    const canAttest = detail.trust_tier === "response_under_review";
+    const contestedAuthorityLabel =
+      detail.primary_authority_name || detail.primary_authority_unit_id || "Autoridade primária";
 
     const eventsHtml =
       detail.events && detail.events.length > 0
@@ -223,29 +233,23 @@ export async function loadSignalDetail(signalId) {
       </div>
 
       <div class="section-block">
-        <h3>Ações de Curadoria e Governança</h3>
+        <h3>Ações de Curadoria e Governança (Assinatura Ed25519 Efêmera)</h3>
 
         <div class="action-panel">
-          <h4>1. Corroborar ${escapeHtml(t.Singular)} (Cidadão ou Organização Popular Verificada)</h4>
-          <div class="form-grid two-col">
-            <div class="field">
-              <label for="corr-type">Tipo de corroboração</label>
-              <select id="corr-type">
-                <option value="citizen">Morador / Cidadão (pseudônimo)</option>
-                <option value="community_org">Organização Popular Verificada</option>
-              </select>
-            </div>
-            <div class="field" id="corr-org-wrap" hidden>
-              <label for="corr-org">Organização verificada</label>
-              <select id="corr-org">${orgOptions}</select>
-            </div>
-          </div>
-          <div class="field" style="margin-top:0.5rem;">
+          <h4>1. Corroborar ${escapeHtml(t.Singular)} (Cidadão Autenticado · Passe Efêmero)</h4>
+          <p class="item-meta" style="margin:0 0 0.5rem;">
+            ${
+              state.citizen
+                ? `Sessão cidadã ativa (${escapeHtml(state.citizen.display_name)}). A corroboração usa chave efêmera diária não-vinculável.`
+                : `Entre com seu <strong>CPF único</strong> para corroborar com assinatura Ed25519 efêmera.`
+            }
+          </p>
+          <div class="field">
             <label for="corr-note">Nota de campo (opcional)</label>
             <input type="text" id="corr-note" placeholder="Ex.: Confirmado em visita comunitária.">
           </div>
           <div class="btn-row">
-            <button type="button" id="btn-corroborate" class="btn btn-primary btn-sm">Registrar Corroboração</button>
+            <button type="button" id="btn-corroborate" class="btn btn-primary btn-sm">Registrar Corroboração Assinada</button>
             <button type="button" id="btn-generate-dossier" class="btn btn-secondary btn-sm">Gerar Dossiê Verificável</button>
             <button type="button" id="btn-dispatch-pack" class="btn btn-accent btn-sm">Gerar Ofício PQC &amp; Protocolar no Fala.BR</button>
           </div>
@@ -254,58 +258,56 @@ export async function loadSignalDetail(signalId) {
         </div>
 
         <div class="action-panel">
-          <h4>2. Registrar Resposta Oficial da Autoridade (→ response_under_review)</h4>
-          <div class="form-grid">
-            <div class="field">
-              <label for="resp-authority">Autoridade respondente</label>
-              <select id="resp-authority">${authOptions}</select>
-            </div>
-            <div class="field">
-              <label for="resp-summary">Resumo da resposta oficial</label>
-              <input type="text" id="resp-summary" placeholder="Ex.: Secretaria informou abertura de chamamento para nova turma.">
-            </div>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btn-record-response" class="btn btn-secondary btn-sm">Registrar Resposta Oficial</button>
-          </div>
+          <h4>2. Resposta Oficial da Autoridade</h4>
+          <p class="item-meta" style="margin:0;">
+            Respostas institucionais (transição para <strong>Resposta em Revisão</strong>) exigem <strong>protocolo oficial verificado</strong> (<code>.gov.br</code>, <code>.mp.br</code>, <code>.tc.br</code>) ou <strong>assinatura criptográfica Ed25519</strong> da autoridade/operador credenciado. Visitantes não podem registrar respostas em nome de órgãos públicos.
+          </p>
         </div>
 
-        <div class="action-panel">
-          <h4>3. Contestar Resposta (Anti-Maquiagem → escalona estágio +1)</h4>
-          <div class="form-grid two-col">
-            <div class="field">
-              <label for="contest-org">Organização verificada</label>
-              <select id="contest-org">${orgOptions}</select>
-            </div>
-            <div class="field">
-              <label for="contest-authority">Autoridade contestada</label>
-              <select id="contest-authority">${authOptions}</select>
-            </div>
+        <div class="action-panel" id="citizen-witness-panel">
+          <div class="item-head">
+            <h4 style="margin:0;">3. Testemunho Cidadão Assinado (Quórum Anti-Maquiagem)</h4>
+            <span class="badge badge-primary">delta_status_zero = true</span>
+          </div>
+          <p class="item-meta" style="margin:0.35rem 0 0.5rem;">
+            Sem depender de OSCs sintéticas: quando <strong>${escapeHtml(quorumRequired)} testemunhas independentes</strong> assinarem com chaves territoriais distintas (auto-relato excluído), o sinal transiciona no ledger com <code>delta_status_zero = true</code>.
+          </p>
+          <div class="chip-list" style="margin-top:0;margin-bottom:0.55rem;">
+            <span class="badge ${contestQuorum >= quorumRequired ? "badge-danger" : "badge-gold"}" id="witness-contest-quorum-badge">
+              Contestação: ${escapeHtml(contestQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
+            </span>
+            <span class="badge ${confirmQuorum >= quorumRequired ? "badge-success" : "badge-muted"}" id="witness-confirm-quorum-badge">
+              Confirmação: ${escapeHtml(confirmQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
+            </span>
+          </div>
+          <p class="item-meta" style="margin:0 0 0.5rem;">
+            Órgão alvo de eventual contestação: <strong>${escapeHtml(contestedAuthorityLabel)}</strong>
+          </p>
+          ${
+            !canAttest
+              ? `<p class="item-meta" style="margin:0 0 0.5rem;color:var(--ink-muted);">
+                  Disponível quando o chamado estiver em <strong>Resposta em Revisão</strong> (<code>response_under_review</code>). Camada atual: <strong>${escapeHtml(TIER_LABELS[detail.trust_tier] || detail.trust_tier)}</strong>.
+                </p>`
+              : ""
+          }
+          <div class="field">
+            <label for="witness-summary">Relato de testemunho em campo (mín. 10 caracteres, zero PII) *</label>
+            <input type="text" id="witness-summary" placeholder="Ex.: Problema persiste em campo após prazo informado ou serviço foi normalizado.">
           </div>
           <div class="field" style="margin-top:0.5rem;">
-            <label for="contest-summary">Evidência de campo da contestação</label>
-            <input type="text" id="contest-summary" placeholder="Ex.: Problema persiste em campo após prazo informado.">
+            <label for="witness-evidence-file">Evidência local (opcional — apenas SHA-256 calculado no dispositivo, arquivo nunca enviado)</label>
+            <input type="file" id="witness-evidence-file">
+            <span id="witness-evidence-hash" class="field-hint mono">Nenhum arquivo selecionado (zero upload / zero PII).</span>
           </div>
           <div class="btn-row">
-            <button type="button" id="btn-contest-response" class="btn btn-accent btn-sm">Contestar e Escalonar</button>
+            <button type="button" id="btn-contest-response" class="btn btn-accent btn-sm" ${canAttest ? "" : "disabled"}>
+              Contestar Resposta (escalona +1)
+            </button>
+            <button type="button" id="btn-confirm-resolution" class="btn btn-primary btn-sm" ${canAttest ? "" : "disabled"}>
+              Confirmar Resolução em Campo
+            </button>
           </div>
-        </div>
-
-        <div class="action-panel">
-          <h4>4. Confirmar Resolução em Campo (→ resolved_confirmed)</h4>
-          <div class="form-grid two-col">
-            <div class="field">
-              <label for="resolve-org">Organização verificada</label>
-              <select id="resolve-org">${orgOptions}</select>
-            </div>
-            <div class="field">
-              <label for="resolve-summary">Relato de confirmação em campo</label>
-              <input type="text" id="resolve-summary" placeholder="Ex.: Serviço normalizado e verificado pela comunidade.">
-            </div>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btn-confirm-resolution" class="btn btn-primary btn-sm">Confirmar Resolução em Campo</button>
-          </div>
+          <div id="witness-attestation-feedback" hidden style="margin-top:0.6rem;"></div>
         </div>
       </div>
 
@@ -320,44 +322,79 @@ export async function loadSignalDetail(signalId) {
       </div>
     `;
 
-    const corrType = $("#corr-type");
-    corrType?.addEventListener("change", () => {
-      $("#corr-org-wrap").hidden = corrType.value !== "community_org";
+    let witnessEvidenceHash = null;
+    $("#witness-evidence-file")?.addEventListener("change", async (ev) => {
+      const file = ev.target.files?.[0];
+      const hashEl = $("#witness-evidence-hash");
+      if (!file) {
+        witnessEvidenceHash = null;
+        if (hashEl) hashEl.textContent = "Nenhum arquivo selecionado (zero upload / zero PII).";
+        return;
+      }
+      try {
+        witnessEvidenceHash = await hashFileSha256(file);
+        if (hashEl) {
+          hashEl.textContent = `SHA-256 local (${file.name}): ${witnessEvidenceHash}`;
+        }
+      } catch (err) {
+        witnessEvidenceHash = null;
+        if (hashEl) hashEl.textContent = `Erro ao calcular SHA-256: ${err.message}`;
+      }
     });
 
-    $("#btn-corroborate")?.addEventListener("click", () => handleCorroborate(signalId));
+    $("#btn-corroborate")?.addEventListener("click", () =>
+      handleCorroborate(signalId, detail.territory_id)
+    );
     $("#btn-generate-dossier")?.addEventListener("click", () => handleGenerateDossier(signalId));
     $("#btn-dispatch-pack")?.addEventListener("click", () => handleGenerateDispatchPack(signalId));
-    $("#btn-record-response")?.addEventListener("click", () => handleRecordResponse(signalId));
-    $("#btn-contest-response")?.addEventListener("click", () => handleContestResponse(signalId));
-    $("#btn-confirm-resolution")?.addEventListener("click", () => handleConfirmResolution(signalId));
+    $("#btn-contest-response")?.addEventListener("click", () =>
+      handleCitizenWitnessAttestation(signalId, "contest", detail, () => witnessEvidenceHash)
+    );
+    $("#btn-confirm-resolution")?.addEventListener("click", () =>
+      handleCitizenWitnessAttestation(
+        signalId,
+        "confirm_resolution",
+        detail,
+        () => witnessEvidenceHash
+      )
+    );
   } catch (err) {
     card.innerHTML = `<div class="error-box"><h3>Erro ao carregar ${escapeHtml(t.singular)}</h3><p>${escapeHtml(err.message)}</p></div>`;
   }
 }
 
-export async function handleCorroborate(signalId) {
-  const type = $("#corr-type").value;
-  const note = $("#corr-note").value.trim() || null;
-  const body =
-    type === "community_org"
-      ? {
-          corroborator_type: "community_org",
-          community_org_id: $("#corr-org").value,
-          note
-        }
-      : {
-          corroborator_type: "citizen",
-          corroborator_id: `${getLocalPseudonymId()}-${Math.random().toString(36).slice(2, 6)}`,
-          note
-        };
+export async function handleCorroborate(signalId, territoryId = "") {
+  if (!state.citizen) {
+    showToast("Entre com seu CPF único para corroborar com assinatura efêmera.");
+    nav.openAuthDrawer("login");
+    return;
+  }
+  const targetTerritoryId =
+    territoryId || state.selectedSignalDetail?.territory_id || state.activeMunicipality?.id || "";
+  const note = $("#corr-note")?.value.trim() || null;
 
   try {
+    const eligibilityPass = await getOrCreateEligibilityPass(targetTerritoryId, apiRequest);
+    const nonce = generateNonceHex();
+    const msg = buildCorroborateMessage(signalId, nonce);
+    const signed = await signMessageHex(targetTerritoryId, msg, {
+      nonce,
+      eligibilityPass,
+      apiRequestFn: apiRequest
+    });
+
     const res = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/corroborate`, {
       method: "POST",
-      body
+      body: {
+        corroborator_type: "citizen",
+        note,
+        eligibility_pass: signed.eligibility_pass,
+        ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+        nonce: signed.nonce,
+        signature_hex: signed.signature_hex
+      }
     });
-    showToast(`Corroboração registrada! Camada: ${TIER_LABELS[res.trust_tier] || res.trust_tier}`);
+    showToast(`Corroboração assinada registrada! Camada: ${TIER_LABELS[res.trust_tier] || res.trust_tier}`);
     await Promise.all([loadSignalDetail(signalId), loadSignalsList(), refreshLedgerAudit()]);
   } catch (err) {
     showToast(`Erro ao corroborar: ${err.message}`);
@@ -542,73 +579,105 @@ export async function handleGenerateDispatchPack(signalId) {
   }
 }
 
-export async function handleRecordResponse(signalId) {
-  const authority_unit_id = $("#resp-authority").value;
-  const summary = $("#resp-summary").value.trim();
-  if (!summary) {
-    showToast("Informe o resumo da resposta oficial.");
+export async function handleCitizenWitnessAttestation(
+  signalId,
+  actionKind,
+  detail,
+  getEvidenceHashFn
+) {
+  if (!state.citizen) {
+    showToast("Entre com seu CPF único para assinar testemunho cidadão.");
+    nav.openAuthDrawer("login");
     return;
   }
+
+  const summary = ($("#witness-summary")?.value || "").trim();
+  const feedback = $("#witness-attestation-feedback");
+  if (summary.length < 10) {
+    showToast("Descreva o relato em campo com pelo menos 10 caracteres (zero PII).");
+    return;
+  }
+
+  const evidenceFile = $("#witness-evidence-file")?.files?.[0];
+  let evidenceHash = typeof getEvidenceHashFn === "function" ? getEvidenceHashFn() : null;
+  if (!evidenceHash && evidenceFile) {
+    evidenceHash = await hashFileSha256(evidenceFile);
+  }
+
+  const territoryId = detail?.territory_id || state.activeMunicipality?.id || "";
+  const contestedAuthorityId =
+    actionKind === "contest" ? detail?.primary_authority_unit_id || null : null;
+  const endpoint =
+    actionKind === "contest"
+      ? `/api/signals/${encodeURIComponent(signalId)}/contest`
+      : `/api/signals/${encodeURIComponent(signalId)}/confirm-resolution`;
+
   try {
-    await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/respond`, {
+    const eligibilityPass = await getOrCreateEligibilityPass(territoryId, apiRequest);
+    const message = buildCommunityAttestationMessage(
+      signalId,
+      actionKind,
+      contestedAuthorityId,
+      summary,
+      evidenceHash
+    );
+    const signed = await signMessageHex(territoryId, message, {
+      eligibilityPass,
+      apiRequestFn: apiRequest
+    });
+
+    const res = await apiRequest(endpoint, {
       method: "POST",
       body: {
-        authority_unit_id,
+        action_kind: actionKind,
+        contested_authority_id: contestedAuthorityId,
         summary,
-        verified_by_authority: true
+        evidence_hash: evidenceHash,
+        actor_pubkey_hex: signed.ephemeral_pubkey_hex,
+        actor_signature_hex: signed.signature_hex,
+        eligibility_pass: signed.eligibility_pass,
+        nonce: signed.nonce,
+        signature_hex: signed.signature_hex
       }
     });
-    showToast("Resposta oficial registrada (estado: Resposta em Revisão).");
-    await Promise.all([loadSignalDetail(signalId), loadSignalsList(), refreshLedgerAudit()]);
-  } catch (err) {
-    showToast(`Erro ao registrar resposta: ${err.message}`);
-  }
-}
 
-export async function handleContestResponse(signalId) {
-  const community_org_id = $("#contest-org").value;
-  const contested_authority_id = $("#contest-authority").value;
-  const summary = $("#contest-summary").value.trim();
-  if (!community_org_id || !summary) {
-    showToast("Selecione a organização verificada e descreva a evidência de campo.");
-    return;
-  }
-  try {
-    await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/contest`, {
-      method: "POST",
-      body: {
-        community_org_id,
-        contested_authority_id,
-        summary
-      }
+    const quorumCount = Number(res.quorum_count ?? 1);
+    const quorumRequired = Number(res.quorum_required ?? 3);
+    const prev = attestationProgress.get(signalId) || {};
+    attestationProgress.set(signalId, {
+      ...prev,
+      quorum_required: quorumRequired,
+      ...(actionKind === "contest"
+        ? { contest_quorum_count: quorumCount }
+        : { confirm_quorum_count: quorumCount })
     });
+
     const t = getSignalTerm();
-    showToast(`Resposta contestada! ${t.Singular} ${t.escalonado} para o próximo estágio.`);
-    await Promise.all([loadSignalDetail(signalId), loadSignalsList(), refreshLedgerAudit()]);
-  } catch (err) {
-    showToast(`Erro ao contestar: ${err.message}`);
-  }
-}
+    const statusText = res.transitioned
+      ? `Quórum atingido (${quorumCount}/${quorumRequired} testemunhas independentes, delta_status_zero = true)! ${t.Singular} atualizado para ${TIER_LABELS[res.new_trust_tier] || res.new_trust_tier}.`
+      : `Testemunho assinado registrado (${quorumCount}/${quorumRequired} testemunhas independentes). Aguardando quórum para transição.`;
 
-export async function handleConfirmResolution(signalId) {
-  const community_org_id = $("#resolve-org").value;
-  const summary = $("#resolve-summary").value.trim();
-  if (!community_org_id || !summary) {
-    showToast("Selecione a organização verificada e descreva a confirmação em campo.");
-    return;
-  }
-  try {
-    await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/confirm-resolution`, {
-      method: "POST",
-      body: {
-        community_org_id,
-        summary
-      }
-    });
-    showToast("Resolução confirmada em campo no ledger!");
+    showToast(statusText);
     await Promise.all([loadSignalDetail(signalId), loadSignalsList(), refreshLedgerAudit()]);
+
+    const postFeedback = $("#witness-attestation-feedback");
+    if (postFeedback) {
+      postFeedback.hidden = false;
+      postFeedback.className = res.equivocation_detected ? "error-box" : "receipt-box";
+      postFeedback.innerHTML = `
+        <p style="margin:0;">
+          <strong>${escapeHtml(statusText)}</strong>
+          ${res.equivocation_detected ? `<br><strong>Aviso:</strong> equivocação detectada e registrada no ledger (EquivocationCertificate).` : ""}
+        </p>
+      `;
+    }
   } catch (err) {
-    showToast(`Erro ao confirmar resolução: ${err.message}`);
+    if (feedback) {
+      feedback.hidden = false;
+      feedback.className = "error-box";
+      feedback.innerHTML = `<p style="margin:0;">Erro ao assinar testemunho: ${escapeHtml(err.message)}</p>`;
+    }
+    showToast(`Erro no testemunho cidadão: ${err.message}`);
   }
 }
 
@@ -664,6 +733,14 @@ export async function handleSubmitOfficialChannel(ev) {
   const feedback = $("#official-channel-feedback");
   if (!feedback) return;
   feedback.hidden = true;
+
+  if (!state.citizen) {
+    feedback.hidden = false;
+    feedback.className = "error-box";
+    feedback.innerHTML = `<h3>Sessão cidadã obrigatória</h3><p>Entre com seu CPF único (ou credencial de operador) para auditar e registrar canais oficiais.</p>`;
+    nav.openAuthDrawer("login");
+    return;
+  }
 
   const community_org_id = $("#ch-org")?.value;
   const authority_id = $("#ch-authority")?.value;

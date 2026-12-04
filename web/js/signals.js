@@ -16,6 +16,13 @@ import {
 } from "./state.js";
 import { escapeHtml, renderTargetsByStage, tierBadgeClass } from "./format.js";
 import { apiRequest } from "./api.js";
+import {
+  buildCorroborateMessage,
+  buildSignalMessage,
+  generateNonceHex,
+  getOrCreateEligibilityPass,
+  signMessageHex
+} from "./device-crypto.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 
 export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
@@ -172,11 +179,38 @@ export async function handleSubmitSignal(event) {
     return;
   }
 
+  if (!state.citizen) {
+    errorBox.hidden = false;
+    errorBox.innerHTML = `
+      <h3>Login com CPF único obrigatório</h3>
+      <p>Entre com seu CPF único para emitir o passe territorial efêmero e assinar ${escapeHtml(t.um)} ${escapeHtml(t.singular)}.</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-auth-from-err">Entrar ou criar conta com CPF</button>
+      </div>
+    `;
+    $("#btn-open-auth-from-err")?.addEventListener("click", () => nav.openAuthDrawer("login"));
+    submitBtn.disabled = false;
+    return;
+  }
+
   try {
+    const eligibilityPass = await getOrCreateEligibilityPass(baseBody.territory_id, apiRequest);
+    const nonce = generateNonceHex();
+    const canonicalMsg = buildSignalMessage(baseBody.territory_id, nonce, baseBody.summary);
+    const signed = await signMessageHex(baseBody.territory_id, canonicalMsg, {
+      nonce,
+      eligibilityPass,
+      apiRequestFn: apiRequest
+    });
+
     const receipt = await apiRequest("/api/signals", {
       method: "POST",
       body: {
         ...baseBody,
+        eligibility_pass: signed.eligibility_pass,
+        ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+        nonce: signed.nonce,
+        signature_hex: signed.signature_hex,
         ...(state.deviceLocation
           ? {
               device_lat: state.deviceLocation.lat,
@@ -336,7 +370,7 @@ export async function loadSimilarSignals() {
             </div>
             <div class="item-meta">${escapeHtml(s.summary)}</div>
             <div class="btn-row" style="margin-top:0.45rem;">
-              <button type="button" class="btn btn-primary btn-sm js-me-too" data-signal-id="${escapeHtml(s.id)}">
+              <button type="button" class="btn btn-primary btn-sm js-me-too" data-signal-id="${escapeHtml(s.id)}" data-territory-id="${escapeHtml(s.territory_id)}">
                 Eu também passo por isso! (+1)
               </button>
               <button type="button" class="btn btn-secondary btn-sm js-inspect-similar" data-signal-id="${escapeHtml(s.id)}">
@@ -351,7 +385,7 @@ export async function loadSimilarSignals() {
     `;
 
     box.querySelectorAll(".js-me-too").forEach((btn) => {
-      btn.addEventListener("click", () => handleMeToo(btn.dataset.signalId));
+      btn.addEventListener("click", () => handleMeToo(btn.dataset.signalId, btn.dataset.territoryId));
     });
     box.querySelectorAll(".js-inspect-similar").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -365,22 +399,39 @@ export async function loadSimilarSignals() {
   }
 }
 
-export async function handleMeToo(signalId) {
-  if (!state.authToken) {
+export async function handleMeToo(signalId, territoryId = "") {
+  if (!state.citizen) {
     showToast("Entre com seu CPF único para clicar em 'Eu também passo por isso!'.");
     nav.openAuthDrawer("login");
     return;
   }
+  const targetTerritoryId =
+    territoryId || $("#signal-territory")?.value || state.activeMunicipality?.id || "";
   try {
+    const eligibilityPass = await getOrCreateEligibilityPass(targetTerritoryId, apiRequest);
+    const nonce = generateNonceHex();
+    const canonicalMsg = buildCorroborateMessage(signalId, nonce);
+    const signed = await signMessageHex(targetTerritoryId, canonicalMsg, {
+      nonce,
+      eligibilityPass,
+      apiRequestFn: apiRequest
+    });
+
     const res = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/me-too`, {
       method: "POST",
-      body: state.deviceLocation
-        ? {
-            device_lat: state.deviceLocation.lat,
-            device_lon: state.deviceLocation.lon,
-            device_accuracy_m: state.deviceLocation.accuracy_m
-          }
-        : {}
+      body: {
+        eligibility_pass: signed.eligibility_pass,
+        ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+        nonce: signed.nonce,
+        signature_hex: signed.signature_hex,
+        ...(state.deviceLocation
+          ? {
+              device_lat: state.deviceLocation.lat,
+              device_lon: state.deviceLocation.lon,
+              device_accuracy_m: state.deviceLocation.accuracy_m
+            }
+          : {})
+      }
     });
     showToast(
       `Adesão registrada! Novo score algedônico: ${res.algedonic_score} (${TIER_LABELS[res.trust_tier] || res.trust_tier}).`
@@ -444,9 +495,31 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
   const btn = $("#btn-sync-offline-queue");
   if (btn) btn.disabled = true;
   try {
-    const res = await syncPendingSignals((payload) =>
-      apiRequest("/api/signals", { method: "POST", body: payload })
-    );
+    const res = await syncPendingSignals(async (payload) => {
+      if (!state.citizen) {
+        const err = new Error("Entre com seu CPF único para sincronizar os sinais pendentes.");
+        err.status = 401;
+        throw err;
+      }
+      const eligibilityPass = await getOrCreateEligibilityPass(payload.territory_id, apiRequest);
+      const nonce = generateNonceHex();
+      const canonicalMsg = buildSignalMessage(payload.territory_id, nonce, payload.summary);
+      const signed = await signMessageHex(payload.territory_id, canonicalMsg, {
+        nonce,
+        eligibilityPass,
+        apiRequestFn: apiRequest
+      });
+      return apiRequest("/api/signals", {
+        method: "POST",
+        body: {
+          ...payload,
+          eligibility_pass: signed.eligibility_pass,
+          ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+          nonce: signed.nonce,
+          signature_hex: signed.signature_hex
+        }
+      });
+    });
     await refreshOfflineQueueBar();
     const t = getSignalTerm();
     if (res.synced > 0) {
