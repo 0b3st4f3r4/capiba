@@ -193,6 +193,7 @@ export async function loadSilentHighValueAuditQueue() {
                   Assinar e Enviar Vistoria 3*
                 </button>
               </div>
+              <div class="receipt-box js-s3-feedback" hidden style="margin-top:0.55rem;"></div>
             </div>
           </details>
         </li>
@@ -269,7 +270,7 @@ export async function loadSilentHighValueAuditQueue() {
             apiRequestFn: apiRequest
           });
 
-          await apiRequest("/api/audit/field-audits", {
+          const res = await apiRequest("/api/audit/field-audits", {
             method: "POST",
             body: {
               territory_id: territoryId,
@@ -281,17 +282,36 @@ export async function loadSilentHighValueAuditQueue() {
               actor_pubkey_hex: signed.ephemeral_pubkey_hex,
               actor_signature_hex: signed.signature_hex,
               eligibility_pass: signed.eligibility_pass,
-              nonce: signed.nonce,
-              signature_hex: signed.signature_hex
+              nonce: signed.nonce
             }
           });
-          showToast("Vistoria cidadã Sistema 3* assinada e registrada no ledger SHA-256!");
-          await Promise.all([
-            loadSilentHighValueAuditQueue(),
-            nav.loadReputationRankings(),
-            nav.refreshLedgerAudit()
-          ]);
+          const quorumCount = Number(res?.quorum_count ?? 1);
+          const quorumRequired = Number(res?.quorum_required ?? 3);
+          const feedbackEl = cardEl.querySelector(".js-s3-feedback");
+          if (res?.sealed === false) {
+            const statusMsg = `Testemunho S3* registrado (${quorumCount}/${quorumRequired} testemunhas independentes)`;
+            showToast(statusMsg);
+            if (feedbackEl) {
+              feedbackEl.hidden = false;
+              feedbackEl.className = "receipt-box js-s3-feedback";
+              feedbackEl.textContent = statusMsg;
+            }
+          } else {
+            const statusMsg = `Vistoria Sistema 3* selada por quórum (${quorumCount}/${quorumRequired}) no ledger SHA-256!`;
+            showToast(statusMsg);
+            await Promise.all([
+              loadSilentHighValueAuditQueue(),
+              nav.loadReputationRankings(),
+              nav.refreshLedgerAudit()
+            ]);
+          }
         } catch (err) {
+          const feedbackEl = cardEl.querySelector(".js-s3-feedback");
+          if (feedbackEl) {
+            feedbackEl.hidden = false;
+            feedbackEl.className = "error-box js-s3-feedback";
+            feedbackEl.textContent = `Erro na vistoria 3*: ${err.message}`;
+          }
           showToast(`Erro na vistoria 3*: ${err.message}`);
         } finally {
           submitBtn.disabled = false;

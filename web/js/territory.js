@@ -1069,6 +1069,7 @@ export async function searchNationalCities() {
                 data-activate-ibge="${escapeHtml(c.ibge_code)}"
                 data-activate-name="${escapeHtml(c.name)}"
                 data-activate-uf="${escapeHtml(c.uf)}"
+                data-active-id="${escapeHtml(c.active_territory_id || "")}"
               >
                 ${isActive ? "Abrir cidade" : "Ativar cidade"}
               </button>
@@ -1080,6 +1081,33 @@ export async function searchNationalCities() {
 
     listEl.querySelectorAll("button[data-activate-ibge]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const activeId = btn.dataset.activeId || "";
+        if (activeId) {
+          btn.disabled = true;
+          btn.textContent = "Abrindo…";
+          try {
+            window.sessionStorage.setItem("capiba_manual_city", "1");
+            if (!state.municipalities.some((m) => m.id === activeId)) {
+              state.municipalities = await apiRequest("/api/municipalities");
+              renderActiveCitiesChips();
+            }
+            await selectActiveMunicipality(activeId);
+            if ($("#city-drawer")) $("#city-drawer").hidden = true;
+            showToast(`${btn.dataset.activateName}/${btn.dataset.activateUf} aberto no Capiba.`);
+          } catch (err) {
+            showToast(`Erro ao abrir cidade: ${err.message}`);
+            btn.disabled = false;
+            btn.textContent = "Abrir cidade";
+          }
+          return;
+        }
+
+        if (!state.citizen) {
+          showToast("Entre com seu CPF único para ativar um novo município.");
+          nav.openAuthDrawer("login");
+          return;
+        }
+
         btn.disabled = true;
         btn.textContent = "Ativando…";
         try {
@@ -1119,7 +1147,7 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
   if (!previewUf) {
     applyUfTheme(mun.uf);
   }
-  document.title = `Capiba · ${mun.name}/${mun.uf} — Inteligência Territorial & Algedonia`;
+  document.title = `Capiba · ${mun.name}/${mun.uf} — Comuns de Contrapoder Cívico`;
   window.localStorage.setItem("capiba_active_municipality", mun.id);
 
   const titleEl = $("#brand-city-title");
@@ -1573,6 +1601,15 @@ export function bindTerritoryEvents() {
     const name = opt.dataset.name || "";
     const uf = opt.dataset.uf || "";
     let targetTerritoryId = opt.dataset.activeId || "";
+
+    if (!targetTerritoryId && !state.citizen) {
+      if ($("#onboarding-modal")) $("#onboarding-modal").hidden = true;
+      showToast(
+        "Entre com seu CPF único para ativar um novo município (ou escolha uma cidade já ativa para navegar sem login)."
+      );
+      nav.openAuthDrawer("login");
+      return;
+    }
 
     if (confirmBtn) {
       confirmBtn.disabled = true;

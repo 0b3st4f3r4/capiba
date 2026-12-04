@@ -636,8 +636,7 @@ export async function handleCitizenWitnessAttestation(
         actor_pubkey_hex: signed.ephemeral_pubkey_hex,
         actor_signature_hex: signed.signature_hex,
         eligibility_pass: signed.eligibility_pass,
-        nonce: signed.nonce,
-        signature_hex: signed.signature_hex
+        nonce: signed.nonce
       }
     });
 
