@@ -1,0 +1,348 @@
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use capiba_api::{AppState, create_router};
+use capiba_core::sha256::sha256_hex;
+use capiba_store::algedonia_repo::{SubmitSignalInput, corroborate_signal, submit_signal};
+use capiba_store::vault_repo::temporal_vault_sealing_message;
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("req")
+    } else {
+        builder.body(Body::empty()).expect("req")
+    };
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let st = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (st, val)
+}
+
+fn seed_territory_and_mandates(db_path: &Path) -> (String, String) {
+    let mut conn = capiba_store::db::open_connection(db_path).expect("open db");
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+            ('br-uf-pe', 'br', 'state', 'Pernambuco', '26', '2026-12-04T00:00:00Z'),
+            ('br-uf-ba', 'br', 'state', 'Bahia', '29', '2026-12-04T00:00:00Z'),
+            ('br-pe-recife', 'br-uf-pe', 'municipality', 'Recife', '2611606', '2026-12-04T00:00:00Z'),
+            ('br-pe-recife-ibura', 'br-pe-recife', 'neighborhood', 'Ibura', NULL, '2026-12-04T00:00:00Z'),
+            ('br-ba-salvador', 'br-uf-ba', 'municipality', 'Salvador', '2927408', '2026-12-04T00:00:00Z');
+
+         INSERT OR IGNORE INTO authority_units (
+            id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch,
+            sla_days, policy_domain_code, official_channels_json, active, created_at
+         ) VALUES (
+            'sec-educ-recife', 'Secretaria de Educação do Recife', 'executive',
+            'secretariat_or_ministry', 'municipal', 1, 15, 'educacao',
+            '{\"ouvidoria\": \"https://ouvidoria.recife.pe.gov.br/\"}', 1, '2026-12-04T00:00:00Z'
+         ), (
+            'camara-recife', 'Câmara Municipal do Recife', 'legislative',
+            'legislative_house', 'municipal', 1, 30, NULL,
+            '{\"portal\": \"https://www.recife.pe.leg.br/\"}', 1, '2026-12-04T00:00:00Z'
+         ), (
+            'sec-educ-salvador', 'Secretaria de Educação de Salvador', 'executive',
+            'secretariat_or_ministry', 'municipal', 1, 15, 'educacao',
+            '{\"ouvidoria\": \"https://ouvidoria.salvador.ba.gov.br/\"}', 1, '2026-12-04T00:00:00Z'
+         );
+
+         INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+            ('sec-educ-recife', 'br-pe-recife', 'primary'),
+            ('camara-recife', 'br-pe-recife', 'primary'),
+            ('sec-educ-salvador', 'br-ba-salvador', 'primary');
+
+         INSERT OR IGNORE INTO community_orgs (
+            id, name, territory_id, org_type, verification_status, contact_public_json, created_at
+         ) VALUES (
+            'org-ibura-rede', 'Coletivo Ibura em Rede', 'br-pe-recife-ibura',
+            'forum_comunitario', 'verified', '{}', '2026-12-04T00:00:00Z'
+         );
+
+         INSERT OR IGNORE INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+         ) VALUES
+            ('br-pe-recife', 'habitantes_por_ct', 2400000000, 'hab/CT', 2024, 'CONANDA/SIPIA', '2026-12-04T00:00:00Z'),
+            ('br-pe-recife', 'taxa_mortalidade_infantil', 300000, 'obitos/1000', 2025, 'SIM/DataSUS', '2026-12-04T00:00:00Z'),
+            ('br-pe-recife', 'populacao_total', 14889200000, 'hab', 2022, 'IBGE', '2026-12-04T00:00:00Z');
+
+         INSERT OR IGNORE INTO budget_execution_loa (
+            territory_id, authority_unit_id, policy_domain_code, fiscal_year, loa_function_code,
+            authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, updated_at
+         ) VALUES (
+            'br-pe-recife', 'sec-educ-recife', 'educacao', 2025, '12',
+            100000000, 90000000, 85000000, 80000000, 'SICONFI', '2026-12-04T00:00:00Z'
+         );
+
+         INSERT OR IGNORE INTO mandates (
+            id, authority_unit_id, legislative_house_id, holder_name, role_title, party_acronym,
+            term_start, status, election_year, term_status, created_at
+         ) VALUES
+            ('mand-1', 'camara-recife', 'camara-recife', 'Ana Silva', 'Vereadora', 'PSOL', '2025-01-01', 'active', 2024, 'in_office', '2026-12-04T00:00:00Z'),
+            ('mand-2', 'camara-recife', 'camara-recife', 'Bruno Costa', 'Vereador', 'PT', '2025-01-01', 'active', 2024, 'in_office', '2026-12-04T00:00:00Z'),
+            ('mand-3', 'camara-recife', 'camara-recife', 'Carla Lima', 'Vereadora', 'PDT', '2025-01-01', 'active', 2024, 'in_office', '2026-12-04T00:00:00Z'),
+            ('mand-4', 'camara-recife', 'camara-recife', 'Daniel Souza', 'Vereador', 'PSB', '2025-01-01', 'active', 2024, 'in_office', '2026-12-04T00:00:00Z');
+
+         INSERT OR IGNORE INTO mandate_territory_votes (
+            mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+         ) VALUES
+            ('mand-1', 'br-pe-recife', 2024, 15420, 32100, 'TSE Dados Abertos'),
+            ('mand-2', 'br-pe-recife', 2024, 12800, 26600, 'TSE Dados Abertos'),
+            ('mand-3', 'br-pe-recife', 2024, 9300, 19300, 'TSE Dados Abertos'),
+            ('mand-4', 'br-pe-recife', 2024, 4100, 8500, 'TSE Dados Abertos');",
+    )
+    .expect("seed sql");
+
+    let sig_rec = submit_signal(
+        &mut conn,
+        &SubmitSignalInput {
+            territory_id: String::from("br-pe-recife-ibura"),
+            summary: String::from("Falta de merenda e água potável na escola municipal do Ibura."),
+            severity: 5,
+            reporter_pseudonym_hash: String::from("vault-pack-reporter-1"),
+            policy_domain_code: Some(String::from("educacao")),
+            demand_nature: String::from("service_or_infrastructure_gap"),
+            federative_sphere: Some(String::from("municipal")),
+            facility_id: None,
+            external_protocol_channel: None,
+            external_protocol_code: None,
+            location_verification_status: String::from("not_provided"),
+        },
+        None,
+    )
+    .expect("submit rec signal");
+    corroborate_signal(
+        &mut conn,
+        &sig_rec.signal_id,
+        "community_org",
+        "org-corr-1",
+        Some("org-ibura-rede"),
+        None,
+        None,
+    )
+    .expect("corroborate rec signal");
+
+    let sig_ssa = submit_signal(
+        &mut conn,
+        &SubmitSignalInput {
+            territory_id: String::from("br-ba-salvador"),
+            summary: String::from("Demanda educacional em Salvador sem dados TSE ingeridos."),
+            severity: 3,
+            reporter_pseudonym_hash: String::from("vault-pack-reporter-2"),
+            policy_domain_code: Some(String::from("educacao")),
+            demand_nature: String::from("service_or_infrastructure_gap"),
+            federative_sphere: Some(String::from("municipal")),
+            facility_id: None,
+            external_protocol_channel: None,
+            external_protocol_code: None,
+            location_verification_status: String::from("not_provided"),
+        },
+        None,
+    )
+    .expect("submit ssa signal");
+
+    (sig_rec.signal_id, sig_ssa.signal_id)
+}
+
+#[tokio::test]
+async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_vault_packs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("vault_packs.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("vault-packs-salt"),
+        "vault-packs-seed",
+    )
+    .expect("state");
+    let (sig_rec_id, sig_ssa_id) = seed_territory_and_mandates(&db_path);
+    let app = create_router(state);
+
+    // 1. POST /api/vault/seal (ZERO login, strict Ed25519, ZERO PII, CustodyLedger mirror)
+    let author_sk = SigningKey::from_bytes(&[33_u8; 32]);
+    let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+    let evidence_sha = sha256_hex(b"evidencia-foto-sanitizada-sem-pii-ibura");
+    let category = "retaliation_threat_evidence";
+    let nonce = "vault-nonce-001";
+    let sealing_msg = temporal_vault_sealing_message(
+        &evidence_sha,
+        Some("br-pe-recife-ibura"),
+        category,
+        nonce,
+    );
+    let sig_hex = hex::encode(author_sk.sign(sealing_msg.as_bytes()).to_bytes());
+
+    // Bad signature rejected (401)
+    let (st, bad_vault) = send(
+        &app,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": evidence_sha,
+            "territory_id": "br-pe-recife-ibura",
+            "category": category,
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": hex::encode([0_u8; 64]),
+            "nonce": "vault-nonce-bad"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "bad sig should 401: {bad_vault}");
+
+    // Valid anonymous seal (NO Authorization header!) -> 201 Created
+    let valid_payload = json!({
+        "evidence_sha256": evidence_sha,
+        "territory_id": "br-pe-recife-ibura",
+        "category": category,
+        "sealing_pubkey_hex": author_pk_hex,
+        "sealing_signature_hex": sig_hex,
+        "nonce": nonce
+    });
+    let (st, seal_res) = send(&app, Method::POST, "/api/vault/seal", None, Some(valid_payload.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "vault seal failed: {seal_res}");
+    let seal_id = seal_res["seal_id"].as_str().expect("seal_id").to_owned();
+    assert_eq!(seal_res["evidence_sha256"], evidence_sha);
+    assert!(seal_res["ledger_seq"].as_i64().unwrap() >= 1);
+    assert!(seal_res["pqc_signature"]["ml_dsa_65_signature_hex"].is_string());
+
+    // Confirm zero PII in receipt JSON
+    let receipt_str = seal_res["receipt_json"].as_str().unwrap();
+    assert!(!receipt_str.contains("cpf"));
+    assert!(!receipt_str.contains("account_id"));
+
+    // Confirm CustodyLedger mirrored receipt digest
+    let (st, fed_status) = send(&app, Method::GET, "/api/federation/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        fed_status["custody"]["head_seq"].as_u64().unwrap() >= 1,
+        "CustodyLedger must mirror vault seal"
+    );
+
+    // Nonce replay blocked (401)
+    let (st, replay_res) = send(&app, Method::POST, "/api/vault/seal", None, Some(valid_payload)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "nonce replay must fail: {replay_res}");
+
+    // GET /api/vault/verify/{seal_id}
+    let (st, ver_res) = send(&app, Method::GET, &format!("/api/vault/verify/{seal_id}"), None, None).await;
+    assert_eq!(st, StatusCode::OK, "vault verify failed: {ver_res}");
+    assert_eq!(ver_res["valid"], true);
+    assert_eq!(ver_res["receipt_hash_valid"], true);
+    assert_eq!(ver_res["pqc_signature_valid"], true);
+    assert_eq!(ver_res["ledger_present"], true);
+    assert_eq!(ver_res["fields_consistent"], true);
+
+    // 2. GET /api/signals/{id}/dispatch-pack (with Top-3 legislators + v_struct vs v_op + legal_packs)
+    let (st, pack) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{sig_rec_id}/dispatch-pack"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dispatch-pack failed: {pack}");
+    // Existing keys preserved
+    assert_eq!(pack["signal_id"], sig_rec_id);
+    assert_eq!(pack["falabr_url"], "https://falabr.cgu.gov.br/");
+    assert!(pack["oficio_markdown"].as_str().is_some());
+    assert!(pack["payload_sha256"].as_str().is_some());
+    assert!(pack["signature_hex"].as_str().is_some());
+    // New keys
+    assert_eq!(pack["structural_load"]["framing"], "structural_scarcity");
+    assert!(pack["structural_load"]["v_struct_ppm"].as_i64().unwrap() > 0);
+    assert!(pack["structural_load"]["v_op_ppm"].is_i64());
+    let top = pack["top_legislators"].as_array().expect("top_legislators array");
+    assert_eq!(top.len(), 3, "should return Top-3 legislators");
+    assert_eq!(top[0]["holder_name"], "Ana Silva");
+    assert_eq!(top[1]["holder_name"], "Bruno Costa");
+    assert_eq!(top[2]["holder_name"], "Carla Lima");
+
+    let lp = &pack["legal_packs"];
+    let falabr_md = lp["falabr_lai_markdown"].as_str().expect("falabr_lai_markdown");
+    let mp_md = lp["mp_tce_defensoria_markdown"]
+        .as_str()
+        .expect("mp_tce_defensoria_markdown");
+    let acao_md = lp["acao_popular_minuta_markdown"]
+        .as_str()
+        .expect("acao_popular_minuta_markdown");
+    let leg_md = lp["top_legislators_notice_markdown"]
+        .as_str()
+        .expect("top_legislators_notice_markdown");
+    for md in [falabr_md, mp_md, acao_md, leg_md] {
+        assert!(md.contains("v_struct"));
+        assert!(md.contains("v_op"));
+        assert!(md.contains("ed25519+ml-dsa-65"));
+        assert!(md.contains("entry_hash"));
+    }
+    assert!(leg_md.contains("Ana Silva"));
+    assert!(leg_md.contains("15420 votos"));
+
+    // Territory with NO TSE votes -> honest pending TSE note
+    let (st, pack_ssa) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{sig_ssa_id}/dispatch-pack"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ssa dispatch-pack failed: {pack_ssa}");
+    assert_eq!(pack_ssa["top_legislators"].as_array().unwrap().len(), 0);
+    assert!(
+        pack_ssa["legal_packs"]["top_legislators_notice_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Dados TSE Pendentes")
+    );
+
+    // 3. GET /api/reputation/{entity_type}/{entity_id} -> disclosure_level1 attached
+    let (st, rep_rec) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/territory/br-pe-recife",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reputation failed: {rep_rec}");
+    let d1 = &rep_rec["disclosure_level1"];
+    assert_eq!(d1["regime"], "algedonic_halt");
+    assert!(d1["regime_label"].as_str().is_some());
+    assert_eq!(d1["binding_axis"], "vital");
+    assert_eq!(d1["vital_alert"], true);
+    assert!(d1["opacity_alert"].is_boolean());
+    assert!(d1["codd_coverage_label"].as_str().is_some());
+    assert_eq!(d1["structural_framing"], "structural_scarcity");
+    assert!(d1["blind_spot_warning"].is_boolean());
+    assert_eq!(d1["bits_per_cue"], 8);
+    assert_eq!(d1["within_10bps_ceiling"], true);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

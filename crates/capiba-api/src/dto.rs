@@ -435,3 +435,35 @@ pub struct OfficialChannelReq {
     #[serde(default = "default_empty")]
     pub justification: String,
 }
+
+#[derive(Deserialize, Default)]
+pub struct FrostCeremonyApiReq {
+    pub territory_scope: Option<String>,
+    pub checkpoint_id: Option<String>,
+    pub external_anchor_ref: Option<String>,
+    pub threshold: Option<u16>,
+    pub total_signers: Option<u16>,
+    pub assembly_id_hex: Option<String>,
+    pub ucan_cid_hex: Option<String>,
+    pub attempt: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ForkManifestReq {
+    pub fork_id: Option<String>,
+    pub target_id_hex: Option<String>,
+    pub reason: Option<String>,
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub apply_refusal: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SealVaultReq {
+    pub evidence_sha256: String,
+    pub territory_id: Option<String>,
+    pub category: String,
+    pub sealing_pubkey_hex: String,
+    pub sealing_signature_hex: String,
+    pub nonce: String,
+}

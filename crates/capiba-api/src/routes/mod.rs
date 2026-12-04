@@ -4,9 +4,11 @@
 
 pub mod auth;
 pub mod capital;
+pub mod federation;
 pub mod health;
 pub mod ledger;
 pub mod reputation;
 pub mod search;
 pub mod signals;
 pub mod territories;
+pub mod vault;

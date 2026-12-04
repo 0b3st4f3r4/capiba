@@ -142,10 +142,10 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         assert_eq!(oi_zero.measured_zero_sources, 1);
         assert_eq!(oi_zero.inapplicable_sources, 1);
 
-        // Now inject critical infant mortality (30.0 / 1000 -> 250_000 ppm < 500_000) AND verified opacity
+        // Now inject critical infant mortality (30.0 / 1000 -> 300_000 x10000 -> 250_000 ppm < 500_000) AND verified opacity
         conn.execute(
-            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value, unit, reference_year, source_name, updated_at)
-             VALUES ('br-pe-recife', 'taxa_mortalidade_infantil', 30.0, 'obitos/1000', 2026, 'SIM/DataSUS', '2026-12-04T00:00:00Z')",
+            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES ('br-pe-recife', 'taxa_mortalidade_infantil', 300000, 'obitos/1000', 2026, 'SIM/DataSUS', '2026-12-04T00:00:00Z')",
             [],
         )
         .expect("insert crit mort");
@@ -272,9 +272,9 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         conn.execute_batch(
-            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value, unit, reference_year, source_name, updated_at) VALUES
-                ('br-ba-salvador', 'populacao_total', 2418005.0, 'hab', 2022, 'IBGE', '2026-12-04T00:00:00Z'),
-                ('br-ba-salvador', 'taxa_mortalidade_infantil', 28.0, 'obitos/1000', 2024, 'SIM', '2026-12-04T00:00:00Z');",
+            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-ba-salvador', 'populacao_total', 24180050000, 'hab', 2022, 'IBGE', '2026-12-04T00:00:00Z'),
+                ('br-ba-salvador', 'taxa_mortalidade_infantil', 280000, 'obitos/1000', 2024, 'SIM', '2026-12-04T00:00:00Z');",
         )
         .expect("seed ssa indicators");
     }

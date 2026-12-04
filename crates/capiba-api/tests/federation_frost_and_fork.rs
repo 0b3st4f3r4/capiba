@@ -1,0 +1,307 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use capiba_api::{AppState, create_router};
+use capiba_core::ledger::GENESIS_HASH;
+use capiba_core::sha256::hmac_sha256;
+use capiba_federation::{
+    CustodyLedger, FederatedCheckpointEnvelope, ForkManifest, GuardianNodeInfo, PeerAnnouncement,
+    verify_federated_checkpoint,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("req")
+    } else {
+        builder.body(Body::empty()).expect("req")
+    };
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let st = resp.status();
+    let hdrs = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (st, hdrs, val)
+}
+
+fn sign_op_headers(op_sk: &SigningKey, msg: &str) -> (String, String) {
+    let pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let sig_hex = hex::encode(op_sk.sign(msg.as_bytes()).to_bytes());
+    (pk_hex, sig_hex)
+}
+
+#[tokio::test]
+async fn federation_status_hyparview_2pc_frost_3of5_custody_and_peaceful_fork_manifest() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_fed_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("fed.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let signing_seed = "fed-test-signing-seed-v1";
+
+    let op_sk = SigningKey::from_bytes(&[42_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+
+    let mut state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("fed-test-salt"),
+        signing_seed,
+    )
+    .expect("state");
+    state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let custody_path = state.custody_path.clone();
+    assert_eq!(custody_path, db_path.with_file_name("capiba_custody.redb"));
+
+    let app = create_router(state);
+
+    // 1. GET /api/federation/status + WASM CSP ('wasm-unsafe-eval')
+    let (st, hdrs, status) = send(&app, Method::GET, "/api/federation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK, "status failed: {status}");
+    let csp = hdrs
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("CSP header present");
+    assert!(
+        csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+        "expected 'wasm-unsafe-eval' in CSP, got: {csp}"
+    );
+    assert_eq!(status["hyparview"]["active_count"], 0);
+    assert_eq!(status["hyparview"]["passive_count"], 0);
+    assert_eq!(status["custody"]["head_seq"], 0);
+    assert_eq!(status["custody"]["tip_hash"], hex::encode([0_u8; 32]));
+    assert_eq!(status["solar_watchdog"]["mode"], "nominal");
+    assert_eq!(status["frost"]["threshold"], 3);
+    assert_eq!(status["frost"]["total_signers"], 5);
+    assert_eq!(status["fork_lineage"]["peaceful_fork_supported"], true);
+    assert_eq!(status["fork_lineage"]["delta_status_zero"], true);
+
+    // 2. Peer announce: unauthenticated rejected (401), tampered PeerAnnouncement rejected (401), valid 2PC accepted (201)
+    let peer_sk = SigningKey::from_bytes(&[99_u8; 32]);
+    let peer_id = [0x11_u8; 32];
+    let peer_id_hex = hex::encode(peer_id);
+    let announcement = PeerAnnouncement::sign(
+        peer_id,
+        "https://guardian-pe.capiba.org.br:8443",
+        1,
+        Some(GuardianNodeInfo {
+            node_id: String::from("guardian-pe-01"),
+            frost_identifier: 1,
+            endpoint_url: String::from("https://guardian-pe.capiba.org.br:8443"),
+            ed25519_public_key_hex: hex::encode(peer_sk.verifying_key().to_bytes()),
+            ml_dsa_65_public_key_hex: None,
+            region_uf: Some(String::from("PE")),
+            active: true,
+        }),
+        &peer_sk,
+    );
+    let ann_json = serde_json::to_value(&announcement).expect("ann json");
+
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/federation/peers/announce",
+        &[],
+        Some(ann_json.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let mut tampered = announcement.clone();
+    tampered.signature_hex = hex::encode([0xff_u8; 64]);
+    let n_bad = "ann-bad-1";
+    let msg_bad = format!("capiba:federation:announce:v1|{peer_id_hex}|1|{n_bad}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_bad);
+    let (st, _, err_bad) = send(
+        &app,
+        Method::POST,
+        "/api/federation/peers/announce",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_bad),
+        ],
+        Some(serde_json::to_value(&tampered).expect("tampered json")),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "tampered PeerAnnouncement must fail verify_strict: {err_bad}"
+    );
+
+    let n_ok = "ann-ok-1";
+    let msg_ok = format!("capiba:federation:announce:v1|{peer_id_hex}|1|{n_ok}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_ok);
+    let (st, _, ann_ok) = send(
+        &app,
+        Method::POST,
+        "/api/federation/peers/announce",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_ok),
+        ],
+        Some(ann_json),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "peer announce failed: {ann_ok}");
+    assert_eq!(ann_ok["committed"], true);
+    assert_eq!(ann_ok["active_count"], 1);
+    assert_eq!(ann_ok["pending_stubs_count"], 0);
+    assert_eq!(ann_ok["active_locks_count"], 0);
+
+    // 3. FROST 3-of-5 ceremony + CustodyLedger 2PC + ledger_checkpoints + replay rejection
+    let assembly_hex = hex::encode([0xaa_u8; 32]);
+    let ucan_hex = hex::encode([0xbb_u8; 32]);
+    let frost_body = json!({
+        "territory_scope": "BR-PE",
+        "checkpoint_id": "cp-frost-test-1",
+        "external_anchor_ref": "ipfs://bafy-capiba-test",
+        "threshold": 3,
+        "total_signers": 5,
+        "assembly_id_hex": assembly_hex,
+        "ucan_cid_hex": ucan_hex,
+        "attempt": 1
+    });
+
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/ceremony",
+        &[],
+        Some(frost_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let n_frost1 = "frost-op-1";
+    let msg_frost1 =
+        format!("capiba:federation:frost:v1|BR-PE|ipfs://bafy-capiba-test|{n_frost1}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_frost1);
+    let (st, _, frost_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/ceremony",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_frost1),
+        ],
+        Some(frost_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "FROST ceremony failed: {frost_res}");
+    assert_eq!(frost_res["envelope_verified"], true);
+    assert_eq!(frost_res["ledger_verification"]["valid"], true);
+    assert!(frost_res["custody"]["head_seq"].as_u64().unwrap() >= 2);
+
+    let envelope: FederatedCheckpointEnvelope =
+        serde_json::from_value(frost_res["envelope"].clone()).expect("envelope dto");
+    verify_federated_checkpoint(&envelope).expect("standalone checkpoint verification");
+    assert_eq!(envelope.threshold, 3);
+    assert_eq!(envelope.total_signers, 5);
+    assert!(envelope.ml_dsa_65_public_key_hex.is_some());
+    assert_eq!(
+        frost_res["checkpoint"]["merkle_root"].as_str().unwrap(),
+        envelope.merkle_root_hex
+    );
+
+    // Replay with same (assembly_id_hex, ucan_cid_hex, attempt=1) MUST be rejected
+    let n_frost2 = "frost-op-2";
+    let msg_frost2 =
+        format!("capiba:federation:frost:v1|BR-PE|ipfs://bafy-capiba-test|{n_frost2}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_frost2);
+    let (st, _, replay_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/ceremony",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_frost2),
+        ],
+        Some(frost_body),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "FROST ceremony replay must be rejected: {replay_res}"
+    );
+
+    // 4. Peaceful ForkManifest export
+    let (st, _, fork_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/fork-manifest",
+        &[],
+        Some(json!({
+            "fork_id": "capiba-recife-community-fork",
+            "reason": "Auditoria popular independente sem aprisionamento (Cláusula Pétrea 4)",
+            "apply_refusal": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fork manifest failed: {fork_res}");
+    assert_eq!(fork_res["verified"], true);
+    assert_eq!(fork_res["genesis_hash"], GENESIS_HASH);
+    assert_eq!(
+        fork_res["checkpoint_merkle_root"],
+        envelope.merkle_root_hex
+    );
+    assert!(fork_res["custody_head"]["head_seq"].as_u64().unwrap() >= 2);
+    assert!(
+        fork_res["public_keys"]["ml_dsa_65_public_key_hex"]
+            .as_str()
+            .is_some()
+    );
+
+    let manifest: ForkManifest =
+        serde_json::from_value(fork_res["manifest"].clone()).expect("fork manifest dto");
+    let target_id = manifest.verify().expect("fork manifest signature valid");
+    assert!(manifest.delta_status_zero);
+    assert!(manifest.ml_dsa_65_signature_hex.is_some());
+
+    // 5. Drop router/AppState so redb file lock is released, then reopen CustodyLedger to prove durable persistence
+    drop(app);
+    let custody_mac_key = hmac_sha256(signing_seed.as_bytes(), b"capiba:custody-hmac:v1");
+    let reopened = CustodyLedger::open_with_key(&custody_path, custody_mac_key)
+        .expect("reopen CustodyLedger");
+    let heads = reopened.heads().expect("custody heads");
+    assert!(heads.control_active_seq >= 2);
+    assert_eq!(heads.control_total_sealed, heads.control_active_seq);
+    let tip = reopened
+        .read_control(heads.control_active_seq)
+        .expect("read control tip");
+    assert_eq!(hex::encode(tip.seal_hash), fork_res["custody_head"]["tip_hash"]);
+    assert!(
+        reopened
+            .is_r2_refused(&target_id)
+            .expect("r2 refusal persisted")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

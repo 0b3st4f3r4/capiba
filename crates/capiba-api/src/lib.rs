@@ -19,7 +19,9 @@ use tower_http::services::ServeDir;
 pub use crate::error::{ApiError, ApiResult};
 pub use crate::state::AppState;
 
-use crate::routes::{auth, capital, health, ledger, reputation, search, signals, territories};
+use crate::routes::{
+    auth, capital, federation, health, ledger, reputation, search, signals, territories, vault,
+};
 use crate::security::{
     RateLimiter, SecurityConfig, build_cors_layer, rate_limit_middleware,
     security_headers_middleware,
@@ -191,6 +193,23 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             post(ledger::ledger_checkpoint_handler),
         )
         .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
+        // Federação HyParView 2PC, FROST t-of-n, Custódia Bitemporal & Fork Pacífico
+        .route("/api/federation/status", get(federation::federation_status_handler))
+        .route(
+            "/api/federation/peers/announce",
+            post(federation::announce_peer_handler),
+        )
+        .route(
+            "/api/federation/frost/ceremony",
+            post(federation::frost_ceremony_handler),
+        )
+        .route(
+            "/api/federation/fork-manifest",
+            post(federation::fork_manifest_handler),
+        )
+        // Cofre Temporal Anti-Retaliação (Zero PII, Zero Login)
+        .route("/api/vault/seal", post(vault::seal_vault_handler))
+        .route("/api/vault/verify/{seal_id}", get(vault::verify_vault_handler))
         .with_state(state)
         .layer(build_cors_layer(&security_cfg));
 

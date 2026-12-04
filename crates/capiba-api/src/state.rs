@@ -3,11 +3,17 @@
 //! Estado compartilhado da aplicação (`AppState`), executor bloqueante de SQLite (`run_db`)
 //! e utilitários de autenticação por token Bearer.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::http::HeaderMap;
+use capiba_core::sha256::hmac_sha256;
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
+use capiba_federation::{
+    CustodyHeads, CustodyLedger, FederationError, GuardianNodeInfo, HyParViewOverlay,
+    LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig, SolarWatchdogEngine,
+};
 use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy, get_citizen_by_token};
 use capiba_store::db::{
     Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
@@ -97,16 +103,99 @@ pub fn default_identity_db_path(db_path: &Path) -> PathBuf {
     }
 }
 
+pub fn default_custody_path(db_path: &Path) -> PathBuf {
+    if db_path.to_str() == Some(":memory:") {
+        std::env::temp_dir().join(format!("capiba_custody_{}.redb", std::process::id()))
+    } else {
+        db_path.with_file_name("capiba_custody.redb")
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FederationPeerRecord {
+    pub peer_id_hex: String,
+    pub endpoint_url: String,
+    pub epoch: u64,
+    pub ed25519_public_key_hex: String,
+    pub guardian_info: Option<GuardianNodeInfo>,
+    pub view: String,
+}
+
+pub struct FederationRuntime {
+    pub overlay: HyParViewOverlay,
+    pub nonce_store: SingleUseNonceStore,
+    pub solar_watchdog: SolarWatchdogEngine,
+    pub custody_ledger: CustodyLedger,
+    pub metrics: LockFreeMetrics,
+    pub frost_threshold: u16,
+    pub frost_total_signers: u16,
+    pub peers: BTreeMap<String, FederationPeerRecord>,
+    pub next_proposal_id: u64,
+    pub ceremony_attempts: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    pub ed_seed: [u8; 32],
+    pub pqc_seed: [u8; 32],
+}
+
+impl FederationRuntime {
+    pub fn open(custody_path: &Path, signing_seed: &str) -> StoreResult<Self> {
+        if let Some(parent) = custody_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreError::BadRequest(format!("Falha ao criar diretório de custódia: {e}"))
+            })?;
+        }
+        let custody_mac_key = hmac_sha256(signing_seed.as_bytes(), b"capiba:custody-hmac:v1");
+        let ed_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
+        let pqc_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
+
+        let custody_ledger = CustodyLedger::open_with_key(custody_path, custody_mac_key)
+            .map_err(|e| StoreError::Crypto(format!("Falha ao abrir CustodyLedger: {e}")))?;
+        let overlay = HyParViewOverlay::new(16, 64)
+            .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar HyParView: {e}")))?;
+        let solar_watchdog = SolarWatchdogEngine::new(SolarWatchdogConfig::default_calibrated())
+            .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar SolarWatchdog: {e}")))?;
+
+        Ok(Self {
+            overlay,
+            nonce_store: SingleUseNonceStore::new(),
+            solar_watchdog,
+            custody_ledger,
+            metrics: LockFreeMetrics::new(),
+            frost_threshold: 3,
+            frost_total_signers: 5,
+            peers: BTreeMap::new(),
+            next_proposal_id: 1,
+            ceremony_attempts: BTreeMap::new(),
+            ed_seed,
+            pqc_seed,
+        })
+    }
+
+    pub fn custody_tip(&self) -> Result<(CustodyHeads, String), FederationError> {
+        let heads = self.custody_ledger.heads()?;
+        let tip_hash = if heads.control_active_seq == 0 {
+            hex::encode([0_u8; 32])
+        } else {
+            let rec = self.custody_ledger.read_control(heads.control_active_seq)?;
+            hex::encode(rec.seal_hash)
+        };
+        Ok((heads, tip_hash))
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db_path: PathBuf,
     pub identity_db_path: PathBuf,
+    pub custody_path: PathBuf,
     pub static_data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub salt: String,
     pub identity_pepper: String,
     pub operator_public_keys_hex: Vec<String>,
     pub keypair: Arc<HybridKeypair>,
+    pub federation: Arc<Mutex<FederationRuntime>>,
     pub security: SecurityConfig,
     pub scheduler: SchedulerConfig,
     pub search: SearchConfig,
@@ -131,6 +220,10 @@ impl AppState {
             .get("CAPIBA_IDENTITY_DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| default_identity_db_path(&db_path));
+        let custody_path = env
+            .get("CAPIBA_CUSTODY_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_custody_path(&db_path));
         let static_data_dir = env
             .get("CAPIBA_STATIC_DATA_DIR")
             .map(PathBuf::from)
@@ -158,9 +251,10 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let mut state = Self::new_with_identity(
+        let mut state = Self::new_with_paths(
             db_path,
             identity_db_path,
+            custody_path,
             static_data_dir,
             web_dir,
             salt,
@@ -204,6 +298,30 @@ impl AppState {
         identity_pepper: String,
         signing_seed: &str,
     ) -> StoreResult<Self> {
+        let custody_path = default_custody_path(&db_path);
+        Self::new_with_paths(
+            db_path,
+            identity_db_path,
+            custody_path,
+            static_data_dir,
+            web_dir,
+            salt,
+            identity_pepper,
+            signing_seed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_paths(
+        db_path: PathBuf,
+        identity_db_path: PathBuf,
+        custody_path: PathBuf,
+        static_data_dir: PathBuf,
+        web_dir: PathBuf,
+        salt: String,
+        identity_pepper: String,
+        signing_seed: &str,
+    ) -> StoreResult<Self> {
         let conn = open_connection(&db_path)?;
         init_schema(&conn)?;
         ensure_national_foundation(&conn)?;
@@ -213,15 +331,21 @@ impl AppState {
         init_identity_schema(&id_conn)?;
 
         let keypair = Arc::new(HybridKeypair::from_seed_material(signing_seed)?);
+        let federation = Arc::new(Mutex::new(FederationRuntime::open(
+            &custody_path,
+            signing_seed,
+        )?));
         Ok(Self {
             db_path,
             identity_db_path,
+            custody_path,
             static_data_dir,
             web_dir,
             salt,
             identity_pepper,
             operator_public_keys_hex: Vec::new(),
             keypair,
+            federation,
             security: SecurityConfig::default(),
             scheduler: SchedulerConfig::default(),
             search: SearchConfig::default(),

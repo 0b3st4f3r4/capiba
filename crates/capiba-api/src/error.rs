@@ -6,6 +6,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use capiba_federation::{CustodyError, FederationError};
 use capiba_store::error::StoreError;
 use serde_json::json;
 
@@ -16,6 +17,35 @@ pub type ApiResult<T> = Result<T, ApiError>;
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         Self(e)
+    }
+}
+
+pub fn federation_err_to_store(e: FederationError) -> StoreError {
+    match e {
+        FederationError::MalformedSignature | FederationError::PqcVerification(_) => {
+            StoreError::Auth {
+                status: 401,
+                message: e.to_string(),
+            }
+        }
+        FederationError::NonceReplayRejected(_)
+        | FederationError::HyParViewConflict(_)
+        | FederationError::Custody(CustodyError::ReplayRejected(_)) => {
+            StoreError::Conflict(e.to_string())
+        }
+        FederationError::InvalidEncoding(_)
+        | FederationError::ProtocolInvariant(_)
+        | FederationError::LeaseViolation(_)
+        | FederationError::InvalidConfiguration(_)
+        | FederationError::InvalidCueEncoding(_)
+        | FederationError::Serialization(_) => StoreError::BadRequest(e.to_string()),
+        other => StoreError::Crypto(other.to_string()),
+    }
+}
+
+impl From<FederationError> for ApiError {
+    fn from(e: FederationError) -> Self {
+        Self(federation_err_to_store(e))
     }
 }
 

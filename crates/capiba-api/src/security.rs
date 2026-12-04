@@ -33,7 +33,7 @@ use crate::state::{
     require_citizen_sync,
 };
 
-pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 pub const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), payment=(), geolocation=(self)";
 pub const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 

@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::cpf::pseudonymize_actor;
+use capiba_core::ledger::GENESIS_HASH;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::algedonia_repo::{
     CommunityAttestationInput, SignalDetailOut, SignalReceiptOut, SignalSummaryOut,
@@ -24,11 +25,16 @@ use capiba_store::auth_repo::{
 use capiba_store::error::StoreError;
 use capiba_store::geo_repo::{parse_device_coords, verify_device_in_territory};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::pqc::{consume_capability, verify_ed25519_strict_hex};
-use capiba_store::reputation_repo::{SimilarSignalOut, find_similar_open_signals};
+use capiba_store::pqc::{
+    HybridPublicKeyInfo, HybridSignatureEnvelope, consume_capability, verify_ed25519_strict_hex,
+};
+use capiba_store::reputation_repo::{
+    SimilarSignalOut, StructuralLoadOut, evaluate_structural_load, find_similar_open_signals,
+};
 use capiba_store::routing_repo::{
     add_co_responsible_authority, infer_dimensions_from_facility, resolve_matrix_targets,
 };
+use capiba_store::territory_repo::{TopMandateOut, list_top_territory_mandates};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -481,8 +487,211 @@ pub async fn issue_dossier_handler(
     Ok(Json(dossier))
 }
 
+fn format_ppm_pct(ppm: Option<i64>) -> String {
+    match ppm {
+        Some(v) => format!("{}.{}% ({v} ppm)", v / 10_000, (v.abs() % 10_000) / 1_000),
+        None => String::from("N/D"),
+    }
+}
+
+fn format_anti_scapegoat_framing(load: &StructuralLoadOut) -> String {
+    let v_struct_str = format_ppm_pct(load.v_struct_ppm);
+    let v_op_str = format_ppm_pct(load.v_op_ppm);
+    let diagnosis = match load.framing.as_str() {
+        "structural_scarcity" => {
+            "Escassez estrutural / subfinanciamento (`v_struct >= v_op`): a falha decorre de subdimensionamento orçamentário/rede (LOA, equipes e equipamentos), vedada a responsabilização simplista de servidores da ponta (cláusula anti-bode-expiatório)."
+        }
+        "operational_gap" => {
+            "Déficit operacional/gerencial (`v_op > v_struct`): há dotação e capacidade estrutural mapeadas, porém baixa execução ou omissão administrativa na ponta gestora."
+        }
+        "balanced" => {
+            "Carga equilibrada (`v_struct` e `v_op` abaixo do limiar crítico): a recorrência demanda apuração objetiva de SLA e resposta institucional."
+        }
+        _ => {
+            "Carga estrutural em apuração (`framing = unknown`): dados completos de rede/LOA ainda em consolidação sem imputação arbitrária."
+        }
+    };
+    format!(
+        "- **Enquadramento Anti-Bode-Expiatório**: `{}` — {}  \n\
+         - **Indicadores**: `v_struct` = {} | `v_op` = {} | Nível: {} (`{}`)  \n\
+         - **Síntese Técnica**: {}",
+        load.framing, diagnosis, v_struct_str, v_op_str, load.label, load.level, load.explanation
+    )
+}
+
+fn format_top_legislators_section(top: &[TopMandateOut]) -> String {
+    if top.is_empty() {
+        return String::from(
+            "- **Dados TSE Pendentes**: Votações nominais do TSE ainda não foram ingeridas para este território (`top_legislators = []`; sem atribuição sintética — execute `sync-tse-dump` ou consulte o Portal de Dados Abertos do TSE).",
+        );
+    }
+    top.iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let party = m.party_acronym.as_deref().unwrap_or("S/PARTIDO");
+            let share = format_ppm_pct(Some(m.vote_share_ppm));
+            format!(
+                "{}. **{}** ({}) — {} | Território: {} | Eleição {} | {} votos nominais ({}) | Fonte: {}",
+                idx + 1,
+                m.holder_name,
+                party,
+                m.role_title,
+                m.territory_name,
+                m.election_year,
+                m.nominal_votes,
+                share,
+                m.source_name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_legal_packs(
+    detail: &SignalDetailOut,
+    load: &StructuralLoadOut,
+    top_legislators: &[TopMandateOut],
+    target_names: &[String],
+    judicial_names: &[String],
+    ledger_seq: i64,
+    ledger_hash: &str,
+    digest_hex: &str,
+    pk_info: &HybridPublicKeyInfo,
+    sig_env: &HybridSignatureEnvelope,
+) -> Value {
+    let territory_label = detail
+        .signal
+        .territory_name
+        .as_deref()
+        .unwrap_or(&detail.signal.territory_id);
+    let framing_block = format_anti_scapegoat_framing(load);
+    let legislators_block = format_top_legislators_section(top_legislators);
+    let targets_block = if target_names.is_empty() {
+        String::from("- (Nenhum destinatário administrativo direto listado)")
+    } else {
+        target_names
+            .iter()
+            .map(|n| format!("- {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let judicial_block = if judicial_names.is_empty() {
+        String::from("- (Sem foro judicial de referência listado)")
+    } else {
+        judicial_names
+            .iter()
+            .map(|n| format!("- {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let attestation_block = format!(
+        "## Lastro Criptográfico e Corroboração Comunitária (Zero PII)\n\
+         - **Protocolo / Sinal**: `{}` (`{}`)  \n\
+         - **Corroborações**: {} total ({} cidadãos independentes, {} organizações comunitárias)  \n\
+         - **Audit Ledger SHA-256**: seq `{}` | `entry_hash` = `{}`  \n\
+         - **Resumo SHA-256 do Ofício**: `{}`  \n\
+         - **Assinatura PQC Híbrida (`{}`)**: `fingerprint` = `{}`  \n\
+         - **Envelope Combinado**: `{}`",
+        detail.signal.protocol_code,
+        detail.signal.id,
+        detail.corroborations.total,
+        detail.corroborations.citizens,
+        detail.corroborations.community_orgs,
+        ledger_seq,
+        ledger_hash,
+        digest_hex,
+        pk_info.signature_scheme,
+        pk_info.key_fingerprint_sha256,
+        sig_env.combined_signature_hex,
+    );
+
+    let falabr_lai_markdown = format!(
+        "# PEDIDO DE ACESSO À INFORMAÇÃO (LAI) & MANIFESTAÇÃO FALA.BR / CGU\n\n\
+         **Canal Oficial**: https://falabr.cgu.gov.br/  \n\
+         **Base Legal**: Art. 5º, XXXIII e Art. 37 da CF/88; Lei nº 12.527/2011 (LAI, arts. 10–11, prazo 20 dias).  \n\
+         **Território**: {territory_label} (`{}`) | **Macrocampo LOA**: `{}` | **Gravidade**: {}/5\n\n\
+         ## Objeto do Pedido (Zero PII)\n\
+         {}\n\n\
+         ## Quesitos Objetivos à Administração\n\
+         1. Informar dotação autorizada, empenhada e paga na LOA vigente vinculada ao equipamento/política afetada.\n\
+         2. Apresentar plano de recomposição ou cronograma de atendimento com responsável formal e prazo.\n\n\
+         ## Diagnóstico Estrutural (`v_struct` vs `v_op`)\n\
+         {framing_block}\n\n\
+         ## Destinatários Competentes\n\
+         {targets_block}\n\n\
+         {attestation_block}\n",
+        detail.signal.territory_id,
+        detail.signal.policy_domain_code,
+        detail.signal.severity,
+        detail.signal.summary,
+    );
+
+    let mp_tce_defensoria_markdown = format!(
+        "# REPRESENTAÇÃO AO MINISTÉRIO PÚBLICO, TRIBUNAL DE CONTAS E DEFENSORIA PÚBLICA\n\n\
+         **Base Legal**: Arts. 70–71, 127, 129 e 134 da CF/88; Lei nº 7.347/1985 (ACP); Lei nº 8.069/1990 (ECA, quando aplicável).  \n\
+         **Território**: {territory_label} (`{}`) | **Estágio**: {} | **Confiança**: `{}`\n\n\
+         ## Fatos Sanitizados e Evidência Corroborada\n\
+         {}\n\n\
+         ## Enquadramento Estrutural vs Operacional (`v_struct` vs `v_op`)\n\
+         {framing_block}\n\n\
+         ## Órgãos Acionados & Foros de Referência\n\
+         ### Destinatários Administrativos e de Controle\n\
+         {targets_block}\n\n\
+         ### Referências Judiciais / Garantidores\n\
+         {judicial_block}\n\n\
+         {attestation_block}\n",
+        detail.signal.territory_id,
+        detail.signal.current_escalation_stage,
+        detail.signal.trust_tier,
+        detail.signal.summary,
+    );
+
+    let acao_popular_minuta_markdown = format!(
+        "# MINUTA DE AÇÃO POPULAR / LITÍGIO ESTRATÉGICO CÍVICO\n\n\
+         **Fundamento Constitucional**: Art. 5º, LXXIII da CF/88 e Lei nº 4.717/1965 (Ação Popular) / Lei nº 7.347/1985.  \n\
+         **Território**: {territory_label} (`{}`) | **Macrocampo LOA**: `{}`\n\n\
+         ## 1. Dos Fatos e da Relevância Coletiva (Zero PII)\n\
+         {}\n\n\
+         ## 2. Da Prova de Lesividade / Omissão Estrutural (`v_struct` vs `v_op`)\n\
+         {framing_block}\n\n\
+         ## 3. Dos Requerimentos Preliminares\n\
+         - Juntada integral da execução orçamentária (LOA) e contratos vinculados.\n\
+         - Adoção de medidas estruturais corretivas sem punição indevida de agentes sem meios materiais.\n\n\
+         {attestation_block}\n",
+        detail.signal.territory_id,
+        detail.signal.policy_domain_code,
+        detail.signal.summary,
+    );
+
+    let top_legislators_notice_markdown = format!(
+        "# NOTIFICAÇÃO CÍVICA AOS PARLAMENTARES MAIS VOTADOS NO TERRITÓRIO (TOP-3 TSE)\n\n\
+         **Território**: {territory_label} (`{}`) | **Macrocampo LOA**: `{}` | **Gravidade**: {}/5\n\n\
+         ## 1. Demanda Territorial Corroborada\n\
+         {}\n\n\
+         ## 2. Parlamentares Identificados no Território (Base TSE)\n\
+         {legislators_block}\n\n\
+         ## 3. Cobrança Orçamentária e Fiscalização (`v_struct` vs `v_op`)\n\
+         {framing_block}\n\n\
+         Solicita-se atuação legislativa (requerimento de informações, audiência pública e direcionamento de emendas/LOA) compatível com a natureza estrutural ou operacional diagnosticada.\n\n\
+         {attestation_block}\n",
+        detail.signal.territory_id,
+        detail.signal.policy_domain_code,
+        detail.signal.severity,
+        detail.signal.summary,
+    );
+
+    json!({
+        "falabr_lai_markdown": falabr_lai_markdown,
+        "mp_tce_defensoria_markdown": mp_tce_defensoria_markdown,
+        "acao_popular_minuta_markdown": acao_popular_minuta_markdown,
+        "top_legislators_notice_markdown": top_legislators_notice_markdown,
+    })
+}
+
 /// Gera pacote pronto para protocolo oficial (Eixo F): ofício formal fundamentado + canais
-/// oficiais validados (.gov.br/.mp.br/.leg.br/.tc.br) + assinatura pós-quântica `ed25519+ml-dsa-65`.
+/// oficiais validados (.gov.br/.mp.br/.leg.br/.tc.br) + assinatura pós-quântica `ed25519+ml-dsa-65`
+/// + pacotes jurídicos 1-touch com enquadramento anti-bode-expiatório (`v_struct` vs `v_op`) e Top-3 TSE.
 pub async fn signal_dispatch_pack_handler(
     State(state): State<AppState>,
     AxumPath(signal_id): AxumPath<String>,
@@ -490,6 +699,30 @@ pub async fn signal_dispatch_pack_handler(
     let kp = Arc::clone(&state.keypair);
     let pack = run_db(&state, move |conn| {
         let detail = get_signal_detail(conn, &signal_id)?;
+        let structural_load =
+            evaluate_structural_load(conn, Some(&detail.signal.territory_id))?;
+        let top_legislators =
+            list_top_territory_mandates(conn, &detail.signal.territory_id, 3)?;
+
+        let (ledger_seq, ledger_hash): (i64, String) = conn
+            .query_row(
+                "SELECT seq, entry_hash FROM audit_ledger WHERE entity_id = ?1 ORDER BY seq DESC LIMIT 1",
+                [&signal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or_else(|| (0, String::from(GENESIS_HASH)));
+
         let mut direct_targets = Vec::new();
         let mut judicial_refs = Vec::new();
 
@@ -519,6 +752,14 @@ pub async fn signal_dispatch_pack_handler(
         }
 
         let target_names: Vec<String> = direct_targets
+            .iter()
+            .filter_map(|v| {
+                v.get("authority_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let judicial_names: Vec<String> = judicial_refs
             .iter()
             .filter_map(|v| {
                 v.get("authority_name")
@@ -560,6 +801,18 @@ pub async fn signal_dispatch_pack_handler(
         let digest_hex = hex::encode(capiba_core::sha256::sha256(oficio_markdown.as_bytes()));
         let sig_env = kp.sign(digest_hex.as_bytes())?;
         let pk_info = kp.public_key_info();
+        let legal_packs = build_legal_packs(
+            &detail,
+            &structural_load,
+            &top_legislators,
+            &target_names,
+            &judicial_names,
+            ledger_seq,
+            &ledger_hash,
+            &digest_hex,
+            &pk_info,
+            &sig_env,
+        );
 
         Ok(json!({
             "signal_id": detail.signal.id,
@@ -574,6 +827,9 @@ pub async fn signal_dispatch_pack_handler(
             "public_key_fingerprint": pk_info.key_fingerprint_sha256,
             "signature_hex": sig_env.combined_signature_hex,
             "signature_envelope": sig_env,
+            "structural_load": structural_load,
+            "top_legislators": top_legislators,
+            "legal_packs": legal_packs,
             "generated_at": utc_now_iso(),
         }))
     })
