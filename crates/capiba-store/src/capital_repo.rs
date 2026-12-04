@@ -410,6 +410,15 @@ pub struct RecordFieldAuditInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldAuditQuorumOut {
+    pub sealed: bool,
+    pub quorum_count: usize,
+    pub quorum_required: usize,
+    pub audit_id: Option<String>,
+    pub ledger_entry: Option<LedgerEntryOut>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EquivocationCertificateOut {
     pub id: String,
     pub entity_type: String,
@@ -572,152 +581,141 @@ pub fn list_equivocation_certificates(
     Ok(rows)
 }
 
-pub fn record_s3star_field_audit(
-    conn: &mut Connection,
+fn normalize_opt_str(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn collect_and_verify_s3star_witnesses(
     input: &RecordFieldAuditInput,
-) -> StoreResult<(String, LedgerEntryOut)> {
-    if !matches!(
-        input.finding_status.as_str(),
-        "regular_verified" | "irregularity_found" | "access_denied"
+    contract_id: Option<&str>,
+    facility_id: Option<&str>,
+    ev_hash: &str,
+    summary_sha: &str,
+) -> StoreResult<Vec<CitizenAuditWitness>> {
+    let mut collected: Vec<CitizenAuditWitness> = Vec::new();
+    let mut seen_pks: BTreeSet<String> = BTreeSet::new();
+
+    if let (Some(pk), Some(sig)) = (
+        input.actor_pubkey_hex.as_deref(),
+        input.actor_signature_hex.as_deref(),
     ) {
-        return Err(StoreError::BadRequest(String::from("finding_status inválido.")));
+        let norm_pk = pk.trim().to_ascii_lowercase();
+        if !norm_pk.is_empty() && seen_pks.insert(norm_pk.clone()) {
+            collected.push(CitizenAuditWitness {
+                actor_pubkey_hex: norm_pk,
+                actor_signature_hex: sig.trim().to_ascii_lowercase(),
+            });
+        }
     }
-    if input.contract_id.is_none() && input.facility_id.is_none() {
-        return Err(StoreError::BadRequest(String::from(
-            "Informe ao menos contract_id ou facility_id para a vistoria Sistema 3*.",
+    for w in &input.quorum_witnesses {
+        let norm_pk = w.actor_pubkey_hex.trim().to_ascii_lowercase();
+        if !norm_pk.is_empty() && seen_pks.insert(norm_pk.clone()) {
+            collected.push(CitizenAuditWitness {
+                actor_pubkey_hex: norm_pk,
+                actor_signature_hex: w.actor_signature_hex.trim().to_ascii_lowercase(),
+            });
+        }
+    }
+
+    let msg = s3star_audit_message(
+        &input.territory_id,
+        contract_id,
+        facility_id,
+        &input.finding_status,
+        ev_hash,
+        summary_sha,
+    );
+
+    for w in &collected {
+        if !verify_ed25519_strict_hex(
+            &w.actor_pubkey_hex,
+            msg.as_bytes(),
+            &w.actor_signature_hex,
+        ) {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: format!(
+                    "Assinatura Ed25519 inválida para testemunha S3* '{}'.",
+                    w.actor_pubkey_hex
+                ),
+            });
+        }
+        let _: [u8; 32] = hex::decode(&w.actor_pubkey_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| StoreError::BadRequest(String::from("actor_pubkey_hex inválido.")))?;
+    }
+
+    Ok(collected)
+}
+
+fn reconcile_batch_s3star_witnesses(
+    collected: &[CitizenAuditWitness],
+    territory_id: &str,
+    contract_id: Option<&str>,
+    facility_id: Option<&str>,
+    finding_status: &str,
+    ev_hash: &str,
+    summary_sha: &str,
+) -> StoreResult<()> {
+    let msg = s3star_audit_message(
+        territory_id,
+        contract_id,
+        facility_id,
+        finding_status,
+        ev_hash,
+        summary_sha,
+    );
+    let subject_str = contract_id.or(facility_id).unwrap_or(territory_id);
+    let subject = sha256(subject_str.as_bytes());
+    let conductance = if finding_status == "regular_verified" {
+        SCALE
+    } else {
+        0
+    };
+    let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(collected.len());
+    for w in collected {
+        let pk_arr: [u8; 32] = hex::decode(&w.actor_pubkey_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| StoreError::BadRequest(String::from("actor_pubkey_hex inválido.")))?;
+        witnesses.push(SignedWitness {
+            issuer: pk_arr,
+            subject,
+            epoch: 1,
+            conductance_millionths: conductance,
+            digest: sha256(msg.as_bytes()),
+        });
+    }
+    let refs: Vec<(&SignedWitness, ExilePhase)> =
+        witnesses.iter().map(|w| (w, ExilePhase::Active)).collect();
+    let outcome = cross_witness_reconcile(&subject, 1, &refs)
+        .map_err(|e| StoreError::Conflict(format!("Falha na reconciliação CRDT S3*: {e:?}")))?;
+    if let WitnessOutcome::Conflicted { .. } = outcome {
+        return Err(StoreError::Conflict(String::from(
+            "Equivocação detectada entre testemunhas S3*.",
         )));
     }
+    Ok(())
+}
 
-    let clean_summary = sanitize_signal_text(&input.summary)?;
-    let summary_sha = sha256_hex(clean_summary.as_str().as_bytes());
-    let tx = conn.transaction()?;
-
-    let org_id_opt = input
-        .community_org_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let (stored_pk, stored_sig, quorum_count): (Option<String>, Option<String>, i64) =
-        if let Some(org_id) = org_id_opt {
-            ensure_verified_active_osc(&tx, org_id)?;
-            (
-                input.actor_pubkey_hex.clone(),
-                input.actor_signature_hex.clone(),
-                1,
-            )
-        } else {
-            let ev_hash = input
-                .evidence_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    StoreError::BadRequest(String::from(
-                        "Vistoria S3* por quórum cidadão exige evidence_hash não vazio.",
-                    ))
-                })?;
-
-            let mut collected: Vec<CitizenAuditWitness> = Vec::new();
-            let mut seen_pks: BTreeSet<String> = BTreeSet::new();
-
-            if let (Some(pk), Some(sig)) = (
-                input.actor_pubkey_hex.as_deref(),
-                input.actor_signature_hex.as_deref(),
-            ) {
-                let norm_pk = pk.trim().to_ascii_lowercase();
-                if !norm_pk.is_empty() && seen_pks.insert(norm_pk.clone()) {
-                    collected.push(CitizenAuditWitness {
-                        actor_pubkey_hex: norm_pk,
-                        actor_signature_hex: sig.trim().to_ascii_lowercase(),
-                    });
-                }
-            }
-            for w in &input.quorum_witnesses {
-                let norm_pk = w.actor_pubkey_hex.trim().to_ascii_lowercase();
-                if !norm_pk.is_empty() && seen_pks.insert(norm_pk.clone()) {
-                    collected.push(CitizenAuditWitness {
-                        actor_pubkey_hex: norm_pk,
-                        actor_signature_hex: w.actor_signature_hex.trim().to_ascii_lowercase(),
-                    });
-                }
-            }
-
-            let msg = s3star_audit_message(
-                &input.territory_id,
-                input.contract_id.as_deref(),
-                input.facility_id.as_deref(),
-                &input.finding_status,
-                ev_hash,
-                &summary_sha,
-            );
-
-            let subject_str = input
-                .contract_id
-                .as_deref()
-                .or(input.facility_id.as_deref())
-                .unwrap_or(&input.territory_id);
-            let subject = sha256(subject_str.as_bytes());
-            let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(collected.len());
-            let conductance = if input.finding_status == "regular_verified" {
-                SCALE
-            } else {
-                0
-            };
-
-            for w in &collected {
-                if !verify_ed25519_strict_hex(
-                    &w.actor_pubkey_hex,
-                    msg.as_bytes(),
-                    &w.actor_signature_hex,
-                ) {
-                    return Err(StoreError::Auth {
-                        status: 401,
-                        message: format!(
-                            "Assinatura Ed25519 inválida para testemunha S3* '{}'.",
-                            w.actor_pubkey_hex
-                        ),
-                    });
-                }
-                let pk_arr: [u8; 32] = hex::decode(&w.actor_pubkey_hex)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| StoreError::BadRequest(String::from("actor_pubkey_hex inválido.")))?;
-                witnesses.push(SignedWitness {
-                    issuer: pk_arr,
-                    subject,
-                    epoch: 1,
-                    conductance_millionths: conductance,
-                    digest: sha256(msg.as_bytes()),
-                });
-            }
-
-            if witnesses.len() < S3STAR_CITIZEN_QUORUM {
-                return Err(StoreError::BadRequest(format!(
-                    "Vistoria S3* sem OSC verificada exige quórum cidadão de pelo menos {S3STAR_CITIZEN_QUORUM} testemunhas independentes assinadas."
-                )));
-            }
-
-            let refs: Vec<(&SignedWitness, ExilePhase)> =
-                witnesses.iter().map(|w| (w, ExilePhase::Active)).collect();
-            let outcome = cross_witness_reconcile(&subject, 1, &refs).map_err(|e| {
-                StoreError::Conflict(format!("Falha na reconciliação CRDT S3*: {e:?}"))
-            })?;
-            if let WitnessOutcome::Conflicted { .. } = outcome {
-                return Err(StoreError::Conflict(String::from(
-                    "Equivocação detectada entre testemunhas S3*.",
-                )));
-            }
-
-            let first = collected.first();
-            (
-                first.map(|w| w.actor_pubkey_hex.clone()),
-                first.map(|w| w.actor_signature_hex.clone()),
-                witnesses.len() as i64,
-            )
-        };
-
-    let now_str = utc_now_iso();
+#[allow(clippy::too_many_arguments)]
+fn seal_s3star_field_audit_tx(
+    tx: &Connection,
+    territory_id: &str,
+    contract_id: Option<&str>,
+    facility_id: Option<&str>,
+    org_id_opt: Option<&str>,
+    stored_pk: Option<&str>,
+    stored_sig: Option<&str>,
+    quorum_count: i64,
+    finding_status: &str,
+    clean_summary: &str,
+    summary_sha: &str,
+    evidence_hash: Option<&str>,
+    delta_status_zero: bool,
+    now_str: &str,
+) -> StoreResult<(String, LedgerEntryOut)> {
     let audit_id = Uuid::new_v4().to_string();
 
     tx.execute(
@@ -728,46 +726,46 @@ pub fn record_s3star_field_audit(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             audit_id,
-            input.contract_id,
-            input.facility_id,
-            input.territory_id,
+            contract_id,
+            facility_id,
+            territory_id,
             org_id_opt,
             stored_pk,
             stored_sig,
             quorum_count,
-            input.finding_status,
-            clean_summary.as_str(),
-            input.evidence_hash,
+            finding_status,
+            clean_summary,
+            evidence_hash,
             now_str
         ],
     )?;
 
-    let entity_id = input
-        .contract_id
-        .as_deref()
-        .or(input.facility_id.as_deref())
-        .unwrap_or(&audit_id);
+    let entity_id = contract_id.or(facility_id).unwrap_or(&audit_id);
+    let mut payload = json!({
+        "audit_id": audit_id,
+        "contract_id": contract_id,
+        "facility_id": facility_id,
+        "territory_id": territory_id,
+        "community_org_id": org_id_opt,
+        "actor_pubkey_hex": stored_pk,
+        "quorum_count": quorum_count,
+        "finding_status": finding_status,
+        "evidence_hash": evidence_hash,
+    });
+    if delta_status_zero {
+        payload["delta_status_zero"] = json!(true);
+    }
 
     let entry = append_event(
-        &tx,
+        tx,
         "s3star_field_audit_recorded",
         entity_id,
-        &json!({
-            "audit_id": audit_id,
-            "contract_id": input.contract_id,
-            "facility_id": input.facility_id,
-            "territory_id": input.territory_id,
-            "community_org_id": org_id_opt,
-            "actor_pubkey_hex": stored_pk,
-            "quorum_count": quorum_count,
-            "finding_status": input.finding_status,
-            "evidence_hash": input.evidence_hash,
-        }),
-        Some(&now_str),
+        &payload,
+        Some(now_str),
     )?;
 
-    if input.finding_status == "irregularity_found" {
-        if let Some(ref cid) = input.contract_id {
+    if finding_status == "irregularity_found" {
+        if let Some(cid) = contract_id {
             let ctr_row: Option<(i64, i64, i64, String)> = tx
                 .query_row(
                     "SELECT initial_value_cents, amendments_value_cents, paid_value_cents, authority_unit_id
@@ -795,22 +793,22 @@ pub fn record_s3star_field_audit(
                     )
                     .map_err(|e| StoreError::Conflict(format!("Erro EquivocationCertificate: {e:?}")))?;
                     persist_equivocation_certificate(
-                        &tx,
+                        tx,
                         "contract",
                         cid,
-                        &input.territory_id,
+                        territory_id,
                         &format!("s3star:{audit_id}"),
                         &format!("contract_paid:{cid}:{paid_ppm}ppm"),
                         "contract_paid_ge_80pct_vs_s3star_irregularity",
                         &cert,
-                        &now_str,
+                        now_str,
                     )?;
                 }
             }
         }
 
         // Verifica contradição com reivindicação prévia de autoridade / resolução no equipamento
-        let resolved_claim: Option<(String, String, String, String)> = if let Some(ref fid) = input.facility_id {
+        let resolved_claim: Option<(String, String, String, String)> = if let Some(fid) = facility_id {
             tx.query_row(
                 "SELECT s.id, ae.authority_unit_id, ae.id, s.trust_tier
                  FROM algedonic_signals s
@@ -823,7 +821,7 @@ pub fn record_s3star_field_audit(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
-        } else if let Some(ref cid) = input.contract_id {
+        } else if let Some(cid) = contract_id {
             tx.query_row(
                 "SELECT s.id, ae.authority_unit_id, ae.id, s.trust_tier
                  FROM contract_facilities cf
@@ -857,21 +855,379 @@ pub fn record_s3star_field_audit(
             )
             .map_err(|e| StoreError::Conflict(format!("Erro EquivocationCertificate: {e:?}")))?;
             persist_equivocation_certificate(
-                &tx,
+                tx,
                 "signal",
                 &sig_id,
-                &input.territory_id,
+                territory_id,
                 &format!("s3star:{audit_id}"),
                 &format!("authority_event:{ev_id}"),
                 "authority_resolved_claim_vs_s3star_irregularity",
+                &cert,
+                now_str,
+            )?;
+        }
+    }
+
+    Ok((audit_id, entry))
+}
+
+fn validate_s3star_input(
+    input: &RecordFieldAuditInput,
+) -> StoreResult<(Option<&str>, Option<&str>, String, String)> {
+    if !matches!(
+        input.finding_status.as_str(),
+        "regular_verified" | "irregularity_found" | "access_denied"
+    ) {
+        return Err(StoreError::BadRequest(String::from("finding_status inválido.")));
+    }
+    let contract_id = normalize_opt_str(input.contract_id.as_deref());
+    let facility_id = normalize_opt_str(input.facility_id.as_deref());
+    if contract_id.is_none() && facility_id.is_none() {
+        return Err(StoreError::BadRequest(String::from(
+            "Informe ao menos contract_id ou facility_id para a vistoria Sistema 3*.",
+        )));
+    }
+    let clean_summary = sanitize_signal_text(&input.summary)?;
+    let summary_sha = sha256_hex(clean_summary.as_str().as_bytes());
+    Ok((
+        contract_id,
+        facility_id,
+        clean_summary.as_str().to_owned(),
+        summary_sha,
+    ))
+}
+
+pub fn record_s3star_field_audit(
+    conn: &mut Connection,
+    input: &RecordFieldAuditInput,
+) -> StoreResult<(String, LedgerEntryOut)> {
+    let (contract_id, facility_id, clean_summary, summary_sha) = validate_s3star_input(input)?;
+    let tx = conn.transaction()?;
+
+    let org_id_opt = normalize_opt_str(input.community_org_id.as_deref());
+    let now_str = utc_now_iso();
+
+    let (stored_pk, stored_sig, quorum_count, delta_status_zero): (
+        Option<String>,
+        Option<String>,
+        i64,
+        bool,
+    ) = if let Some(org_id) = org_id_opt {
+        ensure_verified_active_osc(&tx, org_id)?;
+        (
+            input.actor_pubkey_hex.clone(),
+            input.actor_signature_hex.clone(),
+            1,
+            false,
+        )
+    } else {
+        let ev_hash = normalize_opt_str(input.evidence_hash.as_deref()).ok_or_else(|| {
+            StoreError::BadRequest(String::from(
+                "Vistoria S3* por quórum cidadão exige evidence_hash não vazio.",
+            ))
+        })?;
+        let collected = collect_and_verify_s3star_witnesses(
+            input,
+            contract_id,
+            facility_id,
+            ev_hash,
+            &summary_sha,
+        )?;
+        if collected.len() < S3STAR_CITIZEN_QUORUM {
+            return Err(StoreError::BadRequest(format!(
+                "Vistoria S3* sem OSC verificada exige quórum cidadão de pelo menos {S3STAR_CITIZEN_QUORUM} testemunhas independentes assinadas."
+            )));
+        }
+        reconcile_batch_s3star_witnesses(
+            &collected,
+            &input.territory_id,
+            contract_id,
+            facility_id,
+            &input.finding_status,
+            ev_hash,
+            &summary_sha,
+        )?;
+        let first = collected.first();
+        (
+            first.map(|w| w.actor_pubkey_hex.clone()),
+            first.map(|w| w.actor_signature_hex.clone()),
+            collected.len() as i64,
+            true,
+        )
+    };
+
+    let (audit_id, entry) = seal_s3star_field_audit_tx(
+        &tx,
+        &input.territory_id,
+        contract_id,
+        facility_id,
+        org_id_opt,
+        stored_pk.as_deref(),
+        stored_sig.as_deref(),
+        quorum_count,
+        &input.finding_status,
+        &clean_summary,
+        &summary_sha,
+        normalize_opt_str(input.evidence_hash.as_deref()),
+        delta_status_zero,
+        &now_str,
+    )?;
+
+    tx.commit()?;
+    Ok((audit_id, entry))
+}
+
+/// Registra vistoria Sistema 3* por OSC verificada, quórum cidadão em lote (`>= 3`),
+/// ou acumulação incremental de testemunhas cidadãs independentes (`s3star_witness_attestations`).
+///
+/// Quando uma testemunha cidadã individual (1 ou `< 3`) é enviada sem OSC, a atestação é
+/// persistida em `s3star_witness_attestations` e reconciliada via `cross_witness_reconcile`.
+/// Ao atingir `>= S3STAR_CITIZEN_QUORUM` (3) testemunhas distintas válidas, sela em
+/// `field_audits_s3star` e registra `delta_status_zero: true` no `audit_ledger`.
+pub fn record_s3star_field_audit_or_quorum(
+    conn: &mut Connection,
+    input: &RecordFieldAuditInput,
+) -> StoreResult<FieldAuditQuorumOut> {
+    let (contract_id, facility_id, clean_summary, summary_sha) = validate_s3star_input(input)?;
+    let org_id_opt = normalize_opt_str(input.community_org_id.as_deref());
+    let now_str = utc_now_iso();
+
+    let tx = conn.transaction()?;
+
+    if let Some(org_id) = org_id_opt {
+        ensure_verified_active_osc(&tx, org_id)?;
+        let (audit_id, entry) = seal_s3star_field_audit_tx(
+            &tx,
+            &input.territory_id,
+            contract_id,
+            facility_id,
+            Some(org_id),
+            input.actor_pubkey_hex.as_deref(),
+            input.actor_signature_hex.as_deref(),
+            1,
+            &input.finding_status,
+            &clean_summary,
+            &summary_sha,
+            normalize_opt_str(input.evidence_hash.as_deref()),
+            false,
+            &now_str,
+        )?;
+        tx.commit()?;
+        return Ok(FieldAuditQuorumOut {
+            sealed: true,
+            quorum_count: 1,
+            quorum_required: S3STAR_CITIZEN_QUORUM,
+            audit_id: Some(audit_id),
+            ledger_entry: Some(entry),
+        });
+    }
+
+    let ev_hash = normalize_opt_str(input.evidence_hash.as_deref()).ok_or_else(|| {
+        StoreError::BadRequest(String::from(
+            "Vistoria S3* por quórum cidadão exige evidence_hash não vazio.",
+        ))
+    })?;
+    let collected = collect_and_verify_s3star_witnesses(
+        input,
+        contract_id,
+        facility_id,
+        ev_hash,
+        &summary_sha,
+    )?;
+    if collected.is_empty() {
+        return Err(StoreError::BadRequest(String::from(
+            "Vistoria S3* sem OSC verificada exige assinatura Ed25519 válida (actor_pubkey_hex + actor_signature_hex).",
+        )));
+    }
+
+    if collected.len() >= S3STAR_CITIZEN_QUORUM {
+        reconcile_batch_s3star_witnesses(
+            &collected,
+            &input.territory_id,
+            contract_id,
+            facility_id,
+            &input.finding_status,
+            ev_hash,
+            &summary_sha,
+        )?;
+        let first = collected.first();
+        let (audit_id, entry) = seal_s3star_field_audit_tx(
+            &tx,
+            &input.territory_id,
+            contract_id,
+            facility_id,
+            None,
+            first.map(|w| w.actor_pubkey_hex.as_str()),
+            first.map(|w| w.actor_signature_hex.as_str()),
+            collected.len() as i64,
+            &input.finding_status,
+            &clean_summary,
+            &summary_sha,
+            Some(ev_hash),
+            true,
+            &now_str,
+        )?;
+        tx.commit()?;
+        return Ok(FieldAuditQuorumOut {
+            sealed: true,
+            quorum_count: collected.len(),
+            quorum_required: S3STAR_CITIZEN_QUORUM,
+            audit_id: Some(audit_id),
+            ledger_entry: Some(entry),
+        });
+    }
+
+    // Fluxo incremental (< 3 testemunhas neste envio): acumula em s3star_witness_attestations
+    let subject_key = format!(
+        "contract:{}|facility:{}",
+        contract_id.unwrap_or(""),
+        facility_id.unwrap_or("")
+    );
+    for w in &collected {
+        let att_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO s3star_witness_attestations (
+                id, subject_key, territory_id, contract_id, facility_id,
+                finding_status, actor_pubkey_hex, actor_signature_hex,
+                summary, evidence_hash, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(subject_key, finding_status, actor_pubkey_hex) DO UPDATE SET
+                actor_signature_hex = excluded.actor_signature_hex,
+                summary = excluded.summary,
+                evidence_hash = excluded.evidence_hash,
+                created_at = excluded.created_at",
+            params![
+                att_id,
+                subject_key,
+                input.territory_id,
+                contract_id,
+                facility_id,
+                input.finding_status,
+                w.actor_pubkey_hex,
+                w.actor_signature_hex,
+                clean_summary,
+                ev_hash,
+                now_str
+            ],
+        )?;
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash
+         FROM s3star_witness_attestations
+         WHERE subject_key = ?1
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows: Vec<(String, String, String, String, String)> = stmt
+        .query_map([&subject_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let subject = sha256(subject_key.as_bytes());
+    let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
+    for (_id, row_status, pk_hex, row_sum, row_ev) in &rows {
+        let Some(issuer_bytes) = hex::decode(pk_hex)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let cond = if row_status == "regular_verified" {
+            SCALE
+        } else {
+            0
+        };
+        let dig = sha256(format!("{row_status}|{row_sum}|{row_ev}").as_bytes());
+        witnesses.push(SignedWitness {
+            issuer: issuer_bytes,
+            subject,
+            epoch: 1,
+            conductance_millionths: cond,
+            digest: dig,
+        });
+    }
+
+    let refs: Vec<(&SignedWitness, ExilePhase)> =
+        witnesses.iter().map(|w| (w, ExilePhase::Active)).collect();
+    let outcome = cross_witness_reconcile(&subject, 1, &refs)
+        .map_err(|e| StoreError::Conflict(format!("Falha na reconciliação CRDT S3*: {e:?}")))?;
+
+    let mut equivocating_issuers: BTreeSet<[u8; 32]> = BTreeSet::new();
+    if let WitnessOutcome::Conflicted { certificates, .. } = outcome {
+        for cert in certificates {
+            equivocating_issuers.insert(cert.issuer);
+            let issuer_hex = hex::encode(cert.issuer);
+            persist_equivocation_certificate(
+                &tx,
+                "s3star_subject",
+                &subject_key,
+                &input.territory_id,
+                &format!("witness:{issuer_hex}:claim_a"),
+                &format!("witness:{issuer_hex}:claim_b"),
+                "s3star_citizen_witness_equivocation",
                 &cert,
                 &now_str,
             )?;
         }
     }
 
+    let valid_for_status: BTreeSet<[u8; 32]> = rows
+        .iter()
+        .filter(|(_, row_status, _, _, _)| row_status == &input.finding_status)
+        .filter_map(|(_, _, pk_hex, _, _)| {
+            hex::decode(pk_hex)
+                .ok()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        })
+        .filter(|pk| !equivocating_issuers.contains(pk))
+        .collect();
+
+    let submitted_equivocated = collected.iter().any(|w| {
+        hex::decode(&w.actor_pubkey_hex)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .is_some_and(|pk| equivocating_issuers.contains(&pk))
+    });
+
+    let quorum_count = valid_for_status.len();
+    if !submitted_equivocated && quorum_count >= S3STAR_CITIZEN_QUORUM {
+        let first = collected.first();
+        let (audit_id, entry) = seal_s3star_field_audit_tx(
+            &tx,
+            &input.territory_id,
+            contract_id,
+            facility_id,
+            None,
+            first.map(|w| w.actor_pubkey_hex.as_str()),
+            first.map(|w| w.actor_signature_hex.as_str()),
+            quorum_count as i64,
+            &input.finding_status,
+            &clean_summary,
+            &summary_sha,
+            Some(ev_hash),
+            true,
+            &now_str,
+        )?;
+        tx.commit()?;
+        return Ok(FieldAuditQuorumOut {
+            sealed: true,
+            quorum_count,
+            quorum_required: S3STAR_CITIZEN_QUORUM,
+            audit_id: Some(audit_id),
+            ledger_entry: Some(entry),
+        });
+    }
+
     tx.commit()?;
-    Ok((audit_id, entry))
+    Ok(FieldAuditQuorumOut {
+        sealed: false,
+        quorum_count,
+        quorum_required: S3STAR_CITIZEN_QUORUM,
+        audit_id: None,
+        ledger_entry: None,
+    })
 }
 
 pub fn get_loa_execution(

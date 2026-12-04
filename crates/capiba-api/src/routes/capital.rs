@@ -16,7 +16,8 @@ use capiba_store::capital_repo::{
     ContractAuditOut, EquivocationCertificateOut, LoaExecutionOut, ParliamentaryAmendmentOut,
     QsaRiskAlertOut, RecordFieldAuditInput, evaluate_qsa_risk_alerts, get_loa_execution,
     get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
-    list_equivocation_certificates, list_parliamentary_amendments, record_s3star_field_audit,
+    list_equivocation_certificates, list_parliamentary_amendments,
+    record_s3star_field_audit_or_quorum,
 };
 use capiba_store::error::StoreError;
 use capiba_store::pqc::consume_capability;
@@ -155,7 +156,7 @@ pub async fn create_field_audit_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<FieldAuditReq>,
-) -> ApiResult<(StatusCode, Json<LedgerEventApiOut>)> {
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let token = extract_session_token(&headers);
     let nonce = body
         .nonce
@@ -164,7 +165,7 @@ pub async fn create_field_audit_handler(
     let kp = Arc::clone(&state.keypair);
     let op_keys = state.operator_public_keys_hex.clone();
 
-    let entry = run_dual_db(&state, move |id_conn, pub_conn| {
+    let out = run_dual_db(&state, move |id_conn, pub_conn| {
         let org_opt = body
             .community_org_id
             .as_deref()
@@ -283,7 +284,7 @@ pub async fn create_field_audit_handler(
             )?;
         }
 
-        let (_id, entry) = record_s3star_field_audit(
+        record_s3star_field_audit_or_quorum(
             pub_conn,
             &RecordFieldAuditInput {
                 community_org_id: org_opt,
@@ -297,9 +298,40 @@ pub async fn create_field_audit_handler(
                 facility_id: body.facility_id,
                 evidence_hash: body.evidence_hash,
             },
-        )?;
-        Ok(entry)
+        )
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(entry.into())))
+
+    if out.sealed {
+        let entry = out.ledger_entry.ok_or_else(|| {
+            StoreError::Conflict(String::from("Vistoria S3* selada sem entrada no ledger."))
+        })?;
+        let mut body_val = serde_json::to_value(LedgerEventApiOut::from(entry))
+            .map_err(StoreError::Serialization)?;
+        if let Some(obj) = body_val.as_object_mut() {
+            obj.insert(String::from("sealed"), serde_json::json!(true));
+            obj.insert(
+                String::from("quorum_count"),
+                serde_json::json!(out.quorum_count),
+            );
+            obj.insert(
+                String::from("quorum_required"),
+                serde_json::json!(out.quorum_required),
+            );
+            obj.insert(String::from("audit_id"), serde_json::json!(out.audit_id));
+        }
+        Ok((StatusCode::CREATED, Json(body_val)))
+    } else {
+        let body_val = serde_json::json!({
+            "sealed": false,
+            "quorum_count": out.quorum_count,
+            "quorum_required": out.quorum_required,
+            "audit_id": serde_json::Value::Null,
+            "message": format!(
+                "Testemunho S3* registrado ({}/{} testemunhas independentes).",
+                out.quorum_count, out.quorum_required
+            ),
+        });
+        Ok((StatusCode::ACCEPTED, Json(body_val)))
+    }
 }

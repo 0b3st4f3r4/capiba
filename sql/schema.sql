@@ -635,6 +635,25 @@ CREATE TABLE IF NOT EXISTS field_audits_s3star (
 CREATE INDEX IF NOT EXISTS idx_s3star_contract ON field_audits_s3star(contract_id);
 CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);
 
+-- 26b. Atestações individuais incrementais para vistorias Sistema 3* (quórum cidadão Ed25519)
+CREATE TABLE IF NOT EXISTS s3star_witness_attestations (
+    id TEXT PRIMARY KEY,
+    subject_key TEXT NOT NULL,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    contract_id TEXT REFERENCES public_contracts(id) ON DELETE CASCADE,
+    facility_id TEXT REFERENCES public_facilities(id) ON DELETE CASCADE,
+    finding_status TEXT NOT NULL CHECK (finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')),
+    actor_pubkey_hex TEXT NOT NULL,
+    actor_signature_hex TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    evidence_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (subject_key, finding_status, actor_pubkey_hex)
+);
+
+CREATE INDEX IF NOT EXISTS idx_s3star_witness_subject
+    ON s3star_witness_attestations(subject_key, finding_status);
+
 -- 27. Catálogo Nacional IBGE (5.570 municípios brasileiros para busca e ativação instantânea)
 CREATE TABLE IF NOT EXISTS municipalities_catalog (
     ibge_code TEXT PRIMARY KEY,

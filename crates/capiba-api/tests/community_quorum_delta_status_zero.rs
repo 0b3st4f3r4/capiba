@@ -10,6 +10,7 @@ use capiba_core::sha256::sha256_hex;
 use capiba_etl::run_offline_fixture;
 use capiba_store::algedonia_repo::community_attestation_message;
 use capiba_store::capital_repo::s3star_audit_message;
+use capiba_store::db::open_connection;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -437,6 +438,258 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!dossier["equivocation_certificates"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_s3_inc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("s3_inc.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("fixture");
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("s3-inc-salt"),
+        "s3-inc-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    let (st, reg) = send(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-s3star-123",
+            "display_name": "Fiscalizadora Ibura",
+            "housing_status": "fixed_residence",
+            "cep": "51220-000",
+            "address_street": "Rua Ibura, 101",
+            "address_neighborhood": "Ibura",
+            "territory_id": "br-pe-recife-ibura"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "register failed: {reg}");
+    let tok = reg["access_token"].as_str().unwrap().to_owned();
+
+    let w1_sk = SigningKey::from_bytes(&[21u8; 32]);
+    let w2_sk = SigningKey::from_bytes(&[22u8; 32]);
+    let w3_sk = SigningKey::from_bytes(&[23u8; 32]);
+
+    let (w1_pk, w1_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w1_sk).await;
+    let (w2_pk, w2_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w2_sk).await;
+    let (w3_pk, w3_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w3_sk).await;
+
+    let territory_id = "br-pe-recife-ibura";
+    let contract_id = "ct-rec-edu-merenda-2025";
+    let finding_status = "irregularity_found";
+
+    // Witness 1 (1/3) -> 202 Accepted, NOT sealed yet; NO duplicate signature_hex field
+    let sum1 = "Primeira testemunha: geladeira e despensa da creche sem merenda.";
+    let ev1 = "sha256-evidencia-w1";
+    let msg1 = s3star_audit_message(
+        territory_id,
+        Some(contract_id),
+        None,
+        finding_status,
+        ev1,
+        &sha256_hex(sum1.as_bytes()),
+    );
+    let sig1 = hex::encode(w1_sk.sign(msg1.as_bytes()).to_bytes());
+    let (st1, res1) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "territory_id": territory_id,
+            "contract_id": contract_id,
+            "facility_id": null,
+            "finding_status": finding_status,
+            "summary": sum1,
+            "evidence_hash": ev1,
+            "actor_pubkey_hex": w1_pk,
+            "actor_signature_hex": sig1,
+            "eligibility_pass": w1_pass,
+            "nonce": "inc-s3-1"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::ACCEPTED, "1/3 expected 202: {res1}");
+    assert_eq!(res1["sealed"], false);
+    assert_eq!(res1["quorum_count"], 1);
+    assert_eq!(res1["quorum_required"], 3);
+    assert!(res1["audit_id"].is_null());
+
+    // Duplicate witness 1 key re-submitting must upsert without inflating quorum (still 1/3)
+    let (st1_dup, res1_dup) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "territory_id": territory_id,
+            "contract_id": contract_id,
+            "facility_id": null,
+            "finding_status": finding_status,
+            "summary": sum1,
+            "evidence_hash": ev1,
+            "actor_pubkey_hex": w1_pk,
+            "actor_signature_hex": sig1,
+            "eligibility_pass": w1_pass,
+            "nonce": "inc-s3-1b"
+        })),
+    )
+    .await;
+    assert_eq!(st1_dup, StatusCode::ACCEPTED, "1/3 dup expected 202: {res1_dup}");
+    assert_eq!(res1_dup["sealed"], false);
+    assert_eq!(res1_dup["quorum_count"], 1);
+
+    // Witness 2 (2/3) -> 202 Accepted, NOT sealed yet
+    let sum2 = "Segunda testemunha: entrega de alimentos não ocorreu nesta semana.";
+    let ev2 = "sha256-evidencia-w2";
+    let msg2 = s3star_audit_message(
+        territory_id,
+        Some(contract_id),
+        None,
+        finding_status,
+        ev2,
+        &sha256_hex(sum2.as_bytes()),
+    );
+    let sig2 = hex::encode(w2_sk.sign(msg2.as_bytes()).to_bytes());
+    let (st2, res2) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "territory_id": territory_id,
+            "contract_id": contract_id,
+            "facility_id": null,
+            "finding_status": finding_status,
+            "summary": sum2,
+            "evidence_hash": ev2,
+            "actor_pubkey_hex": w2_pk,
+            "actor_signature_hex": sig2,
+            "eligibility_pass": w2_pass,
+            "nonce": "inc-s3-2"
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::ACCEPTED, "2/3 expected 202: {res2}");
+    assert_eq!(res2["sealed"], false);
+    assert_eq!(res2["quorum_count"], 2);
+    assert_eq!(res2["quorum_required"], 3);
+    assert!(res2["audit_id"].is_null());
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let sealed_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM field_audits_s3star", [], |r| r.get(0))
+            .expect("count s3star");
+        assert_eq!(sealed_cnt, 0, "must not seal before 3/3");
+    }
+
+    // Witness 3 (3/3) -> 201 Created, sealed into field_audits_s3star + audit_ledger
+    let sum3 = "Terceira testemunha: estoque zerado confirmado em inspeção presencial.";
+    let ev3 = "sha256-evidencia-w3";
+    let msg3 = s3star_audit_message(
+        territory_id,
+        Some(contract_id),
+        None,
+        finding_status,
+        ev3,
+        &sha256_hex(sum3.as_bytes()),
+    );
+    let sig3 = hex::encode(w3_sk.sign(msg3.as_bytes()).to_bytes());
+    let (st3, res3) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "territory_id": territory_id,
+            "contract_id": contract_id,
+            "facility_id": null,
+            "finding_status": finding_status,
+            "summary": sum3,
+            "evidence_hash": ev3,
+            "actor_pubkey_hex": w3_pk,
+            "actor_signature_hex": sig3,
+            "eligibility_pass": w3_pass,
+            "nonce": "inc-s3-3"
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CREATED, "3/3 expected 201: {res3}");
+    assert_eq!(res3["sealed"], true);
+    assert_eq!(res3["quorum_count"], 3);
+    assert_eq!(res3["quorum_required"], 3);
+    assert_eq!(res3["event_type"], "s3star_field_audit_recorded");
+    assert_eq!(res3["payload"]["quorum_count"], 3);
+    assert_eq!(res3["payload"]["delta_status_zero"], true);
+    let audit_id = res3["audit_id"].as_str().expect("audit_id").to_owned();
+    let entry_hash = res3["entry_hash"].as_str().expect("entry_hash").to_owned();
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let (stored_quorum, stored_status): (i64, String) = conn
+            .query_row(
+                "SELECT quorum_count, finding_status FROM field_audits_s3star WHERE id = ?1",
+                [&audit_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("sealed row");
+        assert_eq!(stored_quorum, 3);
+        assert_eq!(stored_status, finding_status);
+
+        let att_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM s3star_witness_attestations WHERE subject_key = ?1 AND finding_status = ?2",
+                [format!("contract:{contract_id}|facility:"), finding_status.to_owned()],
+                |r| r.get(0),
+            )
+            .expect("attestation count");
+        assert_eq!(att_count, 3);
+
+        let ledger_payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM audit_ledger WHERE entry_hash = ?1 AND event_type = 's3star_field_audit_recorded'",
+                [&entry_hash],
+                |r| r.get(0),
+            )
+            .expect("ledger row");
+        assert!(ledger_payload.contains("\"delta_status_zero\":true"));
+        assert!(ledger_payload.contains("\"quorum_count\":3"));
+    }
+
+    let (st_eq, equivs) = send(
+        &app,
+        Method::GET,
+        "/api/capital/equivocations?territory_id=br-pe-recife-ibura",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_eq, StatusCode::OK);
+    assert!(
+        equivs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["entity_id"] == contract_id),
+        "expected EquivocationCertificate for contract: {equivs}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
