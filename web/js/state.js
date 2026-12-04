@@ -1,4 +1,6 @@
-/* Capiba PWA — Estado compartilhado, labels de domínio, DOM helpers e registro de navegação */
+/* Capiba PWA — Estado compartilhado, labels de domínio, helpers UI defensivos e navegação */
+
+import { escapeHtml } from "./format.js";
 
 export const state = {
   states: [],
@@ -24,22 +26,26 @@ export const state = {
   reputationItems: [],
   selectedReputationKey: null,
   activeCapitalTab: "contracts",
+  activeRepSubtab: "vitrine",
+  activeCurSubtab: "sinais",
+  connectionMode: "online",
+  loadedTabs: {},
   mapZoom: 1,
   mapPanX: 0,
   mapPanY: 0
 };
 
 export const DOMAIN_LABELS = {
-  educacao_infantil_basica: "Educação Infantil e Básica",
-  saude_atencao_primaria: "Saúde e Atenção Primária",
-  assistencia_social_protecao: "Assistência Social e Proteção",
-  direitos_crianca_adolescente: "Direitos da Criança e Adolescente",
-  saneamento_agua_residuos: "Saneamento, Água e Resíduos",
-  habitacao_regularizacao: "Habitação e Regularização",
-  mobilidade_transporte: "Mobilidade e Transporte",
-  cultura_esporte_lazer: "Cultura, Esporte e Lazer",
-  seguranca_cidadania: "Segurança e Cidadania",
-  transparencia_orcamento: "Transparência e Orçamento"
+  infancia_juventude: "Infância, Juventude e Conselho Tutelar",
+  educacao: "Creches, Escolas e Educação",
+  saude: "Postos de Saúde, Hospitais e Saúde Mental",
+  assistencia_social: "CRAS, CREAS, Benefícios e Direitos Humanos",
+  cultura_esporte_lazer: "Cultura, Esporte e Lazer Comunitário",
+  infraestrutura_saneamento_habitacao: "Água, Esgoto, Drenagem, Moradia e Ruas",
+  mobilidade_transporte: "Ônibus, Metrô, Calçadas e Trânsito",
+  seguranca_ordem_publica: "Segurança Comunitária e Ordem Pública",
+  meio_ambiente_defesa_civil: "Meio Ambiente, Encostas, Árvores e Clima",
+  orcamento_integridade_administracao: "Obras Paradas, Orçamento, Ouvidoria e Conduta"
 };
 
 export const RACI_LABELS = {
@@ -196,12 +202,139 @@ export function endAppLoading() {
     if (loadingDepth === 0) {
       overlay.hidden = true;
     }
-  }, 290);
+  }, 220);
+}
+
+/* Helpers nativos para <dialog> com restauração de foco e fallback */
+const dialogReturnFocus = new WeakMap();
+
+export function isModalDialogOpen(el) {
+  if (!el) return false;
+  return el.tagName === "DIALOG" ? Boolean(el.open) : !el.hidden;
+}
+
+export function openModalDialog(el, focusSelector = null) {
+  if (!el) return;
+  if (document.activeElement instanceof HTMLElement && !el.contains(document.activeElement)) {
+    dialogReturnFocus.set(el, document.activeElement);
+  }
+  if (el.tagName === "DIALOG" && typeof el.showModal === "function") {
+    if (!el.open) {
+      el.showModal();
+    }
+  } else {
+    el.hidden = false;
+  }
+  if (focusSelector) {
+    const target = el.querySelector(focusSelector);
+    if (target instanceof HTMLElement) {
+      window.requestAnimationFrame(() => target.focus());
+    }
+  }
+}
+
+export function closeModalDialog(el) {
+  if (!el) return;
+  if (el.tagName === "DIALOG" && typeof el.close === "function") {
+    if (el.open) {
+      el.close();
+    }
+  } else {
+    el.hidden = true;
+  }
+  const prev = dialogReturnFocus.get(el);
+  if (prev instanceof HTMLElement && document.contains(prev)) {
+    prev.focus();
+  }
+  dialogReturnFocus.delete(el);
+}
+
+/* Estados defensivos padronizados (Skeleton + Erro c/ Retry) */
+export function renderSkeletonRows(container, count = 4, asList = false) {
+  if (!container) return;
+  const rows = Array.from({ length: count }, () => `
+    <div class="skeleton-row" aria-hidden="true">
+      <div class="skeleton-line skeleton-line--med"></div>
+      <div class="skeleton-line skeleton-line--short"></div>
+    </div>
+  `).join("");
+  container.innerHTML = asList
+    ? `<li class="skeleton-stack" aria-busy="true" aria-label="Carregando…">${rows}</li>`
+    : `<div class="skeleton-stack" aria-busy="true" aria-label="Carregando…">${rows}</div>`;
+}
+
+export function renderErrorState(
+  container,
+  {
+    title = "Não foi possível carregar os dados",
+    message = "Verifique sua conexão e tente novamente.",
+    kind = "",
+    onRetry = null,
+    asListItem = false
+  } = {}
+) {
+  if (!container) return;
+  const hint =
+    kind === "static_no_api"
+      ? "Este site está em modo estático sem servidor capiba-api conectado."
+      : message;
+  const retryId = `retry-${Math.random().toString(36).slice(2, 9)}`;
+  const inner = `
+    <div class="error-state" role="alert">
+      <p class="error-state-title">${escapeHtml(title)}</p>
+      <p class="error-state-msg">${escapeHtml(hint)}</p>
+      ${onRetry ? `<button type="button" id="${retryId}" class="btn btn-secondary btn-sm">Tentar novamente</button>` : ""}
+    </div>
+  `;
+  container.innerHTML = asListItem ? `<li>${inner}</li>` : inner;
+  if (onRetry) {
+    container.querySelector(`#${retryId}`)?.addEventListener("click", () => onRetry());
+  }
+}
+
+/* Roving tabindex + setas para role="tablist" */
+export function bindRovingTablist(tablistEl, onSelect) {
+  if (!tablistEl || tablistEl.dataset.rovingBound === "true") return;
+  tablistEl.dataset.rovingBound = "true";
+  const getTabs = () =>
+    Array.from(tablistEl.querySelectorAll('[role="tab"]:not([hidden])'));
+
+  tablistEl.addEventListener("keydown", (ev) => {
+    const tabs = getTabs();
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx < 0) return;
+
+    let nextIdx = -1;
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+      nextIdx = (idx + 1) % tabs.length;
+    } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+      nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    } else if (ev.key === "Home") {
+      nextIdx = 0;
+    } else if (ev.key === "End") {
+      nextIdx = tabs.length - 1;
+    }
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      const target = tabs[nextIdx];
+      tabs.forEach((t) => t.setAttribute("tabindex", t === target ? "0" : "-1"));
+      target.focus();
+      if (typeof onSelect === "function") {
+        onSelect(target);
+      } else {
+        target.click();
+      }
+    }
+  });
 }
 
 /* Registrador leve de callbacks entre módulos para evitar imports circulares */
 export const nav = {
   switchTab: () => {},
+  switchRepSubtab: () => {},
+  switchCurSubtab: () => {},
+  openOmniboxModal: () => {},
   openAuthDrawer: () => {},
   renderSignalAuthBar: () => {},
   selectActiveMunicipality: async () => {},
@@ -213,13 +346,15 @@ export const nav = {
   loadReputationRankings: async () => {},
   loadSilentHighValueAuditQueue: async () => {},
   loadCapitalTraceability: async () => {},
+  switchCapitalSubtab: () => {},
   loadStatesOverview: async () => {},
   populateCompareCitySelects: () => {},
   refreshLedgerAudit: async () => {},
   loadSignalsList: async () => {},
   loadSignalDetail: async () => {},
   loadOfficialChannelFormOptions: async () => {},
-  refreshAlgedonicNotifications: async () => {}
+  refreshAlgedonicNotifications: async () => {},
+  openA11yDock: () => {}
 };
 
 export function registerNav(handlers) {

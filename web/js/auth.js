@@ -1,6 +1,6 @@
 /* Capiba PWA — Conta Cidadã (CPF Único + Inclusão Habitacional + Estadia Temporária) */
 
-import { $, nav, showToast, state } from "./state.js";
+import { $, closeModalDialog, nav, openModalDialog, showToast, state } from "./state.js";
 import { escapeHtml, formatDateTime } from "./format.js";
 import { apiRequest, resolveApiUrl } from "./api.js";
 import { clearCachedEligibilityPasses } from "./device-crypto.js";
@@ -23,7 +23,11 @@ export function renderAuthHeader() {
   const txt = $("#header-auth-text");
   if (!txt) return;
   if (state.citizen) {
-    const rpaLabel = state.citizen.home_rpa?.name || state.citizen.home_territory?.name || "Recife";
+    const rpaLabel =
+      state.citizen.home_rpa?.name ||
+      state.citizen.home_territory?.name ||
+      state.activeMunicipality?.name ||
+      "Brasil";
     txt.textContent = `${state.citizen.display_name} · ${rpaLabel}`;
   } else {
     txt.textContent = "Entrar / Cadastrar (CPF)";
@@ -292,11 +296,10 @@ export function syncEditProfileForm() {
 }
 
 export function openAuthDrawer(mode = "login", preselectStayTerritoryId = "") {
-  const cityDrawer = $("#city-drawer");
-  if (cityDrawer) cityDrawer.hidden = true;
+  closeModalDialog($("#city-drawer"));
   const drawer = $("#auth-drawer");
   if (!drawer) return;
-  drawer.hidden = false;
+  openModalDialog(drawer);
   if (!state.citizen) {
     const resolvedMode =
       mode === "register" || mode === "2fa" || mode === "govbr_complete" ? mode : "login";
@@ -328,14 +331,21 @@ export async function loadGovBrConfig() {
         : "Login gov.br aguardando credenciais institucionais no servidor; acesso via CPF/e-mail + 2FA sempre ativo.";
     }
     return cfg;
-  } catch {
+  } catch (err) {
+    const note = $("#govbr-status-note");
+    if (note) {
+      note.textContent =
+        err?.kind === "static_no_api"
+          ? "Login gov.br indisponível no modo estático sem servidor capiba-api."
+          : "Não foi possível consultar a disponibilidade do login gov.br.";
+    }
     return null;
   }
 }
 
 async function finishCitizenSignIn(citizen, toastMessage) {
   setAuthSession(citizen);
-  if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
+  closeModalDialog($("#auth-drawer"));
   showToast(toastMessage);
   const homeTerrId = citizen.home_territory?.id || citizen.home_rpa?.id;
   if (homeTerrId && $("#signal-territory")) {
@@ -794,14 +804,10 @@ export function bindAuthEvents() {
   $("#header-auth-btn")?.addEventListener("click", () => {
     const drawer = $("#auth-drawer");
     if (!drawer) return;
-    if (drawer.hidden) {
-      openAuthDrawer(state.citizen ? "profile" : "login");
-    } else {
-      drawer.hidden = true;
-    }
+    openAuthDrawer(state.citizen ? "profile" : "login");
   });
   $("#btn-close-auth")?.addEventListener("click", () => {
-    if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
+    closeModalDialog($("#auth-drawer"));
   });
   $("#btn-mode-login")?.addEventListener("click", () => toggleAuthFormMode("login"));
   $("#btn-mode-register")?.addEventListener("click", () => toggleAuthFormMode("register"));

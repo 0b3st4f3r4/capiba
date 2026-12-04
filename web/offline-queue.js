@@ -10,7 +10,9 @@ export const MAX_QUEUE_ITEMS = 64;
 export const VITAL_DOMAINS = new Set([
   "saude",
   "infancia_juventude",
-  "meio_ambiente_defesa_civil"
+  "infraestrutura_saneamento_habitacao",
+  "meio_ambiente_defesa_civil",
+  "assistencia_social"
 ]);
 
 const DB_NAME = "capiba_offline_db";

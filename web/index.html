@@ -2,1081 +2,467 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B5D4B">
   <meta name="description" content="Capiba — Inteligência territorial, observabilidade anti-sombra e algedonia antifraude para todos os municípios do Brasil.">
   <title>Capiba · Brasil — Comuns de Contrapoder Cívico</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="192x192" href="./logo-192.png">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./css/01-tokens.css">
   <link rel="stylesheet" href="./uf-themes.css">
+  <link rel="stylesheet" href="./css/02-layout.css">
+  <link rel="stylesheet" href="./css/03-components.css">
+  <link rel="stylesheet" href="./css/04-features.css">
+  <link rel="stylesheet" href="./css/05-a11y-utilities.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Pular para o conteúdo principal</a>
   <div class="top-flag-ribbon" aria-hidden="true"></div>
 
-  <aside id="service-dock" class="app-header service-dock" aria-label="Menu rápido de serviços do Capiba">
-    <button type="button" id="service-dock-toggle" class="service-dock-toggle" aria-expanded="false" aria-controls="service-dock-menu" aria-haspopup="true" aria-label="Abrir serviços do Capiba · Brasil" title="Capiba · Brasil — Abrir serviços">
-      <picture class="brand-icon-frame brand-icon-frame--dock" aria-hidden="true">
-        <source srcset="./logo.webp" type="image/webp">
-        <img id="brand-icon-img" class="brand-icon" data-themed-logo="true" src="./logo-192.png" width="54" height="54" alt="" decoding="async">
-      </picture>
-    </button>
+  <header class="app-topbar" aria-label="Barra superior do Capiba">
+    <div class="app-topbar-inner">
+      <div class="app-topbar-left">
+        <aside id="service-dock" class="app-header service-dock" aria-label="Menu rápido de serviços do Capiba">
+          <button
+            type="button"
+            id="service-dock-toggle"
+            class="service-dock-toggle"
+            aria-expanded="false"
+            aria-controls="service-dock-menu"
+            aria-haspopup="true"
+            aria-label="Abrir serviços do Capiba · Brasil"
+            title="Capiba · Brasil — Abrir serviços"
+          >
+            <span class="brand-icon-frame brand-icon-frame--dock" aria-hidden="true">
+              <svg class="brand-logo-svg" viewBox="0 0 64 64" aria-hidden="true">
+                <defs>
+                  <linearGradient id="capiba-topbar-bg" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" class="icon-bg-end"/>
+                    <stop offset="100%" class="icon-bg-start"/>
+                  </linearGradient>
+                </defs>
+                <rect width="64" height="64" rx="16" fill="url(#capiba-topbar-bg)"/>
+                <path d="M 45.8 20.5 A 18 18 0 1 0 45.8 43.5" fill="none" stroke="#FFFFFF" stroke-width="6.4" stroke-linecap="round"/>
+                <path d="M 19 34.8 C 25 45, 33.5 37.8, 40.5 33.4 C 45 30.6, 49 31.2, 52.5 34" fill="none" class="icon-wave-accent" stroke-width="5.2" stroke-linecap="round"/>
+                <circle cx="32" cy="24.2" r="5.2" class="icon-dot-accent"/>
+              </svg>
+            </span>
+          </button>
 
-    <section id="service-dock-menu" class="service-dock-menu" aria-labelledby="service-dock-menu-title" hidden>
-      <div class="service-dock-menu-body">
-        <div class="service-dock-menu-header">
-          <div class="service-dock-menu-brand">
-            <picture class="brand-icon-frame brand-icon-frame--lg" aria-hidden="true">
-              <source srcset="./logo.webp" type="image/webp">
-              <img class="service-dock-menu-logo" data-themed-logo="true" src="./logo-192.png" width="44" height="44" alt="" decoding="async">
-            </picture>
-            <div>
-              <h2 id="service-dock-menu-title" class="service-dock-menu-title">Capiba</h2>
-              <p class="service-dock-menu-sub">Comuns de Contrapoder Cívico</p>
+          <section id="service-dock-menu" class="service-dock-menu" aria-labelledby="service-dock-menu-title" hidden>
+            <div class="service-dock-menu-body">
+              <div class="service-dock-menu-header">
+                <div class="service-dock-menu-brand">
+                  <span class="brand-icon-frame brand-icon-frame--lg" aria-hidden="true">
+                    <svg class="brand-logo-svg" viewBox="0 0 64 64" aria-hidden="true">
+                      <rect width="64" height="64" rx="16" fill="url(#capiba-topbar-bg)"/>
+                      <path d="M 45.8 20.5 A 18 18 0 1 0 45.8 43.5" fill="none" stroke="#FFFFFF" stroke-width="6.4" stroke-linecap="round"/>
+                      <path d="M 19 34.8 C 25 45, 33.5 37.8, 40.5 33.4 C 45 30.6, 49 31.2, 52.5 34" fill="none" class="icon-wave-accent" stroke-width="5.2" stroke-linecap="round"/>
+                      <circle cx="32" cy="24.2" r="5.2" class="icon-dot-accent"/>
+                    </svg>
+                  </span>
+                  <div>
+                    <h2 id="service-dock-menu-title" class="service-dock-menu-title">Capiba</h2>
+                    <p class="service-dock-menu-sub">Comuns de Contrapoder Cívico</p>
+                  </div>
+                </div>
+                <div class="service-dock-header-actions">
+                  <a
+                    id="btn-github-service-dock"
+                    class="service-dock-close"
+                    href="https://github.com/0b3st4f3r4/capiba"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="Abrir projeto Capiba no GitHub"
+                    title="Projeto no GitHub"
+                  >
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                      <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+                    </svg>
+                  </a>
+                  <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="service-dock-grid">
+                <button type="button" id="header-city-btn" class="service-dock-item" aria-label="Trocar ou ativar qualquer cidade do Brasil">
+                  <span class="service-dock-item-icon">
+                    <span id="header-uf-swatch" class="uf-flag-swatch" aria-hidden="true"></span>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-label">Cidade &amp; Estado</span>
+                    <span id="header-city-text" class="service-dock-item-value">Brasil · 5.571 municípios</span>
+                  </span>
+                </button>
+
+                <button type="button" id="header-auth-btn" class="service-dock-item" aria-label="Abrir conta cidadã com CPF único">
+                  <span class="service-dock-item-icon">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-label">Conta Cidadã</span>
+                    <span id="header-auth-text" class="service-dock-item-value">Entrar / Cadastrar (CPF)</span>
+                  </span>
+                </button>
+
+                <button type="button" id="header-ledger-btn" class="service-dock-item" aria-label="Abrir auditoria do ledger criptográfico">
+                  <span class="service-dock-item-icon">
+                    <span id="header-ledger-dot" class="status-dot" aria-hidden="true"></span>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-label">Auditoria &amp; Ledger</span>
+                    <span id="header-ledger-text" class="service-dock-item-value">Verificando ledger…</span>
+                  </span>
+                </button>
+
+                <button type="button" id="header-theme-btn" class="service-dock-item theme-toggle-btn" aria-pressed="false" aria-label="Alternar tema claro e escuro" title="Mudar para tema escuro">
+                  <span class="service-dock-item-icon">
+                    <svg id="theme-icon-moon" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                    </svg>
+                    <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                      <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-label">Aparência</span>
+                    <span id="header-theme-label" class="service-dock-item-value">Escuro</span>
+                  </span>
+                </button>
+              </div>
+
+              <div class="service-dock-quick-row">
+                <button type="button" id="service-dock-omnibox-btn" class="service-dock-quick-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                  </svg>
+                  <span>Buscar / IA</span>
+                </button>
+                <button type="button" id="service-dock-gps-btn" class="service-dock-quick-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
+                  </svg>
+                  <span>Localização &amp; Privacidade</span>
+                </button>
+              </div>
             </div>
-          </div>
-          <div class="service-dock-header-actions">
-            <a
-              id="btn-github-service-dock"
-              class="service-dock-close"
-              href="https://github.com/0b3st4f3r4/capiba"
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Abrir projeto Capiba no GitHub"
-              title="Projeto no GitHub"
-            >
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
-                <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
-              </svg>
-            </a>
-            <button type="button" id="btn-close-service-dock" class="service-dock-close" aria-label="Fechar menu de serviços" title="Fechar (Esc)">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
-            </button>
-          </div>
-        </div>
+          </section>
+        </aside>
 
-        <div class="service-dock-grid">
-          <button type="button" id="header-city-btn" class="service-dock-item" aria-label="Trocar ou ativar qualquer cidade do Brasil">
-            <span class="service-dock-item-icon">
-              <span id="header-uf-swatch" class="uf-flag-swatch" aria-hidden="true"></span>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Cidade &amp; Estado</span>
-              <span id="header-city-text" class="service-dock-item-value">Cidade: carregando…</span>
-            </span>
-          </button>
-
-          <button type="button" id="header-auth-btn" class="service-dock-item" aria-label="Abrir conta cidadã com CPF único">
-            <span class="service-dock-item-icon">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Conta Cidadã</span>
-              <span id="header-auth-text" class="service-dock-item-value">Entrar / Cadastrar (CPF)</span>
-            </span>
-          </button>
-
-          <button type="button" id="header-ledger-btn" class="service-dock-item" aria-label="Abrir auditoria do ledger criptográfico">
-            <span class="service-dock-item-icon">
-              <span id="header-ledger-dot" class="status-dot" aria-hidden="true"></span>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Auditoria &amp; Ledger</span>
-              <span id="header-ledger-text" class="service-dock-item-value">Verificando ledger…</span>
-            </span>
-          </button>
-
-          <button type="button" id="header-theme-btn" class="service-dock-item theme-toggle-btn" aria-pressed="false" aria-label="Alternar tema claro e escuro" title="Mudar para tema escuro">
-            <span class="service-dock-item-icon">
-              <svg id="theme-icon-moon" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-              </svg>
-              <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
-                <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-label">Aparência</span>
-              <span id="header-theme-label" class="service-dock-item-value">Escuro</span>
-            </span>
-          </button>
-        </div>
-
-        <div class="service-dock-quick-row">
-          <button type="button" id="service-dock-omnibox-btn" class="service-dock-quick-btn">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
-            </svg>
-            <span>Buscar / IA</span>
-          </button>
-          <button type="button" id="service-dock-gps-btn" class="service-dock-quick-btn">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
-            </svg>
-            <span>Localização &amp; Privacidade</span>
-          </button>
-        </div>
+        <button type="button" id="topbar-city-btn" class="topbar-city-btn" aria-label="Trocar cidade ativa">
+          <span id="topbar-uf-swatch" class="uf-flag-swatch" aria-hidden="true"></span>
+          <span id="topbar-city-label" class="topbar-city-label">Selecionar cidade</span>
+          <svg class="topbar-city-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </button>
       </div>
-    </section>
-  </aside>
 
-  <!-- BOTÃO & PAINEL DE NOTIFICAÇÕES ALGEDÔNICAS PERMANENTES (TOPO DIREITO) -->
-  <aside id="algedonic-dock" class="algedonic-dock" aria-label="Notificações algedônicas permanentes">
-    <button
-      type="button"
-      id="algedonic-dock-toggle"
-      class="algedonic-dock-toggle"
-      aria-expanded="false"
-      aria-controls="algedonic-dock-menu"
-      aria-haspopup="true"
-      aria-label="Abrir notificações algedônicas permanentes"
-      title="Notificações algedônicas permanentes (Alt+N)"
-    >
-      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
-        <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
-      </svg>
-      <span id="algedonic-dock-badge" class="algedonic-dock-badge" hidden>0</span>
-    </button>
+      <nav class="tab-nav" aria-label="Navegação principal">
+        <div class="tab-nav-inner" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            id="tab-territorio"
+            class="tab-btn"
+            aria-selected="true"
+            aria-controls="panel-territorio"
+            data-tab="territorio"
+            tabindex="0"
+            title="Território"
+          >
+            <svg class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/>
+            </svg>
+            <span>Território</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-reputacao"
+            class="tab-btn"
+            aria-selected="false"
+            aria-controls="panel-reputacao"
+            data-tab="reputacao"
+            tabindex="-1"
+            title="Reputação"
+          >
+            <svg class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
+            </svg>
+            <span>Reputação</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-sinal"
+            class="tab-btn"
+            aria-selected="false"
+            aria-controls="panel-sinal"
+            data-tab="sinal"
+            tabindex="-1"
+            title="Enviar Sinal"
+          >
+            <svg id="tab-sinal-icon" data-icon="signal" class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 19v-7"/><path d="M5 12a7 7 0 0 1 14 0"/><path d="M2 12a10 10 0 0 1 20 0"/><circle cx="12" cy="12" r="2"/>
+            </svg>
+            <span data-signal-i18n="tab-send">Enviar Sinal</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-curadoria"
+            class="tab-btn"
+            aria-selected="false"
+            aria-controls="panel-curadoria"
+            data-tab="curadoria"
+            tabindex="-1"
+            title="Curadoria"
+          >
+            <svg class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>
+            </svg>
+            <span>Curadoria</span>
+          </button>
+        </div>
+      </nav>
 
-    <section id="algedonic-dock-menu" class="algedonic-dock-menu" aria-labelledby="algedonic-dock-title" hidden>
-      <div class="algedonic-dock-menu-body">
-        <div class="service-dock-menu-header">
-          <div class="algedonic-dock-heading">
-            <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
-              <h2 id="algedonic-dock-title" class="service-dock-menu-title">Notificações Algedônicas</h2>
-              <span class="badge badge-primary">Permanente</span>
+      <div class="app-topbar-right">
+        <button
+          type="button"
+          id="topbar-omnibox-btn"
+          class="topbar-omnibox-btn"
+          aria-label="Abrir busca rápida e IA (Alt+K)"
+          aria-keyshortcuts="Alt+K"
+          title="Buscar na página, Web ou IA (Alt+K)"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+          </svg>
+          <span class="topbar-omnibox-label">Buscar</span>
+          <kbd class="topbar-omnibox-kbd">Alt+K</kbd>
+        </button>
+
+        <aside id="algedonic-dock" class="algedonic-dock" aria-label="Notificações algedônicas permanentes">
+          <button
+            type="button"
+            id="algedonic-dock-toggle"
+            class="algedonic-dock-toggle"
+            aria-expanded="false"
+            aria-controls="algedonic-dock-menu"
+            aria-haspopup="true"
+            aria-label="Abrir notificações algedônicas permanentes"
+            title="Notificações algedônicas permanentes (Alt+N)"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+              <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+            </svg>
+            <span id="algedonic-dock-badge" class="algedonic-dock-badge" hidden>0</span>
+          </button>
+
+          <section id="algedonic-dock-menu" class="algedonic-dock-menu" aria-labelledby="algedonic-dock-title" hidden>
+            <div class="algedonic-dock-menu-body">
+              <div class="service-dock-menu-header">
+                <div class="algedonic-dock-heading">
+                  <div class="u-flex u-items-center u-flex-wrap u-gap-xs">
+                    <h2 id="algedonic-dock-title" class="service-dock-menu-title">Notificações Algedônicas</h2>
+                    <span class="badge badge-primary">Permanente</span>
+                  </div>
+                  <p class="service-dock-menu-sub">Geradas automaticamente pelas atualizações de dados</p>
+                </div>
+                <div class="u-flex u-items-center u-gap-xs u-shrink-0">
+                  <button type="button" id="btn-refresh-algedonic-notif" class="service-dock-close" aria-label="Atualizar notificações algedônicas" title="Atualizar">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+                    </svg>
+                  </button>
+                  <button type="button" id="btn-close-algedonic-dock" class="service-dock-close" aria-label="Fechar notificações algedônicas" title="Fechar (Esc)">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="algedonic-filter-row" role="group" aria-label="Escopo das notificações">
+                <button type="button" id="algedonic-scope-city" class="chip active" data-algedonic-scope="city">Cidade ativa</button>
+                <button type="button" id="algedonic-scope-all" class="chip" data-algedonic-scope="all">Todo o Brasil</button>
+              </div>
+
+              <div class="algedonic-filter-row" role="group" aria-label="Filtrar por polaridade algedônica">
+                <button type="button" id="algedonic-pol-all" class="chip active" data-algedonic-pol="">Todas</button>
+                <button type="button" id="algedonic-pol-pain" class="chip" data-algedonic-pol="pain">Alertas</button>
+                <button type="button" id="algedonic-pol-pleasure" class="chip" data-algedonic-pol="pleasure">Avanços</button>
+                <button type="button" id="algedonic-pol-info" class="chip" data-algedonic-pol="info">Dados</button>
+              </div>
+
+              <p id="algedonic-notif-stats" class="algedonic-notif-stats" aria-live="polite">Aguardando sincronização…</p>
+
+              <ul id="algedonic-notif-list" class="algedonic-notif-list" aria-live="polite">
+                <li class="empty-state">Carregando notificações algedônicas…</li>
+              </ul>
+
+              <div class="a11y-footer-row u-mt-sm">
+                <button type="button" id="btn-load-more-algedonic-notif" class="service-dock-quick-btn" hidden>Carregar anteriores</button>
+                <span class="a11y-kbd-hint">Registro imutável · <kbd>Alt+N</kbd></span>
+              </div>
             </div>
-            <p class="service-dock-menu-sub">Geradas automaticamente pelas atualizações de dados</p>
-          </div>
-          <div style="display:flex;align-items:center;gap:0.35rem;flex-shrink:0;">
-            <button type="button" id="btn-refresh-algedonic-notif" class="service-dock-close" aria-label="Atualizar notificações algedônicas" title="Atualizar">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
-              </svg>
-            </button>
-            <button type="button" id="btn-close-algedonic-dock" class="service-dock-close" aria-label="Fechar notificações algedônicas" title="Fechar (Esc)">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
-            </button>
-          </div>
-        </div>
+          </section>
+        </aside>
 
-        <div class="algedonic-filter-row" role="group" aria-label="Escopo das notificações">
-          <button type="button" id="algedonic-scope-city" class="chip active" data-algedonic-scope="city">Cidade ativa</button>
-          <button type="button" id="algedonic-scope-all" class="chip" data-algedonic-scope="all">Todo o Brasil</button>
-        </div>
+        <aside id="a11y-dock" class="a11y-dock" aria-label="Opções de acessibilidade">
+          <button type="button" id="a11y-dock-toggle" class="a11y-dock-toggle" aria-expanded="false" aria-controls="a11y-dock-menu" aria-haspopup="true" aria-label="Abrir opções de acessibilidade" title="Acessibilidade (Alt+A)">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="4.5" r="1.5"/>
+              <path d="M5 8.5h14"/>
+              <path d="M12 8.5v5.5"/>
+              <path d="M12 14l-3.5 6.5"/>
+              <path d="M12 14l3.5 6.5"/>
+            </svg>
+          </button>
 
-        <div class="algedonic-filter-row" role="group" aria-label="Filtrar por polaridade algedônica">
-          <button type="button" id="algedonic-pol-all" class="chip active" data-algedonic-pol="">Todas</button>
-          <button type="button" id="algedonic-pol-pain" class="chip" data-algedonic-pol="pain">Alertas</button>
-          <button type="button" id="algedonic-pol-pleasure" class="chip" data-algedonic-pol="pleasure">Avanços</button>
-          <button type="button" id="algedonic-pol-info" class="chip" data-algedonic-pol="info">Dados</button>
-        </div>
+          <section id="a11y-dock-menu" class="a11y-dock-menu" aria-labelledby="a11y-dock-title" hidden>
+            <div class="a11y-dock-menu-body">
+              <div class="service-dock-menu-header">
+                <div>
+                  <h2 id="a11y-dock-title" class="service-dock-menu-title">Acessibilidade</h2>
+                  <p class="service-dock-menu-sub">Ajustes locais · WCAG AAA</p>
+                </div>
+                <button type="button" id="btn-close-a11y-dock" class="service-dock-close" aria-label="Fechar opções de acessibilidade" title="Fechar (Esc)">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                </button>
+              </div>
 
-        <p id="algedonic-notif-stats" class="algedonic-notif-stats" aria-live="polite">Carregando histórico permanente…</p>
+              <div class="a11y-font-row">
+                <span class="a11y-font-label">Tamanho do texto</span>
+                <div class="a11y-font-controls" role="group" aria-label="Ajuste do tamanho do texto">
+                  <button type="button" id="a11y-font-dec" class="a11y-font-btn" aria-label="Diminuir tamanho do texto">A−</button>
+                  <span id="a11y-font-value" class="a11y-font-value" aria-live="polite">100%</span>
+                  <button type="button" id="a11y-font-inc" class="a11y-font-btn" aria-label="Aumentar tamanho do texto">A+</button>
+                </div>
+              </div>
 
-        <ul id="algedonic-notif-list" class="algedonic-notif-list" aria-live="polite">
-          <li class="empty-state">Carregando notificações algedônicas…</li>
-        </ul>
+              <div class="a11y-grid">
+                <button type="button" id="a11y-contrast-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Alto contraste</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
 
-        <div class="a11y-footer-row" style="margin-top:0.55rem;">
-          <button type="button" id="btn-load-more-algedonic-notif" class="service-dock-quick-btn" hidden>Carregar anteriores</button>
-          <span class="a11y-kbd-hint">Registro imutável · <kbd>Alt+N</kbd></span>
-        </div>
+                <button type="button" id="a11y-motion-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Reduzir animações</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
+
+                <button type="button" id="a11y-readable-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Leitura facilitada</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
+
+                <button type="button" id="a11y-links-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Destacar links e foco</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
+              </div>
+
+              <div class="a11y-tts-row">
+                <button type="button" id="a11y-tts-btn" class="a11y-tts-btn" aria-pressed="false">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                  </svg>
+                  <span id="a11y-tts-label">Ler página ou seleção (pt-BR)</span>
+                </button>
+                <p id="a11y-tts-status" class="a11y-tts-status" aria-live="polite" hidden></p>
+              </div>
+
+              <div class="a11y-footer-row">
+                <button type="button" id="a11y-reset-btn" class="service-dock-quick-btn">Restaurar padrão</button>
+                <span class="a11y-kbd-hint">Atalho: <kbd>Alt+A</kbd></span>
+              </div>
+            </div>
+          </section>
+        </aside>
       </div>
-    </section>
-  </aside>
-
-  <nav class="tab-nav" aria-label="Navegação principal">
-    <div class="tab-nav-inner" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        id="tab-reputacao"
-        class="tab-btn"
-        aria-selected="false"
-        aria-controls="panel-reputacao"
-        data-tab="reputacao"
-      >
-        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
-        </svg>
-        <span>Reputação &amp; Ranking</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-territorio"
-        class="tab-btn"
-        aria-selected="true"
-        aria-controls="panel-territorio"
-        data-tab="territorio"
-      >
-        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/>
-        </svg>
-        <span>Território</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-sinal"
-        class="tab-btn"
-        aria-selected="false"
-        aria-controls="panel-sinal"
-        data-tab="sinal"
-      >
-        <svg id="tab-sinal-icon" data-icon="signal" class="tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 19v-7"/><path d="M5 12a7 7 0 0 1 14 0"/><path d="M2 12a10 10 0 0 1 20 0"/><circle cx="12" cy="12" r="2"/>
-        </svg>
-        <span data-signal-i18n="tab-send">Enviar Sinal</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-curadoria"
-        class="tab-btn"
-        aria-selected="false"
-        aria-controls="panel-curadoria"
-        data-tab="curadoria"
-      >
-        <svg class="tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>
-        </svg>
-        <span>Curadoria &amp; Auditoria</span>
-      </button>
     </div>
-  </nav>
+  </header>
 
   <main id="main-content" class="app-main">
+    <!-- BANNER DE ESTADO DA CONEXÃO / MODO ESTÁTICO (GITHUB PAGES) -->
+    <aside id="api-status-banner" class="api-status-banner" hidden role="status" aria-live="polite">
+      <div class="u-flex u-flex-wrap u-items-center u-gap-xs">
+        <strong id="api-status-title">Modo Estático / Offline</strong>
+        <span id="api-status-text"></span>
+      </div>
+      <div class="btn-row u-mt-0">
+        <button type="button" id="btn-api-retry" class="btn btn-secondary btn-sm">Tentar reconectar</button>
+        <button type="button" id="btn-api-local-install" class="btn btn-secondary btn-sm">Rodar localmente (macOS/Linux)</button>
+        <button type="button" id="btn-api-connect-node" class="btn btn-primary btn-sm" hidden>Conectar nó</button>
+      </div>
+      <div id="api-node-config-wrap" class="u-flex u-flex-wrap u-items-center u-gap-xs u-w-full" hidden>
+        <label for="api-node-url-input" class="sr-only">URL do servidor capiba-api</label>
+        <input type="url" id="api-node-url-input" placeholder="https://api.seu-dominio.org">
+        <button type="button" id="btn-api-node-save" class="btn btn-primary btn-sm">Salvar URL</button>
+      </div>
+    </aside>
+
+    <!-- BANNER NÃO-DESTRUTIVO DE ATUALIZAÇÃO DO SERVICE WORKER -->
+    <aside id="sw-update-banner" class="sw-update-banner" hidden role="status" aria-live="polite">
+      <span>Nova versão do Capiba disponível. Atualize quando terminar sua edição.</span>
+      <button type="button" id="btn-sw-apply-update" class="btn btn-primary btn-sm">Atualizar agora</button>
+    </aside>
+
     <!-- BARRA DE MODO OFFLINE / FILA LOCAL DTN INDEXEDDB (FASE 5B / KINGMAN) -->
     <aside id="offline-queue-bar" class="offline-queue-bar" hidden aria-live="polite">
       <div>
         <strong id="offline-queue-title">Fila offline DTN local</strong>
-        <span id="offline-queue-summary" style="margin-left:0.35rem;"></span>
+        <span id="offline-queue-summary" class="u-ml-xs"></span>
       </div>
-      <div class="btn-row" style="margin-top:0;">
+      <div class="btn-row u-mt-0">
         <button type="button" id="btn-sync-offline-queue" class="btn btn-primary btn-sm">Sincronizar fila offline</button>
+        <button type="button" id="btn-dtn-login-cta" class="btn btn-accent btn-sm" hidden>Entrar com CPF para sincronizar</button>
         <button type="button" id="btn-export-dtn-bundle" class="btn btn-secondary btn-sm">Exportar pacote DTN (.json)</button>
         <button type="button" id="btn-import-dtn-bundle" class="btn btn-secondary btn-sm">Importar pacote DTN</button>
         <input type="file" id="input-import-dtn-bundle" accept="application/json,.json" hidden aria-label="Selecionar arquivo JSON de pacote DTN">
       </div>
     </aside>
 
-    <!-- MODAL DE BOAS-VINDAS / PRIVACIDADE LGPD & ESCOLHA DE TERRITÓRIO (1º ACESSO) -->
-    <section id="onboarding-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
-      <div class="modal-dialog onboarding-dialog">
-        <div class="modal-header">
-          <div class="modal-header-text">
-            <span class="badge badge-primary onboarding-privacy-badge">Privacidade LGPD · Zero GPS armazenado</span>
-            <h2 id="onboarding-title" class="card-title" style="margin:0.4rem 0 0;">Como você deseja localizar seu território?</h2>
-            <p class="card-subtitle" style="margin:0.2rem 0 0;">
-              O Capiba adapta automaticamente as cores do seu estado e o mapa oficial do IBGE. Você escolhe se prefere usar a localização do dispositivo ou selecionar manualmente.
-            </p>
-          </div>
-          <button type="button" id="btn-close-onboarding" class="modal-close-btn" aria-label="Continuar sem configurar agora" title="Fechar (Esc)">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
-        </div>
-
-        <div class="onboarding-gps-box">
-          <p class="card-subtitle" style="margin:0;">
-            <strong>Detecção automática por GPS (opcional):</strong> suas coordenadas são consultadas apenas em memória para identificar sua cidade e região atual e <strong>nunca são gravadas</strong> no servidor.
-          </p>
-          <div class="btn-row" style="margin-top:0;">
-            <button type="button" id="btn-onboarding-gps" class="btn btn-primary">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
-              </svg>
-              <span>Permitir geolocalização agora</span>
-            </button>
-          </div>
-          <p id="onboarding-gps-status" class="field-hint" aria-live="polite" style="margin:0;"></p>
-        </div>
-
-        <div class="onboarding-divider" role="separator">
-          <span>ou selecione Estado e Cidade sem compartilhar localização</span>
-        </div>
-
-        <form id="onboarding-manual-form" novalidate>
-          <div class="form-grid two-col">
-            <div class="field">
-              <label for="onboarding-uf-select">Estado (UF) *</label>
-              <select id="onboarding-uf-select" required>
-                <option value="">Escolha um estado…</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="onboarding-city-filter">Filtrar cidade (opcional)</label>
-              <input type="text" id="onboarding-city-filter" placeholder="Ex.: Campinas, Caruaru, Ouro Preto…" disabled>
-            </div>
-            <div class="field field-span-2">
-              <label for="onboarding-city-select">Cidade (5.571 municípios IBGE) *</label>
-              <select id="onboarding-city-select" required disabled>
-                <option value="">Selecione um estado acima primeiro…</option>
-              </select>
-            </div>
-          </div>
-          <div class="btn-row" style="justify-content:space-between;align-items:center;margin-top:0.95rem;">
-            <button type="submit" id="btn-onboarding-confirm" class="btn btn-primary" disabled>
-              Abrir cidade selecionada
-            </button>
-            <button type="button" id="btn-onboarding-skip" class="btn btn-secondary btn-sm">
-              Continuar com cidade padrão
-            </button>
-          </div>
-        </form>
-      </div>
-    </section>
-
-    <!-- MODAL DE PASSO A PASSO DE INSTALAÇÃO LOCAL (MACOS / LINUX) -->
-    <section id="local-install-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="local-install-title">
-      <div class="modal-dialog local-install-dialog">
-        <div class="modal-header">
-          <div class="modal-header-text">
-            <span class="badge badge-primary onboarding-privacy-badge">Requer macOS ou Linux</span>
-            <h2 id="local-install-title" class="card-title" style="margin:0.4rem 0 0;">Instalação Local do Capiba (macOS / Linux)</h2>
-            <p class="card-subtitle" style="margin:0.2rem 0 0;">
-              Em servidores online sem chave de IA configurada, o assistente de IA permanece desativado por segurança. Rode o Capiba localmente no seu computador para usar qualquer API compatível ou modelos locais (Ollama / LM Studio).
-            </p>
-          </div>
-          <button type="button" id="btn-close-local-install" class="modal-close-btn" aria-label="Fechar passo a passo de instalação local" title="Fechar (Esc)">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
-        </div>
-
-        <div class="install-os-banner" role="note">
-          <strong>Requisito de sistema:</strong> esta instalação local requer <strong>macOS</strong> (Apple Silicon ou Intel) ou <strong>Linux</strong> (Ubuntu, Debian, Fedora, Arch etc.). No Windows, utilize o <strong>WSL2 (Ubuntu no Linux)</strong>.
-        </div>
-
-        <div class="chip-list" role="tablist" aria-label="Selecionar sistema operacional">
-          <button type="button" id="install-os-macos" class="chip active" data-install-os="macos" role="tab" aria-selected="true">macOS</button>
-          <button type="button" id="install-os-linux" class="chip" data-install-os="linux" role="tab" aria-selected="false">Linux</button>
-        </div>
-
-        <ol class="install-steps">
-          <li class="install-step">
-            <div class="install-step-title">1. Instale o Git, compilador C e o Rust (<span id="install-os-step1-label">macOS</span>)</div>
-            <div id="install-panel-macos">
-              <div class="install-code-wrap">
-                <pre class="install-code-block"><code id="install-code-macos">xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"</code></pre>
-                <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-macos">Copiar</button>
-              </div>
-            </div>
-            <div id="install-panel-linux" hidden>
-              <div class="install-code-wrap">
-                <pre class="install-code-block"><code id="install-code-linux">sudo apt-get update &amp;&amp; sudo apt-get install -y git curl build-essential pkg-config
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"</code></pre>
-                <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-linux">Copiar</button>
-              </div>
-            </div>
-          </li>
-
-          <li class="install-step">
-            <div class="install-step-title">2. Clone o repositório e crie o arquivo <code>.env</code></div>
-            <div class="install-code-wrap">
-              <pre class="install-code-block"><code id="install-code-clone">git clone https://github.com/0b3st4f3r4/capiba.git
-cd capiba
-cp .env.example .env</code></pre>
-              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-clone">Copiar</button>
-            </div>
-          </li>
-
-          <li class="install-step">
-            <div class="install-step-title">3. Configure sua API de IA no <code>.env</code> (ou informe na barra local via BYOK)</div>
-            <p class="card-subtitle" style="margin:0.15rem 0 0.35rem;">
-              Suporte nativo a <strong>DeepSeek</strong>, <strong>OpenAI</strong>, <strong>Anthropic Claude</strong>, <strong>Google Gemini</strong>, <strong>OpenRouter</strong>, <strong>Groq</strong>, <strong>Mistral</strong>, <strong>xAI</strong>, <strong>Ollama</strong> e <strong>LM Studio</strong>:
-            </p>
-            <div class="install-code-wrap">
-              <pre class="install-code-block"><code id="install-code-env"># Escolha UMA das chaves abaixo (ou deixe em branco para usar BYOK na barra):
-OPENAI_API_KEY="sk-..."
-# ANTHROPIC_API_KEY="sk-ant-..."
-# GEMINI_API_KEY="AIza..."
-# DEEPSEEK_API_KEY="sk-..."
-# OPENROUTER_API_KEY="sk-or-..."
-# Para IA 100% local (Ollama em http://127.0.0.1:11434/v1):
-# CAPIBA_ALLOW_LOCAL_LLM=true</code></pre>
-              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-env">Copiar</button>
-            </div>
-          </li>
-
-          <li class="install-step">
-            <div class="install-step-title">4. Inicialize a base territorial nacional (ou modo offline rápido)</div>
-            <div class="install-code-wrap">
-              <pre class="install-code-block"><code id="install-code-etl">cargo run --release -p capiba-etl -- --brasil
-# Ou para teste rápido sem rede:
-# cargo run -p capiba-etl -- --offline</code></pre>
-              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-etl">Copiar</button>
-            </div>
-          </li>
-
-          <li class="install-step">
-            <div class="install-step-title">5. Suba o servidor local e abra no navegador</div>
-            <div class="install-code-wrap">
-              <pre class="install-code-block"><code id="install-code-run">cargo run --release -p capiba-api
-# Acesse: http://127.0.0.1:8000</code></pre>
-              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-run">Copiar</button>
-            </div>
-          </li>
-        </ol>
-
-        <div class="btn-row" style="justify-content:space-between;align-items:center;margin-top:0.95rem;">
-          <a class="btn btn-secondary btn-sm" href="https://github.com/0b3st4f3r4/capiba#como-executar-base-de-dados-nacional--27-ufs-e-5571-munic%C3%ADpios" target="_blank" rel="noopener noreferrer">
-            Abrir documentação completa no GitHub ↗
-          </a>
-          <button type="button" id="btn-local-install-done" class="btn btn-primary btn-sm">Entendi</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- PAINEL DE SELEÇÃO E ATIVAÇÃO NACIONAL (5.571 MUNICÍPIOS IBGE) -->
-    <section id="city-drawer" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Selecionar ou ativar qualquer cidade do Brasil">
-      <div class="modal-dialog">
-      <div class="modal-header">
-        <div class="modal-header-text">
-          <h2 class="card-title" style="margin:0;">Cidades do Brasil · Busca e Ativação Instantânea (IBGE)</h2>
-          <p class="card-subtitle" style="margin:0.2rem 0 0;">
-            Alterne entre municípios ativos ou ative qualquer uma das <strong>5.571 municípios brasileiros</strong> sob demanda (malha IBGE, Censo 2022, Conselho Tutelar, Prefeitura, Câmara, MP, TCE e Judiciário).
-          </p>
-        </div>
-        <button type="button" id="btn-close-city" class="modal-close-btn" aria-label="Fechar seletor de cidades" title="Fechar (Esc)">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <div class="section-block">
-        <p id="active-cities-heading" class="card-subtitle" style="margin-bottom:0.35rem;"><strong>Municípios ativos (ordenados por habitantes):</strong></p>
-        <div id="active-cities-chips" class="chip-list"></div>
-      </div>
-
-      <div class="section-block">
-        <div class="form-grid two-col" style="margin-bottom:0.5rem;">
-          <div class="field">
-            <label for="city-search-input">Buscar qualquer cidade do Brasil</label>
-            <input type="text" id="city-search-input" placeholder="Ex.: Salvador, São Paulo, Manaus, Caruaru, Porto Alegre…">
-          </div>
-          <div class="field">
-            <label for="city-uf-select">Filtrar por Estado (UF)</label>
-            <select id="city-uf-select">
-              <option value="">Todos os 27 Estados</option>
-            </select>
-          </div>
-        </div>
-        <div class="btn-row" style="margin-bottom:0.65rem;">
-          <button type="button" id="btn-city-search" class="btn btn-primary btn-sm">Buscar no catálogo IBGE</button>
-          <button type="button" id="btn-city-detect-gps" class="btn btn-secondary btn-sm">Detectar minha cidade pelo GPS</button>
-        </div>
-        <p id="city-gps-status" class="field-hint" aria-live="polite" style="margin-bottom:0.45rem;"></p>
-        <ul id="city-search-results" class="item-list" aria-live="polite">
-          <li class="empty-state">Digite o nome de qualquer município brasileiro ou filtre por UF.</li>
-        </ul>
-      </div>
-      </div>
-    </section>
-
-    <!-- MODAL / PAINEL DE CONTA CIDADÃ (CPF ÚNICO + ENDEREÇO / SEM MORADIA + VIAGEM) -->
-    <section id="auth-drawer" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Conta Cidadã com CPF único">
-      <div class="modal-dialog">
-      <div class="modal-header">
-        <div class="modal-header-text">
-          <h2 class="card-title" style="margin:0;">Conta Cidadã · CPF Único &amp; Vínculo Territorial</h2>
-          <p class="card-subtitle" style="margin:0.2rem 0 0;" data-signal-i18n="auth-drawer-sub">
-            Leitura é 100% livre. Para enviar sinais e clicar em "Eu também", validamos 1 CPF = 1 pessoa real (armazenado apenas em hash HMAC, nunca exibido publicamente).
-          </p>
-        </div>
-        <button type="button" id="btn-close-auth" class="modal-close-btn" aria-label="Fechar conta cidadã" title="Fechar (Esc)">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <div id="auth-logged-out-view">
-        <div id="govbr-auth-box" class="govbr-auth-box">
-          <div class="govbr-auth-copy">
-            <strong>Login Único gov.br (OIDC + PKCE)</strong>
-            <p id="govbr-status-note" class="field-hint" style="margin:0.15rem 0 0;">
-              Verificando disponibilidade da integração gov.br…
-            </p>
-          </div>
-          <button type="button" id="btn-govbr-login" class="btn btn-govbr" disabled>
-            Entrar com gov.br
-          </button>
-        </div>
-
-        <div id="auth-mode-divider" class="onboarding-divider" role="separator">
-          <span>ou entre com CPF / E-mail e verificação em 2 fatores</span>
-        </div>
-
-        <div id="auth-mode-chips" class="chip-list" style="margin-top:0;margin-bottom:0.8rem;">
-          <button type="button" class="chip active" id="btn-mode-login">Entrar com CPF ou E-mail</button>
-          <button type="button" class="chip" id="btn-mode-register">Criar conta com CPF + E-mail</button>
-        </div>
-
-        <form id="login-form" class="form-grid two-col" novalidate>
-          <div class="field">
-            <label for="login-cpf">CPF ou E-mail *</label>
-            <input type="text" id="login-cpf" autocomplete="username" placeholder="000.000.000-00 ou voce@exemplo.com.br" required>
-          </div>
-          <div class="field">
-            <label for="login-password">Senha *</label>
-            <input type="password" id="login-password" autocomplete="current-password" required placeholder="Sua senha">
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <button type="submit" class="btn btn-primary">Entrar</button>
-          </div>
-        </form>
-
-        <form id="register-form" class="form-grid two-col" hidden novalidate>
-          <div class="field">
-            <label for="reg-cpf">CPF único (11 dígitos) *</label>
-            <input type="text" id="reg-cpf" inputmode="numeric" placeholder="000.000.000-00" required>
-            <span class="field-hint">Validado por dígito verificador e salvo apenas em hash criptográfico.</span>
-          </div>
-          <div class="field">
-            <label for="reg-name">Nome ou apelido (privado na conta) *</label>
-            <input type="text" id="reg-name" required placeholder="Ex.: Maria da Várzea">
-          </div>
-          <div class="field">
-            <label for="reg-email">E-mail (para verificação e 2FA) *</label>
-            <input type="email" id="reg-email" autocomplete="email" required placeholder="voce@exemplo.com.br">
-            <span class="field-hint">Usado para envio do código de 6 dígitos na checagem em 2 fatores (nunca exibido publicamente).</span>
-          </div>
-          <div class="field">
-            <label for="reg-password">Criar senha (mín. 6 caracteres) *</label>
-            <input type="password" id="reg-password" minlength="6" autocomplete="new-password" required placeholder="Mínimo 6 caracteres">
-          </div>
-          <div class="field">
-            <label for="reg-housing">Situação de moradia *</label>
-            <select id="reg-housing">
-              <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
-              <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
-              <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
-            </select>
-          </div>
-          <div class="field" id="reg-cep-wrap">
-            <label for="reg-cep">CEP *</label>
-            <input type="text" id="reg-cep" inputmode="numeric" placeholder="50740-000">
-          </div>
-          <div class="field" id="reg-street-wrap">
-            <label for="reg-street">Logradouro / Rua *</label>
-            <input type="text" id="reg-street" placeholder="Ex.: Rua da Várzea, 120 (salvo apenas em hash)">
-          </div>
-            <div class="field">
-              <label for="reg-territory">Município, região/distrito ou bairro de residência / referência *</label>
-              <select id="reg-territory" required>
-                <option value="">Carregando territórios…</option>
-              </select>
-              <span class="field-hint" data-signal-i18n="reg-territory-hint">Identifica imediatamente em qual região/município você pode enviar sinais.</span>
-              <button type="button" id="btn-gps-register" class="btn btn-secondary btn-sm" style="margin-top:0.35rem;align-self:flex-start;">
-                Detectar região pelo GPS do dispositivo
-              </button>
-            </div>
-          <div class="field" id="reg-ref-facility-wrap" hidden>
-            <label for="reg-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
-            <select id="reg-ref-facility">
-              <option value="">Nenhum equipamento específico</option>
-            </select>
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <button type="submit" class="btn btn-primary">Criar conta e enviar código 2FA</button>
-          </div>
-        </form>
-
-        <div id="auth-2fa-view" class="auth-2fa-box" hidden>
-          <h3 style="margin:0 0 0.25rem;">Verificação em 2 Fatores (E-mail)</h3>
-          <p id="auth-2fa-subtitle" class="card-subtitle" style="margin:0 0 0.65rem;"></p>
-          <p id="auth-2fa-dev-hint" class="dossier-output" hidden style="margin:0 0 0.65rem;"></p>
-          <form id="auth-2fa-form" class="form-grid" novalidate>
-            <div class="field">
-              <label for="auth-2fa-code">Código de 6 dígitos enviado por e-mail *</label>
-              <input type="text" id="auth-2fa-code" class="auth-2fa-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" required>
-            </div>
-            <div class="btn-row" style="margin-top:0.25rem;">
-              <button type="submit" class="btn btn-primary">Confirmar código e entrar</button>
-              <button type="button" id="btn-auth-2fa-resend" class="btn btn-secondary btn-sm">Reenviar código</button>
-              <button type="button" id="btn-auth-2fa-back" class="btn btn-secondary btn-sm">Voltar</button>
-            </div>
-          </form>
-        </div>
-
-        <form id="govbr-complete-form" class="form-grid two-col" hidden novalidate>
-          <div class="field field-span-2">
-            <div id="govbr-complete-summary" class="dossier-output"></div>
-          </div>
-          <div class="field">
-            <label for="govbr-complete-name">Nome ou apelido (privado na conta) *</label>
-            <input type="text" id="govbr-complete-name" minlength="2" required>
-          </div>
-          <div class="field">
-            <label for="govbr-complete-email">E-mail (para 2FA e avisos)</label>
-            <input type="email" id="govbr-complete-email" autocomplete="email" placeholder="voce@exemplo.com.br">
-          </div>
-          <div class="field">
-            <label for="govbr-complete-housing">Situação de moradia *</label>
-            <select id="govbr-complete-housing">
-              <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
-              <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
-              <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
-            </select>
-          </div>
-          <div class="field" id="govbr-complete-cep-wrap">
-            <label for="govbr-complete-cep">CEP *</label>
-            <input type="text" id="govbr-complete-cep" inputmode="numeric" placeholder="50740-000">
-          </div>
-          <div class="field" id="govbr-complete-street-wrap">
-            <label for="govbr-complete-street">Logradouro / Rua *</label>
-            <input type="text" id="govbr-complete-street" placeholder="Ex.: Rua da Várzea, 120 (salvo apenas em hash)">
-          </div>
-          <div class="field">
-            <label for="govbr-complete-territory">Município, região/distrito ou bairro de residência / referência *</label>
-            <select id="govbr-complete-territory" required>
-              <option value="">Carregando territórios…</option>
-            </select>
-            <button type="button" id="btn-gps-govbr-complete" class="btn btn-secondary btn-sm" style="margin-top:0.35rem;align-self:flex-start;">
-              Detectar região pelo GPS do dispositivo
-            </button>
-          </div>
-          <div class="field" id="govbr-complete-ref-facility-wrap" hidden>
-            <label for="govbr-complete-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
-            <select id="govbr-complete-ref-facility">
-              <option value="">Nenhum equipamento específico</option>
-            </select>
-          </div>
-          <div class="btn-row field-span-2">
-            <button type="submit" class="btn btn-primary">Concluir cadastro via gov.br</button>
-            <button type="button" id="btn-govbr-complete-cancel" class="btn btn-secondary btn-sm">Cancelar</button>
-          </div>
-        </form>
-
-        <div id="auth-error-box" class="error-box" hidden role="alert"></div>
-      </div>
-
-      <div id="auth-logged-in-view" hidden>
-        <div id="auth-profile-summary"></div>
-        <div class="chip-list" style="margin-top:0.75rem;margin-bottom:0.85rem;">
-          <button type="button" class="chip active" id="btn-auth-tab-profile">Atualizar cadastro</button>
-          <button type="button" class="chip" id="btn-auth-tab-stays">Viagem / Estadia temporária</button>
-        </div>
-
-        <div id="auth-tab-profile" class="section-block">
-          <h3>Atualizar Cadastro Cidadão</h3>
-          <div id="profile-update-quota-banner" class="dossier-output" style="margin-top:0.35rem;margin-bottom:0.85rem;"></div>
-          <form id="update-profile-form" class="form-grid two-col" novalidate>
-            <div class="field">
-              <label for="edit-name">Nome ou apelido (privado na conta) *</label>
-              <input type="text" id="edit-name" minlength="2" required placeholder="Seu nome ou apelido">
-            </div>
-            <div class="field">
-              <label for="edit-email">E-mail (para verificação e 2FA)</label>
-              <input type="email" id="edit-email" autocomplete="email" placeholder="voce@exemplo.com.br">
-              <label class="auth-checkbox-row" for="edit-two-factor-email">
-                <input type="checkbox" id="edit-two-factor-email">
-                <span>Exigir checagem em 2 fatores por e-mail ao entrar</span>
-              </label>
-            </div>
-            <div class="field field-span-2" id="edit-email-verify-box" hidden>
-              <div class="dossier-output" style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:center;justify-content:space-between;">
-                <span>Seu e-mail ainda não foi verificado neste dispositivo/cadastro.</span>
-                <button type="button" id="btn-send-email-verify" class="btn btn-secondary btn-sm">Enviar código de verificação</button>
-              </div>
-              <div id="profile-email-otp-wrap" hidden style="margin-top:0.5rem;">
-                <p id="profile-email-otp-dev-hint" class="field-hint" hidden></p>
-                <div class="btn-row" style="margin-top:0.3rem;align-items:center;">
-                  <input type="text" id="profile-email-otp-code" class="auth-2fa-code-input" inputmode="numeric" maxlength="6" placeholder="000000" aria-label="Código de 6 dígitos para confirmar e-mail" style="max-width:10rem;">
-                  <button type="button" id="btn-confirm-email-verify" class="btn btn-primary btn-sm">Confirmar e-mail</button>
-                </div>
-              </div>
-            </div>
-            <div class="field">
-              <label for="edit-housing">Situação de moradia *</label>
-              <select id="edit-housing">
-                <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
-                <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
-                <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
-              </select>
-            </div>
-            <div class="field" id="edit-cep-wrap">
-              <label for="edit-cep">CEP *</label>
-              <input type="text" id="edit-cep" inputmode="numeric" placeholder="50740-000">
-            </div>
-            <div class="field" id="edit-street-wrap">
-              <label for="edit-street">Novo logradouro / Rua</label>
-              <input type="text" id="edit-street" placeholder="Deixe vazio para manter o endereço em hash">
-              <span class="field-hint">Obrigatório (mín. 3 letras) ao mudar para residência fixa; salvo apenas em hash.</span>
-            </div>
-            <div class="field">
-              <label for="edit-territory">Município, região/distrito ou bairro base *</label>
-              <select id="edit-territory" required>
-                <option value="">Carregando territórios…</option>
-              </select>
-              <button type="button" id="btn-gps-edit-profile" class="btn btn-secondary btn-sm" style="margin-top:0.35rem;align-self:flex-start;">
-                Detectar região pelo GPS do dispositivo
-              </button>
-            </div>
-            <div class="field" id="edit-ref-facility-wrap" hidden>
-              <label for="edit-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
-              <select id="edit-ref-facility">
-                <option value="">Nenhum equipamento específico</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="edit-current-password">Senha atual (só se alterar senha)</label>
-              <input type="password" id="edit-current-password" autocomplete="current-password" placeholder="Necessária para trocar a senha">
-            </div>
-            <div class="field">
-              <label for="edit-new-password">Nova senha (opcional, mín. 6 chars)</label>
-              <input type="password" id="edit-new-password" minlength="6" autocomplete="new-password" placeholder="Deixe vazio para manter a senha">
-            </div>
-            <div class="field" style="grid-column: 1 / -1;">
-              <button type="submit" id="btn-save-profile" class="btn btn-primary btn-sm">Salvar alterações no cadastro</button>
-            </div>
-          </form>
-          <div id="auth-profile-error-box" class="error-box" hidden role="alert"></div>
-        </div>
-
-        <div id="auth-tab-stays" class="section-block" hidden>
-          <h3>Viagem / Estadia Temporária / Deslocamento</h3>
-          <p class="card-subtitle" style="margin-bottom:0.6rem;" data-signal-i18n="temp-stay-sub">
-            Vai viajar, trabalhar, estudar ou permanecer temporariamente em outra RPA? Declare aqui para exercer seu direito de sinalização nessa região.
-          </p>
-          <form id="temp-stay-form" class="form-grid two-col" novalidate>
-            <div class="field">
-              <label for="stay-territory">Região / Bairro da estadia *</label>
-              <select id="stay-territory" required>
-                <option value="">Selecione a região…</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="stay-reason">Motivo *</label>
-              <select id="stay-reason">
-                <option value="travel">Viagem / Trânsito</option>
-                <option value="work_or_study">Trabalho ou Estudo</option>
-                <option value="family_care">Cuidado Familiar</option>
-                <option value="medical_treatment">Tratamento de Saúde</option>
-                <option value="temporary_residence">Estadia / Moradia Temporária</option>
-                <option value="unhoused_mobility">Deslocamento sem moradia fixa</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="stay-days">Duração (1 a 90 dias)</label>
-              <input type="number" id="stay-days" min="1" max="90" value="15">
-            </div>
-            <div class="field">
-              <label for="stay-cep">CEP do local (opcional)</label>
-              <input type="text" id="stay-cep" inputmode="numeric" placeholder="51020-000">
-            </div>
-            <div class="field" style="grid-column: 1 / -1;">
-              <button type="submit" class="btn btn-secondary btn-sm">Declarar estadia temporária</button>
-            </div>
-          </form>
-          <ul id="active-stays-list" class="item-list" style="margin-top:0.6rem;"></ul>
-        </div>
-        <div class="btn-row">
-          <button type="button" id="btn-logout" class="btn btn-danger btn-sm">Sair da conta</button>
-        </div>
-      </div>
-      </div>
-    </section>
-
-    <!-- BUSCADOR UNIFICADO (PÁGINA · WEB DUCKDUCKGO · IA DEEPSEEK) -->
-    <section id="omnibox-stage" class="omnibox-stage" aria-label="Buscador rápido da página, web e IA">
-      <div class="omnibox-shell">
-        <div class="omnibox-top-row">
-          <div class="omnibox-modes" role="tablist" aria-label="Modo de busca">
-            <button
-              type="button"
-              role="tab"
-              class="omnibox-mode-btn active"
-              data-omni-mode="page"
-              aria-selected="true"
-              title="Atalho: Alt+1"
-            >
-              <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
-              </svg>
-              <span>Na página</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="omnibox-mode-btn"
-              data-omni-mode="web"
-              aria-selected="false"
-              title="Atalho: Alt+2"
-            >
-              <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>
-              </svg>
-              <span>Web · DuckDuckGo</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="omnibox-mode-ai"
-              class="omnibox-mode-btn"
-              data-omni-mode="ai"
-              aria-selected="false"
-              title="Atalho: Alt+3"
-            >
-              <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-              </svg>
-              <span id="omnibox-mode-ai-label">IA · Multi-API / BYOK</span>
-            </button>
-          </div>
-          <span id="omnibox-kbd-hint" class="omnibox-kbd-hint">Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd></span>
-        </div>
-
-        <form id="omnibox-form" class="omnibox-input-row" role="search" novalidate>
-          <label for="omnibox-input" class="sr-only">Buscar na página, no DuckDuckGo ou perguntar à IA</label>
-          <svg class="omnibox-search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
-          </svg>
-          <input
-            type="search"
-            id="omnibox-input"
-            class="omnibox-input"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="Ir rápido para aba, bairro, RPA, UF, tema ou ação…"
-          >
-          <button
-            type="button"
-            id="omnibox-clear-btn"
-            class="omnibox-clear-btn"
-            hidden
-            aria-label="Limpar busca"
-            title="Limpar"
-          >
-            <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-            <span>Limpar</span>
-          </button>
-          <button type="submit" id="omnibox-submit-btn" class="btn btn-primary btn-sm omnibox-submit-btn">
-            <svg id="omnibox-submit-icon" class="omnibox-btn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
-            </svg>
-            <span id="omnibox-submit-label">Ir</span>
-          </button>
-        </form>
-
-        <div id="omnibox-ai-offline-notice" class="omnibox-ai-offline-notice" hidden role="note">
-          <span class="omnibox-ai-offline-text">
-            A opção de IA está desativada neste servidor online porque nenhuma API foi configurada.
-          </span>
-          <button type="button" id="omnibox-local-install-link" class="omnibox-inline-link">
-            Ver passo a passo de instalação local (requer macOS ou Linux)
-          </button>
-        </div>
-
-        <div id="omnibox-ai-key-bar" class="omnibox-ai-key-bar" hidden>
-          <label for="omnibox-deepseek-key" class="omnibox-ai-key-label">
-            <strong>BYOK (caminho principal · custo zero):</strong> escolha o provedor e informe sua chave API (<code>x-llm-api-key</code> / <code>x-deepseek-api-key</code>) apenas nesta aba:
-          </label>
-          <div class="omnibox-ai-key-controls" style="flex-wrap:wrap;gap:0.4rem;">
-            <select id="omnibox-llm-provider" class="omnibox-ai-key-input" aria-label="Provedor de IA">
-              <option value="deepseek">DeepSeek</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic Claude</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="groq">Groq</option>
-              <option value="mistral">Mistral</option>
-              <option value="xai">xAI (Grok)</option>
-              <option value="ollama">Ollama (Local)</option>
-              <option value="lmstudio">LM Studio (Local)</option>
-              <option value="openai_compatible">OpenAI-Compatível</option>
-            </select>
-            <input
-              type="password"
-              id="omnibox-deepseek-key"
-              class="omnibox-ai-key-input"
-              placeholder="sk-… (chave BYOK salva apenas nesta aba)"
-              autocomplete="off"
-            >
-            <input
-              type="url"
-              id="omnibox-llm-base-url"
-              class="omnibox-ai-key-input"
-              placeholder="URL base (opcional, usa padrão do provedor)"
-              autocomplete="off"
-            >
-            <input
-              type="text"
-              id="omnibox-llm-model"
-              class="omnibox-ai-key-input"
-              placeholder="Modelo opcional (ex.: deepseek-chat)"
-              autocomplete="off"
-            >
-            <button type="button" id="omnibox-save-key-btn" class="btn btn-secondary btn-sm">
-              <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
-              </svg>
-              <span>Usar BYOK na sessão</span>
-            </button>
-          </div>
-        </div>
-
-        <div id="omnibox-results" class="omnibox-results" hidden aria-live="polite"></div>
-      </div>
-    </section>
-
-    <!-- TAB 0: REPUTAÇÃO & RANKING ("RECLAME AQUI DO SERVIÇO PÚBLICO") -->
-    <section id="panel-reputacao" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputacao" hidden>
-      <article class="card" style="margin-bottom: 1rem;">
-        <h2 class="card-title">Vitrine Pública de Reputação (Piso de Leontief · Anti-Maquiagem)</h2>
-        <p class="card-subtitle">
-          Compare a resolutividade real confirmada em campo de órgãos, equipamentos públicos, RPAs e mandatos. O selo é definido pelo <strong>pior dos 3 eixos</strong> (sem maquiagem por média) e exibido ao lado do <strong>Selo de Carga Estrutural</strong> para separar omissão de subfinanciamento.
-        </p>
-        <div class="filter-bar">
-          <div class="field">
-            <label for="rep-entity-type">Perfil público</label>
-            <select id="rep-entity-type">
-              <option value="authority">Órgãos, Secretarias e Conselhos Tutelares</option>
-              <option value="facility">Equipamentos (Creches, Escolas, UBS, CRAS, CTs)</option>
-              <option value="contractor">Contratadas / Empresas / OSs (CNPJ &amp; Contratos)</option>
-              <option value="territory">Territórios (RPAs e Bairros)</option>
-              <option value="mandate">Mandatos Parlamentares (Base TSE)</option>
-            </select>
-          </div>
-          <div class="field field-span-2">
-            <label for="rep-search">Buscar por nome ou bairro</label>
-            <input type="text" id="rep-search" placeholder="Ex.: Educação, Conselho Tutelar, Várzea, UBS…">
-          </div>
-          <div class="field" style="justify-content: flex-end;">
-            <button type="button" id="btn-rep-search" class="btn btn-primary">Buscar</button>
-          </div>
-        </div>
-      </article>
-
-      <div class="split-grid curadoria-grid reputation-split">
-        <div class="reputation-ranking-slot">
-          <article class="card reputation-ranking-card">
-            <h2 class="card-title">Ranking &amp; Perfis</h2>
-            <p class="card-subtitle">Selecione um item para abrir os 3 eixos Leontief, o selo de carga e o histórico de chamados.</p>
-            <ul id="reputation-list" class="item-list reputation-scroll-list" aria-live="polite">
-              <li class="empty-state">Carregando vitrine de reputação…</li>
-            </ul>
-          </article>
-        </div>
-
-        <article class="card" id="reputation-profile-card" aria-live="polite">
-          <h2 class="card-title">Perfil de Reputação</h2>
-          <p class="empty-state">Selecione um órgão, equipamento, contratada, território ou mandato ao lado para ver detalhes.</p>
-        </article>
-      </div>
-
-      <article class="card" style="margin-top: 1rem;">
-        <div class="item-head">
-          <div>
-            <h2 class="card-title" style="margin-bottom:0.15rem;">Auditoria Proativa Sistema 3* — Silêncio de Alto Valor</h2>
-            <p class="card-subtitle" style="margin:0;">
-              Zero reclamações não significa qualidade: contratos públicos de alto valor pago sem relatos nem vistorias comunitárias entram aqui como prioridade de verificação em campo.
-            </p>
-          </div>
-          <button type="button" id="btn-refresh-s3star" class="btn btn-secondary btn-sm">Atualizar fila 3*</button>
-        </div>
-        <ul id="s3star-silent-list" class="item-list" aria-live="polite">
-          <li class="empty-state">Carregando fila de auditoria proativa…</li>
-        </ul>
-      </article>
-
-      <!-- PAINEL DE RASTREABILIDADE DO CAPITAL & ALERTAS QSA (FASE 5B) -->
-      <article class="card" style="margin-top: 1rem;" id="capital-traceability-card">
-        <div class="item-head">
-          <div>
-            <h2 class="card-title" style="margin-bottom:0.15rem;">Rastreabilidade do Capital &amp; Alertas QSA (PNCP · RFB · TSE · TransfereGov)</h2>
-            <p class="card-subtitle" style="margin:0;">
-              Contratos públicos reais (PNCP), cruzamento societário QSA (Receita Federal × TSE 2022/2024/2026) e emendas parlamentares na cidade ativa.
-            </p>
-          </div>
-          <button type="button" id="btn-refresh-capital" class="btn btn-secondary btn-sm">Atualizar capital</button>
-        </div>
-        <div class="subtab-bar" role="tablist" aria-label="Camadas de rastreabilidade do capital">
-          <button type="button" class="chip active js-capital-subtab" data-capital-tab="contracts" aria-selected="true">Contratos PNCP (<span id="cap-count-contracts">0</span>)</button>
-          <button type="button" class="chip js-capital-subtab" data-capital-tab="qsa" aria-selected="false">Alertas QSA × TSE (<span id="cap-count-qsa">0</span>)</button>
-          <button type="button" class="chip js-capital-subtab" data-capital-tab="amendments" aria-selected="false">Emendas Parlamentares (<span id="cap-count-amendments">0</span>)</button>
-        </div>
-        <div id="capital-panel-contracts" aria-live="polite">
-          <p class="empty-state">Carregando contratos públicos reais…</p>
-        </div>
-        <div id="capital-panel-qsa" hidden aria-live="polite">
-          <p class="empty-state">Carregando alertas societários QSA…</p>
-        </div>
-        <div id="capital-panel-amendments" hidden aria-live="polite">
-          <p class="empty-state">Carregando emendas parlamentares…</p>
-        </div>
-      </article>
-
-      <!-- MAPA INTERATIVO DO BRASIL (27 UFs) & COMPARADOR ENTRE MUNICÍPIOS (FASE 5B) -->
-      <div class="split-grid" style="margin-top: 1rem;">
-        <article class="card" id="brazil-states-card">
-          <div class="item-head">
-            <div>
-              <h2 class="card-title" style="margin-bottom:0.15rem;">Mapa Interativo do Brasil (27 UFs)</h2>
-              <p class="card-subtitle" style="margin:0;">
-                Clique em qualquer Estado (UF) para filtrar municípios ativos ou explorar o catálogo IBGE daquela UF.
-              </p>
-            </div>
-            <button type="button" id="btn-refresh-states-overview" class="btn btn-secondary btn-sm">Atualizar</button>
-          </div>
-          <div id="brazil-uf-map" class="brazil-map-wrap" style="margin-top:0.65rem;" aria-label="Mapa interativo dos 27 estados do Brasil">
-            <p class="empty-state">Carregando panorama nacional das 27 UFs…</p>
-          </div>
-          <div id="brazil-uf-detail" class="item-meta" style="margin-top:0.6rem;" aria-live="polite"></div>
-        </article>
-
-        <article class="card" id="municipality-comparator-card">
-          <h2 class="card-title" style="margin-bottom:0.15rem;">Comparador entre Municípios (2 a 4 cidades)</h2>
-          <p class="card-subtitle" style="margin:0 0 0.65rem;">
-            Compare lado a lado Responsividade Cívica, Resultado Oficial, IDEB, Mortalidade Infantil, Saneamento, Renda, PIB, LOA, Contratos PNCP e Omissões Verificadas.
-          </p>
-          <div class="form-grid two-col" id="compare-city-selectors">
-            <div class="field">
-              <label for="compare-city-1">Cidade 1</label>
-              <select id="compare-city-1" class="js-compare-select"></select>
-            </div>
-            <div class="field">
-              <label for="compare-city-2">Cidade 2</label>
-              <select id="compare-city-2" class="js-compare-select"></select>
-            </div>
-            <div class="field">
-              <label for="compare-city-3">Cidade 3 (opcional)</label>
-              <select id="compare-city-3" class="js-compare-select"></select>
-            </div>
-            <div class="field">
-              <label for="compare-city-4">Cidade 4 (opcional)</label>
-              <select id="compare-city-4" class="js-compare-select"></select>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btn-run-compare" class="btn btn-primary btn-sm">Comparar municípios</button>
-          </div>
-          <div id="compare-result-wrap" aria-live="polite">
-            <p class="empty-state">Selecione 2 a 4 cidades ativas e clique em "Comparar municípios".</p>
-          </div>
-        </article>
-      </div>
-    </section>
     <!-- TAB 1: TERRITÓRIO -->
     <section id="panel-territorio" class="tab-panel" role="tabpanel" aria-labelledby="tab-territorio">
       <section id="city-hero-stage" class="city-hero" aria-label="Panorama da cidade ativa">
@@ -1087,7 +473,7 @@ OPENAI_API_KEY="sk-..."
             <span class="hero-dot" aria-hidden="true">·</span>
             <span id="hero-palette-desc" class="hero-palette-tag">Cores oficiais por estado</span>
           </div>
-          <h2 id="hero-city-name" class="city-hero-title">Carregando cidade…</h2>
+          <h1 id="hero-city-name" class="city-hero-title">Capiba · Brasil</h1>
           <div class="city-hero-meta">
             <span id="hero-scope-pill" class="badge badge-primary">Município inteiro</span>
             <span id="hero-ibge-code" class="hero-ibge-pill mono">IBGE —</span>
@@ -1133,7 +519,7 @@ OPENAI_API_KEY="sk-..."
               Toque em uma região/distrito no mapa ou escolha um bairro para consultar dados do Censo IBGE 2022, rede pública e Conselho Tutelar.
             </p>
             <div id="rpa-map-container" class="map-frame" aria-label="Mapa vetorial interativo do município selecionado">
-              <p class="empty-state">Carregando mapa territorial…</p>
+              <p class="empty-state">Aguardando seleção do município…</p>
             </div>
             <div id="rpa-chips" class="chip-list" aria-label="Seleção rápida de região ou distrito"></div>
             <div class="section-block" id="bairro-filter-block">
@@ -1150,7 +536,163 @@ OPENAI_API_KEY="sk-..."
         <div>
           <article class="card" id="territory-dossier-card" aria-live="polite">
             <h2 class="card-title">Dossiê Territorial</h2>
-            <p class="empty-state">Selecione uma RPA no mapa para carregar o dossiê territorial.</p>
+            <p class="empty-state">Selecione uma região no mapa para carregar o dossiê territorial.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 0: REPUTAÇÃO & RANKING ("RECLAME AQUI DO SERVIÇO PÚBLICO") -->
+    <section id="panel-reputacao" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputacao" hidden>
+      <div class="section-subtabs" role="tablist" aria-label="Visões de reputação e dinheiro público">
+        <button type="button" role="tab" id="subtab-rep-vitrine" class="chip active js-rep-subtab" data-rep-subtab="vitrine" aria-selected="true" aria-controls="rep-subpanel-vitrine" tabindex="0">Vitrine 4D</button>
+        <button type="button" role="tab" id="subtab-rep-auditoria3" class="chip js-rep-subtab" data-rep-subtab="auditoria3" aria-selected="false" aria-controls="rep-subpanel-auditoria3" tabindex="-1">Sistema 3*</button>
+        <button type="button" role="tab" id="subtab-rep-capital" class="chip js-rep-subtab" data-rep-subtab="capital" aria-selected="false" aria-controls="rep-subpanel-capital" tabindex="-1">Dinheiro Público</button>
+        <button type="button" role="tab" id="subtab-rep-brasil" class="chip js-rep-subtab" data-rep-subtab="brasil" aria-selected="false" aria-controls="rep-subpanel-brasil" tabindex="-1">Brasil 27 UFs &amp; Comparador</button>
+      </div>
+
+      <div id="rep-subpanel-vitrine" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-vitrine">
+        <article class="card u-mb-lg">
+          <h2 class="card-title">Vitrine Pública de Reputação (Piso de Leontief · Anti-Maquiagem)</h2>
+          <p class="card-subtitle">
+            Compare a resolutividade real confirmada em campo de órgãos, equipamentos públicos, regiões e mandatos. O selo é definido pelo <strong>pior dos 3 eixos</strong> e exibido ao lado da carga estrutural para separar omissão de subfinanciamento.
+          </p>
+          <div class="filter-bar">
+            <div class="field">
+              <label for="rep-entity-type">Perfil público</label>
+              <select id="rep-entity-type">
+                <option value="authority">Órgãos, Secretarias e Conselhos Tutelares</option>
+                <option value="facility">Equipamentos (Creches, Escolas, UBS, CRAS, CTs)</option>
+                <option value="contractor">Contratadas / Empresas / OSs (CNPJ &amp; Contratos)</option>
+                <option value="territory">Territórios (Regiões, Distritos e Bairros)</option>
+                <option value="mandate">Mandatos Parlamentares (Base TSE)</option>
+              </select>
+            </div>
+            <div class="field field-span-2">
+              <label for="rep-search">Buscar por nome ou bairro</label>
+              <input type="text" id="rep-search" placeholder="Ex.: Educação, Conselho Tutelar, Centro, UBS…">
+            </div>
+            <div class="field u-justify-end">
+              <button type="button" id="btn-rep-search" class="btn btn-primary">Buscar</button>
+            </div>
+          </div>
+        </article>
+
+        <div class="split-grid curadoria-grid reputation-split">
+          <div class="reputation-ranking-slot">
+            <article class="card reputation-ranking-card">
+              <h2 class="card-title">Ranking &amp; Perfis</h2>
+              <p class="card-subtitle">Selecione um item para abrir a leitura rápida e a auditoria forense.</p>
+              <ul id="reputation-list" class="item-list reputation-scroll-list" aria-live="polite">
+                <li class="empty-state">Carregando vitrine de reputação…</li>
+              </ul>
+            </article>
+          </div>
+
+          <div>
+            <button type="button" id="btn-rep-back-to-list" class="btn btn-secondary btn-sm mobile-back-btn" hidden>
+              ← Voltar ao ranking
+            </button>
+            <article class="card" id="reputation-profile-card" aria-live="polite">
+              <h2 class="card-title">Perfil de Reputação</h2>
+              <p class="empty-state">Selecione um órgão, equipamento, contratada, território ou mandato para ver detalhes.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+
+      <div id="rep-subpanel-auditoria3" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-auditoria3" hidden>
+        <article class="card">
+          <div class="item-head">
+            <div>
+              <h2 class="card-title u-mb-xs">Auditoria Proativa Sistema 3* — Silêncio de Alto Valor</h2>
+              <p class="card-subtitle u-m-0">
+                Zero reclamações não significa qualidade: contratos públicos de alto valor pago sem relatos nem vistorias comunitárias entram aqui como prioridade de verificação em campo.
+              </p>
+            </div>
+            <button type="button" id="btn-refresh-s3star" class="btn btn-secondary btn-sm">Atualizar fila 3*</button>
+          </div>
+          <ul id="s3star-silent-list" class="item-list" aria-live="polite">
+            <li class="empty-state">Carregando fila de auditoria proativa…</li>
+          </ul>
+        </article>
+      </div>
+
+      <div id="rep-subpanel-capital" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-capital" hidden>
+        <article class="card" id="capital-traceability-card">
+          <div class="item-head">
+            <div>
+              <h2 class="card-title u-mb-xs">Rastreabilidade do Capital &amp; Alertas QSA (PNCP · RFB · TSE · TransfereGov)</h2>
+              <p class="card-subtitle u-m-0">
+                Contratos públicos reais (PNCP), cruzamento societário QSA (Receita Federal × TSE 2022/2024/2026) e emendas parlamentares na cidade ativa.
+              </p>
+            </div>
+            <button type="button" id="btn-refresh-capital" class="btn btn-secondary btn-sm">Atualizar capital</button>
+          </div>
+          <div class="subtab-bar" role="tablist" aria-label="Camadas de rastreabilidade do capital">
+            <button type="button" class="chip active js-capital-subtab" data-capital-tab="contracts" aria-selected="true">Contratos PNCP (<span id="cap-count-contracts">0</span>)</button>
+            <button type="button" class="chip js-capital-subtab" data-capital-tab="qsa" aria-selected="false">Alertas QSA × TSE (<span id="cap-count-qsa">0</span>)</button>
+            <button type="button" class="chip js-capital-subtab" data-capital-tab="amendments" aria-selected="false">Emendas Parlamentares (<span id="cap-count-amendments">0</span>)</button>
+          </div>
+          <div id="capital-panel-contracts" aria-live="polite">
+            <p class="empty-state">Carregando contratos públicos reais…</p>
+          </div>
+          <div id="capital-panel-qsa" hidden aria-live="polite">
+            <p class="empty-state">Carregando alertas societários QSA…</p>
+          </div>
+          <div id="capital-panel-amendments" hidden aria-live="polite">
+            <p class="empty-state">Carregando emendas parlamentares…</p>
+          </div>
+        </article>
+      </div>
+
+      <div id="rep-subpanel-brasil" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-brasil" hidden>
+        <div class="split-grid">
+          <article class="card" id="brazil-states-card">
+            <div class="item-head">
+              <div>
+                <h2 class="card-title u-mb-xs">Mapa Interativo do Brasil (27 UFs)</h2>
+                <p class="card-subtitle u-m-0">
+                  Clique em qualquer Estado (UF) para filtrar municípios ativos ou explorar o catálogo IBGE daquela UF.
+                </p>
+              </div>
+              <button type="button" id="btn-refresh-states-overview" class="btn btn-secondary btn-sm">Atualizar</button>
+            </div>
+            <div id="brazil-uf-map" class="brazil-map-wrap u-mt-sm" aria-label="Mapa interativo dos 27 estados do Brasil">
+              <p class="empty-state">Carregando panorama nacional das 27 UFs…</p>
+            </div>
+            <div id="brazil-uf-detail" class="item-meta u-mt-sm" aria-live="polite"></div>
+          </article>
+
+          <article class="card" id="municipality-comparator-card">
+            <h2 class="card-title u-mb-xs">Comparador entre Municípios (2 a 4 cidades)</h2>
+            <p class="card-subtitle u-mb-sm">
+              Compare lado a lado Responsividade Cívica, Resultado Oficial, IDEB, Mortalidade Infantil, Saneamento, Renda, PIB, LOA, Contratos PNCP e Omissões Verificadas.
+            </p>
+            <div class="form-grid two-col" id="compare-city-selectors">
+              <div class="field">
+                <label for="compare-city-1">Cidade 1</label>
+                <select id="compare-city-1" class="js-compare-select"></select>
+              </div>
+              <div class="field">
+                <label for="compare-city-2">Cidade 2</label>
+                <select id="compare-city-2" class="js-compare-select"></select>
+              </div>
+              <div class="field">
+                <label for="compare-city-3">Cidade 3 (opcional)</label>
+                <select id="compare-city-3" class="js-compare-select"></select>
+              </div>
+              <div class="field">
+                <label for="compare-city-4">Cidade 4 (opcional)</label>
+                <select id="compare-city-4" class="js-compare-select"></select>
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-run-compare" class="btn btn-primary btn-sm">Comparar municípios</button>
+            </div>
+            <div id="compare-result-wrap" aria-live="polite">
+              <p class="empty-state">Selecione 2 a 4 cidades ativas e clique em "Comparar municípios".</p>
+            </div>
           </article>
         </div>
       </div>
@@ -1163,7 +705,6 @@ OPENAI_API_KEY="sk-..."
         <p>
           O Capiba recebe exclusivamente relatos <strong>coletivos, estruturais ou de ouvidoria de serviço público</strong>.
           <strong>Nunca</strong> informe nome, CPF, RG, telefone, endereço residencial ou situação individual de criança ou adolescente.
-          Para denúncias individuais de abuso, violência ou negligência, acione imediatamente os canais oficiais sigilosos:
         </p>
         <div class="emergency-actions">
           <a class="btn btn-danger btn-sm" href="tel:100">Ligar Disque 100 (Direitos Humanos)</a>
@@ -1185,26 +726,16 @@ OPENAI_API_KEY="sk-..."
           <form id="signal-form" novalidate>
             <div class="form-grid">
               <div class="field">
-                <label for="signal-territory">Território (RPA ou Bairro) *</label>
+                <label for="signal-territory">Território (Região / Distrito ou Bairro) *</label>
                 <select id="signal-territory" name="territory_id" required>
                   <option value="">Carregando territórios…</option>
                 </select>
-                <div class="btn-row" style="margin-top:0.35rem;align-items:center;">
+                <div class="btn-row u-mt-xs u-items-center">
                   <button type="button" id="btn-gps-signal" class="btn btn-secondary btn-sm">
                     Confirmar localização pelo GPS do dispositivo
                   </button>
                   <span id="signal-gps-status" class="field-hint">Opcional · coordenadas nunca são gravadas no servidor (LGPD).</span>
                 </div>
-              </div>
-
-              <div class="field">
-                <label for="signal-facility">Equipamento público relacionado (opcional)</label>
-                <select id="signal-facility" name="facility_id">
-                  <option value="">Nenhum equipamento específico</option>
-                </select>
-                <span class="field-hint">
-                  Ao escolher uma escola, creche, UBS ou CRAS, o sistema infere automaticamente se a gestão é municipal ou estadual.
-                </span>
               </div>
 
               <div class="field">
@@ -1227,17 +758,6 @@ OPENAI_API_KEY="sk-..."
               </div>
 
               <div class="field">
-                <label for="signal-sphere">Esfera federativa (opcional)</label>
-                <select id="signal-sphere" name="federative_sphere">
-                  <option value="">Automática pelo equipamento / regra local</option>
-                  <option value="sub_municipal">Submunicipal (Região / Distrito / Conselho Tutelar)</option>
-                  <option value="municipal">Municipal (Prefeitura / Câmara Municipal)</option>
-                  <option value="state">Estadual (Governo Estadual / Assembleia / MP)</option>
-                  <option value="federal">Federal (União / Ministérios / MPF / TCU)</option>
-                </select>
-              </div>
-
-              <div class="field">
                 <label>Gravidade / Urgência coletiva (1 a 5) *</label>
                 <div class="severity-group" role="radiogroup" aria-label="Gravidade de 1 a 5">
                   <label class="severity-option">
@@ -1246,7 +766,7 @@ OPENAI_API_KEY="sk-..."
                   </label>
                   <label class="severity-option">
                     <input type="radio" name="severity" value="2">
-                    <span>2<small>Moderada</small></span>
+                    <span>2<small>Mod.</small></span>
                   </label>
                   <label class="severity-option">
                     <input type="radio" name="severity" value="3" checked>
@@ -1258,31 +778,8 @@ OPENAI_API_KEY="sk-..."
                   </label>
                   <label class="severity-option">
                     <input type="radio" name="severity" value="5">
-                    <span>5<small>Crítica</small></span>
+                    <span>5<small>Crít.</small></span>
                   </label>
-                </div>
-              </div>
-
-              <div class="field">
-                <label for="signal-ext-channel">Protocolo oficial já aberto? (opcional — 156, Fala.BR, SEI, LAI)</label>
-                <div class="form-grid two-col">
-                  <select id="signal-ext-channel" name="external_protocol_channel">
-                    <option value="">Sem protocolo externo vinculado</option>
-                    <option value="ouvidoria_156">Ouvidoria Municipal / 156</option>
-                    <option value="conecta_recife_156">Conecta Recife / 156</option>
-                    <option value="fala_br">Fala.BR (CGU)</option>
-                    <option value="sei">SEI / Protocolo Eletrônico</option>
-                    <option value="lai">Pedido LAI</option>
-                    <option value="ouvidoria_mp">Ouvidoria do MP</option>
-                    <option value="tce">Ouvidoria do TCE/TCU</option>
-                    <option value="outro">Outro canal oficial</option>
-                  </select>
-                  <input
-                    type="text"
-                    id="signal-ext-code"
-                    name="external_protocol_code"
-                    placeholder="Nº do protocolo (ex.: 156-2026-009841)"
-                  >
                 </div>
               </div>
 
@@ -1295,8 +792,61 @@ OPENAI_API_KEY="sk-..."
                   required
                   placeholder="Ex.: Falta de atendimento odontológico e fila de 3 meses na UBS da região, afetando famílias do bairro."
                 ></textarea>
-                <span class="field-hint">Descreva o serviço, equipamento ou órgão — nunca cite nomes pessoais de servidores da ponta, alunos, pacientes, CPF ou telefone.</span>
+                <div class="form-counter-row">
+                  <span class="field-hint">Nunca cite nomes pessoais, CPF, RG ou telefone.</span>
+                  <span id="signal-summary-counter">0/500</span>
+                </div>
+                <p id="signal-pii-hint" class="domain-validation-hint invalid" hidden role="status"></p>
               </div>
+
+              <details class="form-optional-details">
+                <summary>Detalhes opcionais (equipamento, esfera, protocolo 156 / Fala.BR / SEI)</summary>
+                <div class="form-grid u-mt-sm">
+                  <div class="field">
+                    <label for="signal-facility">Equipamento público relacionado (opcional)</label>
+                    <select id="signal-facility" name="facility_id">
+                      <option value="">Nenhum equipamento específico</option>
+                    </select>
+                    <span class="field-hint">
+                      Ao escolher uma escola, creche, UBS ou CRAS, o sistema infere automaticamente se a gestão é municipal ou estadual.
+                    </span>
+                  </div>
+
+                  <div class="field">
+                    <label for="signal-sphere">Esfera federativa (opcional)</label>
+                    <select id="signal-sphere" name="federative_sphere">
+                      <option value="">Automática pelo equipamento / regra local</option>
+                      <option value="sub_municipal">Submunicipal (Região / Distrito / Conselho Tutelar)</option>
+                      <option value="municipal">Municipal (Prefeitura / Câmara Municipal)</option>
+                      <option value="state">Estadual (Governo Estadual / Assembleia / MP)</option>
+                      <option value="federal">Federal (União / Ministérios / MPF / TCU)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="signal-ext-channel">Protocolo oficial já aberto? (156, Fala.BR, SEI, LAI)</label>
+                    <div class="form-grid two-col">
+                      <select id="signal-ext-channel" name="external_protocol_channel">
+                        <option value="">Sem protocolo externo vinculado</option>
+                        <option value="ouvidoria_156">Ouvidoria Municipal / 156</option>
+                        <option id="opt-conecta-recife-156" value="conecta_recife_156" hidden>Conecta Recife / 156</option>
+                        <option value="fala_br">Fala.BR (CGU)</option>
+                        <option value="sei">SEI / Protocolo Eletrônico</option>
+                        <option value="lai">Pedido LAI</option>
+                        <option value="ouvidoria_mp">Ouvidoria do MP</option>
+                        <option value="tce">Ouvidoria do TCE/TCU</option>
+                        <option value="outro">Outro canal oficial</option>
+                      </select>
+                      <input
+                        type="text"
+                        id="signal-ext-code"
+                        name="external_protocol_code"
+                        placeholder="Nº do protocolo (ex.: 156-2026-009841)"
+                      >
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div class="btn-row">
@@ -1329,206 +879,229 @@ OPENAI_API_KEY="sk-..."
     <section id="panel-curadoria" class="tab-panel" role="tabpanel" aria-labelledby="tab-curadoria" hidden>
       <article id="ledger-audit-card" class="ledger-banner" aria-live="polite">
         <div>
-          <h2 class="card-title" style="margin-bottom: 0.2rem;">Auditoria do Ledger Criptográfico (SHA-256 + Merkle)</h2>
-          <p id="ledger-audit-summary" class="card-subtitle" style="margin: 0;">Carregando verificação da cadeia…</p>
-          <p id="ledger-audit-hashes" class="mono" style="margin: 0.35rem 0 0; color: var(--ink-muted);"></p>
-          <div id="ledger-wasm-status" class="chip-list" style="margin-top: 0.45rem;"></div>
+          <h2 class="card-title u-mb-xs">Auditoria do Ledger Criptográfico (SHA-256 + Merkle)</h2>
+          <p id="ledger-audit-summary" class="card-subtitle u-m-0">Carregando verificação da cadeia…</p>
+          <p id="ledger-audit-hashes" class="mono u-mt-xs u-mb-0 u-text-muted"></p>
+          <div id="ledger-wasm-status" class="chip-list u-mt-xs"></div>
         </div>
-        <div class="btn-row" style="margin-top: 0;">
+        <div class="btn-row u-mt-0">
           <button type="button" id="btn-verify-ledger" class="btn btn-secondary btn-sm">Verificar cadeia</button>
           <button type="button" id="btn-create-checkpoint" class="btn btn-primary btn-sm">Gerar checkpoint Merkle</button>
         </div>
       </article>
 
-      <article class="card" style="margin-bottom: 1rem;">
-        <div class="filter-bar">
-          <div class="field">
-            <label for="filter-territory">Território</label>
-            <select id="filter-territory">
-              <option value="">Todos os territórios</option>
-            </select>
+      <div class="section-subtabs" role="tablist" aria-label="Áreas de curadoria, proteção e auditoria">
+        <button type="button" role="tab" id="subtab-cur-sinais" class="chip active js-cur-subtab" data-cur-subtab="sinais" aria-selected="true" aria-controls="cur-subpanel-sinais" tabindex="0">Sinais &amp; Peças</button>
+        <button type="button" role="tab" id="subtab-cur-cofre" class="chip js-cur-subtab" data-cur-subtab="cofre" aria-selected="false" aria-controls="cur-subpanel-cofre" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
+        <button type="button" role="tab" id="subtab-cur-canais" class="chip js-cur-subtab" data-cur-subtab="canais" aria-selected="false" aria-controls="cur-subpanel-canais" tabindex="-1">Canais .gov.br</button>
+      </div>
+
+      <div id="cur-subpanel-sinais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-sinais">
+        <article class="card u-mb-lg">
+          <div class="filter-bar">
+            <div class="field">
+              <label for="filter-territory">Território</label>
+              <select id="filter-territory">
+                <option value="">Todos os territórios</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-tier">Camada de confiança</label>
+              <select id="filter-tier">
+                <option value="">Todas as camadas</option>
+                <option value="logged">Registrado (logged)</option>
+                <option value="flagged_anomaly">Anomalia / Burst</option>
+                <option value="corroborated">Corroborado</option>
+                <option value="alert_ready">Pronto p/ Alerta</option>
+                <option value="dispatched">Despachado</option>
+                <option value="response_under_review">Resposta em Revisão</option>
+                <option value="escalated">Escalonado</option>
+                <option value="resolved_confirmed">Resolvido e Confirmado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-stage">Estágio mínimo</label>
+              <select id="filter-stage">
+                <option value="">Qualquer estágio (1–4)</option>
+                <option value="1">Estágio 1+ (Operacional)</option>
+                <option value="2">Estágio 2+ (Controle Político/TSE)</option>
+                <option value="3">Estágio 3+ (MP/Defensoria/TCE)</option>
+                <option value="4">Estágio 4 (Federativo)</option>
+              </select>
+            </div>
+            <div class="field u-justify-end">
+              <button type="button" id="btn-refresh-signals" class="btn btn-secondary">Atualizar lista</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="filter-tier">Camada de confiança</label>
-            <select id="filter-tier">
-              <option value="">Todas as camadas</option>
-              <option value="logged">Registrado (logged)</option>
-              <option value="flagged_anomaly">Anomalia / Burst</option>
-              <option value="corroborated">Corroborado</option>
-              <option value="alert_ready">Pronto p/ Alerta</option>
-              <option value="dispatched">Despachado</option>
-              <option value="response_under_review">Resposta em Revisão</option>
-              <option value="escalated">Escalonado</option>
-              <option value="resolved_confirmed">Resolvido e Confirmado</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="filter-stage">Estágio mínimo</label>
-            <select id="filter-stage">
-              <option value="">Qualquer estágio (1–4)</option>
-              <option value="1">Estágio 1+ (Operacional)</option>
-              <option value="2">Estágio 2+ (Controle Político/TSE)</option>
-              <option value="3">Estágio 3+ (MP/Defensoria/TCE)</option>
-              <option value="4">Estágio 4 (Federativo)</option>
-            </select>
-          </div>
-          <div class="field" style="justify-content: flex-end;">
-            <button type="button" id="btn-refresh-signals" class="btn btn-secondary">Atualizar lista</button>
+        </article>
+
+        <div class="split-grid curadoria-grid">
+          <article class="card">
+            <h2 class="card-title" data-signal-i18n="curation-list-title">Sinais Registrados</h2>
+            <p class="card-subtitle" data-signal-i18n="curation-list-sub">Selecione um sinal para corroborar, gerar dossiê verificável ou auditar respostas.</p>
+            <ul id="signals-list" class="item-list" aria-live="polite">
+              <li class="empty-state" data-signal-i18n="curation-list-loading">Carregando sinais…</li>
+            </ul>
+          </article>
+
+          <div>
+            <button type="button" id="btn-cur-back-to-list" class="btn btn-secondary btn-sm mobile-back-btn" hidden>
+              ← Voltar à lista de sinais
+            </button>
+            <article class="card" id="signal-detail-card" aria-live="polite">
+              <h2 class="card-title" data-signal-i18n="curation-detail-title">Painel de Curadoria do Sinal</h2>
+              <p class="empty-state" data-signal-i18n="curation-detail-empty">Selecione um sinal na lista para inspecionar e agir.</p>
+            </article>
           </div>
         </div>
-      </article>
+      </div>
 
-      <div class="split-grid curadoria-grid">
-        <article class="card">
-          <h2 class="card-title" data-signal-i18n="curation-list-title">Sinais Registrados</h2>
-          <p class="card-subtitle" data-signal-i18n="curation-list-sub">Selecione um sinal para corroborar, gerar dossiê verificável ou auditar respostas.</p>
-          <ul id="signals-list" class="item-list" aria-live="polite">
-            <li class="empty-state" data-signal-i18n="curation-list-loading">Carregando sinais…</li>
-          </ul>
-        </article>
+      <!-- COFRE TEMPORAL PRÉ-RETALIAÇÃO (SUB-ABA DEDICADA · ZERO PII · HASH LOCAL + ED25519 EFÊMERO + PQC) -->
+      <div id="cur-subpanel-cofre" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-cofre" hidden>
+        <section class="card" id="vault-temporal-card" aria-labelledby="vault-temporal-title">
+          <div class="item-head">
+            <div>
+              <h2 id="vault-temporal-title" class="card-title u-mb-xs">Cofre Temporal Pré-Retaliação — zero PII, 100% gratuito</h2>
+              <p class="card-subtitle u-m-0">
+                Servidores públicos, terceirizados e testemunhas podem selar a prova de anterioridade de um documento ou mídia antes de sofrer retaliação. O arquivo é convertido em <strong>SHA-256 apenas no navegador</strong> (nunca enviado ao servidor), assinado com chave Ed25519 efêmera sem exigir login e contrassinado em PQC no <code>audit_ledger</code>.
+              </p>
+            </div>
+            <span class="badge badge-success">Zero Login · Zero Upload</span>
+          </div>
 
-        <article class="card" id="signal-detail-card" aria-live="polite">
-          <h2 class="card-title" data-signal-i18n="curation-detail-title">Painel de Curadoria do Sinal</h2>
-          <p class="empty-state" data-signal-i18n="curation-detail-empty">Selecione um sinal na lista ao lado para inspecionar e agir.</p>
-        </article>
+          <form id="vault-seal-form" class="form-grid two-col u-mt-md" novalidate>
+            <div class="field field-span-2">
+              <label for="vault-file-input">1. Evidência local (processada 100% no dispositivo)</label>
+              <div
+                id="vault-dropzone"
+                class="vault-dropzone"
+                role="button"
+                tabindex="0"
+                aria-label="Selecionar ou soltar arquivo local para calcular SHA-256 no navegador"
+              >
+                <strong>Arraste um arquivo aqui ou toque para selecionar no dispositivo</strong>
+                <span class="btn btn-secondary btn-sm" aria-hidden="true">Escolher arquivo no dispositivo</span>
+                <span class="field-hint">PDF, áudio, foto, planilha ou documento. Nenhum byte do arquivo sai do seu navegador.</span>
+              </div>
+              <input type="file" id="vault-file-input" class="sr-only">
+              <div class="u-flex u-flex-wrap u-items-center u-justify-between u-gap-xs u-mt-xs">
+                <p id="vault-file-hash-status" class="field-hint u-m-0 u-break-anywhere" aria-live="polite">
+                  Nenhum arquivo selecionado. O arquivo é processado 100% no seu dispositivo e nunca é enviado.
+                </p>
+                <button type="button" id="btn-vault-copy-hash" class="btn btn-secondary btn-sm" hidden>
+                  Copiar SHA-256 local
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="vault-category">2. Categoria da evidência *</label>
+              <select id="vault-category" required>
+                <option value="saude">Saúde (UBS, UPA, Hospital, Insumos)</option>
+                <option value="educacao">Educação (Escola, Creche, Merenda, Transporte)</option>
+                <option value="obras_contratos">Obras, Contratos e Licitações</option>
+                <option value="assistencia_social">Assistência Social (CRAS, CREAS, Benefícios)</option>
+                <option value="integridade_assedio" selected>Integridade, Retaliação ou Assédio Institucional</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="vault-territory">3. Território vinculado (opcional)</label>
+              <select id="vault-territory">
+                <option value="">Nenhum território específico (opcional)</option>
+              </select>
+            </div>
+
+            <div class="field field-span-2">
+              <div class="btn-row u-mt-0">
+                <button type="submit" id="btn-vault-seal" class="btn btn-primary btn-sm" disabled>
+                  Selar Hash no Cofre Temporal (Ed25519 + PQC)
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <div id="vault-seal-result" hidden aria-live="polite" class="u-mt-md"></div>
+
+          <div class="section-block u-mt-lg">
+            <h3>Verificar Selo Existente no Cofre Temporal</h3>
+            <form id="vault-verify-form" class="form-grid two-col" novalidate>
+              <div class="field">
+                <label for="vault-verify-id">ID do Selo (UUID)</label>
+                <input type="text" id="vault-verify-id" placeholder="Ex.: 550e8400-e29b-41d4-a716-446655440000" required>
+              </div>
+              <div class="field u-justify-end">
+                <button type="submit" id="btn-vault-verify" class="btn btn-secondary btn-sm">
+                  Verificar Selo (GET /api/vault/verify)
+                </button>
+              </div>
+            </form>
+            <div id="vault-verify-result" hidden aria-live="polite" class="u-mt-md"></div>
+          </div>
+        </section>
       </div>
 
       <!-- CURADORIA AUDITADA DE CANAIS OFICIAIS .GOV.BR (FASE 5B / EIXO F) -->
-      <article class="card" id="official-channel-card" style="margin-top: 1rem;">
-        <h2 class="card-title">Curadoria Auditada de Canais Oficiais (Eixo F · Domínios Institucionais)</h2>
-        <p class="card-subtitle">
-          Organizações populares verificadas podem cadastrar e auditar canais oficiais de ouvidoria/e-SIC/protocolo de autoridades públicas.
-          Apenas domínios oficiais terminados em <code>.gov.br</code>, <code>.leg.br</code>, <code>.mp.br</code>, <code>.jus.br</code>, <code>.def.br</code> ou <code>.tc.br</code> são aceitos e gravados no <code>audit_ledger</code>.
-        </p>
-        <form id="official-channel-form" class="form-grid two-col" novalidate>
-          <div class="field">
-            <label for="ch-org">Organização Popular Verificada *</label>
-            <select id="ch-org" required>
-              <option value="">Carregando organizações verificadas…</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="ch-authority">Autoridade / Órgão Público *</label>
-            <select id="ch-authority" required>
-              <option value="">Carregando autoridades…</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="ch-type">Tipo de canal *</label>
-            <select id="ch-type" required>
-              <option value="ouvidoria_oficial">Ouvidoria Oficial (ouvidoria_oficial)</option>
-              <option value="falabr">Fala.BR / e-Ouv (falabr)</option>
-              <option value="esic">e-SIC / LAI (esic)</option>
-              <option value="protocolo_sei">Protocolo Eletrônico / SEI (protocolo_sei)</option>
-              <option value="email_oficial">E-mail Institucional (email_oficial)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="ch-value">URL ou E-mail Oficial *</label>
-            <input
-              type="text"
-              id="ch-value"
-              required
-              placeholder="Ex.: https://ouvidoria.recife.pe.gov.br/ ou ouvidoria@mppe.mp.br"
-            >
-            <span id="ch-domain-validation" class="domain-validation-hint" aria-live="polite"></span>
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <label for="ch-justification">Justificativa / Fonte de verificação *</label>
-            <input
-              type="text"
-              id="ch-justification"
-              required
-              placeholder="Ex.: Canal confirmado na página institucional da Prefeitura e testado pela OSC."
-            >
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <div class="btn-row" style="margin-top:0;">
-              <button type="submit" id="btn-submit-official-channel" class="btn btn-primary btn-sm">
-                Validar e Registrar Canal Oficial no Ledger
-              </button>
-            </div>
-          </div>
-        </form>
-        <div id="official-channel-feedback" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
-      </article>
-
-      <!-- COFRE TEMPORAL PRÉ-RETALIAÇÃO (ZERO PII · HASH LOCAL + ED25519 EFÊMERO + PQC) -->
-      <section class="card" id="vault-temporal-card" aria-labelledby="vault-temporal-title" style="margin-top: 1rem;">
-        <div class="item-head">
-          <div>
-            <h2 id="vault-temporal-title" class="card-title" style="margin-bottom:0.2rem;">Cofre Temporal Pré-Retaliação — zero PII, 100% gratuito</h2>
-            <p class="card-subtitle" style="margin:0;">
-              Servidores públicos, terceirizados e testemunhas podem selar a prova de anterioridade de um documento ou mídia antes de sofrer retaliação. O arquivo é convertido em <strong>SHA-256 apenas no navegador</strong> (nunca enviado ao servidor), assinado com chave Ed25519 efêmera sem exigir login e contrassinado em PQC no <code>audit_ledger</code>.
-            </p>
-          </div>
-          <span class="badge badge-success">Zero Login · Zero Upload</span>
-        </div>
-
-        <form id="vault-seal-form" class="form-grid two-col" style="margin-top:0.85rem;" novalidate>
-          <div class="field field-span-2">
-            <label for="vault-file-input">1. Evidência local (processada 100% no dispositivo)</label>
-            <div
-              id="vault-dropzone"
-              class="vault-dropzone"
-              role="button"
-              tabindex="0"
-              aria-label="Selecionar ou soltar arquivo local para calcular SHA-256 no navegador"
-            >
-              <strong>Arraste um arquivo aqui ou clique para selecionar</strong>
-              <span class="field-hint">PDF, áudio, foto, planilha ou documento. Nenhum byte do arquivo sai do seu navegador.</span>
-            </div>
-            <input type="file" id="vault-file-input" class="sr-only">
-            <p id="vault-file-hash-status" class="field-hint" aria-live="polite" style="margin:0.35rem 0 0;">
-              Nenhum arquivo selecionado. O arquivo é processado 100% no seu dispositivo e nunca é enviado.
-            </p>
-          </div>
-
-          <div class="field">
-            <label for="vault-category">2. Categoria da evidência *</label>
-            <select id="vault-category" required>
-              <option value="saude">Saúde (UBS, UPA, Hospital, Insumos)</option>
-              <option value="educacao">Educação (Escola, Creche, Merenda, Transporte)</option>
-              <option value="obras_contratos">Obras, Contratos e Licitações</option>
-              <option value="assistencia_social">Assistência Social (CRAS, CREAS, Benefícios)</option>
-              <option value="integridade_assedio" selected>Integridade, Retaliação ou Assédio Institucional</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="vault-territory">3. Território vinculado (opcional)</label>
-            <select id="vault-territory">
-              <option value="">Nenhum território específico (opcional)</option>
-            </select>
-          </div>
-
-          <div class="field field-span-2">
-            <div class="btn-row" style="margin-top:0;">
-              <button type="submit" id="btn-vault-seal" class="btn btn-primary btn-sm" disabled>
-                Selar Hash no Cofre Temporal (Ed25519 + PQC)
-              </button>
-            </div>
-          </div>
-        </form>
-
-        <div id="vault-seal-result" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
-
-        <div class="section-block" style="margin-top:1rem;">
-          <h3>Verificar Selo Existente no Cofre Temporal</h3>
-          <form id="vault-verify-form" class="form-grid two-col" novalidate>
+      <div id="cur-subpanel-canais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-canais" hidden>
+        <article class="card" id="official-channel-card">
+          <h2 class="card-title">Curadoria Auditada de Canais Oficiais (Eixo F · Domínios Institucionais)</h2>
+          <p class="card-subtitle">
+            Organizações populares verificadas podem cadastrar e auditar canais oficiais de ouvidoria/e-SIC/protocolo de autoridades públicas.
+            Apenas domínios oficiais terminados em <code>.gov.br</code>, <code>.leg.br</code>, <code>.mp.br</code>, <code>.jus.br</code>, <code>.def.br</code> ou <code>.tc.br</code> são aceitos e gravados no <code>audit_ledger</code>.
+          </p>
+          <form id="official-channel-form" class="form-grid two-col" novalidate>
             <div class="field">
-              <label for="vault-verify-id">ID do Selo (UUID)</label>
-              <input type="text" id="vault-verify-id" placeholder="Ex.: 550e8400-e29b-41d4-a716-446655440000" required>
+              <label for="ch-org">Organização Popular Verificada *</label>
+              <select id="ch-org" required>
+                <option value="">Carregando organizações verificadas…</option>
+              </select>
             </div>
-            <div class="field" style="justify-content:flex-end;">
-              <button type="submit" id="btn-vault-verify" class="btn btn-secondary btn-sm">
-                Verificar Selo (GET /api/vault/verify)
-              </button>
+            <div class="field">
+              <label for="ch-authority">Autoridade / Órgão Público *</label>
+              <select id="ch-authority" required>
+                <option value="">Carregando autoridades…</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ch-type">Tipo de canal *</label>
+              <select id="ch-type" required>
+                <option value="ouvidoria_oficial">Ouvidoria Oficial (ouvidoria_oficial)</option>
+                <option value="falabr">Fala.BR / e-Ouv (falabr)</option>
+                <option value="esic">e-SIC / LAI (esic)</option>
+                <option value="protocolo_sei">Protocolo Eletrônico / SEI (protocolo_sei)</option>
+                <option value="email_oficial">E-mail Institucional (email_oficial)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ch-value">URL ou E-mail Oficial *</label>
+              <input
+                type="text"
+                id="ch-value"
+                required
+                placeholder="Ex.: https://ouvidoria.prefeitura.gov.br/ ou ouvidoria@mp.gov.br"
+              >
+              <span id="ch-domain-validation" class="domain-validation-hint" aria-live="polite"></span>
+            </div>
+            <div class="field u-span-full">
+              <label for="ch-justification">Justificativa / Fonte de verificação *</label>
+              <input
+                type="text"
+                id="ch-justification"
+                required
+                placeholder="Ex.: Canal confirmado na página institucional da Prefeitura e testado pela OSC."
+              >
+            </div>
+            <div class="field u-span-full">
+              <div class="btn-row u-mt-0">
+                <button type="submit" id="btn-submit-official-channel" class="btn btn-primary btn-sm">
+                  Validar e Registrar Canal Oficial no Ledger
+                </button>
+              </div>
             </div>
           </form>
-          <div id="vault-verify-result" hidden aria-live="polite" style="margin-top:0.75rem;"></div>
-        </div>
-      </section>
+          <div id="official-channel-feedback" hidden aria-live="polite" class="u-mt-md"></div>
+        </article>
+      </div>
     </section>
   </main>
 
@@ -1537,115 +1110,706 @@ OPENAI_API_KEY="sk-..."
     <span>Conformidade ECA &amp; LGPD · Emergências individuais: Disque 100 / 190.</span>
   </footer>
 
-  <aside id="a11y-dock" class="a11y-dock" aria-label="Opções de acessibilidade">
-    <button type="button" id="a11y-dock-toggle" class="a11y-dock-toggle" aria-expanded="false" aria-controls="a11y-dock-menu" aria-haspopup="true" aria-label="Abrir opções de acessibilidade" title="Acessibilidade (Alt+A)">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="4.5" r="1.5"/>
-        <path d="M5 8.5h14"/>
-        <path d="M12 8.5v5.5"/>
-        <path d="M12 14l-3.5 6.5"/>
-        <path d="M12 14l3.5 6.5"/>
-      </svg>
-    </button>
+  <!-- ========================================================================
+       DIALOGS NATIVOS FORA DE <main> (Top Layer · Focus Trap · Esc · Inert)
+       ======================================================================== -->
 
-    <section id="a11y-dock-menu" class="a11y-dock-menu" aria-labelledby="a11y-dock-title" hidden>
-      <div class="a11y-dock-menu-body">
-        <div class="service-dock-menu-header">
-          <div>
-            <h2 id="a11y-dock-title" class="service-dock-menu-title">Acessibilidade</h2>
-            <p class="service-dock-menu-sub">Ajustes locais · WCAG AAA</p>
+  <!-- OMNIBOX COMMAND PALETTE -->
+  <dialog id="omnibox-dialog" class="modal-dialog-native omnibox-dialog" aria-label="Buscador rápido da página, web e IA">
+    <div class="modal-dialog-scroll">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2 class="card-title u-m-0">Busca Unificada · Página, Web &amp; IA</h2>
+          <p class="card-subtitle u-mt-xs u-mb-0">Navegue para qualquer município, tema, região ou ferramenta em 1 toque.</p>
+        </div>
+        <button type="button" id="btn-close-omnibox" class="modal-close-btn" aria-label="Fechar buscador rápido" title="Fechar (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <section id="omnibox-stage" class="omnibox-stage" aria-label="Buscador rápido da página, web e IA">
+        <div class="omnibox-shell">
+          <div class="omnibox-top-row">
+            <div class="omnibox-modes" role="tablist" aria-label="Modo de busca">
+              <button
+                type="button"
+                role="tab"
+                class="omnibox-mode-btn active"
+                data-omni-mode="page"
+                aria-selected="true"
+                title="Atalho: Alt+1"
+              >
+                <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
+                </svg>
+                <span>Na página</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="omnibox-mode-btn"
+                data-omni-mode="web"
+                aria-selected="false"
+                title="Atalho: Alt+2"
+              >
+                <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>
+                </svg>
+                <span>Web · DuckDuckGo</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="omnibox-mode-ai"
+                class="omnibox-mode-btn"
+                data-omni-mode="ai"
+                aria-selected="false"
+                title="Atalho: Alt+3"
+              >
+                <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+                </svg>
+                <span id="omnibox-mode-ai-label">IA · Multi-API / BYOK</span>
+              </button>
+            </div>
+            <span id="omnibox-kbd-hint" class="omnibox-kbd-hint">Atalhos: <kbd>Alt+K</kbd> · <kbd>Alt+1</kbd>/<kbd>2</kbd>/<kbd>3</kbd></span>
           </div>
-          <button type="button" id="btn-close-a11y-dock" class="service-dock-close" aria-label="Fechar opções de acessibilidade" title="Fechar (Esc)">
+
+          <form id="omnibox-form" class="omnibox-input-row" role="search" novalidate>
+            <label for="omnibox-input" class="sr-only">Buscar na página, no DuckDuckGo ou perguntar à IA</label>
+            <svg class="omnibox-search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input
+              type="search"
+              id="omnibox-input"
+              class="omnibox-input"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Ir rápido para aba, bairro, região, UF, tema ou Cofre…"
+            >
+            <button
+              type="button"
+              id="omnibox-clear-btn"
+              class="omnibox-clear-btn"
+              hidden
+              aria-label="Limpar busca"
+              title="Limpar"
+            >
+              <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+              <span>Limpar</span>
+            </button>
+            <button type="submit" id="omnibox-submit-btn" class="btn btn-primary btn-sm omnibox-submit-btn">
+              <svg id="omnibox-submit-icon" class="omnibox-btn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+              </svg>
+              <span id="omnibox-submit-label">Ir</span>
+            </button>
+          </form>
+
+          <div id="omnibox-ai-offline-notice" class="omnibox-ai-offline-notice" hidden role="note">
+            <span class="omnibox-ai-offline-text">
+              A opção de IA está desativada neste servidor online porque nenhuma API foi configurada.
+            </span>
+            <button type="button" id="omnibox-local-install-link" class="omnibox-inline-link">
+              Ver passo a passo de instalação local (requer macOS ou Linux)
+            </button>
+          </div>
+
+          <div id="omnibox-ai-key-bar" class="omnibox-ai-key-bar" hidden>
+            <label for="omnibox-deepseek-key" class="omnibox-ai-key-label">
+              <strong>BYOK (caminho principal · custo zero):</strong> escolha o provedor e informe sua chave API (<code>x-llm-api-key</code> / <code>x-deepseek-api-key</code>) apenas nesta aba:
+            </label>
+            <div class="omnibox-ai-key-controls">
+              <select id="omnibox-llm-provider" class="omnibox-ai-key-input" aria-label="Provedor de IA">
+                <option value="deepseek">DeepSeek</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="groq">Groq</option>
+                <option value="mistral">Mistral</option>
+                <option value="xai">xAI (Grok)</option>
+                <option value="ollama">Ollama (Local)</option>
+                <option value="lmstudio">LM Studio (Local)</option>
+                <option value="openai_compatible">OpenAI-Compatível</option>
+              </select>
+              <input
+                type="password"
+                id="omnibox-deepseek-key"
+                class="omnibox-ai-key-input"
+                placeholder="sk-… (chave BYOK salva apenas nesta aba)"
+                autocomplete="off"
+              >
+              <input
+                type="url"
+                id="omnibox-llm-base-url"
+                class="omnibox-ai-key-input"
+                placeholder="URL base (opcional, usa padrão do provedor)"
+                autocomplete="off"
+              >
+              <input
+                type="text"
+                id="omnibox-llm-model"
+                class="omnibox-ai-key-input"
+                placeholder="Modelo opcional (ex.: deepseek-chat)"
+                autocomplete="off"
+              >
+              <button type="button" id="omnibox-save-key-btn" class="btn btn-secondary btn-sm">
+                <svg class="omnibox-btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+                </svg>
+                <span>Usar BYOK na sessão</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="omnibox-results" class="omnibox-results" hidden aria-live="polite"></div>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- MODAL DE BOAS-VINDAS / PRIVACIDADE LGPD & ESCOLHA DE TERRITÓRIO (1º ACESSO) -->
+  <dialog id="onboarding-modal" class="modal-dialog-native onboarding-dialog" aria-labelledby="onboarding-title">
+    <div class="modal-dialog-scroll">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <span class="badge badge-primary onboarding-privacy-badge">Privacidade LGPD · Zero GPS armazenado</span>
+          <h2 id="onboarding-title" class="card-title u-mt-xs u-mb-0">Como você deseja localizar seu território?</h2>
+          <p class="card-subtitle u-mt-xs u-mb-0">
+            O Capiba adapta automaticamente as cores do seu estado e o mapa oficial do IBGE. Você escolhe se prefere usar a localização do dispositivo ou selecionar manualmente.
+          </p>
+        </div>
+        <button type="button" id="btn-close-onboarding" class="modal-close-btn" aria-label="Continuar sem configurar agora" title="Fechar (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="onboarding-gps-box">
+        <p class="card-subtitle u-m-0">
+          <strong>Detecção automática por GPS (opcional):</strong> suas coordenadas são consultadas apenas em memória para identificar sua cidade e região atual e <strong>nunca são gravadas</strong> no servidor.
+        </p>
+        <div class="btn-row u-mt-0">
+          <button type="button" id="btn-onboarding-gps" class="btn btn-primary">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              <path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>
             </svg>
+            <span>Permitir geolocalização agora</span>
           </button>
         </div>
+        <p id="onboarding-gps-status" class="field-hint u-m-0" aria-live="polite"></p>
+      </div>
 
-        <div class="a11y-font-row">
-          <span class="a11y-font-label">Tamanho do texto</span>
-          <div class="a11y-font-controls" role="group" aria-label="Ajuste do tamanho do texto">
-            <button type="button" id="a11y-font-dec" class="a11y-font-btn" aria-label="Diminuir tamanho do texto">A−</button>
-            <span id="a11y-font-value" class="a11y-font-value" aria-live="polite">100%</span>
-            <button type="button" id="a11y-font-inc" class="a11y-font-btn" aria-label="Aumentar tamanho do texto">A+</button>
+      <div class="onboarding-divider" role="separator">
+        <span>ou selecione Estado e Cidade sem compartilhar localização</span>
+      </div>
+
+      <form id="onboarding-manual-form" novalidate>
+        <div class="form-grid two-col">
+          <div class="field">
+            <label for="onboarding-uf-select">Estado (UF) *</label>
+            <select id="onboarding-uf-select" required>
+              <option value="">Escolha um estado…</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="onboarding-city-filter">Filtrar cidade (opcional)</label>
+            <input type="text" id="onboarding-city-filter" placeholder="Ex.: Campinas, Caruaru, Ouro Preto…" disabled>
+          </div>
+          <div class="field field-span-2">
+            <label for="onboarding-city-select">Cidade (5.571 municípios IBGE) *</label>
+            <select id="onboarding-city-select" required disabled>
+              <option value="">Selecione um estado acima primeiro…</option>
+            </select>
           </div>
         </div>
-
-        <div class="a11y-grid">
-          <button type="button" id="a11y-contrast-btn" class="a11y-toggle" aria-pressed="false">
-            <span class="service-dock-item-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-value">Alto contraste</span>
-              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
-            </span>
+        <div class="btn-row u-justify-between u-items-center u-mt-md">
+          <button type="submit" id="btn-onboarding-confirm" class="btn btn-primary" disabled>
+            Abrir cidade selecionada
           </button>
-
-          <button type="button" id="a11y-motion-btn" class="a11y-toggle" aria-pressed="false">
-            <span class="service-dock-item-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-value">Reduzir animações</span>
-              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
-            </span>
+          <button type="button" id="btn-onboarding-skip" class="btn btn-secondary btn-sm">
+            Continuar explorando
           </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
 
-          <button type="button" id="a11y-readable-btn" class="a11y-toggle" aria-pressed="false">
-            <span class="service-dock-item-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-value">Leitura facilitada</span>
-              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
-            </span>
-          </button>
+  <!-- MODAL DE PASSO A PASSO DE INSTALAÇÃO LOCAL (MACOS / LINUX) -->
+  <dialog id="local-install-modal" class="modal-dialog-native local-install-dialog" aria-labelledby="local-install-title">
+    <div class="modal-dialog-scroll">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <span class="badge badge-primary onboarding-privacy-badge">Requer macOS ou Linux</span>
+          <h2 id="local-install-title" class="card-title u-mt-xs u-mb-0">Instalação Local do Capiba (macOS / Linux)</h2>
+          <p class="card-subtitle u-mt-xs u-mb-0">
+            Em servidores online sem chave de IA configurada, o assistente de IA permanece desativado por segurança. Rode o Capiba localmente no seu computador para usar qualquer API compatível ou modelos locais (Ollama / LM Studio).
+          </p>
+        </div>
+        <button type="button" id="btn-close-local-install" class="modal-close-btn" aria-label="Fechar passo a passo de instalação local" title="Fechar (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
 
-          <button type="button" id="a11y-links-btn" class="a11y-toggle" aria-pressed="false">
-            <span class="service-dock-item-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
-              </svg>
-            </span>
-            <span class="service-dock-item-copy">
-              <span class="service-dock-item-value">Destacar links e foco</span>
-              <span class="service-dock-item-label" data-a11y-status>Desligado</span>
-            </span>
+      <div class="install-os-banner" role="note">
+        <strong>Requisito de sistema:</strong> esta instalação local requer <strong>macOS</strong> (Apple Silicon ou Intel) ou <strong>Linux</strong> (Ubuntu, Debian, Fedora, Arch etc.). No Windows, utilize o <strong>WSL2 (Ubuntu no Linux)</strong>.
+      </div>
+
+      <div class="chip-list" role="tablist" aria-label="Selecionar sistema operacional">
+        <button type="button" id="install-os-macos" class="chip active" data-install-os="macos" role="tab" aria-selected="true">macOS</button>
+        <button type="button" id="install-os-linux" class="chip" data-install-os="linux" role="tab" aria-selected="false">Linux</button>
+      </div>
+
+      <ol class="install-steps">
+        <li class="install-step">
+          <div class="install-step-title">1. Instale o Git, compilador C e o Rust (<span id="install-os-step1-label">macOS</span>)</div>
+          <div id="install-panel-macos">
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-macos">xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-macos">Copiar</button>
+            </div>
+          </div>
+          <div id="install-panel-linux" hidden>
+            <div class="install-code-wrap">
+              <pre class="install-code-block"><code id="install-code-linux">sudo apt-get update &amp;&amp; sudo apt-get install -y git curl build-essential pkg-config
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+              <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-linux">Copiar</button>
+            </div>
+          </div>
+        </li>
+
+        <li class="install-step">
+          <div class="install-step-title">2. Clone o repositório e crie o arquivo <code>.env</code></div>
+          <div class="install-code-wrap">
+            <pre class="install-code-block"><code id="install-code-clone">git clone https://github.com/0b3st4f3r4/capiba.git
+cd capiba
+cp .env.example .env</code></pre>
+            <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-clone">Copiar</button>
+          </div>
+        </li>
+
+        <li class="install-step">
+          <div class="install-step-title">3. Configure sua API de IA no <code>.env</code> (ou informe na barra local via BYOK)</div>
+          <p class="card-subtitle u-mt-xs u-mb-xs">
+            Suporte nativo a <strong>DeepSeek</strong>, <strong>OpenAI</strong>, <strong>Anthropic Claude</strong>, <strong>Google Gemini</strong>, <strong>OpenRouter</strong>, <strong>Groq</strong>, <strong>Mistral</strong>, <strong>xAI</strong>, <strong>Ollama</strong> e <strong>LM Studio</strong>:
+          </p>
+          <div class="install-code-wrap">
+            <pre class="install-code-block"><code id="install-code-env"># Escolha UMA das chaves abaixo (ou deixe em branco para usar BYOK na barra):
+OPENAI_API_KEY="sk-..."
+# ANTHROPIC_API_KEY="sk-ant-..."
+# GEMINI_API_KEY="AIza..."
+# DEEPSEEK_API_KEY="sk-..."
+# OPENROUTER_API_KEY="sk-or-..."
+# Para IA 100% local (Ollama em http://127.0.0.1:11434/v1):
+# CAPIBA_ALLOW_LOCAL_LLM=true</code></pre>
+            <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-env">Copiar</button>
+          </div>
+        </li>
+
+        <li class="install-step">
+          <div class="install-step-title">4. Inicialize a base territorial nacional (ou modo offline rápido)</div>
+          <div class="install-code-wrap">
+            <pre class="install-code-block"><code id="install-code-etl">cargo run --release -p capiba-etl -- --brasil
+# Ou para teste rápido sem rede:
+# cargo run -p capiba-etl -- --offline</code></pre>
+            <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-etl">Copiar</button>
+          </div>
+        </li>
+
+        <li class="install-step">
+          <div class="install-step-title">5. Suba o servidor local e abra no navegador</div>
+          <div class="install-code-wrap">
+            <pre class="install-code-block"><code id="install-code-run">cargo run --release -p capiba-api
+# Acesse: http://127.0.0.1:8000</code></pre>
+            <button type="button" class="btn btn-secondary btn-sm install-copy-btn" data-copy-target="install-code-run">Copiar</button>
+          </div>
+        </li>
+      </ol>
+
+      <div class="btn-row u-justify-between u-items-center u-mt-md">
+        <a class="btn btn-secondary btn-sm" href="https://github.com/0b3st4f3r4/capiba#como-executar-base-de-dados-nacional--27-ufs-e-5571-munic%C3%ADpios" target="_blank" rel="noopener noreferrer">
+          Abrir documentação completa no GitHub ↗
+        </a>
+        <button type="button" id="btn-local-install-done" class="btn btn-primary btn-sm">Entendi</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- PAINEL DE SELEÇÃO E ATIVAÇÃO NACIONAL (5.571 MUNICÍPIOS IBGE) -->
+  <dialog id="city-drawer" class="modal-dialog-native" aria-label="Selecionar ou ativar qualquer cidade do Brasil">
+    <div class="modal-dialog-scroll">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2 class="card-title u-m-0">Cidades do Brasil · Busca e Ativação Instantânea (IBGE)</h2>
+          <p class="card-subtitle u-mt-xs u-mb-0">
+            Alterne entre municípios ativos ou ative qualquer um dos <strong>5.571 municípios brasileiros</strong> sob demanda (malha IBGE, Censo 2022, Conselho Tutelar, Prefeitura, Câmara, MP, TCE e Judiciário).
+          </p>
+        </div>
+        <button type="button" id="btn-close-city" class="modal-close-btn" aria-label="Fechar seletor de cidades" title="Fechar (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="section-block u-mt-0 u-pt-0">
+        <p id="active-cities-heading" class="card-subtitle u-mb-xs"><strong>Municípios ativos em destaque:</strong></p>
+        <div id="active-cities-chips" class="chip-list"></div>
+      </div>
+
+      <div class="section-block">
+        <div class="form-grid two-col u-mb-sm">
+          <div class="field">
+            <label for="city-search-input">Buscar qualquer cidade do Brasil</label>
+            <input type="text" id="city-search-input" placeholder="Ex.: Salvador, São Paulo, Manaus, Caruaru, Porto Alegre…">
+          </div>
+          <div class="field">
+            <label for="city-uf-select">Filtrar por Estado (UF)</label>
+            <select id="city-uf-select">
+              <option value="">Todos os 27 Estados</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row u-mb-sm">
+          <button type="button" id="btn-city-search" class="btn btn-primary btn-sm">Buscar no catálogo IBGE</button>
+          <button type="button" id="btn-city-detect-gps" class="btn btn-secondary btn-sm">Detectar minha cidade pelo GPS</button>
+        </div>
+        <p id="city-gps-status" class="field-hint u-mb-xs" aria-live="polite"></p>
+        <ul id="city-search-results" class="item-list" aria-live="polite">
+          <li class="empty-state">Digite o nome de qualquer município brasileiro ou filtre por UF.</li>
+        </ul>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL / PAINEL DE CONTA CIDADÃ (CPF ÚNICO + ENDEREÇO / SEM MORADIA + VIAGEM) -->
+  <dialog id="auth-drawer" class="modal-dialog-native" aria-label="Conta Cidadã com CPF único">
+    <div class="modal-dialog-scroll">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2 class="card-title u-m-0">Conta Cidadã · CPF Único &amp; Vínculo Territorial</h2>
+          <p class="card-subtitle u-mt-xs u-mb-0" data-signal-i18n="auth-drawer-sub">
+            Leitura é 100% livre. Para enviar sinais e clicar em "Eu também", validamos 1 CPF = 1 pessoa real (armazenado apenas em hash HMAC, nunca exibido publicamente).
+          </p>
+        </div>
+        <button type="button" id="btn-close-auth" class="modal-close-btn" aria-label="Fechar conta cidadã" title="Fechar (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="auth-logged-out-view">
+        <div id="govbr-auth-box" class="govbr-auth-box">
+          <div class="govbr-auth-copy">
+            <strong>Login Único gov.br (OIDC + PKCE)</strong>
+            <p id="govbr-status-note" class="field-hint u-mt-xs u-mb-0">
+              Verificando disponibilidade da integração gov.br…
+            </p>
+          </div>
+          <button type="button" id="btn-govbr-login" class="btn btn-govbr" disabled>
+            Entrar com gov.br
           </button>
         </div>
 
-        <div class="a11y-tts-row">
-          <button type="button" id="a11y-tts-btn" class="a11y-tts-btn" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
-            </svg>
-            <span id="a11y-tts-label">Ler página ou seleção (pt-BR)</span>
-          </button>
-          <p id="a11y-tts-status" class="a11y-tts-status" aria-live="polite" hidden></p>
+        <div id="auth-mode-divider" class="onboarding-divider" role="separator">
+          <span>ou entre com CPF / E-mail e verificação em 2 fatores</span>
         </div>
 
-        <div class="a11y-footer-row">
-          <button type="button" id="a11y-reset-btn" class="service-dock-quick-btn">Restaurar padrão</button>
-          <span class="a11y-kbd-hint">Atalho: <kbd>Alt+A</kbd></span>
+        <div id="auth-mode-chips" class="chip-list u-mt-0 u-mb-md">
+          <button type="button" class="chip active" id="btn-mode-login">Entrar com CPF ou E-mail</button>
+          <button type="button" class="chip" id="btn-mode-register">Criar conta com CPF + E-mail</button>
+        </div>
+
+        <form id="login-form" class="form-grid two-col" novalidate>
+          <div class="field">
+            <label for="login-cpf">CPF ou E-mail *</label>
+            <input type="text" id="login-cpf" autocomplete="username" placeholder="000.000.000-00 ou voce@exemplo.com.br" required>
+          </div>
+          <div class="field">
+            <label for="login-password">Senha *</label>
+            <input type="password" id="login-password" autocomplete="current-password" required placeholder="Sua senha">
+          </div>
+          <div class="field u-span-full">
+            <button type="submit" class="btn btn-primary">Entrar</button>
+          </div>
+        </form>
+
+        <form id="register-form" class="form-grid two-col" hidden novalidate>
+          <div class="field">
+            <label for="reg-cpf">CPF único (11 dígitos) *</label>
+            <input type="text" id="reg-cpf" inputmode="numeric" placeholder="000.000.000-00" required>
+            <span class="field-hint">Validado por dígito verificador e salvo apenas em hash criptográfico.</span>
+          </div>
+          <div class="field">
+            <label for="reg-name">Nome ou apelido (privado na conta) *</label>
+            <input type="text" id="reg-name" required placeholder="Ex.: Maria Silva">
+          </div>
+          <div class="field">
+            <label for="reg-email">E-mail (para verificação e 2FA) *</label>
+            <input type="email" id="reg-email" autocomplete="email" required placeholder="voce@exemplo.com.br">
+            <span class="field-hint">Usado para envio do código de 6 dígitos na checagem em 2 fatores (nunca exibido publicamente).</span>
+          </div>
+          <div class="field">
+            <label for="reg-password">Criar senha (mín. 6 caracteres) *</label>
+            <input type="password" id="reg-password" minlength="6" autocomplete="new-password" required placeholder="Mínimo 6 caracteres">
+          </div>
+          <div class="field">
+            <label for="reg-housing">Situação de moradia *</label>
+            <select id="reg-housing">
+              <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
+              <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
+              <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
+            </select>
+          </div>
+          <div class="field" id="reg-cep-wrap">
+            <label for="reg-cep">CEP *</label>
+            <input type="text" id="reg-cep" inputmode="numeric" placeholder="00000-000">
+          </div>
+          <div class="field" id="reg-street-wrap">
+            <label for="reg-street">Logradouro / Rua *</label>
+            <input type="text" id="reg-street" placeholder="Ex.: Rua Central, 120 (salvo apenas em hash)">
+          </div>
+          <div class="field">
+            <label for="reg-territory">Município, região/distrito ou bairro de residência / referência *</label>
+            <select id="reg-territory" required>
+              <option value="">Carregando territórios…</option>
+            </select>
+            <span class="field-hint" data-signal-i18n="reg-territory-hint">Identifica imediatamente em qual região/município você pode enviar sinais.</span>
+            <button type="button" id="btn-gps-register" class="btn btn-secondary btn-sm u-mt-xs u-self-start">
+              Detectar região pelo GPS do dispositivo
+            </button>
+          </div>
+          <div class="field" id="reg-ref-facility-wrap" hidden>
+            <label for="reg-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
+            <select id="reg-ref-facility">
+              <option value="">Nenhum equipamento específico</option>
+            </select>
+          </div>
+          <div class="field u-span-full">
+            <button type="submit" class="btn btn-primary">Criar conta e enviar código 2FA</button>
+          </div>
+        </form>
+
+        <div id="auth-2fa-view" class="auth-2fa-box" hidden>
+          <h3 class="u-mt-0 u-mb-xs">Verificação em 2 Fatores (E-mail)</h3>
+          <p id="auth-2fa-subtitle" class="card-subtitle u-mt-0 u-mb-sm"></p>
+          <p id="auth-2fa-dev-hint" class="dossier-output u-mt-0 u-mb-sm" hidden></p>
+          <form id="auth-2fa-form" class="form-grid" novalidate>
+            <div class="field">
+              <label for="auth-2fa-code">Código de 6 dígitos enviado por e-mail *</label>
+              <input type="text" id="auth-2fa-code" class="auth-2fa-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" required>
+            </div>
+            <div class="btn-row u-mt-xs">
+              <button type="submit" class="btn btn-primary">Confirmar código e entrar</button>
+              <button type="button" id="btn-auth-2fa-resend" class="btn btn-secondary btn-sm">Reenviar código</button>
+              <button type="button" id="btn-auth-2fa-back" class="btn btn-secondary btn-sm">Voltar</button>
+            </div>
+          </form>
+        </div>
+
+        <form id="govbr-complete-form" class="form-grid two-col" hidden novalidate>
+          <div class="field field-span-2">
+            <div id="govbr-complete-summary" class="dossier-output"></div>
+          </div>
+          <div class="field">
+            <label for="govbr-complete-name">Nome ou apelido (privado na conta) *</label>
+            <input type="text" id="govbr-complete-name" minlength="2" required>
+          </div>
+          <div class="field">
+            <label for="govbr-complete-email">E-mail (para 2FA e avisos)</label>
+            <input type="email" id="govbr-complete-email" autocomplete="email" placeholder="voce@exemplo.com.br">
+          </div>
+          <div class="field">
+            <label for="govbr-complete-housing">Situação de moradia *</label>
+            <select id="govbr-complete-housing">
+              <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
+              <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
+              <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
+            </select>
+          </div>
+          <div class="field" id="govbr-complete-cep-wrap">
+            <label for="govbr-complete-cep">CEP *</label>
+            <input type="text" id="govbr-complete-cep" inputmode="numeric" placeholder="00000-000">
+          </div>
+          <div class="field" id="govbr-complete-street-wrap">
+            <label for="govbr-complete-street">Logradouro / Rua *</label>
+            <input type="text" id="govbr-complete-street" placeholder="Ex.: Rua Central, 120 (salvo apenas em hash)">
+          </div>
+          <div class="field">
+            <label for="govbr-complete-territory">Município, região/distrito ou bairro de residência / referência *</label>
+            <select id="govbr-complete-territory" required>
+              <option value="">Carregando territórios…</option>
+            </select>
+            <button type="button" id="btn-gps-govbr-complete" class="btn btn-secondary btn-sm u-mt-xs u-self-start">
+              Detectar região pelo GPS do dispositivo
+            </button>
+          </div>
+          <div class="field" id="govbr-complete-ref-facility-wrap" hidden>
+            <label for="govbr-complete-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
+            <select id="govbr-complete-ref-facility">
+              <option value="">Nenhum equipamento específico</option>
+            </select>
+          </div>
+          <div class="btn-row field-span-2">
+            <button type="submit" class="btn btn-primary">Concluir cadastro via gov.br</button>
+            <button type="button" id="btn-govbr-complete-cancel" class="btn btn-secondary btn-sm">Cancelar</button>
+          </div>
+        </form>
+
+        <div id="auth-error-box" class="error-box" hidden role="alert"></div>
+      </div>
+
+      <div id="auth-logged-in-view" hidden>
+        <div id="auth-profile-summary"></div>
+        <div class="chip-list u-mt-sm u-mb-md">
+          <button type="button" class="chip active" id="btn-auth-tab-profile">Atualizar cadastro</button>
+          <button type="button" class="chip" id="btn-auth-tab-stays">Viagem / Estadia temporária</button>
+        </div>
+
+        <div id="auth-tab-profile" class="section-block">
+          <h3>Atualizar Cadastro Cidadão</h3>
+          <div id="profile-update-quota-banner" class="dossier-output u-mt-xs u-mb-md"></div>
+          <form id="update-profile-form" class="form-grid two-col" novalidate>
+            <div class="field">
+              <label for="edit-name">Nome ou apelido (privado na conta) *</label>
+              <input type="text" id="edit-name" minlength="2" required placeholder="Seu nome ou apelido">
+            </div>
+            <div class="field">
+              <label for="edit-email">E-mail (para verificação e 2FA)</label>
+              <input type="email" id="edit-email" autocomplete="email" placeholder="voce@exemplo.com.br">
+              <label class="auth-checkbox-row" for="edit-two-factor-email">
+                <input type="checkbox" id="edit-two-factor-email">
+                <span>Exigir checagem em 2 fatores por e-mail ao entrar</span>
+              </label>
+            </div>
+            <div class="field field-span-2" id="edit-email-verify-box" hidden>
+              <div class="dossier-output u-flex u-flex-wrap u-gap-sm u-items-center u-justify-between">
+                <span>Seu e-mail ainda não foi verificado neste dispositivo/cadastro.</span>
+                <button type="button" id="btn-send-email-verify" class="btn btn-secondary btn-sm">Enviar código de verificação</button>
+              </div>
+              <div id="profile-email-otp-wrap" hidden class="u-mt-sm">
+                <p id="profile-email-otp-dev-hint" class="field-hint" hidden></p>
+                <div class="btn-row u-mt-xs u-items-center">
+                  <input type="text" id="profile-email-otp-code" class="auth-2fa-code-input u-max-w-10r" inputmode="numeric" maxlength="6" placeholder="000000" aria-label="Código de 6 dígitos para confirmar e-mail">
+                  <button type="button" id="btn-confirm-email-verify" class="btn btn-primary btn-sm">Confirmar e-mail</button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="edit-housing">Situação de moradia *</label>
+              <select id="edit-housing">
+                <option value="fixed_residence">Residência fixa (informar CEP e rua)</option>
+                <option value="unhoused_vulnerability">Situação de rua / vulnerabilidade habitacional (sem CEP obrigatório)</option>
+                <option value="unhoused_nomadic_choice">Sem moradia fixa por opção / nômade (sem CEP obrigatório)</option>
+              </select>
+            </div>
+            <div class="field" id="edit-cep-wrap">
+              <label for="edit-cep">CEP *</label>
+              <input type="text" id="edit-cep" inputmode="numeric" placeholder="00000-000">
+            </div>
+            <div class="field" id="edit-street-wrap">
+              <label for="edit-street">Novo logradouro / Rua</label>
+              <input type="text" id="edit-street" placeholder="Deixe vazio para manter o endereço em hash">
+              <span class="field-hint">Obrigatório (mín. 3 letras) ao mudar para residência fixa; salvo apenas em hash.</span>
+            </div>
+            <div class="field">
+              <label for="edit-territory">Município, região/distrito ou bairro base *</label>
+              <select id="edit-territory" required>
+                <option value="">Carregando territórios…</option>
+              </select>
+              <button type="button" id="btn-gps-edit-profile" class="btn btn-secondary btn-sm u-mt-xs u-self-start">
+                Detectar região pelo GPS do dispositivo
+              </button>
+            </div>
+            <div class="field" id="edit-ref-facility-wrap" hidden>
+              <label for="edit-ref-facility">CRAS / Centro Pop / Equipamento de referência (opcional)</label>
+              <select id="edit-ref-facility">
+                <option value="">Nenhum equipamento específico</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="edit-current-password">Senha atual (só se alterar senha)</label>
+              <input type="password" id="edit-current-password" autocomplete="current-password" placeholder="Necessária para trocar a senha">
+            </div>
+            <div class="field">
+              <label for="edit-new-password">Nova senha (opcional, mín. 6 chars)</label>
+              <input type="password" id="edit-new-password" minlength="6" autocomplete="new-password" placeholder="Deixe vazio para manter a senha">
+            </div>
+            <div class="field u-span-full">
+              <button type="submit" id="btn-save-profile" class="btn btn-primary btn-sm">Salvar alterações no cadastro</button>
+            </div>
+          </form>
+          <div id="auth-profile-error-box" class="error-box" hidden role="alert"></div>
+        </div>
+
+        <div id="auth-tab-stays" class="section-block" hidden>
+          <h3>Viagem / Estadia Temporária / Deslocamento</h3>
+          <p class="card-subtitle u-mb-sm" data-signal-i18n="temp-stay-sub">
+            Vai viajar, trabalhar, estudar ou permanecer temporariamente em outra região? Declare aqui para exercer seu direito de sinalização nessa região.
+          </p>
+          <form id="temp-stay-form" class="form-grid two-col" novalidate>
+            <div class="field">
+              <label for="stay-territory">Região / Bairro da estadia *</label>
+              <select id="stay-territory" required>
+                <option value="">Selecione a região…</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stay-reason">Motivo *</label>
+              <select id="stay-reason">
+                <option value="travel">Viagem / Trânsito</option>
+                <option value="work_or_study">Trabalho ou Estudo</option>
+                <option value="family_care">Cuidado Familiar</option>
+                <option value="medical_treatment">Tratamento de Saúde</option>
+                <option value="temporary_residence">Estadia / Moradia Temporária</option>
+                <option value="unhoused_mobility">Deslocamento sem moradia fixa</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stay-days">Duração (1 a 90 dias)</label>
+              <input type="number" id="stay-days" min="1" max="90" value="15">
+            </div>
+            <div class="field">
+              <label for="stay-cep">CEP do local (opcional)</label>
+              <input type="text" id="stay-cep" inputmode="numeric" placeholder="00000-000">
+            </div>
+            <div class="field u-span-full">
+              <button type="submit" class="btn btn-secondary btn-sm">Declarar estadia temporária</button>
+            </div>
+          </form>
+          <ul id="active-stays-list" class="item-list u-mt-sm"></ul>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-logout" class="btn btn-danger btn-sm">Sair da conta</button>
         </div>
       </div>
-    </section>
-  </aside>
+    </div>
+  </dialog>
 
-  <div id="app-loading-overlay" class="app-loading-overlay" role="status" aria-live="polite" aria-busy="true" aria-label="Carregando dados do Capiba">
+  <div id="app-loading-overlay" class="app-loading-overlay" hidden role="status" aria-live="polite" aria-busy="false" aria-label="Carregando dados do Capiba">
     <div class="app-loading-card">
       <div class="app-loading-logo-wrap">
-        <picture class="brand-icon-frame brand-icon-frame--splash" aria-hidden="true">
-          <source srcset="./logo.webp" type="image/webp">
-          <img id="app-loading-logo-img" class="app-loading-logo" data-themed-logo="true" src="./logo-192.png" width="112" height="112" alt="" decoding="async">
-        </picture>
+        <span class="brand-icon-frame brand-icon-frame--splash" aria-hidden="true">
+          <svg class="brand-logo-svg" viewBox="0 0 64 64" aria-hidden="true">
+            <rect width="64" height="64" rx="16" fill="url(#capiba-topbar-bg)"/>
+            <path d="M 45.8 20.5 A 18 18 0 1 0 45.8 43.5" fill="none" stroke="#FFFFFF" stroke-width="6.4" stroke-linecap="round"/>
+            <path d="M 19 34.8 C 25 45, 33.5 37.8, 40.5 33.4 C 45 30.6, 49 31.2, 52.5 34" fill="none" class="icon-wave-accent" stroke-width="5.2" stroke-linecap="round"/>
+            <circle cx="32" cy="24.2" r="5.2" class="icon-dot-accent"/>
+          </svg>
+        </span>
       </div>
       <p id="app-loading-label" class="app-loading-label">Carregando dados do território…</p>
     </div>

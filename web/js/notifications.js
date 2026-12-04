@@ -2,7 +2,7 @@
  * Alimentadas por atualizações reais dos dados oficiais e auditoria; histórico imutável.
  */
 
-import { $, nav, showToast, state } from "./state.js";
+import { $, nav, renderErrorState, showToast, state } from "./state.js";
 import { apiRequest } from "./api.js";
 import { escapeHtml, shortHash } from "./format.js";
 
@@ -94,9 +94,6 @@ function updateBadge(items, feedLatestId) {
   if (badge) {
     if (unreadCount > 0) {
       badge.textContent = unreadCount > 99 ? "99+" : String(unreadCount);
-      badge.hidden = false;
-    } else if (totalCount > 0) {
-      badge.textContent = totalCount > 99 ? "99+" : String(totalCount);
       badge.hidden = false;
     } else {
       badge.hidden = true;
@@ -247,14 +244,29 @@ export async function refreshAlgedonicNotifications({ append = false, silent = t
   try {
     const feed = await apiRequest(`/api/notifications/algedonic?${params.toString()}`);
     renderNotificationsFeed(feed, append);
+    return true;
   } catch (err) {
     if (!silent) {
       showToast(err.message || "Falha ao atualizar notificações algedônicas.");
     }
+    const statsEl = $("#algedonic-notif-stats");
+    if (statsEl) {
+      statsEl.textContent =
+        err?.kind === "static_no_api"
+          ? "Indisponível no modo estático."
+          : "Notificações temporariamente indisponíveis.";
+    }
     const listEl = $("#algedonic-notif-list");
     if (listEl && !append && !loadedItems.length) {
-      listEl.innerHTML = `<li class="empty-state">Notificações algedônicas indisponíveis offline.</li>`;
+      renderErrorState(listEl, {
+        title: "Falha ao carregar notificações",
+        message: err.message || "Sem resposta do servidor.",
+        kind: err?.kind || "",
+        asListItem: true,
+        onRetry: () => refreshAlgedonicNotifications({ append: false, silent: false })
+      });
     }
+    return false;
   }
 }
 
@@ -308,8 +320,10 @@ export function bindAlgedonicNotificationsEvents({ onOpen = null } = {}) {
   });
 
   refreshBtn?.addEventListener("click", async () => {
-    await refreshAlgedonicNotifications({ append: false, silent: false });
-    showToast("Notificações algedônicas atualizadas.");
+    const ok = await refreshAlgedonicNotifications({ append: false, silent: false });
+    if (ok) {
+      showToast("Notificações algedônicas atualizadas.");
+    }
   });
 
   moreBtn?.addEventListener("click", () => {

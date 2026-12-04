@@ -48,7 +48,7 @@ spec:
 
           curl -fsS "${BASE_URL}/api/states/overview" >/dev/null
           curl -fsS "${BASE_URL}/app.js" >/dev/null
-          curl -fsS "${BASE_URL}/sw.js" | grep -q 'capiba-shell-v27'
+          curl -fsS "${BASE_URL}/sw.js" | grep -qE 'capiba-shell-v[0-9]+'
           curl -fsS "${BASE_URL}/offline-queue.js" >/dev/null
           curl -fsS "${BASE_URL}/js/state.js" >/dev/null
 

@@ -1,0 +1,196 @@
+/* Capiba PWA — 05: Acessibilidade WCAG AAA (carregado após uf-themes.css) e Classes Utilitárias */
+
+/* ============================================================================
+   MODOS ALTO CONTRASTE WCAG AAA (Light >=7:1 e Dark >=7:1)
+   ============================================================================ */
+html:root[data-a11y-contrast="high"][data-theme="light"] {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-alt: #f2f4f8;
+  --ink: #000000;
+  --ink-muted: #1a1a1a;
+  --border: #000000;
+  --border-control: #000000;
+
+  --primary: #003399;
+  --primary-dark: #001f66;
+  --primary-ink: #001f66;
+  --primary-soft: #e6ecff;
+
+  --accent: #8f2200;
+  --accent-dark: #661400;
+  --accent-ink: #661400;
+  --accent-soft: #ffece6;
+
+  --gold: #6b4400;
+  --gold-soft: #fff8db;
+  --danger: #990000;
+  --danger-bg: #ffecec;
+  --danger-border: #990000;
+  --success: #005a1e;
+  --success-bg: #e7f7ec;
+  --judicial: #3b0078;
+  --judicial-bg: #f3e8ff;
+
+  --primary-ui: #003399;
+  --primary-ui-hover: #001f66;
+  --on-primary: #ffffff;
+  --accent-ui: #8f2200;
+  --accent-ui-hover: #661400;
+  --on-accent: #ffffff;
+  --danger-fill: #990000;
+  --danger-fill-hover: #6e0000;
+  --on-danger: #ffffff;
+  --focus-ring: #003399;
+
+  --map-bg: #ffffff;
+  --map-fill: #d9e2f5;
+  --map-fill-dense: #c5d4f0;
+  --map-hover: #9db7eb;
+
+  --shadow-sm: none;
+  --shadow: none;
+  --shadow-lg: none;
+}
+
+html:root[data-a11y-contrast="high"][data-theme="dark"] {
+  --bg: #000000;
+  --surface: #0a0a0a;
+  --surface-alt: #141414;
+  --ink: #ffffff;
+  --ink-muted: #f1f5f9;
+  --border: #ffffff;
+  --border-control: #ffffff;
+
+  --primary: #ffd400;
+  --primary-dark: #e6be00;
+  --primary-ink: #ffd400;
+  --primary-soft: #1f1a00;
+
+  --accent: #00e5ff;
+  --accent-dark: #00b8cc;
+  --accent-ink: #00e5ff;
+  --accent-soft: #002226;
+
+  --gold: #ffd400;
+  --gold-soft: #1f1a00;
+  --danger: #ff7a7a;
+  --danger-bg: #2b0000;
+  --danger-border: #ff7a7a;
+  --success: #5cff9d;
+  --success-bg: #002611;
+  --judicial: #d8b4fe;
+  --judicial-bg: #1e0b36;
+
+  --primary-ui: #ffd400;
+  --primary-ui-hover: #ffea66;
+  --on-primary: #000000;
+  --accent-ui: #00e5ff;
+  --accent-ui-hover: #70f2ff;
+  --on-accent: #000000;
+  --danger-fill: #ff7a7a;
+  --danger-fill-hover: #ffa3a3;
+  --on-danger: #000000;
+  --focus-ring: #ffd400;
+
+  --map-bg: #000000;
+  --map-fill: #1a2433;
+  --map-fill-dense: #253447;
+  --map-hover: #3b5170;
+
+  --shadow-sm: none;
+  --shadow: none;
+  --shadow-lg: none;
+}
+
+html[data-a11y-contrast="high"] .card,
+html[data-a11y-contrast="high"] .service-dock-menu,
+html[data-a11y-contrast="high"] .algedonic-dock-menu,
+html[data-a11y-contrast="high"] .a11y-dock-menu,
+html[data-a11y-contrast="high"] .city-hero,
+html[data-a11y-contrast="high"] dialog.modal-dialog-native,
+html[data-a11y-contrast="high"] .level1-cue-panel,
+html[data-a11y-contrast="high"] .level1-cue-item,
+html[data-a11y-contrast="high"] .level2-drilldown,
+html[data-a11y-contrast="high"] .vault-dropzone,
+html[data-a11y-contrast="high"] .algedonic-notif-item,
+html[data-a11y-contrast="high"] .omnibox-ai-offline-notice,
+html[data-a11y-contrast="high"] input,
+html[data-a11y-contrast="high"] select,
+html[data-a11y-contrast="high"] textarea {
+  border: 2px solid var(--border);
+}
+
+html[data-a11y-contrast="high"][data-theme="dark"] .btn-govbr {
+  border: 2px solid #ffffff;
+}
+
+/* ============================================================================
+   REDUÇÃO DE MOVIMENTO, LEITURA FACILITADA & DESTAQUE DE LINKS
+   ============================================================================ */
+html[data-a11y-motion="reduce"] {
+  scroll-behavior: auto;
+}
+
+html[data-a11y-motion="reduce"] *,
+html[data-a11y-motion="reduce"] *::before,
+html[data-a11y-motion="reduce"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+html[data-a11y-readable="on"] {
+  --font-sans: "Atkinson Hyperlegible", Verdana, Tahoma, system-ui, sans-serif;
+}
+
+html[data-a11y-readable="on"] body {
+  line-height: 1.75;
+  letter-spacing: 0.03em;
+  word-spacing: 0.12em;
+}
+
+html[data-a11y-links="on"] a {
+  text-decoration: underline !important;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+html[data-a11y-links="on"] :focus-visible {
+  outline: 3.5px solid var(--accent-ui) !important;
+  outline-offset: 3px !important;
+}
+
+/* ============================================================================
+   CLASSES UTILITÁRIAS (substituem style="..." inline para CSP estrita)
+   ============================================================================ */
+.u-flex { display: flex; }
+.u-flex-wrap { flex-wrap: wrap; }
+.u-items-center { align-items: center; }
+.u-items-start { align-items: flex-start; }
+.u-justify-between { justify-content: space-between; }
+.u-justify-end { justify-content: flex-end; }
+.u-self-start { align-self: flex-start; }
+.u-shrink-0 { flex-shrink: 0; }
+.u-span-full { grid-column: 1 / -1; }
+
+.u-gap-xs { gap: 0.35rem; }
+.u-gap-sm { gap: 0.5rem; }
+.u-gap-md { gap: 0.75rem; }
+
+.u-m-0 { margin: 0; }
+.u-mt-0 { margin-top: 0; }
+.u-mt-xs { margin-top: 0.35rem; }
+.u-mt-sm { margin-top: 0.6rem; }
+.u-mt-md { margin-top: 0.85rem; }
+.u-mt-lg { margin-top: 1rem; }
+.u-mb-0 { margin-bottom: 0; }
+.u-mb-xs { margin-bottom: 0.35rem; }
+.u-mb-sm { margin-bottom: 0.65rem; }
+.u-mb-md { margin-bottom: 0.85rem; }
+.u-mb-lg { margin-bottom: 1rem; }
+.u-ml-xs { margin-left: 0.35rem; }
+
+.u-max-w-10r { max-width: 10rem; }
+.u-text-muted { color: var(--ink-muted); }
+.u-break-anywhere { overflow-wrap: anywhere; }

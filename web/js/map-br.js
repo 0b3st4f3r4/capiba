@@ -1,6 +1,6 @@
 /* Capiba PWA — Mapa Interativo do Brasil (27 UFs SVG) & Comparador entre Municípios */
 
-import { $, nav, showToast, state } from "./state.js";
+import { $, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatNumber } from "./format.js";
 import { apiRequest } from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
@@ -66,7 +66,12 @@ export async function loadStatesOverview() {
     state.statesOverview = Array.isArray(items) ? items : [];
     renderBrazilUfMap();
   } catch (err) {
-    mapEl.innerHTML = `<p class="empty-state">Panorama nacional indisponível no momento (${escapeHtml(err.message)}).</p>`;
+    renderErrorState(mapEl, {
+      title: "Panorama nacional indisponível",
+      message: err.message || "Falha ao carregar dados das 27 UFs.",
+      kind: err?.kind || "",
+      onRetry: loadStatesOverview
+    });
   }
 }
 
@@ -209,10 +214,9 @@ export function renderSelectedUfDetail(uf, info) {
   });
 
   $("#btn-open-uf-catalog")?.addEventListener("click", () => {
-    const drawer = $("#city-drawer");
     const ufSel = $("#city-uf-select");
     if (ufSel) ufSel.value = uf;
-    if (drawer) drawer.hidden = false;
+    openModalDialog($("#city-drawer"), "#city-search-input");
     nav.searchNationalCities();
   });
 }
@@ -304,7 +308,12 @@ export async function handleCompareMunicipalities() {
       </div>
     `;
   } catch (err) {
-    wrap.innerHTML = `<div class="error-box"><h3>Erro ao comparar municípios</h3><p>${escapeHtml(err.message)}</p></div>`;
+    renderErrorState(wrap, {
+      title: "Erro ao comparar municípios",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: handleCompareMunicipalities
+    });
   }
 }
 

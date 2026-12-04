@@ -5,11 +5,11 @@ Interface web progressiva (PWA) **zero-build**, baseada em **ES Modules nativos*
 ## Arquivos
 
 - `index.html` — Estrutura semântica HTML5 acessível com abas principais (`Reputação & Ranking`, `Território`, `Enviar Sinal`, `Curadoria & Auditoria`) e seletor nacional de municípios.
-- `styles.css` + `uf-themes.css` — Design responsivo mobile-first de alto contraste WCAG AA com **27 esquemas de cores diferenciáveis pelas bandeiras de cada UF** aplicados automaticamente conforme a cidade selecionada ou detectada.
+- `css/01-tokens.css` .. `css/05-a11y-utilities.css` + `uf-themes.css` — Design responsivo Editorial Cívica Ultra-Limpa mobile-first com contraste WCAG AA/AAA (28/28 temas × 4 modos) e **27 esquemas de cores diferenciáveis pelas bandeiras de cada UF** aplicados automaticamente conforme a cidade selecionada ou detectada.
 - `app.js` + `js/*.js` — Orquestrador ES modular (`state.js`, `format.js`, `api.js`, `uf-theme.js`, `auth.js`, `map-br.js`, `territory.js`, `signals.js`, `capital.js`, `reputation.js`, `curation.js`).
 - `offline-queue.js` — Fila local em IndexedDB para rascunhos sem PII/GPS.
 - `manifest.webmanifest` e `icon.svg` — Metadados de instalação PWA.
-- `sw.js` (`capiba-shell-v27`) — Service Worker para cache do *app shell* completo (sem cache de mutações `/api/`).
+- `sw.js` (`capiba-shell-v51`) — Service Worker *stale-while-revalidate* para cache do *app shell* completo + cache de leitura offline para catálogo DTN (sem cache de mutações `/api/`).
 
 ## Fluxos Principais
 

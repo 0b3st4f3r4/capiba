@@ -1,6 +1,6 @@
 /* Capiba PWA — Reputação & Ranking (2 Índices Transparentes + Observabilidade 4D Anti-Sombra) */
 
-import { TIER_LABELS, $, nav, state } from "./state.js";
+import { TIER_LABELS, $, nav, renderErrorState, renderSkeletonRows, state } from "./state.js";
 import {
   escapeHtml,
   formatNumber,
@@ -10,7 +10,7 @@ import {
   tierBadgeClass,
   verdictBadgeClass
 } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 
 export async function loadReputationRankings() {
@@ -22,101 +22,104 @@ export async function loadReputationRankings() {
   if (q) params.set("q", q);
   if (state.activeMunicipality?.id) params.set("territory_id", state.activeMunicipality.id);
 
-  listEl.innerHTML = `<li class="empty-state">Calculando reputação Leontief…</li>`;
+  renderSkeletonRows(listEl, 4, true);
   try {
-    const items = await apiRequest(`/api/reputation/rankings?${params.toString()}`);
+    const items = await apiRequest(`/api/reputation/rankings?${params.toString()}`, {
+      signal: createSlotSignal("rep-list")
+    });
     state.reputationItems = items;
     if (!items.length) {
-      listEl.innerHTML = `<li class="empty-state">Nenhum perfil encontrado para o filtro atual.</li>`;
+      listEl.innerHTML = `<li class="empty-state empty-state--epistemic">Nenhum perfil encontrado para o filtro atual.</li>`;
       return;
     }
     listEl.innerHTML = items
       .map((item) => {
         const rep = item.reputation;
-        const load = item.structural_load;
         const oi = item.official_outcome_index;
         const key = `${item.entity_type}:${item.entity_id}`;
         const floorText = rep.leontief_floor_pct !== null ? `Piso ${rep.leontief_floor_pct}%` : "Sem quórum";
-        const oiBadgeHtml = oi
-          ? `<span class="badge ${outcomeBadgeClass(oi)}">Resultado Oficial: ${escapeHtml(oi.verdict_label)}${oi.final_score_pct !== null && oi.final_score_pct !== undefined ? ` · ${escapeHtml(oi.final_score_pct)}%` : ""}</span>`
-          : "";
-        const vitalAlertBadge = oi?.critical_vital_alert
-          ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>`
-          : "";
-        const opacityAlertBadge = oi?.opacity_alert
-          ? `<span class="badge badge-danger">Opacidade Verificada (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)</span>`
-          : "";
-        const blindSpotBadge = oi?.epistemic_blind_spot?.warning
-          ? `<span class="badge badge-gold">Ponto Cego Meng/Chao2</span>`
-          : "";
+        const criticalBadge = oi?.critical_vital_alert
+          ? `<span class="badge badge-danger">Alerta Vital Crítico</span>`
+          : oi?.opacity_alert
+            ? `<span class="badge badge-danger">Opacidade Verificada</span>`
+            : oi?.epistemic_blind_spot?.warning
+              ? `<span class="badge badge-gold">Ponto Cego Epistêmico</span>`
+              : `<span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))}</span>`;
         return `
-          <li class="item-row clickable ${state.selectedReputationKey === key ? "selected" : ""}" tabindex="0" data-rep-type="${escapeHtml(item.entity_type)}" data-rep-id="${escapeHtml(item.entity_id)}" ${state.selectedReputationKey === key ? 'aria-current="true"' : ""}>
-            <div class="item-head">
-              <strong>${escapeHtml(item.name)}</strong>
-              <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)} · ${escapeHtml(floorText)}</span>
-            </div>
-            <div class="item-meta">${escapeHtml(item.subtitle)}</div>
-            <div class="chip-list" style="margin-top:0.35rem;">
-              ${oiBadgeHtml}
-              ${vitalAlertBadge}
-              ${opacityAlertBadge}
-              ${blindSpotBadge}
-              <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
-              <span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
-            </div>
+          <li class="item-row item-row--interactive ${state.selectedReputationKey === key ? "selected" : ""}">
+            <button
+              type="button"
+              class="item-row-btn"
+              data-rep-type="${escapeHtml(item.entity_type)}"
+              data-rep-id="${escapeHtml(item.entity_id)}"
+              aria-current="${state.selectedReputationKey === key ? "true" : "false"}"
+            >
+              <div class="item-head">
+                <strong>${escapeHtml(item.name)}</strong>
+                <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)} · ${escapeHtml(floorText)}</span>
+              </div>
+              <div class="item-meta">${escapeHtml(item.subtitle)}</div>
+              <div class="chip-list u-mt-xs">
+                ${criticalBadge}
+                <span class="badge badge-muted">${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
+              </div>
+            </button>
           </li>
         `;
       })
       .join("");
 
-    listEl.querySelectorAll("li[data-rep-id]").forEach((li) => {
-      const activate = () => loadReputationProfile(li.dataset.repType, li.dataset.repId);
-      li.addEventListener("click", activate);
-      li.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          activate();
-        }
-      });
+    listEl.querySelectorAll("button[data-rep-id]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        loadReputationProfile(btn.dataset.repType, btn.dataset.repId, { scrollIntoViewOnMobile: true })
+      );
     });
 
     const hasSelectedInList =
       state.selectedReputationKey &&
       items.some((item) => `${item.entity_type}:${item.entity_id}` === state.selectedReputationKey);
     if (items.length > 0 && !hasSelectedInList) {
-      loadReputationProfile(items[0].entity_type, items[0].entity_id);
+      loadReputationProfile(items[0].entity_type, items[0].entity_id, { scrollIntoViewOnMobile: false });
     } else {
       syncSelectedReputationRow();
     }
   } catch (err) {
-    listEl.innerHTML = `<li class="empty-state">Erro ao carregar reputação: ${escapeHtml(err.message)}</li>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(listEl, {
+      title: "Erro ao carregar reputação",
+      message: err.message,
+      kind: err?.kind || "",
+      asListItem: true,
+      onRetry: loadReputationRankings
+    });
   }
 }
 
 function syncSelectedReputationRow() {
   const listEl = $("#reputation-list");
   if (!listEl) return;
-  listEl.querySelectorAll("li[data-rep-id]").forEach((el) => {
-    const isSelected = `${el.dataset.repType}:${el.dataset.repId}` === state.selectedReputationKey;
-    el.classList.toggle("selected", isSelected);
-    if (isSelected) {
-      el.setAttribute("aria-current", "true");
-    } else {
-      el.removeAttribute("aria-current");
-    }
+  listEl.querySelectorAll("button[data-rep-id]").forEach((btn) => {
+    const isSelected = `${btn.dataset.repType}:${btn.dataset.repId}` === state.selectedReputationKey;
+    btn.setAttribute("aria-current", isSelected ? "true" : "false");
+    btn.closest("li")?.classList.toggle("selected", isSelected);
   });
 }
 
-export async function loadReputationProfile(entityType, entityId) {
+export async function loadReputationProfile(entityType, entityId, { scrollIntoViewOnMobile = false } = {}) {
   const card = $("#reputation-profile-card");
   if (!card) return;
+  const backBtn = $("#btn-rep-back-to-list");
+  if (backBtn && window.innerWidth < 1024) {
+    backBtn.hidden = false;
+  }
   state.selectedReputationKey = `${entityType}:${entityId}`;
   syncSelectedReputationRow();
-  card.innerHTML = `<h2 class="card-title">Perfil de Reputação</h2><p class="empty-state">Carregando eixos Leontief…</p>`;
+  renderSkeletonRows(card, 3);
 
   try {
     const p = await apiRequest(
-      `/api/reputation/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`
+      `/api/reputation/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`,
+      { signal: createSlotSignal("rep-profile") }
     );
     const rep = p.reputation;
     const load = p.structural_load;
@@ -423,16 +426,18 @@ export async function loadReputationProfile(entityType, entityId) {
                     ${signals
                       .map(
                         (s) => `
-                      <li class="item-row clickable js-open-rep-signal" data-signal-id="${escapeHtml(s.id)}">
-                        <div class="item-head">
-                          <strong>${escapeHtml(s.protocol_code)}</strong>
-                          <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
-                        </div>
-                        <div class="item-meta">${escapeHtml(s.summary)}</div>
-                        <div class="item-meta">
-                          ${s.external_protocol_code ? `Protocolo externo: <strong>${escapeHtml(s.external_protocol_code)}</strong> · ` : ""}
-                          Adesões: ${escapeHtml(s.adherents)} · Estágio ${escapeHtml(s.current_escalation_stage)}/4
-                        </div>
+                      <li class="item-row item-row--interactive">
+                        <button type="button" class="item-row-btn js-open-rep-signal" data-signal-id="${escapeHtml(s.id)}">
+                          <div class="item-head">
+                            <strong>${escapeHtml(s.protocol_code)}</strong>
+                            <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
+                          </div>
+                          <div class="item-meta">${escapeHtml(s.summary)}</div>
+                          <div class="item-meta">
+                            ${s.external_protocol_code ? `Protocolo externo: <strong>${escapeHtml(s.external_protocol_code)}</strong> · ` : ""}
+                            Adesões: ${escapeHtml(s.adherents)} · Estágio ${escapeHtml(s.current_escalation_stage)}/4
+                          </div>
+                        </button>
                       </li>
                     `
                       )
@@ -445,19 +450,31 @@ export async function loadReputationProfile(entityType, entityId) {
       </details>
     `;
 
-    card.querySelectorAll(".js-open-rep-signal").forEach((li) => {
-      li.addEventListener("click", () => {
-        state.selectedSignalId = li.dataset.signalId;
-        nav.switchTab("curadoria");
-        nav.loadSignalDetail(li.dataset.signalId);
+    card.querySelectorAll(".js-open-rep-signal").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedSignalId = btn.dataset.signalId;
+        nav.switchTab("curadoria", { subtab: "sinais" });
+        nav.loadSignalDetail(btn.dataset.signalId, { scrollIntoViewOnMobile: true });
       });
     });
+    if (scrollIntoViewOnMobile && window.innerWidth < 1024) {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   } catch (err) {
-    card.innerHTML = `<div class="error-box"><h3>Erro ao carregar perfil</h3><p>${escapeHtml(err.message)}</p></div>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(card, {
+      title: "Erro ao carregar perfil",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: () => loadReputationProfile(entityType, entityId, { scrollIntoViewOnMobile })
+    });
   }
 }
 
 export function bindReputationEvents() {
+  $("#btn-rep-back-to-list")?.addEventListener("click", () => {
+    $("#reputation-list")?.closest("article")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   $("#btn-rep-search")?.addEventListener("click", () => {
     state.selectedReputationKey = null;
     loadReputationRankings();

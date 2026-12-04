@@ -1,8 +1,20 @@
-/* Capiba PWA — Cliente HTTP JSON (autenticação por cookie HttpOnly same-origin ou cross-origin configurado) */
+/* Capiba PWA — Cliente HTTP JSON resiliente (cookie HttpOnly same-origin ou cross-origin configurado) */
 
 import { CAPIBA_RUNTIME_CONFIG } from "./runtime-config.js";
 
 const API_BASE_STORAGE_KEY = "capiba_api_base_url";
+const slotControllers = new Map();
+
+export class ApiClientError extends Error {
+  constructor(message, { status = 0, kind = "server_error", payload = null, retryAfter = null } = {}) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.kind = kind;
+    this.payload = payload;
+    this.retryAfter = retryAfter;
+  }
+}
 
 export function normalizeApiBaseUrl(raw) {
   const trimmed = String(raw || "").trim();
@@ -29,6 +41,20 @@ export function getApiBaseUrl() {
   return normalizeApiBaseUrl(CAPIBA_RUNTIME_CONFIG?.apiBaseUrl);
 }
 
+export function setApiBaseUrlOverride(rawUrl) {
+  const normalized = normalizeApiBaseUrl(rawUrl);
+  try {
+    if (normalized) {
+      window.localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(API_BASE_STORAGE_KEY);
+    }
+  } catch {
+    // Storage opcional
+  }
+  return normalized;
+}
+
 export function resolveApiUrl(path) {
   const rawPath = String(path || "");
   if (/^https?:\/\//i.test(rawPath)) {
@@ -47,7 +73,7 @@ export function getLocalPseudonymId() {
   let token = window.localStorage.getItem(key);
   if (!token) {
     const rand = Math.random().toString(36).slice(2, 10);
-    token = `cidadao-recife-${Date.now().toString(36)}-${rand}`;
+    token = `cidadao-br-${Date.now().toString(36)}-${rand}`;
     window.localStorage.setItem(key, token);
   }
   return token;
@@ -61,6 +87,34 @@ export function buildApiHeaders(options = {}) {
   };
 }
 
+export function abortSlot(slotName) {
+  if (!slotName) return;
+  const prev = slotControllers.get(slotName);
+  if (prev) {
+    prev.abort();
+    slotControllers.delete(slotName);
+  }
+}
+
+export function createSlotSignal(slotName) {
+  abortSlot(slotName);
+  const controller = new AbortController();
+  slotControllers.set(slotName, controller);
+  return controller.signal;
+}
+
+function classifyHttpError(status, data, contentType, path) {
+  if (status === 401) return "auth_required";
+  if (status === 403) return "forbidden_territory";
+  if (status === 422) return "privacy_blocked";
+  if (status === 429) return "rate_limited";
+  if (status === 503) return "offline";
+  if ((status === 404 || status === 405) && String(path).startsWith("/api/") && !contentType.includes("application/json")) {
+    return "static_no_api";
+  }
+  return "server_error";
+}
+
 export async function apiRequest(path, options = {}) {
   const targetUrl = resolveApiUrl(path);
   let isCrossOrigin = false;
@@ -71,29 +125,95 @@ export async function apiRequest(path, options = {}) {
     isCrossOrigin = false;
   }
 
+  const timeoutMs = Number(options.timeoutMs || 12000);
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiClientError("Requisição cancelada.", { kind: "aborted" });
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   const headers = buildApiHeaders(options);
   const fetchOptions = {
     method: options.method || "GET",
     credentials: options.credentials || (isCrossOrigin ? "include" : "same-origin"),
     headers,
+    signal: controller.signal,
     ...(options.body ? { body: JSON.stringify(options.body) } : {})
   };
 
-  const response = await fetch(targetUrl, fetchOptions);
-  const contentType = response.headers.get("content-type") || "";
-  const data = contentType.includes("application/json")
-    ? await response.json()
-    : await response.text();
+  try {
+    const response = await fetch(targetUrl, fetchOptions);
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    const isJson = contentType.includes("application/json");
+    const data = isJson ? await response.json() : await response.text();
 
-  if (!response.ok) {
-    const err = new Error(
-      typeof data === "object" && data && data.detail
-        ? String(data.detail)
-        : `Erro HTTP ${response.status}`
-    );
-    err.status = response.status;
-    err.payload = data;
-    throw err;
+    if (response.ok && String(path).startsWith("/api/") && !isJson) {
+      throw new ApiClientError("Servidor retornou HTML/texto em vez de JSON para rota de API.", {
+        status: response.status,
+        kind: "static_no_api",
+        payload: data
+      });
+    }
+
+    if (!response.ok) {
+      const retryAfterRaw = response.headers.get("retry-after");
+      const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : null;
+      const kind = classifyHttpError(response.status, data, contentType, path);
+      const message =
+        typeof data === "object" && data && data.detail
+          ? String(data.detail)
+          : kind === "static_no_api"
+            ? "Modo estático sem servidor capiba-api conectado."
+            : `Erro HTTP ${response.status}`;
+      throw new ApiClientError(message, {
+        status: response.status,
+        kind,
+        payload: data,
+        retryAfter: Number.isFinite(retryAfter) ? retryAfter : null
+      });
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    if (err?.name === "AbortError") {
+      if (timedOut) {
+        throw new ApiClientError("Tempo limite de conexão esgotado.", { kind: "timeout" });
+      }
+      throw new ApiClientError("Requisição cancelada.", { kind: "aborted" });
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      throw new ApiClientError("Sem conexão com a internet.", { kind: "offline" });
+    }
+    throw new ApiClientError("Falha de rede ao contactar o servidor Capiba.", { kind: "offline" });
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
-  return data;
+}
+
+export async function probeApiHealth(timeoutMs = 6000) {
+  try {
+    const data = await apiRequest("/api/health", { timeoutMs });
+    return { ok: true, mode: "online", data };
+  } catch (err) {
+    if (err?.kind === "static_no_api") {
+      return { ok: false, mode: "static_only", error: err };
+    }
+    return { ok: false, mode: "offline", error: err };
+  }
 }

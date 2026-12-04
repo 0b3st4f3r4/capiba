@@ -19,7 +19,7 @@ import {
   state
 } from "./state.js";
 import { escapeHtml, renderTargetsByStage, tierBadgeClass } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, createSlotSignal } from "./api.js";
 import {
   buildCorroborateMessage,
   buildSignalMessage,
@@ -37,7 +37,9 @@ export async function populateSignalFacilities(territoryId, preselectFacilityId 
     return;
   }
   try {
-    const facilities = await apiRequest(`/api/facilities?territory_id=${encodeURIComponent(territoryId)}`);
+    const facilities = await apiRequest(`/api/facilities?territory_id=${encodeURIComponent(territoryId)}`, {
+      signal: createSlotSignal("facilities")
+    });
     select.innerHTML =
       `<option value="">Nenhum equipamento específico</option>` +
       facilities
@@ -49,7 +51,8 @@ export async function populateSignalFacilities(territoryId, preselectFacilityId 
     if (preselectFacilityId) {
       select.value = preselectFacilityId;
     }
-  } catch {
+  } catch (err) {
+    if (err?.kind === "aborted") return;
     select.innerHTML = `<option value="">Nenhum equipamento específico</option>`;
   }
 }
@@ -478,11 +481,78 @@ export async function handleMeToo(signalId, territoryId = "") {
   }
 }
 
+const SIGNAL_DRAFT_STORAGE_KEY = "capiba_signal_draft";
+
+function updateSignalSummaryFeedback() {
+  const input = $("#signal-summary");
+  const counterEl = $("#signal-summary-counter");
+  const piiEl = $("#signal-pii-hint");
+  if (!input) return;
+  const val = input.value || "";
+  if (counterEl) {
+    counterEl.textContent = `${val.length}/500`;
+    counterEl.parentElement?.classList.toggle("is-warn", val.length >= 460);
+  }
+  if (piiEl) {
+    const hasCpf = /\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b/.test(val);
+    const hasEmail = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(val);
+    const hasPhone = /(?:\+55\s?)?(?:\(?\d{2}\)?\s?)?(?:9?\d{4}-?\d{4})\b/.test(val);
+    if (hasCpf || hasEmail || hasPhone) {
+      piiEl.hidden = false;
+      piiEl.textContent =
+        "Atenção (LGPD/ECA): detectamos possível CPF, telefone ou e-mail no texto. Remova dados pessoais antes de enviar.";
+    } else {
+      piiEl.hidden = true;
+      piiEl.textContent = "";
+    }
+  }
+}
+
+function saveSignalDraft() {
+  try {
+    const payload = collectSignalFormPayload();
+    if (payload.summary || payload.external_protocol_code) {
+      window.sessionStorage.setItem(SIGNAL_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    } else {
+      window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+    }
+  } catch {
+    // Storage opcional
+  }
+}
+
+function restoreSignalDraft() {
+  try {
+    const raw = window.sessionStorage.getItem(SIGNAL_DRAFT_STORAGE_KEY);
+    if (!raw) return;
+    const draft = JSON.parse(raw);
+    if (draft.summary && $("#signal-summary") && !$("#signal-summary").value) {
+      $("#signal-summary").value = draft.summary;
+    }
+    if (draft.policy_domain_code && $("#signal-domain")) {
+      $("#signal-domain").value = draft.policy_domain_code;
+    }
+    if (draft.demand_nature && $("#signal-nature")) {
+      $("#signal-nature").value = draft.demand_nature;
+    }
+    if (draft.external_protocol_channel && $("#signal-ext-channel")) {
+      $("#signal-ext-channel").value = draft.external_protocol_channel;
+    }
+    if (draft.external_protocol_code && $("#signal-ext-code")) {
+      $("#signal-ext-code").value = draft.external_protocol_code;
+    }
+    updateSignalSummaryFeedback();
+  } catch {
+    // Ignora rascunho inválido
+  }
+}
+
 export async function refreshOfflineQueueBar() {
   const bar = $("#offline-queue-bar");
   const titleEl = $("#offline-queue-title");
   const summaryEl = $("#offline-queue-summary");
   const syncBtn = $("#btn-sync-offline-queue");
+  const loginCtaBtn = $("#btn-dtn-login-cta");
   const exportBtn = $("#btn-export-dtn-bundle");
   if (!bar || !titleEl || !summaryEl) return;
 
@@ -498,22 +568,23 @@ export async function refreshOfflineQueueBar() {
   bar.hidden = false;
   bar.classList.toggle("is-offline", offline);
   const t = getSignalTerm();
-  const priorityNote =
-    stats.vital > 0
-      ? ` (${stats.vital} ${stats.vital === 1 ? "vital prioritário" : "vitais prioritários"} · cap ${stats.max_items})`
-      : ` (cap ${stats.max_items})`;
+  const capacityText = ` (${count}/${stats.max_items}${stats.vital > 0 ? ` · ${stats.vital} vital(is) protegido(s)` : ""})`;
 
   if (offline) {
     titleEl.textContent = "Modo Offline DTN Ativo";
     summaryEl.textContent =
       count > 0
-        ? `${formatSignalCount(count)} ${count === 1 ? "pendente" : "pendentes"}${priorityNote} no IndexedDB (sem GPS/CPF) aguardando reconexão ou troca via pacote DTN.`
+        ? `${formatSignalCount(count)} pendente(s)${capacityText} no IndexedDB (sem GPS/CPF) aguardando reconexão ou pacote DTN.`
         : `${t.novos} ${t.plural} serão ${t.salvos} localmente no IndexedDB (até ${stats.max_items} com proteção vital) e ${t.sincronizados} quando a rede voltar.`;
     if (syncBtn) syncBtn.hidden = true;
+    if (loginCtaBtn) loginCtaBtn.hidden = true;
   } else {
     titleEl.textContent = "Fila Offline DTN Local (IndexedDB)";
-    summaryEl.textContent = `${formatSignalCount(count)}${priorityNote} aguardando envio prioritário ao ledger.`;
-    if (syncBtn) syncBtn.hidden = false;
+    summaryEl.textContent = state.citizen
+      ? `${formatSignalCount(count)}${capacityText} aguardando envio prioritário ao ledger.`
+      : `${formatSignalCount(count)}${capacityText} pronto(s) na fila. Entre com CPF para sincronizar.`;
+    if (syncBtn) syncBtn.hidden = !state.citizen;
+    if (loginCtaBtn) loginCtaBtn.hidden = Boolean(state.citizen) || count === 0;
   }
   if (exportBtn) {
     exportBtn.disabled = count === 0;
@@ -624,6 +695,12 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
 }
 
 export function bindSignalEvents() {
+  restoreSignalDraft();
+  $("#signal-summary")?.addEventListener("input", () => {
+    updateSignalSummaryFeedback();
+    saveSignalDraft();
+  });
+  $("#btn-dtn-login-cta")?.addEventListener("click", () => nav.openAuthDrawer("login"));
   $("#btn-gps-signal")?.addEventListener("click", () =>
     nav.detectDeviceLocation("#signal-territory", "#signal-gps-status")
   );

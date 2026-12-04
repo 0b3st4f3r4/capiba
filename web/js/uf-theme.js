@@ -114,7 +114,7 @@ export function applyUfSignalLabels(uf) {
     "tab-send": t.tabLabel,
     "auth-drawer-sub": `Leitura é 100% livre. Para enviar ${t.plural} e clicar em "Eu também", validamos 1 CPF = 1 pessoa real (armazenado apenas em hash HMAC, nunca exibido publicamente).`,
     "reg-territory-hint": `Identifica imediatamente em qual região/município você pode enviar ${t.plural}.`,
-    "temp-stay-sub": `Vai viajar, trabalhar, estudar ou permanecer temporariamente em outra RPA? Declare aqui para enviar ${t.plural} nessa região.`,
+    "temp-stay-sub": `Vai viajar, trabalhar, estudar ou permanecer temporariamente em outra região? Declare aqui para enviar ${t.plural} nessa região.`,
     "hero-btn-send": `+ Enviar ${t.singular} neste território`,
     "hero-kpi-label": `Proveniência & ${t.Plural}`,
     "eca-banner-title": `Proteção ECA & LGPD — Apenas ${t.Plural} ${t.coletivos} e Estruturais`,

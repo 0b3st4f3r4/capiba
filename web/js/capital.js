@@ -1,6 +1,6 @@
 /* Capiba PWA — Rastreabilidade do Capital (PNCP, QSA × TSE, Emendas) & Fila Sistema 3* */
 
-import { $, nav, showToast, state } from "./state.js";
+import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatNumber, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
@@ -32,25 +32,38 @@ export async function loadCapitalTraceability() {
   const munId = state.activeMunicipality?.id || "";
   const qs = munId ? `?territory_id=${encodeURIComponent(munId)}` : "";
 
+  renderSkeletonRows(contractsEl, 3);
+  renderSkeletonRows(qsaEl, 2);
+  renderSkeletonRows(amendEl, 2);
+
   const [contractsRes, qsaRes, amendRes] = await Promise.allSettled([
     apiRequest(`/api/capital/contracts${qs}`),
     apiRequest(`/api/capital/qsa-alerts${qs}`),
     apiRequest(`/api/capital/amendments${qs}`)
   ]);
 
-  const contracts =
-    contractsRes.status === "fulfilled" && Array.isArray(contractsRes.value) ? contractsRes.value : [];
-  const qsaAlerts =
-    qsaRes.status === "fulfilled" && Array.isArray(qsaRes.value) ? qsaRes.value : [];
-  const amendments =
-    amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
+  const contractsOk = contractsRes.status === "fulfilled" && Array.isArray(contractsRes.value);
+  const qsaOk = qsaRes.status === "fulfilled" && Array.isArray(qsaRes.value);
+  const amendOk = amendRes.status === "fulfilled" && Array.isArray(amendRes.value);
 
-  if ($("#cap-count-contracts")) $("#cap-count-contracts").textContent = String(contracts.length);
-  if ($("#cap-count-qsa")) $("#cap-count-qsa").textContent = String(qsaAlerts.length);
-  if ($("#cap-count-amendments")) $("#cap-count-amendments").textContent = String(amendments.length);
+  const contracts = contractsOk ? contractsRes.value : [];
+  const qsaAlerts = qsaOk ? qsaRes.value : [];
+  const amendments = amendOk ? amendRes.value : [];
 
-  contractsEl.innerHTML = contracts.length
-    ? `<ul class="item-list">
+  if ($("#cap-count-contracts")) $("#cap-count-contracts").textContent = contractsOk ? String(contracts.length) : "!";
+  if ($("#cap-count-qsa")) $("#cap-count-qsa").textContent = qsaOk ? String(qsaAlerts.length) : "!";
+  if ($("#cap-count-amendments")) $("#cap-count-amendments").textContent = amendOk ? String(amendments.length) : "!";
+
+  if (!contractsOk) {
+    renderErrorState(contractsEl, {
+      title: "Falha ao carregar contratos PNCP",
+      message: contractsRes.reason?.message || "Erro de rede ou servidor.",
+      kind: contractsRes.reason?.kind || "",
+      onRetry: loadCapitalTraceability
+    });
+  } else {
+    contractsEl.innerHTML = contracts.length
+      ? `<ul class="item-list">
         ${contracts
           .slice(0, 20)
           .map(
@@ -71,10 +84,19 @@ export async function loadCapitalTraceability() {
           )
           .join("")}
       </ul>`
-    : `<p class="empty-state">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
+      : `<p class="empty-state empty-state--epistemic">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
+  }
 
-  qsaEl.innerHTML = qsaAlerts.length
-    ? `<ul class="item-list">
+  if (!qsaOk) {
+    renderErrorState(qsaEl, {
+      title: "Falha ao carregar alertas societários QSA × TSE",
+      message: qsaRes.reason?.message || "Erro de rede ou servidor.",
+      kind: qsaRes.reason?.kind || "",
+      onRetry: loadCapitalTraceability
+    });
+  } else {
+    qsaEl.innerHTML = qsaAlerts.length
+      ? `<ul class="item-list">
         ${qsaAlerts
           .map((a) => {
             const isHomonymy = a.alert_kind === "potential_mandate_homonymy_review";
@@ -97,10 +119,19 @@ export async function loadCapitalTraceability() {
           })
           .join("")}
       </ul>`
-    : `<p class="empty-state">Nenhum alerta QSA (sócio compartilhado ou homonímia TSE) detectado nos contratos reais desta cidade.</p>`;
+      : `<p class="empty-state empty-state--epistemic">Nenhum alerta QSA (sócio compartilhado ou homonímia TSE) detectado nos contratos reais desta cidade.</p>`;
+  }
 
-  amendEl.innerHTML = amendments.length
-    ? `<ul class="item-list">
+  if (!amendOk) {
+    renderErrorState(amendEl, {
+      title: "Falha ao carregar emendas parlamentares",
+      message: amendRes.reason?.message || "Erro de rede ou servidor.",
+      kind: amendRes.reason?.kind || "",
+      onRetry: loadCapitalTraceability
+    });
+  } else {
+    amendEl.innerHTML = amendments.length
+      ? `<ul class="item-list">
         ${amendments
           .slice(0, 20)
           .map(
@@ -121,7 +152,8 @@ export async function loadCapitalTraceability() {
           )
           .join("")}
       </ul>`
-    : `<p class="empty-state">Nenhuma emenda parlamentar (TransfereGov/MGI) ingerida para esta cidade ainda.</p>`;
+      : `<p class="empty-state empty-state--epistemic">Nenhuma emenda parlamentar (TransfereGov/MGI) ingerida para esta cidade ainda.</p>`;
+  }
 }
 
 export async function loadSilentHighValueAuditQueue() {
@@ -319,7 +351,13 @@ export async function loadSilentHighValueAuditQueue() {
       });
     });
   } catch (err) {
-    listEl.innerHTML = `<li class="empty-state">Erro ao carregar fila 3*: ${escapeHtml(err.message)}</li>`;
+    renderErrorState(listEl, {
+      title: "Erro ao carregar fila proativa 3*",
+      message: err.message,
+      kind: err?.kind || "",
+      asListItem: true,
+      onRetry: loadSilentHighValueAuditQueue
+    });
   }
 }
 

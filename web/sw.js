@@ -1,9 +1,15 @@
-const CACHE_NAME = "capiba-shell-v48";
+const CACHE_NAME = "capiba-shell-v51";
+const API_READ_CACHE = "capiba-api-readonly-v1";
+
 const APP_SHELL_ASSETS = [
   "./",
   "./index.html",
-  "./styles.css",
+  "./css/01-tokens.css",
   "./uf-themes.css",
+  "./css/02-layout.css",
+  "./css/03-components.css",
+  "./css/04-features.css",
+  "./css/05-a11y-utilities.css",
   "./app.js",
   "./offline-queue.js",
   "./js/runtime-config.js",
@@ -28,10 +34,35 @@ const APP_SHELL_ASSETS = [
   "./wasm/capiba_wasm.wasm",
   "./manifest.webmanifest",
   "./icon.svg",
-  "./logo.webp",
-  "./logo-192.png",
-  "./logo.png"
+  "./logo.webp"
 ];
+
+function isDtnCatalogReadPath(pathname) {
+  return (
+    pathname === "/api/domains" ||
+    pathname === "/api/states" ||
+    pathname === "/api/municipalities" ||
+    pathname.startsWith("/api/territories") ||
+    pathname.startsWith("/api/facilities")
+  );
+}
+
+function jsonOfflineResponse(detail = "Sem conexão com o servidor Capiba. Tente novamente quando a rede voltar.") {
+  return new Response(JSON.stringify({ detail }), {
+    status: 503,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
+async function fetchWithTimeout(request, timeoutMs = 6500, extraInit = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { ...extraInit, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -46,7 +77,12 @@ self.addEventListener("install", (event) => {
       )
     )
   );
-  self.skipWaiting();
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "CAPIBA_SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -54,31 +90,59 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key !== CACHE_NAME && key !== API_READ_CACHE)
           .map((key) => caches.delete(key))
       )
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
-async function networkFirst(request, { isNavigate = false } = {}) {
+async function staleWhileRevalidateShell(request, { isNavigate = false } = {}) {
   const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(request);
+
+  const networkPromise = fetchWithTimeout(request, 6500, { cache: "no-cache" })
+    .then((response) => {
+      if (response && response.ok && request.method === "GET") {
+        cache.put(request, response.clone()).catch(() => {});
+      }
+      return response;
+    })
+    .catch(() => null);
+
+  if (cached) {
+    return cached;
+  }
+
+  const netResp = await networkPromise;
+  if (netResp) {
+    return netResp;
+  }
+
+  if (isNavigate) {
+    const indexFallback =
+      (await cache.match("./index.html")) || (await cache.match("/index.html"));
+    if (indexFallback) return indexFallback;
+  }
+
+  return jsonOfflineResponse("Recurso offline indisponível no cache local.");
+}
+
+async function networkFirstApiCatalog(request) {
+  const cache = await caches.open(API_READ_CACHE);
   try {
-    const response = await fetch(request, { cache: "no-cache" });
-    if (response && response.ok && request.method === "GET") {
+    const response = await fetchWithTimeout(request, 6000);
+    const ct = response.headers.get("content-type") || "";
+    if (response && response.ok && ct.includes("application/json")) {
       cache.put(request, response.clone()).catch(() => {});
     }
     return response;
   } catch {
     const cached = await cache.match(request);
-    if (cached) return cached;
-    if (isNavigate) {
-      const indexFallback =
-        (await cache.match("./index.html")) || (await cache.match("/index.html"));
-      if (indexFallback) return indexFallback;
+    if (cached) {
+      return cached;
     }
-    throw new Error("offline");
+    return jsonOfflineResponse();
   }
 }
 
@@ -90,24 +154,16 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Never cache API mutations; for API GETs try network first with clean offline fallback
   if (url.pathname.startsWith("/api/")) {
     if (request.method !== "GET") {
       return;
     }
+    if (isDtnCatalogReadPath(url.pathname)) {
+      event.respondWith(networkFirstApiCatalog(request));
+      return;
+    }
     event.respondWith(
-      fetch(request).catch(
-        () =>
-          new Response(
-            JSON.stringify({
-              detail: "Sem conexão com o servidor Capiba. Tente novamente quando a rede voltar."
-            }),
-            {
-              status: 503,
-              headers: { "Content-Type": "application/json; charset=utf-8" }
-            }
-          )
-      )
+      fetch(request).catch(() => jsonOfflineResponse())
     );
     return;
   }
@@ -116,11 +172,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Heavy static GeoJSONs keep stale-while-revalidate for fast map startup
   if (url.pathname.startsWith("/static-data/")) {
     event.respondWith(
-      caches.match(request).then((cached) => {
-        const networkFetch = fetch(request)
+      caches.match(request).then(async (cached) => {
+        const networkPromise = fetch(request)
           .then((response) => {
             if (response && response.ok) {
               const copy = response.clone();
@@ -128,14 +183,19 @@ self.addEventListener("fetch", (event) => {
             }
             return response;
           })
-          .catch(() => cached);
+          .catch(() => null);
 
-        return cached || networkFetch;
+        if (cached) {
+          return cached;
+        }
+        const netResp = await networkPromise;
+        return netResp || jsonOfflineResponse("Malha geográfica indisponível offline.");
       })
     );
     return;
   }
 
-  // App shell & navigation always prefer fresh network so UI updates apply immediately
-  event.respondWith(networkFirst(request, { isNavigate: request.mode === "navigate" }));
+  event.respondWith(
+    staleWhileRevalidateShell(request, { isNavigate: request.mode === "navigate" })
+  );
 });

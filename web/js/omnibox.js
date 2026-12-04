@@ -1,6 +1,6 @@
 /* Capiba PWA — Buscador Unificado (Acesso Rápido na Página · Web DuckDuckGo · IA DeepSeek) */
 
-import { DOMAIN_LABELS, $, nav, showToast, state } from "./state.js";
+import { DOMAIN_LABELS, $, closeModalDialog, nav, openModalDialog, showToast, state } from "./state.js";
 import { escapeHtml, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import { getSignalTerm, toggleColorMode, UF_THEMES } from "./uf-theme.js";
@@ -220,7 +220,7 @@ function syncAiAvailabilityUi() {
   const disabledOnline = isAiDisabledOnOnlineServer(assistantConfig);
 
   if (aiBtn) {
-    aiBtn.disabled = disabledOnline;
+    aiBtn.disabled = false;
     aiBtn.classList.toggle("is-disabled", disabledOnline);
     aiBtn.setAttribute("aria-disabled", disabledOnline ? "true" : "false");
     aiBtn.title = disabledOnline
@@ -277,17 +277,19 @@ export function openLocalInstallModal() {
   const modal = $("#local-install-modal");
   if (!modal) return;
   setInstallOsTab(detectPreferredInstallOs());
-  modal.hidden = false;
-  $("#btn-close-local-install")?.focus();
+  openModalDialog(modal, "#btn-close-local-install");
 }
 
 export function closeLocalInstallModal() {
-  const modal = $("#local-install-modal");
-  if (!modal) return;
-  modal.hidden = true;
+  closeModalDialog($("#local-install-modal"));
 }
 
 async function ensureAssistantConfig() {
+  if (state.connectionMode !== "online") {
+    assistantConfig = { ai_enabled: false, server_key_configured: false };
+    syncAiAvailabilityUi();
+    return assistantConfig;
+  }
   if (assistantConfig) return assistantConfig;
   if (!assistantConfigPromise) {
     assistantConfigPromise = apiRequest("/api/assistant/config")
@@ -298,6 +300,7 @@ async function ensureAssistantConfig() {
         return cfg;
       })
       .catch(() => {
+        assistantConfig = { ai_enabled: false, server_key_configured: false };
         syncAiAvailabilityUi();
         return null;
       });
@@ -382,8 +385,7 @@ function buildPageCatalog() {
       badge: "Seção",
       keywords: "sistema 3* silencio alto valor auditoria proativa",
       action: () => {
-        nav.switchTab("reputacao");
-        document.getElementById("s3star-silent-list")?.closest("article")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        nav.switchTab("reputacao", { subtab: "auditoria3" });
       }
     },
     {
@@ -393,9 +395,8 @@ function buildPageCatalog() {
       badge: "Capital",
       keywords: "contratos pncp dinheiro publico loa licitacao",
       action: () => {
-        nav.switchTab("reputacao");
+        nav.switchTab("reputacao", { subtab: "capital" });
         nav.switchCapitalSubtab("contracts");
-        document.getElementById("capital-traceability-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     },
     {
@@ -405,9 +406,8 @@ function buildPageCatalog() {
       badge: "Capital",
       keywords: "qsa socios receita federal tse alertas",
       action: () => {
-        nav.switchTab("reputacao");
+        nav.switchTab("reputacao", { subtab: "capital" });
         nav.switchCapitalSubtab("qsa");
-        document.getElementById("capital-traceability-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     },
     {
@@ -417,9 +417,8 @@ function buildPageCatalog() {
       badge: "Capital",
       keywords: "emendas parlamentares transferegov mgi verba",
       action: () => {
-        nav.switchTab("reputacao");
+        nav.switchTab("reputacao", { subtab: "capital" });
         nav.switchCapitalSubtab("amendments");
-        document.getElementById("capital-traceability-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     },
     {
@@ -429,8 +428,7 @@ function buildPageCatalog() {
       badge: "Seção",
       keywords: "brasil 27 ufs estados mapa nacional",
       action: () => {
-        nav.switchTab("reputacao");
-        document.getElementById("brazil-states-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        nav.switchTab("reputacao", { subtab: "brasil" });
       }
     },
     {
@@ -440,8 +438,17 @@ function buildPageCatalog() {
       badge: "Seção",
       keywords: "comparador comparar cidades municipios ideb pib",
       action: () => {
-        nav.switchTab("reputacao");
-        document.getElementById("municipality-comparator-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        nav.switchTab("reputacao", { subtab: "brasil" });
+      }
+    },
+    {
+      id: "sec-vault-temporal",
+      title: "Cofre Temporal Pré-Retaliação",
+      subtitle: "Selar SHA-256 local sem login e sem upload (Ed25519 + PQC)",
+      badge: "Proteção",
+      keywords: "cofre temporal retaliação retaliacao sha256 prova anterioridade zero login pqc",
+      action: () => {
+        nav.switchTab("curadoria", { subtab: "cofre" });
       }
     },
     {
@@ -451,8 +458,7 @@ function buildPageCatalog() {
       badge: "Seção",
       keywords: "canais oficiais gov.br ouvidoria e-sic fala.br",
       action: () => {
-        nav.switchTab("curadoria");
-        document.getElementById("official-channel-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        nav.switchTab("curadoria", { subtab: "canais" });
       }
     },
     {
@@ -462,9 +468,8 @@ function buildPageCatalog() {
       badge: "Ação",
       keywords: "trocar cidade municipio ibge 5571 ativar buscar",
       action: () => {
-        const drawer = $("#city-drawer");
-        if (drawer) drawer.hidden = false;
-        $("#city-search-input")?.focus();
+        openModalDialog($("#city-drawer"), "#city-search-input");
+        nav.searchNationalCities();
       }
     },
     {
@@ -553,24 +558,27 @@ function buildPageCatalog() {
   });
 
   Object.entries(UF_THEMES).forEach(([uf, meta]) => {
+    const ufTerm = getSignalTerm(uf);
     items.push({
       id: `uf-${uf}`,
       title: `${meta.name} (${uf})`,
-      subtitle: `Explorar municípios de ${uf} · termo regional: ${meta.signalTerm.Singular}`,
+      subtitle: `Explorar municípios de ${uf} · termo regional: ${ufTerm.Singular}`,
       badge: "UF",
-      keywords: `estado uf ${uf} ${meta.name} ${meta.signalTerm.singular}`,
+      keywords: `estado uf ${uf} ${meta.name} ${ufTerm.singular}`,
       action: () => {
-        const drawer = $("#city-drawer");
         const ufSel = $("#city-uf-select");
         if (ufSel) ufSel.value = uf;
-        if (drawer) drawer.hidden = false;
+        openModalDialog($("#city-drawer"), "#city-search-input");
         nav.searchNationalCities();
       }
     });
   });
 
   const domains = state.domains?.length
-    ? state.domains.map((d) => ({ code: d.code, label: d.label }))
+    ? state.domains.map((d) => ({
+        code: d.code,
+        label: d.popular_label || d.label || DOMAIN_LABELS[d.code] || d.code
+      }))
     : Object.entries(DOMAIN_LABELS).map(([code, label]) => ({ code, label }));
 
   domains.forEach((d) => {
@@ -699,6 +707,7 @@ function renderPageResults(query) {
       const chosen = currentItems[idx];
       if (chosen) {
         closeResults();
+        closeModalDialog($("#omnibox-dialog"));
         chosen.action();
       }
     });
@@ -1130,7 +1139,7 @@ function updateInputMetaForMode() {
 
   if (input) {
     if (currentMode === "page") {
-      input.placeholder = `Ir rápido para aba, bairro, RPA, UF, ${t.singular} ou ação…`;
+      input.placeholder = `Ir rápido para aba, bairro, região, UF, ${t.singular} ou Cofre…`;
     } else if (currentMode === "web") {
       input.placeholder = "Buscar na web com DuckDuckGo (prévia + resultados completos)…";
     } else {
@@ -1226,7 +1235,11 @@ export function bindOmniboxEvents() {
 
   document.querySelectorAll(".omnibox-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (btn.disabled || (btn.dataset.omniMode === "ai" && isAiDisabledOnOnlineServer(assistantConfig))) {
+      if (
+        btn.disabled ||
+        btn.getAttribute("aria-disabled") === "true" ||
+        (btn.dataset.omniMode === "ai" && isAiDisabledOnOnlineServer(assistantConfig))
+      ) {
         openLocalInstallModal();
         return;
       }
@@ -1332,6 +1345,7 @@ export function bindOmniboxEvents() {
       const chosen = currentItems[activeIndex] || currentItems[0];
       if (chosen) {
         closeResults();
+        closeModalDialog($("#omnibox-dialog"));
         chosen.action();
       } else if (q) {
         renderPageResults(q);
@@ -1355,16 +1369,15 @@ export function bindOmniboxEvents() {
 
     if (ev.code === "KeyK" || key === "k" || ev.key === "/" || ev.code === "Slash" || ev.code === "IntlRo") {
       ev.preventDefault();
-      input?.focus();
-      input?.select();
+      nav.openOmniboxModal();
     } else if (ev.code === "Digit1" || key === "1") {
       ev.preventDefault();
+      nav.openOmniboxModal();
       setOmniboxMode("page");
-      input?.focus();
     } else if (ev.code === "Digit2" || key === "2") {
       ev.preventDefault();
+      nav.openOmniboxModal();
       setOmniboxMode("web");
-      input?.focus();
     } else if (ev.code === "Digit3" || key === "3") {
       ev.preventDefault();
       if (isAiDisabledOnOnlineServer(assistantConfig)) {
@@ -1372,8 +1385,8 @@ export function bindOmniboxEvents() {
         openLocalInstallModal();
         return;
       }
+      nav.openOmniboxModal();
       setOmniboxMode("ai");
-      input?.focus();
     }
   });
 }

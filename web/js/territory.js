@@ -8,8 +8,13 @@ import {
   TIER_LABELS,
   $,
   beginAppLoading,
+  closeModalDialog,
   endAppLoading,
+  isModalDialogOpen,
   nav,
+  openModalDialog,
+  renderErrorState,
+  renderSkeletonRows,
   showToast,
   state
 } from "./state.js";
@@ -23,7 +28,7 @@ import {
   shortHash,
   tierBadgeClass
 } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme, formatSignalCount, getSignalTerm, UF_THEMES } from "./uf-theme.js";
 
 export function renderCityHeroStage(dossier = null, provenance = null) {
@@ -191,8 +196,13 @@ export function renderRpaSvgMap() {
     state.activeMunicipality && activeTargetId === state.activeMunicipality.id
   );
 
+  const hasActiveFeatureInMap = features.some((ft) => {
+    const ftId = extractFeatureTerritoryId(ft);
+    return ftId === activeTargetId || ftId === state.selectedRpaId;
+  });
+
   const shapesHtml = features
-    .map((f) => {
+    .map((f, idx) => {
       const id = extractFeatureTerritoryId(f);
       const label = extractFeatureLabel(f);
       const active = id === activeTargetId || id === state.selectedRpaId;
@@ -221,13 +231,16 @@ export function renderRpaSvgMap() {
         labelMarkup = `<text class="${labelCls}" x="${cx}" y="${cy}">${escapeHtml(label)}</text>`;
       }
 
-      return `
+    const hasSelectedTabStop =
+      (hasActiveFeatureInMap && active) || (!hasActiveFeatureInMap && idx === 0);
+
+    return `
         <g data-rpa-id="${escapeHtml(id)}">
           <path
             class="rpa-shape ${denseMap ? "dense" : ""} ${ultraDenseMap ? "ultra-dense" : ""} ${active ? "active" : ""}"
             d="${escapeHtml(d)}"
             role="button"
-            tabindex="0"
+            tabindex="${hasSelectedTabStop ? "0" : "-1"}"
             aria-label="Selecionar ${escapeHtml(label)}"
             data-rpa-id="${escapeHtml(id)}"
             data-label="${escapeHtml(label)}"
@@ -314,9 +327,23 @@ export function renderRpaSvgMap() {
     let startClientY = 0;
     let startPanX = 0;
     let startPanY = 0;
+    const activePointers = new Map();
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+
+    const pointerDist = (p1, p2) => Math.hypot(p1.x - p2.x, p1.y - p2.y);
 
     svgEl.addEventListener("pointerdown", (ev) => {
-      if (state.mapZoom <= 1.01 || ev.button !== 0) return;
+      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        pinchStartDist = Math.max(pointerDist(pts[0], pts[1]), 1);
+        pinchStartZoom = state.mapZoom || 1;
+        dragging = false;
+        svgEl.classList.remove("is-panning");
+        return;
+      }
+      if (state.mapZoom <= 1.01 || (ev.pointerType === "mouse" && ev.button !== 0)) return;
       dragging = true;
       suppressClickAfterDrag = false;
       startClientX = ev.clientX;
@@ -327,6 +354,31 @@ export function renderRpaSvgMap() {
     });
 
     svgEl.addEventListener("pointermove", (ev) => {
+      if (activePointers.has(ev.pointerId)) {
+        activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      }
+      if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        const dist = pointerDist(pts[0], pts[1]);
+        const nextZoom = Math.min(6, Math.max(1, pinchStartZoom * (dist / pinchStartDist)));
+        if (nextZoom <= 1.02) {
+          state.mapZoom = 1;
+          state.mapPanX = 0;
+          state.mapPanY = 0;
+        } else {
+          const cx = svgWidth / 2;
+          const cy = svgHeight / 2;
+          const oldZoom = state.mapZoom || 1;
+          state.mapPanX = cx - ((cx - state.mapPanX) / oldZoom) * nextZoom;
+          state.mapPanY = cy - ((cy - state.mapPanY) / oldZoom) * nextZoom;
+          state.mapZoom = nextZoom;
+        }
+        suppressClickAfterDrag = true;
+        applyViewportTransform();
+        if (tooltipEl) tooltipEl.hidden = true;
+        return;
+      }
+
       if (dragging) {
         const dxClient = ev.clientX - startClientX;
         const dyClient = ev.clientY - startClientY;
@@ -341,6 +393,11 @@ export function renderRpaSvgMap() {
           if (tooltipEl) tooltipEl.hidden = true;
           return;
         }
+      }
+
+      if (ev.pointerType === "touch") {
+        if (tooltipEl) tooltipEl.hidden = true;
+        return;
       }
 
       const shape = ev.target?.closest?.(".rpa-shape");
@@ -358,7 +415,10 @@ export function renderRpaSvgMap() {
       }
     });
 
-    const endDrag = () => {
+    const endDrag = (ev) => {
+      if (ev?.pointerId !== undefined) {
+        activePointers.delete(ev.pointerId);
+      }
       if (dragging) {
         dragging = false;
         svgEl.classList.remove("is-panning");
@@ -366,13 +426,14 @@ export function renderRpaSvgMap() {
     };
     svgEl.addEventListener("pointerup", endDrag);
     svgEl.addEventListener("pointercancel", endDrag);
-    svgEl.addEventListener("pointerleave", () => {
-      endDrag();
+    svgEl.addEventListener("pointerleave", (ev) => {
+      endDrag(ev);
       if (tooltipEl) tooltipEl.hidden = true;
     });
   }
 
-  container.querySelectorAll(".rpa-shape").forEach((shape) => {
+  const shapeNodes = Array.from(container.querySelectorAll(".rpa-shape"));
+  shapeNodes.forEach((shape, idx) => {
     const handleSelect = () => {
       if (suppressClickAfterDrag) {
         suppressClickAfterDrag = false;
@@ -386,6 +447,20 @@ export function renderRpaSvgMap() {
       if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
         handleSelect();
+      } else if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const next = shapeNodes[(idx + 1) % shapeNodes.length];
+        if (next) {
+          shapeNodes.forEach((s) => s.setAttribute("tabindex", s === next ? "0" : "-1"));
+          next.focus();
+        }
+      } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const prev = shapeNodes[(idx - 1 + shapeNodes.length) % shapeNodes.length];
+        if (prev) {
+          shapeNodes.forEach((s) => s.setAttribute("tabindex", s === prev ? "0" : "-1"));
+          prev.focus();
+        }
       }
     });
   });
@@ -485,20 +560,23 @@ export async function selectRpa(rpaId) {
 export async function loadTerritoryDossier(territoryId, updateBairros = false) {
   const card = $("#territory-dossier-card");
   if (!card) return;
-  card.innerHTML = `<h2 class="card-title">Dossiê Territorial</h2><p class="empty-state">Carregando dados de ${escapeHtml(territoryId)}…</p>`;
+  renderSkeletonRows(card, 4);
 
   try {
+    const slotSignal = createSlotSignal("dossier");
     const munId = state.activeMunicipality?.id || territoryId;
     const [dossierRes, provRes, amendRes, repRes] = await Promise.allSettled([
-      apiRequest(`/api/territories/${encodeURIComponent(territoryId)}/dossier`),
-      apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`),
-      apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`),
-      apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`)
+      apiRequest(`/api/territories/${encodeURIComponent(territoryId)}/dossier`, { signal: slotSignal }),
+      apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`, { signal: slotSignal }),
+      apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`, { signal: slotSignal }),
+      apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`, { signal: slotSignal })
     ]);
     if (dossierRes.status !== "fulfilled") {
       throw dossierRes.reason;
     }
     const dossier = dossierRes.value;
+    const provFailed = provRes.status === "rejected";
+    const amendFailed = amendRes.status === "rejected";
     const provenance = provRes.status === "fulfilled" ? provRes.value : null;
     const amendments =
       amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
@@ -641,23 +719,27 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
             ${dossier.signals
               .map(
                 (sig) => `
-              <li class="item-row clickable js-open-signal" data-signal-id="${escapeHtml(sig.id)}">
-                <div class="item-head">
-                  <strong class="mono">${escapeHtml(sig.protocol_code)}</strong>
-                  <span class="badge ${tierBadgeClass(sig.trust_tier)}">${escapeHtml(TIER_LABELS[sig.trust_tier] || sig.trust_tier)}</span>
-                </div>
-                <div>${escapeHtml(sig.summary)}</div>
-                <div class="item-meta">
-                  Score ${escapeHtml(sig.algedonic_score)} · Estágio ${escapeHtml(sig.current_escalation_stage)} · Corroborações: ${escapeHtml(sig.citizen_corroborations)} cidadãos / ${escapeHtml(sig.org_corroborations)} OSCs
-                </div>
+              <li class="item-row item-row--interactive">
+                <button type="button" class="item-row-btn js-open-signal" data-signal-id="${escapeHtml(sig.id)}">
+                  <div class="item-head">
+                    <strong class="mono">${escapeHtml(sig.protocol_code)}</strong>
+                    <span class="badge ${tierBadgeClass(sig.trust_tier)}">${escapeHtml(TIER_LABELS[sig.trust_tier] || sig.trust_tier)}</span>
+                  </div>
+                  <div class="u-mt-xs">${escapeHtml(sig.summary)}</div>
+                  <div class="item-meta">
+                    Score ${escapeHtml(sig.algedonic_score)} · Estágio ${escapeHtml(sig.current_escalation_stage)} · Corroborações: ${escapeHtml(sig.citizen_corroborations)} cidadãos / ${escapeHtml(sig.org_corroborations)} OSCs
+                  </div>
+                </button>
               </li>
             `
               )
               .join("")}
           </ul>`
-        : `<p class="empty-state">${escapeHtml(sigTerm.Nenhum)} ${escapeHtml(sigTerm.singular)} ${escapeHtml(sigTerm.comunitario)} ${escapeHtml(sigTerm.registrado)} neste território ainda.</p>`;
+        : `<p class="empty-state empty-state--epistemic">${escapeHtml(sigTerm.Nenhum)} ${escapeHtml(sigTerm.singular)} ${escapeHtml(sigTerm.comunitario)} ${escapeHtml(sigTerm.registrado)} neste território ainda.</p>`;
 
-    const provenanceHtml = provenance
+    const provenanceHtml = provFailed
+      ? `<p class="error-state-msg">Falha ao consultar a proveniência oficial neste momento.</p>`
+      : provenance
       ? (() => {
           const provStatusLabel = {
             ingested: "Ingerido",
@@ -762,8 +844,9 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
       `
       : "";
 
-    const amendmentsHtml =
-      amendments.length > 0
+    const amendmentsHtml = amendFailed
+      ? `<p class="error-state-msg">Falha ao consultar emendas parlamentares neste momento.</p>`
+      : amendments.length > 0
         ? `<ul class="item-list">
             ${amendments
               .map(
@@ -900,15 +983,21 @@ export async function loadTerritoryDossier(territoryId, updateBairros = false) {
       });
     });
 
-    card.querySelectorAll(".js-open-signal").forEach((row) => {
-      row.addEventListener("click", () => {
-        state.selectedSignalId = row.dataset.signalId;
-        nav.switchTab("curadoria");
-        nav.loadSignalDetail(state.selectedSignalId);
+    card.querySelectorAll(".js-open-signal").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedSignalId = btn.dataset.signalId;
+        nav.switchTab("curadoria", { subtab: "sinais" });
+        nav.loadSignalDetail(state.selectedSignalId, { scrollIntoViewOnMobile: true });
       });
     });
   } catch (err) {
-    card.innerHTML = `<div class="error-box"><h3>Erro ao carregar dossiê</h3><p>${escapeHtml(err.message)}</p></div>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(card, {
+      title: "Erro ao carregar dossiê territorial",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: () => loadTerritoryDossier(territoryId, updateBairros)
+    });
   }
 }
 
@@ -931,7 +1020,7 @@ export function populateTerritorySelects() {
     }
     if (state.rpas.length) {
       parts.push(
-        `<optgroup label="Regiões / Distritos / RPAs">` +
+        `<optgroup label="Regiões / Distritos">` +
           state.rpas
             .map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`)
             .join("") +
@@ -1024,10 +1113,11 @@ export function renderActiveCitiesChips() {
       (b.population ?? -1) - (a.population ?? -1) ||
       String(a.name || "").localeCompare(String(b.name || ""), "pt-BR")
   );
+  const topSorted = sorted.slice(0, 12);
   if (heading) {
-    heading.innerHTML = `<strong>Municípios ativos (${sorted.length} · ordenados por habitantes):</strong>`;
+    heading.innerHTML = `<strong>Municípios em destaque (top ${topSorted.length} de ${sorted.length} ativos · use a busca abaixo para todos os 5.571):</strong>`;
   }
-  container.innerHTML = sorted
+  container.innerHTML = topSorted
     .map((m) => {
       const active = state.activeMunicipality?.id === m.id;
       const compactPop = formatCompactPop(m.population);
@@ -1043,7 +1133,7 @@ export function renderActiveCitiesChips() {
     btn.addEventListener("click", async () => {
       window.sessionStorage.setItem("capiba_manual_city", "1");
       await selectActiveMunicipality(btn.dataset.cityId);
-      if ($("#city-drawer")) $("#city-drawer").hidden = true;
+      closeModalDialog($("#city-drawer"));
     });
   });
 }
@@ -1057,9 +1147,11 @@ export async function searchNationalCities() {
   if (q) params.set("q", q);
   if (uf) params.set("uf", uf);
 
-  listEl.innerHTML = `<li class="empty-state">Consultando catálogo nacional IBGE…</li>`;
+  renderSkeletonRows(listEl, 3, true);
   try {
-    const items = await apiRequest(`/api/municipalities/search?${params.toString()}`);
+    const items = await apiRequest(`/api/municipalities/search?${params.toString()}`, {
+      signal: createSlotSignal("city-search")
+    });
     if (!items.length) {
       listEl.innerHTML = `<li class="empty-state">Nenhuma cidade encontrada para "${escapeHtml(q || uf)}".</li>`;
       return;
@@ -1104,7 +1196,7 @@ export async function searchNationalCities() {
               renderActiveCitiesChips();
             }
             await selectActiveMunicipality(activeId);
-            if ($("#city-drawer")) $("#city-drawer").hidden = true;
+            closeModalDialog($("#city-drawer"));
             showToast(`${btn.dataset.activateName}/${btn.dataset.activateUf} aberto no Capiba.`);
           } catch (err) {
             showToast(`Erro ao abrir cidade: ${err.message}`);
@@ -1136,7 +1228,7 @@ export async function searchNationalCities() {
           state.municipalities = await apiRequest("/api/municipalities");
           renderActiveCitiesChips();
           await selectActiveMunicipality(rep.territory_id);
-          if ($("#city-drawer")) $("#city-drawer").hidden = true;
+          closeModalDialog($("#city-drawer"));
         } catch (err) {
           showToast(`Erro ao ativar cidade: ${err.message}`);
           btn.disabled = false;
@@ -1145,7 +1237,14 @@ export async function searchNationalCities() {
       });
     });
   } catch (err) {
-    listEl.innerHTML = `<li class="empty-state">Erro ao buscar cidades: ${escapeHtml(err.message)}</li>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(listEl, {
+      title: "Erro ao buscar cidades",
+      message: err.message,
+      kind: err?.kind || "",
+      asListItem: true,
+      onRetry: searchNationalCities
+    });
   }
 }
 
@@ -1153,9 +1252,10 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
   const mun = state.municipalities.find((m) => m.id === municipalityId) || state.municipalities[0];
   if (!mun) return;
   state.activeMunicipality = mun;
+  state.loadedTabs = {};
   const onboardingModal = $("#onboarding-modal");
   const previewUf =
-    onboardingModal && !onboardingModal.hidden ? $("#onboarding-uf-select")?.value : "";
+    isModalDialogOpen(onboardingModal) ? $("#onboarding-uf-select")?.value : "";
   if (!previewUf) {
     applyUfTheme(mun.uf);
   }
@@ -1172,6 +1272,15 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
   }
   const headerCityTxt = $("#header-city-text");
   if (headerCityTxt) headerCityTxt.textContent = `${mun.name}/${mun.uf} ▾`;
+  const topbarCityLabel = $("#topbar-city-label");
+  if (topbarCityLabel) topbarCityLabel.textContent = `${mun.name}/${mun.uf}`;
+  const recifeOpt = $("#opt-conecta-recife-156");
+  if (recifeOpt) {
+    recifeOpt.hidden = mun.id !== "br-pe-recife";
+    if (recifeOpt.hidden && $("#signal-ext-channel")?.value === "conecta_recife_156") {
+      $("#signal-ext-channel").value = "ouvidoria_156";
+    }
+  }
   const mapTitle = $("#map-card-title");
   if (mapTitle) mapTitle.textContent = `Mapa de ${mun.name}/${mun.uf}`;
 
@@ -1259,13 +1368,13 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
       sigTerr.value = initialTarget;
       await nav.populateSignalFacilities(initialTarget);
     }
-    nav.loadReputationRankings();
-    nav.loadSilentHighValueAuditQueue();
-    nav.loadCapitalTraceability();
-    nav.populateCompareCitySelects();
-    nav.loadSignalsList();
-    nav.loadOfficialChannelFormOptions();
     nav.refreshAlgedonicNotifications();
+    if (!$("#panel-reputacao")?.hidden) {
+      nav.switchRepSubtab(state.activeRepSubtab || "vitrine", { updateHash: false });
+    }
+    if (!$("#panel-curadoria")?.hidden) {
+      nav.switchCurSubtab(state.activeCurSubtab || "sinais", { updateHash: false });
+    }
   } finally {
     endAppLoading();
   }
@@ -1322,7 +1431,7 @@ export function autoDetectHomeCityFromLocation({
             : `Localização detectada: ${label} (GPS não armazenado).`;
           if (statusEl) statusEl.textContent = msg;
           if (!silent || changedCity) showToast(msg);
-          if (!silent && $("#city-drawer")) $("#city-drawer").hidden = true;
+          if (!silent && $("#city-drawer")) closeModalDialog($("#city-drawer"));
           if (onDetected) onDetected(res);
         } else if (!silent) {
           const msg = res.detail || "Não foi possível identificar sua cidade automaticamente.";
@@ -1364,10 +1473,9 @@ export function populateOnboardingUfSelect() {
 
 export function openOnboardingModal() {
   populateOnboardingUfSelect();
-  if ($("#city-drawer")) $("#city-drawer").hidden = true;
-  if ($("#auth-drawer")) $("#auth-drawer").hidden = true;
-  const modal = $("#onboarding-modal");
-  if (modal) modal.hidden = false;
+  closeModalDialog($("#city-drawer"));
+  closeModalDialog($("#auth-drawer"));
+  openModalDialog($("#onboarding-modal"), "#btn-onboarding-gps");
 }
 
 let onboardingFetchSeq = 0;
@@ -1509,20 +1617,18 @@ export function detectDeviceLocation(targetSelectSelector, statusElSelector = nu
 
 export function bindTerritoryEvents() {
   $("#header-city-btn")?.addEventListener("click", () => {
-    const auth = $("#auth-drawer");
-    if (auth) auth.hidden = true;
+    closeModalDialog($("#auth-drawer"));
     const drawer = $("#city-drawer");
     if (drawer) {
-      drawer.hidden = !drawer.hidden;
-      if (!drawer.hidden) searchNationalCities();
+      openModalDialog(drawer, "#city-search-input");
+      searchNationalCities();
     }
   });
   $("#hero-btn-city")?.addEventListener("click", () => {
-    const auth = $("#auth-drawer");
-    if (auth) auth.hidden = true;
+    closeModalDialog($("#auth-drawer"));
     const drawer = $("#city-drawer");
     if (drawer) {
-      drawer.hidden = false;
+      openModalDialog(drawer, "#city-search-input");
       searchNationalCities();
     }
   });
@@ -1532,12 +1638,11 @@ export function bindTerritoryEvents() {
     nav.switchTab("sinal");
   });
   $("#btn-close-city")?.addEventListener("click", () => {
-    if ($("#city-drawer")) $("#city-drawer").hidden = true;
+    closeModalDialog($("#city-drawer"));
   });
 
   const dismissOnboardingModal = () => {
-    const modal = $("#onboarding-modal");
-    if (modal) modal.hidden = true;
+    closeModalDialog($("#onboarding-modal"));
     try {
       window.localStorage.setItem("capiba_onboarding_done", "manual");
     } catch {
@@ -1566,7 +1671,7 @@ export function bindTerritoryEvents() {
         } catch {
           // Storage opcional
         }
-        if ($("#onboarding-modal")) $("#onboarding-modal").hidden = true;
+        closeModalDialog($("#onboarding-modal"));
         if (gpsBtn) gpsBtn.disabled = false;
       },
       onFailed: () => {
@@ -1618,7 +1723,7 @@ export function bindTerritoryEvents() {
     let targetTerritoryId = opt.dataset.activeId || "";
 
     if (!targetTerritoryId && !state.citizen) {
-      if ($("#onboarding-modal")) $("#onboarding-modal").hidden = true;
+      closeModalDialog($("#onboarding-modal"));
       showToast(
         "Entre com seu CPF único para ativar um novo município (ou escolha uma cidade já ativa para navegar sem login)."
       );
@@ -1646,7 +1751,7 @@ export function bindTerritoryEvents() {
         // Storage opcional
       }
       await selectActiveMunicipality(targetTerritoryId);
-      if ($("#onboarding-modal")) $("#onboarding-modal").hidden = true;
+      closeModalDialog($("#onboarding-modal"));
       showToast(`${name}/${uf} selecionado.`);
     } catch (err) {
       showToast(`Erro ao abrir cidade: ${err.message}`);
@@ -1663,9 +1768,15 @@ export function bindTerritoryEvents() {
     autoDetectHomeCityFromLocation({ silent: false });
   });
   $("#city-uf-select")?.addEventListener("change", searchNationalCities);
+  let citySearchTimer = null;
+  $("#city-search-input")?.addEventListener("input", () => {
+    window.clearTimeout(citySearchTimer);
+    citySearchTimer = window.setTimeout(searchNationalCities, 180);
+  });
   $("#city-search-input")?.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
+      window.clearTimeout(citySearchTimer);
       searchNationalCities();
     }
   });

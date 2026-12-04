@@ -7,6 +7,8 @@ import {
   TIER_LABELS,
   $,
   nav,
+  renderErrorState,
+  renderSkeletonRows,
   showToast,
   state
 } from "./state.js";
@@ -18,7 +20,7 @@ import {
   shortHash,
   tierBadgeClass
 } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, createSlotSignal } from "./api.js";
 import {
   buildCommunityAttestationMessage,
   buildCorroborateMessage,
@@ -137,9 +139,18 @@ export async function refreshLedgerAudit() {
   } catch (err) {
     if (headerDot) headerDot.classList.add("err");
     if (headerText) headerText.textContent = "Ledger indisponível";
-    if (summaryEl) summaryEl.textContent = `Erro ao verificar ledger: ${err.message}`;
+    if (summaryEl) {
+      summaryEl.textContent =
+        err?.kind === "static_no_api"
+          ? "Modo estático: conecte um servidor capiba-api para auditar eventos."
+          : `Erro ao verificar ledger: ${err.message}`;
+    }
     if (wasmStatusEl) {
-      wasmStatusEl.innerHTML = `<span class="badge badge-gold">JS Fallback</span>`;
+      const handshake = await verifyWasmAbiHandshake().catch(() => null);
+      wasmStatusEl.innerHTML = `
+        ${renderWasmVerificationBadge(handshake)}
+        <span class="badge badge-danger">API Ledger indisponível</span>
+      `;
     }
   }
 }
@@ -177,65 +188,88 @@ export async function loadSignalsList() {
 
   const t = getSignalTerm();
   const qs = params.toString() ? `?${params.toString()}` : "";
-  listEl.innerHTML = `<li class="empty-state">Carregando ${escapeHtml(t.plural)}…</li>`;
+  renderSkeletonRows(listEl, 4, true);
 
   try {
-    const signals = await apiRequest(`/api/signals${qs}`);
+    const signals = await apiRequest(`/api/signals${qs}`, {
+      signal: createSlotSignal("signals-list")
+    });
     if (!signals.length) {
-      listEl.innerHTML = `<li class="empty-state">${escapeHtml(t.Nenhum)} ${escapeHtml(t.singular)} ${escapeHtml(t.encontrado)} para os filtros selecionados.</li>`;
+      listEl.innerHTML = `<li class="empty-state empty-state--epistemic">${escapeHtml(t.Nenhum)} ${escapeHtml(t.singular)} ${escapeHtml(t.encontrado)} para os filtros selecionados.</li>`;
       return;
     }
 
     listEl.innerHTML = signals
       .map(
         (s) => `
-      <li
-        class="item-row clickable ${s.id === state.selectedSignalId ? "selected" : ""}"
-        data-signal-id="${escapeHtml(s.id)}"
-      >
-        <div class="item-head">
-          <strong class="mono">${escapeHtml(s.protocol_code)}</strong>
-          <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
-        </div>
-        <div style="margin-top:0.25rem;">${escapeHtml(s.summary)}</div>
-        <div class="item-meta">
-          ${escapeHtml(s.territory_name || s.territory_id)} · Estágio ${escapeHtml(s.current_escalation_stage)} · Score ${escapeHtml(s.algedonic_score)}
-        </div>
+      <li class="item-row item-row--interactive ${s.id === state.selectedSignalId ? "selected" : ""}">
+        <button
+          type="button"
+          class="item-row-btn"
+          data-signal-id="${escapeHtml(s.id)}"
+          aria-current="${s.id === state.selectedSignalId ? "true" : "false"}"
+        >
+          <div class="item-head">
+            <strong class="mono">${escapeHtml(s.protocol_code)}</strong>
+            <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
+          </div>
+          <div class="u-mt-xs">${escapeHtml(s.summary)}</div>
+          <div class="item-meta">
+            ${escapeHtml(s.territory_name || s.territory_id)} · Estágio ${escapeHtml(s.current_escalation_stage)} · Score ${escapeHtml(s.algedonic_score)}
+          </div>
+        </button>
       </li>
     `
       )
       .join("");
 
-    listEl.querySelectorAll("[data-signal-id]").forEach((item) => {
-      item.addEventListener("click", () => {
-        state.selectedSignalId = item.dataset.signalId;
-        listEl.querySelectorAll("[data-signal-id]").forEach((el) => {
-          el.classList.toggle("selected", el.dataset.signalId === state.selectedSignalId);
+    listEl.querySelectorAll("button[data-signal-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedSignalId = btn.dataset.signalId;
+        listEl.querySelectorAll("button[data-signal-id]").forEach((el) => {
+          const active = el.dataset.signalId === state.selectedSignalId;
+          el.setAttribute("aria-current", active ? "true" : "false");
+          el.closest("li")?.classList.toggle("selected", active);
         });
-        loadSignalDetail(state.selectedSignalId);
+        loadSignalDetail(state.selectedSignalId, { scrollIntoViewOnMobile: true });
       });
     });
 
     if (!state.selectedSignalId && signals.length > 0) {
       state.selectedSignalId = signals[0].id;
-      listEl.querySelectorAll("[data-signal-id]").forEach((el) => {
-        el.classList.toggle("selected", el.dataset.signalId === state.selectedSignalId);
+      listEl.querySelectorAll("button[data-signal-id]").forEach((el) => {
+        const active = el.dataset.signalId === state.selectedSignalId;
+        el.setAttribute("aria-current", active ? "true" : "false");
+        el.closest("li")?.classList.toggle("selected", active);
       });
-      loadSignalDetail(state.selectedSignalId);
+      loadSignalDetail(state.selectedSignalId, { scrollIntoViewOnMobile: false });
     }
   } catch (err) {
-    listEl.innerHTML = `<li class="error-box">Erro ao listar ${escapeHtml(t.plural)}: ${escapeHtml(err.message)}</li>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(listEl, {
+      title: `Erro ao listar ${t.plural}`,
+      message: err.message,
+      kind: err?.kind || "",
+      asListItem: true,
+      onRetry: loadSignalsList
+    });
   }
 }
 
-export async function loadSignalDetail(signalId) {
+export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = false } = {}) {
   const card = $("#signal-detail-card");
   if (!card || !signalId) return;
+  const backBtn = $("#btn-cur-back-to-list");
+  if (backBtn && window.innerWidth < 1024) {
+    backBtn.hidden = false;
+  }
   const t = getSignalTerm();
-  card.innerHTML = `<h2 class="card-title">Painel de Curadoria</h2><p class="empty-state">Carregando ${escapeHtml(t.singular)}…</p>`;
+  renderSkeletonRows(card, 3);
 
   try {
-    const detail = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}`);
+    const detail = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}`, {
+      signal: createSlotSignal("signal-detail")
+    });
     state.selectedSignalDetail = detail;
 
     const progress = attestationProgress.get(signalId) || {};
@@ -336,62 +370,74 @@ export async function loadSignalDetail(signalId) {
           </p>
         </div>
 
-        <div class="action-panel" id="citizen-witness-panel">
-          <div class="item-head">
-            <h4 style="margin:0;">3. Testemunho Cidadão Assinado (Quórum Anti-Maquiagem)</h4>
-            <span class="badge badge-primary">delta_status_zero = true</span>
+        <details class="dossier-accordion u-mt-sm" id="citizen-witness-panel"${canAttest ? " open" : ""}>
+          <summary class="dossier-accordion-summary">
+            <span>Testemunho Cidadão Assinado (Quórum ${escapeHtml(quorumRequired)} · delta_status_zero)</span>
+            <span class="badge ${contestQuorum >= quorumRequired ? "badge-danger" : "badge-primary"}">${escapeHtml(contestQuorum)}/${escapeHtml(quorumRequired)}</span>
+          </summary>
+          <div class="dossier-accordion-body">
+            <p class="item-meta u-mt-0 u-mb-sm">
+              Sem depender de OSCs sintéticas: quando <strong>${escapeHtml(quorumRequired)} testemunhas independentes</strong> assinarem com chaves territoriais distintas (auto-relato excluído), o sinal transiciona no ledger com <code>delta_status_zero = true</code>.
+            </p>
+            <div class="chip-list u-mt-0 u-mb-sm">
+              <span class="badge ${contestQuorum >= quorumRequired ? "badge-danger" : "badge-gold"}" id="witness-contest-quorum-badge">
+                Contestação: ${escapeHtml(contestQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
+              </span>
+              <span class="badge ${confirmQuorum >= quorumRequired ? "badge-success" : "badge-muted"}" id="witness-confirm-quorum-badge">
+                Confirmação: ${escapeHtml(confirmQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
+              </span>
+            </div>
+            <p class="item-meta u-mt-0 u-mb-sm">
+              Órgão alvo de eventual contestação: <strong>${escapeHtml(contestedAuthorityLabel)}</strong>
+            </p>
+            ${
+              !canAttest
+                ? `<p class="item-meta u-mt-0 u-mb-sm">
+                    Disponível quando o chamado estiver em <strong>Resposta em Revisão</strong> (<code>response_under_review</code>). Camada atual: <strong>${escapeHtml(TIER_LABELS[detail.trust_tier] || detail.trust_tier)}</strong>.
+                  </p>`
+                : ""
+            }
+            <div class="field">
+              <label for="witness-summary">Relato de testemunho em campo (mín. 10 caracteres, zero PII) *</label>
+              <input type="text" id="witness-summary" placeholder="Ex.: Problema persiste em campo após prazo informado ou serviço foi normalizado.">
+            </div>
+            <div class="field u-mt-sm">
+              <label for="witness-evidence-file">Evidência local (opcional — apenas SHA-256 calculado no dispositivo, arquivo nunca enviado)</label>
+              <input type="file" id="witness-evidence-file">
+              <span id="witness-evidence-hash" class="field-hint mono">Nenhum arquivo selecionado (zero upload / zero PII).</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-contest-response" class="btn btn-accent btn-sm" ${canAttest ? "" : "disabled"}>
+                Contestar Resposta (escalona +1)
+              </button>
+              <button type="button" id="btn-confirm-resolution" class="btn btn-primary btn-sm" ${canAttest ? "" : "disabled"}>
+                Confirmar Resolução em Campo
+              </button>
+            </div>
+            <div id="witness-attestation-feedback" hidden class="u-mt-sm"></div>
           </div>
-          <p class="item-meta" style="margin:0.35rem 0 0.5rem;">
-            Sem depender de OSCs sintéticas: quando <strong>${escapeHtml(quorumRequired)} testemunhas independentes</strong> assinarem com chaves territoriais distintas (auto-relato excluído), o sinal transiciona no ledger com <code>delta_status_zero = true</code>.
-          </p>
-          <div class="chip-list" style="margin-top:0;margin-bottom:0.55rem;">
-            <span class="badge ${contestQuorum >= quorumRequired ? "badge-danger" : "badge-gold"}" id="witness-contest-quorum-badge">
-              Contestação: ${escapeHtml(contestQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
-            </span>
-            <span class="badge ${confirmQuorum >= quorumRequired ? "badge-success" : "badge-muted"}" id="witness-confirm-quorum-badge">
-              Confirmação: ${escapeHtml(confirmQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
-            </span>
-          </div>
-          <p class="item-meta" style="margin:0 0 0.5rem;">
-            Órgão alvo de eventual contestação: <strong>${escapeHtml(contestedAuthorityLabel)}</strong>
-          </p>
-          ${
-            !canAttest
-              ? `<p class="item-meta" style="margin:0 0 0.5rem;color:var(--ink-muted);">
-                  Disponível quando o chamado estiver em <strong>Resposta em Revisão</strong> (<code>response_under_review</code>). Camada atual: <strong>${escapeHtml(TIER_LABELS[detail.trust_tier] || detail.trust_tier)}</strong>.
-                </p>`
-              : ""
-          }
-          <div class="field">
-            <label for="witness-summary">Relato de testemunho em campo (mín. 10 caracteres, zero PII) *</label>
-            <input type="text" id="witness-summary" placeholder="Ex.: Problema persiste em campo após prazo informado ou serviço foi normalizado.">
-          </div>
-          <div class="field" style="margin-top:0.5rem;">
-            <label for="witness-evidence-file">Evidência local (opcional — apenas SHA-256 calculado no dispositivo, arquivo nunca enviado)</label>
-            <input type="file" id="witness-evidence-file">
-            <span id="witness-evidence-hash" class="field-hint mono">Nenhum arquivo selecionado (zero upload / zero PII).</span>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btn-contest-response" class="btn btn-accent btn-sm" ${canAttest ? "" : "disabled"}>
-              Contestar Resposta (escalona +1)
-            </button>
-            <button type="button" id="btn-confirm-resolution" class="btn btn-primary btn-sm" ${canAttest ? "" : "disabled"}>
-              Confirmar Resolução em Campo
-            </button>
-          </div>
-          <div id="witness-attestation-feedback" hidden style="margin-top:0.6rem;"></div>
+        </details>
+      </div>
+
+      <details class="dossier-accordion u-mt-md">
+        <summary class="dossier-accordion-summary">
+          <span>Escada RACI de Destinatários</span>
+          <span class="badge badge-muted">Estágio ${escapeHtml(detail.current_escalation_stage)}/4</span>
+        </summary>
+        <div class="dossier-accordion-body">
+          ${renderTargetsByStage(detail.targets, detail.current_escalation_stage)}
         </div>
-      </div>
+      </details>
 
-      <div class="section-block">
-        <h3>Escada RACI de Destinatários</h3>
-        ${renderTargetsByStage(detail.targets, detail.current_escalation_stage)}
-      </div>
-
-      <div class="section-block">
-        <h3>Histórico Auditável de Eventos</h3>
-        ${eventsHtml}
-      </div>
+      <details class="dossier-accordion u-mt-sm">
+        <summary class="dossier-accordion-summary">
+          <span>Histórico Auditável de Eventos</span>
+          <span class="badge badge-muted">${escapeHtml(detail.events?.length || 0)}</span>
+        </summary>
+        <div class="dossier-accordion-body">
+          ${eventsHtml}
+        </div>
+      </details>
     `;
 
     let witnessEvidenceHash = null;
@@ -430,8 +476,17 @@ export async function loadSignalDetail(signalId) {
         () => witnessEvidenceHash
       )
     );
+    if (scrollIntoViewOnMobile && window.innerWidth < 1024) {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   } catch (err) {
-    card.innerHTML = `<div class="error-box"><h3>Erro ao carregar ${escapeHtml(t.singular)}</h3><p>${escapeHtml(err.message)}</p></div>`;
+    if (err?.kind === "aborted") return;
+    renderErrorState(card, {
+      title: `Erro ao carregar ${t.singular}`,
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: () => loadSignalDetail(signalId, { scrollIntoViewOnMobile })
+    });
   }
 }
 
@@ -781,7 +836,7 @@ export async function handleGenerateDispatchPack(signalId) {
         return;
       }
       printWin.document.write(
-        `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>${escapeHtml(current.label)} — Capiba</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;color:#111;line-height:1.5}pre{white-space:pre-wrap;font-family:inherit;font-size:14px}footer{margin-top:1.5rem;padding-top:0.75rem;border-top:1px solid #ccc;font-family:monospace;font-size:11px;word-break:break-all}</style></head><body><pre>${escapeHtml(current.markdown)}</pre><footer>Esquema: ${escapeHtml(pack.signature_scheme || "")}<br>SHA-256: ${escapeHtml(pack.payload_sha256 || "")}<br>Chave Pública: ${escapeHtml(pack.public_key_fingerprint || "")}</footer></body></html>`
+        `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>${escapeHtml(current.label)} — Capiba</title><link rel="stylesheet" href="./css/01-tokens.css"><link rel="stylesheet" href="./css/02-layout.css"><link rel="stylesheet" href="./css/04-features.css"></head><body class="app-main"><pre class="formal-letter-pre">${escapeHtml(current.markdown)}</pre><footer class="section-block mono">Esquema: ${escapeHtml(pack.signature_scheme || "")}<br>SHA-256: ${escapeHtml(pack.payload_sha256 || "")}<br>Chave Pública: ${escapeHtml(pack.public_key_fingerprint || "")}</footer></body></html>`
       );
       printWin.document.close();
       printWin.focus();
@@ -1014,6 +1069,9 @@ export async function handleSubmitOfficialChannel(ev) {
 }
 
 export function bindCurationEvents() {
+  $("#btn-cur-back-to-list")?.addEventListener("click", () => {
+    $("#signals-list")?.closest("article")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   $("#btn-verify-ledger")?.addEventListener("click", refreshLedgerAudit);
   $("#btn-create-checkpoint")?.addEventListener("click", handleCreateCheckpoint);
   $("#btn-refresh-signals")?.addEventListener("click", loadSignalsList);

@@ -4,7 +4,7 @@
  * sem enviar o arquivo e sem login, gerando recibo bitemporal ancorado no `audit_ledger`.
  */
 
-import { $, nav, showToast } from "./state.js";
+import { $, nav, renderErrorState, showToast } from "./state.js";
 import { escapeHtml, formatDateTime, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
@@ -46,6 +46,7 @@ function formatByteSize(bytes) {
 async function handleVaultFileSelected(file) {
   const statusEl = $("#vault-file-hash-status");
   const submitBtn = $("#btn-vault-seal");
+  const copyHashBtn = $("#btn-vault-copy-hash");
   if (!file) {
     selectedEvidenceHash = "";
     selectedFileMeta = null;
@@ -54,6 +55,7 @@ async function handleVaultFileSelected(file) {
         "Nenhum arquivo selecionado. O arquivo é processado 100% no seu dispositivo e nunca é enviado.";
     }
     if (submitBtn) submitBtn.disabled = true;
+    if (copyHashBtn) copyHashBtn.hidden = true;
     return;
   }
 
@@ -61,6 +63,7 @@ async function handleVaultFileSelected(file) {
     statusEl.textContent = `Calculando SHA-256 local de "${file.name}" (${formatByteSize(file.size)})…`;
   }
   if (submitBtn) submitBtn.disabled = true;
+  if (copyHashBtn) copyHashBtn.hidden = true;
 
   try {
     const shaHex = await hashFileSha256(file);
@@ -70,12 +73,14 @@ async function handleVaultFileSelected(file) {
       statusEl.innerHTML = `<strong>SHA-256 local pronto (zero upload):</strong> <span class="mono">${escapeHtml(shaHex)}</span> · arquivo <em>${escapeHtml(file.name)}</em> (${escapeHtml(formatByteSize(file.size))})`;
     }
     if (submitBtn) submitBtn.disabled = false;
+    if (copyHashBtn) copyHashBtn.hidden = false;
   } catch (err) {
     selectedEvidenceHash = "";
     selectedFileMeta = null;
     if (statusEl) {
       statusEl.textContent = `Erro ao calcular SHA-256 local: ${err.message}`;
     }
+    if (copyHashBtn) copyHashBtn.hidden = true;
   }
 }
 
@@ -227,8 +232,13 @@ async function handleVaultSealSubmit(ev) {
     nav.refreshLedgerAudit?.();
     showToast("Hash selado no Cofre Temporal Pré-Retaliação!");
   } catch (err) {
-    outBox.className = "error-box";
-    outBox.innerHTML = `<h3>Erro ao selar no Cofre Temporal</h3><p>${escapeHtml(err.message)}</p>`;
+    outBox.className = "";
+    renderErrorState(outBox, {
+      title: "Erro ao selar no Cofre Temporal",
+      message: `${err.message} Seu SHA-256 local continua pronto para cópia acima.`,
+      kind: err?.kind || "",
+      onRetry: () => $("#vault-seal-form")?.requestSubmit()
+    });
   } finally {
     if (btn) btn.disabled = !selectedEvidenceHash;
   }
@@ -313,6 +323,16 @@ export function bindVaultEvents() {
       await handleVaultFileSelected(file || null);
     });
   }
+
+  $("#btn-vault-copy-hash")?.addEventListener("click", async () => {
+    if (!selectedEvidenceHash) return;
+    try {
+      await navigator.clipboard.writeText(selectedEvidenceHash);
+      showToast("SHA-256 local copiado para a área de transferência!");
+    } catch {
+      showToast("Selecione e copie o SHA-256 exibido acima.");
+    }
+  });
 
   $("#vault-seal-form")?.addEventListener("submit", handleVaultSealSubmit);
   $("#vault-verify-form")?.addEventListener("submit", handleVaultVerifySubmit);
