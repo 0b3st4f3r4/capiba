@@ -127,6 +127,7 @@ fn row_to_pg_org(r: &Row) -> StoreResult<CommunityOrgOut> {
         territory_id: r.get(2),
         org_type: r.get(3),
         verification_status: r.get(4),
+        public_key_pem: r.get(7),
         contact_public: parse_json_obj(r.get(5)),
         created_at: r.get(6),
     })
@@ -2178,7 +2179,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .collect::<StoreResult<Vec<_>>>()?;
 
             let org_sql = format!(
-                "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at
+                "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at, public_key_pem
                  FROM community_orgs
                  WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
                  ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC"
@@ -2509,7 +2510,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                 clauses.push(String::from("verification_status = 'verified'"));
             }
             let mut sql = String::from(
-                "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at
+                "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at, public_key_pem
                  FROM community_orgs",
             );
             if !clauses.is_empty() {

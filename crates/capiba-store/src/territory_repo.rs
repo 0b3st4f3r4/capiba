@@ -99,6 +99,8 @@ pub struct CommunityOrgOut {
     pub territory_id: String,
     pub org_type: String,
     pub verification_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_pem: Option<String>,
     pub contact_public: Value,
     pub created_at: String,
 }
@@ -173,6 +175,7 @@ fn row_to_org(r: &Row<'_>) -> rusqlite::Result<CommunityOrgOut> {
         territory_id: r.get("territory_id")?,
         org_type: r.get("org_type")?,
         verification_status: r.get("verification_status")?,
+        public_key_pem: r.get("public_key_pem")?,
         contact_public: parse_json_obj(r.get("contact_public_json")?),
         created_at: r.get("created_at")?,
     })

@@ -484,33 +484,41 @@ pub async fn build_territory_evidence_bundle(
             tools_used = tools_used.saturating_add(1);
             for c in contracts.iter().take(6) {
                 let cref = format!("CONTRACT:{}", c.contract_number);
-                let paper_claim = Filter1Claim::new(
-                    FdeState::True,
-                    LocalConsistency::Consistent,
-                    Some(c.paid_ratio_ppm.clamp(0, HARNESS_SCALE)),
-                );
+                let paid_ppm = Some(c.paid_ratio_ppm.clamp(0, HARNESS_SCALE));
                 let merged = if c.capital_divergence_alert {
-                    let field_claim = Filter1Claim::new(
-                        FdeState::False,
-                        LocalConsistency::Consistent,
-                        Some(250_000),
-                    );
+                    let paper_claim =
+                        Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, paid_ppm);
+                    let field_claim =
+                        Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, None);
                     paper_claim.merge_claim(field_claim)
+                } else if c.observability_status == "verified_regular_s3star"
+                    || (c.field_audits_count > 0 && c.field_audit_irregularities == 0)
+                {
+                    Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, paid_ppm)
                 } else {
-                    paper_claim
+                    Filter1Claim::new(FdeState::Neither, LocalConsistency::Consistent, None)
                 };
 
-                if merged.fde == FdeState::Both {
-                    fde_summary.both_conflicts += 1;
-                    t6_score = t6_score.min(300_000);
-                    fde_conflicts.push(format!(
-                        "Conflito pago x campo no contrato {} ({}): {}",
-                        c.contract_number,
-                        c.contractor_name,
-                        c.divergence_reasons.join("; ")
-                    ));
-                } else {
-                    fde_summary.true_count += 1;
+                match merged.fde {
+                    FdeState::Both => {
+                        fde_summary.both_conflicts += 1;
+                        t6_score = t6_score.min(300_000);
+                        fde_conflicts.push(format!(
+                            "Conflito pago x campo no contrato {} ({}): {}",
+                            c.contract_number,
+                            c.contractor_name,
+                            c.divergence_reasons.join("; ")
+                        ));
+                    }
+                    FdeState::True => {
+                        fde_summary.true_count += 1;
+                    }
+                    FdeState::False => {
+                        fde_summary.false_count += 1;
+                    }
+                    FdeState::Neither => {
+                        fde_summary.neither_gaps += 1;
+                    }
                 }
 
                 valid_ref_ids.insert(cref.clone());
@@ -1074,9 +1082,20 @@ pub fn verify_llm_output(
     let mut filter = default_three_question_filter(bundle);
 
     let answer_text = if let Some(structured) = parsed_json {
+        let cleaned_answer = structured.answer.trim().to_owned();
+        if structured.claims.is_empty() && !cleaned_answer.is_empty() {
+            unverified_citations_blocked += 1;
+            evidential_claims.push(EvidentialClaim {
+                text: cleaned_answer.clone(),
+                evidentiality: String::from("unverified"),
+                source_refs: Vec::new(),
+                verified: false,
+            });
+        }
         for c in structured.claims {
             let mut verified = true;
             let mut kept_refs = Vec::new();
+            let mut had_invalid_ref = false;
             for r in c.source_refs {
                 let r_trim = r.trim().to_owned();
                 if r_trim.is_empty() {
@@ -1086,8 +1105,13 @@ pub fn verify_llm_output(
                     kept_refs.push(r_trim);
                 } else {
                     verified = false;
+                    had_invalid_ref = true;
                     unverified_citations_blocked += 1;
                 }
+            }
+            if !had_invalid_ref && kept_refs.is_empty() {
+                verified = false;
+                unverified_citations_blocked += 1;
             }
             let evid = match c.evidentiality.as_deref() {
                 Some(
@@ -1130,16 +1154,17 @@ pub fn verify_llm_output(
             .filter(|s| !s.is_empty())
             .take(4)
             .collect();
-        structured.answer.trim().to_owned()
+        cleaned_answer
     } else {
-        // Compatibilidade com respostas em texto livre sem citações inventadas
+        // Resposta em texto livre fora de JSON estruturado não possui lastro verificável
         let cleaned = raw_output.trim().to_owned();
         if !cleaned.is_empty() {
+            unverified_citations_blocked += 1;
             evidential_claims.push(EvidentialClaim {
                 text: cleaned.clone(),
-                evidentiality: String::from("deduction"),
+                evidentiality: String::from("unverified"),
                 source_refs: Vec::new(),
-                verified: true,
+                verified: false,
             });
         }
         cleaned
@@ -1214,9 +1239,21 @@ pub fn verify_llm_output(
     );
 
     let final_answer = if unverified_citations_blocked > 0 {
-        format!(
-            "[Verificador Estocológico: {unverified_citations_blocked} citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`).]\n\n{answer_text}"
-        )
+        let verified_texts: Vec<&str> = evidential_claims
+            .iter()
+            .filter(|c| c.verified && !c.source_refs.is_empty() && !c.text.trim().is_empty())
+            .map(|c| c.text.trim())
+            .collect();
+        if verified_texts.is_empty() {
+            format!(
+                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`).]"
+            )
+        } else {
+            format!(
+                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`). Trechos com lastro verificável:]\n\n{}",
+                verified_texts.join("\n")
+            )
+        }
     } else {
         answer_text
     };
@@ -1450,5 +1487,122 @@ mod tests {
         );
         assert!(routine_overdue.tts_seconds > 0);
         assert!(!routine_overdue.halt_triggered);
+    }
+
+    #[test]
+    fn verify_llm_output_blocks_unanchored_claims_empty_claims_and_free_text() {
+        let mut valid_ref_ids = HashSet::new();
+        valid_ref_ids.insert(String::from("DOSSIER:br-pe-recife"));
+        let bundle = EvidenceBundle {
+            territory_id: Some(String::from("br-pe-recife")),
+            territory_label: String::from("Recife"),
+            context_lines: vec![String::from("[DOSSIER:br-pe-recife] Recife ok")],
+            valid_ref_ids,
+            sources_consulted: Vec::new(),
+            fde_summary: FdeSummary {
+                true_count: 1,
+                false_count: 0,
+                neither_gaps: 0,
+                both_conflicts: 0,
+            },
+            fde_conflicts: Vec::new(),
+            archive_gaps: Vec::new(),
+            site_scores: [Score::Present(850_000); 7],
+            instrument: Instrument::Sealed([850_000; 7]),
+            bounds: Bounds {
+                lower_ppm: 500_000,
+                upper_ppm: 850_000,
+                capacity_ppm: DEFAULT_ACCEPT_PPM,
+            },
+            gov_channel_ok: true,
+            tools_used: 1,
+            evidence_hashes: Vec::new(),
+            tts_seconds: 3600,
+            ttr_seconds: Some(60),
+            vital_halt_triggered: false,
+            survival_clock: SurvivalClockAssessment {
+                tts_seconds: 3600,
+                ttr_seconds: Some(60),
+                ..SurvivalClockAssessment::default()
+            },
+            epistemic_blind_spot: None,
+            equivocation_certificates: Vec::new(),
+            seal_error: None,
+            regime: Regime::BufferedAction,
+        };
+
+        // 1. JSON with claims[0].source_refs == []
+        let empty_refs_json = r#"{"answer":"Afirmação sem lastro.","claims":[{"text":"Sem fonte.","evidentiality":"official_record","source_refs":[]}]}"#;
+        let (ans1, rep1) = verify_llm_output("Pergunta", empty_refs_json, 40, &bundle);
+        assert_eq!(rep1.verdict, "unparsable");
+        assert_eq!(rep1.unparsable_reason.as_deref(), Some("unverified_citation"));
+        assert_eq!(rep1.unverified_citations_blocked, 1);
+        assert!(!rep1.evidential_claims[0].verified);
+        assert!(!ans1.contains("Afirmação sem lastro."));
+
+        // 2. JSON with claims == []
+        let no_claims_json = r#"{"answer":"Resposta sem vetor de claims.","claims":[]}"#;
+        let (ans2, rep2) = verify_llm_output("Pergunta", no_claims_json, 40, &bundle);
+        assert_eq!(rep2.verdict, "unparsable");
+        assert_eq!(rep2.unverified_citations_blocked, 1);
+        assert!(!rep2.evidential_claims[0].verified);
+        assert!(!ans2.contains("Resposta sem vetor de claims."));
+
+        // 3. Free text outside JSON
+        let (ans3, rep3) = verify_llm_output("Pergunta", "Texto livre inventado fora de JSON.", 40, &bundle);
+        assert_eq!(rep3.verdict, "unparsable");
+        assert_eq!(rep3.unverified_citations_blocked, 1);
+        assert_eq!(rep3.evidential_claims[0].evidentiality, "unverified");
+        assert!(!rep3.evidential_claims[0].verified);
+        assert!(!ans3.contains("Texto livre inventado"));
+
+        // 4. Valid grounded JSON passes
+        let grounded_json = r#"{"answer":"Recife possui dossiê ativo.","claims":[{"text":"Dossiê oficial consultado.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}]}"#;
+        let (ans4, rep4) = verify_llm_output("Pergunta", grounded_json, 40, &bundle);
+        assert_eq!(ans4, "Recife possui dossiê ativo.");
+        assert_eq!(rep4.unverified_citations_blocked, 0);
+        assert!(rep4.evidential_claims[0].verified);
+        assert_ne!(rep4.verdict, "unparsable");
+    }
+
+    #[tokio::test]
+    async fn build_territory_evidence_bundle_uses_neither_for_unaudited_contracts_and_no_magic_250k() {
+        let tmp = std::env::temp_dir().join(format!("capiba_harness_fde_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("capiba.db");
+        let static_dir = tmp.join("static");
+        capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+        let conn = capiba_store::db::open_connection(&db_path).expect("open db");
+        let existing_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM public_contracts", [], |r| r.get(0))
+            .expect("cnt");
+        assert!(existing_cnt >= 1);
+        conn.execute(
+            "UPDATE public_contracts SET initial_value_cents = 1_000_000, paid_value_cents = 500_000",
+            [],
+        )
+        .expect("upd contracts");
+        drop(conn);
+
+        let store = capiba_store::sqlite_adapter::SqliteCivicStore::new(db_path, true);
+        let bundle = build_territory_evidence_bundle(&store, Some("br-pe-recife"), None, None, None)
+            .await
+            .expect("bundle");
+
+        let contract_refs: Vec<&EvidenceSourceRef> = bundle
+            .sources_consulted
+            .iter()
+            .filter(|s| s.ref_id.starts_with("CONTRACT:"))
+            .collect();
+        assert!(!contract_refs.is_empty());
+        assert!(
+            contract_refs.iter().all(|s| s.fde == "neither"),
+            "unaudited contracts without S3* must be FdeState::Neither, got {contract_refs:?}"
+        );
+        assert!(bundle.fde_summary.neither_gaps >= contract_refs.len());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

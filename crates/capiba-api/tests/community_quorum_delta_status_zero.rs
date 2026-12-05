@@ -43,6 +43,38 @@ async fn send(
     (st, val)
 }
 
+async fn send_with_headers(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("req")
+    } else {
+        builder.body(Body::empty()).expect("req")
+    };
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let st = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (st, val)
+}
+
 fn valid_cpf(seed: u32) -> String {
     let base = 100_000_000 + (seed % 800_000_000);
     let s = format!("{base:09}");
@@ -136,6 +168,45 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
+
+    let auth_sk = SigningKey::from_bytes(&[71u8; 32]);
+    let auth_pk_hex = hex::encode(auth_sk.verifying_key().to_bytes());
+    let org_rpa1_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let org_rpa1_pk_hex = hex::encode(org_rpa1_sk.verifying_key().to_bytes());
+    let org_rpa2_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let org_rpa2_pk_hex = hex::encode(org_rpa2_sk.verifying_key().to_bytes());
+    let org_rpa3_sk = SigningKey::from_bytes(&[74u8; 32]);
+    let org_rpa3_pk_hex = hex::encode(org_rpa3_sk.verifying_key().to_bytes());
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let ch_raw: String = conn
+            .query_row(
+                "SELECT official_channels_json FROM authority_units WHERE id = 'sec-educ-recife'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("channels");
+        let mut ch_val: Value = serde_json::from_str(&ch_raw).unwrap_or_else(|_| json!({}));
+        ch_val["ed25519_pubkey_hex"] = json!(auth_pk_hex);
+        conn.execute(
+            "UPDATE authority_units SET official_channels_json = ?1 WHERE id = 'sec-educ-recife'",
+            [ch_val.to_string()],
+        )
+        .expect("set auth pubkey");
+        for (oid, pk) in [
+            ("org-rpa1-coque-cidadao", &org_rpa1_pk_hex),
+            ("org-rpa2-norte-vivo", &org_rpa2_pk_hex),
+            ("org-rpa3-morros-unidos", &org_rpa3_pk_hex),
+        ] {
+            let affected = conn
+                .execute(
+                    "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = ?2",
+                    [pk.as_str(), oid],
+                )
+                .expect("set org pubkey");
+            assert_eq!(affected, 1, "expected community_org '{oid}' to exist");
+        }
+    }
 
     let mut state = AppState::new(
         db_path.clone(),
@@ -482,21 +553,120 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     .await;
     assert_eq!(st_bad_proto, StatusCode::BAD_REQUEST);
 
-    // 3b. Authority responds substantively (via citizen transcription with verified .gov.br protocol)
-    let (st, _) = send(
+    // 3b. Wave 2B P1-B1: citizen protocol fallback CANNOT submit substantive_response or freeze SLA;
+    //     only authority Ed25519 with valid 64-hex SHA-256 evidence_hash (not sha256(summary)) advances to response_under_review.
+    let (st_cit_sub, _) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/respond"),
         Some(&tok_author),
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
-            "summary": "Manutenção programada para esta semana.",
-            "official_protocol_ref": "FALABR-2026-8801",
+            "response_kind": "substantive_response",
+            "summary": "Tentativa cidadã de travar SLA como substantiva.",
+            "official_protocol_ref": "FALABR-2026-FORGE",
             "official_protocol_url": "https://falabr.cgu.gov.br/"
         })),
     )
     .await;
+    assert_eq!(st_cit_sub, StatusCode::FORBIDDEN);
+
+    let (st_cit_proto, cit_proto_res) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        Some(&tok_author),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": "Protocolo Fala.BR transcrito por cidadã sem chave da secretaria.",
+            "official_protocol_ref": "123",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
+        })),
+    )
+    .await;
+    assert_eq!(st_cit_proto, StatusCode::OK, "citizen protocol_only failed: {cit_proto_res}");
+    assert_eq!(cit_proto_res["event_type"], "authority_protocol_ack_recorded");
+    let (st, sig_after_cit_proto) =
+        send(&app, Method::GET, &format!("/api/signals/{sig_id}"), None, None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(sig_after_cit_proto["trust_tier"], "alert_ready");
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let responded_targets: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM signal_authority_targets WHERE signal_id = ?1 AND status = 'responded'",
+                [&sig_id],
+                |r| r.get(0),
+            )
+            .expect("count targets");
+        assert_eq!(responded_targets, 0, "citizen protocol_only must not freeze SLA targets");
+    }
+
+    let auth_msg = |nonce: &str| format!("capiba:respond:v1|{sig_id}|sec-educ-recife|{nonce}");
+    let bad_ev_nonce = "auth-bad-ev-1";
+    let bad_ev_sig = hex::encode(auth_sk.sign(auth_msg(bad_ev_nonce).as_bytes()).to_bytes());
+    let (st_bad_ev, _) = send_with_headers(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &bad_ev_sig),
+            ("x-capiba-nonce", bad_ev_nonce),
+        ],
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": "Tentativa com evidence_hash curto inválido.",
+            "evidence_hash": "ok"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_ev, StatusCode::BAD_REQUEST);
+
+    let self_sum = "Manutenção programada com summary colado como hash.";
+    let self_hash_nonce = "auth-self-hash-1";
+    let self_hash_sig = hex::encode(auth_sk.sign(auth_msg(self_hash_nonce).as_bytes()).to_bytes());
+    let (st_self_hash, _) = send_with_headers(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &self_hash_sig),
+            ("x-capiba-nonce", self_hash_nonce),
+        ],
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": self_sum,
+            "evidence_hash": sha256_hex(self_sum.as_bytes())
+        })),
+    )
+    .await;
+    assert_eq!(st_self_hash, StatusCode::BAD_REQUEST);
+
+    let auth_ok_nonce = "auth-sub-ok-1";
+    let auth_ok_sig = hex::encode(auth_sk.sign(auth_msg(auth_ok_nonce).as_bytes()).to_bytes());
+    let valid_oficio_ev = sha256_hex(b"oficio-educ-manutencao-2026-8801");
+    let (st, sub_ok_res) = send_with_headers(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &auth_ok_sig),
+            ("x-capiba-nonce", auth_ok_nonce),
+        ],
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": "Manutenção programada para esta semana.",
+            "evidence_hash": valid_oficio_ev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "authority Ed25519 substantive failed: {sub_ok_res}");
 
     // 4a. Author self-attestation via scoped pass MUST be excluded (409)
     let attest_scope = format!("attest:{sig_id}");
@@ -796,21 +966,28 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         }
     }
 
-    // 7. New response -> 3 citizen witnesses confirm resolution -> resolved_confirmed with delta_status_zero=true
-    let (st, _) = send(
+    // 7. New authority-signed response -> 3 citizen witnesses confirm resolution -> resolved_confirmed with delta_status_zero=true
+    let auth_ok_nonce_2 = "auth-sub-ok-2";
+    let auth_ok_sig_2 = hex::encode(auth_sk.sign(auth_msg(auth_ok_nonce_2).as_bytes()).to_bytes());
+    let valid_oficio_ev_2 = sha256_hex(b"oficio-educ-manutencao-2026-8802");
+    let (st, resp_2_ok) = send_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/respond"),
-        Some(&tok_author),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &auth_ok_sig_2),
+            ("x-capiba-nonce", auth_ok_nonce_2),
+        ],
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Telhado efetivamente reparado após contestação.",
-            "official_protocol_ref": "FALABR-2026-8802",
-            "official_protocol_url": "https://falabr.cgu.gov.br/"
+            "evidence_hash": valid_oficio_ev_2
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "authority respond 2 failed: {resp_2_ok}");
 
     let ok_sum = "Confirmado em campo: telhado consertado sem goteiras.";
     let ok_msg = community_attestation_message(
@@ -994,8 +1171,9 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     assert_eq!(st, StatusCode::CREATED, "citizen s3* failed: {s3_res}");
     assert_eq!(s3_res["payload"]["quorum_count"], 2);
 
-    // 9. DEC-036 OSC Quarantine & Rehab HTTP routes:
-    //    anonymous rejected (401), self-vote 400, same CPF impersonating 2nd OSC blocked (409), distinct citizens succeed
+    // 9. DEC-036 + Wave 2B P1-B2 OSC Quarantine & Rehab HTTP routes:
+    //    anonymous rejected (401), citizen session impersonating OSC blocked (403), self-vote 400,
+    //    wrong org pubkey blocked (403), nonce replay blocked (401), registered voter OSC Ed25519 signatures succeed
     let fraud_digest = hex::encode([0xabu8; 32]);
     let (st_q_anon, _) = send(
         &app,
@@ -1017,7 +1195,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     .await;
     assert_eq!(st_q_self, StatusCode::BAD_REQUEST);
 
-    let (st_qv1, qv1_res) = send(
+    let (st_q_cit_imp, cit_imp_res) = send(
         &app,
         Method::POST,
         "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
@@ -1025,27 +1203,93 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
     )
     .await;
-    assert_eq!(st_qv1, StatusCode::OK, "quarantine vote 1 failed: {qv1_res}");
+    assert_eq!(
+        st_q_cit_imp,
+        StatusCode::FORBIDDEN,
+        "citizen session must NOT impersonate voter_org_id: {cit_imp_res}"
+    );
 
-    let (st_imp, imp_res) = send(
+    let osc_msg = |action: &str, voter: &str, nonce: &str| {
+        format!("capiba:{action}:v1|org-rpa5-afogados-ativo|{voter}|{nonce}")
+    };
+    let n_wrong = "osc-q-wrong";
+    let s_wrong = hex::encode(
+        org_rpa2_sk
+            .sign(osc_msg("osc-quarantine", "org-rpa1-coque-cidadao", n_wrong).as_bytes())
+            .to_bytes(),
+    );
+    let (st_wrong_pk, _) = send_with_headers(
         &app,
         Method::POST,
         "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
-        Some(&tok_author),
-        Some(json!({ "voter_org_id": "org-rpa2-norte-vivo", "fraud_digest_hex": fraud_digest })),
+        None,
+        &[
+            ("x-capiba-pubkey", &org_rpa2_pk_hex),
+            ("x-capiba-signature", &s_wrong),
+            ("x-capiba-nonce", n_wrong),
+        ],
+        Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_wrong_pk, StatusCode::FORBIDDEN);
+
+    let n_qv1 = "osc-q-1";
+    let s_qv1 = hex::encode(
+        org_rpa1_sk
+            .sign(osc_msg("osc-quarantine", "org-rpa1-coque-cidadao", n_qv1).as_bytes())
+            .to_bytes(),
+    );
+    let (st_qv1, qv1_res) = send_with_headers(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        None,
+        &[
+            ("x-capiba-pubkey", &org_rpa1_pk_hex),
+            ("x-capiba-signature", &s_qv1),
+            ("x-capiba-nonce", n_qv1),
+        ],
+        Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_qv1, StatusCode::OK, "quarantine vote 1 failed: {qv1_res}");
+
+    // Replay of same nonce must fail 401
+    let (st_replay, replay_res) = send_with_headers(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        None,
+        &[
+            ("x-capiba-pubkey", &org_rpa1_pk_hex),
+            ("x-capiba-signature", &s_qv1),
+            ("x-capiba-nonce", n_qv1),
+        ],
+        Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
     )
     .await;
     assert_eq!(
-        st_imp,
-        StatusCode::CONFLICT,
-        "same citizen impersonating 2nd OSC must fail 409: {imp_res}"
+        st_replay,
+        StatusCode::UNAUTHORIZED,
+        "OSC vote nonce replay must fail 401: {replay_res}"
     );
 
-    let (st_qv2, qv2_res) = send(
+    let n_qv2 = "osc-q-2";
+    let s_qv2 = hex::encode(
+        org_rpa2_sk
+            .sign(osc_msg("osc-quarantine", "org-rpa2-norte-vivo", n_qv2).as_bytes())
+            .to_bytes(),
+    );
+    let (st_qv2, qv2_res) = send_with_headers(
         &app,
         Method::POST,
         "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
-        Some(&tok_w2),
+        None,
+        &[
+            ("x-capiba-pubkey", &org_rpa2_pk_hex),
+            ("x-capiba-signature", &s_qv2),
+            ("x-capiba-nonce", n_qv2),
+        ],
         Some(json!({ "voter_org_id": "org-rpa2-norte-vivo", "fraud_digest_hex": fraud_digest })),
     )
     .await;
@@ -1061,11 +1305,22 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     assert_eq!(st_st, StatusCode::OK);
     assert_eq!(osc_st["phase"], "quarantined");
 
-    let (st_rv, rv_res) = send(
+    let n_rv = "osc-r-1";
+    let s_rv = hex::encode(
+        org_rpa3_sk
+            .sign(osc_msg("osc-rehab", "org-rpa3-morros-unidos", n_rv).as_bytes())
+            .to_bytes(),
+    );
+    let (st_rv, rv_res) = send_with_headers(
         &app,
         Method::POST,
         "/api/community-orgs/org-rpa5-afogados-ativo/rehab-vote",
-        Some(&tok_w3),
+        None,
+        &[
+            ("x-capiba-pubkey", &org_rpa3_pk_hex),
+            ("x-capiba-signature", &s_rv),
+            ("x-capiba-nonce", n_rv),
+        ],
         Some(json!({ "voter_org_id": "org-rpa3-morros-unidos", "vigil_ticks": 1 })),
     )
     .await;

@@ -439,7 +439,19 @@ async fn assistant_byok_precedence_ssrf_and_startup_secrets_fail_closed() {
             let model = payload["model"].as_str().unwrap_or("");
             Json(json!({
                 "model": model,
-                "choices": [{ "message": { "role": "assistant", "content": format!("auth={auth}") } }]
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": json!({
+                            "answer": format!("auth={auth}"),
+                            "claims": [{
+                                "text": "BYOK autenticado.",
+                                "evidentiality": "deduction",
+                                "source_refs": ["SYS:capiba-methodology"]
+                            }]
+                        }).to_string()
+                    }
+                }]
             }))
         }),
     );
@@ -567,7 +579,12 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
             let model = payload["model"].as_str().unwrap_or("m");
             Json(json!({
                 "model": model,
-                "choices": [{ "message": { "role": "assistant", "content": "local-op-ok" } }]
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": r#"{"answer":"local-op-ok","claims":[{"text":"BYOK local autorizado por operador.","evidentiality":"deduction","source_refs":["SYS:capiba-methodology"]}]}"#
+                    }
+                }]
             }))
         }),
     );

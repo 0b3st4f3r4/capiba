@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::sql_db::{CivicSqlDb, SqlRow};
+use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -478,12 +479,86 @@ fn is_inactive_sanction_status(raw: &str) -> bool {
         && (up.contains("NADA_CONSTA")
             || up.contains("NADA CONSTA")
             || up.contains("SISTEMA_INDISPONIVEL")
-            || up == "REGULAR")
+            || up == "REGULAR"
+            || up.contains("EXPIRAD")
+            || up.contains("VENCID")
+            || up.contains("CUMPRID")
+            || up.contains("SUSPENS")
+            || up.contains("REVOGAD")
+            || up.contains("EXTINT")
+            || up.contains("CANCELAD")
+            || up.contains("ENCERRAD")
+            || up == "INATIVA"
+            || up == "INATIVO")
 }
 
-/// Extrai sanções multi-emissor (`CGU`, `TCU`, `CNJ`, `IBAMA`, `PGFN`) de `contractors.metadata_json`,
-/// preservando retrocompatibilidade total com `cgu_sanctions`.
-pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, String, i64)> {
+fn parse_sanction_date_ymd(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    let b = clean.as_bytes();
+    if b.len() < 10 || !b[..10].is_ascii() {
+        return None;
+    }
+    if b[4] == b'-' && b[7] == b'-' {
+        let head = &clean[..10];
+        let y: u32 = head[0..4].parse().ok()?;
+        let m: u32 = head[5..7].parse().ok()?;
+        let d: u32 = head[8..10].parse().ok()?;
+        if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(head.to_owned());
+        }
+    }
+    if b[2] == b'/' && b[5] == b'/' {
+        let d: u32 = clean[0..2].parse().ok()?;
+        let m: u32 = clean[3..5].parse().ok()?;
+        let y: u32 = clean[6..10].parse().ok()?;
+        if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}"));
+        }
+    }
+    None
+}
+
+/// Retorna `true` quando a sanção possui status inativo/suspenso/cumprido, expirou antes de
+/// `today_ymd` (`end_date < today_ymd`) ou ainda não havia iniciado (`start_date > today_ymd`).
+pub fn is_sanction_expired_or_inactive(s: &Value, today_ymd: &str) -> bool {
+    if s.get("active").and_then(Value::as_bool) == Some(false)
+        || s.get("ativa").and_then(Value::as_bool) == Some(false)
+    {
+        return true;
+    }
+    if let Some(status) = s
+        .get("situacao")
+        .or_else(|| s.get("status"))
+        .and_then(Value::as_str)
+        && is_inactive_sanction_status(status)
+    {
+        return true;
+    }
+    for key in ["start_date", "data_inicio", "data_inicio_sancao", "inicio_sancao"] {
+        if let Some(raw) = s.get(key).and_then(Value::as_str)
+            && let Some(start_ymd) = parse_sanction_date_ymd(raw)
+            && start_ymd.as_str() > today_ymd
+        {
+            return true;
+        }
+    }
+    for key in ["end_date", "data_fim", "data_fim_sancao", "fim_sancao"] {
+        if let Some(raw) = s.get(key).and_then(Value::as_str)
+            && let Some(end_ymd) = parse_sanction_date_ymd(raw)
+            && end_ymd.as_str() < today_ymd
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extrai sanções multi-emissor ativas na data de referência `today_ymd` (`YYYY-MM-DD`).
+pub fn extract_multi_issuer_sanctions_as_of(
+    meta: &Value,
+    cnpj: &str,
+    today_ymd: &str,
+) -> Vec<(String, String, i64)> {
     let mut out: Vec<(String, String, i64)> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -507,12 +582,7 @@ pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, 
     for &(key, default_issuer) in array_sources {
         if let Some(arr) = meta.get(key).and_then(Value::as_array) {
             for s in arr {
-                if let Some(status) = s
-                    .get("situacao")
-                    .or_else(|| s.get("status"))
-                    .and_then(Value::as_str)
-                    && is_inactive_sanction_status(status)
-                {
+                if is_sanction_expired_or_inactive(s, today_ymd) {
                     continue;
                 }
                 let issuer_raw = s
@@ -562,6 +632,9 @@ pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, 
 
     if let Some(certidoes) = meta.get("tcu_certidoes").and_then(Value::as_array) {
         for c in certidoes {
+            if is_sanction_expired_or_inactive(c, today_ymd) {
+                continue;
+            }
             let sit = c.get("situacao").and_then(Value::as_str).unwrap_or("");
             let sit_up = normalize_pt_ascii(sit).to_ascii_uppercase();
             if !(sit_up.contains("CONSTA")
@@ -627,6 +700,34 @@ pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, 
     }
 
     out
+}
+
+/// Extrai sanções multi-emissor (`CGU`, `TCU`, `CNJ`, `IBAMA`, `PGFN`) ativas hoje de
+/// `contractors.metadata_json`, filtrando registros expirados (`end_date < hoje`) ou suspensos.
+pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, String, i64)> {
+    let today_ymd = Utc::now().format("%Y-%m-%d").to_string();
+    extract_multi_issuer_sanctions_as_of(meta, cnpj, &today_ymd)
+}
+
+/// Retorna `true` apenas se o metadado contiver ao menos uma sanção ativa/em vigor na data `today_ymd`.
+pub fn has_active_sanction_as_of(meta: &Value, today_ymd: &str) -> bool {
+    let has_array_key = [
+        "cgu_sanctions",
+        "multi_issuer_sanctions",
+        "sanctions",
+        "tcu_sanctions",
+        "cnj_sanctions",
+        "ibama_sanctions",
+        "pgfn_sanctions",
+        "tcu_certidoes",
+    ]
+    .iter()
+    .any(|k| meta.get(k).and_then(Value::as_array).is_some());
+    if has_array_key || meta.get("pgfn_divida_ativa").and_then(Value::as_object).is_some() {
+        return !extract_multi_issuer_sanctions_as_of(meta, "00000000000000", today_ymd).is_empty();
+    }
+    meta.get("cgu_sanctioned").and_then(Value::as_bool) == Some(true)
+        && !is_sanction_expired_or_inactive(meta, today_ymd)
 }
 
 impl CivicGraphPort for CsrCivicGraph {
@@ -1478,5 +1579,93 @@ mod tests {
             tx.execute("DELETE FROM territories WHERE id = ?1", &[SqlParam::from(terr_id.as_str())])?;
             Ok(())
         });
+    }
+
+    #[test]
+    fn expired_and_suspended_sanctions_are_excluded_while_active_sanctions_remain() {
+        let meta = serde_json::json!({
+            "cgu_sanctioned": true,
+            "cgu_sanctions": [
+                {
+                    "registry": "CEIS",
+                    "code": "EXP-ISO",
+                    "category": "Inidoneidade",
+                    "end_date": "2024-05-01",
+                    "fine_cents": 100_000
+                },
+                {
+                    "registry": "CNEP",
+                    "code": "EXP-BR",
+                    "category": "Multa",
+                    "data_fim": "31/12/2025",
+                    "fine_cents": 200_000
+                },
+                {
+                    "registry": "CEPIM",
+                    "code": "SUSP-1",
+                    "category": "Impedimento",
+                    "situacao": "SUSPENSA JUDICIALMENTE",
+                    "end_date": "2029-12-31",
+                    "fine_cents": 300_000
+                },
+                {
+                    "registry": "CEIS",
+                    "code": "ACT-1",
+                    "category": "Impedimento Vigente",
+                    "end_date": "2029-12-31",
+                    "fine_cents": 400_000
+                },
+                {
+                    "registry": "CNEP",
+                    "code": "ACT-OPEN",
+                    "category": "Sem fim definido",
+                    "end_date": "Sem informação",
+                    "fine_cents": 150_000
+                }
+            ]
+        });
+        let active = extract_multi_issuer_sanctions_as_of(&meta, "12345678000199", "2026-12-05");
+        let ids: Vec<&str> = active.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(active.len(), 2, "only active sanctions should remain: {active:?}");
+        assert!(ids.contains(&"cgu:CEIS:ACT-1:12345678000199"));
+        assert!(ids.contains(&"cgu:CNEP:ACT-OPEN:12345678000199"));
+        assert!(has_active_sanction_as_of(&meta, "2026-12-05"));
+
+        let only_expired = serde_json::json!({
+            "cgu_sanctioned": true,
+            "cgu_sanctions": [
+                { "registry": "CEIS", "code": "EXP-1", "end_date": "2021-01-01" },
+                { "registry": "CNEP", "code": "SUSP-2", "situacao": "CUMPRIDA", "end_date": "2029-01-01" }
+            ]
+        });
+        assert!(extract_multi_issuer_sanctions_as_of(&only_expired, "12345678000199", "2026-12-05").is_empty());
+        assert!(!has_active_sanction_as_of(&only_expired, "2026-12-05"));
+
+        // Non-ASCII multibyte straddling byte index 10 must return None instead of panicking;
+        // future start_date must also be excluded as-of historical reference date.
+        let utf8_and_future = serde_json::json!({
+            "cgu_sanctioned": true,
+            "cgu_sanctions": [
+                { "registry": "CEIS", "code": "UTF8-ISO", "end_date": "2025-02-0á" },
+                { "registry": "CEIS", "code": "UTF8-BR", "data_fim": "10/02/202á" },
+                { "registry": "CNEP", "code": "FUTURE-1", "start_date": "2026-06-01", "end_date": "2029-12-31" }
+            ]
+        });
+        assert_eq!(parse_sanction_date_ymd("2025-02-0á"), None);
+        assert_eq!(parse_sanction_date_ymd("10/02/202á"), None);
+        let as_of_jan =
+            extract_multi_issuer_sanctions_as_of(&utf8_and_future, "12345678000199", "2026-01-15");
+        assert_eq!(
+            as_of_jan.len(),
+            2,
+            "FUTURE-1 must be excluded on 2026-01-15 while malformed dates do not panic: {as_of_jan:?}"
+        );
+        assert!(!as_of_jan.iter().any(|(id, _, _)| id.contains("FUTURE-1")));
+        assert_eq!(
+            extract_multi_issuer_sanctions_as_of(&utf8_and_future, "12345678000199", "2026-12-05")
+                .len(),
+            3,
+            "when end_date is malformed (UTF-8), fallback keeps non-future entries while FUTURE-1 is active on 2026-12-05"
+        );
     }
 }

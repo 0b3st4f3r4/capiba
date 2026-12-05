@@ -196,12 +196,13 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
             None,
         )
         .expect("corr");
+        let ev_codd_1 = capiba_core::sha256::sha256_hex(b"oficio-codd-1");
         record_authority_response(
             &mut conn,
             &sig.signal_id,
             "sec-educ-recife",
             "Resposta apenas da educação.",
-            Some("sha256-oficio-codd-1"),
+            Some(&ev_codd_1),
             true,
         )
         .expect("resp");
@@ -415,12 +416,13 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                 None,
             )
             .expect("corr saude");
+            let ev_codd_2 = capiba_core::sha256::sha256_hex(b"oficio-codd-2");
             record_authority_response(
                 &mut conn,
                 &s.signal_id,
                 &s.primary_authority_unit_id,
                 "Abastecimento regularizado na unidade.",
-                Some("sha256-oficio-codd-2"),
+                Some(&ev_codd_2),
                 true,
             )
             .expect("resp saude");

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use capiba_core::sha256::sha256_hex;
 use capiba_etl::brazil::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality_db,
     extract_municipality_geojson_from_state, sync_ibge_national_catalog_db,
@@ -18,11 +19,13 @@ use capiba_etl::brazil::{
 use capiba_etl::fase2::ensure_municipality_multilayer_geojson_db;
 use capiba_store::error::StoreError;
 use capiba_store::ports::RegisterOfficialChannelInput;
+use capiba_store::pqc::verify_ed25519_strict_hex;
 use capiba_store::reputation_repo::{MunicipalityComparisonItem, StateOverviewOut};
 use capiba_store::territory_repo::{
     AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
     OscRehabStateOut, PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut,
 };
+use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 
 use crate::dto::{
@@ -591,6 +594,31 @@ pub async fn community_org_rehab_handler(
     Ok(Json(rehab))
 }
 
+fn extract_org_pubkeys(org: &CommunityOrgOut) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_if_hex64 = |raw: &str| {
+        let clean = raw.trim().to_ascii_lowercase();
+        if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) && !keys.contains(&clean)
+        {
+            keys.push(clean);
+        }
+    };
+    if let Some(ref pem) = org.public_key_pem {
+        push_if_hex64(pem);
+    }
+    for field in [
+        "public_key_hex",
+        "ed25519_public_key_hex",
+        "ed25519_pubkey_hex",
+        "public_key_pem",
+    ] {
+        if let Some(s) = org.contact_public.get(field).and_then(Value::as_str) {
+            push_if_hex64(s);
+        }
+    }
+    keys
+}
+
 async fn authorize_osc_governance_vote(
     state: &AppState,
     headers: &HeaderMap,
@@ -630,28 +658,98 @@ async fn authorize_osc_governance_vote(
     {
         return Ok(None);
     }
+
+    if let Some(org_pk_raw) =
+        header_str(headers, "x-capiba-org-pubkey").or_else(|| header_str(headers, "x-capiba-pubkey"))
+    {
+        let pk_norm = org_pk_raw.trim().to_ascii_lowercase();
+        let verified_orgs = state.oltp.list_community_orgs(None, true).await?;
+        let voter_org = verified_orgs
+            .iter()
+            .find(|o| o.id == voter_org_id)
+            .ok_or_else(|| {
+                ApiError(StoreError::Auth {
+                    status: 403,
+                    message: format!(
+                        "Organização votante '{voter_org_id}' não está ativa/verificada para votação OSC."
+                    ),
+                })
+            })?;
+        let registered = extract_org_pubkeys(voter_org);
+        if !registered.iter().any(|k| k == &pk_norm) {
+            return Err(ApiError(StoreError::Auth {
+                status: 403,
+                message: format!(
+                    "Chave pública informada não corresponde à chave Ed25519 registrada da OSC '{voter_org_id}'."
+                ),
+            }));
+        }
+        let nonce_val = eff_nonce
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError(StoreError::Auth {
+                    status: 401,
+                    message: String::from(
+                        "Nonce obrigatório (x-capiba-nonce) para votação assinada por OSC.",
+                    ),
+                })
+            })?;
+        let eff_sig = sig_hex
+            .map(str::to_owned)
+            .or_else(|| header_str(headers, "x-capiba-org-signature"))
+            .or_else(|| header_str(headers, "x-capiba-signature"));
+        let sig_val = eff_sig
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura Ed25519 da OSC votante ausente."),
+                })
+            })?;
+        if !verify_ed25519_strict_hex(&pk_norm, msg.as_bytes(), sig_val) {
+            return Err(ApiError(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura Ed25519 da OSC votante inválida."),
+            }));
+        }
+        let cap_id = sha256_hex(
+            format!("osc-gov|{action}|{org_id}|{voter_org_id}|{pk_norm}|{nonce_val}").as_bytes(),
+        );
+        let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+        let outbox_ctx = state.outbox_ctx();
+        if !state
+            .oltp
+            .consume_capability(&cap_id, &expires_at, Some(&outbox_ctx))
+            .await?
+        {
+            return Err(ApiError(StoreError::Auth {
+                status: 401,
+                message: String::from("Nonce de voto OSC já utilizado (replay bloqueado)."),
+            }));
+        }
+        return Ok(None);
+    }
+
     if !state.role.has_identity_db() {
         return Err(ApiError(StoreError::Auth {
             status: 401,
-            message: String::from("Assinatura de operador obrigatória neste papel de nó."),
-        }));
-    }
-    let token = extract_session_token(headers);
-    let citizen = require_citizen_async(state, token.as_deref()).await?;
-    if !state.operator_public_keys_hex.is_empty() {
-        return Err(ApiError(StoreError::Auth {
-            status: 403,
             message: String::from(
-                "Operação restrita a operador autorizado (assinatura x-capiba-operator-sig obrigatória).",
+                "Assinatura Ed25519 de operador ou da OSC votante obrigatória neste papel de nó.",
             ),
         }));
     }
-    let scope = format!("{action}:{org_id}");
-    Ok(Some(state.keypair.derive_action_nullifier_with_pepper(
-        state.nullifier_pepper(),
-        &citizen.id,
-        &scope,
-    )))
+    let token = extract_session_token(headers);
+    let _citizen = require_citizen_async(state, token.as_deref()).await?;
+    Err(ApiError(StoreError::Auth {
+        status: 403,
+        message: String::from(
+            "Sessão cidadã avulsa não pode votar em nome de uma OSC; exige assinatura Ed25519 registrada da OSC votante ou de operador autorizado.",
+        ),
+    }))
 }
 
 pub async fn community_org_quarantine_vote_handler(

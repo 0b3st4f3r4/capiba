@@ -2176,6 +2176,11 @@ impl SignalStorePort for PostgresCivicStore {
         Box::pin(async move {
             self.ensure_writable()?;
             let clean_summary = sanitize_signal_text(summary)?;
+            let norm_ev_owned = crate::algedonia_repo::validate_substantive_evidence_hash(
+                evidence_hash,
+                clean_summary.as_str(),
+            )?;
+            let norm_ev = norm_ev_owned.as_deref();
             let mut client = self.client().await?;
             let tx = client
                 .transaction()
@@ -2204,7 +2209,6 @@ impl SignalStorePort for PostgresCivicStore {
                 false,
             )?;
 
-            let norm_ev = evidence_hash.map(str::trim).filter(|s| !s.is_empty());
             let response_kind = if norm_ev.is_some() {
                 "substantive_response"
             } else {

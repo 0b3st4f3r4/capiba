@@ -287,12 +287,14 @@ mod tests {
             .unwrap());
 
         // Anti-maquiagem: resposta oficial -> contestação -> nova resposta -> confirmação comunitária
+        let ev_educ_1 = capiba_core::sha256::sha256_hex(b"oficio-educ-1");
+        let ev_educ_2 = capiba_core::sha256::sha256_hex(b"oficio-educ-2");
         record_authority_response(
             &mut conn,
             &receipt.signal_id,
             "sec-educ-recife",
             "Equipe enviada para vistoria.",
-            Some("sha256-oficio-educ-1"),
+            Some(&ev_educ_1),
             true,
         )
         .expect("respond");
@@ -310,7 +312,7 @@ mod tests {
             &receipt.signal_id,
             "sec-educ-recife",
             "Reparo definitivo concluído no telhado e refeitório.",
-            Some("sha256-oficio-educ-2"),
+            Some(&ev_educ_2),
             true,
         )
         .expect("respond after escalation");
@@ -764,12 +766,13 @@ mod tests {
                 .is_err()
         );
 
+        let ev_resp_1 = capiba_core::sha256::sha256_hex(b"ev-resp-1");
         record_authority_response(
             &mut conn,
             &sig_edu.signal_id,
             "sec-educ-recife",
             "Ventiladores serão instalados na próxima semana.",
-            Some("sha256:ev-resp-1"),
+            Some(&ev_resp_1),
             true,
         )
         .expect("authority response");
@@ -1125,12 +1128,14 @@ mod tests {
         .expect("co-target");
 
         // sec-saude-recife responde limpo; sec-educ-recife responde e é contestada
+        let ev_saude_b = capiba_core::sha256::sha256_hex(b"oficio-saude-b");
+        let ev_educ_a = capiba_core::sha256::sha256_hex(b"oficio-educ-a");
         record_authority_response(
             &mut conn,
             &s1.signal_id,
             "sec-saude-recife",
             "Atendimento médico e insumos normalizados na unidade.",
-            Some("sha256-oficio-saude-b"),
+            Some(&ev_saude_b),
             true,
         )
         .expect("resp B");
@@ -1139,7 +1144,7 @@ mod tests {
             &s1.signal_id,
             "sec-educ-recife",
             "Equipe técnica afirmou que o telhado já foi reparado.",
-            Some("sha256-oficio-educ-a"),
+            Some(&ev_educ_a),
             true,
         )
         .expect("resp A");

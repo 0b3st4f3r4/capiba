@@ -2098,12 +2098,13 @@ mod tests {
             None,
         )
         .expect("corroborate");
+        let ev_sync_1 = sha256_hex(b"oficio-sync-1");
         record_authority_response(
             &mut node_a,
             &sig.signal_id,
             "sec-educ",
             "Equipe enviada.",
-            Some("sha256-oficio-sync-1"),
+            Some(&ev_sync_1),
             true,
         )
         .expect("authority response");
@@ -2448,12 +2449,13 @@ mod tests {
         assert_eq!(prof_b.reputation.responses_total, 0);
 
         // 2) Substantive response + rotated-key opposite-side attestations sharing action_nullifier replicate equivocation on peer
+        let ev_sub_s2 = sha256_hex(b"ev-substantive-s2");
         record_authority_response(
             &mut node_a,
             &sig.signal_id,
             "sec-educ",
             "Reparo executado com evidência.",
-            Some("ev-substantive-s2"),
+            Some(&ev_sub_s2),
             true,
         )
         .expect("substantive");

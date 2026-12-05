@@ -997,131 +997,127 @@ pub async fn respond_signal_handler(
         .into());
     }
 
-    let (verified_by_authority, protocol_evidence_fallback) = if let Some(pk_raw) = auth_pk_hdr {
-        let pk_norm = pk_raw.to_ascii_lowercase();
-        let registered = extract_authority_pubkeys(&channels);
-        if !registered.iter().any(|k| k == &pk_norm) {
-            return Err(StoreError::Auth {
-                status: 403,
-                message: String::from(
-                    "Chave pública informada não corresponde à autoridade registrada.",
-                ),
+    let (verified_by_authority, is_authenticated_authority_or_operator) =
+        if let Some(pk_raw) = auth_pk_hdr {
+            let pk_norm = pk_raw.to_ascii_lowercase();
+            let registered = extract_authority_pubkeys(&channels);
+            if !registered.iter().any(|k| k == &pk_norm) {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: String::from(
+                        "Chave pública informada não corresponde à autoridade registrada.",
+                    ),
+                }
+                .into());
             }
-            .into());
-        }
-        let nonce_val = nonce
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| StoreError::Auth {
-                status: 401,
-                message: String::from("Nonce obrigatório (x-capiba-nonce) para resposta da autoridade."),
-            })?;
-        let sig_val = auth_sig_hdr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura Ed25519 da autoridade ausente."),
-            })?;
-        if !verify_ed25519_strict_hex(&pk_norm, canonical_msg.as_bytes(), sig_val) {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura Ed25519 da autoridade inválida."),
+            let nonce_val = nonce
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| StoreError::Auth {
+                    status: 401,
+                    message: String::from(
+                        "Nonce obrigatório (x-capiba-nonce) para resposta da autoridade.",
+                    ),
+                })?;
+            let sig_val = auth_sig_hdr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura Ed25519 da autoridade ausente."),
+                })?;
+            if !verify_ed25519_strict_hex(&pk_norm, canonical_msg.as_bytes(), sig_val) {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura Ed25519 da autoridade inválida."),
+                }
+                .into());
             }
-            .into());
-        }
-        let cap_id =
-            sha256_hex(format!("respond-auth|{signal_id}|{pk_norm}|{nonce_val}").as_bytes());
-        let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
-        if !state
-            .oltp
-            .consume_capability(&cap_id, &expires_at, Some(&outbox_ctx))
-            .await?
+            let cap_id = sha256_hex(
+                format!("respond-auth|{signal_id}|{pk_norm}|{nonce_val}").as_bytes(),
+            );
+            let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+            if !state
+                .oltp
+                .consume_capability(&cap_id, &expires_at, Some(&outbox_ctx))
+                .await?
+            {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Nonce de resposta já utilizado (replay bloqueado)."),
+                }
+                .into());
+            }
+            (true, true)
+        } else if verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce.as_deref(),
+            body_sig.as_deref(),
+            "respond",
+            canonical_msg.as_bytes(),
+        )
+        .await?
+        .is_some()
         {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Nonce de resposta já utilizado (replay bloqueado)."),
-            }
-            .into());
-        }
-        (true, None)
-    } else if verify_operator_headers_async(
-        &state,
-        &headers,
-        nonce.as_deref(),
-        body_sig.as_deref(),
-        "respond",
-        canonical_msg.as_bytes(),
-    )
-    .await?
-    .is_some()
-    {
-        (body.verified_by_authority, None)
-    } else {
-        let _citizen = require_citizen_async(&state, token.as_deref()).await?;
-        let proto_url = body
-            .official_protocol_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let proto_ref = body
-            .official_protocol_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            (body.verified_by_authority, true)
+        } else {
+            let _citizen = require_citizen_async(&state, token.as_deref()).await?;
+            let proto_url = body
+                .official_protocol_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let proto_ref = body
+                .official_protocol_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
-        if let Some(url) = proto_url
-            && !capiba_etl::fase2::is_official_brazilian_domain(url)
-        {
-            return Err(StoreError::Auth {
-                status: 403,
-                message: String::from(
-                    "official_protocol_url rejeitada: exige domínio oficial (.gov.br, .mp.br, .tc.br, .leg.br, .jus.br, .def.br).",
-                ),
+            if let Some(url) = proto_url
+                && !capiba_etl::fase2::is_official_brazilian_domain(url)
+            {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: String::from(
+                        "official_protocol_url rejeitada: exige domínio oficial (.gov.br, .mp.br, .tc.br, .leg.br, .jus.br, .def.br).",
+                    ),
+                }
+                .into());
             }
-            .into());
-        }
 
-        let authority_has_official_domain = channels
-            .get("dominio_validado")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || channels
-                .as_object()
-                .map(|obj| {
-                    obj.values().any(|v| {
-                        v.as_str()
-                            .is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
+            let authority_has_official_domain = channels
+                .get("dominio_validado")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || channels
+                    .as_object()
+                    .map(|obj| {
+                        obj.values().any(|v| {
+                            v.as_str()
+                                .is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
+                        })
                     })
-                })
-                .unwrap_or(false);
+                    .unwrap_or(false);
 
-        let has_verified_protocol = proto_url
-            .is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
-            || proto_ref.is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
-            || (proto_ref.is_some() && authority_has_official_domain);
+            let has_verified_protocol = proto_url
+                .is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
+                || proto_ref.is_some_and(capiba_etl::fase2::is_official_brazilian_domain)
+                || (proto_ref.is_some() && authority_has_official_domain);
 
-        if !has_verified_protocol {
-            return Err(StoreError::Auth {
-                status: 403,
-                message: String::from(
-                    "Resposta oficial requer assinatura Ed25519 da autoridade/operador ou referência de protocolo oficial verificada (.gov.br/.mp.br/.tc.br).",
-                ),
+            if !has_verified_protocol {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: String::from(
+                        "Resposta oficial requer assinatura Ed25519 da autoridade/operador ou referência de protocolo oficial verificada (.gov.br/.mp.br/.tc.br).",
+                    ),
+                }
+                .into());
             }
-            .into());
-        }
-        let derived_ev = sha256_hex(
-            format!(
-                "official-protocol|{}|{}",
-                proto_ref.unwrap_or(""),
-                proto_url.unwrap_or("")
-            )
-            .as_bytes(),
-        );
-        (false, Some(derived_ev))
-    };
+            (false, false)
+        };
 
     let explicit_ev = body
         .evidence_hash
@@ -1135,17 +1131,31 @@ pub async fn respond_signal_handler(
         ))
         .into());
     }
-    let effective_evidence_hash: Option<String> = if req_response_kind == Some("protocol_only") {
+    let effective_evidence_hash: Option<String> = if !is_authenticated_authority_or_operator {
+        if req_response_kind == Some("substantive_response") || explicit_ev.is_some() {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Resposta substantiva que altera o SLA exige assinatura Ed25519 da autoridade ou operador; sessões cidadãs registram apenas 'protocol_only'.",
+                ),
+            }
+            .into());
+        }
         None
     } else {
-        explicit_ev.or(protocol_evidence_fallback)
+        let ev = if req_response_kind == Some("protocol_only") {
+            None
+        } else {
+            explicit_ev
+        };
+        if req_response_kind == Some("substantive_response") && ev.is_none() {
+            return Err(StoreError::BadRequest(String::from(
+                "response_kind='substantive_response' exige evidence_hash SHA-256 (64 hex).",
+            ))
+            .into());
+        }
+        ev
     };
-    if req_response_kind == Some("substantive_response") && effective_evidence_hash.is_none() {
-        return Err(StoreError::BadRequest(String::from(
-            "response_kind='substantive_response' exige evidence_hash ou referência de protocolo oficial verificada.",
-        ))
-        .into());
-    }
 
     let entry = state
         .oltp

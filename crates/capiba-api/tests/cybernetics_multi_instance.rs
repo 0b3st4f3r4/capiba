@@ -835,7 +835,7 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
         .json(&json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Caminhão-pipa programado.",
-            "evidence_hash": "sha256-s2-oficio-1",
+            "evidence_hash": capiba_core::sha256::sha256_hex(b"s2-oficio-1"),
             "verified_by_authority": true
         }))
         .send()

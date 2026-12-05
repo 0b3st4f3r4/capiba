@@ -31,7 +31,9 @@ use capiba_lakehouse::diagnostics::{
     build_gold_diagnostics_report, save_gold_diagnostics_report,
 };
 use capiba_lakehouse::geo::GeoTerritoryFeature;
-use capiba_lakehouse::graph::CivicGraphPort;
+use capiba_lakehouse::graph::{
+    CivicGraphPort, has_active_sanction_as_of, is_sanction_expired_or_inactive,
+};
 use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
     ParquetVectorStore, SilverAmendmentRow, SilverTerritoryMetricRow,
@@ -2183,6 +2185,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 &[],
             )
             .await?;
+        let today_iso = utc_now_iso();
+        let today_ymd = today_iso.get(..10).unwrap_or("2026-01-01");
         for r in &raw_rows {
             let cid = r.get_string(0)?;
             let legal = r.get_string(1)?;
@@ -2191,16 +2195,30 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let tname = r.get_string(4)?;
             let pid = r.get_opt_string(5)?;
             let tmeta = r.get_opt_string(6)?;
+            let meta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
+            if !has_active_sanction_as_of(&meta_val, today_ymd) {
+                continue;
+            }
             let uf = extract_uf(&tid, pid.as_deref(), None, tmeta.as_deref());
-            let regs: Vec<String> = serde_json::from_str::<Value>(&cmeta)
-                .ok()
-                .and_then(|v| v.get("cgu_sanctions").and_then(Value::as_array).cloned())
+            let regs: Vec<String> = meta_val
+                .get("cgu_sanctions")
+                .and_then(Value::as_array)
+                .cloned()
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|s| !is_sanction_expired_or_inactive(s, today_ymd))
                 .filter_map(|s| s.get("registry").and_then(Value::as_str).map(str::to_owned))
                 .collect::<std::collections::BTreeSet<String>>()
                 .into_iter()
                 .collect();
+            if meta_val
+                .get("cgu_sanctions")
+                .and_then(Value::as_array)
+                .is_some()
+                && regs.is_empty()
+            {
+                continue;
+            }
             let reg_txt = if regs.is_empty() {
                 String::from("CEIS/CNEP/CEPIM")
             } else {
@@ -2462,7 +2480,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                         (SELECT COUNT(DISTINCT s.facility_id) FROM algedonic_signals s
                          WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
                            AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
-                           AND s.created_at <= f.created_at)
+                           AND s.created_at <= f.created_at),
+                        f.created_at
                  FROM field_audits_s3star f
                  JOIN public_contracts pc ON pc.id = f.contract_id
                  JOIN contractors c ON c.id = pc.contractor_id
@@ -2471,6 +2490,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 &[],
             )
             .await?;
+        let cal_today_iso = utc_now_iso();
+        let cal_today_ymd = cal_today_iso.get(..10).filter(|s| s.is_ascii()).unwrap_or("2026-01-01");
         let mut cal_samples: Vec<BinaryCalibrationSample> = Vec::with_capacity(cal_rows.len());
         for r in &cal_rows {
             let status = r.get_string(0)?;
@@ -2482,6 +2503,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let total_signals = r.get_i64(6)?;
             let corroborated_signals = r.get_i64(7)?;
             let affected_facilities = r.get_i64(8)?;
+            let audit_created_at = r.get_string(9)?;
+            let audit_ymd = audit_created_at
+                .trim()
+                .get(..10)
+                .filter(|s| s.is_ascii())
+                .unwrap_or(cal_today_ymd);
             let thr = territory_threshold(&tid);
             // Previsão binária ex-ante determinística (`SCALE` vs `0`) sem pesos sintéticos (`DEC-037(c)`).
             let ex_ante = evaluate_contract_audit_with_threshold(
@@ -2497,10 +2524,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 },
                 thr,
             );
+            let cmeta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
             let ex_ante_alert = matches!(
                 ex_ante.observability_status,
                 ObservabilityStatus::DivergenceAlert | ObservabilityStatus::UnverifiedHighValueSilence
-            ) || cmeta.contains("cgu_sanctioned");
+            ) || has_active_sanction_as_of(&cmeta_val, audit_ymd);
             cal_samples.push(BinaryCalibrationSample {
                 forecast_ppm: if ex_ante_alert {
                     capiba_core::reputation::SCALE
@@ -3135,6 +3163,93 @@ mod tests {
             .load_territory_trajectory_sync("br-pe-recife", 2020, 2030)
             .expect("recife trajectory");
         assert!(!mult_traj.points.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn expired_cgu_sanction_emits_no_vector_alert_or_brier_flag() {
+        let tmp = std::env::temp_dir().join(format!("capiba_etl_sanc_exp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db_path = tmp.join("capiba.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat).expect("offline fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        let expired_meta = r#"{"cgu_sanctioned":true,"cgu_sanctions_count":1,"cgu_sanctions":[{"registry":"CEIS","code":"EXP-1","category":"Impedimento cumprido","end_date":"2020-12-31","fine_cents":50000}]}"#;
+        db.in_transaction(|tx| {
+            tx.execute(
+                "UPDATE contractors SET metadata_json = ?1
+                 WHERE id = (SELECT id FROM contractors LIMIT 1)",
+                &[capiba_store::sql_db::SqlParam::from(expired_meta)],
+            )?;
+            tx.execute(
+                "UPDATE public_contracts SET initial_value_cents = 500_000, amendments_value_cents = 0, paid_value_cents = 500_000",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at, evidence_hash)
+                 VALUES ('s3-exp-test', 'br-pe-recife', (SELECT id FROM public_contracts LIMIT 1), 'regular_verified', 'Entrega comprovada em campo', '2026-01-20T00:00:00Z', ?1)",
+                &[capiba_store::sql_db::SqlParam::from("b".repeat(64))],
+            )?;
+            Ok(())
+        })
+        .expect("seed expired sanction");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync_lakehouse");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let stats = lk.graph.rebuild_from_sql(&db).expect("rebuild");
+        let risk = lk
+            .graph
+            .analyze_entity_neighborhood(
+                capiba_lakehouse::graph::GraphEntityKind::Territory,
+                "br-pe-recife",
+                4,
+            )
+            .expect("risk");
+        assert_eq!(risk.linked_sanction_stock_cents, 0);
+        assert!(risk.sanctioned_entities.is_empty());
+        assert!(stats.node_count > 0);
+
+        let emb = DeterministicHashEmbedder::default();
+        let qvecs = emb
+            .embed_batch(&["Alerta antifraude CGU"])
+            .await
+            .expect("embed");
+        let outcome = lk
+            .vector
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                emb.spec(),
+                "Alerta antifraude CGU",
+                &qvecs[0],
+                &capiba_lakehouse::vector::VectorScopeFilter::default(),
+                5,
+            )
+            .await
+            .expect("vec search");
+        if let capiba_lakehouse::vector::HybridRetrievalOutcome::Hits { hits, .. } = outcome {
+            assert!(
+                !hits.iter().any(|h| h.ref_id.starts_with("CGU-SANC:")),
+                "expired sanction must not emit CGU-SANC vector alert: {hits:?}"
+            );
+        }
+
+        let gold_diag = std::fs::read_to_string(
+            PathBuf::from(&rep.lakehouse_dir).join("warehouse/capiba/gold_diagnostics/latest.json"),
+        )
+        .expect("gold diagnostics json");
+        let diag_val: Value = serde_json::from_str(&gold_diag).expect("parse gold diag");
+        let brier = &diag_val["s3star_brier"];
+        assert_eq!(
+            brier["sample_n"].as_u64(),
+            Some(1),
+            "expected 1 sample in s3star_brier: {diag_val}"
+        );
+        // Verified regular S3* contract with ONLY expired sanction must NOT trigger false ex_ante_alert (Brier should be 0)
+        assert_eq!(brier["brier_ppm"].as_i64(), Some(0));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

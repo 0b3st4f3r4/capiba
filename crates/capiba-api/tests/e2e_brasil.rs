@@ -68,6 +68,26 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(report.territories_count, 103);
     assert_eq!(report.contracts_count, 5);
 
+    let auth_sk = ed25519_dalek::SigningKey::from_bytes(&[61u8; 32]);
+    let auth_pk_hex = hex::encode(auth_sk.verifying_key().to_bytes());
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("open e2e db");
+        let ch_raw: String = conn
+            .query_row(
+                "SELECT official_channels_json FROM authority_units WHERE id = 'sec-educ-recife'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("channels");
+        let mut ch_val: Value = serde_json::from_str(&ch_raw).unwrap_or_else(|_| json!({}));
+        ch_val["ed25519_pubkey_hex"] = json!(auth_pk_hex);
+        conn.execute(
+            "UPDATE authority_units SET official_channels_json = ?1 WHERE id = 'sec-educ-recife'",
+            [ch_val.to_string()],
+        )
+        .expect("set e2e auth pubkey");
+    }
+
     let state = AppState::new(
         db_path.clone(),
         static_dir.clone(),
@@ -444,17 +464,26 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         true
     );
 
-    // 11. Anti-maquiagem: resposta (com protocolo oficial .gov.br) -> contestação (stage 2) -> confirmação comunitária
-    let (st, resp_sig) = send_json(
+    // 11. Anti-maquiagem: resposta oficial assinada -> contestação (stage 2) -> nova resposta assinada -> confirmação comunitária
+    use ed25519_dalek::Signer;
+    let auth_n1 = "e2e-auth-resp-1";
+    let auth_m1 = format!("capiba:respond:v1|{signal_id}|sec-educ-recife|{auth_n1}");
+    let auth_s1 = hex::encode(auth_sk.sign(auth_m1.as_bytes()).to_bytes());
+    let ev_e2e_1 = capiba_core::sha256::sha256_hex(b"oficio-e2e-0042");
+    let (st, _, resp_sig) = send_json_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/respond"),
-        Some(&token1),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &auth_s1),
+            ("x-capiba-nonce", auth_n1),
+        ],
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Lote emergencial em trâmite.",
-            "official_protocol_ref": "FALABR-2026-0042",
-            "official_protocol_url": "https://falabr.cgu.gov.br/"
+            "evidence_hash": ev_e2e_1
         })),
     )
     .await;
@@ -474,21 +503,29 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Após contestação (escalated), nova resposta oficial coloca em response_under_review antes da confirmação
-    let (st, _) = send_json(
+    // Após contestação (escalated), nova resposta oficial assinada coloca em response_under_review antes da confirmação
+    let auth_n2 = "e2e-auth-resp-2";
+    let auth_m2 = format!("capiba:respond:v1|{signal_id}|sec-educ-recife|{auth_n2}");
+    let auth_s2 = hex::encode(auth_sk.sign(auth_m2.as_bytes()).to_bytes());
+    let ev_e2e_2 = capiba_core::sha256::sha256_hex(b"oficio-e2e-0043");
+    let (st, _, resp_sig2) = send_json_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/respond"),
-        Some(&token1),
+        None,
+        &[
+            ("x-capiba-pubkey", &auth_pk_hex),
+            ("x-capiba-signature", &auth_s2),
+            ("x-capiba-nonce", auth_n2),
+        ],
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Lote emergencial entregue e refeitório reformado.",
-            "official_protocol_ref": "FALABR-2026-0043",
-            "official_protocol_url": "https://falabr.cgu.gov.br/"
+            "evidence_hash": ev_e2e_2
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "respond 2 failed: {resp_sig2}");
 
     let (st, _) = send_json(
         &app,
@@ -1525,6 +1562,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
                 let user_msg = payload["messages"][1]["content"]
                     .as_str()
                     .unwrap_or("");
+                let ans = format!("Resposta simulada DeepSeek para: {user_msg}");
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -1533,7 +1571,14 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
                             {
                                 "message": {
                                     "role": "assistant",
-                                    "content": format!("Resposta simulada DeepSeek para: {user_msg}")
+                                    "content": json!({
+                                        "answer": ans,
+                                        "claims": [{
+                                            "text": "Consulta ancorada ao marco metodológico do Capiba.",
+                                            "evidentiality": "deduction",
+                                            "source_refs": ["SYS:capiba-methodology"]
+                                        }]
+                                    }).to_string()
                                 }
                             }
                         ],
@@ -1651,7 +1696,7 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
                         {
                             "message": {
                                 "role": "assistant",
-                                "content": "Resposta autenticada via arquivo .env!"
+                                "content": r#"{"answer":"Resposta autenticada via arquivo .env!","claims":[{"text":"Configuração metodológica consultada.","evidentiality":"deduction","source_refs":["SYS:capiba-methodology"]}]}"#
                             }
                         }
                     ],
@@ -2204,7 +2249,17 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
                     Json(json!({
                         "model": model,
                         "content": [
-                            { "type": "text", "text": format!("Anthropic OK (sys={has_system})") }
+                            {
+                                "type": "text",
+                                "text": json!({
+                                    "answer": format!("Anthropic OK (sys={has_system})"),
+                                    "claims": [{
+                                        "text": "Protocolo Anthropic validado.",
+                                        "evidentiality": "deduction",
+                                        "source_refs": ["SYS:capiba-methodology"]
+                                    }]
+                                }).to_string()
+                            }
                         ],
                         "usage": { "input_tokens": 14, "output_tokens": 9 }
                     })),
@@ -2235,7 +2290,16 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
                             "content": {
                                 "parts": [
                                     { "thought": true, "text": "raciocinio interno" },
-                                    { "text": format!("Gemini OK (sys={has_sys})") }
+                                    {
+                                        "text": json!({
+                                            "answer": format!("Gemini OK (sys={has_sys})"),
+                                            "claims": [{
+                                                "text": "Protocolo Gemini validado.",
+                                                "evidentiality": "deduction",
+                                                "source_refs": ["SYS:capiba-methodology"]
+                                            }]
+                                        }).to_string()
+                                    }
                                 ]
                             }
                         }],
@@ -2267,7 +2331,10 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
                             "choices": [{
                                 "message": {
                                     "role": "assistant",
-                                    "content": [{ "type": "text", "text": "OpenAI o3 OK" }]
+                                    "content": [{
+                                        "type": "text",
+                                        "text": r#"{"answer":"OpenAI o3 OK","claims":[{"text":"Protocolo OpenAI o3 validado.","evidentiality":"deduction","source_refs":["SYS:capiba-methodology"]}]}"#
+                                    }]
                                 }
                             }],
                             "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
@@ -2278,7 +2345,19 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
                     StatusCode::OK,
                     Json(json!({
                         "model": model,
-                        "choices": [{ "message": { "role": "assistant", "content": format!("Local/Chat OK (auth={auth})") } }],
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": json!({
+                                    "answer": format!("Local/Chat OK (auth={auth})"),
+                                    "claims": [{
+                                        "text": "Protocolo local validado.",
+                                        "evidentiality": "deduction",
+                                        "source_refs": ["SYS:capiba-methodology"]
+                                    }]
+                                }).to_string()
+                            }
+                        }],
                         "usage": { "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12 }
                     })),
                 )

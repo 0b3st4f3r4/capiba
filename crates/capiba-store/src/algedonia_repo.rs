@@ -1147,6 +1147,29 @@ pub(crate) fn activate_escalation_stage(
     Ok(units)
 }
 
+/// Valida `evidence_hash` em respostas substantivas de autoridades (`64` hex SHA-256 != `sha256(summary)`).
+pub fn validate_substantive_evidence_hash(
+    evidence_hash: Option<&str>,
+    clean_summary: &str,
+) -> StoreResult<Option<String>> {
+    let Some(raw) = evidence_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let norm = raw.to_ascii_lowercase();
+    if norm.len() != 64 || !norm.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(StoreError::BadRequest(String::from(
+            "evidence_hash deve conter exatamente 64 caracteres hexadecimais (SHA-256).",
+        )));
+    }
+    let summary_digest = sha256_hex(clean_summary.as_bytes());
+    if norm == summary_digest {
+        return Err(StoreError::BadRequest(String::from(
+            "evidence_hash não pode repetir sha256(summary); informe o hash do ato ou anexo comprobatório.",
+        )));
+    }
+    Ok(Some(norm))
+}
+
 pub fn record_authority_response(
     conn: &mut Connection,
     signal_id: &str,
@@ -1156,6 +1179,8 @@ pub fn record_authority_response(
     verified_by_authority: bool,
 ) -> StoreResult<LedgerEntryOut> {
     let clean_summary = sanitize_signal_text(summary_raw)?;
+    let norm_ev_owned = validate_substantive_evidence_hash(evidence_hash, clean_summary.as_str())?;
+    let norm_ev = norm_ev_owned.as_deref();
     let tx = conn.transaction()?;
 
     let sig: Option<(i64, String)> = tx
@@ -1178,7 +1203,6 @@ pub fn record_authority_response(
         false,
     )?;
 
-    let norm_ev = evidence_hash.map(str::trim).filter(|s| !s.is_empty());
     let response_kind = if norm_ev.is_some() {
         "substantive_response"
     } else {
