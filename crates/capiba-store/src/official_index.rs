@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use capiba_core::civic_stoch::{epistemic, evaluate_archive_blind_spot};
 use capiba_core::reputation::{
     MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput, OfficialOutcomeScore, SCALE,
     compute_official_outcome_index,
@@ -305,46 +304,21 @@ fn compute_epistemic_blind_spot(
     }
 
     if signals_count == 0 && vuln_markers > 0 {
-        let observed_level_ppm = score.final_score_ppm.unwrap_or(500_000).clamp(0, SCALE);
-        let response_fraction_ppm = (SCALE / (vuln_markers as i64 + 2)).clamp(50_000, 400_000);
-        // Sinal positivo de rho (+600_000) aplica desconto conservador de Meng
-        // (`corrected_level = observed - bias`), nunca inflando o território silencioso.
-        let nr = epistemic::Nonresponse::new(600_000, 250_000, response_fraction_ppm).ok();
-        let meng_abs_bias_ppm = nr
-            .and_then(|n| epistemic::meng_bias(n).ok())
-            .unwrap_or(150_000);
-        let debiased_level_ppm = nr
-            .and_then(|n| epistemic::corrected_level(observed_level_ppm, n).ok())
-            .unwrap_or_else(|| observed_level_ppm.saturating_sub(meng_abs_bias_ppm))
-            .clamp(0, SCALE);
-        let blind = evaluate_archive_blind_spot(
-            vuln_markers,
-            0,
-            0,
-            1_500_000,
-            600_000,
-            250_000,
-            observed_level_ppm,
-        )
-        .ok();
-        let chao2_lb = blind
-            .map(|b| b.chao2_total_lower_bound)
-            .unwrap_or(vuln_markers as i64)
-            .max(vuln_markers as i64);
+        let vuln_i64 = i64::try_from(vuln_markers).unwrap_or(i64::MAX);
 
         return Ok(Some(EpistemicBlindSpotOut {
             warning: true,
             reason_code: String::from("high_vulnerability_zero_signals_blind_spot"),
-            label: String::from("Alerta de Ponto Cego Epistêmico (Meng / Chao2)"),
+            label: String::from("Alerta de Ponto Cego Estrutural (Zero Sinais Cívicos)"),
             detail: format!(
-                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade e 0 sinais cívicos: viés de não-resposta (Meng) e subnotificação estimada (Chao2 >= {chao2_lb}) indicam silêncio epistêmico, não ausência de falhas."
+                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade oficial e 0 sinais cívicos: sem sinais observados não há estimativa empírica de viés de não-resposta (Meng = 0 sem imputação sintética); o silêncio epistêmico não indica ausência de falhas."
             ),
             signals_count,
             official_vulnerability_markers: vuln_markers,
-            chao2_total_lower_bound: chao2_lb,
-            unobserved_lower_bound: chao2_lb.saturating_sub(signals_count).max(1),
-            meng_abs_bias_ppm,
-            debiased_level_ppm: Some(debiased_level_ppm),
+            chao2_total_lower_bound: vuln_i64,
+            unobserved_lower_bound: vuln_i64.max(1),
+            meng_abs_bias_ppm: 0,
+            debiased_level_ppm: score.final_score_ppm,
         }));
     }
 

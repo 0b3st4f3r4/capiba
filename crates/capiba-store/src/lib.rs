@@ -1243,7 +1243,8 @@ mod tests {
         let blind = idx.epistemic_blind_spot.expect("blind spot");
         assert!(blind.warning);
         assert_eq!(blind.signals_count, 0);
-        assert!(blind.meng_abs_bias_ppm > 0);
+        assert_eq!(blind.meng_abs_bias_ppm, 0);
+        assert_eq!(blind.debiased_level_ppm, idx.final_score_ppm);
         assert!(blind.unobserved_lower_bound >= 1);
     }
 

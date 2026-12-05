@@ -65,82 +65,13 @@ fn f64_to_micro(val: f64) -> i64 {
     (val * 1_000_000.0).round() as i64
 }
 
-fn meters_to_km_rounded(m: u64) -> f64 {
-    ((m as f64) / 10.0).round() / 100.0
-}
-
-/// Estima em memória a caixa delimitadora `(min_lat, max_lat, min_lon, max_lon)` em torno de
-/// `coords` usando apenas consultas de distância do tipo opaco `RawDeviceCoords`.
-fn compute_bounding_box(coords: &RawDeviceCoords, radius_m: u64) -> (f64, f64, f64, f64) {
-    let mut best_lon_micro: i64 = 0;
-    let mut best_d = u64::MAX;
-    for deg in (-180..=180).step_by(10) {
-        let lon_m = deg * 1_000_000;
-        let d = coords.distance_meters_to(0, lon_m);
-        if d < best_d {
-            best_d = d;
-            best_lon_micro = lon_m;
-        }
-    }
-    let lo_lon = (best_lon_micro - 10_000_000).max(-180_000_000);
-    let hi_lon = (best_lon_micro + 10_000_000).min(180_000_000);
-    for lon_m in (lo_lon..=hi_lon).step_by(500_000) {
-        let d = coords.distance_meters_to(0, lon_m);
-        if d < best_d {
-            best_d = d;
-            best_lon_micro = lon_m;
-        }
-    }
-    let lo_lon2 = (best_lon_micro - 500_000).max(-180_000_000);
-    let hi_lon2 = (best_lon_micro + 500_000).min(180_000_000);
-    for lon_m in (lo_lon2..=hi_lon2).step_by(50_000) {
-        let d = coords.distance_meters_to(0, lon_m);
-        if d < best_d {
-            best_d = d;
-            best_lon_micro = lon_m;
-        }
-    }
-
-    let mut best_lat_micro: i64 = 0;
-    let mut best_d_lat = u64::MAX;
-    for deg in (-90..=90).step_by(10) {
-        let lat_m = deg * 1_000_000;
-        let d = coords.distance_meters_to(lat_m, best_lon_micro);
-        if d < best_d_lat {
-            best_d_lat = d;
-            best_lat_micro = lat_m;
-        }
-    }
-    let lo_lat = (best_lat_micro - 10_000_000).max(-90_000_000);
-    let hi_lat = (best_lat_micro + 10_000_000).min(90_000_000);
-    for lat_m in (lo_lat..=hi_lat).step_by(500_000) {
-        let d = coords.distance_meters_to(lat_m, best_lon_micro);
-        if d < best_d_lat {
-            best_d_lat = d;
-            best_lat_micro = lat_m;
-        }
-    }
-    let lo_lat2 = (best_lat_micro - 500_000).max(-90_000_000);
-    let hi_lat2 = (best_lat_micro + 500_000).min(90_000_000);
-    for lat_m in (lo_lat2..=hi_lat2).step_by(50_000) {
-        let d = coords.distance_meters_to(lat_m, best_lon_micro);
-        if d < best_d_lat {
-            best_d_lat = d;
-            best_lat_micro = lat_m;
-        }
-    }
-
-    let lat_deg = (best_lat_micro as f64) / 1_000_000.0;
-    let lon_deg = (best_lon_micro as f64) / 1_000_000.0;
-    let delta_lat = (radius_m as f64) / 111_000.0 + 0.15;
-    let cos_lat = lat_deg.to_radians().cos().abs().max(0.2);
-    let delta_lon = (delta_lat / cos_lat).min(180.0);
-
+fn coarse_envelope_deg(coords: &RawDeviceCoords, radius_m: u64) -> (f64, f64, f64, f64) {
+    let (min_lat, max_lat, min_lon, max_lon) = coords.coarse_search_envelope_micro(radius_m);
     (
-        (lat_deg - delta_lat).max(-90.0),
-        (lat_deg + delta_lat).min(90.0),
-        (lon_deg - delta_lon).max(-180.0),
-        (lon_deg + delta_lon).min(180.0),
+        (min_lat as f64) / 1_000_000.0,
+        (max_lat as f64) / 1_000_000.0,
+        (min_lon as f64) / 1_000_000.0,
+        (max_lon as f64) / 1_000_000.0,
     )
 }
 
@@ -149,7 +80,7 @@ pub fn resolve_device_location(
     coords: &RawDeviceCoords,
 ) -> StoreResult<DeviceLocationResolution> {
     let (mun_min_lat, mun_max_lat, mun_min_lon, mun_max_lon) =
-        compute_bounding_box(coords, MUNICIPALITY_MAX_RADIUS_M);
+        coarse_envelope_deg(coords, MUNICIPALITY_MAX_RADIUS_M);
     let mut mun_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
@@ -171,22 +102,27 @@ pub fn resolve_device_location(
         },
     )? {
         let (id, parent_id, name, clat, clon) = row?;
-        let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
-        if best_mun.as_ref().is_none_or(|(d, _)| dist < *d) {
+        let clat_m = f64_to_micro(clat);
+        let clon_m = f64_to_micro(clon);
+        if !coords.within_radius_m(clat_m, clon_m, MUNICIPALITY_MAX_RADIUS_M) {
+            continue;
+        }
+        let dist_km = coords.coarse_distance_km(clat_m, clon_m);
+        if best_mun.as_ref().is_none_or(|(d, _)| dist_km < *d) {
             best_mun = Some((
-                dist,
+                dist_km,
                 NearestPlace {
                     id,
                     name,
                     parent_id,
-                    distance_km: meters_to_km_rounded(dist),
+                    distance_km: dist_km as f64,
                 },
             ));
         }
     }
 
     let (rpa_min_lat, rpa_max_lat, rpa_min_lon, rpa_max_lon) =
-        compute_bounding_box(coords, 20_000);
+        coarse_envelope_deg(coords, 20_000);
     let mut rpa_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
@@ -209,22 +145,27 @@ pub fn resolve_device_location(
     )?;
     for row in rpa_iter {
         let (id, parent_id, name, clat, clon) = row?;
-        let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
-        if best_rpa.as_ref().is_none_or(|(d, _)| dist < *d) {
+        let clat_m = f64_to_micro(clat);
+        let clon_m = f64_to_micro(clon);
+        if !coords.within_radius_m(clat_m, clon_m, 20_000) {
+            continue;
+        }
+        let dist_km = coords.coarse_distance_km(clat_m, clon_m);
+        if best_rpa.as_ref().is_none_or(|(d, _)| dist_km < *d) {
             best_rpa = Some((
-                dist,
+                dist_km,
                 NearestPlace {
                     id,
                     name,
                     parent_id,
-                    distance_km: meters_to_km_rounded(dist),
+                    distance_km: dist_km as f64,
                 },
             ));
         }
     }
 
     let (nb_min_lat, nb_max_lat, nb_min_lon, nb_max_lon) =
-        compute_bounding_box(coords, 15_000);
+        coarse_envelope_deg(coords, 15_000);
     let mut nb_stmt = conn.prepare(
         "SELECT id, parent_id, name, centroid_lat, centroid_lon
          FROM territories
@@ -247,21 +188,26 @@ pub fn resolve_device_location(
     )?;
     for row in nb_iter {
         let (id, parent_id, name, clat, clon) = row?;
-        let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
-        if best_nb.as_ref().is_none_or(|(d, _)| dist < *d) {
+        let clat_m = f64_to_micro(clat);
+        let clon_m = f64_to_micro(clon);
+        if !coords.within_radius_m(clat_m, clon_m, 15_000) {
+            continue;
+        }
+        let dist_km = coords.coarse_distance_km(clat_m, clon_m);
+        if best_nb.as_ref().is_none_or(|(d, _)| dist_km < *d) {
             best_nb = Some((
-                dist,
+                dist_km,
                 NearestPlace {
                     id,
                     name,
                     parent_id,
-                    distance_km: meters_to_km_rounded(dist),
+                    distance_km: dist_km as f64,
                 },
             ));
         }
     }
 
-    let ref_dist = [
+    let ref_dist_km = [
         best_nb.as_ref().map(|(d, _)| *d),
         best_rpa.as_ref().map(|(d, _)| *d),
         best_mun.as_ref().map(|(d, _)| *d),
@@ -270,16 +216,10 @@ pub fn resolve_device_location(
     .flatten()
     .min();
 
-    let within_supported_area = ref_dist.is_some_and(|d| d <= MUNICIPALITY_MAX_RADIUS_M);
-    let nearest_municipality = best_mun
-        .filter(|(d, _)| *d <= MUNICIPALITY_MAX_RADIUS_M)
-        .map(|(_, p)| p);
-    let nearest_rpa = best_rpa
-        .filter(|(d, _)| *d <= 20_000)
-        .map(|(_, p)| p);
-    let nearest_neighborhood = best_nb
-        .filter(|(d, _)| *d <= 15_000)
-        .map(|(_, p)| p);
+    let within_supported_area = ref_dist_km.is_some();
+    let nearest_municipality = best_mun.map(|(_, p)| p);
+    let nearest_rpa = best_rpa.map(|(_, p)| p);
+    let nearest_neighborhood = best_nb.map(|(_, p)| p);
 
     Ok(DeviceLocationResolution {
         within_supported_area,
@@ -288,7 +228,7 @@ pub fn resolve_device_location(
         nearest_municipality,
         nearest_rpa,
         nearest_neighborhood,
-        distance_km: ref_dist.map(meters_to_km_rounded),
+        distance_km: ref_dist_km.map(|k| k as f64),
     })
 }
 
@@ -328,12 +268,13 @@ pub fn verify_device_in_territory(
             )
             .optional()?;
         if let Some((Some(flat), Some(flon), fname)) = fac {
-            let dist = coords.distance_meters_to(f64_to_micro(flat), f64_to_micro(flon));
-            if dist <= 2_500 {
+            let flat_m = f64_to_micro(flat);
+            let flon_m = f64_to_micro(flon);
+            if coords.within_radius_m(flat_m, flon_m, 2_500) {
                 return Ok(LocationVerification {
                     status: LocationVerificationStatus::GpsMatched,
                     matched: true,
-                    distance_km: Some(meters_to_km_rounded(dist)),
+                    distance_km: Some(coords.coarse_distance_km(flat_m, flon_m) as f64),
                     accuracy_ok: true,
                     detail: format!("Presença confirmada por GPS nas proximidades de {fname}."),
                 });
@@ -383,25 +324,26 @@ pub fn verify_device_in_territory(
     }
 
     if let (Some(lat), Some(lon)) = (clat, clon) {
-        let dist = coords.distance_meters_to(f64_to_micro(lat), f64_to_micro(lon));
+        let lat_m = f64_to_micro(lat);
+        let lon_m = f64_to_micro(lon);
         let max_m = level_match_radius_meters(&level);
-        if dist <= max_m {
+        let km = coords.coarse_distance_km(lat_m, lon_m) as f64;
+        if coords.within_radius_m(lat_m, lon_m, max_m) {
             return Ok(LocationVerification {
                 status: LocationVerificationStatus::GpsMatched,
                 matched: true,
-                distance_km: Some(meters_to_km_rounded(dist)),
+                distance_km: Some(km),
                 accuracy_ok: true,
                 detail: format!("Presença confirmada por GPS no raio territorial de {name}."),
             });
         }
-        let km = meters_to_km_rounded(dist);
         return Ok(LocationVerification {
             status: LocationVerificationStatus::GpsOutsideTarget,
             matched: false,
             distance_km: Some(km),
             accuracy_ok: true,
             detail: format!(
-                "Localização do dispositivo está a ~{km:.1} km de {name} (fora do raio esperado)."
+                "Localização do dispositivo está a ~{km:.0} km de {name} (fora do raio esperado)."
             ),
         });
     }
@@ -431,7 +373,7 @@ pub fn find_nearest_catalog_municipality(
     coords: &RawDeviceCoords,
     max_radius_m: u64,
 ) -> StoreResult<Option<CatalogCityMatch>> {
-    let (min_lat, max_lat, min_lon, max_lon) = compute_bounding_box(coords, max_radius_m);
+    let (min_lat, max_lat, min_lon, max_lon) = coarse_envelope_deg(coords, max_radius_m);
     let mut stmt = conn.prepare(
         "SELECT ibge_code, name, uf, state_name, centroid_lat, centroid_lon
          FROM municipalities_catalog
@@ -451,19 +393,24 @@ pub fn find_nearest_catalog_municipality(
     })?;
     for row in rows {
         let (ibge_code, name, uf, state_name, clat, clon) = row?;
-        let dist = coords.distance_meters_to(f64_to_micro(clat), f64_to_micro(clon));
-        if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+        let clat_m = f64_to_micro(clat);
+        let clon_m = f64_to_micro(clon);
+        if !coords.within_radius_m(clat_m, clon_m, max_radius_m) {
+            continue;
+        }
+        let dist_km = coords.coarse_distance_km(clat_m, clon_m);
+        if best.as_ref().is_none_or(|(d, _)| dist_km < *d) {
             best = Some((
-                dist,
+                dist_km,
                 CatalogCityMatch {
                     ibge_code,
                     name,
                     uf,
                     state_name,
-                    distance_km: meters_to_km_rounded(dist),
+                    distance_km: dist_km as f64,
                 },
             ));
         }
     }
-    Ok(best.filter(|(d, _)| *d <= max_radius_m).map(|(_, m)| m))
+    Ok(best.map(|(_, m)| m))
 }

@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use capiba_core::algedonia::evaluate_vital_halt;
 use capiba_core::harness::{
     Bounds, Budget, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause,
-    Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript, Thresholds,
-    Verdict, accept, axial_readings_from_sites, compute_harness_receipt_hash, diagnose, step,
+    HarnessError, Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript,
+    Thresholds, UnparsableReason, Verdict, accept, axial_readings_from_sites,
+    compute_harness_receipt_hash, diagnose, step,
 };
 use capiba_core::privacy::OFFICIAL_REDIRECT_MESSAGE;
 use capiba_core::sha256::sha256_hex;
@@ -118,6 +119,7 @@ pub struct EvidenceBundle {
     pub vital_halt_triggered: bool,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub equivocation_certificates: Vec<EquivocationCertificateOut>,
+    pub seal_error: Option<HarnessError>,
     pub regime: Regime,
 }
 
@@ -747,14 +749,13 @@ pub fn build_territory_evidence_bundle(
         ])
     };
 
-    let min_site_score = [t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score]
+    let all_site_scores = [
+        t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score,
+    ];
+    let min_site_score = all_site_scores.into_iter().fold(t1_score, i64::min);
+    let max_site_score = all_site_scores
         .into_iter()
-        .min()
-        .unwrap_or(500_000);
-    let max_site_score = [t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score]
-        .into_iter()
-        .max()
-        .unwrap_or(850_000)
+        .fold(t1_score, i64::max)
         .max(min_site_score);
     let meng_bias_abs = epistemic_blind_spot
         .as_ref()
@@ -762,8 +763,16 @@ pub fn build_territory_evidence_bundle(
         .map(|b| b.meng_abs_bias_ppm)
         .unwrap_or(0);
     let widened_bounds = if meng_bias_abs > 0 {
+        context_lines.push(format!(
+            "[SYS:epistemic-widen] Viés de Meng ({meng_bias_abs} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
+        ));
+        archive_gaps.push(String::from(
+            "DEFF empírico ausente no cálculo estocológico: aplicado DEFF neutro (SCALE = 1.0) sem imputação.",
+        ));
         capiba_stoch::math::Interval::new(min_site_score, max_site_score)
-            .and_then(|raw| capiba_stoch::math::widen_before_seal(raw, meng_bias_abs, 1_500_000, 0))
+            .and_then(|raw| {
+                capiba_stoch::math::widen_before_seal(raw, meng_bias_abs, HARNESS_SCALE, 0)
+            })
             .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
             .unwrap_or((min_site_score, max_site_score))
     } else {
@@ -797,7 +806,7 @@ pub fn build_territory_evidence_bundle(
         (tts_c, ttr_c)
     };
 
-    let sealed_state = SealedState::seal(
+    let (seal_error, regime) = match SealedState::seal(
         ControlTape::Attested,
         bounds,
         instrument,
@@ -805,24 +814,21 @@ pub fn build_territory_evidence_bundle(
         tts_ms,
         ttr_eff_ms,
         gov_channel_ok,
-    )
-    .unwrap_or_else(|_| {
-        SealedState::seal(
-            ControlTape::Attested,
-            Bounds {
-                lower_ppm: 500_000,
-                upper_ppm: 800_000,
-                capacity_ppm: 400_000,
-            },
-            Instrument::Sealed([600_000; 7]),
-            thresholds,
-            tts_ms,
-            ttr_eff_ms,
-            true,
-        )
-        .expect("fallback sealed state")
-    });
-    let regime = step(&sealed_state);
+    ) {
+        Ok(sealed_state) => (None, step(&sealed_state)),
+        Err(err) => {
+            archive_gaps.push(format!(
+                "Estado estocológico não selado ({err:?}); turno propagado como não-selado/Unparsable sem fabricação de leitura."
+            ));
+            context_lines.push(format!(
+                "[SYS:seal-error] Falha ao selar estado ({err:?}); nenhuma leitura sintética foi fabricada."
+            ));
+            (
+                Some(err),
+                Regime::Quarantine(incomplete_site.unwrap_or(GuardSite::T1Framing)),
+            )
+        }
+    };
 
     Ok(EvidenceBundle {
         territory_id: resolved_id,
@@ -844,6 +850,7 @@ pub fn build_territory_evidence_bundle(
         vital_halt_triggered,
         epistemic_blind_spot,
         equivocation_certificates,
+        seal_error,
         regime,
     })
 }
@@ -1167,18 +1174,28 @@ pub fn verify_llm_output(
     let readings = axial_readings_from_sites(bundle.site_scores);
     let skeleton_ok = !answer_text.is_empty();
 
-    let verdict = SealedTranscript::seal(
-        ControlTape::Attested,
-        budget,
-        readings,
-        thresholds,
-        skeleton_ok,
-        unverified_citations_blocked,
-    )
-    .map(|tx| accept(&tx))
-    .unwrap_or(Verdict::Unparsable(
-        capiba_core::harness::UnparsableReason::Skeleton,
-    ));
+    let verdict = if let Some(seal_err) = bundle.seal_error {
+        let reason = match seal_err {
+            HarnessError::TapeUnsealed
+            | HarnessError::BoundsInverted
+            | HarnessError::ScaleOverflow => UnparsableReason::Skeleton,
+            HarnessError::ProbeUnderflow | HarnessError::NegativeClock => {
+                UnparsableReason::MarginMissing
+            }
+        };
+        Verdict::Unparsable(reason)
+    } else {
+        SealedTranscript::seal(
+            ControlTape::Attested,
+            budget,
+            readings,
+            thresholds,
+            skeleton_ok,
+            unverified_citations_blocked,
+        )
+        .map(|tx| accept(&tx))
+        .unwrap_or(Verdict::Unparsable(UnparsableReason::Skeleton))
+    };
 
     let diag = diagnose(bundle.regime, verdict);
     let view = diag.view();
@@ -1317,4 +1334,51 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
     };
 
     (String::from(OFFICIAL_REDIRECT_MESSAGE), report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsealed_evidence_bundle_propagates_unparsable_without_synthetic_seal() {
+        let bundle = EvidenceBundle {
+            territory_id: None,
+            territory_label: String::from("Teste"),
+            context_lines: Vec::new(),
+            valid_ref_ids: HashSet::new(),
+            sources_consulted: Vec::new(),
+            fde_summary: FdeSummary {
+                true_count: 0,
+                false_count: 0,
+                neither_gaps: 1,
+                both_conflicts: 0,
+            },
+            fde_conflicts: Vec::new(),
+            archive_gaps: vec![String::from("Estado não selado")],
+            site_scores: [Score::Missing; 7],
+            instrument: Instrument::Incomplete(GuardSite::T1Framing),
+            bounds: Bounds {
+                lower_ppm: 800_000,
+                upper_ppm: 500_000,
+                capacity_ppm: DEFAULT_ACCEPT_PPM,
+            },
+            gov_channel_ok: false,
+            tools_used: 1,
+            evidence_hashes: Vec::new(),
+            tts_seconds: 100,
+            ttr_seconds: 10,
+            vital_halt_triggered: false,
+            epistemic_blind_spot: None,
+            equivocation_certificates: Vec::new(),
+            seal_error: Some(HarnessError::BoundsInverted),
+            regime: Regime::Quarantine(GuardSite::T1Framing),
+        };
+
+        let (_answer, report) = verify_llm_output("Resumo", "Resposta teste", 50, &bundle);
+        assert_eq!(report.verdict, "unparsable");
+        assert_eq!(report.unparsable_reason.as_deref(), Some("skeleton"));
+        assert_eq!(report.regime, "quarantine");
+        assert!(!bundle.gov_channel_ok);
+    }
 }

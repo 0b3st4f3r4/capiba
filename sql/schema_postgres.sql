@@ -367,6 +367,27 @@ CREATE TRIGGER trg_no_delete_legal_authority_target
 BEFORE DELETE ON signal_authority_targets
 FOR EACH ROW EXECUTE FUNCTION capiba_no_delete_legal_authority_target();
 
+CREATE OR REPLACE FUNCTION capiba_no_update_legal_authority_target()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.assignment_origin IN ('matrix_rule', 'tse_territorial_rule')
+       AND (
+           NEW.signal_id IS DISTINCT FROM OLD.signal_id
+           OR NEW.authority_unit_id IS DISTINCT FROM OLD.authority_unit_id
+           OR NEW.activation_stage IS DISTINCT FROM OLD.activation_stage
+           OR NEW.assignment_origin IS DISTINCT FROM OLD.assignment_origin
+       ) THEN
+        RAISE EXCEPTION 'Anti-capture protection: legal/TSE authority target binding cannot be modified';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_no_update_legal_authority_target ON signal_authority_targets;
+CREATE TRIGGER trg_no_update_legal_authority_target
+BEFORE UPDATE ON signal_authority_targets
+FOR EACH ROW EXECUTE FUNCTION capiba_no_update_legal_authority_target();
+
 -- 13. Corroborações
 CREATE TABLE IF NOT EXISTS signal_corroborations (
     id BIGSERIAL PRIMARY KEY,
@@ -453,6 +474,23 @@ CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     CHECK (seq_end >= seq_start)
 );
 
+CREATE OR REPLACE FUNCTION capiba_ledger_checkpoints_immutable()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'ledger_checkpoints is append-only: % is forbidden', TG_OP;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_ledger_checkpoints_no_update ON ledger_checkpoints;
+CREATE TRIGGER trg_ledger_checkpoints_no_update
+BEFORE UPDATE ON ledger_checkpoints
+FOR EACH ROW EXECUTE FUNCTION capiba_ledger_checkpoints_immutable();
+
+DROP TRIGGER IF EXISTS trg_ledger_checkpoints_no_delete ON ledger_checkpoints;
+CREATE TRIGGER trg_ledger_checkpoints_no_delete
+BEFORE DELETE ON ledger_checkpoints
+FOR EACH ROW EXECUTE FUNCTION capiba_ledger_checkpoints_immutable();
+
 -- 17. Capacidades lineares consumidas
 CREATE TABLE IF NOT EXISTS consumed_capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -493,6 +531,23 @@ CREATE INDEX IF NOT EXISTS idx_equivocation_entity
     ON equivocation_certificates(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_equivocation_territory
     ON equivocation_certificates(territory_id);
+
+CREATE OR REPLACE FUNCTION capiba_equivocation_certificates_immutable()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'equivocation_certificates is append-only: % is forbidden', TG_OP;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_equivocation_certificates_no_update ON equivocation_certificates;
+CREATE TRIGGER trg_equivocation_certificates_no_update
+BEFORE UPDATE ON equivocation_certificates
+FOR EACH ROW EXECUTE FUNCTION capiba_equivocation_certificates_immutable();
+
+DROP TRIGGER IF EXISTS trg_equivocation_certificates_no_delete ON equivocation_certificates;
+CREATE TRIGGER trg_equivocation_certificates_no_delete
+BEFORE DELETE ON equivocation_certificates
+FOR EACH ROW EXECUTE FUNCTION capiba_equivocation_certificates_immutable();
 
 -- 19b. Estado CRDT de reabilitação/quarentena para OSCs (RehabLattice)
 CREATE TABLE IF NOT EXISTS community_org_rehab_states (

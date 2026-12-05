@@ -352,16 +352,19 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     let meng_abs = ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"]
         .as_i64()
         .unwrap();
-    assert!(meng_abs > 0);
+    assert_eq!(
+        meng_abs, 0,
+        "Zero signals must not fabricate synthetic Meng parameters"
+    );
     let debiased = ssa_dossier["epistemic_blind_spot"]["debiased_level_ppm"]
         .as_i64()
         .unwrap();
     let observed = ssa_prof["official_outcome_index"]["final_score_ppm"]
         .as_i64()
         .unwrap();
-    assert!(
-        debiased <= observed,
-        "Meng debiasing must subtract bias ({debiased} <= {observed})"
+    assert_eq!(
+        debiased, observed,
+        "Zero signals must preserve observed official score without synthetic debiasing ({debiased} == {observed})"
     );
 
     // 6. Decisão Normativa 2-A: co-alvo com >= 3 sinais confirmados (>= 75% nos 2 eixos) e 0 respostas próprias -> limitado a "boundary"

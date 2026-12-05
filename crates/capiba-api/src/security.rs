@@ -235,11 +235,19 @@ impl RateLimiter {
     }
 }
 
-/// Valida que segredos de desenvolvimento não sejam usados em bind não-loopback (fail-closed).
+/// Valida que segredos de desenvolvimento não sejam usados em bind não-loopback nem em
+/// loopback exposto via proxy reverso (`CAPIBA_TRUST_PROXY=true`) ou HSTS
+/// (`CAPIBA_HSTS_ENABLED=true`), salvo se `CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true` for explícito.
 pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), String> {
+    if env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false) {
+        return Ok(());
+    }
+
     let trimmed = bind_addr.trim();
     let is_loopback = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         sa.ip().is_loopback()
+    } else if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        ip.is_loopback()
     } else {
         let host = trimmed
             .rsplit_once(':')
@@ -249,7 +257,10 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
         host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
     };
 
-    if is_loopback || env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false) {
+    let trust_proxy = env.get_bool("CAPIBA_TRUST_PROXY", false);
+    let hsts_enabled = env.get_bool("CAPIBA_HSTS_ENABLED", false);
+
+    if is_loopback && !trust_proxy && !hsts_enabled {
         return Ok(());
     }
 
@@ -282,8 +293,13 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
     if problems.is_empty() {
         Ok(())
     } else {
+        let exposure = if is_loopback {
+            "loopback com proxy/HSTS habilitado (CAPIBA_TRUST_PROXY ou CAPIBA_HSTS_ENABLED)"
+        } else {
+            "endereço não-loopback"
+        };
         Err(format!(
-            "Recusando iniciar em endereço não-loopback ({trimmed}) com segredos ausentes ou padrão de desenvolvimento: {}. Configure valores fortes ou defina CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true apenas em ambiente local.",
+            "Recusando iniciar em {exposure} ({trimmed}) com segredos ausentes ou padrão de desenvolvimento: {}. Configure valores fortes ou defina CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true apenas em ambiente local.",
             problems.join(", ")
         ))
     }
@@ -710,4 +726,59 @@ pub async fn read_replica_guard_middleware(
             .into_response();
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strong_secrets_prefix() -> &'static str {
+        "CAPIBA_SALT=prod-salt-987654321\nCAPIBA_IDENTITY_PEPPER=prod-pepper-987654321\nCAPIBA_SIGNING_SEED=prod-seed-987654321\n"
+    }
+
+    #[test]
+    fn loopback_rejects_dev_secrets_when_trust_proxy_enabled() {
+        let dev_proxy = EnvSource::parse(&format!(
+            "CAPIBA_TRUST_PROXY=true\nCAPIBA_SALT={DEFAULT_DEV_SALT}\nCAPIBA_IDENTITY_PEPPER={DEFAULT_DEV_IDENTITY_PEPPER}\nCAPIBA_SIGNING_SEED={DEFAULT_DEV_SIGNING_SEED}\n"
+        ));
+        for addr in ["127.0.0.1:8080", "[::1]:8080", "::1", "localhost:8080"] {
+            assert!(
+                validate_startup_secrets(addr, &dev_proxy).is_err(),
+                "expected loopback+proxy rejection for {addr}"
+            );
+        }
+
+        let strong_proxy = EnvSource::parse(&format!(
+            "CAPIBA_TRUST_PROXY=true\n{}",
+            strong_secrets_prefix()
+        ));
+        assert!(validate_startup_secrets("127.0.0.1:8080", &strong_proxy).is_ok());
+
+        let explicit_allow =
+            EnvSource::parse("CAPIBA_TRUST_PROXY=true\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=true\n");
+        assert!(validate_startup_secrets("127.0.0.1:8080", &explicit_allow).is_ok());
+    }
+
+    #[test]
+    fn loopback_rejects_dev_secrets_when_hsts_enabled() {
+        let dev_hsts = EnvSource::parse(&format!(
+            "CAPIBA_HSTS_ENABLED=true\nCAPIBA_SALT={DEFAULT_DEV_SALT}\nCAPIBA_IDENTITY_PEPPER={DEFAULT_DEV_IDENTITY_PEPPER}\nCAPIBA_SIGNING_SEED={DEFAULT_DEV_SIGNING_SEED}\n"
+        ));
+        for addr in ["127.0.0.1:8080", "[::1]:8080", "::1", "localhost:8080"] {
+            assert!(
+                validate_startup_secrets(addr, &dev_hsts).is_err(),
+                "expected loopback+hsts rejection for {addr}"
+            );
+        }
+
+        let strong_hsts = EnvSource::parse(&format!(
+            "CAPIBA_HSTS_ENABLED=true\n{}",
+            strong_secrets_prefix()
+        ));
+        assert!(validate_startup_secrets("localhost:8080", &strong_hsts).is_ok());
+
+        let explicit_allow =
+            EnvSource::parse("CAPIBA_HSTS_ENABLED=true\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=true\n");
+        assert!(validate_startup_secrets("[::1]:8080", &explicit_allow).is_ok());
+    }
 }

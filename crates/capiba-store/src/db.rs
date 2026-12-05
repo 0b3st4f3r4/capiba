@@ -887,4 +887,90 @@ mod tests {
             "duplicate insert must fail unique constraint"
         );
     }
+
+    #[test]
+    fn immutability_and_anti_capture_triggers_enforce_constraints() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("open mem");
+        init_schema(&conn).expect("init_schema");
+        super::seed_policy_domains(&conn).expect("seed_policy_domains");
+
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                ('t1', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, created_at) VALUES
+                ('au-1', 'Secretaria 1', 'executive', 'secretariat_or_ministry', 'municipal', 1, '2026-01-01T00:00:00Z'),
+                ('au-2', 'Secretaria 2', 'executive', 'secretariat_or_ministry', 'municipal', 1, '2026-01-01T00:00:00Z');
+             INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at) VALUES
+                ('org-1', 'Coletivo 1', 't1', 'movimento_popular', 'verified', '2026-01-01T00:00:00Z');
+             INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, summary, reporter_pseudonym_hash, created_at, updated_at) VALUES
+                ('sig-1', 'CAP-0001', 't1', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-1', 3, 'Sinal 1', 'hash-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('sig-2', 'CAP-0002', 't1', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-1', 3, 'Sinal 2', 'hash-2', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO signal_authority_targets (id, signal_id, authority_unit_id, raci_role, activation_stage, assignment_origin, added_by_org_id, status, created_at, updated_at) VALUES
+                ('sat-matrix', 'sig-1', 'au-1', 'primary_executor', 1, 'matrix_rule', 'org-1', 'planned', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('sat-tse', 'sig-1', 'au-2', 'legislative_oversight', 2, 'tse_territorial_rule', NULL, 'planned', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('sat-org', 'sig-2', 'au-1', 'articulator_requester', 1, 'community_org_addition', 'org-1', 'planned', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO ledger_checkpoints (seq_start, seq_end, entry_count, merkle_root, last_entry_hash, created_at) VALUES
+                (1, 5, 5, 'root-1', 'hash-5', '2026-01-01T00:00:00Z');
+             INSERT INTO equivocation_certificates (id, entity_type, entity_id, territory_id, claim_a_ref, claim_b_ref, certificate_json, payload_sha256, created_at) VALUES
+                ('eq-1', 'authority', 'au-1', 't1', 'claim-a', 'claim-b', '{}', 'sha-eq-1', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed trigger fixtures");
+
+        // 1. signal_authority_targets: UPDATE de status e added_by_org_id = NULL permanece permitido
+        conn.execute(
+            "UPDATE signal_authority_targets SET added_by_org_id = NULL, status = 'active' WHERE id = 'sat-matrix'",
+            [],
+        )
+        .expect("operational status + added_by_org_id = NULL must succeed");
+
+        // 2. signal_authority_targets: UPDATE dos campos protegidos falha para matrix_rule e tse_territorial_rule
+        for (target_id, sql) in [
+            ("sat-matrix", "UPDATE signal_authority_targets SET signal_id = 'sig-2' WHERE id = 'sat-matrix'"),
+            ("sat-matrix", "UPDATE signal_authority_targets SET authority_unit_id = 'au-2' WHERE id = 'sat-matrix'"),
+            ("sat-matrix", "UPDATE signal_authority_targets SET activation_stage = 3 WHERE id = 'sat-matrix'"),
+            ("sat-matrix", "UPDATE signal_authority_targets SET assignment_origin = 'community_org_addition' WHERE id = 'sat-matrix'"),
+            ("sat-tse", "UPDATE signal_authority_targets SET signal_id = 'sig-2' WHERE id = 'sat-tse'"),
+            ("sat-tse", "UPDATE signal_authority_targets SET authority_unit_id = 'au-1' WHERE id = 'sat-tse'"),
+            ("sat-tse", "UPDATE signal_authority_targets SET activation_stage = 4 WHERE id = 'sat-tse'"),
+            ("sat-tse", "UPDATE signal_authority_targets SET assignment_origin = 'community_org_addition' WHERE id = 'sat-tse'"),
+        ] {
+            assert!(
+                conn.execute(sql, []).is_err(),
+                "protected UPDATE should abort for {target_id}: {sql}"
+            );
+        }
+
+        // community_org_addition pode ser atualizado livremente
+        conn.execute(
+            "UPDATE signal_authority_targets SET activation_stage = 2 WHERE id = 'sat-org'",
+            [],
+        )
+        .expect("community_org_addition update allowed");
+
+        // 3. ledger_checkpoints: append-only (UPDATE e DELETE proibidos)
+        assert!(
+            conn.execute(
+                "UPDATE ledger_checkpoints SET merkle_root = 'forged' WHERE id = 1",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM ledger_checkpoints WHERE id = 1", [])
+                .is_err()
+        );
+
+        // 4. equivocation_certificates: append-only (UPDATE e DELETE proibidos)
+        assert!(
+            conn.execute(
+                "UPDATE equivocation_certificates SET claim_a_ref = 'forged' WHERE id = 'eq-1'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM equivocation_certificates WHERE id = 'eq-1'", [])
+                .is_err()
+        );
+    }
 }

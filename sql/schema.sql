@@ -365,6 +365,21 @@ BEGIN
     SELECT RAISE(ABORT, 'Anti-capture protection: legal/TSE authority targets cannot be deleted');
 END;
 
+-- Trava anti-captura: vínculo legal/TSE em signal_authority_targets não pode ser redirecionado por UPDATE
+-- (permite apenas atualizações operacionais como status/updated_at e added_by_org_id = NULL)
+CREATE TRIGGER IF NOT EXISTS trg_no_update_legal_authority_target
+BEFORE UPDATE ON signal_authority_targets
+WHEN OLD.assignment_origin IN ('matrix_rule', 'tse_territorial_rule')
+ AND (
+     NEW.signal_id IS NOT OLD.signal_id
+     OR NEW.authority_unit_id IS NOT OLD.authority_unit_id
+     OR NEW.activation_stage IS NOT OLD.activation_stage
+     OR NEW.assignment_origin IS NOT OLD.assignment_origin
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'Anti-capture protection: legal/TSE authority target binding cannot be modified');
+END;
+
 -- 13. Corroborações (1 organização popular OU N cidadãos distintos)
 CREATE TABLE IF NOT EXISTS signal_corroborations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -447,6 +462,18 @@ CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     CHECK (seq_end >= seq_start)
 );
 
+CREATE TRIGGER IF NOT EXISTS trg_ledger_checkpoints_no_update
+BEFORE UPDATE ON ledger_checkpoints
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_checkpoints is append-only: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_checkpoints_no_delete
+BEFORE DELETE ON ledger_checkpoints
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_checkpoints is append-only: DELETE is forbidden');
+END;
+
 -- 17-19. Identidade cidadã (citizen_accounts, citizen_sessions, citizen_temporary_stays,
 -- citizen_profile_updates) foi isolada em sql/identity_schema.sql (banco PII separado).
 
@@ -490,6 +517,18 @@ CREATE INDEX IF NOT EXISTS idx_equivocation_entity
     ON equivocation_certificates(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_equivocation_territory
     ON equivocation_certificates(territory_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_equivocation_certificates_no_update
+BEFORE UPDATE ON equivocation_certificates
+BEGIN
+    SELECT RAISE(ABORT, 'equivocation_certificates is append-only: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_equivocation_certificates_no_delete
+BEFORE DELETE ON equivocation_certificates
+BEGIN
+    SELECT RAISE(ABORT, 'equivocation_certificates is append-only: DELETE is forbidden');
+END;
 
 -- 19b. Estado CRDT de reabilitação/quarentena para OSCs reais (RehabLattice)
 CREATE TABLE IF NOT EXISTS community_org_rehab_states (

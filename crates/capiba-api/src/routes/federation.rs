@@ -25,8 +25,10 @@ use capiba_federation::{
     verify_federated_checkpoint, verify_super_checkpoint,
 };
 use capiba_stoch::core::{
-    Bounds, Capacity, ControlTape, Guards, Instrument, MAX_ABS, Params, SCALE, Score,
-    SevenReadings, State as StochState, StepReading, Thresholds, Trajectory, diagnose,
+    Bounds, Capacity, Constraint as StochConstraint, ControlTape, Guards,
+    HaltCause as StochHaltCause, Instrument, MAX_ABS, MissingSlot, Params, Regime as StochRegime,
+    SCALE, Score, SevenReadings, State as StochState, StepReading, Thresholds, Trajectory,
+    diagnose, step as stoch_step,
 };
 use capiba_stoch::crdt::{ExilePhase, JoinSemilattice, LeontiefEpochState, RehabLattice, RehabPolicy};
 use capiba_store::db::Connection;
@@ -728,25 +730,105 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
         governance_ppm,
     );
 
-    let (regime, binding_axis, algedonic) = if snap.local_halt_triggers_total > 0 || vital_ppm == 0 {
-        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital, true)
-    } else if vital_ppm <= 350_000 {
-        (RegimeTag::InwardAction, BindingAxisTag::Vital, false)
-    } else if vital_ppm < 1_000_000 || brownout_ppm > 0 {
-        let axis = if brownout_ppm > 0 && governance_ppm <= vital_ppm {
-            BindingAxisTag::Governance
-        } else {
-            BindingAxisTag::Vital
-        };
-        (RegimeTag::ReversibleFractionalProbe, axis, false)
-    } else {
-        (RegimeTag::BufferedAction, BindingAxisTag::None, false)
-    };
-
     let codd_status = if snap.anchors_configured == 0 {
         CoddStatusTag::ApplicableUnknown
     } else {
         CoddStatusTag::Known
+    };
+
+    let (instrument, l_bound, u_bound, n_eff) = if let Some(epi_raw) = snap
+        .anchors_active
+        .min(snap.anchors_configured)
+        .saturating_mul(1_000_000)
+        .checked_div(snap.anchors_configured)
+    {
+        let epi_observed = i64::try_from(epi_raw).unwrap_or(0);
+        let readings = SevenReadings::new([
+            epi_observed,
+            epi_observed,
+            epi_observed,
+            vital_ppm,
+            vital_ppm,
+            governance_ppm,
+            governance_ppm,
+        ]);
+        (
+            Instrument::Sealed(readings),
+            epi_observed.min(vital_ppm).min(governance_ppm),
+            epi_observed.max(vital_ppm).max(governance_ppm),
+            i64::try_from(snap.anchors_active.max(1))
+                .unwrap_or(1)
+                .min(MAX_ABS),
+        )
+    } else {
+        (
+            Instrument::Incomplete(MissingSlot::new(3).expect("T3 slot")),
+            vital_ppm.min(governance_ppm),
+            vital_ppm.max(governance_ppm),
+            0,
+        )
+    };
+
+    let (tts, ttr_eff) = if snap.local_halt_triggers_total > 0 || vital_ppm == 0 {
+        (0_i64, 1_i64)
+    } else {
+        (1_i64, 1_i64)
+    };
+    let gov_corrupt = snap.hsm_fault_injections_total > 0 || snap.ocap_violations_total > 0;
+    let params = Params::new(
+        tts,
+        ttr_eff,
+        true,
+        vital_ppm <= 350_000,
+        governance_ppm <= 350_000,
+        gov_corrupt,
+        Thresholds::new(350_000, 150_000),
+    );
+    let stoch_regime = StochState::seal(
+        ControlTape::Attested,
+        Bounds::new(l_bound, u_bound, n_eff, 0),
+        Capacity::new(650_000, 0, MAX_ABS),
+        Guards::new(instrument),
+        params,
+    )
+    .and_then(|s| stoch_step(&s))
+    .unwrap_or(StochRegime::Quarantine {
+        missing: MissingSlot::T1,
+    });
+
+    let regime = RegimeTag::from_regime(&stoch_regime);
+    let algedonic = matches!(stoch_regime, StochRegime::AlgedonicHalt { .. });
+    let binding_axis = match stoch_regime {
+        StochRegime::AlgedonicHalt { cause } => match cause {
+            StochHaltCause::SurvivalLatency | StochHaltCause::SurvivalAndGovernance => {
+                BindingAxisTag::Vital
+            }
+            StochHaltCause::GovernanceChannel
+            | StochHaltCause::IrreversibleProbeRefused
+            | StochHaltCause::LethalOmissionImpasse => BindingAxisTag::Governance,
+        },
+        StochRegime::InwardAction { breached } => match breached {
+            StochConstraint::VitalFloor => BindingAxisTag::Vital,
+            StochConstraint::GovernanceFloor => BindingAxisTag::Governance,
+        },
+        StochRegime::Quarantine { missing } => {
+            BindingAxisTag::from_option(Some(missing.site().axis()))
+        }
+        StochRegime::ReversibleFractionalProbe { .. } => {
+            let epi_eff = if snap.anchors_configured > 0 {
+                epistemic_ppm
+            } else {
+                i64::MAX
+            };
+            if vital_ppm <= governance_ppm && vital_ppm <= epi_eff {
+                BindingAxisTag::Vital
+            } else if governance_ppm <= epi_eff {
+                BindingAxisTag::Governance
+            } else {
+                BindingAxisTag::Epistemic
+            }
+        }
+        StochRegime::BufferedAction | StochRegime::NoAction => BindingAxisTag::None,
     };
 
     let cue = Level1Cue {
@@ -1434,38 +1516,50 @@ pub async fn solar_reading_handler(
         let care_breached = req
             .vital_floor_breached
             .unwrap_or_else(|| rt_ref.care_ledger.vital_floor_breached(200_000));
-        let vital_score = outcome.ema_vital_floor.clamp(0, SCALE);
-        let reading_arr = [
-            SCALE,
-            vital_score,
-            SCALE,
-            SCALE,
-            SCALE,
-            SCALE,
-            SCALE,
-        ];
-        let tts = req.tts.unwrap_or(100);
-        let ttr_eff = req
-            .ttr_eff
-            .unwrap_or(if outcome.state == SolarState::PreLvdShutdown { 200 } else { 10 });
+        let raw_vital = outcome.raw_vital_floor.clamp(0, SCALE);
+        let ema_vital = outcome.ema_vital_floor.clamp(0, SCALE);
+        let bounds_lo = raw_vital.min(ema_vital);
+        let bounds_hi = raw_vital.max(ema_vital);
+        let brownout = req
+            .fleet_brownout_ratio_millionths
+            .unwrap_or_else(|| {
+                rt_ref
+                    .metrics
+                    .fleet_brownout_ratio_millionths
+                    .load(Ordering::Relaxed)
+            })
+            .min(SCALE as u64);
+        let kappa_ppm = outcome.energy_kappa_scale_millionths.clamp(0, SCALE);
+        let reserve_ppm = i64::try_from((SCALE as u64).saturating_sub(brownout)).unwrap_or(0);
+        let (tts, ttr_eff, clocks_missing) = if outcome.state == SolarState::PreLvdShutdown {
+            (req.tts.unwrap_or(0), req.ttr_eff.unwrap_or(1), false)
+        } else {
+            match (req.tts, req.ttr_eff) {
+                (Some(t_s), Some(t_r)) => (t_s, t_r, false),
+                _ => (req.tts.unwrap_or(0), req.ttr_eff.unwrap_or(0), true),
+            }
+        };
+        let params = Params::new(
+            tts,
+            ttr_eff,
+            true,
+            care_breached,
+            false,
+            false,
+            Thresholds::new(200_000, 50_000),
+        )
+        .with_clocks_missing(clocks_missing);
+
+        // Leitura solar mede apenas o subsistema vital local: nunca fabrica 6 sítios em SCALE.
         let sealed = StochState::seal(
             ControlTape::Attested,
-            Bounds::new(100, 300, 1000, 0),
-            Capacity::new(200, 0, MAX_ABS),
-            Guards::new(Instrument::Sealed(SevenReadings::new(reading_arr))),
-            Params::new(
-                tts,
-                ttr_eff,
-                true,
-                care_breached,
-                false,
-                false,
-                Thresholds::new(1, 1),
-            ),
+            Bounds::new(bounds_lo, bounds_hi, 1, 0),
+            Capacity::new(kappa_ppm.max(1), 0, reserve_ppm),
+            Guards::new(Instrument::Incomplete(MissingSlot::T1)),
+            params,
         )
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Falha ao selar estado Stoch: {e:?}"))))?;
 
-        let brownout = req.fleet_brownout_ratio_millionths.unwrap_or(0);
         let regime = LocalEmergencyController::evaluate_local_survival(
             &sealed,
             brownout,
@@ -1483,7 +1577,8 @@ pub async fn solar_reading_handler(
             },
             "local_emergency": {
                 "regime": format!("{regime:?}"),
-                "algedonic_halt": matches!(regime, capiba_stoch::core::Regime::AlgedonicHalt { .. }),
+                "algedonic_halt": matches!(regime, StochRegime::AlgedonicHalt { .. }),
+                "partial_instrument": true,
                 "fleet_brownout_ratio_millionths": brownout,
             },
             "mtls_peer": peer,
@@ -1728,4 +1823,123 @@ pub async fn federation_events_push_handler(
     .await?;
 
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::path::PathBuf;
+
+    fn make_test_state(tag: &str) -> (AppState, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_fed_route_test_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let state = AppState::new_with_paths(
+            tmp.join("pub.db"),
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            tmp.join("static"),
+            web_dir,
+            String::from("test-salt"),
+            String::from("test-pepper"),
+            "test-seed-for-federation-unit",
+        )
+        .expect("AppState");
+        (state, tmp)
+    }
+
+    #[tokio::test]
+    async fn federation_cue_uses_core_step_and_quarantines_unconfigured_anchors() {
+        let (state, tmp) = make_test_state("cue");
+
+        // Sem âncoras configuradas -> ApplicableUnknown -> Quarantine (não BufferedAction)
+        let Json(cue_unconf) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(cue_unconf["cue"]["codd_status"], "ApplicableUnknown");
+        assert_eq!(cue_unconf["cue"]["regime"], "Quarantine");
+
+        // Com âncoras configuradas e métricas nominais -> BufferedAction via core::step()
+        state.metrics.anchors_configured.store(5, Ordering::Relaxed);
+        state.metrics.anchors_active.store(5, Ordering::Relaxed);
+        let Json(cue_nom) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(cue_nom["cue"]["codd_status"], "Known");
+        assert_eq!(cue_nom["cue"]["regime"], "BufferedAction");
+
+        // Com 3/5 âncoras -> ReversibleFractionalProbe via core::step()
+        state.metrics.anchors_active.store(3, Ordering::Relaxed);
+        let Json(cue_probe) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(cue_probe["cue"]["regime"], "ReversibleFractionalProbe");
+        assert_eq!(cue_probe["cue"]["binding_axis"], "Epistemic");
+
+        // Com parada local disparada -> AlgedonicHalt
+        state.metrics.local_halt_triggers_total.store(1, Ordering::Relaxed);
+        let Json(cue_halt) = federation_cue_handler(State(state)).await;
+        assert_eq!(cue_halt["cue"]["regime"], "AlgedonicHalt");
+        assert_eq!(cue_halt["cue"]["algedonic"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
+        let (mut state, tmp) = make_test_state("solar");
+        state.mtls.mtls_required = false;
+
+        let headers = HeaderMap::new();
+        let req_nominal = SolarReadingApiReq {
+            voltage_scaled: 950_000,
+            soc_scaled: 950_000,
+            bus_powered: true,
+            valid_ts: None,
+            tx_ts: None,
+            fleet_brownout_ratio_millionths: Some(0),
+            tts: Some(100),
+            ttr_eff: Some(10),
+            vital_floor_breached: Some(false),
+        };
+        let Json(nom_res) =
+            solar_reading_handler(State(state.clone()), headers.clone(), Json(req_nominal))
+                .await
+                .map_err(|e| e.0)
+                .expect("nominal solar reading");
+        assert_eq!(nom_res["local_emergency"]["partial_instrument"], true);
+        assert_eq!(nom_res["local_emergency"]["algedonic_halt"], false);
+        assert!(
+            nom_res["local_emergency"]["regime"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Quarantine"),
+            "partial solar-only instrument must quarantine instead of fabricating 6 sites: {nom_res}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let (mut lvd_state, lvd_tmp) = make_test_state("solar_lvd");
+        lvd_state.mtls.mtls_required = false;
+        let req_lvd = SolarReadingApiReq {
+            voltage_scaled: 0,
+            soc_scaled: 100_000,
+            bus_powered: false,
+            valid_ts: None,
+            tx_ts: None,
+            fleet_brownout_ratio_millionths: Some(750_000),
+            tts: None,
+            ttr_eff: None,
+            vital_floor_breached: None,
+        };
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-test", HeaderValue::from_static("1"));
+        let Json(lvd_res) = solar_reading_handler(State(lvd_state), h2, Json(req_lvd))
+            .await
+            .map_err(|e| e.0)
+            .expect("pre-lvd solar reading");
+        assert_eq!(lvd_res["watchdog"]["state"], "pre_lvd_shutdown");
+        assert_eq!(lvd_res["local_emergency"]["algedonic_halt"], true);
+
+        let _ = std::fs::remove_dir_all(&lvd_tmp);
+    }
 }
