@@ -73,8 +73,15 @@ pub async fn states_overview_handler(
                     facilities_count: 0,
                     avg_ideb_iniciais: None,
                     avg_renda_per_capita_brl: None,
+                    ideb_iniciais_summary: None,
+                    renda_per_capita_summary: None,
                     ingested_sources: 0,
                     entity_omissions_verified: 0,
+                    measured_zero_sources: 0,
+                    inapplicable_sources: 0,
+                    pending_connectors: 0,
+                    unavailable_sources: 0,
+                    data_status_label: String::from("Não ingerido"),
                 });
             }
         }

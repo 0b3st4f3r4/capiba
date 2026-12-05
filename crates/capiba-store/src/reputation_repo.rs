@@ -354,9 +354,16 @@ pub fn evaluate_structural_load(
         [ref_tid],
         |r| r.get(0),
     )?;
-    // Semântica Codd rigorosa (P0-7): contagem 0 sem Eixo B ingerido é ApplicableUnknown (None).
-    let facilities_count_opt =
-        (raw_facilities_count > 0 || axis_b_ingested > 0).then_some(raw_facilities_count);
+    let axis_b_truncated: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM territory_data_provenance
+         WHERE territory_id = ?1 AND axis_code = 'B' AND COALESCE(is_truncated, 0) = 1",
+        [ref_tid],
+        |r| r.get(0),
+    )?;
+    // Semântica Codd rigorosa (P0-7 + DEC-031(c)): contagem 0 sem Eixo B ingerido ou origem truncada é ApplicableUnknown (None).
+    let facilities_count_opt = (axis_b_truncated == 0
+        && (raw_facilities_count > 0 || axis_b_ingested > 0))
+        .then_some(raw_facilities_count);
 
     Ok(assemble_structural_load(
         &metrics_x10000,
@@ -474,6 +481,175 @@ pub(crate) fn assemble_structural_load(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MandateAttributionBreakdown {
+    pub(crate) authority_unit_id: String,
+    pub(crate) signal_ids: Vec<String>,
+    pub(crate) in_term_signals: i64,
+    pub(crate) pre_term_inherited_signals: i64,
+    pub(crate) excluded_pre_term_closed_signals: i64,
+    pub(crate) excluded_post_term_signals: i64,
+    pub(crate) excluded_unparseable_signals: i64,
+    pub(crate) term_start: String,
+    pub(crate) term_end: Option<String>,
+    pub(crate) effective_window_end: String,
+    pub(crate) status: String,
+}
+
+pub(crate) fn parse_utc_instant(
+    raw: &str,
+    date_end_of_day: bool,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                naive,
+                chrono::Utc,
+            ));
+        }
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if date_end_of_day {
+            d.and_hms_opt(23, 59, 59)?
+        } else {
+            d.and_hms_opt(0, 0, 0)?
+        };
+        return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+            naive,
+            chrono::Utc,
+        ));
+    }
+    None
+}
+
+/// Classifica sinais associados a um mandato dentro da janela temporal `[term_start, min(term_end, now)]`,
+/// atribuindo passivos abertos herdados pré-posse sem imputar eventos já encerrados antes da posse (`DEC-023`).
+pub(crate) fn classify_mandate_signals(
+    authority_unit_id: &str,
+    term_start: &str,
+    term_end: Option<&str>,
+    status: &str,
+    now_str: &str,
+    candidates: &[(String, String, String, String)],
+) -> MandateAttributionBreakdown {
+    let now_dt = parse_utc_instant(now_str, true).unwrap_or_else(chrono::Utc::now);
+    let start_dt = parse_utc_instant(term_start, false);
+    let term_end_clean = term_end.map(str::trim).filter(|s| !s.is_empty());
+    let term_end_dt = term_end_clean.and_then(|s| parse_utc_instant(s, true));
+
+    let effective_end_dt = match term_end_dt {
+        Some(end_dt) if end_dt < now_dt => end_dt,
+        _ => now_dt,
+    };
+    let effective_window_end = match (term_end_clean, term_end_dt) {
+        (Some(te), Some(end_dt)) if end_dt < now_dt => String::from(te),
+        _ => String::from(now_str),
+    };
+
+    let mut out = MandateAttributionBreakdown {
+        authority_unit_id: String::from(authority_unit_id),
+        signal_ids: Vec::new(),
+        in_term_signals: 0,
+        pre_term_inherited_signals: 0,
+        excluded_pre_term_closed_signals: 0,
+        excluded_post_term_signals: 0,
+        excluded_unparseable_signals: 0,
+        term_start: String::from(term_start),
+        term_end: term_end_clean.map(String::from),
+        effective_window_end,
+        status: String::from(status),
+    };
+
+    for (sig_id, created_at, updated_at, trust_tier) in candidates {
+        let Some(created_dt) = parse_utc_instant(created_at, false) else {
+            out.excluded_unparseable_signals += 1;
+            continue;
+        };
+        if created_dt > effective_end_dt {
+            out.excluded_post_term_signals += 1;
+            continue;
+        }
+        if let Some(s_dt) = start_dt
+            && created_dt < s_dt
+        {
+            let closed_pre_term = trust_tier == "resolved_confirmed"
+                && parse_utc_instant(updated_at, false).is_some_and(|u_dt| u_dt < s_dt);
+            if closed_pre_term {
+                out.excluded_pre_term_closed_signals += 1;
+            } else {
+                out.pre_term_inherited_signals += 1;
+                out.signal_ids.push(sig_id.clone());
+            }
+            continue;
+        }
+        out.in_term_signals += 1;
+        out.signal_ids.push(sig_id.clone());
+    }
+    out
+}
+
+pub(crate) fn validate_mandate_status_filter(
+    mandate_status: Option<&str>,
+) -> StoreResult<Option<&'static str>> {
+    match mandate_status.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(Some("active")),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "active" => Ok(Some("active")),
+            "ended" => Ok(Some("ended")),
+            "suspended" => Ok(Some("suspended")),
+            "all" => Ok(None),
+            _ => Err(StoreError::BadRequest(format!(
+                "mandate_status inválido '{raw}': use 'active', 'ended', 'suspended' ou 'all'."
+            ))),
+        },
+    }
+}
+
+pub(crate) fn resolve_mandate_signals_and_attribution(
+    conn: &Connection,
+    mandate_id: &str,
+    now_str: &str,
+) -> StoreResult<Option<MandateAttributionBreakdown>> {
+    let meta: Option<(String, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT authority_unit_id, term_start, term_end, status FROM mandates WHERE id = ?1",
+            [mandate_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((auth_id, term_start, term_end, status)) = meta else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT s.id, s.created_at, s.updated_at, s.trust_tier
+         FROM algedonic_signals s
+         LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
+         WHERE (sat.mandate_id = ?1 OR s.primary_authority_unit_id = ?2 OR (sat.authority_unit_id = ?2 AND sat.status != 'reference_only'))
+           AND s.trust_tier != 'flagged_anomaly'
+         ORDER BY s.created_at ASC, s.id ASC",
+    )?;
+    let candidates: Vec<(String, String, String, String)> = stmt
+        .query_map(params![mandate_id, auth_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(classify_mandate_signals(
+        &auth_id,
+        &term_start,
+        term_end.as_deref(),
+        &status,
+        now_str,
+        &candidates,
+    )))
+}
+
 pub(crate) fn signal_ids_for_entity(
     conn: &Connection,
     entity_type: &str,
@@ -512,24 +688,10 @@ pub(crate) fn signal_ids_for_entity(
             Ok(ids)
         }
         "mandate" => {
-            let auth_id: Option<String> = conn
-                .query_row(
-                    "SELECT authority_unit_id FROM mandates WHERE id = ?1",
-                    [entity_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(auth_id) = auth_id else {
-                return Ok(Vec::new());
-            };
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT signal_id
-                 FROM signal_authority_targets
-                 WHERE mandate_id = ?1 OR authority_unit_id = ?2",
-            )?;
-            let ids = stmt
-                .query_map(params![entity_id, auth_id], |r| r.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
+            let now_str = utc_now_iso();
+            let ids = resolve_mandate_signals_and_attribution(conn, entity_id, &now_str)?
+                .map(|b| b.signal_ids)
+                .unwrap_or_default();
             Ok(ids)
         }
         "contractor" => {
@@ -551,11 +713,118 @@ pub(crate) fn signal_ids_for_entity(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetricTimeWindow<'a> {
+    pub(crate) start_iso: &'a str,
+    pub(crate) end_iso: &'a str,
+}
+
+pub(crate) fn aggregate_reputation_inputs(
+    signal_rows: &[(String, String, i64, Option<String>, String)],
+    event_rows: &[(String, String, String)],
+    now_str: &str,
+    window: Option<MetricTimeWindow<'_>>,
+    min_quorum: i64,
+    deltas: TemporalDeltas,
+) -> (ReputationInput, Vec<String>) {
+    let win_start_dt = window.and_then(|w| parse_utc_instant(w.start_iso, false));
+    let win_end_dt = window.and_then(|w| parse_utc_instant(w.end_iso, true));
+    let eval_end_dt = win_end_dt.or_else(|| parse_utc_instant(now_str, true));
+
+    let total = signal_rows.len() as i64;
+    let mut eligible = 0_i64;
+    let mut open_cnt = 0_i64;
+    let mut confirmed = 0_i64;
+    let mut overdue = 0_i64;
+    let mut eligible_ids: Vec<String> = Vec::new();
+
+    for (id, tier, stage, sla_due, updated_at) in signal_rows {
+        let upd_dt_opt = if tier == "resolved_confirmed" && win_end_dt.is_some() {
+            parse_utc_instant(updated_at, false)
+        } else {
+            None
+        };
+        let resolved_in_window = if tier == "resolved_confirmed" {
+            match win_end_dt {
+                Some(end_dt) => upd_dt_opt.is_some_and(|u_dt| u_dt <= end_dt),
+                None => true,
+            }
+        } else {
+            false
+        };
+        let resolved_upd_unparseable =
+            tier == "resolved_confirmed" && win_end_dt.is_some() && upd_dt_opt.is_none();
+        let resolved_after_window =
+            tier == "resolved_confirmed" && win_end_dt.is_some() && upd_dt_opt.is_some() && !resolved_in_window;
+        if OPEN_TIERS.contains(&tier.as_str()) || resolved_after_window {
+            open_cnt += 1;
+        }
+        if ELIGIBLE_TIERS.contains(&tier.as_str()) {
+            eligible += 1;
+            eligible_ids.push(id.clone());
+            if resolved_in_window {
+                confirmed += 1;
+            } else if !resolved_upd_unparseable {
+                let is_past_sla = sla_due.as_deref().is_some_and(|s| {
+                    match (parse_utc_instant(s, true), eval_end_dt) {
+                        (Some(sla_dt), Some(end_dt)) => sla_dt < end_dt,
+                        _ => false,
+                    }
+                });
+                if tier == "escalated" || *stage > 1 || is_past_sla {
+                    overdue += 1;
+                }
+            }
+        }
+    }
+
+    let mut responses_total = 0_i64;
+    let mut contested_responses = 0_i64;
+    for (ev_kind, resp_kind, ev_created_at) in event_rows {
+        if window.is_some() {
+            let Some(ev_dt) = parse_utc_instant(ev_created_at, false) else {
+                continue;
+            };
+            if let Some(s_dt) = win_start_dt
+                && ev_dt < s_dt
+            {
+                continue;
+            }
+            if let Some(e_dt) = win_end_dt
+                && ev_dt > e_dt
+            {
+                continue;
+            }
+        }
+        if ev_kind == "authority_response" && resp_kind == "substantive_response" {
+            responses_total += 1;
+        } else if ev_kind == "response_contested_by_community" {
+            contested_responses += 1;
+        }
+    }
+
+    (
+        ReputationInput {
+            total_signals: total,
+            eligible_signals: eligible,
+            open_signals: open_cnt,
+            confirmed_resolutions: confirmed,
+            responses_total,
+            contested_responses,
+            overdue_or_escalated: overdue,
+            min_quorum,
+            deltas,
+        },
+        eligible_ids,
+    )
+}
+
 fn compute_temporal_deltas(
     conn: &Connection,
     signal_ids: &[String],
     now_str: &str,
     authority_filter: Option<&str>,
+    window: Option<MetricTimeWindow<'_>>,
 ) -> StoreResult<TemporalDeltas> {
     if signal_ids.len() < 4 {
         return Ok(TemporalDeltas::default());
@@ -579,21 +848,23 @@ fn compute_temporal_deltas(
     }
 
     let mid = ordered.len() / 2;
-    let earlier = compute_metrics_for_signals(
+    let earlier = compute_metrics_for_signals_windowed(
         conn,
         &ordered[..mid],
         now_str,
         1,
         false,
         authority_filter,
+        window,
     )?;
-    let recent = compute_metrics_for_signals(
+    let recent = compute_metrics_for_signals_windowed(
         conn,
         &ordered[mid..],
         now_str,
         1,
         false,
         authority_filter,
+        window,
     )?;
 
     let diff = |r: Option<i64>, e: Option<i64>| match (r, e) {
@@ -622,6 +893,26 @@ pub(crate) fn compute_metrics_for_signals(
     include_temporal_delta: bool,
     authority_filter: Option<&str>,
 ) -> StoreResult<ReputationMetrics> {
+    compute_metrics_for_signals_windowed(
+        conn,
+        signal_ids,
+        now_str,
+        min_quorum,
+        include_temporal_delta,
+        authority_filter,
+        None,
+    )
+}
+
+pub(crate) fn compute_metrics_for_signals_windowed(
+    conn: &Connection,
+    signal_ids: &[String],
+    now_str: &str,
+    min_quorum: i64,
+    include_temporal_delta: bool,
+    authority_filter: Option<&str>,
+    window: Option<MetricTimeWindow<'_>>,
+) -> StoreResult<ReputationMetrics> {
     if signal_ids.is_empty() {
         return Ok(compute_anti_shadow_reputation(ReputationInput {
             total_signals: 0,
@@ -638,49 +929,30 @@ pub(crate) fn compute_metrics_for_signals(
 
     let sids_json = encode_sql_id_list(signal_ids)?;
     let sql = format!(
-        "SELECT id, trust_tier, current_escalation_stage, sla_due_at
+        "SELECT id, trust_tier, current_escalation_stage, sla_due_at, updated_at
          FROM algedonic_signals
          WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL})"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, String, i64, Option<String>)> = stmt
+    let rows: Vec<(String, String, i64, Option<String>, String)> = stmt
         .query_map([&sids_json], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let total = rows.len() as i64;
-    let mut eligible = 0_i64;
-    let mut open_cnt = 0_i64;
-    let mut confirmed = 0_i64;
-    let mut overdue = 0_i64;
-    let mut eligible_ids: Vec<String> = Vec::new();
+    let (_, eligible_ids) = aggregate_reputation_inputs(
+        &rows,
+        &[],
+        now_str,
+        window,
+        min_quorum,
+        TemporalDeltas::default(),
+    );
 
-    for (id, tier, stage, sla_due) in rows {
-        if OPEN_TIERS.contains(&tier.as_str()) {
-            open_cnt += 1;
-        }
-        if ELIGIBLE_TIERS.contains(&tier.as_str()) {
-            eligible += 1;
-            eligible_ids.push(id);
-            if tier == "resolved_confirmed" {
-                confirmed += 1;
-            } else {
-                let is_past_sla = sla_due.as_deref().is_some_and(|s| s < now_str);
-                if tier == "escalated" || stage > 1 || is_past_sla {
-                    overdue += 1;
-                }
-            }
-        }
-    }
-
-    let mut responses_total = 0_i64;
-    let mut contested_responses = 0_i64;
+    let mut event_rows: Vec<(String, String, String)> = Vec::new();
     if !eligible_ids.is_empty() {
         let mut ev_sql = format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)
+            "SELECT event_kind, COALESCE(response_kind, ''), created_at
              FROM authority_events
              WHERE signal_id IN ({JSON_ARRAY_SUBQUERY_SQL})"
         );
@@ -689,31 +961,23 @@ pub(crate) fn compute_metrics_for_signals(
             ev_sql.push_str(" AND authority_unit_id = ?");
             ev_bind.push(String::from(auth_id));
         }
-        let (r_tot, c_tot): (i64, i64) =
-            conn.query_row(&ev_sql, params_from_iter(ev_bind.iter()), |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        responses_total = r_tot;
-        contested_responses = c_tot;
+        let mut ev_stmt = conn.prepare(&ev_sql)?;
+        event_rows = ev_stmt
+            .query_map(params_from_iter(ev_bind.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
     }
 
     let deltas = if include_temporal_delta {
-        compute_temporal_deltas(conn, signal_ids, now_str, authority_filter)?
+        compute_temporal_deltas(conn, signal_ids, now_str, authority_filter, window)?
     } else {
         TemporalDeltas::default()
     };
 
-    Ok(compute_anti_shadow_reputation(ReputationInput {
-        total_signals: total,
-        eligible_signals: eligible,
-        open_signals: open_cnt,
-        confirmed_resolutions: confirmed,
-        responses_total,
-        contested_responses,
-        overdue_or_escalated: overdue,
-        min_quorum,
-        deltas,
-    }))
+    let (rep_input, _) =
+        aggregate_reputation_inputs(&rows, &event_rows, now_str, window, min_quorum, deltas);
+    Ok(compute_anti_shadow_reputation(rep_input))
 }
 
 fn compute_subunit_dispersion(
@@ -824,8 +1088,9 @@ pub fn compute_level1_cue_from_profile(
         .and_then(|o| o.epistemic_blind_spot.as_ref())
         .is_some_and(|b| b.warning);
 
-    let algedonic =
-        vital_alert || reputation.verdict == "collapse" || reputation.rapid_degradation_alert;
+    // DEC-040(a): Parada algedônica (`algedonic_halt`) reservada exclusivamente a violação
+    // física/vital ou de canal crítico, nunca para colapso retrospectivo de reputação.
+    let algedonic = vital_alert;
 
     let codd_status = if (reputation.verdict == "insufficient_data"
         && reputation.total_signals == 0
@@ -863,9 +1128,10 @@ pub fn compute_level1_cue_from_profile(
     let is_incomplete = (reputation.verdict == "insufficient_data" && blind_spot_warning)
         || (reputation.verdict == "insufficient_data"
             && oi.is_none_or(|o| o.audited_metrics_count == 0));
-    let gov_floor_breached = opacity_alert || reputation.rapid_degradation_alert;
+    let gov_floor_breached =
+        opacity_alert || reputation.verdict == "collapse" || reputation.rapid_degradation_alert;
 
-    let regime_tag = if vital_alert || reputation.verdict == "collapse" {
+    let regime_tag = if vital_alert {
         RegimeTag::AlgedonicHalt
     } else if is_no_action {
         RegimeTag::NoAction
@@ -1051,6 +1317,27 @@ pub fn get_reputation_rankings_scoped(
     limit: usize,
     min_quorum: Option<i64>,
 ) -> StoreResult<Vec<ReputationRankingItemOut>> {
+    get_reputation_rankings_with_status(
+        conn,
+        entity_type,
+        query,
+        territory_scope_id,
+        limit,
+        min_quorum,
+        None,
+    )
+}
+
+pub fn get_reputation_rankings_with_status(
+    conn: &Connection,
+    entity_type: &str,
+    query: Option<&str>,
+    territory_scope_id: Option<&str>,
+    limit: usize,
+    min_quorum: Option<i64>,
+    mandate_status: Option<&str>,
+) -> StoreResult<Vec<ReputationRankingItemOut>> {
+    let resolved_mandate_status = validate_mandate_status_filter(mandate_status)?;
     if !matches!(
         entity_type,
         "authority" | "facility" | "territory" | "mandate" | "contractor"
@@ -1320,19 +1607,27 @@ pub fn get_reputation_rankings_scoped(
         }
         "mandate" => {
             let mut sql = String::from(
-                "SELECT m.id, m.holder_name, m.role_title, m.party_acronym,
+                "SELECT m.id, m.holder_name, m.role_title, m.party_acronym, m.status,
                         u.name AS office_name,
                         (SELECT v.territory_id FROM mandate_territory_votes v
                          WHERE v.mandate_id = m.id ORDER BY v.nominal_votes DESC LIMIT 1) AS top_territory_id
                  FROM mandates m
-                 JOIN authority_units u ON u.id = m.authority_unit_id
-                 WHERE m.status = 'active'",
+                 JOIN authority_units u ON u.id = m.authority_unit_id",
             );
+            let mut clauses: Vec<&str> = Vec::new();
             let mut bind: Vec<String> = Vec::new();
+            if let Some(st) = resolved_mandate_status {
+                clauses.push("m.status = ?");
+                bind.push(String::from(st));
+            }
             if let Some(ref ql) = q_like {
-                sql.push_str(" AND (LOWER(m.holder_name) LIKE ? OR LOWER(u.name) LIKE ?)");
+                clauses.push("(LOWER(m.holder_name) LIKE ? OR LOWER(u.name) LIKE ?)");
                 bind.push(ql.clone());
                 bind.push(ql.clone());
+            }
+            if !clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&clauses.join(" AND "));
             }
             sql.push_str(" ORDER BY m.holder_name ASC");
             if allowed_scope.is_none() {
@@ -1344,6 +1639,7 @@ pub fn get_reputation_rankings_scoped(
                 holder: String,
                 role_title: String,
                 party: Option<String>,
+                status: String,
                 office: String,
                 top_terr: Option<String>,
             }
@@ -1355,8 +1651,9 @@ pub fn get_reputation_rankings_scoped(
                         holder: r.get(1)?,
                         role_title: r.get(2)?,
                         party: r.get(3)?,
-                        office: r.get(4)?,
-                        top_terr: r.get(5)?,
+                        status: r.get(4)?,
+                        office: r.get(5)?,
+                        top_terr: r.get(6)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1367,12 +1664,33 @@ pub fn get_reputation_rankings_scoped(
                 {
                     continue;
                 }
-                let sids = signal_ids_for_entity(conn, "mandate", &mrow.id)?;
-                let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, None)?;
+                let attr = resolve_mandate_signals_and_attribution(conn, &mrow.id, &now_str)?;
+                let m = if let Some(ref b) = attr {
+                    let win = MetricTimeWindow {
+                        start_iso: &b.term_start,
+                        end_iso: &b.effective_window_end,
+                    };
+                    compute_metrics_for_signals_windowed(
+                        conn,
+                        &b.signal_ids,
+                        &now_str,
+                        mq,
+                        true,
+                        Some(&b.authority_unit_id),
+                        Some(win),
+                    )?
+                } else {
+                    compute_metrics_for_signals(conn, &[], &now_str, mq, true, None)?
+                };
                 let load = cached_structural_load(conn, &mut load_cache, &mrow.top_terr)?;
                 let display_name = match mrow.party {
                     Some(p) if !p.is_empty() => format!("{} ({p})", mrow.holder),
                     _ => mrow.holder,
+                };
+                let status_badge = match mrow.status.as_str() {
+                    "ended" => " · encerrado",
+                    "suspended" => " · suspenso",
+                    _ => "",
                 };
                 let rep: ReputationMetricsOut = m.into();
                 let packed = compute_level1_cue_from_profile(&rep, None).pack();
@@ -1380,7 +1698,7 @@ pub fn get_reputation_rankings_scoped(
                     entity_type: String::from("mandate"),
                     entity_id: mrow.id,
                     name: display_name,
-                    subtitle: format!("{} · {}", mrow.role_title, mrow.office),
+                    subtitle: format!("{} · {}{status_badge}", mrow.role_title, mrow.office),
                     territory_id: mrow.top_terr,
                     reputation: rep,
                     structural_load: load,
@@ -1681,10 +1999,25 @@ pub fn get_entity_reputation_profile(
                     .and_then(|v| v.get("territory_id"))
                     .and_then(Value::as_str)
                     .map(String::from);
+                let attr = resolve_mandate_signals_and_attribution(conn, entity_id, &now_str)?;
                 let rel = json!({
                     "authority_unit_id": auid,
                     "office_name": office,
                     "tse_votes_by_territory": votes,
+                    "mandate_status": attr.as_ref().map(|a| a.status.clone()),
+                    "term_start": attr.as_ref().map(|a| a.term_start.clone()),
+                    "term_end": attr.as_ref().and_then(|a| a.term_end.clone()),
+                    "responsibility_window": attr.as_ref().map(|a| json!({
+                        "start": a.term_start,
+                        "end": a.effective_window_end,
+                    })),
+                    "attribution_breakdown": attr.as_ref().map(|a| json!({
+                        "in_term_signals": a.in_term_signals,
+                        "pre_term_inherited_signals": a.pre_term_inherited_signals,
+                        "excluded_pre_term_closed_signals": a.excluded_pre_term_closed_signals,
+                        "excluded_post_term_signals": a.excluded_post_term_signals,
+                        "excluded_unparseable_signals": a.excluded_unparseable_signals,
+                    })),
                 });
                 (display, format!("{role} · {office}"), tid, rel)
             }
@@ -1735,9 +2068,34 @@ pub fn get_entity_reputation_profile(
             _ => unreachable!(),
         };
 
-    let sids = signal_ids_for_entity(conn, entity_type, entity_id)?;
-    let auth_filter = (entity_type == "authority").then_some(entity_id);
-    let metrics = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, auth_filter)?;
+    let mandate_attr = if entity_type == "mandate" {
+        resolve_mandate_signals_and_attribution(conn, entity_id, &now_str)?
+    } else {
+        None
+    };
+    let sids = if let Some(ref attr) = mandate_attr {
+        attr.signal_ids.clone()
+    } else {
+        signal_ids_for_entity(conn, entity_type, entity_id)?
+    };
+    let auth_filter = match entity_type {
+        "authority" => Some(entity_id),
+        "mandate" => mandate_attr.as_ref().map(|a| a.authority_unit_id.as_str()),
+        _ => None,
+    };
+    let mandate_win = mandate_attr.as_ref().map(|a| MetricTimeWindow {
+        start_iso: &a.term_start,
+        end_iso: &a.effective_window_end,
+    });
+    let metrics = compute_metrics_for_signals_windowed(
+        conn,
+        &sids,
+        &now_str,
+        mq,
+        true,
+        auth_filter,
+        mandate_win,
+    )?;
     let load = evaluate_structural_load(conn, territory_id.as_deref())?;
     let official_outcome_index = if matches!(entity_type, "territory" | "authority") {
         evaluate_official_outcome_index(conn, territory_id.as_deref())?

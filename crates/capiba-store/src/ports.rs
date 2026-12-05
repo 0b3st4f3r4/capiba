@@ -289,6 +289,7 @@ pub trait TerritoryStorePort: Send + Sync {
         territory_scope_id: Option<&'a str>,
         limit: usize,
         min_quorum: Option<i64>,
+        mandate_status: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<Vec<ReputationRankingItemOut>>>;
 
     fn get_reputation_profile<'a>(
@@ -373,6 +374,17 @@ pub trait SignalStorePort: Send + Sync {
         min_stage: Option<i64>,
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<SignalSummaryOut>>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_signals_page<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        trust_tier: Option<&'a str>,
+        min_stage: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<SignalSummaryOut>, i64)>>;
 
     fn find_similar_open_signals<'a>(
         &'a self,

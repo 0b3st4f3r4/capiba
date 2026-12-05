@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::algedonia_repo::{SignalSummaryOut, list_signals};
+use crate::algedonia_repo::{SignalSummaryOut, list_signals_page_filtered};
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{append_event, utc_now_iso};
 use crate::routing_repo::{
@@ -55,6 +55,10 @@ pub struct TerritoryIndicatorOut {
     pub reference_year: i64,
     pub source_name: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub reference_period: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +113,10 @@ pub struct TerritoryDossierOut {
     pub authorities: Vec<AuthorityUnitOut>,
     pub community_orgs: Vec<CommunityOrgOut>,
     pub signals: Vec<SignalSummaryOut>,
+    #[serde(default)]
+    pub flagged_anomaly_count: i64,
+    #[serde(default)]
+    pub data_resolution_note: Option<String>,
 }
 
 fn row_to_territory(r: &Row<'_>) -> rusqlite::Result<TerritoryOut> {
@@ -253,7 +261,8 @@ pub fn get_territory_dossier(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut istmt = conn.prepare(
-        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period
          FROM territory_indicators
          WHERE territory_id = ?1
          ORDER BY metric_key ASC, reference_year DESC",
@@ -269,6 +278,8 @@ pub fn get_territory_dossier(
                 reference_year: r.get(3)?,
                 source_name: r.get(4)?,
                 source_url: r.get(5)?,
+                is_provisional: r.get::<_, i64>(6)? != 0,
+                reference_period: r.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -315,10 +326,28 @@ pub fn get_territory_dossier(
         .query_map([territory_id], row_to_org)?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let signals: Vec<SignalSummaryOut> = list_signals(conn, Some(territory_id), None, None, None, 50)?
-        .into_iter()
-        .filter(|s| s.trust_tier != "flagged_anomaly")
-        .collect();
+    let anomaly_sql = format!(
+        "SELECT COUNT(*) FROM algedonic_signals
+         WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+           AND trust_tier = 'flagged_anomaly'"
+    );
+    let flagged_anomaly_count: i64 =
+        conn.query_row(&anomaly_sql, [territory_id], |r| r.get(0))?;
+
+    let (signals, _): (Vec<SignalSummaryOut>, i64) =
+        list_signals_page_filtered(conn, Some(territory_id), None, None, None, true, 50, 0)?;
+
+    let is_sub_municipal = matches!(
+        territory.level.as_str(),
+        "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+    );
+    let data_resolution_note = if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
+        Some(String::from(
+            "Dados agregados no município (sem geocodificação de setor)",
+        ))
+    } else {
+        None
+    };
 
     Ok(TerritoryDossierOut {
         territory,
@@ -329,6 +358,8 @@ pub fn get_territory_dossier(
         authorities,
         community_orgs,
         signals,
+        flagged_anomaly_count,
+        data_resolution_note,
     })
 }
 
@@ -866,6 +897,16 @@ pub struct DataProvenanceEntryOut {
     pub status: String,
     pub reference_year: Option<i64>,
     pub records_count: i64,
+    #[serde(default)]
+    pub source_total_records: Option<i64>,
+    #[serde(default)]
+    pub is_truncated: bool,
+    #[serde(default)]
+    pub reference_period: Option<String>,
+    #[serde(default)]
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub budget_basis: Option<String>,
     pub source_url: Option<String>,
     pub payload_sha256: Option<String>,
     pub detail: String,
@@ -1079,7 +1120,9 @@ pub fn get_territory_provenance(
 
     let mut stmt = conn.prepare(
         "SELECT territory_id, axis_code, source_code, source_label, status,
-                reference_year, records_count, source_url, payload_sha256, detail, checked_at
+                reference_year, records_count, source_total_records, COALESCE(is_truncated, 0),
+                reference_period, COALESCE(is_provisional, 0), budget_basis,
+                source_url, payload_sha256, detail, checked_at
          FROM territory_data_provenance
          WHERE territory_id = ?1
          ORDER BY axis_code ASC, source_code ASC",
@@ -1094,10 +1137,15 @@ pub fn get_territory_provenance(
                 status: r.get(4)?,
                 reference_year: r.get(5)?,
                 records_count: r.get(6)?,
-                source_url: r.get(7)?,
-                payload_sha256: r.get(8)?,
-                detail: r.get(9)?,
-                checked_at: r.get(10)?,
+                source_total_records: r.get(7)?,
+                is_truncated: r.get::<_, i64>(8)? != 0,
+                reference_period: r.get(9)?,
+                is_provisional: r.get::<_, i64>(10)? != 0,
+                budget_basis: r.get(11)?,
+                source_url: r.get(12)?,
+                payload_sha256: r.get(13)?,
+                detail: r.get(14)?,
+                checked_at: r.get(15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1600,6 +1648,8 @@ pub struct TopMandateOut {
     pub vote_share_ppm: i64,
     pub vote_share: f64,
     pub term_status: String,
+    #[serde(default)]
+    pub status: String,
     pub source_name: String,
 }
 
@@ -1611,9 +1661,21 @@ pub fn list_top_territory_mandates(
     territory_id: &str,
     limit: usize,
 ) -> StoreResult<Vec<TopMandateOut>> {
+    list_top_territory_mandates_with_status(conn, territory_id, Some("active"), limit)
+}
+
+/// Lista os Top-K mandatos mais votados filtrando opcionalmente por `m.status` (`active|ended|all`, `DEC-023`).
+pub fn list_top_territory_mandates_with_status(
+    conn: &Connection,
+    territory_id: &str,
+    mandate_status: Option<&str>,
+    limit: usize,
+) -> StoreResult<Vec<TopMandateOut>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let resolved_status =
+        crate::reputation_repo::validate_mandate_status_filter(mandate_status)?;
     let ancestry = get_territory_ancestry(conn, territory_id)?;
     for tid in &ancestry {
         let lvl: Option<String> = conn
@@ -1622,35 +1684,56 @@ pub fn list_top_territory_mandates(
             })
             .optional()?;
 
-        let max_year: Option<i64> = conn
-            .query_row(
+        let max_year: Option<i64> = if let Some(st) = resolved_status {
+            conn.query_row(
                 "SELECT MAX(v.election_year)
                  FROM mandate_territory_votes v
                  JOIN mandates m ON m.id = v.mandate_id
                  WHERE v.territory_id = ?1
-                   AND m.status = 'active'",
+                   AND m.status = ?2",
+                params![tid, st],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            conn.query_row(
+                "SELECT MAX(v.election_year)
+                 FROM mandate_territory_votes v
+                 JOIN mandates m ON m.id = v.mandate_id
+                 WHERE v.territory_id = ?1",
                 [tid],
                 |r| r.get(0),
             )
             .optional()?
-            .flatten();
+            .flatten()
+        };
 
         if let Some(election_year) = max_year {
-            let mut stmt = conn.prepare(
+            let mut sql = String::from(
                 "SELECT m.id, m.authority_unit_id, m.holder_name, m.role_title, m.party_acronym,
                         v.territory_id, t.name, v.election_year, v.nominal_votes, v.vote_share_ppm,
-                        m.term_status, v.source_name
+                        m.term_status, m.status, v.source_name
                  FROM mandate_territory_votes v
                  JOIN mandates m ON m.id = v.mandate_id
                  JOIN territories t ON t.id = v.territory_id
-                 WHERE v.territory_id = ?1
-                   AND v.election_year = ?2
-                   AND m.status = 'active'
-                 ORDER BY v.nominal_votes DESC, m.id ASC
-                 LIMIT ?3",
-            )?;
+                 WHERE v.territory_id = ?
+                   AND v.election_year = ?",
+            );
+            let mut bind: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(tid.clone()),
+                rusqlite::types::Value::Integer(election_year),
+            ];
+            if let Some(st) = resolved_status {
+                sql.push_str(" AND m.status = ?");
+                bind.push(rusqlite::types::Value::Text(String::from(st)));
+            }
+            sql.push_str(" ORDER BY v.nominal_votes DESC, m.id ASC LIMIT ?");
+            bind.push(rusqlite::types::Value::Integer(limit as i64));
+
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![tid, election_year, limit as i64], |r| {
+                .query_map(params_from_iter(bind.iter()), |r| {
                     let votes: i64 = r.get(8)?;
                     let share_ppm: i64 = r.get(9)?;
                     Ok(TopMandateOut {
@@ -1667,7 +1750,8 @@ pub fn list_top_territory_mandates(
                         vote_share_ppm: share_ppm,
                         vote_share: (share_ppm as f64) / 1_000_000.0,
                         term_status: r.get(10)?,
-                        source_name: r.get(11)?,
+                        status: r.get(11)?,
+                        source_name: r.get(12)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1739,7 +1823,8 @@ fn append_aggregated_descendant_indicators(
 ) -> StoreResult<()> {
     let direct_keys: HashSet<String> = indicators.iter().map(|i| i.metric_key.clone()).collect();
     let sql = format!(
-        "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, source_url
+        "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0)
          FROM territory_indicators
          WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
            AND territory_id != ?1
@@ -1755,6 +1840,7 @@ fn append_aggregated_descendant_indicators(
             r.get::<_, i64>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)? != 0,
         ))
     })?;
 
@@ -1764,6 +1850,7 @@ fn append_aggregated_descendant_indicators(
         max_year: i64,
         source_name: String,
         source_url: Option<String>,
+        is_provisional: bool,
         child_count: usize,
     }
 
@@ -1771,7 +1858,7 @@ fn append_aggregated_descendant_indicators(
     let mut agg: BTreeMap<String, AggBucket> = BTreeMap::new();
 
     for row in rows {
-        let (child_tid, metric_key, val_x10000, unit, ref_year, source_name, source_url) = row?;
+        let (child_tid, metric_key, val_x10000, unit, ref_year, source_name, source_url, is_prov) = row?;
         if direct_keys.contains(&metric_key) || !is_summable_indicator(&metric_key, &unit) {
             continue;
         }
@@ -1784,9 +1871,11 @@ fn append_aggregated_descendant_indicators(
             max_year: ref_year,
             source_name,
             source_url,
+            is_provisional: false,
             child_count: 0,
         });
         entry.sum_x10000 = entry.sum_x10000.saturating_add(val_x10000);
+        entry.is_provisional |= is_prov;
         if ref_year > entry.max_year {
             entry.max_year = ref_year;
         }
@@ -1808,6 +1897,8 @@ fn append_aggregated_descendant_indicators(
                 bucket.source_name, bucket.child_count
             ),
             source_url: bucket.source_url,
+            is_provisional: bucket.is_provisional,
+            reference_period: None,
         });
     }
     Ok(())

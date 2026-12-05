@@ -21,6 +21,141 @@ pub(crate) fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StateMetricSummaryOut {
+    pub measured_municipalities: i64,
+    pub median: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub worst_municipality_id: Option<String>,
+    pub worst_municipality_name: Option<String>,
+    pub best_municipality_id: Option<String>,
+    pub best_municipality_name: Option<String>,
+    pub unweighted_mean: Option<f64>,
+    pub population_weighted_mean: Option<f64>,
+    pub population_weighted_n: i64,
+}
+
+/// Calcula mediana, min..max com extremos reais, média simples e média ponderada por população (`DEC-015`).
+pub(crate) fn summarize_state_metric(
+    samples: &[(String, String, f64, Option<f64>)],
+) -> Option<StateMetricSummaryOut> {
+    let mut valid: Vec<(&str, &str, f64, Option<f64>)> = samples
+        .iter()
+        .filter(|(_, _, v, _)| v.is_finite())
+        .map(|(id, name, v, pop)| (id.as_str(), name.as_str(), *v, *pop))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(b.0)));
+
+    let n = valid.len();
+    let median = if n % 2 == 1 {
+        round_2dp(valid[n / 2].2)
+    } else {
+        round_2dp((valid[n / 2 - 1].2 + valid[n / 2].2) / 2.0)
+    };
+    let sum: f64 = valid.iter().map(|r| r.2).sum();
+    let unweighted_mean = round_2dp(sum / (n as f64));
+
+    let mut w_sum = 0.0_f64;
+    let mut p_sum = 0.0_f64;
+    let mut w_n = 0_i64;
+    for &(_, _, v, pop_opt) in &valid {
+        if let Some(p) = pop_opt
+            && p.is_finite()
+            && p > 0.0
+        {
+            w_sum += v * p;
+            p_sum += p;
+            w_n += 1;
+        }
+    }
+    let population_weighted_mean = (p_sum > 0.0).then(|| round_2dp(w_sum / p_sum));
+
+    let worst = valid[0];
+    let best = valid[n - 1];
+    Some(StateMetricSummaryOut {
+        measured_municipalities: n as i64,
+        median: Some(median),
+        min: Some(round_2dp(worst.2)),
+        max: Some(round_2dp(best.2)),
+        worst_municipality_id: Some(String::from(worst.0)),
+        worst_municipality_name: Some(String::from(worst.1)),
+        best_municipality_id: Some(String::from(best.0)),
+        best_municipality_name: Some(String::from(best.1)),
+        unweighted_mean: Some(unweighted_mean),
+        population_weighted_mean,
+        population_weighted_n: w_n,
+    })
+}
+
+pub(crate) fn state_data_status_label(ingested: i64, measured_zero: i64) -> String {
+    if ingested > 0 || measured_zero > 0 {
+        String::from("Auditado")
+    } else {
+        String::from("Não ingerido")
+    }
+}
+
+/// Constrói sumários por UF a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_state_metric_summaries(
+    rows: &[(String, String, String, String, i64)],
+) -> (
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+) {
+    let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
+    let mut ideb_raw: HashMap<String, Vec<(String, String, f64)>> = HashMap::new();
+    let mut renda_raw: HashMap<String, Vec<(String, String, f64)>> = HashMap::new();
+
+    for (state_id, mun_id, mun_name, key, val_x10000) in rows {
+        let val = (*val_x10000 as f64) / 10_000.0;
+        match key.as_str() {
+            "populacao_total" => {
+                if val > 0.0 {
+                    pop_by_mun.insert(mun_id.clone(), val);
+                }
+            }
+            "ideb_anos_iniciais" => {
+                ideb_raw
+                    .entry(state_id.clone())
+                    .or_default()
+                    .push((mun_id.clone(), mun_name.clone(), val));
+            }
+            "renda_domiciliar_per_capita_brl" => {
+                renda_raw
+                    .entry(state_id.clone())
+                    .or_default()
+                    .push((mun_id.clone(), mun_name.clone(), val));
+            }
+            _ => {}
+        }
+    }
+
+    let enrich_and_summarize =
+        |raw_map: HashMap<String, Vec<(String, String, f64)>>| -> HashMap<String, StateMetricSummaryOut> {
+            let mut out = HashMap::new();
+            for (sid, vec) in raw_map {
+                let samples: Vec<(String, String, f64, Option<f64>)> = vec
+                    .into_iter()
+                    .map(|(mid, mname, v)| {
+                        let pop = pop_by_mun.get(&mid).copied();
+                        (mid, mname, v, pop)
+                    })
+                    .collect();
+                if let Some(summary) = summarize_state_metric(&samples) {
+                    out.insert(sid, summary);
+                }
+            }
+            out
+        };
+
+    (enrich_and_summarize(ideb_raw), enrich_and_summarize(renda_raw))
+}
+
 pub(crate) fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&str>) -> String {
     if let Some(raw) = meta_raw
         && let Ok(v) = serde_json::from_str::<Value>(raw)
@@ -69,6 +204,12 @@ pub struct MunicipalityComparisonItem {
     pub inapplicable_sources: u32,
     pub entity_omissions_verified: u32,
     pub pending_connectors: u32,
+    #[serde(default)]
+    pub unavailable_sources: u32,
+    #[serde(default)]
+    pub data_status_label: String,
+    #[serde(default)]
+    pub source_statuses: std::collections::BTreeMap<String, String>,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
 }
 
@@ -82,8 +223,22 @@ pub struct StateOverviewOut {
     pub facilities_count: i64,
     pub avg_ideb_iniciais: Option<f64>,
     pub avg_renda_per_capita_brl: Option<f64>,
+    #[serde(default)]
+    pub ideb_iniciais_summary: Option<StateMetricSummaryOut>,
+    #[serde(default)]
+    pub renda_per_capita_summary: Option<StateMetricSummaryOut>,
     pub ingested_sources: i64,
     pub entity_omissions_verified: i64,
+    #[serde(default)]
+    pub measured_zero_sources: i64,
+    #[serde(default)]
+    pub inapplicable_sources: i64,
+    #[serde(default)]
+    pub pending_connectors: i64,
+    #[serde(default)]
+    pub unavailable_sources: i64,
+    #[serde(default)]
+    pub data_status_label: String,
 }
 
 /// Compara 1..N municípios lado a lado com ambos os índices transparentes, indicadores oficiais,
@@ -185,6 +340,10 @@ pub fn compare_municipalities(
         let qsa_alerts_count = evaluate_qsa_risk_alerts(conn, Some(&id))?.len() as i64;
 
         let ind = &bundle.index.indicators;
+        let data_status_label = state_data_status_label(
+            i64::from(bundle.index.ingested_sources),
+            i64::from(bundle.index.measured_zero_sources),
+        );
         out.push(MunicipalityComparisonItem {
             id,
             name,
@@ -212,6 +371,9 @@ pub fn compare_municipalities(
             inapplicable_sources: bundle.index.inapplicable_sources,
             entity_omissions_verified: bundle.index.entity_omissions_verified,
             pending_connectors: bundle.index.pending_connectors,
+            unavailable_sources: bundle.index.unavailable_sources,
+            data_status_label,
+            source_statuses: bundle.source_statuses,
             epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
             official_outcome_index: bundle.index,
         });
@@ -326,53 +488,49 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         }
     }
 
-    // 4. Médias estaduais de IDEB Anos Iniciais e Renda per capita (último ano por município)
-    let mut avg_ideb_by_state: HashMap<String, f64> = HashMap::new();
-    let mut avg_renda_by_state: HashMap<String, f64> = HashMap::new();
-    {
+    // 4. Médias, medianas, extremos min..max e média ponderada por população por UF (`DEC-015`)
+    let indicator_rows: Vec<(String, String, String, String, i64)> = {
         let mut s = conn.prepare(
-            "SELECT m.parent_id, latest.metric_key, AVG(latest.metric_value_x10000)
+            "SELECT m.parent_id, m.id, m.name, ranked.metric_key, ranked.metric_value_x10000
              FROM (
-                 SELECT territory_id, metric_key, metric_value_x10000, MAX(reference_year)
+                 SELECT territory_id, metric_key, metric_value_x10000,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY territory_id, metric_key
+                            ORDER BY reference_year DESC, updated_at DESC, id DESC
+                        ) AS rn
                  FROM territory_indicators
-                 WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl')
-                 GROUP BY territory_id, metric_key
-             ) latest
-             JOIN territories m ON m.id = latest.territory_id AND m.level = 'municipality'
-             WHERE m.parent_id IS NOT NULL
-             GROUP BY m.parent_id, latest.metric_key",
+                 WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
+             ) ranked
+             JOIN territories m ON m.id = ranked.territory_id AND m.level = 'municipality'
+             WHERE ranked.rn = 1 AND m.parent_id IS NOT NULL",
         )?;
-        for row in s
+        let rows: Vec<_> = s
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)? / 10_000.0,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
-            .flatten()
-        {
-            match row.1.as_str() {
-                "ideb_anos_iniciais" => {
-                    avg_ideb_by_state.insert(row.0, round_2dp(row.2));
-                }
-                "renda_domiciliar_per_capita_brl" => {
-                    avg_renda_by_state.insert(row.0, round_2dp(row.2));
-                }
-                _ => {}
-            }
-        }
-    }
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let (ideb_summaries, renda_summaries) = build_state_metric_summaries(&indicator_rows);
 
-    // 5. Proveniência oficial agregada por UF (estado + municípios da UF)
+    // 5. Proveniência oficial agregada por UF (estado + municípios da UF) sem confundir pendente com 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
+    let mut zero_by_state: HashMap<String, i64> = HashMap::new();
+    let mut inapp_by_state: HashMap<String, i64> = HashMap::new();
     let mut omissions_by_state: HashMap<String, i64> = HashMap::new();
+    let mut pending_by_state: HashMap<String, i64> = HashMap::new();
+    let mut unavail_by_state: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
             "SELECT t.id, t.level, t.parent_id, p.status, COUNT(*)
              FROM territory_data_provenance p
              JOIN territories t ON t.id = p.territory_id
-             WHERE p.status IN ('ingested', 'entity_omission_verified')
              GROUP BY t.id, t.level, t.parent_id, p.status",
         )?;
         for row in s
@@ -395,9 +553,13 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             if let Some(sid) = state_id {
                 match row.3.as_str() {
                     "ingested" => *ingested_by_state.entry(sid).or_insert(0) += row.4,
+                    "measured_zero" => *zero_by_state.entry(sid).or_insert(0) += row.4,
+                    "inapplicable" => *inapp_by_state.entry(sid).or_insert(0) += row.4,
                     "entity_omission_verified" => {
                         *omissions_by_state.entry(sid).or_insert(0) += row.4;
                     }
+                    "connector_pending" => *pending_by_state.entry(sid).or_insert(0) += row.4,
+                    "source_unavailable" => *unavail_by_state.entry(sid).or_insert(0) += row.4,
                     _ => {}
                 }
             }
@@ -408,10 +570,22 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     for st in states {
         let uf = parse_uf_from_meta(st.meta_raw.as_deref(), Some(&st.id));
         let facilities_count = fac_by_state.get(&st.id).copied().unwrap_or(0);
-        let avg_ideb_iniciais = avg_ideb_by_state.get(&st.id).copied();
-        let avg_renda_per_capita_brl = avg_renda_by_state.get(&st.id).copied();
+        let ideb_iniciais_summary = ideb_summaries.get(&st.id).cloned();
+        let renda_per_capita_summary = renda_summaries.get(&st.id).cloned();
+        let avg_ideb_iniciais = ideb_iniciais_summary
+            .as_ref()
+            .and_then(|s| s.unweighted_mean);
+        let avg_renda_per_capita_brl = renda_per_capita_summary
+            .as_ref()
+            .and_then(|s| s.unweighted_mean);
         let ingested_sources = ingested_by_state.get(&st.id).copied().unwrap_or(0);
+        let measured_zero_sources = zero_by_state.get(&st.id).copied().unwrap_or(0);
+        let inapplicable_sources = inapp_by_state.get(&st.id).copied().unwrap_or(0);
         let entity_omissions_verified = omissions_by_state.get(&st.id).copied().unwrap_or(0);
+        let pending_connectors = pending_by_state.get(&st.id).copied().unwrap_or(0);
+        let unavailable_sources = unavail_by_state.get(&st.id).copied().unwrap_or(0);
+        let data_status_label =
+            state_data_status_label(ingested_sources, measured_zero_sources);
 
         out.push(StateOverviewOut {
             state_id: st.id,
@@ -422,8 +596,15 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             facilities_count,
             avg_ideb_iniciais,
             avg_renda_per_capita_brl,
+            ideb_iniciais_summary,
+            renda_per_capita_summary,
             ingested_sources,
             entity_omissions_verified,
+            measured_zero_sources,
+            inapplicable_sources,
+            pending_connectors,
+            unavailable_sources,
+            data_status_label,
         });
     }
 

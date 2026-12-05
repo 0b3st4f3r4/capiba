@@ -85,6 +85,7 @@ pub async fn run_oltp_conformance_suite(
             None,
             10,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("list_reputation_rankings falhou: {e}"))?;
@@ -298,6 +299,21 @@ pub async fn run_oltp_conformance_suite(
         .map_err(|e| format!("get_signal_routing_context falhou: {e}"))?;
     if routing_ctx.territory_id != fixture.codd_unknown_territory_id {
         return Err(String::from("territory_id divergente em get_signal_routing_context"));
+    }
+
+    let (page, total_count) = store
+        .list_signals_page(
+            Some(&fixture.codd_unknown_territory_id),
+            None,
+            None,
+            None,
+            20,
+            0,
+        )
+        .await
+        .map_err(|e| format!("list_signals_page falhou: {e}"))?;
+    if total_count < 1 || !page.iter().any(|s| s.id == receipt.signal_id) {
+        return Err(String::from("list_signals_page inconsistente"));
     }
 
     let list = store

@@ -138,6 +138,12 @@ pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
             HeaderName::from_static("x-capiba-operator-pubkey"),
             HeaderName::from_static("x-capiba-operator-sig"),
         ])
+        .expose_headers([
+            HeaderName::from_static("x-capiba-total-count"),
+            HeaderName::from_static("x-capiba-limit"),
+            HeaderName::from_static("x-capiba-offset"),
+            HeaderName::from_static("x-capiba-next-cursor"),
+        ])
 }
 
 type RateBuckets = HashMap<(String, &'static str), VecDeque<Instant>>;

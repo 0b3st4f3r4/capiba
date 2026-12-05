@@ -25,6 +25,10 @@ pub const STRONG_OUTCOMES_THRESHOLD_PPM: i64 = 750_000;
 pub const MODERATE_OUTCOMES_THRESHOLD_PPM: i64 = 500_000;
 /// Limite crítico superior para mortalidade infantil (40,00 óbitos por 1.000 NV -> 0 ppm).
 pub const INFANT_MORTALITY_CRITICAL_X100: i64 = 4_000;
+/// Meta normativa PNE (Meta 7) para IDEB Anos Iniciais (`6.0` em décimos = `60`).
+pub const PNE_IDEB_ANOS_INICIAIS_TARGET_X10: i64 = 60;
+/// Meta normativa PNE (Meta 7) para IDEB Anos Finais (`5.5` em décimos = `55`).
+pub const PNE_IDEB_ANOS_FINAIS_TARGET_X10: i64 = 55;
 /// Meta normativa para cobertura de equipamentos públicos SUS/CNES (25,00 por 100 mil hab. -> SCALE).
 pub const CNES_TARGET_PER_100K_X100: i64 = 2_500;
 /// Meta normativa para cobertura de escolas/creches públicas (20,00 por 10 mil jovens 0–17 -> SCALE).
@@ -461,6 +465,10 @@ pub struct OfficialOutcomeInput {
     pub ideb_anos_iniciais_x10: Option<i64>,
     /// IDEB anos finais (0.0..=10.0) em décimos (ex.: 4.9 -> 49).
     pub ideb_anos_finais_x10: Option<i64>,
+    /// Meta normativa INEP/PNE para IDEB anos iniciais em décimos (ex.: 60 = 6.0; None usa 10.0).
+    pub ideb_anos_iniciais_target_x10: Option<i64>,
+    /// Meta normativa INEP/PNE para IDEB anos finais em décimos (ex.: 55 = 5.5; None usa 10.0).
+    pub ideb_anos_finais_target_x10: Option<i64>,
     /// Taxa de mortalidade infantil (óbitos/1.000 NV) em centésimos (ex.: 10.93 -> 1093).
     pub infant_mortality_x100: Option<i64>,
     /// Saneamento adequado (%) em décimos (ex.: 79.4% -> 794).
@@ -556,11 +564,17 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
 
     let ideb_ai_norm = input.ideb_anos_iniciais_x10.map(|v| {
         count = count.saturating_add(1);
-        v.clamp(0, 100).saturating_mul(SCALE / 100)
+        match input.ideb_anos_iniciais_target_x10.filter(|&t| t > 0) {
+            Some(target) => (v.clamp(0, target).saturating_mul(SCALE)) / target,
+            None => v.clamp(0, 100).saturating_mul(SCALE / 100),
+        }
     });
     let ideb_af_norm = input.ideb_anos_finais_x10.map(|v| {
         count = count.saturating_add(1);
-        v.clamp(0, 100).saturating_mul(SCALE / 100)
+        match input.ideb_anos_finais_target_x10.filter(|&t| t > 0) {
+            Some(target) => (v.clamp(0, target).saturating_mul(SCALE)) / target,
+            None => v.clamp(0, 100).saturating_mul(SCALE / 100),
+        }
     });
     let mort_norm = input.infant_mortality_x100.map(|v| {
         count = count.saturating_add(1);
@@ -1277,5 +1291,23 @@ mod tests {
         assert!(diag.binding_axis_inconclusive);
         assert_eq!(diag.tied_or_overlapping_axes, alloc::vec!["epistemic", "vital"]);
         assert_eq!(diag.independently_breached_axes, alloc::vec!["epistemic", "vital"]);
+    }
+
+    #[test]
+    fn ideb_target_anchor_scales_against_pne_or_municipal_target() {
+        let pne_scaled = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(58),
+            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10),
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(pne_scaled.s_epi_ppm, Some(966_666));
+        assert_eq!(pne_scaled.verdict_code, "strong_outcomes");
+
+        let exceeded_target = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(65),
+            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10),
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(exceeded_target.s_epi_ppm, Some(SCALE));
     }
 }

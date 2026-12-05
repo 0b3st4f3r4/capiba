@@ -82,10 +82,16 @@ fn parse_pg_raw_contract_row(r: &Row) -> PgRawContractRow {
 async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
     client: &C,
     territory_id: &str,
-) -> StoreResult<(i64, &'static str)> {
-    let loa_authorized_cents: Option<i64> = client
+) -> StoreResult<(i64, &'static str, Option<String>)> {
+    let loa_row = client
         .query_opt(
-            "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT
+            "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT,
+                    CASE
+                        WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                         AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                        THEN 'loa_authorized'
+                        ELSE 'dca_committed'
+                    END
              FROM budget_execution_loa
              WHERE territory_id = $1
              GROUP BY fiscal_year
@@ -95,8 +101,11 @@ async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
             &[&territory_id],
         )
         .await
-        .map_err(|e| pg_err("silence_threshold_loa", e))?
-        .map(|r| r.get(0));
+        .map_err(|e| pg_err("silence_threshold_loa", e))?;
+    let (loa_authorized_cents, budget_basis) = match loa_row {
+        Some(r) => (Some(r.get::<_, i64>(0)), Some(r.get::<_, String>(1))),
+        None => (None, None),
+    };
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
         client
@@ -117,16 +126,14 @@ async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
     let population = pop_x10000
         .filter(|&v| v >= 10_000)
         .map(|v| v / 10_000);
-    Ok(effective_high_value_silence_cents(
-        loa_authorized_cents,
-        population,
-    ))
+    let (threshold, basis) = effective_high_value_silence_cents(loa_authorized_cents, population);
+    Ok((threshold, basis, budget_basis))
 }
 
 async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     client: &C,
     raw: PgRawContractRow,
-    threshold_override: Option<(i64, &'static str)>,
+    threshold_override: Option<(i64, &'static str, Option<String>)>,
 ) -> StoreResult<ContractAuditOut> {
     let fac_rows = client
         .query(
@@ -185,8 +192,8 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     let audits_total: i64 = audit_stats.get(0);
     let audits_irreg: i64 = audit_stats.get(1);
 
-    let (silence_threshold_cents, threshold_basis) = match threshold_override {
-        Some(pair) => pair,
+    let (silence_threshold_cents, threshold_basis, budget_basis) = match threshold_override {
+        Some(triple) => triple,
         None => pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?,
     };
 
@@ -242,6 +249,7 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         source_url: raw.source_url,
         applied_silence_threshold_cents: Some(silence_threshold_cents),
         threshold_basis: Some(String::from(threshold_basis)),
+        budget_basis,
     })
 }
 
@@ -297,18 +305,18 @@ pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>
         .await
         .map_err(|e| pg_err("list_contracts", e))?;
 
-    let mut threshold_cache: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
+    let mut threshold_cache: BTreeMap<String, (i64, &'static str, Option<String>)> = BTreeMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let raw = parse_pg_raw_contract_row(&r);
-        let pair = if let Some(&cached) = threshold_cache.get(&raw.territory_id) {
-            cached
+        let triple = if let Some(cached) = threshold_cache.get(&raw.territory_id) {
+            cached.clone()
         } else {
             let resolved = pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?;
-            threshold_cache.insert(raw.territory_id.clone(), resolved);
+            threshold_cache.insert(raw.territory_id.clone(), resolved.clone());
             resolved
         };
-        let ev = pg_evaluate_raw_contract(client, raw, Some(pair)).await?;
+        let ev = pg_evaluate_raw_contract(client, raw, Some(triple)).await?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -368,7 +376,10 @@ pub(crate) async fn pg_get_loa_execution<C: GenericClient + Sync>(
                 b.policy_domain_code, pd.popular_label AS domain_label,
                 b.fiscal_year::BIGINT, b.loa_function_code,
                 b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
-                b.source_name, b.source_url
+                b.source_name, b.source_url,
+                COALESCE(b.budget_basis, 'dca_committed'),
+                b.reference_period,
+                COALESCE(b.is_provisional, 0)::BIGINT
          FROM budget_execution_loa b
          JOIN policy_domains pd ON pd.code = b.policy_domain_code
          JOIN territories t ON t.id = b.territory_id",
@@ -419,6 +430,9 @@ pub(crate) async fn pg_get_loa_execution<C: GenericClient + Sync>(
                 execution_pct: ppm_to_pct(exec_ppm),
                 source_name: r.get(12),
                 source_url: r.get(13),
+                budget_basis: r.get(14),
+                reference_period: r.get(15),
+                is_provisional: r.get::<_, i64>(16) != 0,
             }
         })
         .collect())
@@ -988,6 +1002,7 @@ impl CapitalStorePort for PostgresCivicStore {
                 let effective_threshold = if let Some(explicit) = min_value_cents {
                     c.applied_silence_threshold_cents = Some(explicit);
                     c.threshold_basis = Some(String::from("explicit_min_value_cents"));
+                    c.budget_basis = None;
                     if c.total_value_cents >= explicit {
                         c.observability_status =
                             String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());

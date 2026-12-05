@@ -25,8 +25,14 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
     let cue = compute_level1_cue_from_profile(&profile.reputation, oi);
 
     let (regime, regime_label) = match cue.regime {
-        RegimeTag::AlgedonicHalt => ("algedonic_halt", "Parada Algedônica (Risco Vital/Colapso)"),
-        RegimeTag::InwardAction => ("inward_action", "Ação Interna de Recuperação / Opacidade"),
+        RegimeTag::AlgedonicHalt => (
+            "algedonic_halt",
+            "Parada Algedônica (Violação de Piso Vital / Canal)",
+        ),
+        RegimeTag::InwardAction => (
+            "inward_action",
+            "Ação Interna de Recuperação (Governança / Opacidade)",
+        ),
         RegimeTag::ReversibleFractionalProbe => {
             ("reversible_fractional_probe", "Sondagem Reversível (Em Alerta)")
         }
@@ -90,6 +96,7 @@ pub async fn reputation_rankings_handler(
             q.territory_id.as_deref(),
             limit,
             None,
+            q.mandate_status.as_deref(),
         )
         .await?;
     Ok(Json(items))
@@ -209,6 +216,11 @@ mod tests {
                 }),
                 verdict_label: String::from("Moderado"),
                 binding_axis: Some(String::from(b)),
+                binding_axis_inconclusive: false,
+                tied_or_overlapping_axes: Vec::new(),
+                independently_breached_axes: Vec::new(),
+                truncated_sources: Vec::new(),
+                fiscal_solvency: None,
                 s_vital_ppm: Some(800_000),
                 s_epi_ppm: Some(600_000),
                 s_gov_ppm: Some(850_000),
@@ -240,5 +252,11 @@ mod tests {
         let dv = build_level1_disclosure(&vital_prof);
         assert_eq!(dv["binding_axis"], "vital");
         assert_eq!(dv["regime"], "algedonic_halt");
+
+        // DEC-040(a): colapso retrospectivo sem violação vital -> InwardAction (não AlgedonicHalt)
+        let collapse_prof = sample_profile("collapse", Some("governance"), false);
+        let dc = build_level1_disclosure(&collapse_prof);
+        assert_eq!(dc["binding_axis"], "governance");
+        assert_eq!(dc["regime"], "inward_action");
     }
 }

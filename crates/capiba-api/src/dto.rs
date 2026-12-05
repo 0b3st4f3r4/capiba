@@ -322,6 +322,9 @@ pub struct ListSignalsQuery {
     pub policy_domain_code: Option<String>,
     pub trust_tier: Option<String>,
     pub min_stage: Option<i64>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +433,7 @@ pub struct RankingQuery {
     pub territory_id: Option<String>,
     #[serde(default = "default_ranking_limit")]
     pub limit: usize,
+    pub mandate_status: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -212,18 +212,53 @@ pub async fn create_signal_handler(
 pub async fn list_signals_handler(
     State(state): State<AppState>,
     Query(q): Query<ListSignalsQuery>,
-) -> ApiResult<Json<Vec<SignalSummaryOut>>> {
-    let items = state
+) -> ApiResult<(HeaderMap, Json<Vec<SignalSummaryOut>>)> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let offset = if let Some(ref raw_cursor) = q.cursor {
+        let trimmed = raw_cursor.trim();
+        if trimmed.is_empty() {
+            q.offset.unwrap_or(0)
+        } else {
+            trimmed.parse::<usize>().map_err(|_| {
+                StoreError::BadRequest(String::from(
+                    "cursor inválido: informe um deslocamento inteiro >= 0.",
+                ))
+            })?
+        }
+    } else {
+        q.offset.unwrap_or(0)
+    };
+    let (items, total_count) = state
         .oltp
-        .list_signals(
+        .list_signals_page(
             q.territory_id.as_deref(),
             q.policy_domain_code.as_deref(),
             q.trust_tier.as_deref(),
             q.min_stage,
-            100,
+            limit,
+            offset,
         )
         .await?;
-    Ok(Json(items))
+
+    let mut headers = HeaderMap::new();
+    let total_usize = usize::try_from(total_count.max(0)).unwrap_or(usize::MAX);
+    if let Ok(v) = axum::http::HeaderValue::from_str(&total_count.to_string()) {
+        headers.insert("x-capiba-total-count", v);
+    }
+    if let Ok(v) = axum::http::HeaderValue::from_str(&limit.to_string()) {
+        headers.insert("x-capiba-limit", v);
+    }
+    if let Ok(v) = axum::http::HeaderValue::from_str(&offset.to_string()) {
+        headers.insert("x-capiba-offset", v);
+    }
+    let next_off = offset.saturating_add(items.len());
+    if next_off < total_usize
+        && let Ok(v) = axum::http::HeaderValue::from_str(&next_off.to_string())
+    {
+        headers.insert("x-capiba-next-cursor", v);
+    }
+
+    Ok((headers, Json(items)))
 }
 
 pub async fn similar_signals_handler(

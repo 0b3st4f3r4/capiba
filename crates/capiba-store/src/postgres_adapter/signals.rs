@@ -515,14 +515,17 @@ async fn pg_is_burst_anomaly<C: GenericClient + Sync>(
         || same_reporter_cnt >= cfg.burst_max_unverified_signals)
 }
 
-pub(crate) async fn pg_list_signals<C: GenericClient + Sync>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
     client: &C,
     territory_id: Option<&str>,
     policy_domain_code: Option<&str>,
     trust_tier: Option<&str>,
     min_stage: Option<i64>,
+    exclude_flagged_anomalies: bool,
     limit: usize,
-) -> StoreResult<Vec<SignalSummaryOut>> {
+    offset: usize,
+) -> StoreResult<(Vec<SignalSummaryOut>, i64)> {
     let mut clauses: Vec<String> = Vec::new();
     let mut owned_str: Vec<String> = Vec::new();
     enum BindSlot {
@@ -555,36 +558,93 @@ pub(crate) async fn pg_list_signals<C: GenericClient + Sync>(
         slots.push(BindSlot::Str(owned_str.len() - 1));
         clauses.push(format!("s.trust_tier = ${idx}"));
     }
+    if exclude_flagged_anomalies {
+        clauses.push("s.trust_tier <> 'flagged_anomaly'".to_owned());
+    }
     if let Some(ms) = min_stage {
         let idx = slots.len() + 1;
         slots.push(BindSlot::I32(i32::try_from(ms).unwrap_or(i32::MAX)));
         clauses.push(format!("s.current_escalation_stage >= ${idx}"));
     }
 
-    let mut sql = String::from(PG_SIGNAL_SUMMARY_SELECT);
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let count_sql = format!("SELECT COUNT(*)::BIGINT FROM algedonic_signals s{where_sql}");
+    let filter_params: Vec<&(dyn ToSql + Sync)> = slots
+        .iter()
+        .map(|slot| match slot {
+            BindSlot::Str(i) => &owned_str[*i] as &(dyn ToSql + Sync),
+            BindSlot::I32(v) => v as &(dyn ToSql + Sync),
+        })
+        .collect();
+    let total_count: i64 = client
+        .query_one(&count_sql, &filter_params)
+        .await
+        .map_err(|e| pg_err("list_signals_count", e))?
+        .get(0);
+
     let plim = slots.len() + 1;
-    sql.push_str(&format!(
-        " ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC LIMIT ${plim}"
-    ));
+    let poff = slots.len() + 2;
+    let sql = format!(
+        "{PG_SIGNAL_SUMMARY_SELECT}{where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ${plim} OFFSET ${poff}"
+    );
     let lim_i64 = limit as i64;
-    let mut params: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(slots.len() + 1);
-    for slot in &slots {
-        match slot {
-            BindSlot::Str(i) => params.push(&owned_str[*i]),
-            BindSlot::I32(v) => params.push(v),
-        }
-    }
-    params.push(&lim_i64);
+    let off_i64 = offset as i64;
+    let mut page_params = filter_params;
+    page_params.push(&lim_i64);
+    page_params.push(&off_i64);
 
     let rows = client
-        .query(&sql, &params)
+        .query(&sql, &page_params)
         .await
         .map_err(|e| pg_err("list_signals", e))?;
-    Ok(rows.iter().map(row_to_pg_signal_summary).collect())
+    Ok((rows.iter().map(row_to_pg_signal_summary).collect(), total_count))
+}
+
+pub(crate) async fn pg_list_signals_page<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    trust_tier: Option<&str>,
+    min_stage: Option<i64>,
+    limit: usize,
+    offset: usize,
+) -> StoreResult<(Vec<SignalSummaryOut>, i64)> {
+    pg_list_signals_page_filtered(
+        client,
+        territory_id,
+        policy_domain_code,
+        trust_tier,
+        min_stage,
+        false,
+        limit,
+        offset,
+    )
+    .await
+}
+
+pub(crate) async fn pg_list_signals<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    trust_tier: Option<&str>,
+    min_stage: Option<i64>,
+    limit: usize,
+) -> StoreResult<Vec<SignalSummaryOut>> {
+    let (rows, _) = pg_list_signals_page(
+        client,
+        territory_id,
+        policy_domain_code,
+        trust_tier,
+        min_stage,
+        limit,
+        0,
+    )
+    .await?;
+    Ok(rows)
 }
 
 pub(crate) async fn pg_get_signal_detail<C: GenericClient + Sync>(
@@ -1256,6 +1316,31 @@ impl SignalStorePort for PostgresCivicStore {
                 trust_tier,
                 min_stage,
                 limit,
+            )
+            .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_signals_page<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        trust_tier: Option<&'a str>,
+        min_stage: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<SignalSummaryOut>, i64)>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            pg_list_signals_page(
+                &client,
+                territory_id,
+                policy_domain_code,
+                trust_tier,
+                min_stage,
+                limit,
+                offset,
             )
             .await
         })

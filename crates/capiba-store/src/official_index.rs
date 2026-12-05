@@ -1,20 +1,106 @@
-//! Índice de Resultado & Transparência Oficial (indicadores IBGE/INEP/SIM, LOA e proveniência).
+//! Índice de Resultado & Transparência Oficial (indicadores IBGE/INEP/SIM, LOA, CAPAG e proveniência).
 
 use std::collections::BTreeMap;
 
 use capiba_core::reputation::{
-    MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput, OfficialOutcomeScore, SCALE,
-    compute_official_outcome_index,
+    AxisBand, LoaFunctionExecution, MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput,
+    OfficialOutcomeScore, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
+    SCALE, compute_loa_material_floor, compute_official_outcome_index, evaluate_triad_bands,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
 use crate::routing_repo::get_territory_ancestry;
 
+/// Chaves de indicadores oficiais lidas para compor o 2º Índice Transparente e o co-indicador fiscal.
+pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
+    "ideb_anos_iniciais",
+    "ideb_anos_finais",
+    "meta_ideb_anos_iniciais",
+    "meta_ideb_anos_finais",
+    "taxa_mortalidade_infantil",
+    "saneamento_adequado_pct",
+    "taxa_alfabetizacao_pct",
+    "renda_domiciliar_per_capita_brl",
+    "pib_per_capita_brl",
+    "populacao_total",
+    "populacao_0_17",
+    "nascidos_vivos",
+    "sinasc_nascidos_vivos",
+    "inep_matriculas_basica",
+    "qt_mat_bas",
+    "cnes_leitos_sus",
+    "leitos_sus",
+    "esf_equipes",
+    "equipes_esf",
+    "capag_nota_score",
+    "capag_rcl_brl",
+    "capag_ind1_endividamento",
+    "capag_ind2_poupanca",
+    "capag_ind3_liquidez",
+    "transferencias_correntes_brl",
+];
+
 pub(crate) fn cents_to_brl(cents: i64) -> f64 {
     ((cents as f64) / 100.0 * 100.0).round() / 100.0
+}
+
+fn round_2dp(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Verifica se o código de função orçamentária da Portaria MOG 42/1999 corresponde a área vital (`DEC-014`).
+pub(crate) fn is_vital_loa_function(code: &str) -> bool {
+    let prefix = code
+        .trim()
+        .split(['-', ' ', '_'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let norm = if prefix.len() == 1 && prefix.chars().all(|c| c.is_ascii_digit()) {
+        format!("0{prefix}")
+    } else {
+        prefix.to_owned()
+    };
+    matches!(norm.as_str(), "06" | "08" | "10" | "12" | "16" | "17")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoaFunctionOut {
+    pub code: String,
+    pub authorized_brl: f64,
+    pub paid_brl: f64,
+    pub execution_ppm: i64,
+    pub execution_pct: f64,
+    pub budget_share_ppm: i64,
+    pub budget_share_pct: f64,
+    pub is_vital: bool,
+    pub is_material: bool,
+    pub budget_basis: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndicatorVintageOut {
+    pub reference_year: i64,
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub reference_period: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FiscalSolvencyOut {
+    pub capag_grade: Option<String>,
+    pub capag_scale_kind: String,
+    pub capag_rcl_brl: Option<f64>,
+    pub capag_ind1_endividamento: Option<f64>,
+    pub capag_ind2_poupanca: Option<f64>,
+    pub capag_ind3_liquidez: Option<f64>,
+    pub amendments_latest_fy: Option<i64>,
+    pub amendments_allocated_brl: Option<f64>,
+    pub transfers_plus_amendments_to_rcl_pct: Option<f64>,
+    pub soft_budget_dependency_alert: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -33,6 +119,46 @@ pub struct OfficialOutcomeIndicatorsOut {
     pub official_provenance_coverage_pct: Option<f64>,
     pub pncp_transparency_pct: Option<f64>,
     pub cultural_sports_per_100k: Option<f64>,
+    #[serde(default)]
+    pub loa_budget_basis: Option<String>,
+    #[serde(default)]
+    pub loa_fiscal_year: Option<i64>,
+    #[serde(default)]
+    pub worst_loa_function: Option<LoaFunctionOut>,
+    #[serde(default)]
+    pub loa_material_vital_floor_ppm: Option<i64>,
+    #[serde(default)]
+    pub loa_material_vital_alert: bool,
+    #[serde(default)]
+    pub ideb_anos_iniciais_target: Option<f64>,
+    #[serde(default)]
+    pub ideb_anos_finais_target: Option<f64>,
+    #[serde(default)]
+    pub ideb_anchor_basis: Option<String>,
+    #[serde(default)]
+    pub population_total: Option<i64>,
+    #[serde(default)]
+    pub population_0_17: Option<i64>,
+    #[serde(default)]
+    pub live_births_n: Option<i64>,
+    #[serde(default)]
+    pub cnes_facilities_n: i64,
+    #[serde(default)]
+    pub school_facilities_n: i64,
+    #[serde(default)]
+    pub cultural_sports_facilities_n: i64,
+    #[serde(default)]
+    pub signals_n: i64,
+    #[serde(default)]
+    pub enrolled_students_basic_n: Option<i64>,
+    #[serde(default)]
+    pub sus_beds_n: Option<i64>,
+    #[serde(default)]
+    pub esf_teams_n: Option<i64>,
+    #[serde(default)]
+    pub low_stability_flags: Vec<String>,
+    #[serde(default)]
+    pub indicator_vintages: BTreeMap<String, IndicatorVintageOut>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +169,10 @@ pub struct EpistemicBlindSpotOut {
     pub detail: String,
     pub signals_count: i64,
     pub official_vulnerability_markers: u64,
+    #[serde(default)]
+    pub structural_vulnerability_lower_bound: i64,
+    #[serde(default)]
+    pub estimator_kind: String,
     pub chao2_total_lower_bound: i64,
     pub unobserved_lower_bound: i64,
     pub meng_abs_bias_ppm: Option<i64>,
@@ -69,6 +199,16 @@ pub struct OfficialOutcomeIndexOut {
     pub verdict_code: String,
     pub verdict_label: String,
     pub binding_axis: Option<String>,
+    #[serde(default)]
+    pub binding_axis_inconclusive: bool,
+    #[serde(default)]
+    pub tied_or_overlapping_axes: Vec<String>,
+    #[serde(default)]
+    pub independently_breached_axes: Vec<String>,
+    #[serde(default)]
+    pub truncated_sources: Vec<String>,
+    #[serde(default)]
+    pub fiscal_solvency: Option<FiscalSolvencyOut>,
     pub s_vital_ppm: Option<i64>,
     pub s_epi_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
@@ -85,6 +225,7 @@ pub(crate) struct OfficialOutcomeBundle {
     pub(crate) index: OfficialOutcomeIndexOut,
     pub(crate) loa_authorized_brl: Option<f64>,
     pub(crate) loa_paid_brl: Option<f64>,
+    pub(crate) source_statuses: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -95,6 +236,49 @@ pub(crate) struct ProvenanceCounts {
     pub(crate) entity_omissions_verified: u32,
     pub(crate) pending_connectors: u32,
     pub(crate) unavailable_sources: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RawIndicatorValue {
+    pub(crate) value_x10000: i64,
+    pub(crate) reference_year: i64,
+    pub(crate) is_provisional: bool,
+    pub(crate) reference_period: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceProvenanceInfo {
+    pub(crate) status: String,
+    pub(crate) is_truncated: bool,
+    pub(crate) is_provisional: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LatestLoaSummary {
+    pub(crate) fiscal_year: Option<i64>,
+    pub(crate) authorized_brl: Option<f64>,
+    pub(crate) paid_brl: Option<f64>,
+    pub(crate) total_execution_ppm: Option<i64>,
+    pub(crate) budget_basis: Option<String>,
+    pub(crate) is_provisional: bool,
+    pub(crate) functions: Vec<(String, i64, i64, String)>,
+}
+
+pub(crate) struct OfficialBundleInputs {
+    pub(crate) raw_indicators: BTreeMap<String, RawIndicatorValue>,
+    pub(crate) loa: LatestLoaSummary,
+    pub(crate) amendments_latest_fy: Option<i64>,
+    pub(crate) amendments_allocated_cents: Option<i64>,
+    pub(crate) prov: ProvenanceCounts,
+    pub(crate) prov_by_source: BTreeMap<String, SourceProvenanceInfo>,
+    pub(crate) cnes_count: i64,
+    pub(crate) school_count: i64,
+    pub(crate) cultural_count: i64,
+    pub(crate) blind_spot_signals_count: i64,
+    pub(crate) blind_spot_facilities_count: i64,
+    pub(crate) blind_spot_pop_total_x10000: Option<i64>,
+    pub(crate) blind_spot_axis_b_ingested: i64,
+    pub(crate) blind_spot_axis_b_truncated: i64,
 }
 
 /// Descobre a cadeia de herança de indicadores limitada ao nível municipal e o território de
@@ -132,28 +316,35 @@ fn resolve_territory_indicator_chain(
 fn load_territory_official_indicators(
     conn: &Connection,
     indicator_chain: &[String],
-) -> StoreResult<BTreeMap<String, i64>> {
-    let mut raw_indicators: BTreeMap<String, i64> = BTreeMap::new();
-    let mut ind_stmt = conn.prepare(
-        "SELECT metric_key, metric_value_x10000
+) -> StoreResult<BTreeMap<String, RawIndicatorValue>> {
+    let mut raw_indicators: BTreeMap<String, RawIndicatorValue> = BTreeMap::new();
+    let ph = vec!["?"; OFFICIAL_INDICATOR_KEYS.len()].join(",");
+    let sql = format!(
+        "SELECT metric_key, metric_value_x10000, reference_year,
+                COALESCE(is_provisional, 0), reference_period
          FROM territory_indicators
-         WHERE territory_id = ?1
-           AND metric_key IN (
-               'ideb_anos_iniciais',
-               'ideb_anos_finais',
-               'taxa_mortalidade_infantil',
-               'saneamento_adequado_pct',
-               'taxa_alfabetizacao_pct',
-               'renda_domiciliar_per_capita_brl',
-               'pib_per_capita_brl',
-               'populacao_total',
-               'populacao_0_17'
-           )
-         ORDER BY reference_year DESC, updated_at DESC, id DESC",
-    )?;
+         WHERE territory_id = ?
+           AND metric_key IN ({ph})
+         ORDER BY reference_year DESC, updated_at DESC, id DESC"
+    );
+    let mut ind_stmt = conn.prepare(&sql)?;
     for tid in indicator_chain {
-        let rows = ind_stmt.query_map([tid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        let mut bind: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(1 + OFFICIAL_INDICATOR_KEYS.len());
+        bind.push(rusqlite::types::Value::Text(tid.clone()));
+        for &k in OFFICIAL_INDICATOR_KEYS {
+            bind.push(rusqlite::types::Value::Text(String::from(k)));
+        }
+        let rows = ind_stmt.query_map(params_from_iter(bind.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                RawIndicatorValue {
+                    value_x10000: r.get(1)?,
+                    reference_year: r.get(2)?,
+                    is_provisional: r.get::<_, i64>(3)? != 0,
+                    reference_period: r.get(4)?,
+                },
+            ))
         })?;
         for row in rows {
             let (k, v) = row?;
@@ -163,10 +354,7 @@ fn load_territory_official_indicators(
     Ok(raw_indicators)
 }
 
-fn load_latest_loa_execution(
-    conn: &Connection,
-    territory_id: &str,
-) -> StoreResult<(Option<f64>, Option<f64>, Option<i64>)> {
+fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResult<LatestLoaSummary> {
     let latest_fy: Option<i64> = conn
         .query_row(
             "SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1",
@@ -176,27 +364,73 @@ fn load_latest_loa_execution(
         .optional()?
         .flatten();
 
-    if let Some(fy) = latest_fy {
-        let (auth_c, paid_c): (i64, i64) = conn.query_row(
-            "SELECT COALESCE(SUM(authorized_cents), 0), COALESCE(SUM(paid_cents), 0)
-             FROM budget_execution_loa
-             WHERE territory_id = ?1 AND fiscal_year = ?2",
-            params![territory_id, fy],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let exec_ppm = if auth_c > 0 {
-            Some(paid_c.saturating_mul(SCALE) / auth_c)
-        } else {
-            None
-        };
-        Ok((
-            Some(cents_to_brl(auth_c)),
-            Some(cents_to_brl(paid_c)),
-            exec_ppm,
-        ))
-    } else {
-        Ok((None, None, None))
+    let Some(fy) = latest_fy else {
+        return Ok(LatestLoaSummary::default());
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT loa_function_code,
+                COALESCE(SUM(authorized_cents), 0),
+                COALESCE(SUM(paid_cents), 0),
+                CASE
+                    WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                     AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                    THEN 'loa_authorized'
+                    ELSE 'dca_committed'
+                END,
+                MAX(COALESCE(is_provisional, 0))
+         FROM budget_execution_loa
+         WHERE territory_id = ?1 AND fiscal_year = ?2
+         GROUP BY loa_function_code
+         ORDER BY COALESCE(SUM(authorized_cents), 0) DESC, loa_function_code ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![territory_id, fy], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut total_auth = 0_i64;
+    let mut total_paid = 0_i64;
+    let mut all_loa_authorized = !rows.is_empty();
+    let mut any_provisional = false;
+    let mut functions = Vec::with_capacity(rows.len());
+
+    for (code, auth_c, paid_c, basis, is_prov) in rows {
+        total_auth = total_auth.saturating_add(auth_c);
+        total_paid = total_paid.saturating_add(paid_c);
+        if basis != "loa_authorized" {
+            all_loa_authorized = false;
+        }
+        any_provisional |= is_prov;
+        functions.push((code, auth_c, paid_c, basis));
     }
+
+    let exec_ppm = if total_auth > 0 {
+        Some(total_paid.saturating_mul(SCALE) / total_auth)
+    } else {
+        None
+    };
+
+    Ok(LatestLoaSummary {
+        fiscal_year: Some(fy),
+        authorized_brl: Some(cents_to_brl(total_auth)),
+        paid_brl: Some(cents_to_brl(total_paid)),
+        total_execution_ppm: exec_ppm,
+        budget_basis: Some(String::from(if all_loa_authorized {
+            "loa_authorized"
+        } else {
+            "dca_committed"
+        })),
+        is_provisional: any_provisional,
+        functions,
+    })
 }
 
 fn load_territory_provenance_counts(
@@ -234,6 +468,7 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
     facilities_count: i64,
     pop_total_x10000: Option<i64>,
     axis_b_ingested: i64,
+    axis_b_truncated: i64,
     score: &OfficialOutcomeScore,
     prov: &ProvenanceCounts,
 ) -> Option<EpistemicBlindSpotOut> {
@@ -256,7 +491,8 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
     if prov.entity_omissions_verified > 0 {
         vuln_markers += u64::from(prov.entity_omissions_verified);
     }
-    if let Some(pop_x10000) = pop_total_x10000
+    if axis_b_truncated == 0
+        && let Some(pop_x10000) = pop_total_x10000
         && (facilities_count > 0 || axis_b_ingested > 0)
     {
         let pop = (pop_x10000 + 5_000) / 10_000;
@@ -276,10 +512,12 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
             reason_code: String::from("high_vulnerability_zero_signals_blind_spot"),
             label: String::from("Alerta de Ponto Cego Estrutural (Zero Sinais Cívicos)"),
             detail: format!(
-                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade oficial e 0 sinais cívicos: sem sinais observados não há estimativa empírica de viés de não-resposta (viés de Meng não estimável sem imputação sintética); o silêncio epistêmico não indica ausência de falhas."
+                "Território apresenta {vuln_markers} marcador(es) oficiais determinísticos de alta vulnerabilidade/opacidade e 0 sinais cívicos (contagem de marcadores oficiais — não é estimador Chao2; viés de Meng não estimável sem imputação sintética). O silêncio epistêmico não indica ausência de falhas."
             ),
             signals_count,
             official_vulnerability_markers: vuln_markers,
+            structural_vulnerability_lower_bound: vuln_i64,
+            estimator_kind: String::from("official_vulnerability_markers_not_chao2"),
             chao2_total_lower_bound: vuln_i64,
             unobserved_lower_bound: vuln_i64.max(1),
             meng_abs_bias_ppm: None,
@@ -287,14 +525,19 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
         });
     }
 
+    let bound = signals_count.max(vuln_markers as i64);
     Some(EpistemicBlindSpotOut {
         warning: false,
         reason_code: String::from("none"),
         label: String::from("Sem alerta de silêncio epistêmico"),
-        detail: String::from("Sem combinação crítica de alta vulnerabilidade oficial com zero sinais."),
+        detail: String::from(
+            "Sem combinação crítica de alta vulnerabilidade oficial com zero sinais (marcadores determinísticos oficiais).",
+        ),
         signals_count,
         official_vulnerability_markers: vuln_markers,
-        chao2_total_lower_bound: signals_count.max(vuln_markers as i64),
+        structural_vulnerability_lower_bound: bound,
+        estimator_kind: String::from("official_vulnerability_markers_not_chao2"),
+        chao2_total_lower_bound: bound,
         unobserved_lower_bound: 0,
         meng_abs_bias_ppm: None,
         debiased_level_ppm: score.final_score_ppm,
@@ -304,19 +547,26 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
 fn load_territory_provenance_by_source(
     conn: &Connection,
     territory_id: &str,
-) -> StoreResult<BTreeMap<String, String>> {
+) -> StoreResult<BTreeMap<String, SourceProvenanceInfo>> {
     let mut map = BTreeMap::new();
     let mut stmt = conn.prepare(
-        "SELECT source_code, status
+        "SELECT source_code, status, COALESCE(is_truncated, 0), COALESCE(is_provisional, 0)
          FROM territory_data_provenance
          WHERE territory_id = ?1",
     )?;
     let rows = stmt.query_map([territory_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            SourceProvenanceInfo {
+                status: r.get(1)?,
+                is_truncated: r.get::<_, i64>(2)? != 0,
+                is_provisional: r.get::<_, i64>(3)? != 0,
+            },
+        ))
     })?;
     for row in rows {
-        let (code, status) = row?;
-        map.insert(code, status);
+        let (code, info) = row?;
+        map.insert(code, info);
     }
     Ok(map)
 }
@@ -343,120 +593,376 @@ fn load_facility_counts_by_surface(
     .map_err(Into::into)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn assemble_official_outcome_bundle(
-    raw_indicators: &BTreeMap<String, i64>,
-    loa_authorized_brl: Option<f64>,
-    loa_paid_brl: Option<f64>,
-    loa_execution_ppm: Option<i64>,
-    prov: &ProvenanceCounts,
-    prov_by_source: &BTreeMap<String, String>,
-    cnes_count: i64,
-    school_count: i64,
-    cultural_count: i64,
-    blind_spot_signals_count: i64,
-    blind_spot_facilities_count: i64,
-    blind_spot_pop_total_x10000: Option<i64>,
-    blind_spot_axis_b_ingested: i64,
-) -> OfficialOutcomeBundle {
-    let ideb_ai_x10000 = raw_indicators.get("ideb_anos_iniciais").copied();
-    let ideb_af_x10000 = raw_indicators.get("ideb_anos_finais").copied();
-    let mort_inf_x10000 = raw_indicators.get("taxa_mortalidade_infantil").copied();
-    let san_pct_x10000 = raw_indicators.get("saneamento_adequado_pct").copied();
-    let lit_pct_x10000 = raw_indicators.get("taxa_alfabetizacao_pct").copied();
-    let renda_pc_x10000 = raw_indicators
-        .get("renda_domiciliar_per_capita_brl")
-        .copied();
-    let pib_pc_x10000 = raw_indicators.get("pib_per_capita_brl").copied();
-    let pop_total = raw_indicators
-        .get("populacao_total")
-        .copied()
-        .map(|v| (v + 5_000) / 10_000)
-        .filter(|&p| p >= 100);
-    let pop_youth = raw_indicators
-        .get("populacao_0_17")
-        .copied()
-        .map(|v| (v + 5_000) / 10_000)
-        .filter(|&p| p >= 100);
+fn build_fiscal_solvency(
+    raw_indicators: &BTreeMap<String, RawIndicatorValue>,
+    amendments_latest_fy: Option<i64>,
+    amendments_allocated_cents: Option<i64>,
+) -> Option<FiscalSolvencyOut> {
+    let x10000_to_f64 = |v: i64| (v as f64) / 10_000.0;
 
-    let is_source_audited = |src: &str| -> bool {
-        matches!(
-            prov_by_source.get(src).map(String::as_str),
-            Some("ingested" | "measured_zero")
-        )
+    // DEC-040(b): escala CAPAG estritamente ordinal — apenas graus discretos exatos (40000/30000/20000/10000),
+    // nunca arredondamento cardinal nem média numérica.
+    let capag_grade = raw_indicators.get("capag_nota_score").and_then(|r| {
+        match r.value_x10000 {
+            40_000 => Some(String::from("A")),
+            30_000 => Some(String::from("B")),
+            20_000 => Some(String::from("C")),
+            10_000 => Some(String::from("D")),
+            _ => None,
+        }
+    });
+    let capag_rcl_brl = raw_indicators
+        .get("capag_rcl_brl")
+        .map(|r| x10000_to_f64(r.value_x10000));
+    let capag_ind1 = raw_indicators
+        .get("capag_ind1_endividamento")
+        .map(|r| x10000_to_f64(r.value_x10000));
+    let capag_ind2 = raw_indicators
+        .get("capag_ind2_poupanca")
+        .map(|r| x10000_to_f64(r.value_x10000));
+    let capag_ind3 = raw_indicators
+        .get("capag_ind3_liquidez")
+        .map(|r| x10000_to_f64(r.value_x10000));
+    let transfers_brl = raw_indicators
+        .get("transferencias_correntes_brl")
+        .map(|r| x10000_to_f64(r.value_x10000));
+    let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
+
+    let has_any = capag_grade.is_some()
+        || capag_rcl_brl.is_some()
+        || capag_ind1.is_some()
+        || capag_ind2.is_some()
+        || capag_ind3.is_some()
+        || amendments_allocated_brl.is_some();
+    if !has_any {
+        return None;
+    }
+
+    let transfers_plus_amendments_to_rcl_pct = match capag_rcl_brl {
+        Some(rcl) if rcl > 0.0 && (amendments_allocated_brl.is_some() || transfers_brl.is_some()) => {
+            let num = amendments_allocated_brl.unwrap_or(0.0) + transfers_brl.unwrap_or(0.0);
+            Some(round_2dp((num / rcl) * 100.0))
+        }
+        _ => None,
+    };
+    let soft_budget_dependency_alert =
+        transfers_plus_amendments_to_rcl_pct.is_some_and(|pct| pct >= 30.0);
+
+    Some(FiscalSolvencyOut {
+        capag_grade,
+        capag_scale_kind: String::from("ordinal"),
+        capag_rcl_brl,
+        capag_ind1_endividamento: capag_ind1,
+        capag_ind2_poupanca: capag_ind2,
+        capag_ind3_liquidez: capag_ind3,
+        amendments_latest_fy,
+        amendments_allocated_brl,
+        transfers_plus_amendments_to_rcl_pct,
+        soft_budget_dependency_alert,
+    })
+}
+
+pub(crate) fn assemble_official_outcome_bundle(
+    inputs: OfficialBundleInputs,
+) -> OfficialOutcomeBundle {
+    let raw = &inputs.raw_indicators;
+    let raw_val = |k: &str| raw.get(k).map(|r| r.value_x10000);
+    let raw_is_prov = |k: &str| raw.get(k).is_some_and(|r| r.is_provisional);
+    let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
+
+    let ideb_ai_x10000 = raw_val("ideb_anos_iniciais").filter(|&v| v >= 0);
+    let ideb_af_x10000 = raw_val("ideb_anos_finais").filter(|&v| v >= 0);
+    let mort_inf_x10000 = raw_val("taxa_mortalidade_infantil").filter(|&v| v >= 0);
+    let san_pct_x10000 = raw_val("saneamento_adequado_pct").filter(|&v| v >= 0);
+    let lit_pct_x10000 = raw_val("taxa_alfabetizacao_pct").filter(|&v| v >= 0);
+    let renda_pc_x10000 = raw_val("renda_domiciliar_per_capita_brl");
+    let pib_pc_x10000 = raw_val("pib_per_capita_brl");
+
+    // Rejeita metas corrompidas (< 1.0 = 10_000) recorrendo ao padrão PNE Meta 7 (`DEC-041`).
+    let meta_ai_x10000 = raw_val("meta_ideb_anos_iniciais").filter(|&v| v >= 10_000);
+    let meta_af_x10000 = raw_val("meta_ideb_anos_finais").filter(|&v| v >= 10_000);
+    let ideb_ai_target_x10 = meta_ai_x10000
+        .map(|v| div_round(v, 1_000).max(10))
+        .unwrap_or(PNE_IDEB_ANOS_INICIAIS_TARGET_X10);
+    let ideb_af_target_x10 = meta_af_x10000
+        .map(|v| div_round(v, 1_000).max(10))
+        .unwrap_or(PNE_IDEB_ANOS_FINAIS_TARGET_X10);
+    let ai_present = ideb_ai_x10000.is_some();
+    let af_present = ideb_af_x10000.is_some();
+    let ai_custom = ai_present && meta_ai_x10000.is_some();
+    let af_custom = af_present && meta_af_x10000.is_some();
+    let ideb_anchor_basis = match (
+        ai_present || af_present,
+        ai_custom || af_custom,
+        (!ai_present || ai_custom) && (!af_present || af_custom),
+    ) {
+        (false, _, _) => None,
+        (true, false, _) => Some(String::from("pne_meta_7_national")),
+        (true, true, true) => Some(String::from("inep_municipal_target")),
+        (true, true, false) => Some(String::from("mixed_municipal_and_pne_meta_7")),
+    };
+
+    let pop_total = raw_val("populacao_total")
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&p| p >= 100);
+    let pop_youth = raw_val("populacao_0_17")
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&p| p >= 100);
+    let live_births_n = raw_val("nascidos_vivos")
+        .or_else(|| raw_val("sinasc_nascidos_vivos"))
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&n| n >= 0);
+    let enrolled_students_basic_n = raw_val("inep_matriculas_basica")
+        .or_else(|| raw_val("qt_mat_bas"))
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&n| n >= 0);
+    let sus_beds_n = raw_val("cnes_leitos_sus")
+        .or_else(|| raw_val("leitos_sus"))
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&n| n >= 0);
+    let esf_teams_n = raw_val("esf_equipes")
+        .or_else(|| raw_val("equipes_esf"))
+        .map(|v| (v + 5_000) / 10_000)
+        .filter(|&n| n >= 0);
+
+    let mut truncated_sources: Vec<String> = inputs
+        .prov_by_source
+        .iter()
+        .filter(|(_, info)| info.is_truncated)
+        .map(|(code, _)| code.clone())
+        .collect();
+    truncated_sources.sort();
+
+    let is_source_audited_untruncated = |src: &str| -> bool {
+        inputs.prov_by_source.get(src).is_some_and(|info| {
+            matches!(info.status.as_str(), "ingested" | "measured_zero") && !info.is_truncated
+        })
     };
 
     let cnes_per_100k_x100 = if let Some(pop) = pop_total
-        && is_source_audited("cnes_datasus")
+        && is_source_audited_untruncated("cnes_datasus")
     {
-        Some((i128::from(cnes_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+        Some((i128::from(inputs.cnes_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
     } else {
         None
     };
 
     let schools_per_10k_youth_x100 = if let Some(youth) = pop_youth
-        && is_source_audited("inep_censo_escolar")
+        && is_source_audited_untruncated("inep_censo_escolar")
     {
-        Some((i128::from(school_count.max(0)) * 1_000_000 / i128::from(youth)) as i64)
+        Some((i128::from(inputs.school_count.max(0)) * 1_000_000 / i128::from(youth)) as i64)
     } else {
         None
     };
 
     let cultural_sports_per_100k_x100 = if let Some(pop) = pop_total
-        && is_source_audited("mapas_culturais")
+        && is_source_audited_untruncated("mapas_culturais")
     {
-        Some((i128::from(cultural_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+        Some((i128::from(inputs.cultural_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
     } else {
         None
     };
 
-    let pncp_transparency_ppm = match prov_by_source.get("pncp_contracts").map(String::as_str) {
-        Some("ingested" | "measured_zero") => Some(SCALE),
-        _ => None,
-    };
+    let pncp_transparency_ppm = is_source_audited_untruncated("pncp_contracts").then_some(SCALE);
 
-    let audited_ok = prov
+    let truncated_audited = u32::try_from(
+        inputs
+            .prov_by_source
+            .values()
+            .filter(|info| {
+                info.is_truncated && matches!(info.status.as_str(), "ingested" | "measured_zero")
+            })
+            .count(),
+    )
+    .unwrap_or(0);
+    let audited_ok_total = inputs
+        .prov
         .ingested_sources
-        .saturating_add(prov.measured_zero_sources)
-        .saturating_add(prov.inapplicable_sources);
-    let prov_denom = audited_ok.saturating_add(prov.entity_omissions_verified);
+        .saturating_add(inputs.prov.measured_zero_sources)
+        .saturating_add(inputs.prov.inapplicable_sources);
+    let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
+    let prov_denom = audited_ok_total.saturating_add(inputs.prov.entity_omissions_verified);
     let official_provenance_coverage_ppm = if prov_denom >= 3 {
         Some((i64::from(audited_ok).saturating_mul(SCALE)) / i64::from(prov_denom))
     } else {
         None
     };
 
-    let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
+    // Avalia LOA por função (`DEC-014`): função residual (< 5%) vai para `worst_loa_function`,
+    // enquanto apenas funções vitais materiais (>= 5%) aplicam piso material em `s_gov_ppm`.
+    let loa_basis_by_code: BTreeMap<String, String> = inputs
+        .loa
+        .functions
+        .iter()
+        .map(|(code, _, _, basis)| (code.clone(), basis.clone()))
+        .collect();
+    let loa_execs: Vec<LoaFunctionExecution> = inputs
+        .loa
+        .functions
+        .iter()
+        .map(|(code, auth, paid, _)| LoaFunctionExecution {
+            code: code.clone(),
+            authorized_cents: *auth,
+            paid_cents: *paid,
+            is_vital: is_vital_loa_function(code),
+        })
+        .collect();
+    let loa_report = compute_loa_material_floor(&loa_execs);
+    let worst_loa_function = loa_report.worst_loa_function.map(|w| LoaFunctionOut {
+        budget_basis: loa_basis_by_code
+            .get(&w.code)
+            .cloned()
+            .unwrap_or_else(|| String::from("dca_committed")),
+        code: w.code,
+        authorized_brl: cents_to_brl(w.authorized_cents),
+        paid_brl: cents_to_brl(w.paid_cents),
+        execution_ppm: w.execution_ppm,
+        execution_pct: ppm_to_pct_opt(Some(w.execution_ppm)).unwrap_or(0.0),
+        budget_share_ppm: w.budget_share_ppm,
+        budget_share_pct: ppm_to_pct_opt(Some(w.budget_share_ppm)).unwrap_or(0.0),
+        is_vital: w.is_vital,
+        is_material: w.is_material,
+    });
+    let effective_loa_ppm = match (
+        inputs.loa.total_execution_ppm,
+        loa_report.material_vital_floor_ppm,
+    ) {
+        (Some(tot), Some(mv)) => Some(tot.min(mv)),
+        (tot, _) => tot,
+    };
 
     let core_input = OfficialOutcomeInput {
         ideb_anos_iniciais_x10: ideb_ai_x10000.map(|v| div_round(v, 1_000)),
         ideb_anos_finais_x10: ideb_af_x10000.map(|v| div_round(v, 1_000)),
+        ideb_anos_iniciais_target_x10: Some(ideb_ai_target_x10),
+        ideb_anos_finais_target_x10: Some(ideb_af_target_x10),
         infant_mortality_x100: mort_inf_x10000.map(|v| div_round(v, 100)),
         sanitation_pct_x10: san_pct_x10000.map(|v| div_round(v, 1_000)),
         literacy_pct_x10: lit_pct_x10000.map(|v| div_round(v, 1_000)),
-        loa_execution_ppm,
+        loa_execution_ppm: effective_loa_ppm,
         cnes_per_100k_x100,
         schools_per_10k_youth_x100,
         official_provenance_coverage_ppm,
         pncp_transparency_ppm,
         cultural_sports_per_100k_x100,
-        ingested_sources: prov.ingested_sources,
-        entity_omissions_verified: prov.entity_omissions_verified,
-        pending_connectors: prov.pending_connectors,
-        unavailable_sources: prov.unavailable_sources,
-        measured_zero_sources: prov.measured_zero_sources,
-        inapplicable_sources: prov.inapplicable_sources,
+        ingested_sources: inputs.prov.ingested_sources,
+        entity_omissions_verified: inputs.prov.entity_omissions_verified,
+        pending_connectors: inputs.prov.pending_connectors,
+        unavailable_sources: inputs.prov.unavailable_sources,
+        measured_zero_sources: inputs.prov.measured_zero_sources,
+        inapplicable_sources: inputs.prov.inapplicable_sources,
     };
 
     let score = compute_official_outcome_index(&core_input);
     let epistemic_blind_spot = build_epistemic_blind_spot_from_counts(
-        blind_spot_signals_count,
-        blind_spot_facilities_count,
-        blind_spot_pop_total_x10000,
-        blind_spot_axis_b_ingested,
+        inputs.blind_spot_signals_count,
+        inputs.blind_spot_facilities_count,
+        inputs.blind_spot_pop_total_x10000,
+        inputs.blind_spot_axis_b_ingested,
+        inputs.blind_spot_axis_b_truncated,
         &score,
-        prov,
+        &inputs.prov,
     );
+
+    let mut low_stability_flags = Vec::new();
+    if pop_total.is_some_and(|p| p < 5_000) {
+        low_stability_flags.push(String::from("small_population_lt_5k"));
+    }
+    if live_births_n.is_some_and(|b| b < 100) {
+        low_stability_flags.push(String::from("small_live_births_lt_100"));
+    }
+    if inputs.blind_spot_signals_count < 10 {
+        low_stability_flags.push(String::from("small_signal_cluster_lt_10"));
+    }
+
+    let small_pop = pop_total.is_some_and(|p| p < 5_000);
+    let small_births = live_births_n.is_some_and(|b| b < 100);
+    let vital_uncertain = small_pop
+        || small_births
+        || raw_is_prov("taxa_mortalidade_infantil")
+        || raw_is_prov("saneamento_adequado_pct")
+        || inputs
+            .prov_by_source
+            .get("cnes_datasus")
+            .is_some_and(|p| p.is_provisional);
+    let epi_uncertain = small_pop
+        || raw_is_prov("ideb_anos_iniciais")
+        || raw_is_prov("ideb_anos_finais")
+        || raw_is_prov("taxa_alfabetizacao_pct")
+        || inputs
+            .prov_by_source
+            .get("inep_censo_escolar")
+            .is_some_and(|p| p.is_provisional);
+    let gov_uncertain = small_pop
+        || inputs.loa.is_provisional
+        || inputs.loa.budget_basis.as_deref() == Some("dca_committed")
+        || inputs
+            .prov_by_source
+            .get("pncp_contracts")
+            .is_some_and(|p| p.is_provisional);
+
+    let mut bands = Vec::with_capacity(3);
+    if let Some(v) = score.s_vital_ppm {
+        let hw = if vital_uncertain { 50_000 } else { 0 };
+        bands.push(AxisBand {
+            axis: "vital",
+            lo_ppm: v.saturating_sub(hw).max(0),
+            hi_ppm: v.saturating_add(hw).min(SCALE),
+            floor_breached: v < MODERATE_OUTCOMES_THRESHOLD_PPM,
+        });
+    }
+    if let Some(e) = score.s_epi_ppm {
+        let hw = if epi_uncertain { 50_000 } else { 0 };
+        bands.push(AxisBand {
+            axis: "epistemic",
+            lo_ppm: e.saturating_sub(hw).max(0),
+            hi_ppm: e.saturating_add(hw).min(SCALE),
+            floor_breached: e < MODERATE_OUTCOMES_THRESHOLD_PPM,
+        });
+    }
+    if let Some(g) = score.s_gov_ppm {
+        let hw = if gov_uncertain { 50_000 } else { 0 };
+        bands.push(AxisBand {
+            axis: "governance",
+            lo_ppm: g.saturating_sub(hw).max(0),
+            hi_ppm: g.saturating_add(hw).min(SCALE),
+            floor_breached: g < MODERATE_OUTCOMES_THRESHOLD_PPM,
+        });
+    }
+    let band_diag = evaluate_triad_bands(&bands);
+    let binding_axis_inconclusive =
+        score.binding_axis_inconclusive || band_diag.binding_axis_inconclusive;
+    let tied_or_overlapping_axes: Vec<String> = band_diag
+        .tied_or_overlapping_axes
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let independently_breached_axes: Vec<String> = band_diag
+        .independently_breached_axes
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    let indicator_vintages: BTreeMap<String, IndicatorVintageOut> = raw
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                IndicatorVintageOut {
+                    reference_year: v.reference_year,
+                    is_provisional: v.is_provisional,
+                    reference_period: v.reference_period.clone(),
+                },
+            )
+        })
+        .collect();
+
+    let fiscal_solvency = build_fiscal_solvency(
+        raw,
+        inputs.amendments_latest_fy,
+        inputs.amendments_allocated_cents,
+    );
+
     let x10000_to_f64 = |opt: Option<i64>| opt.map(|v| (v as f64) / 10_000.0);
     let index = OfficialOutcomeIndexOut {
         base_outcome_ppm: score.base_outcome_ppm,
@@ -466,17 +972,22 @@ pub(crate) fn assemble_official_outcome_bundle(
         final_score_ppm: score.final_score_ppm,
         final_score_pct: ppm_to_pct_opt(score.final_score_ppm),
         audited_metrics_count: score.audited_metrics_count,
-        ingested_sources: prov.ingested_sources,
-        measured_zero_sources: prov.measured_zero_sources,
-        inapplicable_sources: prov.inapplicable_sources,
-        entity_omissions_verified: prov.entity_omissions_verified,
-        pending_connectors: prov.pending_connectors,
-        unavailable_sources: prov.unavailable_sources,
+        ingested_sources: inputs.prov.ingested_sources,
+        measured_zero_sources: inputs.prov.measured_zero_sources,
+        inapplicable_sources: inputs.prov.inapplicable_sources,
+        entity_omissions_verified: inputs.prov.entity_omissions_verified,
+        pending_connectors: inputs.prov.pending_connectors,
+        unavailable_sources: inputs.prov.unavailable_sources,
         not_audited_sources_count: score.not_audited_sources_count,
         opacity_alert: score.opacity_alert,
         verdict_code: String::from(score.verdict_code),
         verdict_label: String::from(score.verdict_label_pt()),
         binding_axis: score.binding_axis.map(String::from),
+        binding_axis_inconclusive,
+        tied_or_overlapping_axes,
+        independently_breached_axes,
+        truncated_sources,
+        fiscal_solvency,
         s_vital_ppm: score.s_vital_ppm,
         s_epi_ppm: score.s_epi_ppm,
         s_gov_ppm: score.s_gov_ppm,
@@ -494,20 +1005,48 @@ pub(crate) fn assemble_official_outcome_bundle(
             taxa_alfabetizacao_pct: x10000_to_f64(lit_pct_x10000),
             renda_domiciliar_per_capita_brl: x10000_to_f64(renda_pc_x10000),
             pib_per_capita_brl: x10000_to_f64(pib_pc_x10000),
-            loa_execution_ppm,
-            loa_execution_pct: ppm_to_pct_opt(loa_execution_ppm),
+            loa_execution_ppm: effective_loa_ppm,
+            loa_execution_pct: ppm_to_pct_opt(effective_loa_ppm),
             cnes_per_100k: cnes_per_100k_x100.map(|v| (v as f64) / 100.0),
             schools_per_10k_youth: schools_per_10k_youth_x100.map(|v| (v as f64) / 100.0),
             official_provenance_coverage_pct: ppm_to_pct_opt(official_provenance_coverage_ppm),
             pncp_transparency_pct: ppm_to_pct_opt(pncp_transparency_ppm),
             cultural_sports_per_100k: cultural_sports_per_100k_x100.map(|v| (v as f64) / 100.0),
+            loa_budget_basis: inputs.loa.budget_basis,
+            loa_fiscal_year: inputs.loa.fiscal_year,
+            worst_loa_function,
+            loa_material_vital_floor_ppm: loa_report.material_vital_floor_ppm,
+            loa_material_vital_alert: loa_report.material_vital_alert,
+            ideb_anos_iniciais_target: ideb_ai_x10000
+                .map(|_| (ideb_ai_target_x10 as f64) / 10.0),
+            ideb_anos_finais_target: ideb_af_x10000.map(|_| (ideb_af_target_x10 as f64) / 10.0),
+            ideb_anchor_basis,
+            population_total: pop_total,
+            population_0_17: pop_youth,
+            live_births_n,
+            cnes_facilities_n: inputs.cnes_count,
+            school_facilities_n: inputs.school_count,
+            cultural_sports_facilities_n: inputs.cultural_count,
+            signals_n: inputs.blind_spot_signals_count,
+            enrolled_students_basic_n,
+            sus_beds_n,
+            esf_teams_n,
+            low_stability_flags,
+            indicator_vintages,
         },
     };
 
+    let source_statuses: BTreeMap<String, String> = inputs
+        .prov_by_source
+        .iter()
+        .map(|(k, v)| (k.clone(), v.status.clone()))
+        .collect();
+
     OfficialOutcomeBundle {
         index,
-        loa_authorized_brl,
-        loa_paid_brl,
+        loa_authorized_brl: inputs.loa.authorized_brl,
+        loa_paid_brl: inputs.loa.paid_brl,
+        source_statuses,
     }
 }
 
@@ -521,8 +1060,24 @@ pub(crate) fn compute_official_outcome_bundle(
     let raw_indicators = load_territory_official_indicators(conn, &indicator_chain)?;
 
     // Execução LOA do exercício mais recente disponível no município
-    let (loa_authorized_brl, loa_paid_brl, loa_execution_ppm) =
-        load_latest_loa_execution(conn, &prov_and_loa_tid)?;
+    let loa = load_latest_loa_execution(conn, &prov_and_loa_tid)?;
+
+    let amendments_row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT fiscal_year, COALESCE(SUM(allocated_cents), 0)
+             FROM parliamentary_amendments
+             WHERE territory_id = ?1
+             GROUP BY fiscal_year
+             ORDER BY fiscal_year DESC
+             LIMIT 1",
+            [&prov_and_loa_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (amendments_latest_fy, amendments_allocated_cents) = match amendments_row {
+        Some((fy, cents)) => (Some(fy), Some(cents)),
+        None => (None, None),
+    };
 
     // Contadores e detalhe por fonte de proveniência oficial (Política Zero Dado Sintético)
     let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
@@ -543,44 +1098,33 @@ pub(crate) fn compute_official_outcome_bundle(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let mut pop_total_x10000: Option<i64> = None;
-    for tid in &indicator_chain {
-        let p: Option<i64> = conn
-            .query_row(
-                "SELECT metric_value_x10000 FROM territory_indicators
-                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
-                 ORDER BY reference_year DESC LIMIT 1",
-                [tid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if p.is_some() {
-            pop_total_x10000 = p;
-            break;
-        }
-    }
-    let axis_b_ingested: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM territory_data_provenance
-         WHERE territory_id = ?1 AND axis_code = 'B' AND status IN ('ingested', 'measured_zero')",
+    let pop_total_x10000 = raw_indicators.get("populacao_total").map(|r| r.value_x10000);
+    let (axis_b_ingested, axis_b_truncated): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN status IN ('ingested', 'measured_zero') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN COALESCE(is_truncated, 0) != 0 THEN 1 ELSE 0 END), 0)
+         FROM territory_data_provenance
+         WHERE territory_id = ?1 AND axis_code = 'B'",
         [&prov_and_loa_tid],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    Ok(assemble_official_outcome_bundle(
-        &raw_indicators,
-        loa_authorized_brl,
-        loa_paid_brl,
-        loa_execution_ppm,
-        &prov,
-        &prov_by_source,
+    Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
+        raw_indicators,
+        loa,
+        amendments_latest_fy,
+        amendments_allocated_cents,
+        prov,
+        prov_by_source,
         cnes_count,
         school_count,
         cultural_count,
-        signals_count,
-        facilities_count,
-        pop_total_x10000,
-        axis_b_ingested,
-    ))
+        blind_spot_signals_count: signals_count,
+        blind_spot_facilities_count: facilities_count,
+        blind_spot_pop_total_x10000: pop_total_x10000,
+        blind_spot_axis_b_ingested: axis_b_ingested,
+        blind_spot_axis_b_truncated: axis_b_truncated,
+    }))
 }
 
 pub fn evaluate_official_outcome_index(

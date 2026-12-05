@@ -619,6 +619,7 @@ mod tests {
     use crate::conformance::{
         ConformanceFixtureIds, run_identity_conformance_suite, run_oltp_conformance_suite,
     };
+    use crate::ports::TerritoryStorePort;
 
     #[test]
     fn postgres_schemas_preserve_pii_segregation_and_immutability_triggers() {
@@ -747,5 +748,124 @@ mod tests {
                 .await
                 .expect("pg identity conformance");
         }
+
+        // Wave 1B-2b Postgres parity checks: truncation guard, LOA materiality/basis, states overview, mandate attribution window
+        let client = store.client().await.expect("pg client 1b2b");
+        client
+            .batch_execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                    ('br-ba-state', NULL, 'state', 'Bahia', '29', '{\"uf\":\"BA\"}', '2026-01-01T00:00:00Z'),
+                    ('br-ba-small', 'br-ba-state', 'municipality', 'Ibiquera', '2912509', '{\"uf\":\"BA\"}', '2026-01-01T00:00:00Z');
+                 UPDATE territories SET parent_id = 'br-ba-state', metadata_json = '{\"uf\":\"BA\"}' WHERE id = 'br-ba-salvador';
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, updated_at) VALUES
+                    ('br-ba-salvador', 'ideb_anos_iniciais', 56000, 'nota', 2023, 'INEP', 0, '2026-01-01T00:00:00Z'),
+                    ('br-ba-small', 'ideb_anos_iniciais', 42000, 'nota', 2023, 'INEP', 1, '2026-01-01T00:00:00Z'),
+                    ('br-ba-small', 'populacao_total', 38000000, 'hab', 2022, 'IBGE', 0, '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                    ('br-ba-small', 'B', 'cnes_datasus', 'CNES', 'ingested', 25, 1, '2026-01-01T00:00:00Z');
+                 INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, budget_basis, updated_at) VALUES
+                    ('br-ba-small', 'educacao', 2025, '12', 95000000, 85500000, 'SICONFI', 'dca_committed', '2026-01-01T00:00:00Z'),
+                    ('br-ba-small', 'assistencia_social', 2025, '08', 5000000, 1000000, 'SICONFI', 'dca_committed', '2026-01-01T00:00:00Z');
+                 INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, term_end, status, created_at) VALUES
+                    ('pg-mand-ended', 'sec-salvador', 'Ex Gestor', 'Secretário', '2021-01-01', '2024-12-31', 'ended', '2021-01-01T00:00:00Z');",
+            )
+            .await
+            .expect("seed pg 1b2b");
+        drop(client);
+
+        let sm_oi = store
+            .evaluate_official_outcome_index(Some("br-ba-small"))
+            .await
+            .expect("pg small oi")
+            .expect("pg small some");
+        assert!(sm_oi.truncated_sources.iter().any(|s| s == "cnes_datasus"));
+        assert_eq!(sm_oi.indicators.cnes_per_100k, None);
+        assert!(sm_oi.indicators.loa_material_vital_alert);
+        assert_eq!(sm_oi.indicators.loa_budget_basis.as_deref(), Some("dca_committed"));
+        assert!(sm_oi.indicators.low_stability_flags.iter().any(|f| f == "small_population_lt_5k"));
+        assert!(
+            sm_oi
+                .epistemic_blind_spot
+                .as_ref()
+                .is_some_and(|b| b.official_vulnerability_markers == 1)
+        );
+        // Município isolado apenas com população >= 5k e CNES truncado (0 equipamentos): não dispara falso positivo
+        let client_tr = store.client().await.expect("pg client trunc");
+        client_tr
+            .batch_execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                    ('br-ba-trunc', 'br-ba-state', 'municipality', 'Teste Truncado', '2999999', '{\"uf\":\"BA\"}', '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-ba-trunc', 'populacao_total', 500000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                    ('br-ba-trunc', 'B', 'cnes_datasus', 'CNES', 'ingested', 10, 1, '2026-01-01T00:00:00Z');",
+            )
+            .await
+            .expect("seed pg trunc");
+        drop(client_tr);
+        let tr_oi = store
+            .evaluate_official_outcome_index(Some("br-ba-trunc"))
+            .await
+            .expect("pg trunc oi")
+            .expect("pg trunc some");
+        let tr_bs = tr_oi.epistemic_blind_spot.as_ref().expect("pg trunc bs");
+        assert!(!tr_bs.warning);
+        assert_eq!(tr_bs.official_vulnerability_markers, 0);
+
+        let cmp = store
+            .compare_municipalities(&[String::from("br-ba-small")])
+            .await
+            .expect("pg compare small");
+        assert_eq!(cmp.len(), 1);
+        assert_eq!(cmp[0].unavailable_sources, 0);
+        assert_eq!(cmp[0].data_status_label, "Auditado");
+        assert_eq!(
+            cmp[0].source_statuses.get("cnes_datasus").map(String::as_str),
+            Some("ingested")
+        );
+
+        let states = store.get_states_overview().await.expect("pg states");
+        let ba = states.iter().find(|s| s.uf == "BA").expect("pg BA");
+        assert_eq!(ba.data_status_label, "Auditado");
+        let ba_sum = ba.ideb_iniciais_summary.as_ref().expect("pg BA ideb summary");
+        assert_eq!(ba_sum.min, Some(4.2));
+        assert_eq!(ba_sum.max, Some(5.6));
+        assert_eq!(ba_sum.worst_municipality_id.as_deref(), Some("br-ba-small"));
+
+        // Paridade de janela temporal do mandato no Postgres (resolução pós-termo não conta para mandato encerrado)
+        let client = store.client().await.expect("pg client mandate window");
+        client
+            .batch_execute(
+                "INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100, summary, reporter_pseudonym_hash, trust_tier, sla_due_at, created_at, updated_at) VALUES
+                    ('pg-sig-late', 'PG-LR', 'br-ba-salvador', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-salvador', 4, 400, 'Resolvido após término.', 'pg-rep', 'resolved_confirmed', '2024-11-15T00:00:00Z', '2024-11-01T10:00:00Z', '2025-02-01T10:00:00Z');
+                 INSERT INTO authority_events (id, signal_id, authority_unit_id, event_kind, stage, summary, verified_by_authority, response_kind, created_at) VALUES
+                    ('pg-ev-25', 'pg-sig-late', 'sec-salvador', 'authority_response', 1, 'Resposta pós-mandato.', 1, 'substantive_response', '2025-02-01T09:00:00Z');",
+            )
+            .await
+            .expect("seed pg mandate window");
+        drop(client);
+
+        let ended = store
+            .list_reputation_rankings("mandate", None, None, 20, Some(1), Some("ended"))
+            .await
+            .expect("pg ended mandates");
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].entity_id, "pg-mand-ended");
+        assert_eq!(ended[0].reputation.confirmed_resolutions, 0);
+        assert_eq!(ended[0].reputation.responses_total, 0);
+
+        let ended_prof = store
+            .get_reputation_profile("mandate", "pg-mand-ended", Some(1))
+            .await
+            .expect("pg ended prof");
+        assert_eq!(ended_prof.reputation.confirmed_resolutions, 0);
+        assert_eq!(ended_prof.reputation.responses_total, 0);
+        assert_eq!(ended_prof.reputation.overdue_or_escalated, 1);
+
+        let dossier = store
+            .get_territory_dossier("br-ba-small")
+            .await
+            .expect("pg dossier");
+        assert_eq!(dossier.flagged_anomaly_count, 0);
     }
 }

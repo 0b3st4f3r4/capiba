@@ -592,7 +592,7 @@ pub async fn build_territory_evidence_bundle(
 
         // 6. Reputação 4D Anti-Sombra do território
         if let Ok(reps) = store
-            .list_reputation_rankings("territory", None, Some(tid), 10, None)
+            .list_reputation_rankings("territory", None, Some(tid), 10, None, None)
             .await
             && let Some(item) = reps.iter().find(|r| r.entity_id == *tid).or_else(|| reps.first())
         {

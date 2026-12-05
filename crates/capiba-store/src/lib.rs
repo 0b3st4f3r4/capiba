@@ -1319,9 +1319,15 @@ mod tests {
         assert_eq!(recife_idx.audited_metrics_count, 6);
         assert_eq!(recife_idx.not_audited_sources_count, 2);
         assert_eq!(recife_idx.final_score_ppm, recife_idx.base_outcome_ppm);
-        assert_eq!(recife_idx.s_epi_ppm, Some(490_000));
-        assert_eq!(recife_idx.binding_axis.as_deref(), Some("epistemic"));
-        assert_eq!(recife_idx.verdict_code, "critical_outcomes");
+        // DEC-041: com meta nacional PNE Meta 7 (5.5 anos finais), IDEB 4.9 -> 890_909 ppm;
+        // o piso limitante real de Recife passa a ser vital (mortalidade infantil 10.93 -> 726_750 ppm).
+        assert_eq!(recife_idx.s_epi_ppm, Some(890_909));
+        assert_eq!(recife_idx.binding_axis.as_deref(), Some("vital"));
+        assert_eq!(recife_idx.verdict_code, "moderate_outcomes");
+        assert_eq!(
+            recife_idx.indicators.ideb_anchor_basis.as_deref(),
+            Some("pne_meta_7_national")
+        );
 
         // Autoridade vinculada a Salvador herda penalidade explícita de entity_omission_verified (eixo governance)
         let salv_auth_prof =
@@ -1334,11 +1340,11 @@ mod tests {
         assert_eq!(salv_idx.opacity_penalty_ppm, 120_000);
         assert!(salv_idx.opacity_alert);
         assert_eq!(salv_idx.s_gov_ppm, Some(780_000));
-        assert_eq!(salv_idx.s_epi_ppm, Some(580_000));
+        assert_eq!(salv_idx.s_epi_ppm, Some(966_666));
         assert_eq!(salv_idx.s_vital_ppm, Some(880_000));
-        assert_eq!(salv_idx.binding_axis.as_deref(), Some("epistemic"));
+        assert_eq!(salv_idx.binding_axis.as_deref(), Some("governance"));
         assert_eq!(salv_idx.verdict_code, "opacity_penalized");
-        assert_eq!(salv_idx.final_score_ppm, Some(580_000));
+        assert_eq!(salv_idx.final_score_ppm, Some(780_000));
 
         // Ranking de territórios inclui official_outcome_index
         let terr_ranks =
@@ -2213,5 +2219,410 @@ mod tests {
         assert_eq!(maria_alert.match_confidence, "full_doc");
         assert_eq!(maria_alert.severity, "high");
         assert_eq!(maria_alert.contractor_ids.len(), 2);
+    }
+
+    #[test]
+    fn wave1b2b_loa_materiality_truncation_mandates_solvency_dispersion_and_dossier_work() {
+        use crate::algedonia_repo::{SubmitSignalInput, list_signals_page, submit_signal};
+        use crate::capital_repo::{get_loa_execution, list_contracts_with_audit};
+        use crate::comparison_repo::get_states_overview;
+        use crate::official_index::evaluate_official_outcome_index;
+        use crate::reputation_repo::{
+            compute_level1_cue_from_profile, get_entity_reputation_profile,
+            get_reputation_rankings_with_status,
+        };
+        use crate::territory_repo::get_territory_dossier;
+        use capiba_stoch::disclosure::RegimeTag;
+
+        let mut conn = setup_mini_recife();
+        let now = "2026-12-05T12:00:00Z";
+
+        // 1. Seed UFs + 2 municípios + 1 UF pendente (AC) para DEC-015 e DEC-031(d)
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', '76', '{}', '2026-01-01T00:00:00Z'),
+                ('br-pe', 'br', 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                ('br-ac', 'br', 'state', 'Acre', '12', '{\"uf\":\"AC\"}', '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'br-pe', 'municipality', 'Itacuruba', '2607406', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                ('br-pe-small-setor1', 'br-pe-small', 'census_tract', 'Setor Rural 01', NULL, '{}', '2026-01-01T00:00:00Z');
+             UPDATE territories SET parent_id = 'br-pe', metadata_json = '{\"uf\":\"PE\"}' WHERE id = 'recife';
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, reference_period, updated_at) VALUES
+                ('recife', 'ideb_anos_iniciais', 54000, 'nota', 2023, 'INEP', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('recife', 'meta_ideb_anos_iniciais', 60000, 'nota', 2023, 'INEP', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('recife', 'renda_domiciliar_per_capita_brl', 25000000, 'BRL', 2022, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('recife', 'populacao_total', 14889200000, 'hab', 2022, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'ideb_anos_iniciais', 40000, 'nota', 2023, 'INEP', 1, 'preliminar_q4', '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'renda_domiciliar_per_capita_brl', 9000000, 'BRL', 2022, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'populacao_total', 42000000, 'hab', 2022, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'nascidos_vivos', 500000, 'nascidos', 2024, 'SINASC', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'saneamento_adequado_pct', 320000, '%', 2022, 'SNIS', 1, 'estimado', '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'capag_nota_score', 30000, 'nota_1_4', 2026, 'CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'capag_rcl_brl', 10000000000, 'BRL', 2026, 'CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'transferencias_correntes_brl', 3500000000, 'BRL', 2025, 'SICONFI', 0, NULL, '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                ('recife', 'B', 'cnes_datasus', 'CNES', 'ingested', 2, 0, '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'B', 'cnes_datasus', 'CNES', 'ingested', 50, 1, '2026-01-01T00:00:00Z'),
+                ('br-ac', 'A', 'siconfi_loa', 'SICONFI', 'connector_pending', 0, 0, '2026-01-01T00:00:00Z');
+             INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, budget_basis, updated_at) VALUES
+                ('recife', 'saude', 2025, '10', 96000000, 86400000, 'SICONFI', 'loa_authorized', '2026-01-01T00:00:00Z'),
+                ('recife', 'assistencia_social', 2025, '08', 4000000, 400000, 'SICONFI', 'loa_authorized', '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'saude', 2025, '10', 20000000, 6000000, 'SICONFI', 'dca_committed', '2026-01-01T00:00:00Z'),
+                ('br-pe-small', 'educacao', 2025, '12', 80000000, 72000000, 'SICONFI', 'dca_committed', '2026-01-01T00:00:00Z');
+             INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at) VALUES
+                ('ctr-recife-loa', 'CT-REC/2025', 'cnpj-teste', 'sec-educ-recife', 'recife', 'educacao', 'Contrato municipal Recife', 6000000, 0, 1000000, '2025-01-01', 'active', 'PNCP', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed 1b2b");
+
+        // 2. DEC-014 & DEC-027: Recife tem 08-Assistência < 5% (não puxa s_gov_ppm) + loa_authorized
+        let rec_oi = evaluate_official_outcome_index(&conn, Some("recife"))
+            .expect("rec oi")
+            .expect("rec some");
+        assert_eq!(rec_oi.indicators.loa_budget_basis.as_deref(), Some("loa_authorized"));
+        assert!(!rec_oi.indicators.loa_material_vital_alert);
+        let worst_rec = rec_oi
+            .indicators
+            .worst_loa_function
+            .as_ref()
+            .expect("worst loa");
+        assert_eq!(worst_rec.code, "08");
+        assert!(!worst_rec.is_material);
+        assert!(
+            rec_oi.s_gov_ppm.unwrap_or(0) > 800_000,
+            "residual <5% LOA rubric must not collapse s_gov_ppm: {:?}",
+            rec_oi.s_gov_ppm
+        );
+        assert_eq!(
+            rec_oi.indicators.ideb_anchor_basis.as_deref(),
+            Some("inep_municipal_target")
+        );
+
+        let loa_rows = get_loa_execution(&conn, Some("br-pe-small"), None, None).expect("loa");
+        assert_eq!(loa_rows[0].budget_basis, "dca_committed");
+        let contracts = list_contracts_with_audit(&conn, None, None, None, false).expect("contracts");
+        let ctr_rec = contracts
+            .iter()
+            .find(|c| c.id == "ctr-recife-loa")
+            .expect("ctr-recife-loa");
+        assert_eq!(ctr_rec.budget_basis.as_deref(), Some("loa_authorized"));
+
+        // 3. DEC-031(c) truncamento, DEC-029 baixa estabilidade & safras, DEC-040(b) CAPAG ordinal, DEC-041 overlap
+        let sm_oi = evaluate_official_outcome_index(&conn, Some("br-pe-small"))
+            .expect("sm oi")
+            .expect("sm some");
+        assert!(sm_oi.indicators.loa_material_vital_alert);
+        assert_eq!(sm_oi.indicators.loa_material_vital_floor_ppm, Some(300_000));
+        assert!(sm_oi.truncated_sources.iter().any(|s| s == "cnes_datasus"));
+        assert_eq!(
+            sm_oi.indicators.cnes_per_100k, None,
+            "is_truncated=true must block cnes_per_100k derivation"
+        );
+        assert!(sm_oi.indicators.low_stability_flags.iter().any(|f| f == "small_population_lt_5k"));
+        assert!(sm_oi.indicators.low_stability_flags.iter().any(|f| f == "small_live_births_lt_100"));
+        assert!(sm_oi.indicators.low_stability_flags.iter().any(|f| f == "small_signal_cluster_lt_10"));
+        assert_eq!(sm_oi.indicators.live_births_n, Some(50));
+        assert!(
+            sm_oi.indicators.indicator_vintages["ideb_anos_iniciais"].is_provisional
+        );
+        let solv = sm_oi.fiscal_solvency.as_ref().expect("fiscal solvency");
+        assert_eq!(solv.capag_grade.as_deref(), Some("B"));
+        assert_eq!(solv.capag_scale_kind, "ordinal");
+        assert!(solv.soft_budget_dependency_alert);
+        assert!(
+            sm_oi.binding_axis_inconclusive,
+            "overlapping bands vital [270k,370k] vs gov [250k,350k] must mark binding_axis_inconclusive, tied={:?}",
+            sm_oi.tied_or_overlapping_axes
+        );
+        assert!(sm_oi.tied_or_overlapping_axes.contains(&String::from("vital")));
+        assert!(sm_oi.tied_or_overlapping_axes.contains(&String::from("governance")));
+        assert!(sm_oi.independently_breached_axes.contains(&String::from("vital")));
+        assert!(sm_oi.independently_breached_axes.contains(&String::from("governance")));
+
+        // 4. DEC-015 & DEC-031(d): Estados overview
+        let states = get_states_overview(&conn).expect("states");
+        let pe = states.iter().find(|s| s.uf == "PE").expect("PE");
+        assert_eq!(pe.data_status_label, "Auditado");
+        let ideb_sum = pe.ideb_iniciais_summary.as_ref().expect("PE ideb summary");
+        assert_eq!(ideb_sum.measured_municipalities, 2);
+        assert_eq!(ideb_sum.min, Some(4.0));
+        assert_eq!(ideb_sum.max, Some(5.4));
+        assert_eq!(ideb_sum.worst_municipality_id.as_deref(), Some("br-pe-small"));
+        assert_eq!(ideb_sum.unweighted_mean, Some(4.7));
+        assert!(ideb_sum.population_weighted_mean.unwrap_or(0.0) > 5.3);
+
+        let ac = states.iter().find(|s| s.uf == "AC").expect("AC");
+        assert_eq!(ac.data_status_label, "Não ingerido");
+        assert_eq!(ac.pending_connectors, 1);
+
+        // 5. DEC-023: Janela temporal do mandato + filtro status active|ended|all
+        conn.execute_batch(
+            "INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, party_acronym, term_start, term_end, status, election_year, term_status, created_at) VALUES
+                ('mand-old', 'sec-educ-recife', 'Gestora Anterior', 'Secretária', 'PA', '2021-01-01', '2024-12-31', 'ended', 2020, 'ended', '2021-01-01T00:00:00Z'),
+                ('mand-cur', 'sec-educ-recife', 'Gestor Atual', 'Secretário', 'PB', '2025-01-01', '2028-12-31', 'active', 2024, 'in_office', '2025-01-01T00:00:00Z');
+             INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at) VALUES
+                ('sig-pre-closed', 'PROT-PRE1', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 3, 'Problema já resolvido no mandato passado.', 'rep-1', 'resolved_confirmed', '2023-05-01T00:00:00Z', '2024-06-01T00:00:00Z'),
+                ('sig-pre-open',   'PROT-PRE2', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 4, 'Passivo aberto herdado da gestão anterior.', 'rep-2', 'alert_ready', '2024-03-01T00:00:00Z', '2024-03-01T00:00:00Z'),
+                ('sig-in-term',    'PROT-CUR1', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 4, 'Problema aberto dentro do mandato atual.', 'rep-3', 'alert_ready', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z'),
+                ('sig-anomaly',    'PROT-ANOM', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 2, 'Anomalia sinalizada no dossiê.', 'rep-4', 'flagged_anomaly', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z');
+             INSERT INTO signal_authority_targets (id, signal_id, authority_unit_id, raci_role, activation_stage, assignment_origin, status, created_at, updated_at) VALUES
+                ('sat-pre1', 'sig-pre-closed', 'sec-educ-recife', 'primary_executor', 1, 'matrix_rule', 'responded', '2023-05-01T00:00:00Z', '2024-06-01T00:00:00Z'),
+                ('sat-pre2', 'sig-pre-open', 'sec-educ-recife', 'primary_executor', 1, 'matrix_rule', 'notified', '2024-03-01T00:00:00Z', '2024-03-01T00:00:00Z'),
+                ('sat-cur1', 'sig-in-term', 'sec-educ-recife', 'primary_executor', 1, 'matrix_rule', 'notified', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z');",
+        )
+        .expect("seed mandates and signals");
+
+        let cur_prof = get_entity_reputation_profile(&conn, "mandate", "mand-cur", Some(1))
+            .expect("cur mandate prof");
+        let attr_cur = &cur_prof.related["attribution_breakdown"];
+        assert_eq!(attr_cur["in_term_signals"], 1);
+        assert_eq!(attr_cur["pre_term_inherited_signals"], 1);
+        assert_eq!(attr_cur["excluded_pre_term_closed_signals"], 1);
+        assert_eq!(cur_prof.reputation.total_signals, 2);
+
+        let old_prof = get_entity_reputation_profile(&conn, "mandate", "mand-old", Some(1))
+            .expect("old mandate prof");
+        let attr_old = &old_prof.related["attribution_breakdown"];
+        assert_eq!(attr_old["in_term_signals"], 2);
+        assert_eq!(attr_old["excluded_post_term_signals"], 1);
+
+        let active_mands = get_reputation_rankings_with_status(
+            &conn, "mandate", None, None, 20, Some(1), Some("active"),
+        )
+        .expect("active mandates");
+        assert!(active_mands.iter().any(|m| m.entity_id == "mand-cur"));
+        assert!(!active_mands.iter().any(|m| m.entity_id == "mand-old"));
+
+        let ended_mands = get_reputation_rankings_with_status(
+            &conn, "mandate", None, None, 20, Some(1), Some("ended"),
+        )
+        .expect("ended mandates");
+        assert_eq!(ended_mands.len(), 1);
+        assert_eq!(ended_mands[0].entity_id, "mand-old");
+
+        let all_mands = get_reputation_rankings_with_status(
+            &conn, "mandate", None, None, 20, Some(1), Some("all"),
+        )
+        .expect("all mandates");
+        assert_eq!(all_mands.len(), 2);
+
+        let bad_status = get_reputation_rankings_with_status(
+            &conn, "mandate", None, None, 20, Some(1), Some("invalid_status"),
+        );
+        assert!(bad_status.is_err());
+
+        // 6. DEC-032(b)+(c): flagged_anomaly_count, data_resolution_note, list_signals_page
+        let rec_dossier = get_territory_dossier(&conn, "recife").expect("recife dossier");
+        assert_eq!(rec_dossier.flagged_anomaly_count, 1);
+        assert_eq!(rec_dossier.data_resolution_note, None);
+
+        let sub_dossier =
+            get_territory_dossier(&conn, "br-pe-small-setor1").expect("setor1 dossier");
+        assert!(
+            sub_dossier
+                .data_resolution_note
+                .as_deref()
+                .is_some_and(|n| n.contains("Dados agregados no município"))
+        );
+
+        let s_extra = submit_signal(
+            &mut conn,
+            &SubmitSignalInput {
+                territory_id: String::from("recife-bairro-ibura"),
+                summary: String::from("Sinal adicional para testar paginação ordenada por score."),
+                severity: 5,
+                reporter_pseudonym_hash: String::from("rep-pag-1"),
+                policy_domain_code: Some(String::from("educacao")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("submit extra");
+        assert!(!s_extra.signal_id.is_empty());
+
+        let (p1, tot) = list_signals_page(&conn, Some("recife"), None, None, None, 2, 0)
+            .expect("page 1");
+        let (p2, tot2) = list_signals_page(&conn, Some("recife"), None, None, None, 2, 2)
+            .expect("page 2");
+        assert!(tot >= 5);
+        assert_eq!(tot, tot2);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p2.len(), 2);
+        assert_ne!(p1[0].id, p2[0].id);
+
+        // 7. DEC-040(a): colapso retrospectivo sem violação vital -> InwardAction (nunca AlgedonicHalt)
+        let mut collapse_rep = cur_prof.reputation.clone();
+        collapse_rep.verdict = String::from("collapse");
+        collapse_rep.rapid_degradation_alert = true;
+        let cue = compute_level1_cue_from_profile(&collapse_rep, None);
+        assert_eq!(cue.regime, RegimeTag::InwardAction);
+        assert!(!cue.algedonic);
+        let _ = now;
+    }
+
+    #[test]
+    fn wave1b2b_round1_epistemic_and_mandate_window_guards() {
+        use crate::official_index::evaluate_official_outcome_index;
+        use crate::reputation_repo::{
+            evaluate_structural_load, get_entity_reputation_profile,
+        };
+        use crate::territory_repo::get_territory_dossier;
+
+        let conn = setup_mini_recife();
+
+        // 1. Sub-1.0 IDEB meta (< 1.0) cai para PNE; CAPAG fracionário -> None;
+        //    PNCP truncado e Eixo B truncado suprimem cobertura/CEI/blind-spot de 0 equipamentos.
+        conn.execute_batch(
+            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('recife', 'ideb_anos_iniciais', 48000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+                ('recife', 'meta_ideb_anos_iniciais', 5000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+                ('recife', 'capag_nota_score', 25000, 'nota_1_4', 2026, 'CAPAG', '2026-01-01T00:00:00Z'),
+                ('recife', 'populacao_total', 500000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                ('recife', 'B', 'cnes_datasus', 'CNES', 'ingested', 10, 1, '2026-01-01T00:00:00Z'),
+                ('recife', 'B', 'inep_censo_escolar', 'INEP Escolas', 'inapplicable', 0, 0, '2026-01-01T00:00:00Z'),
+                ('recife', 'C', 'pncp_contracts', 'PNCP', 'ingested', 50, 1, '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed round1 epistemic");
+
+        let sl = evaluate_structural_load(&conn, Some("recife")).expect("sl ok");
+        assert_eq!(sl.indicators.get("facilities_count").copied(), None);
+
+        let oi = evaluate_official_outcome_index(&conn, Some("recife"))
+            .expect("oi ok")
+            .expect("oi some");
+        assert_eq!(oi.indicators.pncp_transparency_pct, None);
+        assert_eq!(oi.indicators.official_provenance_coverage_pct, Some(33.3));
+        assert_eq!(
+            oi.indicators.ideb_anchor_basis.as_deref(),
+            Some("pne_meta_7_national")
+        );
+        assert_eq!(
+            oi.fiscal_solvency
+                .as_ref()
+                .and_then(|s| s.capag_grade.as_deref()),
+            None
+        );
+        // Município isolado apenas com população >= 5k e CNES truncado (0 equipamentos):
+        // garante que axis_b_truncated=1 bloqueia marcador falso de 0 equipamentos no blind spot.
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-pe-trunc', NULL, 'municipality', 'Teste Truncado PE', '2699999', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-pe-trunc', 'populacao_total', 500000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                ('br-pe-trunc', 'B', 'cnes_datasus', 'CNES', 'ingested', 10, 1, '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed br-pe-trunc");
+        let tr_oi = evaluate_official_outcome_index(&conn, Some("br-pe-trunc"))
+            .expect("tr oi ok")
+            .expect("tr oi some");
+        let bs = tr_oi
+            .epistemic_blind_spot
+            .as_ref()
+            .expect("blind spot struct");
+        assert!(!bs.warning);
+        assert_eq!(bs.official_vulnerability_markers, 0);
+
+        // Mix meta municipal válida (iniciais) + fallback PNE (finais)
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('recife', 'meta_ideb_anos_iniciais', 62000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+                ('recife', 'ideb_anos_finais', 44000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed mixed ideb");
+        let oi_mixed = evaluate_official_outcome_index(&conn, Some("recife"))
+            .expect("oi mixed ok")
+            .expect("oi mixed some");
+        assert_eq!(
+            oi_mixed.indicators.ideb_anchor_basis.as_deref(),
+            Some("mixed_municipal_and_pne_meta_7")
+        );
+
+        // 2. Janela temporal do mandato para resolved_confirmed, eventos, timestamp inválido e reference_only
+        conn.execute_batch(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, sla_days, can_receive_direct_dispatch, created_at) VALUES
+                ('sec-saude-recife', 'Secretaria de Saúde do Recife', 'executive', 'secretariat_or_ministry', 'municipal', 7, 1, '2026-01-01T00:00:00Z');
+             INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, term_end, status, created_at) VALUES
+                ('mand-21', 'sec-educ-recife', 'Gestora 2021', 'Secretária', '2021-01-01', '2024-12-31', 'ended', '2021-01-01T00:00:00Z'),
+                ('mand-25', 'sec-educ-recife', 'Gestor 2025', 'Secretário', '2025-01-01', NULL, 'active', '2025-01-01T00:00:00Z');
+             INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100, summary, reporter_pseudonym_hash, trust_tier, sla_due_at, created_at, updated_at) VALUES
+                ('sig-late-res', 'PROT-LR', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 4, 400, 'Sinal aberto em 2024, resolvido só em 2025.', 'rep-lr', 'resolved_confirmed', '2024-11-15T00:00:00Z', '2024-11-01T10:00:00Z', '2025-02-01T10:00:00Z'),
+                ('sig-corrupt-ts', 'PROT-BADTS', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-educ-recife', 3, 300, 'Timestamp corrompido.', 'rep-bt', 'alert_ready', NULL, 'not-a-timestamp', '2025-01-02T00:00:00Z'),
+                ('sig-ref-only', 'PROT-REF', 'recife-bairro-ibura', 'saude', 'service_or_infrastructure_gap', 'municipal', 'sec-saude-recife', 3, 300, 'Alvo apenas referencial.', 'rep-rf', 'alert_ready', NULL, '2025-03-01T00:00:00Z', '2025-03-01T00:00:00Z'),
+                ('sig-legit', 'PROT-LEG', 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-saude-recife', 2, 100, 'Sinal legítimo com score baixo.', 'rep-leg', 'logged', NULL, '2026-01-10T00:00:00Z', '2026-01-10T00:00:00Z');
+             INSERT INTO signal_authority_targets (id, signal_id, authority_unit_id, raci_role, activation_stage, assignment_origin, status, created_at, updated_at) VALUES
+                ('sat-lr', 'sig-late-res', 'sec-educ-recife', 'primary_executor', 1, 'matrix_rule', 'responded', '2024-11-01T10:00:00Z', '2025-02-01T10:00:00Z'),
+                ('sat-ref', 'sig-ref-only', 'sec-educ-recife', 'legal_guarantor', 2, 'matrix_rule', 'reference_only', '2025-03-01T00:00:00Z', '2025-03-01T00:00:00Z');
+             INSERT INTO authority_events (id, signal_id, authority_unit_id, event_kind, stage, summary, verified_by_authority, response_kind, created_at) VALUES
+                ('ev-24-contest', 'sig-late-res', 'sec-educ-recife', 'response_contested_by_community', 1, 'Resposta padronizada contestada em 2024.', 0, 'substantive_response', '2024-12-01T12:00:00Z'),
+                ('ev-25-resp', 'sig-late-res', 'sec-educ-recife', 'authority_response', 1, 'Resposta efetiva entregue em 2025.', 1, 'substantive_response', '2025-02-01T09:00:00Z');",
+        )
+        .expect("seed round1 mandate window");
+
+        let p21 = get_entity_reputation_profile(&conn, "mandate", "mand-21", Some(1))
+            .expect("mand-21 prof");
+        let b21 = &p21.related["attribution_breakdown"];
+        assert_eq!(b21["in_term_signals"], 1);
+        assert_eq!(b21["excluded_unparseable_signals"], 1);
+        assert_eq!(p21.reputation.confirmed_resolutions, 0);
+        assert_eq!(p21.reputation.open_signals, 1);
+        assert_eq!(p21.reputation.overdue_or_escalated, 1);
+        assert_eq!(p21.reputation.responses_total, 0);
+        assert_eq!(p21.reputation.contested_responses, 1);
+
+        let p25 = get_entity_reputation_profile(&conn, "mandate", "mand-25", Some(1))
+            .expect("mand-25 prof");
+        let b25 = &p25.related["attribution_breakdown"];
+        assert_eq!(b25["pre_term_inherited_signals"], 1);
+        assert_eq!(p25.reputation.confirmed_resolutions, 1);
+        assert_eq!(p25.reputation.responses_total, 1);
+        assert_eq!(p25.reputation.contested_responses, 0);
+
+        // Unparseable updated_at / sla_due_at never coerce into overdue_or_escalated or confirmed_resolutions
+        let (corrupt_inp, _) = crate::reputation_repo::aggregate_reputation_inputs(
+            &[
+                (
+                    String::from("sig-bad-upd"),
+                    String::from("resolved_confirmed"),
+                    1,
+                    Some(String::from("2024-11-15T00:00:00Z")),
+                    String::from("bad-upd-ts"),
+                ),
+                (
+                    String::from("sig-bad-sla"),
+                    String::from("alert_ready"),
+                    1,
+                    Some(String::from("not-a-date")),
+                    String::from("2024-11-10T00:00:00Z"),
+                ),
+            ],
+            &[],
+            "2026-12-05T12:00:00Z",
+            Some(crate::reputation_repo::MetricTimeWindow {
+                start_iso: "2021-01-01",
+                end_iso: "2024-12-31",
+            }),
+            1,
+            capiba_core::reputation::TemporalDeltas::default(),
+        );
+        assert_eq!(corrupt_inp.confirmed_resolutions, 0);
+        assert_eq!(corrupt_inp.open_signals, 1);
+        assert_eq!(corrupt_inp.overdue_or_escalated, 0);
+
+        // 3. 55 flagged_anomaly de score alto não deslocam sinais legítimos do LIMIT 50 do dossiê
+        for i in 0..55 {
+            conn.execute(
+                "INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100, summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at)
+                 VALUES (?1, ?2, 'recife-bairro-ibura', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-saude-recife', 5, 99900, 'Anomalia alta', 'rep-anom', 'flagged_anomaly', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                params![format!("sig-anom-{i:02}"), format!("PROT-AN{i:02}")],
+            )
+            .expect("insert high score anomaly");
+        }
+        let dossier = get_territory_dossier(&conn, "recife").expect("recife dossier");
+        assert_eq!(dossier.flagged_anomaly_count, 55);
+        assert!(dossier.signals.iter().any(|s| s.id == "sig-legit"));
+        assert!(dossier.signals.iter().all(|s| s.trust_tier != "flagged_anomaly"));
     }
 }

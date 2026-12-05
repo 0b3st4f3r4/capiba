@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
-use crate::algedonia_repo::SignalSummaryOut;
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, parse_uf_from_meta, round_2dp,
+    MunicipalityComparisonItem, StateOverviewOut, build_state_metric_summaries, parse_uf_from_meta,
+    state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::geo_repo::{
@@ -28,7 +28,8 @@ use crate::geo_repo::{
 use crate::ledger_repo::utc_now_iso;
 use crate::notifications_repo::{NewAlgedonicNotification, PreviousProvenanceSnapshot};
 use crate::official_index::{
-    OfficialOutcomeBundle, OfficialOutcomeIndexOut, ProvenanceCounts,
+    LatestLoaSummary, OFFICIAL_INDICATOR_KEYS, OfficialBundleInputs, OfficialOutcomeBundle,
+    OfficialOutcomeIndexOut, ProvenanceCounts, RawIndicatorValue, SourceProvenanceInfo,
     assemble_official_outcome_bundle, cents_to_brl,
 };
 use crate::ports::{
@@ -36,9 +37,10 @@ use crate::ports::{
     ResolvedMunicipalityOut, TerritoryStorePort,
 };
 use crate::reputation_repo::{
-    ELIGIBLE_TIERS, OPEN_TIERS, ReputationMetricsOut, ReputationProfileOut,
-    ReputationRankingItemOut, StructuralLoadOut, assemble_structural_load,
-    compute_level1_cue_from_profile, diagnostic_priority_key, format_brl_value, ppm_to_pct_opt,
+    ELIGIBLE_TIERS, MandateAttributionBreakdown, MetricTimeWindow, ReputationMetricsOut,
+    ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, aggregate_reputation_inputs,
+    assemble_structural_load, classify_mandate_signals, compute_level1_cue_from_profile,
+    diagnostic_priority_key, format_brl_value, ppm_to_pct_opt, validate_mandate_status_filter,
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
@@ -49,7 +51,7 @@ use crate::territory_repo::{
 
 use super::capital::{pg_evaluate_qsa_risk_alerts, pg_list_contracts_with_audit};
 use super::ledger::pg_append_ledger_event;
-use super::signals::pg_list_signals;
+use super::signals::pg_list_signals_page_filtered;
 use super::vault_notif_fed::{pg_emit_outbox_event, pg_record_algedonic_notification};
 use super::{PostgresCivicStore, parse_json_obj, pg_err};
 
@@ -211,6 +213,52 @@ pub(crate) async fn pg_ensure_verified_active_osc<C: GenericClient + Sync>(
     Ok(())
 }
 
+pub(crate) async fn pg_resolve_mandate_signals_and_attribution<C: GenericClient + Sync>(
+    client: &C,
+    mandate_id: &str,
+    now_str: &str,
+) -> StoreResult<Option<MandateAttributionBreakdown>> {
+    let meta_row = client
+        .query_opt(
+            "SELECT authority_unit_id, term_start, term_end, status FROM mandates WHERE id = $1",
+            &[&mandate_id],
+        )
+        .await
+        .map_err(|e| pg_err("signal_ids_mandate_auth", e))?;
+    let Some(mr) = meta_row else {
+        return Ok(None);
+    };
+    let auth_id: String = mr.get(0);
+    let term_start: String = mr.get(1);
+    let term_end: Option<String> = mr.get(2);
+    let status: String = mr.get(3);
+
+    let rows = client
+        .query(
+            "SELECT DISTINCT s.id, s.created_at, s.updated_at, s.trust_tier
+             FROM algedonic_signals s
+             LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
+             WHERE (sat.mandate_id = $1 OR s.primary_authority_unit_id = $2 OR (sat.authority_unit_id = $2 AND sat.status <> 'reference_only'))
+               AND s.trust_tier <> 'flagged_anomaly'
+             ORDER BY s.created_at ASC, s.id ASC",
+            &[&mandate_id, &auth_id],
+        )
+        .await
+        .map_err(|e| pg_err("signal_ids_mandate", e))?;
+    let candidates: Vec<(String, String, String, String)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect();
+    Ok(Some(classify_mandate_signals(
+        &auth_id,
+        &term_start,
+        term_end.as_deref(),
+        &status,
+        now_str,
+        &candidates,
+    )))
+}
+
 pub(crate) async fn pg_signal_ids_for_entity<C: GenericClient + Sync>(
     client: &C,
     entity_type: &str,
@@ -245,26 +293,12 @@ pub(crate) async fn pg_signal_ids_for_entity<C: GenericClient + Sync>(
                 .map_err(|e| pg_err("signal_ids_territory", e))?
         }
         "mandate" => {
-            let auth_row = client
-                .query_opt(
-                    "SELECT authority_unit_id FROM mandates WHERE id = $1",
-                    &[&entity_id],
-                )
-                .await
-                .map_err(|e| pg_err("signal_ids_mandate_auth", e))?;
-            let Some(ar) = auth_row else {
-                return Ok(Vec::new());
-            };
-            let auth_id: String = ar.get(0);
-            client
-                .query(
-                    "SELECT DISTINCT signal_id
-                     FROM signal_authority_targets
-                     WHERE mandate_id = $1 OR authority_unit_id = $2",
-                    &[&entity_id, &auth_id],
-                )
-                .await
-                .map_err(|e| pg_err("signal_ids_mandate", e))?
+            let now_str = utc_now_iso();
+            let ids = pg_resolve_mandate_signals_and_attribution(client, entity_id, &now_str)
+                .await?
+                .map(|b| b.signal_ids)
+                .unwrap_or_default();
+            return Ok(ids);
         }
         "contractor" => client
             .query(
@@ -291,6 +325,7 @@ async fn pg_compute_temporal_deltas<C: GenericClient + Sync>(
     signal_ids: &[String],
     now_str: &str,
     authority_filter: Option<&str>,
+    window: Option<MetricTimeWindow<'_>>,
 ) -> StoreResult<TemporalDeltas> {
     if signal_ids.len() < 4 {
         return Ok(TemporalDeltas::default());
@@ -310,22 +345,24 @@ async fn pg_compute_temporal_deltas<C: GenericClient + Sync>(
         return Ok(TemporalDeltas::default());
     }
     let mid = ordered.len() / 2;
-    let earlier = Box::pin(pg_compute_metrics_for_signals(
+    let earlier = Box::pin(pg_compute_metrics_for_signals_windowed(
         client,
         &ordered[..mid],
         now_str,
         1,
         false,
         authority_filter,
+        window,
     ))
     .await?;
-    let recent = Box::pin(pg_compute_metrics_for_signals(
+    let recent = Box::pin(pg_compute_metrics_for_signals_windowed(
         client,
         &ordered[mid..],
         now_str,
         1,
         false,
         authority_filter,
+        window,
     ))
     .await?;
     let diff = |r: Option<i64>, e: Option<i64>| match (r, e) {
@@ -353,6 +390,27 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
     include_temporal_delta: bool,
     authority_filter: Option<&str>,
 ) -> StoreResult<ReputationMetrics> {
+    pg_compute_metrics_for_signals_windowed(
+        client,
+        signal_ids,
+        now_str,
+        min_quorum,
+        include_temporal_delta,
+        authority_filter,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + Sync>(
+    client: &C,
+    signal_ids: &[String],
+    now_str: &str,
+    min_quorum: i64,
+    include_temporal_delta: bool,
+    authority_filter: Option<&str>,
+    window: Option<MetricTimeWindow<'_>>,
+) -> StoreResult<ReputationMetrics> {
     if signal_ids.is_empty() {
         return Ok(compute_anti_shadow_reputation(ReputationInput {
             total_signals: 0,
@@ -367,54 +425,35 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
         }));
     }
 
-    let rows = client
+    let raw_rows = client
         .query(
-            "SELECT id, trust_tier, current_escalation_stage::BIGINT, sla_due_at
+            "SELECT id, trust_tier, current_escalation_stage::BIGINT, sla_due_at, updated_at
              FROM algedonic_signals
              WHERE id = ANY($1)",
             &[&signal_ids],
         )
         .await
         .map_err(|e| pg_err("compute_metrics_signals", e))?;
+    let rows: Vec<(String, String, i64, Option<String>, String)> = raw_rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
 
-    let total = rows.len() as i64;
-    let mut eligible = 0_i64;
-    let mut open_cnt = 0_i64;
-    let mut confirmed = 0_i64;
-    let mut overdue = 0_i64;
-    let mut eligible_ids: Vec<String> = Vec::new();
+    let (_, eligible_ids) = aggregate_reputation_inputs(
+        &rows,
+        &[],
+        now_str,
+        window,
+        min_quorum,
+        TemporalDeltas::default(),
+    );
 
-    for r in rows {
-        let id: String = r.get(0);
-        let tier: String = r.get(1);
-        let stage: i64 = r.get(2);
-        let sla_due: Option<String> = r.get(3);
-        if OPEN_TIERS.contains(&tier.as_str()) {
-            open_cnt += 1;
-        }
-        if ELIGIBLE_TIERS.contains(&tier.as_str()) {
-            eligible += 1;
-            eligible_ids.push(id);
-            if tier == "resolved_confirmed" {
-                confirmed += 1;
-            } else {
-                let is_past_sla = sla_due.as_deref().is_some_and(|s| s < now_str);
-                if tier == "escalated" || stage > 1 || is_past_sla {
-                    overdue += 1;
-                }
-            }
-        }
-    }
-
-    let mut responses_total = 0_i64;
-    let mut contested_responses = 0_i64;
+    let mut event_rows: Vec<(String, String, String)> = Vec::new();
     if !eligible_ids.is_empty() {
-        let row = if let Some(auth_id) = authority_filter.filter(|s| !s.trim().is_empty()) {
+        let raw_ev_rows = if let Some(auth_id) = authority_filter.filter(|s| !s.trim().is_empty()) {
             client
-                .query_one(
-                    "SELECT
-                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)::BIGINT
+                .query(
+                    "SELECT event_kind, COALESCE(response_kind, ''), created_at
                      FROM authority_events
                      WHERE signal_id = ANY($1) AND authority_unit_id = $2",
                     &[&eligible_ids, &auth_id],
@@ -423,10 +462,8 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
                 .map_err(|e| pg_err("compute_metrics_events_auth", e))?
         } else {
             client
-                .query_one(
-                    "SELECT
-                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)::BIGINT
+                .query(
+                    "SELECT event_kind, COALESCE(response_kind, ''), created_at
                      FROM authority_events
                      WHERE signal_id = ANY($1)",
                     &[&eligible_ids],
@@ -434,27 +471,21 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
                 .await
                 .map_err(|e| pg_err("compute_metrics_events", e))?
         };
-        responses_total = row.get(0);
-        contested_responses = row.get(1);
+        event_rows = raw_ev_rows
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
     }
 
     let deltas = if include_temporal_delta {
-        pg_compute_temporal_deltas(client, signal_ids, now_str, authority_filter).await?
+        pg_compute_temporal_deltas(client, signal_ids, now_str, authority_filter, window).await?
     } else {
         TemporalDeltas::default()
     };
 
-    Ok(compute_anti_shadow_reputation(ReputationInput {
-        total_signals: total,
-        eligible_signals: eligible,
-        open_signals: open_cnt,
-        confirmed_resolutions: confirmed,
-        responses_total,
-        contested_responses,
-        overdue_or_escalated: overdue,
-        min_quorum,
-        deltas,
-    }))
+    let (rep_input, _) =
+        aggregate_reputation_inputs(&rows, &event_rows, now_str, window, min_quorum, deltas);
+    Ok(compute_anti_shadow_reputation(rep_input))
 }
 
 pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
@@ -573,8 +604,18 @@ pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("structural_load_prov", e))?
         .get(0);
-    let facilities_count_opt =
-        (raw_facilities_count > 0 || axis_b_ingested > 0).then_some(raw_facilities_count);
+    let axis_b_truncated: i64 = client
+        .query_one(
+            "SELECT COUNT(*)::BIGINT FROM territory_data_provenance
+             WHERE territory_id = $1 AND axis_code = 'B' AND COALESCE(is_truncated, 0) = 1",
+            &[&ref_tid],
+        )
+        .await
+        .map_err(|e| pg_err("structural_load_trunc", e))?
+        .get(0);
+    let facilities_count_opt = (axis_b_truncated == 0
+        && (raw_facilities_count > 0 || axis_b_ingested > 0))
+        .then_some(raw_facilities_count);
 
     Ok(assemble_structural_load(
         &metrics_x10000,
@@ -611,31 +652,31 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
     }
     let prov_and_loa_tid = municipality_tid.unwrap_or_else(|| String::from(territory_id));
 
-    let mut raw_indicators: BTreeMap<String, i64> = BTreeMap::new();
+    let mut raw_indicators: BTreeMap<String, RawIndicatorValue> = BTreeMap::new();
+    let keys_owned: Vec<String> = OFFICIAL_INDICATOR_KEYS
+        .iter()
+        .map(|&s| String::from(s))
+        .collect();
     for tid in &indicator_chain {
         let rows = client
             .query(
-                "SELECT metric_key, metric_value_x10000
+                "SELECT metric_key, metric_value_x10000, reference_year::BIGINT,
+                        COALESCE(is_provisional, 0)::BIGINT, reference_period
                  FROM territory_indicators
                  WHERE territory_id = $1
-                   AND metric_key IN (
-                       'ideb_anos_iniciais',
-                       'ideb_anos_finais',
-                       'taxa_mortalidade_infantil',
-                       'saneamento_adequado_pct',
-                       'taxa_alfabetizacao_pct',
-                       'renda_domiciliar_per_capita_brl',
-                       'pib_per_capita_brl',
-                       'populacao_total',
-                       'populacao_0_17'
-                   )
+                   AND metric_key = ANY($2)
                  ORDER BY reference_year DESC, updated_at DESC, id DESC",
-                &[&tid],
+                &[&tid, &keys_owned],
             )
             .await
             .map_err(|e| pg_err("outcome_indicators", e))?;
         for r in rows {
-            raw_indicators.entry(r.get(0)).or_insert(r.get(1));
+            raw_indicators.entry(r.get(0)).or_insert(RawIndicatorValue {
+                value_x10000: r.get(1),
+                reference_year: r.get(2),
+                is_provisional: r.get::<_, i64>(3) != 0,
+                reference_period: r.get(4),
+            });
         }
     }
 
@@ -647,31 +688,84 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("outcome_loa_fy", e))?
         .and_then(|r| r.get(0));
-    let (loa_authorized_brl, loa_paid_brl, loa_execution_ppm) = if let Some(fy) = latest_fy {
+    let loa = if let Some(fy) = latest_fy {
         let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
         let lr = client
-            .query_one(
-                "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT, COALESCE(SUM(paid_cents), 0)::BIGINT
+            .query(
+                "SELECT loa_function_code,
+                        COALESCE(SUM(authorized_cents), 0)::BIGINT,
+                        COALESCE(SUM(paid_cents), 0)::BIGINT,
+                        CASE
+                            WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                             AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                            THEN 'loa_authorized'
+                            ELSE 'dca_committed'
+                        END,
+                        MAX(COALESCE(is_provisional, 0))::BIGINT
                  FROM budget_execution_loa
-                 WHERE territory_id = $1 AND fiscal_year = $2",
+                 WHERE territory_id = $1 AND fiscal_year = $2
+                 GROUP BY loa_function_code
+                 ORDER BY COALESCE(SUM(authorized_cents), 0) DESC, loa_function_code ASC",
                 &[&prov_and_loa_tid, &fy_i32],
             )
             .await
             .map_err(|e| pg_err("outcome_loa_sum", e))?;
-        let auth_c: i64 = lr.get(0);
-        let paid_c: i64 = lr.get(1);
-        let exec_ppm = if auth_c > 0 {
-            Some(paid_c.saturating_mul(SCALE) / auth_c)
+        let mut total_auth = 0_i64;
+        let mut total_paid = 0_i64;
+        let mut all_loa_authorized = !lr.is_empty();
+        let mut any_provisional = false;
+        let mut functions = Vec::with_capacity(lr.len());
+        for row in lr {
+            let code: String = row.get(0);
+            let auth_c: i64 = row.get(1);
+            let paid_c: i64 = row.get(2);
+            let basis: String = row.get(3);
+            let is_prov = row.get::<_, i64>(4) != 0;
+            total_auth = total_auth.saturating_add(auth_c);
+            total_paid = total_paid.saturating_add(paid_c);
+            if basis != "loa_authorized" {
+                all_loa_authorized = false;
+            }
+            any_provisional |= is_prov;
+            functions.push((code, auth_c, paid_c, basis));
+        }
+        let exec_ppm = if total_auth > 0 {
+            Some(total_paid.saturating_mul(SCALE) / total_auth)
         } else {
             None
         };
-        (
-            Some(cents_to_brl(auth_c)),
-            Some(cents_to_brl(paid_c)),
-            exec_ppm,
-        )
+        LatestLoaSummary {
+            fiscal_year: Some(fy),
+            authorized_brl: Some(cents_to_brl(total_auth)),
+            paid_brl: Some(cents_to_brl(total_paid)),
+            total_execution_ppm: exec_ppm,
+            budget_basis: Some(String::from(if all_loa_authorized {
+                "loa_authorized"
+            } else {
+                "dca_committed"
+            })),
+            is_provisional: any_provisional,
+            functions,
+        }
     } else {
-        (None, None, None)
+        LatestLoaSummary::default()
+    };
+
+    let amend_row = client
+        .query_opt(
+            "SELECT fiscal_year::BIGINT, COALESCE(SUM(allocated_cents), 0)::BIGINT
+             FROM parliamentary_amendments
+             WHERE territory_id = $1
+             GROUP BY fiscal_year
+             ORDER BY fiscal_year DESC
+             LIMIT 1",
+            &[&prov_and_loa_tid],
+        )
+        .await
+        .map_err(|e| pg_err("outcome_amendments", e))?;
+    let (amendments_latest_fy, amendments_allocated_cents) = match amend_row {
+        Some(r) => (Some(r.get(0)), Some(r.get(1))),
+        None => (None, None),
     };
 
     let mut prov = ProvenanceCounts::default();
@@ -700,10 +794,10 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         }
     }
 
-    let mut prov_by_source = BTreeMap::new();
+    let mut prov_by_source: BTreeMap<String, SourceProvenanceInfo> = BTreeMap::new();
     let s_rows = client
         .query(
-            "SELECT source_code, status
+            "SELECT source_code, status, COALESCE(is_truncated, 0)::BIGINT, COALESCE(is_provisional, 0)::BIGINT
              FROM territory_data_provenance
              WHERE territory_id = $1",
             &[&prov_and_loa_tid],
@@ -711,7 +805,14 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("outcome_prov_source", e))?;
     for r in s_rows {
-        prov_by_source.insert(r.get(0), r.get(1));
+        prov_by_source.insert(
+            r.get(0),
+            SourceProvenanceInfo {
+                status: r.get(1),
+                is_truncated: r.get::<_, i64>(2) != 0,
+                is_provisional: r.get::<_, i64>(3) != 0,
+            },
+        );
     }
 
     let fac_row = client
@@ -752,23 +853,7 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
     let signals_count: i64 = bs_row.get(0);
     let facilities_count: i64 = bs_row.get(1);
 
-    let mut pop_total_x10000: Option<i64> = None;
-    for tid in &indicator_chain {
-        let p: Option<i64> = client
-            .query_opt(
-                "SELECT metric_value_x10000 FROM territory_indicators
-                 WHERE territory_id = $1 AND metric_key = 'populacao_total'
-                 ORDER BY reference_year DESC LIMIT 1",
-                &[&tid],
-            )
-            .await
-            .map_err(|e| pg_err("outcome_blind_spot_pop", e))?
-            .map(|r| r.get(0));
-        if p.is_some() {
-            pop_total_x10000 = p;
-            break;
-        }
-    }
+    let pop_total_x10000 = raw_indicators.get("populacao_total").map(|r| r.value_x10000);
     let axis_b_ingested: i64 = client
         .query_one(
             "SELECT COUNT(*)::BIGINT FROM territory_data_provenance
@@ -778,22 +863,32 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("outcome_blind_spot_axis_b", e))?
         .get(0);
+    let axis_b_truncated: i64 = client
+        .query_one(
+            "SELECT COUNT(*)::BIGINT FROM territory_data_provenance
+             WHERE territory_id = $1 AND axis_code = 'B' AND COALESCE(is_truncated, 0) = 1",
+            &[&prov_and_loa_tid],
+        )
+        .await
+        .map_err(|e| pg_err("outcome_blind_spot_axis_b_trunc", e))?
+        .get(0);
 
-    Ok(assemble_official_outcome_bundle(
-        &raw_indicators,
-        loa_authorized_brl,
-        loa_paid_brl,
-        loa_execution_ppm,
-        &prov,
-        &prov_by_source,
+    Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
+        raw_indicators,
+        loa,
+        amendments_latest_fy,
+        amendments_allocated_cents,
+        prov,
+        prov_by_source,
         cnes_count,
         school_count,
         cultural_count,
-        signals_count,
-        facilities_count,
-        pop_total_x10000,
-        axis_b_ingested,
-    ))
+        blind_spot_signals_count: signals_count,
+        blind_spot_facilities_count: facilities_count,
+        blind_spot_pop_total_x10000: pop_total_x10000,
+        blind_spot_axis_b_ingested: axis_b_ingested,
+        blind_spot_axis_b_truncated: axis_b_truncated,
+    }))
 }
 
 pub(crate) async fn pg_evaluate_official_outcome_index<C: GenericClient + Sync>(
@@ -944,7 +1039,7 @@ pub(crate) async fn pg_list_top_territory_mandates<C: GenericClient + Sync>(
                 .query(
                     "SELECT m.id, m.authority_unit_id, m.holder_name, m.role_title, m.party_acronym,
                             v.territory_id, t.name, v.election_year::BIGINT, v.nominal_votes, v.vote_share_ppm,
-                            m.term_status, v.source_name
+                            m.term_status, m.status, v.source_name
                      FROM mandate_territory_votes v
                      JOIN mandates m ON m.id = v.mandate_id
                      JOIN territories t ON t.id = v.territory_id
@@ -977,7 +1072,8 @@ pub(crate) async fn pg_list_top_territory_mandates<C: GenericClient + Sync>(
                             vote_share_ppm: share_ppm,
                             vote_share: (share_ppm as f64) / 1_000_000.0,
                             term_status: r.get(10),
-                            source_name: r.get(11),
+                            status: r.get(11),
+                            source_name: r.get(12),
                         }
                     })
                     .collect());
@@ -1928,7 +2024,8 @@ impl TerritoryStorePort for PostgresCivicStore {
 
             let ind_rows = client
                 .query(
-                    "SELECT metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url
+                    "SELECT metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
+                            COALESCE(is_provisional, 0)::BIGINT, reference_period
                      FROM territory_indicators
                      WHERE territory_id = $1
                      ORDER BY metric_key ASC, reference_year DESC",
@@ -1948,6 +2045,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                         reference_year: r.get(3),
                         source_name: r.get(4),
                         source_url: r.get(5),
+                        is_provisional: r.get::<_, i64>(6) != 0,
+                        reference_period: r.get(7),
                     }
                 })
                 .collect();
@@ -1956,7 +2055,8 @@ impl TerritoryStorePort for PostgresCivicStore {
             let direct_keys: HashSet<String> =
                 indicators.iter().map(|i| i.metric_key.clone()).collect();
             let desc_sql = format!(
-                "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url
+                "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
+                        COALESCE(is_provisional, 0)::BIGINT
                  FROM territory_indicators
                  WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
                    AND territory_id != $1
@@ -1972,6 +2072,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                 max_year: i64,
                 source_name: String,
                 source_url: Option<String>,
+                is_provisional: bool,
                 child_count: usize,
             }
             let mut seen_child_metric: HashSet<(String, String)> = HashSet::new();
@@ -1984,6 +2085,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                 let ref_year: i64 = r.get(4);
                 let source_name: String = r.get(5);
                 let source_url: Option<String> = r.get(6);
+                let is_prov: bool = r.get::<_, i64>(7) != 0;
                 if direct_keys.contains(&metric_key) || !is_summable_indicator(&metric_key, &unit) {
                     continue;
                 }
@@ -1996,9 +2098,11 @@ impl TerritoryStorePort for PostgresCivicStore {
                     max_year: ref_year,
                     source_name,
                     source_url,
+                    is_provisional: false,
                     child_count: 0,
                 });
                 entry.sum_x10000 = entry.sum_x10000.saturating_add(val_x10000);
+                entry.is_provisional |= is_prov;
                 if ref_year > entry.max_year {
                     entry.max_year = ref_year;
                 }
@@ -2019,6 +2123,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                         bucket.source_name, bucket.child_count
                     ),
                     source_url: bucket.source_url,
+                    is_provisional: bucket.is_provisional,
+                    reference_period: None,
                 });
             }
 
@@ -2086,12 +2192,33 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .map(row_to_pg_org)
                 .collect::<StoreResult<Vec<_>>>()?;
 
-            let signals: Vec<SignalSummaryOut> =
-                pg_list_signals(&client, Some(territory_id), None, None, None, 50)
-                    .await?
-                    .into_iter()
-                    .filter(|s| s.trust_tier != "flagged_anomaly")
-                    .collect();
+            let anomaly_sql = format!(
+                "SELECT COUNT(*)::BIGINT FROM algedonic_signals
+                 WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+                   AND trust_tier = 'flagged_anomaly'"
+            );
+            let flagged_anomaly_count: i64 = client
+                .query_one(&anomaly_sql, &[&territory_id])
+                .await
+                .map_err(|e| pg_err("dossier_anomaly_cnt", e))?
+                .get(0);
+
+            let (signals, _) =
+                pg_list_signals_page_filtered(&client, Some(territory_id), None, None, None, true, 50, 0)
+                    .await?;
+
+            let is_sub_municipal = matches!(
+                territory.level.as_str(),
+                "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+            );
+            let data_resolution_note =
+                if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
+                    Some(String::from(
+                        "Dados agregados no município (sem geocodificação de setor)",
+                    ))
+                } else {
+                    None
+                };
 
             Ok(TerritoryDossierOut {
                 territory,
@@ -2102,6 +2229,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                 authorities,
                 community_orgs,
                 signals,
+                flagged_anomaly_count,
+                data_resolution_note,
             })
         })
     }
@@ -2129,7 +2258,10 @@ impl TerritoryStorePort for PostgresCivicStore {
             let rows = client
                 .query(
                     "SELECT territory_id, axis_code, source_code, source_label, status,
-                            reference_year::BIGINT, records_count, source_url, payload_sha256, detail, checked_at
+                            reference_year::BIGINT, records_count, source_total_records,
+                            COALESCE(is_truncated, 0)::BIGINT, reference_period,
+                            COALESCE(is_provisional, 0)::BIGINT, budget_basis,
+                            source_url, payload_sha256, detail, checked_at
                      FROM territory_data_provenance
                      WHERE territory_id = $1
                      ORDER BY axis_code ASC, source_code ASC",
@@ -2147,10 +2279,15 @@ impl TerritoryStorePort for PostgresCivicStore {
                     status: r.get(4),
                     reference_year: r.get(5),
                     records_count: r.get(6),
-                    source_url: r.get(7),
-                    payload_sha256: r.get(8),
-                    detail: r.get(9),
-                    checked_at: r.get(10),
+                    source_total_records: r.get(7),
+                    is_truncated: r.get::<_, i64>(8) != 0,
+                    reference_period: r.get(9),
+                    is_provisional: r.get::<_, i64>(10) != 0,
+                    budget_basis: r.get(11),
+                    source_url: r.get(12),
+                    payload_sha256: r.get(13),
+                    detail: r.get(14),
+                    checked_at: r.get(15),
                 })
                 .collect();
 
@@ -2653,6 +2790,10 @@ impl TerritoryStorePort for PostgresCivicStore {
                     pg_evaluate_qsa_risk_alerts(&client, Some(&id)).await?.len() as i64;
 
                 let ind = &bundle.index.indicators;
+                let data_status_label = state_data_status_label(
+                    i64::from(bundle.index.ingested_sources),
+                    i64::from(bundle.index.measured_zero_sources),
+                );
                 out.push(MunicipalityComparisonItem {
                     id,
                     name,
@@ -2680,6 +2821,9 @@ impl TerritoryStorePort for PostgresCivicStore {
                     inapplicable_sources: bundle.index.inapplicable_sources,
                     entity_omissions_verified: bundle.index.entity_omissions_verified,
                     pending_connectors: bundle.index.pending_connectors,
+                    unavailable_sources: bundle.index.unavailable_sources,
+                    data_status_label,
+                    source_statuses: bundle.source_statuses,
                     epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
                     official_outcome_index: bundle.index,
                 });
@@ -2767,48 +2911,38 @@ impl TerritoryStorePort for PostgresCivicStore {
                 }
             }
 
-            let mut avg_ideb_by_state: HashMap<String, f64> = HashMap::new();
-            let mut avg_renda_by_state: HashMap<String, f64> = HashMap::new();
-            for r in client
+            let ind_rows: Vec<(String, String, String, String, i64)> = client
                 .query(
-                    "SELECT m.parent_id, latest.metric_key, (AVG(latest.metric_value_x10000))::DOUBLE PRECISION
+                    "SELECT m.parent_id, m.id, m.name, latest.metric_key, latest.metric_value_x10000
                      FROM (
                          SELECT DISTINCT ON (territory_id, metric_key)
                                 territory_id, metric_key, metric_value_x10000
                          FROM territory_indicators
-                         WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl')
+                         WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
                          ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
                      ) latest
                      JOIN territories m ON m.id = latest.territory_id AND m.level = 'municipality'
-                     WHERE m.parent_id IS NOT NULL
-                     GROUP BY m.parent_id, latest.metric_key",
+                     WHERE m.parent_id IS NOT NULL",
                     &[],
                 )
                 .await
                 .map_err(|e| pg_err("states_overview_avg", e))?
-            {
-                let sid: String = r.get(0);
-                let key: String = r.get(1);
-                let val = r.get::<_, f64>(2) / 10_000.0;
-                match key.as_str() {
-                    "ideb_anos_iniciais" => {
-                        avg_ideb_by_state.insert(sid, round_2dp(val));
-                    }
-                    "renda_domiciliar_per_capita_brl" => {
-                        avg_renda_by_state.insert(sid, round_2dp(val));
-                    }
-                    _ => {}
-                }
-            }
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+                .collect();
+            let (ideb_summaries, renda_summaries) = build_state_metric_summaries(&ind_rows);
 
             let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
+            let mut zero_by_state: HashMap<String, i64> = HashMap::new();
+            let mut inapp_by_state: HashMap<String, i64> = HashMap::new();
             let mut omissions_by_state: HashMap<String, i64> = HashMap::new();
+            let mut pending_by_state: HashMap<String, i64> = HashMap::new();
+            let mut unavail_by_state: HashMap<String, i64> = HashMap::new();
             for r in client
                 .query(
                     "SELECT t.id, t.level, t.parent_id, p.status, COUNT(*)::BIGINT
                      FROM territory_data_provenance p
                      JOIN territories t ON t.id = p.territory_id
-                     WHERE p.status IN ('ingested', 'entity_omission_verified')
                      GROUP BY t.id, t.level, t.parent_id, p.status",
                     &[],
                 )
@@ -2828,9 +2962,13 @@ impl TerritoryStorePort for PostgresCivicStore {
                 if let Some(sid) = state_id {
                     match status.as_str() {
                         "ingested" => *ingested_by_state.entry(sid).or_insert(0) += cnt,
+                        "measured_zero" => *zero_by_state.entry(sid).or_insert(0) += cnt,
+                        "inapplicable" => *inapp_by_state.entry(sid).or_insert(0) += cnt,
                         "entity_omission_verified" => {
                             *omissions_by_state.entry(sid).or_insert(0) += cnt;
                         }
+                        "connector_pending" => *pending_by_state.entry(sid).or_insert(0) += cnt,
+                        "source_unavailable" => *unavail_by_state.entry(sid).or_insert(0) += cnt,
                         _ => {}
                     }
                 }
@@ -2844,12 +2982,35 @@ impl TerritoryStorePort for PostgresCivicStore {
                 let total_mun: i64 = r.get(3);
                 let active_mun: i64 = r.get(4);
                 let uf = parse_uf_from_meta(meta_raw.as_deref(), Some(&id));
+                let ideb_iniciais_summary = ideb_summaries.get(&id).cloned();
+                let renda_per_capita_summary = renda_summaries.get(&id).cloned();
+                let avg_ideb_iniciais = ideb_iniciais_summary
+                    .as_ref()
+                    .and_then(|s| s.unweighted_mean);
+                let avg_renda_per_capita_brl = renda_per_capita_summary
+                    .as_ref()
+                    .and_then(|s| s.unweighted_mean);
+                let ingested_sources = ingested_by_state.get(&id).copied().unwrap_or(0);
+                let measured_zero_sources = zero_by_state.get(&id).copied().unwrap_or(0);
+                let inapplicable_sources = inapp_by_state.get(&id).copied().unwrap_or(0);
+                let entity_omissions_verified = omissions_by_state.get(&id).copied().unwrap_or(0);
+                let pending_connectors = pending_by_state.get(&id).copied().unwrap_or(0);
+                let unavailable_sources = unavail_by_state.get(&id).copied().unwrap_or(0);
+                let data_status_label =
+                    state_data_status_label(ingested_sources, measured_zero_sources);
                 out.push(StateOverviewOut {
                     facilities_count: fac_by_state.get(&id).copied().unwrap_or(0),
-                    avg_ideb_iniciais: avg_ideb_by_state.get(&id).copied(),
-                    avg_renda_per_capita_brl: avg_renda_by_state.get(&id).copied(),
-                    ingested_sources: ingested_by_state.get(&id).copied().unwrap_or(0),
-                    entity_omissions_verified: omissions_by_state.get(&id).copied().unwrap_or(0),
+                    avg_ideb_iniciais,
+                    avg_renda_per_capita_brl,
+                    ideb_iniciais_summary,
+                    renda_per_capita_summary,
+                    ingested_sources,
+                    entity_omissions_verified,
+                    measured_zero_sources,
+                    inapplicable_sources,
+                    pending_connectors,
+                    unavailable_sources,
+                    data_status_label,
                     state_id: id,
                     uf,
                     name,
@@ -3011,8 +3172,10 @@ impl TerritoryStorePort for PostgresCivicStore {
         territory_scope_id: Option<&'a str>,
         limit: usize,
         min_quorum: Option<i64>,
+        mandate_status: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<Vec<ReputationRankingItemOut>>> {
         Box::pin(async move {
+            let resolved_mandate_status = validate_mandate_status_filter(mandate_status)?;
             if !matches!(
                 entity_type,
                 "authority" | "facility" | "territory" | "mandate" | "contractor"
@@ -3318,21 +3481,29 @@ impl TerritoryStorePort for PostgresCivicStore {
                 }
                 "mandate" => {
                     let mut sql = String::from(
-                        "SELECT m.id, m.holder_name, m.role_title, m.party_acronym,
+                        "SELECT m.id, m.holder_name, m.role_title, m.party_acronym, m.status,
                                 u.name AS office_name,
                                 (SELECT v.territory_id FROM mandate_territory_votes v
                                  WHERE v.mandate_id = m.id ORDER BY v.nominal_votes DESC LIMIT 1) AS top_territory_id
                          FROM mandates m
-                         JOIN authority_units u ON u.id = m.authority_unit_id
-                         WHERE m.status = 'active'",
+                         JOIN authority_units u ON u.id = m.authority_unit_id",
                     );
+                    let mut clauses: Vec<String> = Vec::new();
                     let mut bind: Vec<String> = Vec::new();
+                    if let Some(st) = resolved_mandate_status {
+                        bind.push(String::from(st));
+                        clauses.push(format!("m.status = ${}", bind.len()));
+                    }
                     if let Some(ref ql) = q_like {
                         bind.push(ql.clone());
                         let p = bind.len();
-                        sql.push_str(&format!(
-                            " AND (LOWER(m.holder_name) LIKE ${p} OR LOWER(u.name) LIKE ${p})"
+                        clauses.push(format!(
+                            "(LOWER(m.holder_name) LIKE ${p} OR LOWER(u.name) LIKE ${p})"
                         ));
+                    }
+                    if !clauses.is_empty() {
+                        sql.push_str(" WHERE ");
+                        sql.push_str(&clauses.join(" AND "));
                     }
                     sql.push_str(" ORDER BY m.holder_name ASC");
                     if allowed_scope.is_none() {
@@ -3349,22 +3520,46 @@ impl TerritoryStorePort for PostgresCivicStore {
                         let holder: String = r.get(1);
                         let role_title: String = r.get(2);
                         let party: Option<String> = r.get(3);
-                        let office: String = r.get(4);
-                        let top_terr: Option<String> = r.get(5);
+                        let status: String = r.get(4);
+                        let office: String = r.get(5);
+                        let top_terr: Option<String> = r.get(6);
                         if let Some(ref allowed) = allowed_scope
                             && !top_terr.as_deref().is_some_and(|tid| allowed.contains(tid))
                         {
                             continue;
                         }
-                        let sids = pg_signal_ids_for_entity(&client, "mandate", &id).await?;
-                        let m =
-                            pg_compute_metrics_for_signals(&client, &sids, &now_str, mq, true, None)
+                        let attr =
+                            pg_resolve_mandate_signals_and_attribution(&client, &id, &now_str)
                                 .await?;
+                        let m = if let Some(ref b) = attr {
+                            let win = MetricTimeWindow {
+                                start_iso: &b.term_start,
+                                end_iso: &b.effective_window_end,
+                            };
+                            pg_compute_metrics_for_signals_windowed(
+                                &client,
+                                &b.signal_ids,
+                                &now_str,
+                                mq,
+                                true,
+                                Some(&b.authority_unit_id),
+                                Some(win),
+                            )
+                            .await?
+                        } else {
+                            pg_compute_metrics_for_signals(&client, &[], &now_str, mq, true, None)
+                                .await?
+                        };
                         let load =
                             pg_cached_structural_load(&client, &mut load_cache, &top_terr).await?;
                         let display_name = match party {
                             Some(p) if !p.is_empty() => format!("{holder} ({p})"),
                             _ => holder,
+                        };
+                        let status_badge = match status.as_str() {
+                            "ended" => " · encerrado",
+                            "suspended" => " · suspenso",
+                            _ => "",
                         };
                         let rep: ReputationMetricsOut = m.into();
                         let packed = compute_level1_cue_from_profile(&rep, None).pack();
@@ -3372,7 +3567,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                             entity_type: String::from("mandate"),
                             entity_id: id,
                             name: display_name,
-                            subtitle: format!("{role_title} · {office}"),
+                            subtitle: format!("{role_title} · {office}{status_badge}"),
                             territory_id: top_terr,
                             reputation: rep,
                             structural_load: load,
@@ -3704,10 +3899,28 @@ impl TerritoryStorePort for PostgresCivicStore {
                             .and_then(|v| v.get("territory_id"))
                             .and_then(Value::as_str)
                             .map(String::from);
+                        let attr = pg_resolve_mandate_signals_and_attribution(
+                            &client, entity_id, &now_str,
+                        )
+                        .await?;
                         let rel = json!({
                             "authority_unit_id": auid,
                             "office_name": office,
                             "tse_votes_by_territory": votes,
+                            "mandate_status": attr.as_ref().map(|a| a.status.clone()),
+                            "term_start": attr.as_ref().map(|a| a.term_start.clone()),
+                            "term_end": attr.as_ref().and_then(|a| a.term_end.clone()),
+                            "responsibility_window": attr.as_ref().map(|a| json!({
+                                "start": a.term_start,
+                                "end": a.effective_window_end,
+                            })),
+                            "attribution_breakdown": attr.as_ref().map(|a| json!({
+                                "in_term_signals": a.in_term_signals,
+                                "pre_term_inherited_signals": a.pre_term_inherited_signals,
+                                "excluded_pre_term_closed_signals": a.excluded_pre_term_closed_signals,
+                                "excluded_post_term_signals": a.excluded_post_term_signals,
+                                "excluded_unparseable_signals": a.excluded_unparseable_signals,
+                            })),
                         });
                         (display, format!("{role} · {office}"), tid, rel)
                     }
@@ -3773,11 +3986,35 @@ impl TerritoryStorePort for PostgresCivicStore {
                     _ => unreachable!(),
                 };
 
-            let sids = pg_signal_ids_for_entity(&client, entity_type, entity_id).await?;
-            let auth_filter = (entity_type == "authority").then_some(entity_id);
-            let metrics =
-                pg_compute_metrics_for_signals(&client, &sids, &now_str, mq, true, auth_filter)
-                    .await?;
+            let mandate_attr = if entity_type == "mandate" {
+                pg_resolve_mandate_signals_and_attribution(&client, entity_id, &now_str).await?
+            } else {
+                None
+            };
+            let sids = if let Some(ref attr) = mandate_attr {
+                attr.signal_ids.clone()
+            } else {
+                pg_signal_ids_for_entity(&client, entity_type, entity_id).await?
+            };
+            let auth_filter = match entity_type {
+                "authority" => Some(entity_id),
+                "mandate" => mandate_attr.as_ref().map(|a| a.authority_unit_id.as_str()),
+                _ => None,
+            };
+            let mandate_win = mandate_attr.as_ref().map(|a| MetricTimeWindow {
+                start_iso: &a.term_start,
+                end_iso: &a.effective_window_end,
+            });
+            let metrics = pg_compute_metrics_for_signals_windowed(
+                &client,
+                &sids,
+                &now_str,
+                mq,
+                true,
+                auth_filter,
+                mandate_win,
+            )
+            .await?;
             let load = pg_evaluate_structural_load(&client, territory_id.as_deref()).await?;
             let official_outcome_index = if matches!(entity_type, "territory" | "authority") {
                 pg_evaluate_official_outcome_index(&client, territory_id.as_deref()).await?

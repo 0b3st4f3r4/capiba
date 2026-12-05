@@ -346,9 +346,17 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     let chao2_lb = ssa_dossier["epistemic_blind_spot"]["chao2_total_lower_bound"]
         .as_i64()
         .unwrap();
+    let struct_lb = ssa_dossier["epistemic_blind_spot"]["structural_vulnerability_lower_bound"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(struct_lb, chao2_lb);
+    assert_eq!(
+        ssa_dossier["epistemic_blind_spot"]["estimator_kind"],
+        "official_vulnerability_markers_not_chao2"
+    );
     assert!(
         (2..1_000).contains(&chao2_lb),
-        "Chao2 lower bound must be in real unit scale (not 1_000_000x), got {chao2_lb}"
+        "Structural vulnerability lower bound must be in real unit scale (not 1_000_000x), got {chao2_lb}"
     );
     assert!(
         ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"].is_null(),
@@ -542,6 +550,54 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     .await;
     assert_eq!(st, StatusCode::OK, "compare failed: {cmp}");
     assert_eq!(cmp.as_array().unwrap().len(), 2);
+
+    // 7. DEC-032(c) paginação de /api/signals e DEC-037(b) k-anonimato público (sem vazar reporter_pseudonym_hash)
+    use tower::ServiceExt;
+    let pg_req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/api/signals?territory_id=br-pe-recife&limit=2&cursor=0")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let pg_resp = app.clone().oneshot(pg_req).await.expect("signals page resp");
+    assert_eq!(pg_resp.status(), StatusCode::OK);
+    let total_hdr: usize = pg_resp
+        .headers()
+        .get("x-capiba-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("x-capiba-total-count");
+    let next_cursor_hdr = pg_resp
+        .headers()
+        .get("x-capiba-next-cursor")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    assert!(total_hdr >= 3);
+    assert_eq!(next_cursor_hdr.as_deref(), Some("2"));
+
+    let (st_bad_cur, _) = send(&app, Method::GET, "/api/signals?cursor=not_an_int", None, None).await;
+    assert_eq!(st_bad_cur, StatusCode::BAD_REQUEST);
+
+    // k-anonimato (DEC-037(b)): rotas públicas não vazam reporter_pseudonym_hash nem pseudônimos crus
+    let (_, sigs_pub) = send(&app, Method::GET, "/api/signals?territory_id=br-pe-recife", None, None).await;
+    let sigs_str = serde_json::to_string(&sigs_pub).unwrap();
+    assert!(!sigs_str.contains("reporter_pseudonym_hash"));
+    assert!(!sigs_str.contains("codd-2a-rep-"));
+
+    let (_, led_ver) = send(&app, Method::GET, "/api/ledger/verify", None, None).await;
+    let led_str = serde_json::to_string(&led_ver).unwrap();
+    assert!(!led_str.contains("reporter_pseudonym_hash"));
+    assert!(!led_str.contains("codd-2a-rep-"));
+
+    // 8. DEC-023 filtro mandate_status + rejeição 400
+    let (st_bad_ms, _) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/rankings?entity_type=mandate&mandate_status=bogus",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_ms, StatusCode::BAD_REQUEST);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

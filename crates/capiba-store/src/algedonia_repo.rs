@@ -1981,14 +1981,17 @@ pub fn submit_community_attestation(
     })
 }
 
-pub fn list_signals(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_signals_page_filtered(
     conn: &Connection,
     territory_id: Option<&str>,
     policy_domain_code: Option<&str>,
     trust_tier: Option<&str>,
     min_stage: Option<i64>,
+    exclude_flagged_anomalies: bool,
     limit: usize,
-) -> StoreResult<Vec<SignalSummaryOut>> {
+    offset: usize,
+) -> StoreResult<(Vec<SignalSummaryOut>, i64)> {
     let mut clauses: Vec<String> = Vec::new();
     let mut bind: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -2004,23 +2007,75 @@ pub fn list_signals(
         clauses.push(String::from("s.trust_tier = ?"));
         bind.push(rusqlite::types::Value::Text(String::from(tier)));
     }
+    if exclude_flagged_anomalies {
+        clauses.push(String::from("s.trust_tier != 'flagged_anomaly'"));
+    }
     if let Some(ms) = min_stage {
         clauses.push(String::from("s.current_escalation_stage >= ?"));
         bind.push(rusqlite::types::Value::Integer(ms));
     }
 
-    let mut sql = String::from(SIGNAL_SUMMARY_SELECT);
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
-    sql.push_str(" ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC LIMIT ?");
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    let count_sql = format!("SELECT COUNT(*) FROM algedonic_signals s{where_sql}");
+    let total_count: i64 =
+        conn.query_row(&count_sql, params_from_iter(bind.iter()), |r| r.get(0))?;
+
+    let sql = format!(
+        "{SIGNAL_SUMMARY_SELECT}{where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ? OFFSET ?"
+    );
     bind.push(rusqlite::types::Value::Integer(limit as i64));
+    bind.push(rusqlite::types::Value::Integer(offset as i64));
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(params_from_iter(bind.iter()), row_to_signal_summary)?
         .collect::<Result<Vec<_>, _>>()?;
+    Ok((rows, total_count))
+}
+
+pub fn list_signals_page(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    trust_tier: Option<&str>,
+    min_stage: Option<i64>,
+    limit: usize,
+    offset: usize,
+) -> StoreResult<(Vec<SignalSummaryOut>, i64)> {
+    list_signals_page_filtered(
+        conn,
+        territory_id,
+        policy_domain_code,
+        trust_tier,
+        min_stage,
+        false,
+        limit,
+        offset,
+    )
+}
+
+pub fn list_signals(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    policy_domain_code: Option<&str>,
+    trust_tier: Option<&str>,
+    min_stage: Option<i64>,
+    limit: usize,
+) -> StoreResult<Vec<SignalSummaryOut>> {
+    let (rows, _) = list_signals_page(
+        conn,
+        territory_id,
+        policy_domain_code,
+        trust_tier,
+        min_stage,
+        limit,
+        0,
+    )?;
     Ok(rows)
 }
 

@@ -16,7 +16,7 @@ use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
     SignalSummaryOut, SubmitSignalInput, confirm_community_resolution, contest_authority_response,
     corroborate_signal_with_nullifier, escalate_overdue_signal, generate_verifiable_dossier,
-    get_signal_detail, list_signals, record_authority_response, submit_community_attestation,
+    get_signal_detail, list_signals, list_signals_page, record_authority_response, submit_community_attestation,
     submit_signal,
 };
 use crate::auth_repo::{
@@ -77,7 +77,7 @@ use crate::pqc::{HybridKeypair, consume_capability};
 use crate::reputation_repo::{
     ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
     evaluate_structural_load, find_similar_open_signals, get_entity_reputation_profile,
-    get_reputation_rankings_scoped, refresh_all_territory_stoch_snapshots,
+    get_reputation_rankings_with_status, refresh_all_territory_stoch_snapshots,
     refresh_territory_stoch_snapshot,
 };
 use crate::routing_repo::{
@@ -667,12 +667,22 @@ impl TerritoryStorePort for SqliteCivicStore {
         territory_scope_id: Option<&'a str>,
         limit: usize,
         min_quorum: Option<i64>,
+        mandate_status: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<Vec<ReputationRankingItemOut>>> {
         let et = entity_type.to_owned();
         let q = query.map(str::to_owned);
         let scope = territory_scope_id.map(str::to_owned);
+        let ms = mandate_status.map(str::to_owned);
         Box::pin(self.run_read(move |conn| {
-            get_reputation_rankings_scoped(conn, &et, q.as_deref(), scope.as_deref(), limit, min_quorum)
+            get_reputation_rankings_with_status(
+                conn,
+                &et,
+                q.as_deref(),
+                scope.as_deref(),
+                limit,
+                min_quorum,
+                ms.as_deref(),
+            )
         }))
     }
 
@@ -970,6 +980,31 @@ impl SignalStorePort for SqliteCivicStore {
                 tier.as_deref(),
                 min_stage,
                 limit,
+            )
+        }))
+    }
+
+    fn list_signals_page<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        trust_tier: Option<&'a str>,
+        min_stage: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<SignalSummaryOut>, i64)>> {
+        let tid = territory_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        let tier = trust_tier.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_signals_page(
+                conn,
+                tid.as_deref(),
+                dom.as_deref(),
+                tier.as_deref(),
+                min_stage,
+                limit,
+                offset,
             )
         }))
     }

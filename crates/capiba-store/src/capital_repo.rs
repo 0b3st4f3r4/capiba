@@ -87,6 +87,8 @@ pub struct ContractAuditOut {
     pub applied_silence_threshold_cents: Option<i64>,
     #[serde(default)]
     pub threshold_basis: Option<String>,
+    #[serde(default)]
+    pub budget_basis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +111,12 @@ pub struct LoaExecutionOut {
     pub execution_pct: f64,
     pub source_name: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub budget_basis: String,
+    #[serde(default)]
+    pub reference_period: Option<String>,
+    #[serde(default)]
+    pub is_provisional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,10 +183,16 @@ fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
 fn resolve_territory_silence_threshold(
     conn: &Connection,
     territory_id: &str,
-) -> StoreResult<(i64, &'static str)> {
-    let loa_authorized_cents: Option<i64> = conn
+) -> StoreResult<(i64, &'static str, Option<String>)> {
+    let loa_row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT COALESCE(SUM(authorized_cents), 0)
+            "SELECT COALESCE(SUM(authorized_cents), 0),
+                    CASE
+                        WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                         AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
+                        THEN 'loa_authorized'
+                        ELSE 'dca_committed'
+                    END
              FROM budget_execution_loa
              WHERE territory_id = ?1
              GROUP BY fiscal_year
@@ -186,9 +200,13 @@ fn resolve_territory_silence_threshold(
              ORDER BY fiscal_year DESC
              LIMIT 1",
             [territory_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    let (loa_authorized_cents, budget_basis) = match loa_row {
+        Some((cents, basis)) => (Some(cents), Some(basis)),
+        None => (None, None),
+    };
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
         conn.query_row(
@@ -207,10 +225,8 @@ fn resolve_territory_silence_threshold(
     let population = pop_x10000
         .filter(|&v| v >= 10_000)
         .map(|v| v / 10_000);
-    Ok(effective_high_value_silence_cents(
-        loa_authorized_cents,
-        population,
-    ))
+    let (threshold, basis) = effective_high_value_silence_cents(loa_authorized_cents, population);
+    Ok((threshold, basis, budget_basis))
 }
 
 fn evaluate_raw_contract_with_threshold(
@@ -218,6 +234,7 @@ fn evaluate_raw_contract_with_threshold(
     raw: RawContractRow,
     silence_threshold_cents: i64,
     threshold_basis: &'static str,
+    budget_basis: Option<String>,
 ) -> StoreResult<ContractAuditOut> {
     let mut fac_stmt = conn.prepare(
         "SELECT f.id, f.name, f.facility_type, f.territory_id
@@ -329,12 +346,13 @@ fn evaluate_raw_contract_with_threshold(
         source_url: raw.source_url,
         applied_silence_threshold_cents: Some(silence_threshold_cents),
         threshold_basis: Some(String::from(threshold_basis)),
+        budget_basis,
     })
 }
 
 fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
-    let (threshold, basis) = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
-    evaluate_raw_contract_with_threshold(conn, raw, threshold, basis)
+    let (threshold, basis, budget_basis) = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
+    evaluate_raw_contract_with_threshold(conn, raw, threshold, basis, budget_basis)
 }
 
 pub fn list_contracts_with_audit(
@@ -401,17 +419,17 @@ pub fn list_contracts_with_audit_scoped(
         .query_map(params_from_iter(bind.iter()), parse_raw_contract_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut threshold_cache: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
+    let mut threshold_cache: BTreeMap<String, (i64, &'static str, Option<String>)> = BTreeMap::new();
     let mut out = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
-        let (threshold, basis) = if let Some(&cached) = threshold_cache.get(&raw.territory_id) {
-            cached
+        let (threshold, basis, budget_basis) = if let Some(cached) = threshold_cache.get(&raw.territory_id) {
+            cached.clone()
         } else {
             let resolved = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
-            threshold_cache.insert(raw.territory_id.clone(), resolved);
+            threshold_cache.insert(raw.territory_id.clone(), resolved.clone());
             resolved
         };
-        let ev = evaluate_raw_contract_with_threshold(conn, raw, threshold, basis)?;
+        let ev = evaluate_raw_contract_with_threshold(conn, raw, threshold, basis, budget_basis)?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -443,6 +461,7 @@ pub fn get_silent_high_value_audit_queue_scoped(
                 let effective_threshold = if let Some(explicit) = min_value_cents {
                     c.applied_silence_threshold_cents = Some(explicit);
                     c.threshold_basis = Some(String::from("explicit_min_value_cents"));
+                    c.budget_basis = None;
                     if c.total_value_cents >= explicit {
                         c.observability_status =
                             String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
@@ -1415,7 +1434,10 @@ pub fn get_loa_execution(
                 b.policy_domain_code, pd.popular_label AS domain_label,
                 b.fiscal_year, b.loa_function_code,
                 b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
-                b.source_name, b.source_url
+                b.source_name, b.source_url,
+                COALESCE(b.budget_basis, 'dca_committed'),
+                b.reference_period,
+                COALESCE(b.is_provisional, 0)
          FROM budget_execution_loa b
          JOIN policy_domains pd ON pd.code = b.policy_domain_code
          JOIN territories t ON t.id = b.territory_id",
@@ -1455,6 +1477,9 @@ pub fn get_loa_execution(
                 execution_pct: ppm_to_pct(exec_ppm),
                 source_name: r.get(12)?,
                 source_url: r.get(13)?,
+                budget_basis: r.get(14)?,
+                reference_period: r.get(15)?,
+                is_provisional: r.get::<_, i64>(16)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
