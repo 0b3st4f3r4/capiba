@@ -536,9 +536,20 @@ pub fn persist_cnes_facilities_db(
 ) -> StoreResult<usize> {
     let uf_low = uf.to_lowercase();
     let prefix = format!("{uf_low}-{}", slugify(city_name));
-    let sec_saude = find_managing_authority_for_domain_db(tx, mun_tid, "saude")
-        .unwrap_or_else(|| format!("sec-saude-{prefix}"));
-    let ses_uf = format!("ses-{uf_low}");
+    let sec_saude: Option<String> = find_managing_authority_for_domain_db(tx, mun_tid, "saude");
+    let ses_uf_candidate = format!("ses-{uf_low}");
+    let ses_uf: Option<String> = tx
+        .query_opt(
+            "SELECT id FROM authority_units WHERE id = ?1",
+            &[SqlParam::from(ses_uf_candidate.as_str())],
+        )?
+        .and_then(|r| r.get_string(0).ok());
+    let ms_br: Option<String> = tx
+        .query_opt(
+            "SELECT id FROM authority_units WHERE id = 'ms-br'",
+            &[],
+        )?
+        .and_then(|r| r.get_string(0).ok());
 
     let upsert_fac_sql = "INSERT INTO public_facilities (
             id, territory_id, facility_type, managing_sphere, policy_domain_code,
@@ -550,6 +561,7 @@ pub fn persist_cnes_facilities_db(
             territory_id = EXCLUDED.territory_id,
             facility_type = EXCLUDED.facility_type,
             managing_sphere = EXCLUDED.managing_sphere,
+            managing_authority_id = COALESCE(EXCLUDED.managing_authority_id, public_facilities.managing_authority_id),
             name = EXCLUDED.name,
             address = EXCLUDED.address,
             lat = COALESCE(EXCLUDED.lat, public_facilities.lat),
@@ -561,10 +573,10 @@ pub fn persist_cnes_facilities_db(
     for cf in items {
         let terr_id = bairro_idx.resolve(mun_tid, cf.neighborhood.as_deref());
         let fid = format!("fac-{prefix}-cnes-{}", cf.cnes_code);
-        let managing_auth = if cf.managing_sphere == "state" {
-            ses_uf.as_str()
-        } else {
-            sec_saude.as_str()
+        let managing_auth: Option<&str> = match cf.managing_sphere {
+            "state" => ses_uf.as_deref().or(sec_saude.as_deref()),
+            "federal" => ms_br.as_deref().or(sec_saude.as_deref()),
+            _ => sec_saude.as_deref(),
         };
         let meta_json = json!({"cnes": cf.cnes_code, "official": true}).to_string();
         tx.execute(
@@ -598,7 +610,10 @@ pub async fn sync_cnes_batch_db(
     limit: Option<usize>,
 ) -> StoreResult<CnesBatchReport> {
     db.init_schema()?;
-    let targets = resolve_target_municipalities_db(db, uf_filter)?;
+    let mut targets = resolve_target_municipalities_db(db, uf_filter)?;
+    targets
+        .list
+        .sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| a.id.cmp(&b.id)));
     let selected: Vec<_> = match limit {
         Some(n) if n > 0 => targets.list.into_iter().take(n).collect(),
         _ => targets.list,
@@ -732,6 +747,62 @@ mod tests {
             }
             other => panic!("expected Ingested, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn persist_cnes_allows_null_authority_without_fk_failure_on_inactive_municipality() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-caruaru', NULL, 'municipality', 'Caruaru', '2604106', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let b_idx = BairroIndex::load_for_municipalities_db(&db, &["br-pe-caruaru"]).expect("idx");
+        let facilities = vec![
+            CnesFacility {
+                cnes_code: String::from("1112223"),
+                name: String::from("UBS Centro"),
+                facility_type: "ubs",
+                managing_sphere: "municipal",
+                address: String::from("Rua Principal"),
+                neighborhood: None,
+                lat: Some(-8.28),
+                lon: Some(-35.97),
+            },
+            CnesFacility {
+                cnes_code: String::from("4445556"),
+                name: String::from("Hospital Regional"),
+                facility_type: "hospital_or_upa",
+                managing_sphere: "state",
+                address: String::from("Av Estadual"),
+                neighborhood: None,
+                lat: Some(-8.29),
+                lon: Some(-35.98),
+            },
+        ];
+
+        let inserted = db
+            .in_transaction(|tx| {
+                persist_cnes_facilities_db(
+                    tx,
+                    "br-pe-caruaru",
+                    "PE",
+                    "Caruaru",
+                    Some(-8.28),
+                    Some(-35.97),
+                    &facilities,
+                    &b_idx,
+                    "2026-12-05T00:00:00Z",
+                )
+            })
+            .expect("persist without FK failure");
+        assert_eq!(inserted, 2);
     }
 }
 
