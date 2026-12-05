@@ -110,6 +110,11 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
                 s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(790_000)),
                 theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(700_000)),
                 reserve_i64: 1_000,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: None,
+                population_n: None,
+                n_obs: 3,
                 absorbed: false,
                 source_payload_sha256: bronze_ref.sha256_hex.clone(),
             }],
@@ -242,6 +247,41 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
     )
     .await;
     assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 6. Time-travel snapshots & trajetórias Iceberg e 404 antes de sincronizar diagnostics
+    let (st, s_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/snapshots?as_of_snapshot_id=1&uf=PE",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snaps: Value = serde_json::from_slice(&s_bytes).unwrap();
+    assert_eq!(snaps.as_array().unwrap().len(), 1);
+
+    let (st, t_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/trajectories/br-pe-recife?from_year=2025&to_year=2025",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let traj: Value = serde_json::from_slice(&t_bytes).unwrap();
+    assert_eq!(traj["points"].as_array().unwrap().len(), 1);
+
+    let (st, _) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/trajectories/br-pe-recife?from_year=2026&to_year=2024",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_raw(&app, Method::GET, "/api/lakehouse/diagnostics", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -381,6 +421,54 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
         capiba_lakehouse::geo::PMTILES_V3_COMPRESSION_GZIP
     );
     assert!(hdr.tile_data_bytes > 0);
+
+    // 4. GET /api/lakehouse/diagnostics após sync_lakehouse
+    let (st, d_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/diagnostics", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let diag: Value = serde_json::from_slice(&d_bytes).unwrap();
+    assert_eq!(diag["spot_check_rate_ppm"], 50_000);
+    assert!(diag["threshold_bunching"]["min_quorum"].as_u64() == Some(5));
+
+    // 5. GET /api/lakehouse/snapshots é estritamente read-only em disco (não sobrescreve latest.json)
+    let gold_json_path = lakehouse_dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.json");
+    let gold_json_before = std::fs::read(&gold_json_path).expect("read gold latest.json");
+    let (st, snap_pe_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/snapshots?uf=PE", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_pe: Value = serde_json::from_slice(&snap_pe_bytes).unwrap();
+    assert!(!snap_pe.as_array().unwrap().is_empty());
+
+    let (st, snap_empty_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/snapshots?as_of_snapshot_id=0&uf=ZZ",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_empty: Value = serde_json::from_slice(&snap_empty_bytes).unwrap();
+    assert!(snap_empty.as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(&gold_json_path).expect("read gold latest.json after"),
+        gold_json_before
+    );
+
+    // 6. GET /api/lakehouse/trajectories/{id}: 200 OK, 400 em faixa invertida, 404 para desconhecido
+    let (st, traj_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/trajectories/br-pe-recife", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let traj: Value = serde_json::from_slice(&traj_bytes).unwrap();
+    assert!(!traj["points"].as_array().unwrap().is_empty());
+
+    let (st, _) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/trajectories/br-pe-recife?from_year=2026&to_year=2024",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_raw(&app, Method::GET, "/api/lakehouse/trajectories/br-zz-inexistente", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

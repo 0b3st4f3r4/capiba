@@ -11,6 +11,7 @@
 //! - [`vector`]: Busca híbrida BM25 + vetorial sob as 4 travas estocológicas para LLM conectada.
 
 pub mod bronze;
+pub mod diagnostics;
 pub mod error;
 pub mod geo;
 pub mod graph;

@@ -82,6 +82,11 @@ fn silver_indicators_schema() -> Arc<Schema> {
         Field::new("reserve_i64", DataType::Int64, false),
         Field::new("absorbed", DataType::Boolean, false),
         Field::new("source_payload_sha256", DataType::Utf8, false),
+        Field::new("reserve_known", DataType::Boolean, false),
+        Field::new("is_provisional", DataType::Boolean, false),
+        Field::new("reference_period", DataType::Utf8, true),
+        Field::new("population_n", DataType::Int64, true),
+        Field::new("n_obs", DataType::Int64, false),
     ]))
 }
 
@@ -96,6 +101,9 @@ fn gold_snapshots_schema() -> Arc<Schema> {
         Field::new("s_vital_ppm", DataType::Int64, true),
         Field::new("s_gov_ppm", DataType::Int64, true),
         Field::new("bitemporal_responsibility_ppm", DataType::Int64, true),
+        Field::new("bitemporal_ex_ante_ppm", DataType::Int64, true),
+        Field::new("bitemporal_kairos_ppm", DataType::Int64, true),
+        Field::new("bitemporal_ex_post_ppm", DataType::Int64, true),
         Field::new("lpa_mu_ppm", DataType::Int64, false),
         Field::new("lpa_lambda_ppm", DataType::Int64, false),
         Field::new("lpa_certainty_ppm", DataType::Int64, false),
@@ -202,6 +210,11 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
     let mut reserve_i64 = Int64Builder::new();
     let mut absorbed = BooleanBuilder::new();
     let mut source_sha = StringBuilder::new();
+    let mut reserve_known = BooleanBuilder::new();
+    let mut is_provisional = BooleanBuilder::new();
+    let mut reference_period = StringBuilder::new();
+    let mut population_n = Int64Builder::new();
+    let mut n_obs = Int64Builder::new();
 
     for row in rows {
         let SilverRow::OfficialIndicator {
@@ -214,6 +227,11 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
             s_gov_ppm,
             theta_basin_ppm,
             reserve_i64: res,
+            reserve_known: res_known,
+            is_provisional: is_prov,
+            reference_period: ref_per,
+            population_n: pop_n,
+            n_obs: obs_cnt,
             absorbed: abs,
             source_payload_sha256: sha,
         } = row
@@ -237,6 +255,14 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
         reserve_i64.append_value(*res);
         absorbed.append_value(*abs);
         source_sha.append_value(sha);
+        reserve_known.append_value(*res_known);
+        is_provisional.append_value(*is_prov);
+        match ref_per {
+            Some(rp) => reference_period.append_value(rp),
+            None => reference_period.append_null(),
+        }
+        push_opt_i64(&mut population_n, *pop_n);
+        n_obs.append_value(*obs_cnt);
     }
 
     let columns: Vec<ArrayRef> = vec![
@@ -255,6 +281,11 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
         Arc::new(reserve_i64.finish()),
         Arc::new(absorbed.finish()),
         Arc::new(source_sha.finish()),
+        Arc::new(reserve_known.finish()),
+        Arc::new(is_provisional.finish()),
+        Arc::new(reference_period.finish()),
+        Arc::new(population_n.finish()),
+        Arc::new(n_obs.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_batch", e))?;
     write_batch_parquet(&batch, path)
@@ -285,6 +316,11 @@ pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<Silver
         let res = down_i64(&batch, 12)?;
         let abs = down_bool(&batch, 13)?;
         let sha = down_str(&batch, 14)?;
+        let res_known = down_bool(&batch, 15)?;
+        let is_prov = down_bool(&batch, 16)?;
+        let ref_per = down_str(&batch, 17)?;
+        let pop_n = down_i64(&batch, 18)?;
+        let n_obs = down_i64(&batch, 19)?;
 
         for i in 0..batch.num_rows() {
             out.push(SilverRow::OfficialIndicator {
@@ -309,6 +345,11 @@ pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<Silver
                     codd_tag: th_t.value(i),
                 },
                 reserve_i64: res.value(i),
+                reserve_known: res_known.value(i),
+                is_provisional: is_prov.value(i),
+                reference_period: ref_per.is_valid(i).then(|| ref_per.value(i).to_owned()),
+                population_n: pop_n.is_valid(i).then(|| pop_n.value(i)),
+                n_obs: n_obs.value(i),
                 absorbed: abs.value(i),
                 source_payload_sha256: sha.value(i).to_owned(),
             });
@@ -326,6 +367,10 @@ pub struct SilverTerritoryMetricRow {
     pub metric_value_x10000: i64,
     pub unit: String,
     pub source_name: String,
+    #[serde(default)]
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub reference_period: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +399,8 @@ pub fn write_silver_territory_metrics_parquet(
         Field::new("metric_value_x10000", DataType::Int64, false),
         Field::new("unit", DataType::Utf8, false),
         Field::new("source_name", DataType::Utf8, false),
+        Field::new("is_provisional", DataType::Boolean, false),
+        Field::new("reference_period", DataType::Utf8, true),
     ]));
     verify_zero_float_schema(&schema)?;
 
@@ -364,6 +411,8 @@ pub fn write_silver_territory_metrics_parquet(
     let mut metric_value = Int64Builder::new();
     let mut unit = StringBuilder::new();
     let mut source_name = StringBuilder::new();
+    let mut is_provisional = BooleanBuilder::new();
+    let mut reference_period = StringBuilder::new();
 
     for r in rows {
         territory_id.append_value(&r.territory_id);
@@ -373,6 +422,11 @@ pub fn write_silver_territory_metrics_parquet(
         metric_value.append_value(r.metric_value_x10000);
         unit.append_value(&r.unit);
         source_name.append_value(&r.source_name);
+        is_provisional.append_value(r.is_provisional);
+        match r.reference_period.as_deref() {
+            Some(rp) => reference_period.append_value(rp),
+            None => reference_period.append_null(),
+        }
     }
 
     let columns: Vec<ArrayRef> = vec![
@@ -383,6 +437,8 @@ pub fn write_silver_territory_metrics_parquet(
         Arc::new(metric_value.finish()),
         Arc::new(unit.finish()),
         Arc::new(source_name.finish()),
+        Arc::new(is_provisional.finish()),
+        Arc::new(reference_period.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_metrics_batch", e))?;
     write_batch_parquet(&batch, path)
@@ -460,6 +516,9 @@ pub fn write_gold_snapshots_parquet(
     let mut s_vital = Int64Builder::new();
     let mut s_gov = Int64Builder::new();
     let mut bitemporal = Int64Builder::new();
+    let mut bitemp_ex_ante = Int64Builder::new();
+    let mut bitemp_kairos = Int64Builder::new();
+    let mut bitemp_ex_post = Int64Builder::new();
     let mut mu = Int64Builder::new();
     let mut lambda = Int64Builder::new();
     let mut certainty = Int64Builder::new();
@@ -480,6 +539,9 @@ pub fn write_gold_snapshots_parquet(
         push_opt_i64(&mut s_vital, r.s_vital_ppm);
         push_opt_i64(&mut s_gov, r.s_gov_ppm);
         push_opt_i64(&mut bitemporal, r.bitemporal_responsibility_ppm);
+        push_opt_i64(&mut bitemp_ex_ante, r.bitemporal_ex_ante_ppm);
+        push_opt_i64(&mut bitemp_kairos, r.bitemporal_kairos_ppm);
+        push_opt_i64(&mut bitemp_ex_post, r.bitemporal_ex_post_ppm);
         mu.append_value(r.lpa_mu_ppm);
         lambda.append_value(r.lpa_lambda_ppm);
         certainty.append_value(r.lpa_certainty_ppm);
@@ -504,6 +566,9 @@ pub fn write_gold_snapshots_parquet(
         Arc::new(s_vital.finish()),
         Arc::new(s_gov.finish()),
         Arc::new(bitemporal.finish()),
+        Arc::new(bitemp_ex_ante.finish()),
+        Arc::new(bitemp_kairos.finish()),
+        Arc::new(bitemp_ex_post.finish()),
         Arc::new(mu.finish()),
         Arc::new(lambda.finish()),
         Arc::new(certainty.finish()),
@@ -537,15 +602,18 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
         let vit = down_i64(&batch, 6)?;
         let gov = down_i64(&batch, 7)?;
         let bit = down_i64(&batch, 8)?;
-        let mu = down_i64(&batch, 9)?;
-        let lam = down_i64(&batch, 10)?;
-        let cert = down_i64(&batch, 11)?;
-        let cont = down_i64(&batch, 12)?;
-        let over = down_bool(&batch, 13)?;
-        let theta = down_i64(&batch, 14)?;
-        let abs = down_bool(&batch, 15)?;
-        let ruin = down_u32(&batch, 16)?;
-        let sha = down_str(&batch, 17)?;
+        let bit_ante = down_i64(&batch, 9)?;
+        let bit_kairos = down_i64(&batch, 10)?;
+        let bit_post = down_i64(&batch, 11)?;
+        let mu = down_i64(&batch, 12)?;
+        let lam = down_i64(&batch, 13)?;
+        let cert = down_i64(&batch, 14)?;
+        let cont = down_i64(&batch, 15)?;
+        let over = down_bool(&batch, 16)?;
+        let theta = down_i64(&batch, 17)?;
+        let abs = down_bool(&batch, 18)?;
+        let ruin = down_u32(&batch, 19)?;
+        let sha = down_str(&batch, 20)?;
 
         for i in 0..batch.num_rows() {
             out.push(GoldTerritorySnapshot {
@@ -558,6 +626,9 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
                 s_vital_ppm: vit.is_valid(i).then(|| vit.value(i)),
                 s_gov_ppm: gov.is_valid(i).then(|| gov.value(i)),
                 bitemporal_responsibility_ppm: bit.is_valid(i).then(|| bit.value(i)),
+                bitemporal_ex_ante_ppm: bit_ante.is_valid(i).then(|| bit_ante.value(i)),
+                bitemporal_kairos_ppm: bit_kairos.is_valid(i).then(|| bit_kairos.value(i)),
+                bitemporal_ex_post_ppm: bit_post.is_valid(i).then(|| bit_post.value(i)),
                 lpa_mu_ppm: mu.value(i),
                 lpa_lambda_ppm: lam.value(i),
                 lpa_certainty_ppm: cert.value(i),
@@ -1141,6 +1212,11 @@ mod tests {
                 s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Inapplicable),
                 theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::NotAskable),
                 reserve_i64: 1_234,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: Some(String::from("2025-Q4")),
+                population_n: Some(1_500_000),
+                n_obs: 4,
                 absorbed: false,
                 source_payload_sha256: String::from("a").repeat(64),
             },
@@ -1161,6 +1237,9 @@ mod tests {
             s_vital_ppm: None,
             s_gov_ppm: Some(810_000),
             bitemporal_responsibility_ppm: Some(690_000),
+            bitemporal_ex_ante_ppm: Some(720_000),
+            bitemporal_kairos_ppm: Some(800_000),
+            bitemporal_ex_post_ppm: Some(690_000),
             lpa_mu_ppm: 700_000,
             lpa_lambda_ppm: 100_000,
             lpa_certainty_ppm: 600_000,

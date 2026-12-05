@@ -250,10 +250,22 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             post(ledger::ledger_checkpoint_handler),
         )
         .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
-        // Lakehouse Público Estocológico (Manifesto Fork Pacífico, Grafo CSR e PMTiles HTTP 206)
+        // Lakehouse Público Estocológico (Manifesto Fork Pacífico, Time-Travel, Trajetórias, Diagnósticos, Grafo CSR e PMTiles HTTP 206)
         .route(
             "/api/lakehouse/manifest",
             get(lakehouse::lakehouse_manifest_handler),
+        )
+        .route(
+            "/api/lakehouse/snapshots",
+            get(lakehouse::lakehouse_gold_snapshots_handler),
+        )
+        .route(
+            "/api/lakehouse/trajectories/{territory_id}",
+            get(lakehouse::lakehouse_trajectory_handler),
+        )
+        .route(
+            "/api/lakehouse/diagnostics",
+            get(lakehouse::lakehouse_diagnostics_handler),
         )
         .route(
             "/api/lakehouse/graph/{entity_kind}/{entity_id}",

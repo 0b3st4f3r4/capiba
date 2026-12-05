@@ -12,12 +12,24 @@
 //! 4. **Índice Vetorial Híbrido** (`vector.rs` + `ParquetVectorStore`): chunks obrigatoriamente
 //!    sanitizados via [`SanitizedSummary`] (ECA/LGPD) para territórios, sinais, contratos, LOA e S3*.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use capiba_core::capital::{
+    ContractAuditInput, ObservabilityStatus, effective_high_value_silence_cents,
+    evaluate_contract_audit_with_threshold,
+};
 use capiba_core::privacy::sanitize_signal_text;
+use capiba_core::reputation::{
+    OfficialOutcomeInput, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
+    compute_official_outcome_index,
+};
 use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
+use capiba_lakehouse::diagnostics::{
+    BinaryCalibrationSample, ContractDiagnosticInput, DEFAULT_SPOT_CHECK_RATE_PPM,
+    build_gold_diagnostics_report, save_gold_diagnostics_report,
+};
 use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::CivicGraphPort;
 use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
@@ -58,6 +70,10 @@ pub struct LakehouseSyncReport {
     pub vector_chunks_upserted: usize,
     pub vector_collections_updated: Vec<String>,
     pub graph_nodes_count: usize,
+    #[serde(default)]
+    pub splitting_clusters_count: usize,
+    #[serde(default)]
+    pub spot_checks_count: usize,
     pub manifest_sha256_hex: String,
 }
 
@@ -231,19 +247,11 @@ fn append_partitioned_silver(
         return Ok(0);
     }
 
-    let total_parts = by_part.len();
-    let mut written = 0usize;
-    for (idx, ((uf, year), part_rows)) in by_part.into_iter().enumerate() {
-        let prov = if idx + 1 == total_parts {
-            table_prov_sha.clone()
-        } else {
-            format!("{table_prov_sha}:part:{idx}")
-        };
-        iceberg
-            .append_silver_rows_sync(table, &uf, year, &part_rows, &prov)
-            .map_err(map_lk_err)?;
-        written += part_rows.len();
-    }
+    let partitions: Vec<((String, i32), Vec<SilverRow>)> = by_part.into_iter().collect();
+    let written: usize = partitions.iter().map(|(_, r)| r.len()).sum();
+    let _ = iceberg
+        .overwrite_silver_partitions_sync(table, &partitions, &table_prov_sha)
+        .map_err(map_lk_err)?;
     Ok(written)
 }
 
@@ -390,15 +398,25 @@ fn scan_geojson_dir(
     }
 }
 
+// 5.570 municípios brasileiros (IBGE) + margem operacional; clamp [1, 10_000] protege contra OOM em cargas nacionais.
+const DEFAULT_SYNC_SNAPSHOT_LIMIT: usize = 5_600;
+const MAX_SYNC_SNAPSHOT_LIMIT: usize = 10_000;
+
 async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
-    let snap_count: i64 = db
-        .query_opt_async("SELECT COUNT(*) FROM territory_stoch_snapshots", &[])
+    let missing_mun_count: i64 = db
+        .query_opt_async(
+            "SELECT COUNT(*)
+             FROM territories t
+             WHERE t.level = 'municipality'
+               AND NOT EXISTS (SELECT 1 FROM territory_stoch_snapshots s WHERE s.territory_id = t.id)",
+            &[],
+        )
         .await
         .ok()
         .flatten()
         .and_then(|r| r.get_i64(0).ok())
         .unwrap_or(0);
-    if snap_count > 0 {
+    if missing_mun_count == 0 {
         return Ok(());
     }
 
@@ -433,21 +451,23 @@ async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
             .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
         }
     } else {
-        let rows = db
-            .query_rows_async(
-                "SELECT DISTINCT t.id
-                 FROM territories t
-                 WHERE t.level = 'municipality'
-                   AND (
-                       EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
-                       OR EXISTS (SELECT 1 FROM public_contracts pc WHERE pc.territory_id = t.id)
-                       OR EXISTS (SELECT 1 FROM algedonic_signals s WHERE s.territory_id = t.id)
-                   )
-                 ORDER BY t.id ASC
-                 LIMIT 300",
-                &[],
-            )
-            .await?;
+        let limit = capiba_store::env_file::get_env_var("CAPIBA_LAKEHOUSE_SYNC_SNAPSHOT_LIMIT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SYNC_SNAPSHOT_LIMIT)
+            .clamp(1, MAX_SYNC_SNAPSHOT_LIMIT);
+        let sql = format!(
+            "SELECT DISTINCT t.id
+             FROM territories t
+             WHERE t.level = 'municipality'
+               AND NOT EXISTS (SELECT 1 FROM territory_stoch_snapshots s WHERE s.territory_id = t.id)
+               AND (
+                   EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
+                   OR EXISTS (SELECT 1 FROM public_contracts pc WHERE pc.territory_id = t.id)
+                   OR EXISTS (SELECT 1 FROM algedonic_signals s WHERE s.territory_id = t.id)
+               )
+             ORDER BY t.id ASC LIMIT {limit}"
+        );
+        let rows = db.query_rows_async(&sql, &[]).await?;
         let mut ids = Vec::with_capacity(rows.len());
         for r in &rows {
             ids.push(r.get_string(0)?);
@@ -662,19 +682,121 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let mut silver_rows_written = 0usize;
     let mut parquet_files_written = 0usize;
 
-    // 2a. Silver: OfficialIndicators
+    // 2.0 Pré-carrega LOA e indicadores por (território, ano) para multi-ano, reserva real e Theta externo (`DEC-024`, `DEC-039(b)`)
+    let loa_raw_rows = db
+        .query_rows_async(
+            "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
+                    b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents
+             FROM budget_execution_loa b
+             JOIN territories t ON t.id = b.territory_id
+             ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
+            &[],
+        )
+        .await?;
+    let mut loa_by_tid_year: BTreeMap<(String, i32), (i64, i64, i64)> = BTreeMap::new();
+    let mut latest_loa_auth_by_tid: BTreeMap<String, (i32, i64)> = BTreeMap::new();
+    for r in &loa_raw_rows {
+        let tid = r.get_string(0)?;
+        let yr = r.get_i32(3)?;
+        let auth = r.get_i64(5)?;
+        let comm = r.get_i64(6)?;
+        let paid = r.get_i64(8)?;
+        let e = loa_by_tid_year.entry((tid.clone(), yr)).or_insert((0, 0, 0));
+        e.0 = e.0.saturating_add(auth.max(0));
+        e.1 = e.1.saturating_add(comm.max(0));
+        e.2 = e.2.saturating_add(paid.max(0));
+    }
+    for ((tid, yr), &(auth, _, _)) in &loa_by_tid_year {
+        latest_loa_auth_by_tid
+            .entry(tid.clone())
+            .and_modify(|cur| {
+                if *yr > cur.0 {
+                    *cur = (*yr, auth);
+                }
+            })
+            .or_insert((*yr, auth));
+    }
+
+    let raw_ind_rows = db
+        .query_rows_async(
+            "SELECT ti.territory_id, t.parent_id, t.metadata_json, t.level, ti.reference_year,
+                    ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name,
+                    COALESCE(ti.is_provisional, 0), ti.reference_period, COALESCE(ti.updated_at, '')
+             FROM territory_indicators ti
+             JOIN territories t ON t.id = ti.territory_id
+             ORDER BY ti.territory_id ASC, ti.reference_year ASC, COALESCE(ti.updated_at, '') ASC, ti.metric_key ASC",
+            &[],
+        )
+        .await?;
+    let mut silver_metric_rows: Vec<SilverTerritoryMetricRow> = Vec::with_capacity(raw_ind_rows.len());
+    type YearMetricItem = (String, i64, bool, Option<String>);
+    let mut ind_by_tid_year: BTreeMap<(String, i32), Vec<YearMetricItem>> = BTreeMap::new();
+    // Estritamente municípios (`t.level == "municipality"`), deduplicado por `territory_id` (`@cross-verifier` P1-3).
+    let mut uf_saneamento_by_year: HashMap<(String, i32), BTreeMap<String, i64>> = HashMap::new();
+    let mut latest_pop_by_tid: HashMap<String, (i32, i64)> = HashMap::new();
+    for r in &raw_ind_rows {
+        let tid = r.get_string(0)?;
+        let pid = r.get_opt_string(1)?;
+        let meta = r.get_opt_string(2)?;
+        let level = r.get_string(3)?;
+        let yr = r.get_i32(4)?;
+        let key = r.get_string(5)?;
+        let val_x10000 = r.get_i64(6)?;
+        let unit = r.get_string(7)?;
+        let src = r.get_string(8)?;
+        let is_prov = r.get_i64(9)? != 0;
+        let ref_per = r.get_opt_string(10)?;
+        let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
+        if level == "municipality" && key == "saneamento_adequado_pct" && val_x10000 >= 0 {
+            uf_saneamento_by_year
+                .entry((uf.clone(), yr))
+                .or_default()
+                .insert(tid.clone(), val_x10000);
+        }
+        if key == "populacao_total" && val_x10000 > 0 {
+            let pop = (val_x10000 + 5_000) / 10_000;
+            latest_pop_by_tid
+                .entry(tid.clone())
+                .and_modify(|cur| {
+                    if yr >= cur.0 {
+                        *cur = (yr, pop);
+                    }
+                })
+                .or_insert((yr, pop));
+        }
+        ind_by_tid_year.entry((tid.clone(), yr)).or_default().push((
+            key.clone(),
+            val_x10000,
+            is_prov,
+            ref_per.clone(),
+        ));
+        silver_metric_rows.push(SilverTerritoryMetricRow {
+            uf,
+            territory_id: tid,
+            valid_year: yr,
+            metric_key: key,
+            metric_value_x10000: val_x10000,
+            unit,
+            source_name: src,
+            is_provisional: is_prov,
+            reference_period: ref_per,
+        });
+    }
+
+    // 2a. Silver: OfficialIndicators multi-ano (sem theta=leontief_floor e sem reserve=v_struct/v_op)
     let official_rows: Vec<SilverRow> = {
         let raw_rows = db
             .query_rows_async(
                 "SELECT t.id, t.parent_id, t.metadata_json, s.uf_code,
-                        s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm, s.leontief_floor_ppm,
-                        s.v_struct_ppm, s.v_op_ppm, COALESCE(s.critical_vital_alert, 0),
+                        s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm,
+                        COALESCE(s.critical_vital_alert, 0),
                         COALESCE(s.computed_at, t.created_at),
                         COALESCE(
                             (SELECT MAX(ti.reference_year) FROM territory_indicators ti WHERE ti.territory_id = t.id),
                             (SELECT MAX(p.reference_year) FROM territory_data_provenance p WHERE p.territory_id = t.id),
                             2025
-                        ) AS ref_year
+                        ) AS ref_year,
+                        s.territory_id IS NOT NULL AS has_snapshot
                  FROM territories t
                  LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
                  WHERE s.territory_id IS NOT NULL
@@ -684,45 +806,237 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 &[],
             )
             .await?;
+
+        let is_triad_metric = |k: &str| -> bool {
+            matches!(
+                k,
+                "ideb_anos_iniciais"
+                    | "ideb_anos_finais"
+                    | "meta_ideb_anos_iniciais"
+                    | "meta_ideb_anos_finais"
+                    | "taxa_mortalidade_infantil"
+                    | "saneamento_adequado_pct"
+                    | "taxa_alfabetizacao_pct"
+            )
+        };
+
+        let compute_external_theta = |tid: &str, uf: &str, yr: i32| -> Option<i64> {
+            // Busca indicador climático/queimadas as-of `y <= yr` mais recente.
+            let mut explicit_theta: Option<i64> = None;
+            for ((t, _y), items) in
+                ind_by_tid_year.range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
+            {
+                if t != tid {
+                    continue;
+                }
+                for (k, v, _, _) in items {
+                    if *v < 0 {
+                        continue;
+                    }
+                    if k == "focos_queimada_anomalia_ppm" {
+                        let anom_ppm = (v / 10_000).clamp(0, 1_000_000);
+                        explicit_theta = Some(1_000_000 - anom_ppm);
+                    } else if matches!(
+                        k.as_str(),
+                        "queimadas_anomalia_pct" | "inpe_queimadas_anomalia_pct"
+                    ) {
+                        let anom_ppm = (*v).clamp(0, 1_000_000);
+                        explicit_theta = Some(1_000_000 - anom_ppm);
+                    } else if k == "queimadas_risco_fogo_medio" {
+                        // `ipea_inpe.rs` grava `indice_0_1` em escala `x10000` -> `v * 100` ppm.
+                        let risk_ppm = (v.saturating_mul(100)).clamp(0, 1_000_000);
+                        explicit_theta = Some(1_000_000 - risk_ppm);
+                    }
+                }
+            }
+            if explicit_theta.is_some() {
+                return explicit_theta;
+            }
+            if let Some(peers) = uf_saneamento_by_year.get(&(uf.to_owned(), yr)) {
+                let mut vals: Vec<i64> = peers
+                    .iter()
+                    .filter(|(other_tid, _)| other_tid.as_str() != tid)
+                    .map(|(_, v)| (*v).clamp(0, 1_000_000))
+                    .collect();
+                if vals.len() >= 3 {
+                    vals.sort_unstable();
+                    let mid = vals.len() / 2;
+                    let med = if vals.len() % 2 == 1 {
+                        vals[mid]
+                    } else {
+                        (vals[mid - 1] + vals[mid]) / 2
+                    };
+                    return Some(med);
+                }
+            }
+            None
+        };
+
+        type YearAxesSummary = (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            bool,
+            bool,
+            Option<String>,
+            Option<i64>,
+            i64,
+        );
+        // Composição as-of `y <= yr` evita falsos `Score::Missing` em fontes assíncronas reais (`@cross-verifier` P0).
+        let compute_year_axes = |tid: &str, yr: i32| -> YearAxesSummary {
+            let mut latest_by_key: BTreeMap<&str, (i64, bool, Option<&str>)> = BTreeMap::new();
+            for ((t, _y), items) in
+                ind_by_tid_year.range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
+            {
+                if t != tid {
+                    continue;
+                }
+                for (k, v, is_prov, rp) in items {
+                    if *v >= 0 {
+                        latest_by_key.insert(k.as_str(), (*v, *is_prov, rp.as_deref()));
+                    }
+                }
+            }
+            let any_prov = latest_by_key
+                .iter()
+                .filter(|(k, _)| is_triad_metric(k))
+                .any(|(_, (_, p, _))| *p);
+            let ref_period = latest_by_key
+                .values()
+                .filter_map(|(_, _, rp)| *rp)
+                .next_back()
+                .map(str::to_owned);
+            let get_tenth = |k: &str| latest_by_key.get(k).map(|(v, _, _)| (v + 500) / 1_000);
+            let get_cent = |k: &str| latest_by_key.get(k).map(|(v, _, _)| (v + 50) / 100);
+            let target_ai = latest_by_key
+                .get("meta_ideb_anos_iniciais")
+                .filter(|&&(v, _, _)| v >= 10_000)
+                .map(|(v, _, _)| (v + 500) / 1_000)
+                .or(Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10));
+            let target_af = latest_by_key
+                .get("meta_ideb_anos_finais")
+                .filter(|&&(v, _, _)| v >= 10_000)
+                .map(|(v, _, _)| (v + 500) / 1_000)
+                .or(Some(PNE_IDEB_ANOS_FINAIS_TARGET_X10));
+            let loa_exec_ppm = loa_by_tid_year
+                .get(&(tid.to_owned(), yr))
+                .and_then(|&(auth, _, paid)| {
+                    (auth > 0).then(|| {
+                        i64::try_from(
+                            (i128::from(paid.max(0)) * 1_000_000) / i128::from(auth),
+                        )
+                        .unwrap_or(1_000_000)
+                        .clamp(0, 1_000_000)
+                    })
+                });
+            let pop_n = latest_by_key
+                .get("populacao_total")
+                .filter(|&&(v, _, _)| v > 0)
+                .map(|(v, _, _)| (v + 5_000) / 10_000)
+                .or_else(|| latest_pop_by_tid.get(tid).map(|(_, p)| *p));
+            let has_loa_ingested = u32::from(loa_exec_ppm.is_some());
+            let score = compute_official_outcome_index(&OfficialOutcomeInput {
+                ideb_anos_iniciais_x10: get_tenth("ideb_anos_iniciais"),
+                ideb_anos_finais_x10: get_tenth("ideb_anos_finais"),
+                ideb_anos_iniciais_target_x10: target_ai,
+                ideb_anos_finais_target_x10: target_af,
+                infant_mortality_x100: get_cent("taxa_mortalidade_infantil"),
+                sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
+                literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
+                loa_execution_ppm: loa_exec_ppm,
+                ingested_sources: has_loa_ingested,
+                ..Default::default()
+            });
+            (
+                score.s_epi_ppm,
+                score.s_vital_ppm,
+                score.s_gov_ppm,
+                score.critical_vital_alert,
+                any_prov,
+                ref_period,
+                pop_n,
+                latest_by_key.len() as i64,
+            )
+        };
+
         let mut out = Vec::with_capacity(raw_rows.len());
         for r in &raw_rows {
             let tid = r.get_string(0)?;
             let parent_id = r.get_opt_string(1)?;
             let meta_json = r.get_opt_string(2)?;
             let uf_opt = r.get_opt_string(3)?;
-            let s_epi = r.get_opt_i64(4)?;
-            let s_vital = r.get_opt_i64(5)?;
-            let s_gov = r.get_opt_i64(6)?;
-            let theta = r.get_opt_i64(7)?;
-            let v_struct = r.get_opt_i64(8)?;
-            let v_op = r.get_opt_i64(9)?;
-            let critical = r.get_i64(10)?;
-            let recorded_at = r.get_string(11)?;
-            let valid_year = r.get_i32(12)?;
+            let snap_epi = r.get_opt_i64(4)?;
+            let snap_vital = r.get_opt_i64(5)?;
+            let snap_gov = r.get_opt_i64(6)?;
+            let snap_critical = r.get_i64(7)? != 0;
+            let recorded_at = r.get_string(8)?;
+            let default_latest_yr = r.get_i32(9)?;
+            let has_snapshot = r.get_i64(10)? != 0;
 
-            let to_cell = |v: Option<i64>| CoddMetricCell {
-                value_i64: v,
-                codd_tag: if v.is_some() { 0 } else { 1 },
-            };
             let uf = extract_uf(
                 &tid,
                 parent_id.as_deref(),
                 uf_opt.as_deref(),
                 meta_json.as_deref(),
             );
-            out.push(SilverRow::OfficialIndicator {
-                territory_id: tid,
-                uf,
-                valid_year,
-                recorded_at,
-                s_epi_ppm: to_cell(s_epi),
-                s_vital_ppm: to_cell(s_vital),
-                s_gov_ppm: to_cell(s_gov),
-                theta_basin_ppm: to_cell(theta),
-                reserve_i64: v_struct.or(v_op).unwrap_or(0).max(0),
-                absorbed: critical != 0,
-                source_payload_sha256: snap_bronze_sha.clone(),
-            });
+            let mut years: BTreeSet<i32> = BTreeSet::new();
+            for ((t, yr), items) in
+                ind_by_tid_year.range((tid.clone(), i32::MIN)..=(tid.clone(), i32::MAX))
+            {
+                if t == &tid && items.iter().any(|(k, _, _, _)| is_triad_metric(k)) {
+                    years.insert(*yr);
+                }
+            }
+            for (t, yr) in loa_by_tid_year.keys() {
+                if t == &tid {
+                    years.insert(*yr);
+                }
+            }
+            if has_snapshot {
+                years.insert(default_latest_yr);
+            }
+            if years.is_empty() {
+                years.insert(default_latest_yr);
+            }
+            let latest_yr = *years.iter().next_back().unwrap_or(&default_latest_yr);
+
+            let to_cell = |v: Option<i64>| CoddMetricCell {
+                value_i64: v,
+                codd_tag: if v.is_some() { 0 } else { 1 },
+            };
+
+            for yr in years {
+                let (h_epi, h_vital, h_gov, h_crit, is_prov, ref_per, pop_n, n_obs) =
+                    compute_year_axes(&tid, yr);
+                let (s_epi, s_vital, s_gov, absorbed) = if yr == latest_yr && has_snapshot {
+                    (snap_epi, snap_vital, snap_gov, snap_critical)
+                } else {
+                    (h_epi, h_vital, h_gov, h_crit)
+                };
+                let theta = compute_external_theta(&tid, &uf, yr);
+                let (reserve_i64, reserve_known) = match loa_by_tid_year.get(&(tid.clone(), yr)) {
+                    Some(&(auth, comm, _)) if auth > 0 => ((auth.saturating_sub(comm)).max(0) / 100, true),
+                    _ => (0, false),
+                };
+                out.push(SilverRow::OfficialIndicator {
+                    territory_id: tid.clone(),
+                    uf: uf.clone(),
+                    valid_year: yr,
+                    recorded_at: recorded_at.clone(),
+                    s_epi_ppm: to_cell(s_epi),
+                    s_vital_ppm: to_cell(s_vital),
+                    s_gov_ppm: to_cell(s_gov),
+                    theta_basin_ppm: to_cell(theta),
+                    reserve_i64,
+                    reserve_known,
+                    is_provisional: is_prov,
+                    reference_period: ref_per,
+                    population_n: pop_n,
+                    n_obs,
+                    absorbed,
+                    source_payload_sha256: snap_bronze_sha.clone(),
+                });
+            }
         }
         out
     };
@@ -737,57 +1051,49 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         },
     )?;
 
-    // 2b. Silver: BudgetLoaSiconfi
-    let loa_rows: Vec<SilverRow> = {
-        let bronze_loa_sha = bronze_sha_by_axis
-            .get("B")
-            .cloned()
-            .unwrap_or_else(|| snap_bronze_sha.clone());
-        let raw_rows = db
-            .query_rows_async(
-                "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
-                        b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents
-                 FROM budget_execution_loa b
-                 JOIN territories t ON t.id = b.territory_id
-                 ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
-                &[],
-            )
-            .await?;
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for r in &raw_rows {
-            let tid = r.get_string(0)?;
-            let pid = r.get_opt_string(1)?;
-            let meta = r.get_opt_string(2)?;
-            let yr = r.get_i32(3)?;
-            let updated_at = r.get_string(4)?;
-            let auth = r.get_i64(5)?;
-            let comm = r.get_i64(6)?;
-            let liq = r.get_i64(7)?;
-            let paid = r.get_i64(8)?;
-            out.push(SilverRow::BudgetLoa {
-                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
-                territory_id: tid,
-                fiscal_year: yr,
-                recorded_at: updated_at,
-                authorized_cents: auth,
-                committed_cents: comm,
-                liquidated_cents: liq,
-                paid_cents: paid,
-                codd_tag: 0,
-                source_payload_sha256: bronze_loa_sha.clone(),
-            });
-        }
-        out
-    };
+    // 2b. Silver: BudgetLoaSiconfi (Bronze Eixo "A" com provenance_sha256 real — DEC-024)
+    let mut loa_rows: Vec<SilverRow> = Vec::with_capacity(loa_raw_rows.len());
+    for r in &loa_raw_rows {
+        let tid = r.get_string(0)?;
+        let pid = r.get_opt_string(1)?;
+        let meta = r.get_opt_string(2)?;
+        let yr = r.get_i32(3)?;
+        let updated_at = r.get_string(4)?;
+        let auth = r.get_i64(5)?;
+        let comm = r.get_i64(6)?;
+        let liq = r.get_i64(7)?;
+        let paid = r.get_i64(8)?;
+        loa_rows.push(SilverRow::BudgetLoa {
+            uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
+            territory_id: tid,
+            fiscal_year: yr,
+            recorded_at: updated_at,
+            authorized_cents: auth,
+            committed_cents: comm,
+            liquidated_cents: liq,
+            paid_cents: paid,
+            codd_tag: 0,
+            source_payload_sha256: snap_bronze_sha.clone(),
+        });
+    }
 
     if !loa_rows.is_empty() {
         let loa_payload = serde_json::to_vec(&loa_rows)
             .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze LOA: {e}")))?;
-        let _ = lakehouse
+        let bronze_loa_obj = lakehouse
             .bronze
             .put_immutable_sync("A", "budget_execution_loa", &loa_payload)
             .map_err(map_lk_err)?;
         bronze_written += 1;
+        for row in &mut loa_rows {
+            if let SilverRow::BudgetLoa {
+                source_payload_sha256,
+                ..
+            } = row
+            {
+                *source_payload_sha256 = bronze_loa_obj.sha256_hex.clone();
+            }
+        }
         silver_rows_written += append_partitioned_silver(
             &lakehouse.iceberg,
             SilverTable::BudgetLoaSiconfi,
@@ -801,16 +1107,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         )?;
     }
 
-    // 2c. Silver: ContractsPncp
-    let contract_rows: Vec<SilverRow> = {
-        let bronze_c_sha = bronze_sha_by_axis
-            .get("C")
-            .cloned()
-            .unwrap_or_else(|| snap_bronze_sha.clone());
+    // 2c. Silver: ContractsPncp (Bronze Eixo "A" — Dinheiro Público Real + `authority_unit_id` para DEC-024 e DEC-036(a))
+    let mut contract_rows: Vec<SilverRow> = {
         let raw_rows = db
             .query_rows_async(
                 "SELECT pc.id, pc.territory_id, t.parent_id, t.metadata_json, pc.start_date,
-                        pc.updated_at, c.cnpj, pc.policy_domain_code,
+                        pc.updated_at, c.cnpj, pc.authority_unit_id, pc.policy_domain_code,
                         pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents
                  FROM public_contracts pc
                  JOIN contractors c ON c.id = pc.contractor_id
@@ -828,10 +1130,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let start_date = r.get_string(4)?;
             let updated_at = r.get_string(5)?;
             let cnpj = r.get_string(6)?;
-            let dom = r.get_string(7)?;
-            let init_c = r.get_i64(8)?;
-            let amend_c = r.get_i64(9)?;
-            let paid_c = r.get_i64(10)?;
+            let auth_id = r.get_string(7)?;
+            let dom = r.get_string(8)?;
+            let init_c = r.get_i64(9)?;
+            let amend_c = r.get_i64(10)?;
+            let paid_c = r.get_i64(11)?;
             out.push(SilverRow::ContractPncp {
                 contract_id: cid,
                 uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
@@ -839,11 +1142,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 signed_year: parse_year_prefix(&start_date),
                 recorded_at: updated_at,
                 contractor_cnpj: cnpj,
+                authority_unit_id: auth_id,
                 loa_domain_code: dom,
                 initial_cents: init_c,
                 amendments_cents: amend_c,
                 paid_cents: paid_c,
-                source_payload_sha256: bronze_c_sha.clone(),
+                source_payload_sha256: snap_bronze_sha.clone(),
             });
         }
         out
@@ -852,11 +1156,20 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     if !contract_rows.is_empty() {
         let ctr_payload = serde_json::to_vec(&contract_rows)
             .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze contratos: {e}")))?;
-        let _ = lakehouse
+        let bronze_ctr_obj = lakehouse
             .bronze
             .put_immutable_sync("A", "public_contracts", &ctr_payload)
             .map_err(map_lk_err)?;
         bronze_written += 1;
+        for row in &mut contract_rows {
+            if let SilverRow::ContractPncp {
+                source_payload_sha256,
+                ..
+            } = row
+            {
+                *source_payload_sha256 = bronze_ctr_obj.sha256_hex.clone();
+            }
+        }
         silver_rows_written += append_partitioned_silver(
             &lakehouse.iceberg,
             SilverTable::ContractsPncp,
@@ -870,10 +1183,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         )?;
     }
 
-    // 2d. Silver: QsaRelations (Zero-PII: usa apenas `partner_doc_hash`)
+    // 2d. Silver: QsaRelations (Bronze Eixo "A" — Zero-PII: usa apenas `partner_doc_hash`)
     let qsa_rows: Vec<SilverRow> = {
-        let bronze_c_sha = bronze_sha_by_axis
-            .get("C")
+        let bronze_a_sha = bronze_sha_by_axis
+            .get("A")
             .cloned()
             .unwrap_or_else(|| snap_bronze_sha.clone());
         let raw_rows = db
@@ -893,7 +1206,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 role_code: r.get_string(2)?,
                 ref_year: r.get_i32(3)?,
                 recorded_at: now.clone(),
-                source_payload_sha256: bronze_c_sha.clone(),
+                source_payload_sha256: bronze_a_sha.clone(),
             });
         }
         out
@@ -1005,40 +1318,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         )?;
     }
 
-    // 2f. Silver extra zero-float (Indicadores Territoriais + Emendas Parlamentares) + Bronze CAS por eixo
-    let silver_metric_rows: Vec<SilverTerritoryMetricRow> = {
-        let raw_rows = db
-            .query_rows_async(
-                "SELECT ti.territory_id, t.parent_id, t.metadata_json, ti.reference_year,
-                        ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name
-                 FROM territory_indicators ti
-                 JOIN territories t ON t.id = ti.territory_id
-                 ORDER BY ti.territory_id ASC, ti.reference_year ASC, ti.metric_key ASC",
-                &[],
-            )
-            .await?;
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for r in &raw_rows {
-            let tid = r.get_string(0)?;
-            let pid = r.get_opt_string(1)?;
-            let meta = r.get_opt_string(2)?;
-            let yr = r.get_i32(3)?;
-            let key = r.get_string(4)?;
-            let val_x10000 = r.get_i64(5)?;
-            let unit = r.get_string(6)?;
-            let src = r.get_string(7)?;
-            out.push(SilverTerritoryMetricRow {
-                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
-                territory_id: tid,
-                valid_year: yr,
-                metric_key: key,
-                metric_value_x10000: val_x10000,
-                unit,
-                source_name: src,
-            });
-        }
-        out
-    };
+    // 2f. Silver extra zero-float (Bronze de Indicadores Territoriais + Emendas Parlamentares)
     if !silver_metric_rows.is_empty() {
         let ind_payload = serde_json::to_vec(&silver_metric_rows)
             .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze indicadores: {e}")))?;
@@ -1189,6 +1469,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let gold_snapshots = lakehouse
         .iceberg
         .compute_gold_snapshots_sync(None, None)
+        .map_err(map_lk_err)?;
+    lakehouse
+        .iceberg
+        .save_gold_snapshots_json(&gold_snapshots)
         .map_err(map_lk_err)?;
 
     {
@@ -1957,6 +2241,119 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         vector_collections_updated.push(String::from(collection.as_str()));
     }
 
+    // 2h. Gold Diagnostics zero-float: spot-checks S3*, fracionamento, bunching e Brier Murphy (`DEC-036(a)`, `DEC-037(c)`)
+    let diag_report = {
+        let territory_threshold = |tid: &str| -> i64 {
+            let loa_auth = latest_loa_auth_by_tid.get(tid).map(|(_, a)| *a);
+            let pop_n = latest_pop_by_tid.get(tid).map(|(_, p)| *p);
+            effective_high_value_silence_cents(loa_auth, pop_n).0
+        };
+        let diag_contracts: Vec<ContractDiagnosticInput> = contract_rows
+            .iter()
+            .filter_map(|row| match row {
+                SilverRow::ContractPncp {
+                    contract_id,
+                    territory_id,
+                    uf,
+                    signed_year,
+                    contractor_cnpj,
+                    authority_unit_id,
+                    loa_domain_code,
+                    initial_cents,
+                    amendments_cents,
+                    ..
+                } => Some(ContractDiagnosticInput {
+                    contract_id: contract_id.clone(),
+                    territory_id: territory_id.clone(),
+                    uf: uf.clone(),
+                    contractor_cnpj: contractor_cnpj.clone(),
+                    authority_unit_id: authority_unit_id.clone(),
+                    policy_domain_code: loa_domain_code.clone(),
+                    fiscal_year: *signed_year,
+                    total_value_cents: initial_cents.saturating_add(*amendments_cents),
+                    silence_threshold_cents: territory_threshold(territory_id),
+                }),
+                _ => None,
+            })
+            .collect();
+
+        let cal_rows = db
+            .query_rows_async(
+                "SELECT f.finding_status, pc.initial_value_cents, pc.amendments_value_cents,
+                        pc.paid_value_cents, f.territory_id, COALESCE(c.metadata_json, '{}'),
+                        (SELECT COUNT(*) FROM algedonic_signals s
+                         WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                           AND s.trust_tier != 'flagged_anomaly'
+                           AND s.created_at <= f.created_at),
+                        (SELECT COUNT(*) FROM algedonic_signals s
+                         WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                           AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
+                           AND s.created_at <= f.created_at),
+                        (SELECT COUNT(DISTINCT s.facility_id) FROM algedonic_signals s
+                         WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                           AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
+                           AND s.created_at <= f.created_at)
+                 FROM field_audits_s3star f
+                 JOIN public_contracts pc ON pc.id = f.contract_id
+                 JOIN contractors c ON c.id = pc.contractor_id
+                 WHERE f.finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')
+                 ORDER BY f.id ASC",
+                &[],
+            )
+            .await?;
+        let mut cal_samples: Vec<BinaryCalibrationSample> = Vec::with_capacity(cal_rows.len());
+        for r in &cal_rows {
+            let status = r.get_string(0)?;
+            let initial_cents = r.get_i64(1)?;
+            let amendments_cents = r.get_i64(2)?;
+            let paid_cents = r.get_i64(3)?;
+            let tid = r.get_string(4)?;
+            let cmeta = r.get_string(5)?;
+            let total_signals = r.get_i64(6)?;
+            let corroborated_signals = r.get_i64(7)?;
+            let affected_facilities = r.get_i64(8)?;
+            let thr = territory_threshold(&tid);
+            // Previsão binária ex-ante determinística (`SCALE` vs `0`) sem pesos sintéticos (`DEC-037(c)`).
+            let ex_ante = evaluate_contract_audit_with_threshold(
+                ContractAuditInput {
+                    initial_value_cents: initial_cents,
+                    amendments_value_cents: amendments_cents,
+                    paid_value_cents: paid_cents,
+                    total_signals,
+                    corroborated_signals,
+                    affected_facilities,
+                    field_audits_count: 0,
+                    field_audit_irregularities: 0,
+                },
+                thr,
+            );
+            let ex_ante_alert = matches!(
+                ex_ante.observability_status,
+                ObservabilityStatus::DivergenceAlert | ObservabilityStatus::UnverifiedHighValueSilence
+            ) || cmeta.contains("cgu_sanctioned");
+            cal_samples.push(BinaryCalibrationSample {
+                forecast_ppm: if ex_ante_alert {
+                    capiba_core::reputation::SCALE
+                } else {
+                    0
+                },
+                observed_positive: matches!(
+                    status.as_str(),
+                    "irregularity_found" | "access_denied"
+                ),
+            });
+        }
+        let epoch_key = now.get(..10).unwrap_or("2026-01-01");
+        let rep = build_gold_diagnostics_report(
+            &diag_contracts,
+            epoch_key,
+            DEFAULT_SPOT_CHECK_RATE_PPM,
+            &cal_samples,
+        );
+        save_gold_diagnostics_report(lakehouse_dir, &rep).map_err(map_lk_err)?;
+        rep
+    };
+
     // -------------------------------------------------------------------------
     // 5. Grafo CSR & Manifesto completo do Fork Pacífico
     // -------------------------------------------------------------------------
@@ -1985,6 +2382,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         vector_chunks_upserted,
         vector_collections_updated,
         graph_nodes_count: graph_stats.node_count,
+        splitting_clusters_count: diag_report.splitting_clusters.len(),
+        spot_checks_count: diag_report.spot_checks.len(),
         manifest_sha256_hex: manifest.manifest_sha256_hex,
     })
 }
@@ -2043,6 +2442,175 @@ mod tests {
         assert!(PathBuf::from(&rep.pmtiles_tiles_alias_path).exists());
         assert!(rep.vector_chunks_upserted > 0);
         assert_eq!(rep.manifest_sha256_hex.len(), 64);
+
+        let lk_root = PathBuf::from(&rep.lakehouse_dir);
+        assert!(lk_root.join("warehouse/capiba/gold_diagnostics/latest.json").exists());
+        assert!(lk_root.join("bronze/A/budget_execution_loa").exists());
+        assert!(lk_root.join("bronze/A/public_contracts").exists());
+
+        // Multi-ano + theta externo real (não copia leontief_floor) + reserve_known
+        let lk = CapibaLakehouse::open_local(lk_root);
+        let mult_traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-recife", 2020, 2030)
+            .expect("recife trajectory");
+        assert!(!mult_traj.points.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_lakehouse_materializes_multiyear_trajectories_external_theta_and_splitting_diagnostics() {
+        let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_wave1c_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db_path = tmp.join("capiba.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat).expect("offline fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.in_transaction(|tx| {
+            // Série multi-ano 2023 e 2024 além do ano mais recente, + queimadas_risco_fogo_medio real (ipea_inpe.rs)
+            // + subdistrito (`level = 'neighborhood'`) para garantir isolamento do LOO municipal.
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, centroid_lat, centroid_lon, metadata_json, created_at)
+                 VALUES ('br-pe-recife-rpa-test', 'br-pe-recife', 'neighborhood', 'RPA Test', -8.06, -34.88, '{\"uf\":\"PE\"}', '2024-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, reference_period, updated_at)
+                 VALUES
+                    ('br-pe-recife', 'ideb_anos_iniciais', 51000, 'nota', 2023, 'INEP', 0, '2023-final', '2024-01-01T00:00:00Z'),
+                    ('br-pe-recife', 'queimadas_risco_fogo_medio', 1200, 'indice_0_1', 2023, 'INPE', 0, NULL, '2024-01-01T00:00:00Z'),
+                    ('br-pe-recife', 'ideb_anos_iniciais', 54000, 'nota', 2024, 'INEP', 1, '2024-prelim', '2025-01-01T00:00:00Z'),
+                    ('br-pe-recife-rpa-test', 'saneamento_adequado_pct', 990000, '%', 2023, 'SNIS', 0, NULL, '2024-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, updated_at)
+                 VALUES
+                    ('br-pe-recife', 'educacao', 2023, '12', 100000000, 75000000, 70000000, 70000000, 'SICONFI', '2024-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Dois contratos abaixo do corte S3* na mesma janela/órgão/empresa -> cluster de fracionamento
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES
+                    ('pc-split-1', 'CT-SP-1', (SELECT id FROM contractors LIMIT 1), (SELECT id FROM authority_units LIMIT 1), 'br-pe-recife', 'educacao', 'Lote fracionado 1', 30000000, 0, 10000000, '2026-02-01', 'active', 'PNCP', '2026-02-01T00:00:00Z'),
+                    ('pc-split-2', 'CT-SP-2', (SELECT id FROM contractors LIMIT 1), (SELECT id FROM authority_units LIMIT 1), 'br-pe-recife', 'educacao', 'Lote fracionado 2', 30000000, 0, 10000000, '2026-03-01', 'active', 'PNCP', '2026-03-01T00:00:00Z')",
+                &[],
+            )?;
+            // Contrato regular (20M < corte, 75% pago) com 2 equipamentos vinculados SEM sinais ex-ante,
+            // mais 1 sinal pós-vistoria (created_at > f.created_at) e 1 sinal alheio em Recife:
+            // não pode fabricar DivergenceAlert em `cal_rows` (`@cross-verifier` #121).
+            tx.execute(
+                "INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, source_name, updated_at)
+                 VALUES
+                    ('fac-cal-1', 'br-pe-recife', 'school', 'municipal', 'educacao', (SELECT id FROM authority_units LIMIT 1), 'Escola Teste 1', 'INEP', '2026-01-01T00:00:00Z'),
+                    ('fac-cal-2', 'br-pe-recife', 'school', 'municipal', 'educacao', (SELECT id FROM authority_units LIMIT 1), 'Escola Teste 2', 'INEP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES ('pc-reg-2fac', 'CT-REG-2F', (SELECT id FROM contractors LIMIT 1), (SELECT id FROM authority_units LIMIT 1), 'br-pe-recife', 'educacao', 'Reforma 2 escolas', 20000000, 0, 15000000, '2026-02-01', 'active', 'PNCP', '2026-02-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contract_facilities (contract_id, facility_id)
+                 VALUES ('pc-reg-2fac', 'fac-cal-1'), ('pc-reg-2fac', 'fac-cal-2')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, current_escalation_stage, severity, summary, reporter_pseudonym_hash, trust_tier, algedonic_score_x100, facility_id, created_at, updated_at)
+                 VALUES
+                    ('sig-cal-post', 'CAP-CAL-POST', 'br-pe-recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', (SELECT id FROM authority_units LIMIT 1), 1, 3, 'Sinal posterior a vistoria', 'rep-cal-1', 'corroborated', 300, 'fac-cal-1', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z'),
+                    ('sig-cal-other', 'CAP-CAL-OTH', 'br-pe-recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', (SELECT id FROM authority_units LIMIT 1), 1, 3, 'Sinal em unidade nao vinculada', 'rep-cal-2', 'alert_ready', 300, NULL, '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at, evidence_hash)
+                 VALUES
+                    ('s3-cal-1', 'br-pe-recife', 'pc-split-1', 'irregularity_found', 'Divergência identificada em vistoria', '2026-03-10T00:00:00Z', ?1),
+                    ('s3-cal-reg', 'br-pe-recife', 'pc-reg-2fac', 'regular_verified', 'Duas escolas entregues regularmente', '2026-03-10T00:00:00Z', ?2)",
+                &[
+                    capiba_store::sql_db::SqlParam::from("c".repeat(64)),
+                    capiba_store::sql_db::SqlParam::from("d".repeat(64)),
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed multiyear wave1c");
+
+        let rep = sync_lakehouse(&db_path, &stat, None).await.expect("sync wave1c");
+        assert!(rep.splitting_clusters_count >= 1);
+
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-recife", 2020, 2030)
+            .expect("load traj");
+        assert!(traj.points.len() >= 2);
+        let p2023 = traj.points.iter().find(|p| p.valid_year == 2023).expect("2023 point");
+        // theta externo (INPE risco_fogo 0.12 -> 120_000 ppm risco -> theta = 880_000 ppm), reserve LOA = 250_000
+        assert_eq!(p2023.theta_basin_ppm, Some(880_000));
+        assert_eq!(p2023.reserve_i64, 250_000);
+        assert!(p2023.reserve_known);
+        assert_eq!(p2023.bitemporal_ex_ante_ppm, Some(700_000));
+
+        // Gold snapshot de Recife não deve ser envenenado para Quarantine por anos anteriores parciais
+        let gold_pe = lk
+            .iceberg
+            .compute_gold_snapshots_sync(None, Some("PE"))
+            .expect("gold PE");
+        let recife_gold = gold_pe
+            .iter()
+            .find(|g| g.territory_id == "br-pe-recife")
+            .expect("recife gold");
+        assert!(recife_gold.s_epi_ppm.is_some());
+        assert!(recife_gold.s_vital_ppm.is_some());
+        assert!(recife_gold.s_gov_ppm.is_some());
+
+        let diag = capiba_lakehouse::diagnostics::load_gold_diagnostics_report(lk.root_dir())
+            .expect("load diag")
+            .expect("diag exists");
+        assert!(!diag.splitting_clusters.is_empty());
+        assert!(
+            diag.s3star_brier
+                .as_ref()
+                .is_some_and(|b| b.sample_n >= 2 && b.binary_alert_regime)
+        );
+        // Prova direta da query S3* ex-ante: `pc-reg-2fac` (2 facilidades sem sinal pré-vistoria) tem contagem 0/0/0 (sem falso DivergenceAlert)
+        let reg_counts = db
+            .query_opt_async(
+                "SELECT
+                    (SELECT COUNT(*) FROM algedonic_signals s
+                     WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                       AND s.trust_tier != 'flagged_anomaly'
+                       AND s.created_at <= f.created_at),
+                    (SELECT COUNT(*) FROM algedonic_signals s
+                     WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                       AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
+                       AND s.created_at <= f.created_at),
+                    (SELECT COUNT(DISTINCT s.facility_id) FROM algedonic_signals s
+                     WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
+                       AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
+                       AND s.created_at <= f.created_at)
+                 FROM field_audits_s3star f
+                 JOIN public_contracts pc ON pc.id = f.contract_id
+                 WHERE f.id = 's3-cal-reg'",
+                &[],
+            )
+            .await
+            .expect("query reg_counts")
+            .expect("s3-cal-reg row");
+        assert_eq!(reg_counts.get_i64(0).unwrap(), 0);
+        assert_eq!(reg_counts.get_i64(1).unwrap(), 0);
+        assert_eq!(reg_counts.get_i64(2).unwrap(), 0);
+        assert!(
+            std::fs::read_dir(lk.root_dir().join("warehouse/capiba/gold_diagnostics/epochs"))
+                .expect("epochs dir")
+                .count()
+                >= 1
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2221,6 +2789,16 @@ mod tests {
         assert!(rep.vector_chunks_upserted > 0);
         assert!(rep.graph_nodes_count >= 4);
         assert_eq!(rep.manifest_sha256_hex.len(), 64);
+        assert!(lk_dir.join("warehouse/capiba/gold_diagnostics/latest.json").exists());
+        assert!(lk_dir.join("bronze/A/budget_execution_loa").exists());
+        assert!(lk_dir.join("bronze/A/public_contracts").exists());
+
+        let lk = CapibaLakehouse::open_local(lk_dir);
+        let mult_traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-recife", 2020, 2030)
+            .expect("recife trajectory");
+        assert!(!mult_traj.points.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,0 +1,702 @@
+#![forbid(unsafe_code)]
+
+//! Diagnósticos determinísticos zero-float para a camada Ouro do Lakehouse (`DEC-036(a)`, `DEC-037(c)`):
+//! - Seleção aleatória auditável (hash determinístico por época) de contratos abaixo do corte S3* (`spot-checks`).
+//! - Detecção de possível fracionamento contratual acumulado abaixo do corte (`(cnpj, órgão, domínio, ano)`).
+//! - Métrica diagnóstica de *bunching* na banda `[80%..120%]` do limiar S3* (com quórum Codd `n >= 5`).
+//! - Decomposição de Murphy (1973) do escore de Brier (`REL - RES + UNC`) para calibração de alertas binários S3*.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use capiba_core::capital::{DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM, is_s3star_random_spot_check};
+use capiba_core::sha256::sha256_hex;
+use capiba_stoch::core::SCALE;
+use capiba_store::ledger_repo::utc_now_iso;
+use serde::{Deserialize, Serialize};
+
+use crate::error::LakehouseResult;
+
+pub const DEFAULT_SPOT_CHECK_RATE_PPM: i64 = DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM;
+pub const BUNCHING_MIN_QUORUM: usize = 5;
+pub const BUNCHING_ALERT_SHARE_PPM: i64 = 700_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractDiagnosticInput {
+    pub contract_id: String,
+    pub territory_id: String,
+    pub uf: String,
+    pub contractor_cnpj: String,
+    pub authority_unit_id: String,
+    pub policy_domain_code: String,
+    pub fiscal_year: i32,
+    pub total_value_cents: i64,
+    pub silence_threshold_cents: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotCheckSelection {
+    pub contract_id: String,
+    pub territory_id: String,
+    pub epoch_key: String,
+    pub bucket_ppm: i64,
+    pub threshold_rate_ppm: i64,
+    pub total_value_cents: i64,
+    pub silence_threshold_cents: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractSplittingCluster {
+    pub territory_id: String,
+    pub uf: String,
+    pub contractor_cnpj: String,
+    pub authority_unit_id: String,
+    pub policy_domain_code: String,
+    pub fiscal_year: i32,
+    pub below_threshold_contracts_n: usize,
+    pub cumulative_value_cents: i64,
+    pub silence_threshold_cents: i64,
+    pub excess_over_threshold_cents: i64,
+    pub contract_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThresholdBunchingReport {
+    pub evaluated_band_n: usize,
+    pub just_below_n: usize,
+    pub just_above_n: usize,
+    /// `None` quando `evaluated_band_n < min_quorum` (Codd `ApplicableUnknown`).
+    pub just_below_share_ppm: Option<i64>,
+    pub bunching_alert: bool,
+    pub min_quorum: usize,
+    #[serde(default)]
+    pub distinct_territories_n: usize,
+    #[serde(default)]
+    pub distinct_contractors_n: usize,
+    #[serde(default)]
+    pub single_entity_concentration_warning: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryCalibrationSample {
+    pub forecast_ppm: i64,
+    pub observed_positive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MurphyBrierReport {
+    pub sample_n: usize,
+    pub bins_n: usize,
+    pub base_rate_ppm: i64,
+    pub brier_ppm: i64,
+    pub reliability_ppm: i64,
+    pub resolution_ppm: i64,
+    pub uncertainty_ppm: i64,
+    #[serde(default)]
+    pub rounding_residual_ppm: i64,
+    pub low_sample_warning: bool,
+    /// Metadado puramente descritivo (não altera a fórmula de Murphy): `true` quando todas as previsões observadas pertencem a `{0, SCALE}`.
+    #[serde(default)]
+    pub binary_alert_regime: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldDiagnosticsReport {
+    pub generated_at: String,
+    pub epoch_key: String,
+    pub spot_check_rate_ppm: i64,
+    pub spot_checks: Vec<SpotCheckSelection>,
+    pub splitting_clusters: Vec<ContractSplittingCluster>,
+    pub threshold_bunching: ThresholdBunchingReport,
+    pub s3star_brier: Option<MurphyBrierReport>,
+}
+
+fn div_round_nonneg(num: i128, den: i128) -> i64 {
+    if den <= 0 || num <= 0 {
+        return 0;
+    }
+    i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX)
+}
+
+/// Seleciona contratos abaixo do corte S3* via hash SHA-256 determinístico por época (`DEC-036(a)`).
+#[must_use]
+pub fn select_below_threshold_spot_checks(
+    contracts: &[ContractDiagnosticInput],
+    epoch_key: &str,
+    rate_ppm: i64,
+) -> Vec<SpotCheckSelection> {
+    let clamped_rate = rate_ppm.clamp(0, SCALE);
+    let mut out = Vec::new();
+    if clamped_rate == 0 {
+        return out;
+    }
+    for c in contracts {
+        if c.total_value_cents <= 0
+            || c.silence_threshold_cents <= 0
+            || c.total_value_cents >= c.silence_threshold_cents
+        {
+            continue;
+        }
+        if !is_s3star_random_spot_check(&c.contract_id, &c.territory_id, epoch_key, clamped_rate) {
+            continue;
+        }
+        let seed = format!(
+            "s3star-spot-check:v1|{epoch_key}|{}|{}",
+            c.territory_id, c.contract_id
+        );
+        let hex = sha256_hex(seed.as_bytes());
+        assert_eq!(hex.len(), 64, "sha256_hex must emit 64 hex chars");
+        let raw_u64 = u64::from_str_radix(&hex[..16], 16).unwrap_or(u64::MAX);
+        let bucket_ppm = i64::try_from(raw_u64 % (SCALE as u64)).unwrap_or(SCALE - 1);
+        out.push(SpotCheckSelection {
+            contract_id: c.contract_id.clone(),
+            territory_id: c.territory_id.clone(),
+            epoch_key: String::from(epoch_key),
+            bucket_ppm,
+            threshold_rate_ppm: clamped_rate,
+            total_value_cents: c.total_value_cents,
+            silence_threshold_cents: c.silence_threshold_cents,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.territory_id
+            .cmp(&b.territory_id)
+            .then_with(|| a.bucket_ppm.cmp(&b.bucket_ppm))
+            .then_with(|| a.contract_id.cmp(&b.contract_id))
+    });
+    out
+}
+
+/// Detecta fracionamento agregado por `(territory_id, contractor_cnpj, authority_unit_id, policy_domain_code, fiscal_year)`
+/// sobre contratos individualmente abaixo do limiar S3* cuja soma atinge ou supera o corte (`DEC-036(a)`).
+///
+/// Escopo normativo: o agrupamento por `fiscal_year` segue o recorte de exercício financeiro da
+/// Lei 14.133/2021, art. 75, § 1º, I ("no exercício financeiro"). O filtro `below_threshold_contracts_n >= 2`
+/// é invariante defensivo explícito (um único contrato estritamente abaixo do corte não soma `>= corte`).
+/// Janelas deslizantes interanuais (ano N / N+1) dependem da ingestão de datas ISO completas em `SilverRow::ContractPncp`.
+#[must_use]
+pub fn detect_contract_splitting(
+    contracts: &[ContractDiagnosticInput],
+) -> Vec<ContractSplittingCluster> {
+    type Key = (String, String, String, String, i32);
+    struct Accum {
+        uf: String,
+        threshold: i64,
+        sum: i64,
+        ids: Vec<String>,
+    }
+    let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
+    for c in contracts {
+        let cnpj = c.contractor_cnpj.trim();
+        if cnpj.is_empty()
+            || c.total_value_cents <= 0
+            || c.silence_threshold_cents <= 0
+            || c.total_value_cents >= c.silence_threshold_cents
+        {
+            continue;
+        }
+        let key = (
+            c.territory_id.clone(),
+            cnpj.to_owned(),
+            c.authority_unit_id.clone(),
+            c.policy_domain_code.clone(),
+            c.fiscal_year,
+        );
+        let entry = groups.entry(key).or_insert_with(|| Accum {
+            uf: c.uf.clone(),
+            threshold: c.silence_threshold_cents,
+            sum: 0,
+            ids: Vec::new(),
+        });
+        entry.threshold = entry.threshold.min(c.silence_threshold_cents);
+        entry.sum = entry.sum.saturating_add(c.total_value_cents);
+        if !entry.ids.contains(&c.contract_id) {
+            entry.ids.push(c.contract_id.clone());
+        }
+    }
+
+    let mut clusters = Vec::new();
+    for ((territory_id, contractor_cnpj, authority_unit_id, policy_domain_code, fiscal_year), mut acc) in
+        groups
+    {
+        acc.ids.sort();
+        if acc.ids.len() >= 2 && acc.sum >= acc.threshold {
+            clusters.push(ContractSplittingCluster {
+                territory_id,
+                uf: acc.uf,
+                contractor_cnpj,
+                authority_unit_id,
+                policy_domain_code,
+                fiscal_year,
+                below_threshold_contracts_n: acc.ids.len(),
+                cumulative_value_cents: acc.sum,
+                silence_threshold_cents: acc.threshold,
+                excess_over_threshold_cents: acc.sum.saturating_sub(acc.threshold),
+                contract_ids: acc.ids,
+            });
+        }
+    }
+    clusters.sort_by(|a, b| {
+        b.excess_over_threshold_cents
+            .cmp(&a.excess_over_threshold_cents)
+            .then_with(|| a.territory_id.cmp(&b.territory_id))
+            .then_with(|| a.contractor_cnpj.cmp(&b.contractor_cnpj))
+    });
+    clusters
+}
+
+/// Calcula razão de *bunching* na janela `[80%, 100%)` vs `[100%, 120%]` do limiar S3* (`DEC-036(a)`).
+#[must_use]
+pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
+    let mut just_below_n = 0_usize;
+    let mut just_above_n = 0_usize;
+    let mut distinct_territories: BTreeSet<&str> = BTreeSet::new();
+    let mut distinct_contractors: BTreeSet<&str> = BTreeSet::new();
+
+    for c in contracts {
+        if c.total_value_cents <= 0 || c.silence_threshold_cents <= 0 {
+            continue;
+        }
+        let tot = i128::from(c.total_value_cents);
+        let thr = i128::from(c.silence_threshold_cents);
+        let in_band = if tot * 100 >= thr * 80 && tot < thr {
+            just_below_n += 1;
+            true
+        } else if tot >= thr && tot * 100 <= thr * 120 {
+            just_above_n += 1;
+            true
+        } else {
+            false
+        };
+        if in_band {
+            if !c.territory_id.trim().is_empty() {
+                distinct_territories.insert(c.territory_id.as_str());
+            }
+            if !c.contractor_cnpj.trim().is_empty() {
+                distinct_contractors.insert(c.contractor_cnpj.as_str());
+            }
+        }
+    }
+
+    let evaluated_band_n = just_below_n + just_above_n;
+    let just_below_share_ppm = if evaluated_band_n >= BUNCHING_MIN_QUORUM {
+        Some(div_round_nonneg(
+            i128::try_from(just_below_n).unwrap_or(0) * i128::from(SCALE),
+            i128::try_from(evaluated_band_n).unwrap_or(1),
+        ))
+    } else {
+        None
+    };
+    let bunching_alert = just_below_share_ppm.is_some_and(|s| s >= BUNCHING_ALERT_SHARE_PPM);
+    let distinct_territories_n = distinct_territories.len();
+    let distinct_contractors_n = distinct_contractors.len();
+    let single_entity_concentration_warning = bunching_alert && distinct_contractors_n <= 1;
+
+    ThresholdBunchingReport {
+        evaluated_band_n,
+        just_below_n,
+        just_above_n,
+        just_below_share_ppm,
+        bunching_alert,
+        min_quorum: BUNCHING_MIN_QUORUM,
+        distinct_territories_n,
+        distinct_contractors_n,
+        single_entity_concentration_warning,
+    }
+}
+
+/// Decomposição de Murphy (1973) do Brier Score quantizado em decís (`BS = REL - RES + UNC`), em aritmética inteira exata ppm (`DEC-037(c)`).
+#[must_use]
+pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<MurphyBrierReport> {
+    if samples.is_empty() {
+        return None;
+    }
+    let n = i128::try_from(samples.len()).ok()?;
+    let scale = i128::from(SCALE);
+    let mut bins: BTreeMap<i64, (i128, i128)> = BTreeMap::new();
+    let mut obs_total = 0_i128;
+    let mut brier_sum = 0_i128;
+    let mut binary_alert_regime = true;
+
+    for s in samples {
+        let clamped = s.forecast_ppm.clamp(0, SCALE);
+        if clamped != 0 && clamped != SCALE {
+            binary_alert_regime = false;
+        }
+        let bin_f = ((clamped + 50_000) / 100_000) * 100_000;
+        let y_ppm = if s.observed_positive { scale } else { 0 };
+        let diff = i128::from(bin_f) - y_ppm;
+        brier_sum = brier_sum.saturating_add(diff * diff);
+        if s.observed_positive {
+            obs_total += 1;
+        }
+        let entry = bins.entry(bin_f).or_insert((0, 0));
+        entry.0 += 1;
+        if s.observed_positive {
+            entry.1 += 1;
+        }
+    }
+
+    let base_rate_ppm = div_round_nonneg(obs_total * scale, n);
+    let brier_ppm = div_round_nonneg(brier_sum, n * scale);
+    let uncertainty_ppm = div_round_nonneg(obs_total * (n - obs_total) * scale, n * n);
+
+    let mut rel_num_accum = 0_i128;
+    let mut res_num_accum = 0_i128;
+    for (bin_f, (n_k, y_k)) in &bins {
+        if *n_k <= 0 {
+            continue;
+        }
+        let q_k = i128::from(*bin_f);
+        let rel_diff = n_k * q_k - scale * y_k;
+        rel_num_accum = rel_num_accum.saturating_add(((rel_diff * rel_diff) + n_k / 2) / n_k);
+
+        let res_diff = n * y_k - n_k * obs_total;
+        res_num_accum =
+            res_num_accum.saturating_add(((res_diff * res_diff * scale) + n_k / 2) / n_k);
+    }
+
+    let reliability_ppm = div_round_nonneg(rel_num_accum, n * scale);
+    let resolution_ppm = div_round_nonneg(res_num_accum, n * n * n);
+    let rounding_residual_ppm = brier_ppm - (reliability_ppm - resolution_ppm + uncertainty_ppm);
+
+    Some(MurphyBrierReport {
+        sample_n: samples.len(),
+        bins_n: bins.len(),
+        base_rate_ppm,
+        brier_ppm,
+        reliability_ppm,
+        resolution_ppm,
+        uncertainty_ppm,
+        rounding_residual_ppm,
+        low_sample_warning: samples.len() < 10,
+        binary_alert_regime,
+    })
+}
+
+#[must_use]
+pub fn build_gold_diagnostics_report(
+    contracts: &[ContractDiagnosticInput],
+    epoch_key: &str,
+    spot_check_rate_ppm: i64,
+    calibration_samples: &[BinaryCalibrationSample],
+) -> GoldDiagnosticsReport {
+    GoldDiagnosticsReport {
+        generated_at: utc_now_iso(),
+        epoch_key: String::from(epoch_key),
+        spot_check_rate_ppm: spot_check_rate_ppm.clamp(0, SCALE),
+        spot_checks: select_below_threshold_spot_checks(contracts, epoch_key, spot_check_rate_ppm),
+        splitting_clusters: detect_contract_splitting(contracts),
+        threshold_bunching: compute_threshold_bunching(contracts),
+        s3star_brier: compute_murphy_brier(calibration_samples),
+    }
+}
+
+/// Persiste arquivo imutável da época em `epochs/` antes do `rename` atômico de `latest.json`
+/// (em caso de queda entre os dois `rename`, `latest.json` nunca fica corrompido: permanece íntegro na época anterior).
+pub fn save_gold_diagnostics_report(
+    root_dir: &Path,
+    report: &GoldDiagnosticsReport,
+) -> LakehouseResult<()> {
+    let dir = root_dir
+        .join("warehouse")
+        .join("capiba")
+        .join("gold_diagnostics");
+    let epochs_dir = dir.join("epochs");
+    std::fs::create_dir_all(&epochs_dir)?;
+    let json = serde_json::to_string_pretty(report)?;
+    let sha_full = sha256_hex(json.as_bytes());
+    let sha12 = &sha_full[..12];
+    let safe_epoch: String = report
+        .epoch_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_epoch = if safe_epoch.is_empty() {
+        String::from("epoch")
+    } else {
+        safe_epoch
+    };
+    let pid = std::process::id();
+
+    let epoch_path = epochs_dir.join(format!("{safe_epoch}_{sha12}.json"));
+    let epoch_tmp = epochs_dir.join(format!(".{safe_epoch}_{sha12}.{pid}.tmp"));
+    std::fs::write(&epoch_tmp, &json)?;
+    std::fs::rename(&epoch_tmp, &epoch_path)?;
+
+    let path = dir.join("latest.json");
+    let tmp = dir.join(format!(".latest.{pid}.json.tmp"));
+    std::fs::write(&tmp, &json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn load_gold_diagnostics_report(
+    root_dir: &Path,
+) -> LakehouseResult<Option<GoldDiagnosticsReport>> {
+    let path = root_dir
+        .join("warehouse")
+        .join("capiba")
+        .join("gold_diagnostics")
+        .join("latest.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let parsed: GoldDiagnosticsReport = serde_json::from_str(&raw)?;
+    Ok(Some(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_contract(
+        id: &str,
+        tid: &str,
+        cnpj: &str,
+        auth: &str,
+        dom: &str,
+        yr: i32,
+        val: i64,
+        thr: i64,
+    ) -> ContractDiagnosticInput {
+        ContractDiagnosticInput {
+            contract_id: String::from(id),
+            territory_id: String::from(tid),
+            uf: String::from("PE"),
+            contractor_cnpj: String::from(cnpj),
+            authority_unit_id: String::from(auth),
+            policy_domain_code: String::from(dom),
+            fiscal_year: yr,
+            total_value_cents: val,
+            silence_threshold_cents: thr,
+        }
+    }
+
+    #[test]
+    fn spot_checks_splitting_and_bunching_work_deterministically_without_floats() {
+        let thr = 50_000_000;
+        let contracts: Vec<ContractDiagnosticInput> = (0..25)
+            .map(|i| {
+                mk_contract(
+                    &format!("ctr-{i:02}"),
+                    "br-pe-recife",
+                    if i < 3 { "11111111000199" } else { "22222222000188" },
+                    "sec-educ-recife",
+                    "educacao",
+                    2026,
+                    if i < 6 { 45_000_000 } else { 20_000_000 },
+                    thr,
+                )
+            })
+            .collect();
+
+        let s1 = select_below_threshold_spot_checks(&contracts, "2026-W49", DEFAULT_SPOT_CHECK_RATE_PPM);
+        let s2 = select_below_threshold_spot_checks(&contracts, "2026-W49", DEFAULT_SPOT_CHECK_RATE_PPM);
+        assert_eq!(s1, s2);
+        assert_eq!(DEFAULT_SPOT_CHECK_RATE_PPM, 50_000);
+        for sel in &s1 {
+            assert!(is_s3star_random_spot_check(
+                &sel.contract_id,
+                &sel.territory_id,
+                "2026-W49",
+                DEFAULT_SPOT_CHECK_RATE_PPM
+            ));
+            assert!(sel.bucket_ppm < DEFAULT_SPOT_CHECK_RATE_PPM);
+        }
+        let s25 = select_below_threshold_spot_checks(&contracts, "2026-W49", 250_000);
+        assert!(!s25.is_empty());
+        assert!(s25.iter().all(|s| s.bucket_ppm < 250_000));
+
+        let splits = detect_contract_splitting(&contracts);
+        assert_eq!(splits.len(), 2);
+        assert!(splits.iter().any(|cl| cl.contractor_cnpj == "11111111000199" && cl.below_threshold_contracts_n == 3));
+
+        let bunch = compute_threshold_bunching(&contracts);
+        assert_eq!(bunch.evaluated_band_n, 6);
+        assert_eq!(bunch.just_below_n, 6);
+        assert_eq!(bunch.just_above_n, 0);
+        assert_eq!(bunch.just_below_share_ppm, Some(1_000_000));
+        assert!(bunch.bunching_alert);
+        assert_eq!(bunch.distinct_territories_n, 1);
+        assert_eq!(bunch.distinct_contractors_n, 2);
+        assert!(!bunch.single_entity_concentration_warning);
+
+        let single_contractor: Vec<ContractDiagnosticInput> = (0..6)
+            .map(|i| {
+                mk_contract(
+                    &format!("ctr-solo-{i}"),
+                    "br-pe-recife",
+                    "33333333000177",
+                    "sec-educ-recife",
+                    "educacao",
+                    2026,
+                    45_000_000,
+                    thr,
+                )
+            })
+            .collect();
+        let solo_bunch = compute_threshold_bunching(&single_contractor);
+        assert!(solo_bunch.bunching_alert);
+        assert!(solo_bunch.single_entity_concentration_warning);
+
+        let small_bunch = compute_threshold_bunching(&contracts[..3]);
+        assert_eq!(small_bunch.evaluated_band_n, 3);
+        assert_eq!(small_bunch.just_below_share_ppm, None);
+        assert!(!small_bunch.bunching_alert);
+    }
+
+    #[test]
+    fn murphy_brier_decomposition_holds_exact_integer_identity() {
+        assert_eq!(compute_murphy_brier(&[]), None);
+
+        // 5 amostras 80% positivas + 5 amostras 20% positivas -> REL = 0, UNC = 250_000, RES = 90_000, BS = 160_000
+        let mut samples = Vec::new();
+        for i in 0..5 {
+            samples.push(BinaryCalibrationSample {
+                forecast_ppm: 800_000,
+                observed_positive: i < 4,
+            });
+            samples.push(BinaryCalibrationSample {
+                forecast_ppm: 200_000,
+                observed_positive: i == 0,
+            });
+        }
+        let rep = compute_murphy_brier(&samples).expect("brier");
+        assert_eq!(rep.sample_n, 10);
+        assert!(!rep.low_sample_warning);
+        assert_eq!(rep.base_rate_ppm, 500_000);
+        assert_eq!(rep.reliability_ppm, 0);
+        assert_eq!(rep.resolution_ppm, 90_000);
+        assert_eq!(rep.uncertainty_ppm, 250_000);
+        assert_eq!(rep.brier_ppm, 160_000);
+        assert_eq!(rep.rounding_residual_ppm, 0);
+        assert!((rep.brier_ppm - (rep.reliability_ppm - rep.resolution_ppm + rep.uncertainty_ppm)).abs() <= 2);
+
+        // Contraexemplo N=3 (@cross-verifier P1-5): res_diff = -1 em n_1 = 2 não deve truncar resolution_ppm
+        let n3_samples = vec![
+            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 1_000_000, observed_positive: true },
+        ];
+        let r3 = compute_murphy_brier(&n3_samples).expect("brier n=3");
+        assert_eq!(r3.resolution_ppm, 55_556);
+        assert!(r3.rounding_residual_ppm.abs() <= 2);
+
+        // N=7 primo com bins coprimos (n_k = 2, 3, 2)
+        let n7_samples = vec![
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
+        ];
+        let r7 = compute_murphy_brier(&n7_samples).expect("brier n=7");
+        assert!(!r7.binary_alert_regime);
+        assert!(r7.rounding_residual_ppm.abs() <= 2);
+
+        // N=7 assimétrico e desbalanceado (n_k = 1, 4, 2): valida base_rate, UNC, REL>0, RES>0 e identidade
+        let n7_asym = vec![
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: false },
+        ];
+        let r7a = compute_murphy_brier(&n7_asym).expect("brier n=7 asym");
+        assert!(!r7a.binary_alert_regime);
+        assert_eq!(r7a.base_rate_ppm, 428_571);
+        assert_eq!(r7a.uncertainty_ppm, 244_898);
+        assert!(r7a.reliability_ppm > 0);
+        assert!(r7a.resolution_ppm > 0);
+        assert!(r7a.rounding_residual_ppm.abs() <= 2);
+
+        // Alertas binários determinísticos {0, SCALE}: binary_alert_regime = true, BS = taxa de erro (2/5 = 400k)
+        let hard_binary = vec![
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
+        ];
+        let rb = compute_murphy_brier(&hard_binary).expect("binary regime");
+        assert!(rb.binary_alert_regime);
+        assert_eq!(rb.brier_ppm, 400_000);
+        assert!(rb.reliability_ppm > 0);
+        assert!(rb.resolution_ppm > 0);
+        assert!(rb.rounding_residual_ppm.abs() <= 2);
+
+        // FP-only isolado (`forecast = SCALE` constante): REL = 444_444, RES = 0, UNC = 222_222, BS = 666_667
+        let fp_only = vec![
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
+        ];
+        let r_fp = compute_murphy_brier(&fp_only).expect("fp_only");
+        assert!(r_fp.binary_alert_regime);
+        assert_eq!(r_fp.resolution_ppm, 0);
+        assert_eq!(r_fp.brier_ppm, 666_667);
+        assert_eq!(r_fp.reliability_ppm, 444_444);
+        assert_eq!(r_fp.uncertainty_ppm, 222_222);
+        assert!(r_fp.rounding_residual_ppm.abs() <= 2);
+
+        // FN-only isolado (`forecast = 0` constante): REL = 444_444, RES = 0, UNC = 222_222, BS = 666_667
+        let fn_only = vec![
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
+        ];
+        let r_fn = compute_murphy_brier(&fn_only).expect("fn_only");
+        assert!(r_fn.binary_alert_regime);
+        assert_eq!(r_fn.resolution_ppm, 0);
+        assert_eq!(r_fn.brier_ppm, 666_667);
+        assert_eq!(r_fn.reliability_ppm, 444_444);
+        assert_eq!(r_fn.uncertainty_ppm, 222_222);
+        assert!(r_fn.rounding_residual_ppm.abs() <= 2);
+
+        // Climatologia pura (mesma previsão = taxa base 40%): RES = 0
+        let clima: Vec<BinaryCalibrationSample> = (0..5)
+            .map(|i| BinaryCalibrationSample {
+                forecast_ppm: 400_000,
+                observed_positive: i < 2,
+            })
+            .collect();
+        let crep = compute_murphy_brier(&clima).expect("clima");
+        assert!(crep.low_sample_warning);
+        assert_eq!(crep.resolution_ppm, 0);
+        assert_eq!(crep.reliability_ppm, 0);
+        assert_eq!(crep.brier_ppm, crep.uncertainty_ppm);
+    }
+
+    #[test]
+    fn save_gold_diagnostics_report_writes_versioned_epoch_and_latest_atomically() {
+        let tmp = std::env::temp_dir().join(format!("capiba_diag_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let rep = build_gold_diagnostics_report(&[], "2026-W50", DEFAULT_SPOT_CHECK_RATE_PPM, &[]);
+        save_gold_diagnostics_report(&tmp, &rep).expect("save diag");
+
+        let latest = load_gold_diagnostics_report(&tmp).expect("load").expect("some");
+        assert_eq!(latest.epoch_key, "2026-W50");
+
+        let epochs_dir = tmp.join("warehouse/capiba/gold_diagnostics/epochs");
+        let files: Vec<_> = std::fs::read_dir(&epochs_dir)
+            .expect("read epochs dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(files.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

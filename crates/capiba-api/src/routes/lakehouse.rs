@@ -8,10 +8,13 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use capiba_lakehouse::diagnostics::{GoldDiagnosticsReport, load_gold_diagnostics_report};
 use capiba_lakehouse::error::LakehouseError;
 use capiba_lakehouse::geo::GeoLakehousePort;
 use capiba_lakehouse::graph::{CivicGraphPort, GraphEntityKind, GraphRiskReport};
-use capiba_lakehouse::iceberg::LakehouseForkManifest;
+use capiba_lakehouse::iceberg::{
+    GoldTerritorySnapshot, IcebergLakehousePort, LakehouseForkManifest, TerritoryTrajectoryReport,
+};
 use capiba_store::error::StoreError;
 use serde::Deserialize;
 
@@ -33,6 +36,73 @@ fn map_lakehouse_err(err: LakehouseError) -> ApiError {
 #[derive(Deserialize, Default)]
 pub struct GraphQuery {
     pub max_hops: Option<u8>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct SnapshotQuery {
+    pub as_of_snapshot_id: Option<i64>,
+    pub uf: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct TrajectoryQuery {
+    pub from_year: Option<i32>,
+    pub to_year: Option<i32>,
+}
+
+pub async fn lakehouse_gold_snapshots_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SnapshotQuery>,
+) -> ApiResult<Json<Vec<GoldTerritorySnapshot>>> {
+    let snapshots = state
+        .lakehouse
+        .iceberg
+        .compute_gold_snapshots(q.as_of_snapshot_id, q.uf.as_deref())
+        .await
+        .map_err(map_lakehouse_err)?;
+    Ok(Json(snapshots))
+}
+
+pub async fn lakehouse_trajectory_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+    Query(q): Query<TrajectoryQuery>,
+) -> ApiResult<Json<TerritoryTrajectoryReport>> {
+    let from_year = q.from_year.unwrap_or(2000);
+    let to_year = q.to_year.unwrap_or(2100);
+    if from_year > to_year {
+        return Err(ApiError(StoreError::BadRequest(format!(
+            "Intervalo inválido em trajetória: from_year ({from_year}) > to_year ({to_year})."
+        ))));
+    }
+    let report = state
+        .lakehouse
+        .iceberg
+        .load_territory_trajectory(&territory_id, from_year, to_year)
+        .await
+        .map_err(map_lakehouse_err)?;
+    if report.points.is_empty() {
+        return Err(ApiError(StoreError::NotFound(format!(
+            "Nenhuma trajetória encontrada no Lakehouse para o território '{territory_id}' no intervalo {from_year}..={to_year}."
+        ))));
+    }
+    Ok(Json(report))
+}
+
+pub async fn lakehouse_diagnostics_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<GoldDiagnosticsReport>> {
+    let root = state.lakehouse.root_dir().to_path_buf();
+    let opt = tokio::task::spawn_blocking(move || load_gold_diagnostics_report(&root))
+        .await
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+        .map_err(map_lakehouse_err)?;
+    let Some(report) = opt else {
+        return Err(ApiError(StoreError::NotFound(String::from(
+            "Diagnóstico Ouro do Lakehouse ainda não foi sincronizado.",
+        ))));
+    };
+    Ok(Json(report))
 }
 
 pub async fn lakehouse_manifest_handler(

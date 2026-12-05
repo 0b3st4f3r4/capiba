@@ -117,6 +117,16 @@ pub enum SilverRow {
         s_gov_ppm: CoddMetricCell,
         theta_basin_ppm: CoddMetricCell,
         reserve_i64: i64,
+        #[serde(default)]
+        reserve_known: bool,
+        #[serde(default)]
+        is_provisional: bool,
+        #[serde(default)]
+        reference_period: Option<String>,
+        #[serde(default)]
+        population_n: Option<i64>,
+        #[serde(default)]
+        n_obs: i64,
         absorbed: bool,
         source_payload_sha256: String,
     },
@@ -139,6 +149,8 @@ pub enum SilverRow {
         signed_year: i32,
         recorded_at: String,
         contractor_cnpj: String,
+        #[serde(default)]
+        authority_unit_id: String,
         loa_domain_code: String,
         initial_cents: i64,
         amendments_cents: i64,
@@ -241,6 +253,12 @@ pub struct GoldTerritorySnapshot {
     pub s_vital_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
     pub bitemporal_responsibility_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_ex_ante_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_kairos_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_ex_post_ppm: Option<i64>,
     pub lpa_mu_ppm: i64,
     pub lpa_lambda_ppm: i64,
     pub lpa_certainty_ppm: i64,
@@ -261,7 +279,15 @@ pub struct TrajectoryPoint {
     pub theta_basin_ppm: Option<i64>,
     pub absorbed: bool,
     pub reserve_i64: i64,
+    #[serde(default)]
+    pub reserve_known: bool,
     pub bitemporal_responsibility_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_ex_ante_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_kairos_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_ex_post_ppm: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,7 +512,7 @@ impl FileIcebergCatalog {
         let meta_dir = self.table_dir(table).join("metadata");
         std::fs::create_dir_all(&meta_dir)?;
         let abs_meta = meta_dir.join(format!("v{next_version}.metadata.json"));
-        let tmp_meta = meta_dir.join(format!(".v{next_version}.metadata.tmp"));
+        let tmp_meta = meta_dir.join(format!(".v{next_version}.metadata.{}.tmp", std::process::id()));
         std::fs::write(&tmp_meta, serde_json::to_string_pretty(&meta)?)?;
         std::fs::rename(&tmp_meta, &abs_meta)?;
 
@@ -498,20 +524,129 @@ impl FileIcebergCatalog {
         })
     }
 
+    /// Consolida todas as partições de uma tabela Prata em um único snapshot multi-arquivo
+    /// com `operation = "overwrite"`, alinhando `snapshot_id` entre tabelas e evitando
+    /// duplicação de linhas em re-sincronizações completas (`DEC-021`).
+    pub fn overwrite_silver_partitions_sync(
+        &self,
+        table: SilverTable,
+        partitions: &[((String, i32), Vec<SilverRow>)],
+        provenance_sha256: &str,
+    ) -> LakehouseResult<Option<IcebergSnapshot>> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut meta = self.load_table_metadata(table)?;
+        let parent_id = (meta.current_snapshot_id >= 0).then_some(meta.current_snapshot_id);
+        let next_snapshot_id = if meta.current_snapshot_id < 0 {
+            1
+        } else {
+            meta.current_snapshot_id + 1
+        };
+        let next_version = meta.metadata_version + 1;
+
+        let mut data_files = Vec::new();
+        let mut total_records = 0_usize;
+        for ((uf, valid_year), rows) in partitions {
+            if rows.is_empty() {
+                continue;
+            }
+            let uf_clean: String = uf
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let uf_clean = if uf_clean.is_empty() {
+                String::from("BR")
+            } else {
+                uf_clean
+            };
+
+            let mut jsonl = String::new();
+            for row in rows {
+                jsonl.push_str(&serde_json::to_string(row)?);
+                jsonl.push('\n');
+            }
+            let file_sha256 = sha256_hex(jsonl.as_bytes());
+            let rel_data = PathBuf::from("data")
+                .join(format!("uf={uf_clean}"))
+                .join(format!("valid_year={valid_year}"))
+                .join(format!("snap-{next_snapshot_id}.jsonl"));
+            let abs_data = self.table_dir(table).join(&rel_data);
+            if let Some(parent) = abs_data.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&abs_data, jsonl.as_bytes())?;
+
+            total_records = total_records.saturating_add(rows.len());
+            data_files.push(IcebergDataFile {
+                relative_path: rel_data.to_string_lossy().replace('\\', "/"),
+                uf: uf_clean,
+                valid_year: *valid_year,
+                record_count: rows.len() as u64,
+                sha256_hex: file_sha256,
+            });
+        }
+
+        if data_files.is_empty() {
+            return Ok(None);
+        }
+
+        let mut summary = BTreeMap::new();
+        summary.insert(String::from("operation"), String::from("overwrite"));
+        summary.insert(
+            String::from("capiba.provenance_sha256"),
+            provenance_sha256.to_owned(),
+        );
+        summary.insert(String::from("capiba.codd_schema"), String::from("v1"));
+        summary.insert(String::from("capiba.zero_float"), String::from("true"));
+        summary.insert(String::from("added-records"), total_records.to_string());
+        summary.insert(String::from("partitions"), data_files.len().to_string());
+
+        let snap = IcebergSnapshot {
+            snapshot_id: next_snapshot_id,
+            parent_snapshot_id: parent_id,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            provenance_sha256: provenance_sha256.to_owned(),
+            data_files,
+            summary,
+        };
+
+        meta.current_snapshot_id = next_snapshot_id;
+        meta.metadata_version = next_version;
+        meta.snapshots.push(snap.clone());
+
+        let meta_dir = self.table_dir(table).join("metadata");
+        std::fs::create_dir_all(&meta_dir)?;
+        let abs_meta = meta_dir.join(format!("v{next_version}.metadata.json"));
+        let tmp_meta = meta_dir.join(format!(".v{next_version}.metadata.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_meta, serde_json::to_string_pretty(&meta)?)?;
+        std::fs::rename(&tmp_meta, &abs_meta)?;
+
+        Ok(Some(snap))
+    }
+
     fn read_table_rows(
         &self,
         table: SilverTable,
         as_of_snapshot_id: Option<i64>,
     ) -> LakehouseResult<(i64, Vec<SilverRow>)> {
         let meta = self.load_table_metadata(table)?;
+        let eligible: Vec<&IcebergSnapshot> = meta
+            .snapshots
+            .iter()
+            .filter(|snap| as_of_snapshot_id.is_none_or(|limit_id| snap.snapshot_id <= limit_id))
+            .collect();
+        let start_idx = eligible
+            .iter()
+            .rposition(|snap| snap.summary.get("operation").map(String::as_str) == Some("overwrite"))
+            .unwrap_or(0);
         let mut effective_snap_id = 0_i64;
         let mut rows = Vec::new();
-        for snap in &meta.snapshots {
-            if let Some(limit_id) = as_of_snapshot_id
-                && snap.snapshot_id > limit_id
-            {
-                continue;
-            }
+        for snap in &eligible[start_idx..] {
             effective_snap_id = snap.snapshot_id;
             for df in &snap.data_files {
                 let abs_path = self.table_dir(table).join(&df.relative_path);
@@ -644,7 +779,8 @@ impl FileIcebergCatalog {
 
             let mut fav_max = 0_i64;
             let mut unfav_max = 0_i64;
-            let mut ex_post_min: Option<i64> = None;
+            // Conservador (pior caso) por ano: min(field_delivery_ppm) evita diluição de entregas críticas falhas (`DEC-024`).
+            let mut ev_by_year: BTreeMap<i32, i64> = BTreeMap::new();
             let mut max_ev_year: Option<i32> = None;
             for r in &ev_rows {
                 if let SilverRow::CivicEventPublic {
@@ -666,7 +802,10 @@ impl FileIcebergCatalog {
                     unfav_max = unfav_max.max((*unfavorable_ppm).clamp(0, SCALE));
                     if let Some(fd) = field_delivery_ppm {
                         let clamped = (*fd).clamp(0, SCALE);
-                        ex_post_min = Some(ex_post_min.map_or(clamped, |cur| cur.min(clamped)));
+                        ev_by_year
+                            .entry(*valid_year)
+                            .and_modify(|cur| *cur = (*cur).min(clamped))
+                            .or_insert(clamped);
                     }
                     max_ev_year = Some(max_ev_year.map_or(*valid_year, |cur| cur.max(*valid_year)));
                     input_hashes.push(source_payload_sha256.clone());
@@ -684,6 +823,7 @@ impl FileIcebergCatalog {
                 .or_else(|| ctr_by_year.keys().next_back().copied())
                 .or(max_ev_year)
                 .unwrap_or(2025);
+            let ex_post_min = ev_by_year.get(&latest_year).copied();
 
             // Constrói trajetória longitudinal para `capiba_stoch::core::diagnose(&Trajectory)`
             let mut steps: Vec<StochStepReading> = Vec::new();
@@ -728,11 +868,35 @@ impl FileIcebergCatalog {
                     StochScore::Missing => None,
                 }
             };
+            let cell_opt = |c: CoddMetricCell| -> Option<i64> {
+                match c.to_codd() {
+                    CoddValue::Known(v) => Some(v.clamp(0, SCALE)),
+                    _ => None,
+                }
+            };
 
-            let s_epi_ppm = diag_view.and_then(|d| score_opt(d.s_epi));
-            let s_vital_ppm = diag_view.and_then(|d| score_opt(d.s_vital));
-            let s_gov_base = diag_view.and_then(|d| score_opt(d.s_gov));
-            let theta_basin_ppm = diag_view.and_then(|d| score_opt(d.theta_basin));
+            // Os eixos do snapshot corrente refletem o passo `latest_year` (sem envenenamento por `Score::Missing` de anos anteriores na dobra longitudinal).
+            let (s_epi_ppm, s_vital_ppm, s_gov_base, theta_basin_ppm) =
+                match ind_by_year.get(&latest_year) {
+                    Some(SilverRow::OfficialIndicator {
+                        s_epi_ppm,
+                        s_vital_ppm,
+                        s_gov_ppm,
+                        theta_basin_ppm,
+                        ..
+                    }) => (
+                        cell_opt(*s_epi_ppm),
+                        cell_opt(*s_vital_ppm),
+                        cell_opt(*s_gov_ppm),
+                        cell_opt(*theta_basin_ppm),
+                    ),
+                    _ => (
+                        diag_view.and_then(|d| score_opt(d.s_epi)),
+                        diag_view.and_then(|d| score_opt(d.s_vital)),
+                        diag_view.and_then(|d| score_opt(d.s_gov)),
+                        diag_view.and_then(|d| score_opt(d.theta_basin)),
+                    ),
+                };
             let trajectory_absorbed = diag_view.is_some_and(|d| d.absorbed);
             let ruin_step = diag_view.and_then(|d| d.ruin_step);
 
@@ -776,10 +940,12 @@ impl FileIcebergCatalog {
 
             let binding_axis = if vital_alert
                 || diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Vital)
+                || s_vital_ppm.is_some_and(|v| v < 750_000)
             {
                 BindingAxisTag::Vital
             } else if gov_alert
                 || diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Governance)
+                || s_gov_ppm.is_some_and(|v| v < 750_000)
             {
                 BindingAxisTag::Governance
             } else if diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Epistemic)
@@ -868,6 +1034,9 @@ impl FileIcebergCatalog {
                 s_vital_ppm,
                 s_gov_ppm,
                 bitemporal_responsibility_ppm,
+                bitemporal_ex_ante_ppm: ex_ante,
+                bitemporal_kairos_ppm: kairos,
+                bitemporal_ex_post_ppm: ex_post_min,
                 lpa_mu_ppm: lpa.mu(),
                 lpa_lambda_ppm: lpa.lambda(),
                 lpa_certainty_ppm: lpa.certainty_degree(),
@@ -880,15 +1049,26 @@ impl FileIcebergCatalog {
             });
         }
 
-        // Persiste também na camada Ouro em disco para consumo externo (`ForkLocalLineage`)
-        let gold_dir = self.root_dir.join("warehouse").join("capiba").join("gold_territory_stoch_snapshots");
-        std::fs::create_dir_all(&gold_dir)?;
-        std::fs::write(
-            gold_dir.join("latest.json"),
-            serde_json::to_string_pretty(&snapshots_out)?,
-        )?;
-
         Ok(snapshots_out)
+    }
+
+    /// Persiste snapshots Ouro de forma explícita e atômica no ETL (`lakehouse_sync`),
+    /// mantendo `compute_gold_snapshots_sync` 100% read-only para rotas HTTP (`@cross-verifier` P1-2).
+    pub fn save_gold_snapshots_json(
+        &self,
+        snapshots: &[GoldTerritorySnapshot],
+    ) -> LakehouseResult<()> {
+        let gold_dir = self
+            .root_dir
+            .join("warehouse")
+            .join("capiba")
+            .join("gold_territory_stoch_snapshots");
+        std::fs::create_dir_all(&gold_dir)?;
+        let path = gold_dir.join("latest.json");
+        let tmp = gold_dir.join(format!(".latest.{}.json.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(snapshots)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     pub fn load_territory_trajectory_sync(
@@ -912,6 +1092,7 @@ impl FileIcebergCatalog {
                 s_gov_ppm,
                 theta_basin_ppm,
                 reserve_i64,
+                reserve_known,
                 absorbed,
                 ..
             } = row
@@ -929,64 +1110,89 @@ impl FileIcebergCatalog {
                         theta_basin_ppm: theta_basin_ppm.value_i64,
                         absorbed,
                         reserve_i64,
+                        reserve_known,
                         bitemporal_responsibility_ppm: None,
+                        bitemporal_ex_ante_ppm: None,
+                        bitemporal_kairos_ppm: None,
+                        bitemporal_ex_post_ppm: None,
                     },
                 );
             }
         }
 
-        // Enriquece responsabilidade bitemporal por ano quando LOA + PNCP + S3* estiverem presentes
+        // Enriquece componentes bitemporais separados (ex_ante, kairos, ex_post) e min por ano (`DEC-024`)
         for (&year, pt) in &mut points_map {
-            let loa = loa_rows.iter().find_map(|r| match r {
-                SilverRow::BudgetLoa {
-                    territory_id: tid,
-                    fiscal_year,
-                    authorized_cents,
-                    paid_cents,
-                    ..
-                } if tid == territory_id && *fiscal_year == year && *authorized_cents > 0 => Some(
-                    i64::try_from(
-                        (i128::from((*paid_cents).max(0)) * i128::from(SCALE))
-                            / i128::from(*authorized_cents),
-                    )
-                    .unwrap_or(SCALE)
-                    .clamp(0, SCALE),
-                ),
-                _ => None,
+            let (loa_auth, loa_paid) = loa_rows
+                .iter()
+                .filter_map(|r| match r {
+                    SilverRow::BudgetLoa {
+                        territory_id: tid,
+                        fiscal_year,
+                        authorized_cents,
+                        paid_cents,
+                        ..
+                    } if tid == territory_id && *fiscal_year == year => {
+                        Some((*authorized_cents, *paid_cents))
+                    }
+                    _ => None,
+                })
+                .fold((0_i64, 0_i64), |acc, x| {
+                    (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
+                });
+            let loa = (loa_auth > 0).then(|| {
+                i64::try_from(
+                    (i128::from(loa_paid.max(0)) * i128::from(SCALE)) / i128::from(loa_auth),
+                )
+                .unwrap_or(SCALE)
+                .clamp(0, SCALE)
             });
-            let ctr = ctr_rows.iter().find_map(|r| match r {
-                SilverRow::ContractPncp {
-                    territory_id: tid,
-                    signed_year,
-                    initial_cents,
-                    amendments_cents,
-                    paid_cents,
-                    ..
-                } if tid == territory_id
-                    && *signed_year == year
-                    && initial_cents + amendments_cents > 0 =>
-                {
-                    let tot = initial_cents + amendments_cents;
-                    Some(
-                        i64::try_from(
-                            (i128::from((*paid_cents).max(0)) * i128::from(SCALE))
-                                / i128::from(tot),
-                        )
-                        .unwrap_or(SCALE)
-                        .clamp(0, SCALE),
-                    )
-                }
-                _ => None,
+
+            let (ctr_tot, ctr_paid) = ctr_rows
+                .iter()
+                .filter_map(|r| match r {
+                    SilverRow::ContractPncp {
+                        territory_id: tid,
+                        signed_year,
+                        initial_cents,
+                        amendments_cents,
+                        paid_cents,
+                        ..
+                    } if tid == territory_id && *signed_year == year => Some((
+                        initial_cents.saturating_add(*amendments_cents),
+                        *paid_cents,
+                    )),
+                    _ => None,
+                })
+                .fold((0_i64, 0_i64), |acc, x| {
+                    (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
+                });
+            let ctr = (ctr_tot > 0).then(|| {
+                i64::try_from(
+                    (i128::from(ctr_paid.max(0)) * i128::from(SCALE)) / i128::from(ctr_tot),
+                )
+                .unwrap_or(SCALE)
+                .clamp(0, SCALE)
             });
-            let ex_post = ev_rows.iter().find_map(|r| match r {
-                SilverRow::CivicEventPublic {
+
+            // Conservador (pior caso) no ano: `min(field_delivery_ppm)` preserva violações locais de campo sem diluição por média (`DEC-024`).
+            let mut ex_post: Option<i64> = None;
+            for r in &ev_rows {
+                if let SilverRow::CivicEventPublic {
                     territory_id: tid,
                     valid_year,
                     field_delivery_ppm: Some(fd),
                     ..
-                } if tid == territory_id && *valid_year == year => Some((*fd).clamp(0, SCALE)),
-                _ => None,
-            });
+                } = r
+                    && tid == territory_id
+                    && *valid_year == year
+                {
+                    let clamped = (*fd).clamp(0, SCALE);
+                    ex_post = Some(ex_post.map_or(clamped, |cur| cur.min(clamped)));
+                }
+            }
+            pt.bitemporal_ex_ante_ppm = loa;
+            pt.bitemporal_kairos_ppm = ctr;
+            pt.bitemporal_ex_post_ppm = ex_post;
             if let (Some(a), Some(k), Some(p)) = (loa, ctr, ex_post) {
                 pt.bitemporal_responsibility_ppm = Bitemporal::new(a, k, p)
                     .ok()
@@ -1032,6 +1238,7 @@ impl FileIcebergCatalog {
                 StochScore::Missing => None,
             }
         };
+        let terminal_reserve_known = points.last().is_some_and(|p| p.reserve_known);
         Ok(TerritoryTrajectoryReport {
             territory_id: territory_id.to_owned(),
             points,
@@ -1043,7 +1250,11 @@ impl FileIcebergCatalog {
                 StochAxis::Governance => String::from("governance"),
             }),
             theta_basin_ppm: score_opt(view.theta_basin),
-            terminal_reserve_i64: score_opt(view.terminal_reserve),
+            terminal_reserve_i64: if terminal_reserve_known {
+                score_opt(view.terminal_reserve)
+            } else {
+                None
+            },
         })
     }
 
@@ -1186,6 +1397,11 @@ mod tests {
                     s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(750_000)),
                     theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(650_000)),
                     reserve_i64: 900,
+                    reserve_known: true,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(1_500_000),
+                    n_obs: 3,
                     absorbed: false,
                     source_payload_sha256: String::from("hash-ind-2024"),
                 }],
@@ -1211,6 +1427,11 @@ mod tests {
                     s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(780_000)),
                     theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(400_000)),
                     reserve_i64: 0,
+                    reserve_known: false,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(1_500_000),
+                    n_obs: 2,
                     absorbed: true,
                     source_payload_sha256: String::from("hash-ind-2025"),
                 }],
@@ -1251,6 +1472,7 @@ mod tests {
                 signed_year: 2025,
                 recorded_at: String::from("2026-01-01T00:00:00Z"),
                 contractor_cnpj: String::from("11222333000181"),
+                authority_unit_id: String::from("sec-saude-recife"),
                 loa_domain_code: String::from("saude"),
                 initial_cents: 1_000_000,
                 amendments_cents: 0,
@@ -1287,8 +1509,11 @@ mod tests {
         assert!(!gold_t1[0].trajectory_absorbed);
         assert_eq!(gold_t1[0].ruin_step, None);
 
-        // Estado atual: absorvido em ruin_step=1, Bitemporal=400_000, LPA2v sobre-determinado
+        // Estado atual: absorvido em ruin_step=1, Bitemporal=400_000 (800k, 900k, 400k), LPA2v sobre-determinado
         let gold_now = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold_now[0].bitemporal_ex_ante_ppm, Some(800_000));
+        assert_eq!(gold_now[0].bitemporal_kairos_ppm, Some(900_000));
+        assert_eq!(gold_now[0].bitemporal_ex_post_ppm, Some(400_000));
         assert_eq!(gold_now[0].bitemporal_responsibility_ppm, Some(400_000));
         assert!(gold_now[0].lpa_overdetermined);
         assert_eq!(gold_now[0].lpa_contradiction_ppm, 300_000);
@@ -1302,8 +1527,161 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(traj.points.len(), 2);
+        assert_eq!(traj.points[1].bitemporal_ex_ante_ppm, Some(800_000));
+        assert_eq!(traj.points[1].bitemporal_kairos_ppm, Some(900_000));
+        assert_eq!(traj.points[1].bitemporal_ex_post_ppm, Some(400_000));
         assert!(traj.absorbed);
         assert_eq!(traj.ruin_step, Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gold_keeps_theta_outside_triad_and_gov_alert_non_algedonic() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_regime_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        // t1: theta_basin_ppm = 0 não rebaixa a tríade nem dispara AlgedonicHalt;
+        // gov_alert (s_gov=300k < 500k) com vital saudável (850k) gera InwardAction não-algedônico (DEC-040(a)).
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2026,
+            &[SilverRow::OfficialIndicator {
+                territory_id: String::from("br-pe-test-reg"),
+                uf: String::from("PE"),
+                valid_year: 2026,
+                recorded_at: String::from("2026-06-01T00:00:00Z"),
+                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(850_000)),
+                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(300_000)),
+                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(0)),
+                reserve_i64: 100,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: None,
+                population_n: Some(50_000),
+                n_obs: 5,
+                absorbed: false,
+                source_payload_sha256: String::from("hash-reg-2026"),
+            }],
+            "prov-reg",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].theta_basin_ppm, Some(0));
+        assert!(!gold[0].trajectory_absorbed);
+        let cue = Level1Cue::unpack(gold[0].level1_packed_byte).unwrap();
+        assert!(!cue.algedonic);
+        assert_eq!(cue.regime, RegimeTag::InwardAction);
+        assert_eq!(cue.binding_axis, BindingAxisTag::Governance);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compute_gold_is_readonly_preserves_triad_across_incomplete_past_year_and_codd_reserve() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_ro_fold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        // Ano 2022 incompleto (s_epi/s_gov Missing) + evento campo 2024 vs 2025 completo sem LOA (`reserve_known = false`)
+        cat.overwrite_silver_partitions_sync(
+            SilverTable::OfficialIndicators,
+            &[(
+                (String::from("PE"), 2022),
+                vec![SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-fold-ok"),
+                    uf: String::from("PE"),
+                    valid_year: 2022,
+                    recorded_at: String::from("2022-12-31T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::ApplicableUnknown),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::ApplicableUnknown),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::ApplicableUnknown),
+                    reserve_i64: 0,
+                    reserve_known: false,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(100_000),
+                    n_obs: 1,
+                    absorbed: false,
+                    source_payload_sha256: String::from("hash-2022"),
+                }],
+            ),
+            (
+                (String::from("PE"), 2025),
+                vec![SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-fold-ok"),
+                    uf: String::from("PE"),
+                    valid_year: 2025,
+                    recorded_at: String::from("2025-12-31T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(820_000)),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(830_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(790_000)),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(760_000)),
+                    reserve_i64: 0,
+                    reserve_known: false,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(100_000),
+                    n_obs: 5,
+                    absorbed: false,
+                    source_payload_sha256: String::from("hash-2025"),
+                }],
+            )],
+            "prov-multi",
+        )
+        .expect("overwrite ind");
+
+        cat.append_silver_rows(
+            SilverTable::CivicEventsPublic,
+            "PE",
+            2024,
+            &[SilverRow::CivicEventPublic {
+                event_id: String::from("ev-old-2024"),
+                territory_id: String::from("br-pe-fold-ok"),
+                uf: String::from("PE"),
+                valid_year: 2024,
+                recorded_at: String::from("2024-06-01T00:00:00Z"),
+                favorable_ppm: 500_000,
+                unfavorable_ppm: 200_000,
+                field_delivery_ppm: Some(100_000),
+                source_payload_sha256: String::from("hash-ev-2024"),
+            }],
+            "prov-ev-2024",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].s_epi_ppm, Some(820_000));
+        assert_eq!(gold[0].s_vital_ppm, Some(830_000));
+        assert_eq!(gold[0].s_gov_ppm, Some(790_000));
+        assert_eq!(gold[0].theta_basin_ppm, Some(760_000));
+        assert_eq!(gold[0].bitemporal_ex_post_ppm, None); // 2024 não vaza para 2025
+        let cue = Level1Cue::unpack(gold[0].level1_packed_byte).unwrap();
+        assert_ne!(cue.regime, RegimeTag::Quarantine);
+
+        // `compute_gold_snapshots` é estritamente read-only em disco
+        let gold_json = dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.json");
+        assert!(!gold_json.exists());
+        cat.save_gold_snapshots_json(&gold).expect("save gold json");
+        assert!(gold_json.exists());
+
+        // Reserve desconhecida retorna terminal_reserve_i64 = None (Codd ApplicableUnknown)
+        let traj = cat
+            .load_territory_trajectory("br-pe-fold-ok", 2020, 2030)
+            .await
+            .unwrap();
+        assert_eq!(traj.points.len(), 2);
+        assert!(!traj.points[1].reserve_known);
+        assert_eq!(traj.terminal_reserve_i64, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
