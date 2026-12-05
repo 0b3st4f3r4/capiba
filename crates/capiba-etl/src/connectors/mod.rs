@@ -9,6 +9,7 @@ pub mod cgu_emendas;
 pub mod cgu_sancoes;
 pub mod channels;
 pub mod cnes;
+pub mod compras_pgfn_tcu;
 pub mod facility_geo;
 pub mod hero_bank;
 pub mod ibge;

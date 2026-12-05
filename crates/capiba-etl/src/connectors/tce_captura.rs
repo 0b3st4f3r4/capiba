@@ -1,25 +1,36 @@
-//! Conectores P3 — Captura-Recaptura TCE-PE & TCE-SP (Eixo A, Zero-PII).
+//! Conectores P3 + Onda 1 — Captura-Recaptura TCEs Estaduais/Municipais (Eixo A, Zero-PII).
 //!
 //! Permitem auditar a taxa de captura-recaptura entre o portal nacional PNCP e
-//! os Tribunais de Contas Estaduais independentes:
-//! - TCE-PE (`sistemas.tce.pe.gov.br/DadosAbertos/Municipios!json` & `Contratos!json`):
-//!   grava `tce_pe_contratos_qtd` e `tce_pe_contratos_valor_brl` + proveniência `tce_pe_contratos`.
-//! - TCE-SP (`transparencia.tce.sp.gov.br/api/json/municipios` & `/despesas/{slug}/{ano}/{mes}`):
-//!   grava `tce_sp_despesas_qtd` e `tce_sp_despesas_valor_brl` + proveniência `tce_sp_despesas`.
+//! os Tribunais de Contas Estaduais/Municipais independentes:
+//! - TCE-PE (`sistemas.tce.pe.gov.br/DadosAbertos/Municipios!json` & `Contratos!json`)
+//! - TCE-SP (`transparencia.tce.sp.gov.br/api/json/municipios` & `/despesas/{slug}/{ano}/{mes}`)
+//! - TCE-RS (`dados.tce.rs.gov.br/dados/licitacon/contrato/ano/{2024,2025,2026}.csv.zip`)
+//! - TCE-CE SIM (`api.tce.ce.gov.br/index.php/sim/1_0/municipios.json` & `licitacoes.json`)
+//! - TCM-BA (`portaltcm-api.tcm.ba.gov.br/api/referencia/*`, `/api/licitacao`, `/api/despesa`)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::error::StoreResult;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::csv::{decode_latin1_or_utf8, digits_only};
-use crate::common::hash::sha256_hex;
-use crate::common::http::{build_http_client, get_bytes_with_retry, percent_encode_query};
+use crate::common::csv::{
+    decode_cp1252_line, decode_latin1_or_utf8, detect_csv_delimiter, digits_only, is_valid_zip_file,
+    normalize_header_key, parse_delimited_line,
+};
+use crate::common::hash::{hash_multiple_files, sha256_hex};
+use crate::common::http::{
+    build_http_client, get_bytes_with_retry, percent_encode_query, source_cache_dir,
+    stream_download_to_cache,
+};
 use crate::common::scale_metric_x10000;
 
 pub const TCE_PE_MUNICIPIOS_URL: &str =
@@ -28,8 +39,18 @@ pub const TCE_PE_CONTRATOS_BASE: &str =
     "https://sistemas.tce.pe.gov.br/DadosAbertos/Contratos!json";
 pub const TCE_SP_MUNICIPIOS_URL: &str = "https://transparencia.tce.sp.gov.br/api/json/municipios";
 pub const TCE_SP_DESPESAS_BASE: &str = "https://transparencia.tce.sp.gov.br/api/json/despesas";
+pub const TCE_RS_CONTRATO_YEAR_BASE: &str =
+    "https://dados.tce.rs.gov.br/dados/licitacon/contrato/ano";
+pub const TCE_CE_MUNICIPIOS_URL: &str =
+    "https://api.tce.ce.gov.br/index.php/sim/1_0/municipios.json";
+pub const TCE_CE_LICITACOES_URL: &str =
+    "https://api.tce.ce.gov.br/index.php/sim/1_0/licitacoes.json";
+pub const TCM_BA_API_BASE: &str = "https://portaltcm-api.tcm.ba.gov.br";
 
 const TCE_PE_HARD_LIMIT: usize = 100_000;
+const TCE_RS_DEFAULT_YEARS: &[i64] = &[2024, 2025, 2026];
+const TCE_CE_PAGE_SIZE: usize = 100;
+const TCE_CE_MAX_PAGES: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TceCapturaBatchReport {
@@ -629,6 +650,914 @@ pub async fn sync_tce_sp_db(
     })
 }
 
+// ============================================================================
+// TCE-RS (LicitaCon ZIPs anuais 2024/2025/2026 em streaming)
+// ============================================================================
+
+pub(crate) fn extract_rs_municipality_key_from_orgao(nm_orgao: &str) -> String {
+    let mut norm = normalize_pt_ascii(nm_orgao);
+    for suffix in [" - rs", "/rs", " rs"] {
+        if let Some(stripped) = norm.strip_suffix(suffix) {
+            norm = stripped.trim().to_owned();
+        }
+    }
+    for prefix in [
+        "prefeitura municipal de ",
+        "prefeitura municipal do ",
+        "prefeitura municipal da ",
+        "prefeitura municipal dos ",
+        "prefeitura municipal das ",
+        "prefeitura de ",
+        "prefeitura do ",
+        "prefeitura da ",
+        "camara municipal de vereadores de ",
+        "camara municipal de ",
+        "camara municipal do ",
+        "camara municipal da ",
+        "camara de vereadores de ",
+        "camara de vereadores do ",
+        "camara de vereadores da ",
+        "municipio de ",
+        "municipio do ",
+        "municipio da ",
+        "pm de ",
+        "pm do ",
+        "pm da ",
+        "pm dos ",
+        "pm das ",
+        "cm de ",
+        "cm do ",
+        "cm da ",
+        "cm dos ",
+        "cm das ",
+        "pm ",
+        "cm ",
+    ] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            return rest.trim().to_owned();
+        }
+    }
+    norm.trim().to_owned()
+}
+
+type TceRsMunYearAggMap = BTreeMap<(String, i64), MunAggregate>;
+
+pub(crate) fn stream_tce_rs_contrato_zip(
+    zip_path: &Path,
+    rs_tid_by_norm: &HashMap<String, String>,
+    fallback_year: i64,
+) -> StoreResult<(TceRsMunYearAggMap, usize)> {
+    let f = File::open(zip_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
+    let mut archive = zip::ZipArchive::new(f)
+        .map_err(|e| StoreError::BadRequest(format!("ZIP TCE-RS inválido ({}): {e}", zip_path.display())))?;
+
+    let mut out: BTreeMap<(String, i64), MunAggregate> = BTreeMap::new();
+    let mut total_read = 0_usize;
+    let mut buf = Vec::with_capacity(2048);
+
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP TCE-RS: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let fname = entry.name().to_ascii_lowercase();
+        // Processa apenas `contrato.csv` (evita ler `pessoas.csv` ou `responsavel_con.csv` com CPFs)
+        if !fname.ends_with("contrato.csv") {
+            continue;
+        }
+        let mut reader = BufReader::with_capacity(131_072, entry);
+        buf.clear();
+        let hdr_len = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| StoreError::BadRequest(format!("Erro leitura header TCE-RS: {e}")))?;
+        if hdr_len == 0 {
+            continue;
+        }
+        let header_line = decode_cp1252_line(&buf);
+        let delim = detect_csv_delimiter(&header_line);
+        let headers: HashMap<String, usize> = parse_delimited_line(&header_line, delim)
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (normalize_header_key(&h), i))
+            .collect();
+        let i_orgao = headers.get("nm_orgao").copied();
+        let i_ano = headers.get("ano_contrato").copied();
+        let i_valor = headers.get("vl_contrato").copied();
+        let Some(i_orgao) = i_orgao else {
+            continue;
+        };
+
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| StoreError::BadRequest(format!("Erro leitura TCE-RS: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            let line = decode_cp1252_line(&buf);
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cols = parse_delimited_line(&line, delim);
+            total_read += 1;
+            let nm_orgao = cols.get(i_orgao).map(String::as_str).unwrap_or("");
+            let mun_key = extract_rs_municipality_key_from_orgao(nm_orgao);
+            let Some(tid) = rs_tid_by_norm.get(&mun_key) else {
+                continue;
+            };
+            let year = i_ano
+                .and_then(|i| cols.get(i))
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(fallback_year);
+            let val = i_valor
+                .and_then(|i| cols.get(i))
+                .and_then(|s| parse_flex_brl(Some(&Value::String(s.clone()))))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let agg = out.entry((tid.clone(), year)).or_default();
+            agg.count += 1;
+            agg.total_brl += val;
+        }
+    }
+
+    Ok((out, total_read))
+}
+
+/// Sincroniza contratos municipais do TCE-RS (LicitaCon `contrato/ano/{2024,2025,2026}.csv.zip`),
+/// priorizando cache local em `data/raw/tce_rs/`.
+pub async fn sync_tce_rs_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    online: bool,
+    years: &[i64],
+) -> StoreResult<TceCapturaBatchReport> {
+    db.init_schema()?;
+    let target_years: Vec<i64> = if years.is_empty() {
+        TCE_RS_DEFAULT_YEARS.to_vec()
+    } else {
+        years.to_vec()
+    };
+
+    let rs_rows = db.query_rows(
+        "SELECT id, name FROM territories WHERE level = 'municipality' AND parent_id = 'br-rs'",
+        &[],
+    )?;
+    let mut rs_tid_by_norm: HashMap<String, String> = HashMap::new();
+    for r in rs_rows {
+        let tid = r.get_string(0)?;
+        let name = r.get_string(1)?;
+        rs_tid_by_norm.insert(normalize_pt_ascii(&name), tid);
+    }
+
+    if rs_tid_by_norm.is_empty() {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-RS"),
+            year: *target_years.last().unwrap_or(&2026),
+            status: String::from("source_unavailable"),
+            municipalities_checked: 0,
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Sem municípios do RS cadastrados em territories."),
+        });
+    }
+
+    let cache_dir = source_cache_dir(raw_cache_dir, "tce_rs");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache TCE-RS: {e}")))?;
+    let client = if online {
+        build_http_client(300).ok()
+    } else {
+        None
+    };
+
+    let mut combined_aggs: BTreeMap<(String, i64), MunAggregate> = BTreeMap::new();
+    let mut zip_paths: Vec<PathBuf> = Vec::new();
+    let mut total_records_read = 0_usize;
+
+    for &yr in &target_years {
+        let dest = cache_dir.join(format!("{yr}.csv.zip"));
+        let url = format!("{TCE_RS_CONTRATO_YEAR_BASE}/{yr}.csv.zip");
+        if !is_valid_zip_file(&dest) {
+            let Some(ref cli) = client else {
+                continue;
+            };
+            if stream_download_to_cache(cli, &[url.as_str()], &dest)
+                .await
+                .is_err()
+                || !is_valid_zip_file(&dest)
+            {
+                let _ = std::fs::remove_file(&dest);
+                continue;
+            }
+        }
+        zip_paths.push(dest.clone());
+        if let Ok((yr_map, read_cnt)) = stream_tce_rs_contrato_zip(&dest, &rs_tid_by_norm, yr) {
+            total_records_read += read_cnt;
+            for ((tid, rec_yr), agg) in yr_map {
+                let e = combined_aggs.entry((tid, rec_yr)).or_default();
+                e.count += agg.count;
+                e.total_brl += agg.total_brl;
+            }
+        }
+    }
+
+    if zip_paths.is_empty() {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-RS"),
+            year: *target_years.last().unwrap_or(&2026),
+            status: String::from("source_unavailable"),
+            municipalities_checked: rs_tid_by_norm.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("ZIPs LicitaCon TCE-RS ausentes no cache local e download indisponível."),
+        });
+    }
+
+    let payload_sha = hash_multiple_files(&zip_paths)
+        .unwrap_or_else(|_| sha256_hex(b"tce_rs_licitacon"));
+    let now = utc_now_iso();
+    let current_year = i64::from(Utc::now().year());
+    let src_name = "TCE-RS LicitaCon — Contratos Municipais (Captura-Recaptura)";
+    let src_url = format!("{TCE_RS_CONTRATO_YEAR_BASE}/2024.csv.zip");
+
+    let mut touched_muns: HashSet<String> = HashSet::new();
+    let mut mun_best: HashMap<String, (i64, usize, f64)> = HashMap::new();
+    let mut indicators_upserted = 0_usize;
+
+    let indicator_prov_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            source_url = EXCLUDED.source_url,
+            is_provisional = EXCLUDED.is_provisional,
+            reference_period = EXCLUDED.reference_period,
+            updated_at = EXCLUDED.updated_at";
+
+    db.in_transaction(|tx| {
+        for ((tid, yr), agg) in &combined_aggs {
+            let yr_str = yr.to_string();
+            let is_prov = if *yr >= current_year { 1 } else { 0 };
+            for (k, val, unit) in [
+                ("tce_rs_contratos_qtd", agg.count as f64, "contratos"),
+                ("tce_rs_contratos_valor_brl", agg.total_brl, "BRL"),
+            ] {
+                tx.execute(
+                    indicator_prov_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from(k),
+                        SqlParam::Int(scale_metric_x10000(val)),
+                        SqlParam::from(unit),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(src_name),
+                        SqlParam::from(&src_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            touched_muns.insert(tid.clone());
+            let entry = mun_best.entry(tid.clone()).or_insert((*yr, 0, 0.0));
+            if *yr >= entry.0 {
+                entry.0 = *yr;
+            }
+            entry.1 += agg.count;
+            entry.2 += agg.total_brl;
+        }
+
+        for (tid, (max_yr, tot_cnt, tot_brl)) in &mun_best {
+            let yr_str = max_yr.to_string();
+            let meta = ProvenanceMeta {
+                source_total_records: Some(*tot_cnt as i64),
+                is_truncated: false,
+                reference_period: Some(&yr_str),
+                is_provisional: *max_yr >= current_year,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tce_rs_contratos",
+                src_name,
+                if *tot_cnt > 0 { "ingested" } else { "measured_zero" },
+                Some(*max_yr),
+                *tot_cnt as i64,
+                Some(&src_url),
+                Some(&payload_sha),
+                &format!(
+                    "TCE-RS LicitaCon: {tot_cnt} contratos municipais (R$ {tot_brl:.2}) em {} arquivos anuais.",
+                    zip_paths.len()
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok(TceCapturaBatchReport {
+        tribunal: String::from("TCE-RS"),
+        year: *target_years.last().unwrap_or(&2026),
+        status: String::from("ingested"),
+        municipalities_checked: rs_tid_by_norm.len(),
+        municipalities_ingested: touched_muns.len(),
+        indicators_upserted,
+        total_records_read,
+        detail: format!(
+            "TCE-RS LicitaCon: {} municípios RS ingeridos ({total_records_read} contratos lidos em {} ZIPs).",
+            touched_muns.len(),
+            zip_paths.len()
+        ),
+    })
+}
+
+// ============================================================================
+// TCE-CE SIM (`municipios.json` com `geoibgeId` & `licitacoes.json`)
+// ============================================================================
+
+/// Faz parsing de `municipios.json` do TCE-CE SIM retornando mapa `geoibgeId (IBGE 7) -> codigo_municipio`.
+pub(crate) fn parse_tce_ce_municipios(raw_bytes: &[u8]) -> HashMap<String, String> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return HashMap::new();
+    };
+    let Some(arr) = val
+        .pointer("/rsp/_content")
+        .or_else(|| val.pointer("/resposta/conteudo"))
+        .and_then(Value::as_array)
+    else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(arr.len());
+    for it in arr {
+        let ibge = digits_only(
+            it.get("geoibgeId")
+                .or_else(|| it.get("codigo_ibge"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or(""),
+        );
+        let cod = it
+            .get("codigo_municipio")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if ibge.len() == 7 && !cod.is_empty() {
+            out.insert(ibge, cod);
+        }
+    }
+    out
+}
+
+/// Faz parsing de `licitacoes.json` do TCE-CE SIM (Zero-PII: descarta CPFs e nomes de gestores).
+pub(crate) fn parse_tce_ce_licitacoes(raw_bytes: &[u8]) -> Option<(usize, f64, usize)> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let val = serde_json::from_str::<Value>(&text).ok()?;
+    let arr = val
+        .pointer("/rsp/_content")
+        .or_else(|| val.pointer("/resposta/conteudo"))
+        .or_else(|| val.as_array().map(|_| &val))
+        .and_then(Value::as_array)?;
+    let mut cnt = 0_usize;
+    let mut total_brl = 0.0_f64;
+    for it in arr {
+        cnt += 1;
+        let est = parse_flex_brl(it.get("valor_orcado_estimado"))
+            .or_else(|| parse_flex_brl(it.get("valor_limite_superior")))
+            .unwrap_or(0.0)
+            .max(0.0);
+        total_brl += est;
+    }
+    Some((cnt, total_brl, arr.len()))
+}
+
+pub async fn sync_tce_ce_db(
+    db: &CivicSqlDb,
+    online: bool,
+    limit: Option<usize>,
+    year: i64,
+) -> StoreResult<TceCapturaBatchReport> {
+    db.init_schema()?;
+    let mut targets: Vec<(String, String)> = db
+        .query_rows(
+            "SELECT id, ibge_code
+             FROM territories
+             WHERE level = 'municipality' AND parent_id = 'br-ce' AND ibge_code IS NOT NULL
+             ORDER BY CASE WHEN id IN (SELECT DISTINCT territory_id FROM authority_territories) THEN 0 ELSE 1 END, id ASC",
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|r| Some((r.get_string(0).ok()?, r.get_string(1).ok()?)))
+        .collect();
+    if let Some(n) = limit.filter(|&v| v > 0) {
+        targets.truncate(n);
+    }
+
+    if !online || targets.is_empty() {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-CE"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Modo offline ou sem municípios CE cadastrados."),
+        });
+    }
+
+    let Ok(client) = build_http_client(30) else {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-CE"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Falha ao inicializar cliente HTTP TCE-CE."),
+        });
+    };
+
+    let Ok((st, m_bytes)) = get_bytes_with_retry(&client, TCE_CE_MUNICIPIOS_URL, &[], 2).await else {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-CE"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Catálogo TCE-CE SIM municipios.json indisponível."),
+        });
+    };
+    if !(200..300).contains(&st) {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCE-CE"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: format!("TCE-CE municipios.json respondeu HTTP {st}."),
+        });
+    }
+
+    let cod_by_ibge = parse_tce_ce_municipios(&m_bytes);
+    let now = utc_now_iso();
+    let yr_str = year.to_string();
+    let src_name = "TCE-CE SIM — Licitações Municipais (Captura-Recaptura)";
+
+    let mut muns_ingested = 0_usize;
+    let mut indicators_upserted = 0_usize;
+    let mut total_records_read = 0_usize;
+
+    for (tid, ibge) in &targets {
+        let Some(cod_mun) = cod_by_ibge.get(ibge) else {
+            continue;
+        };
+        let mut total_cnt = 0_usize;
+        let mut total_brl = 0.0_f64;
+        let mut any_http_ok = false;
+        let mut truncated = false;
+        let mut hash_input = Vec::new();
+        let first_url = format!(
+            "{TCE_CE_LICITACOES_URL}?codigo_municipio={cod_mun}&data_realizacao_autuacao_licitacao={year}-01-01_{year}-12-31&quantidade={TCE_CE_PAGE_SIZE}&deslocamento=0"
+        );
+
+        for page in 0..TCE_CE_MAX_PAGES {
+            let offset = page * TCE_CE_PAGE_SIZE;
+            let url = format!(
+                "{TCE_CE_LICITACOES_URL}?codigo_municipio={cod_mun}&data_realizacao_autuacao_licitacao={year}-01-01_{year}-12-31&quantidade={TCE_CE_PAGE_SIZE}&deslocamento={offset}"
+            );
+            let Ok((code, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
+                break;
+            };
+            if !(200..300).contains(&code) {
+                break;
+            }
+            let Some((cnt, brl, raw_len)) = parse_tce_ce_licitacoes(&bytes) else {
+                break;
+            };
+            any_http_ok = true;
+            total_cnt += cnt;
+            total_brl += brl;
+            hash_input.extend_from_slice(&bytes[..bytes.len().min(256)]);
+            if raw_len < TCE_CE_PAGE_SIZE {
+                break;
+            }
+            if page + 1 == TCE_CE_MAX_PAGES {
+                truncated = true;
+            }
+        }
+
+        if !any_http_ok {
+            continue;
+        }
+        total_records_read += total_cnt;
+        let hash = sha256_hex(&hash_input);
+        db.in_transaction(|tx| {
+            for (k, val, unit) in [
+                ("tce_ce_licitacoes_qtd", total_cnt as f64, "licitacoes"),
+                ("tce_ce_licitacoes_valor_brl", total_brl, "BRL"),
+            ] {
+                tx.execute(
+                    INDICATOR_UPSERT_SQL,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from(k),
+                        SqlParam::Int(scale_metric_x10000(val)),
+                        SqlParam::from(unit),
+                        SqlParam::Int(year),
+                        SqlParam::from(src_name),
+                        SqlParam::from(&first_url),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            let meta = ProvenanceMeta {
+                source_total_records: Some(total_cnt as i64),
+                is_truncated: truncated,
+                reference_period: Some(&yr_str),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tce_ce_licitacoes",
+                src_name,
+                if total_cnt > 0 { "ingested" } else { "measured_zero" },
+                Some(year),
+                total_cnt as i64,
+                Some(&first_url),
+                Some(&hash),
+                &format!(
+                    "TCE-CE SIM ({year}): {total_cnt} licitações municipais (R$ {total_brl:.2})."
+                ),
+                &now,
+                &meta,
+            )?;
+            Ok(())
+        })?;
+        muns_ingested += 1;
+    }
+
+    Ok(TceCapturaBatchReport {
+        tribunal: String::from("TCE-CE"),
+        year,
+        status: if muns_ingested > 0 {
+            String::from("ingested")
+        } else {
+            String::from("source_unavailable")
+        },
+        municipalities_checked: targets.len(),
+        municipalities_ingested: muns_ingested,
+        indicators_upserted,
+        total_records_read,
+        detail: format!(
+            "TCE-CE SIM ({year}): {muns_ingested} municípios sincronizados ({total_records_read} licitações)."
+        ),
+    })
+}
+
+// ============================================================================
+// TCM-BA (OpenAPI `/api/referencia/*`, `/api/licitacao`, `/api/despesa`)
+// ============================================================================
+
+/// Faz parsing de `/api/referencia/municipios-tcm` e `/api/referencia/entidades-por-municipio`,
+/// retornando mapa `normalize_pt_ascii(nome_municipio) -> id_unidade_prefeitura`.
+pub(crate) fn parse_tcm_ba_entity_map(
+    muns_bytes: &[u8],
+    ents_bytes: Option<&[u8]>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(muns_bytes) {
+        for it in arr {
+            let cod = it
+                .get("cd_sappe")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('0').to_owned())
+                .filter(|s| !s.is_empty());
+            let Some(ent_id) = cod else {
+                continue;
+            };
+            for field in ["nm_mun", "nm_munp"] {
+                if let Some(name) = it.get(field).and_then(Value::as_str) {
+                    let norm = normalize_pt_ascii(name);
+                    if !norm.is_empty() {
+                        out.insert(norm, ent_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(eb) = ents_bytes
+        && let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(eb)
+    {
+        for it in arr {
+            let id_opt = it.get("idUnidadeJurisdicionada").and_then(|v| match v {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) => Some(s.trim().to_owned()),
+                _ => None,
+            });
+            let nm_opt = it.get("nm_Unidade").and_then(Value::as_str);
+            if let (Some(id), Some(nm)) = (id_opt, nm_opt) {
+                let norm = normalize_pt_ascii(nm);
+                if let Some(mun_part) = norm.strip_prefix("prefeitura municipal de ") {
+                    out.entry(mun_part.trim().to_owned()).or_insert(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Faz parsing de `/api/licitacao` do TCM-BA retornando `(qtd, valor_total_brl)`.
+pub(crate) fn parse_tcm_ba_licitacoes(raw_bytes: &[u8]) -> Option<(usize, f64)> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let val = serde_json::from_str::<Value>(&text).ok()?;
+    let arr = val.as_array()?;
+    let mut cnt = 0_usize;
+    let mut total_brl = 0.0_f64;
+    for it in arr {
+        cnt += 1;
+        let v = parse_flex_brl(it.get("vlProcessoAquisicao"))
+            .or_else(|| parse_flex_brl(it.get("valor")))
+            .unwrap_or(0.0)
+            .max(0.0);
+        total_brl += v;
+    }
+    Some((cnt, total_brl))
+}
+
+/// Faz parsing de `/api/despesa` (`despesa=E`) do TCM-BA (Zero-PII: descarta `credor` imediatamente).
+pub(crate) fn parse_tcm_ba_despesas(raw_bytes: &[u8]) -> Option<(usize, f64)> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let val = serde_json::from_str::<Value>(&text).ok()?;
+    let arr = val.as_array()?;
+    let mut cnt = 0_usize;
+    let mut total_brl = 0.0_f64;
+    for it in arr {
+        cnt += 1;
+        let v = parse_flex_brl(it.get("valor"))
+            .or_else(|| parse_flex_brl(it.get("vl_empenho")))
+            .unwrap_or(0.0)
+            .max(0.0);
+        total_brl += v;
+    }
+    Some((cnt, total_brl))
+}
+
+pub async fn sync_tcm_ba_db(
+    db: &CivicSqlDb,
+    online: bool,
+    limit: Option<usize>,
+    year: i64,
+) -> StoreResult<TceCapturaBatchReport> {
+    db.init_schema()?;
+    let mut targets: Vec<(String, String)> = db
+        .query_rows(
+            "SELECT id, name
+             FROM territories
+             WHERE level = 'municipality' AND parent_id = 'br-ba'
+             ORDER BY CASE WHEN id IN (SELECT DISTINCT territory_id FROM authority_territories) THEN 0 ELSE 1 END, id ASC",
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|r| Some((r.get_string(0).ok()?, r.get_string(1).ok()?)))
+        .collect();
+    if let Some(n) = limit.filter(|&v| v > 0) {
+        targets.truncate(n);
+    }
+
+    if !online || targets.is_empty() {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCM-BA"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Modo offline ou sem municípios BA cadastrados."),
+        });
+    }
+
+    let Ok(client) = build_http_client(25) else {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCM-BA"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("Falha ao inicializar cliente HTTP TCM-BA."),
+        });
+    };
+
+    let muns_url = format!("{TCM_BA_API_BASE}/api/referencia/municipios-tcm");
+    let ents_url = format!("{TCM_BA_API_BASE}/api/referencia/entidades-por-municipio");
+    let Ok((st_m, m_bytes)) = get_bytes_with_retry(&client, &muns_url, &[], 2).await else {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCM-BA"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: String::from("TCM-BA /api/referencia/municipios-tcm indisponível."),
+        });
+    };
+    if !(200..300).contains(&st_m) {
+        return Ok(TceCapturaBatchReport {
+            tribunal: String::from("TCM-BA"),
+            year,
+            status: String::from("source_unavailable"),
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            indicators_upserted: 0,
+            total_records_read: 0,
+            detail: format!("TCM-BA municipios-tcm respondeu HTTP {st_m}."),
+        });
+    }
+    let ents_opt = match get_bytes_with_retry(&client, &ents_url, &[], 1).await {
+        Ok((st_e, eb)) if (200..300).contains(&st_e) => Some(eb),
+        _ => None,
+    };
+    let ent_by_norm = parse_tcm_ba_entity_map(&m_bytes, ents_opt.as_deref());
+
+    let now = utc_now_iso();
+    let yr_str = year.to_string();
+    let src_name = "TCM-BA Portal TCM — Licitações & Empenhos (Captura-Recaptura)";
+    let quarters = [
+        (format!("01/01/{year}"), format!("31/03/{year}")),
+        (format!("01/04/{year}"), format!("30/06/{year}")),
+        (format!("01/07/{year}"), format!("30/09/{year}")),
+        (format!("01/10/{year}"), format!("31/12/{year}")),
+    ];
+
+    let mut muns_ingested = 0_usize;
+    let mut indicators_upserted = 0_usize;
+    let mut total_records_read = 0_usize;
+
+    for (tid, name) in &targets {
+        let Some(ent_id) = ent_by_norm.get(&normalize_pt_ascii(name)) else {
+            continue;
+        };
+        let mut lic_cnt = 0_usize;
+        let mut lic_brl = 0.0_f64;
+        let mut emp_cnt = 0_usize;
+        let mut emp_brl = 0.0_f64;
+        let mut any_http_ok = false;
+        let mut hash_input = Vec::new();
+        let ref_url = format!("{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes=01");
+
+        // 1. Licitações por mês (tolerante a erros individuais / timeouts)
+        for chunk in [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].chunks(4) {
+            let mut futs = Vec::with_capacity(chunk.len());
+            for &m in chunk {
+                let u = format!(
+                    "{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes={m:02}"
+                );
+                let c = client.clone();
+                futs.push(async move { get_bytes_with_retry(&c, &u, &[], 1).await });
+            }
+            if futs.len() == 4 {
+                let f3 = futs.pop().unwrap();
+                let f2 = futs.pop().unwrap();
+                let f1 = futs.pop().unwrap();
+                let f0 = futs.pop().unwrap();
+                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+                for res in [r0, r1, r2, r3] {
+                    if let Ok((st, bytes)) = res
+                        && (200..300).contains(&st)
+                        && let Some((c, v)) = parse_tcm_ba_licitacoes(&bytes)
+                    {
+                        any_http_ok = true;
+                        lic_cnt += c;
+                        lic_brl += v;
+                        hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
+                    }
+                }
+            }
+        }
+
+        // 2. Despesas/Empenhos por trimestre (`dd/MM/yyyy`)
+        for (dt_ini, dt_fim) in &quarters {
+            let u = format!(
+                "{TCM_BA_API_BASE}/api/despesa?despesa=E&ano={year}&entidade={ent_id}&dataInicio={}&dataFinal={}",
+                percent_encode_query(dt_ini),
+                percent_encode_query(dt_fim)
+            );
+            if let Ok((st, bytes)) = get_bytes_with_retry(&client, &u, &[], 1).await
+                && (200..300).contains(&st)
+                && let Some((c, v)) = parse_tcm_ba_despesas(&bytes)
+            {
+                any_http_ok = true;
+                emp_cnt += c;
+                emp_brl += v;
+                hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
+            }
+        }
+
+        if !any_http_ok {
+            continue;
+        }
+        let mun_total_recs = lic_cnt + emp_cnt;
+        total_records_read += mun_total_recs;
+        let hash = sha256_hex(&hash_input);
+
+        db.in_transaction(|tx| {
+            for (k, val, unit) in [
+                ("tcm_ba_licitacoes_qtd", lic_cnt as f64, "licitacoes"),
+                ("tcm_ba_licitacoes_valor_brl", lic_brl, "BRL"),
+                ("tcm_ba_empenhos_qtd", emp_cnt as f64, "empenhos"),
+                ("tcm_ba_empenhos_valor_brl", emp_brl, "BRL"),
+            ] {
+                tx.execute(
+                    INDICATOR_UPSERT_SQL,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from(k),
+                        SqlParam::Int(scale_metric_x10000(val)),
+                        SqlParam::from(unit),
+                        SqlParam::Int(year),
+                        SqlParam::from(src_name),
+                        SqlParam::from(&ref_url),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            let meta = ProvenanceMeta {
+                source_total_records: Some(mun_total_recs as i64),
+                is_truncated: false,
+                reference_period: Some(&yr_str),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tcm_ba_captura",
+                src_name,
+                if mun_total_recs > 0 { "ingested" } else { "measured_zero" },
+                Some(year),
+                mun_total_recs as i64,
+                Some(&ref_url),
+                Some(&hash),
+                &format!(
+                    "TCM-BA ({year}): {lic_cnt} licitações (R$ {lic_brl:.2}) e {emp_cnt} empenhos (R$ {emp_brl:.2})."
+                ),
+                &now,
+                &meta,
+            )?;
+            Ok(())
+        })?;
+        muns_ingested += 1;
+    }
+
+    Ok(TceCapturaBatchReport {
+        tribunal: String::from("TCM-BA"),
+        year,
+        status: if muns_ingested > 0 {
+            String::from("ingested")
+        } else {
+            String::from("source_unavailable")
+        },
+        municipalities_checked: targets.len(),
+        municipalities_ingested: muns_ingested,
+        indicators_upserted,
+        total_records_read,
+        detail: format!(
+            "TCM-BA ({year}): {muns_ingested} municípios sincronizados ({total_records_read} registros)."
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +1600,72 @@ mod tests {
         let (sp_cnt, sp_val) = parse_tce_sp_despesas(sp_desp);
         assert_eq!(sp_cnt, 1);
         assert!((sp_val - 10_500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_tce_rs_streaming_tce_ce_and_tcm_ba_zero_pii() {
+        use std::io::Write;
+        // 1. TCE-RS LicitaCon ZIP streaming
+        let tmp_dir = std::env::temp_dir().join(format!("capiba-tce-rs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let zip_path = tmp_dir.join("2024.csv.zip");
+        let csv_content = "\
+CD_ORGAO,NM_ORGAO,NR_LICITACAO,ANO_LICITACAO,CD_TIPO_MODALIDADE,NR_CONTRATO,ANO_CONTRATO,TP_INSTRUMENTO,NR_PROCESSO,ANO_PROCESSO,TP_DOCUMENTO,NR_DOCUMENTO,DT_INICIO_VIGENCIA,DT_FINAL_VIGENCIA,VL_CONTRATO\n\
+54001,PM DE PORTO ALEGRE,1,2024,PRD,1,2024,C,01,2024,J,07203215000159,2024-03-01,2024-12-31,12500.50\n\
+54002,CM DE PARAI,2,2024,PRI,2,2024,C,02,2024,F,12345678901,2024-04-01,2024-12-31,3500.00\n";
+        {
+            let f = File::create(&zip_path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("contrato.csv", zip::write::SimpleFileOptions::default())
+                .expect("start");
+            zw.write_all(csv_content.as_bytes()).expect("write");
+            zw.finish().expect("finish");
+        }
+        let mut rs_map = HashMap::new();
+        rs_map.insert(String::from("porto alegre"), String::from("br-rs-porto-alegre"));
+        rs_map.insert(String::from("parai"), String::from("br-rs-parai"));
+        let (rs_agg, rs_read) = stream_tce_rs_contrato_zip(&zip_path, &rs_map, 2024).expect("rs");
+        assert_eq!(rs_read, 2);
+        assert_eq!(
+            rs_agg.get(&(String::from("br-rs-porto-alegre"), 2024)).map(|a| a.count),
+            Some(1)
+        );
+        assert!(
+            (rs_agg.get(&(String::from("br-rs-parai"), 2024)).unwrap().total_brl - 3500.0).abs()
+                < 0.01
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 2. TCE-CE SIM
+        let ce_muns = parse_tce_ce_municipios(
+            br#"{"rsp":{"_content":[{"codigo_municipio":"002","nome_municipio":"ABAIARA","geoibgeId":"2300101"}]}}"#,
+        );
+        assert_eq!(ce_muns.get("2300101").map(String::as_str), Some("002"));
+        let (ce_cnt, ce_brl, _) = parse_tce_ce_licitacoes(
+            br#"{"rsp":{"_content":[{"numero_licitacao":"DL-1","cpf_gestor":"00011122233","valor_orcado_estimado":"26000.50"}]}}"#,
+        )
+        .expect("ce lic");
+        assert_eq!(ce_cnt, 1);
+        assert!((ce_brl - 26_000.50).abs() < 0.01);
+
+        // 3. TCM-BA
+        let ba_ents = parse_tcm_ba_entity_map(
+            br#"[{"nm_mun":"SALVADOR","cd_sappe":"334"}]"#,
+            Some(r#"[{"idUnidadeJurisdicionada":1,"nm_Unidade":"Prefeitura Municipal de ABAÍRA"}]"#.as_bytes()),
+        );
+        assert_eq!(ba_ents.get("salvador").map(String::as_str), Some("334"));
+        assert_eq!(ba_ents.get("abaira").map(String::as_str), Some("1"));
+        let (ba_lic_cnt, ba_lic_val) =
+            parse_tcm_ba_licitacoes(br#"[{"cdUnidade":334,"vlProcessoAquisicao":1002229.78}]"#)
+                .expect("ba lic");
+        assert_eq!(ba_lic_cnt, 1);
+        assert!((ba_lic_val - 1_002_229.78).abs() < 0.01);
+        let (ba_emp_cnt, ba_emp_val) = parse_tcm_ba_despesas(
+            br#"[{"empenho":"1020001","credor":"PESSOA FISICA","valor":10494.0}]"#,
+        )
+        .expect("ba emp");
+        assert_eq!(ba_emp_cnt, 1);
+        assert!((ba_emp_val - 10_494.0).abs() < 0.01);
     }
 }

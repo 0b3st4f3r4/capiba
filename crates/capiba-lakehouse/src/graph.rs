@@ -143,7 +143,7 @@ impl CsrCivicGraph {
         let mut nodes: Vec<GraphNode> = Vec::new();
         let mut edges: Vec<GraphEdgeInput> = Vec::new();
 
-        // 1. Contratadas + Sanções CGU (CEIS/CNEP/CEPIM via metadata_json)
+        // 1. Contratadas + Sanções Multi-Emissor (CGU, TCU, CNJ, IBAMA, PGFN via metadata_json)
         let c_rows = query(
             "SELECT id, cnpj, legal_name, COALESCE(trade_name, legal_name), COALESCE(metadata_json, '{}')
              FROM contractors",
@@ -159,19 +159,12 @@ impl CsrCivicGraph {
                 id: id.clone(),
                 label: format!("{display} ({cnpj})"),
             });
-            if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw)
-                && let Some(sanctions) = meta.get("cgu_sanctions").and_then(Value::as_array)
-            {
-                for s in sanctions {
-                    let reg = s.get("registry").and_then(Value::as_str).unwrap_or("CGU");
-                    let code = s.get("code").and_then(Value::as_str).unwrap_or("SANC");
-                    let cat = s.get("category").and_then(Value::as_str).unwrap_or("Sanção");
-                    let fine = s.get("fine_cents").and_then(Value::as_i64).unwrap_or(0).max(0);
-                    let sid = format!("cgu:{reg}:{code}:{cnpj}");
+            if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
+                for (sid, slabel, fine) in extract_multi_issuer_sanctions(&meta, &cnpj) {
                     nodes.push(GraphNode {
                         kind: GraphEntityKind::Sanction,
                         id: sid.clone(),
-                        label: format!("CGU {reg} {code} ({cat})"),
+                        label: slabel,
                     });
                     edges.push(GraphEdgeInput {
                         from_kind: GraphEntityKind::Contractor,
@@ -319,6 +312,182 @@ impl CsrCivicGraph {
 
         self.rebuild_from_edges(&nodes, &edges)
     }
+}
+
+fn normalize_sanction_issuer(raw: &str, default_issuer: &str) -> String {
+    let up = normalize_pt_ascii(raw).to_ascii_uppercase();
+    if up.is_empty() {
+        String::from(default_issuer)
+    } else if up.contains("TCU") {
+        String::from("TCU")
+    } else if up.contains("CNJ") {
+        String::from("CNJ")
+    } else if up.contains("IBAMA") {
+        String::from("IBAMA")
+    } else if up.contains("PGFN") {
+        String::from("PGFN")
+    } else if up.contains("CGU") || up.contains("PORTAL DA TRANSPARENCIA") {
+        String::from("CGU")
+    } else {
+        up
+    }
+}
+
+fn is_inactive_sanction_status(raw: &str) -> bool {
+    let up = normalize_pt_ascii(raw).to_ascii_uppercase();
+    !up.is_empty()
+        && (up.contains("NADA_CONSTA")
+            || up.contains("NADA CONSTA")
+            || up.contains("SISTEMA_INDISPONIVEL")
+            || up == "REGULAR")
+}
+
+/// Extrai sanções multi-emissor (`CGU`, `TCU`, `CNJ`, `IBAMA`, `PGFN`) de `contractors.metadata_json`,
+/// preservando retrocompatibilidade total com `cgu_sanctions`.
+pub fn extract_multi_issuer_sanctions(meta: &Value, cnpj: &str) -> Vec<(String, String, i64)> {
+    let mut out: Vec<(String, String, i64)> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_sanction = |issuer: String, reg: String, code: String, cat: String, fine_cents: i64| {
+        let sid = format!("{}:{reg}:{code}:{cnpj}", issuer.to_ascii_lowercase());
+        if seen_ids.insert(sid.clone()) {
+            out.push((sid, format!("{issuer} {reg} {code} ({cat})"), fine_cents.max(0)));
+        }
+    };
+
+    let array_sources: &[(&str, &str)] = &[
+        ("cgu_sanctions", "CGU"),
+        ("multi_issuer_sanctions", "CGU"),
+        ("sanctions", "CGU"),
+        ("tcu_sanctions", "TCU"),
+        ("cnj_sanctions", "CNJ"),
+        ("ibama_sanctions", "IBAMA"),
+        ("pgfn_sanctions", "PGFN"),
+    ];
+
+    for &(key, default_issuer) in array_sources {
+        if let Some(arr) = meta.get(key).and_then(Value::as_array) {
+            for s in arr {
+                if let Some(status) = s
+                    .get("situacao")
+                    .or_else(|| s.get("status"))
+                    .and_then(Value::as_str)
+                    && is_inactive_sanction_status(status)
+                {
+                    continue;
+                }
+                let issuer_raw = s
+                    .get("issuer")
+                    .or_else(|| s.get("emissor"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let issuer = normalize_sanction_issuer(issuer_raw, default_issuer);
+                let reg = s
+                    .get("registry")
+                    .or_else(|| s.get("tipo"))
+                    .or_else(|| s.get("cadastro"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&issuer)
+                    .to_owned();
+                let code = s
+                    .get("code")
+                    .or_else(|| s.get("codigo"))
+                    .or_else(|| s.get("numero_inscricao"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("SANC")
+                    .to_owned();
+                let cat = s
+                    .get("category")
+                    .or_else(|| s.get("descricao"))
+                    .or_else(|| s.get("situacao"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Sanção")
+                    .to_owned();
+                let fine_cents = s
+                    .get("fine_cents")
+                    .or_else(|| s.get("valor_cents"))
+                    .or_else(|| s.get("total_consolidado_cents"))
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        s.get("fine_brl")
+                            .or_else(|| s.get("valor_brl"))
+                            .and_then(Value::as_f64)
+                            .map(|v| (v * 100.0).round() as i64)
+                    })
+                    .unwrap_or(0)
+                    .max(0);
+                push_sanction(issuer, reg, code, cat, fine_cents);
+            }
+        }
+    }
+
+    if let Some(certidoes) = meta.get("tcu_certidoes").and_then(Value::as_array) {
+        for c in certidoes {
+            let sit = c.get("situacao").and_then(Value::as_str).unwrap_or("");
+            let sit_up = normalize_pt_ascii(sit).to_ascii_uppercase();
+            if !(sit_up.contains("CONSTA")
+                && !sit_up.contains("NADA")
+                && !sit_up.contains("INDISPONIVEL"))
+            {
+                continue;
+            }
+            let emissor_raw = c
+                .get("issuer")
+                .or_else(|| c.get("emissor"))
+                .and_then(Value::as_str)
+                .unwrap_or("TCU");
+            let issuer = normalize_sanction_issuer(emissor_raw, "TCU");
+            let reg = c
+                .get("tipo")
+                .and_then(Value::as_str)
+                .unwrap_or("Certidao")
+                .to_owned();
+            let code = format!("{issuer}-{reg}");
+            let cat = c
+                .get("descricao")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(sit)
+                .to_owned();
+            push_sanction(issuer, reg, code, cat, 0);
+        }
+    }
+
+    if let Some(pgfn_obj) = meta.get("pgfn_divida_ativa").and_then(Value::as_object) {
+        let cnt = pgfn_obj
+            .get("inscricoes_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if cnt > 0 {
+            let debt_cents = pgfn_obj
+                .get("total_consolidado_cents")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    pgfn_obj
+                        .get("total_consolidado_brl")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v * 100.0).round() as i64)
+                })
+                .unwrap_or(0)
+                .max(0);
+            let code = pgfn_obj
+                .get("sample_inscricoes")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("SIDA-PJ")
+                .to_owned();
+            push_sanction(
+                String::from("PGFN"),
+                String::from("SIDA"),
+                code,
+                format!("Dívida Ativa SIDA ({cnt} inscrições PJ)"),
+                debt_cents,
+            );
+        }
+    }
+
+    out
 }
 
 impl CivicGraphPort for CsrCivicGraph {
@@ -683,6 +852,77 @@ mod tests {
             .unwrap();
         assert_eq!(rep.sanctioned_entities.len(), 1);
         assert!(rep.sanctioned_entities[0].contains("CGU CEIS 1002"));
+    }
+
+    #[test]
+    fn sqlite_rebuild_ingests_multi_issuer_sanctions_and_preserves_cgu_compat() {
+        let conn = Connection::open_in_memory().expect("mem");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        db.init_schema().expect("schema");
+
+        let meta = serde_json::json!({
+            "cgu_sanctions": [
+                {"registry": "CEIS", "code": "1002", "category": "IMPEDIMENTO", "fine_cents": 100_000}
+            ],
+            "tcu_certidoes": [
+                {"emissor": "TCU", "tipo": "Inidôneos", "situacao": "CONSTA", "descricao": "Licitantes Inidôneos"},
+                {"emissor": "CNJ", "tipo": "CNIA", "situacao": "CONSTA", "descricao": "Improbidade Administrativa"},
+                {"emissor": "Portal da Transparência", "tipo": "CNEP", "situacao": "NADA_CONSTA", "descricao": "CNEP"}
+            ],
+            "ibama_sanctions": [
+                {"registry": "AUTO_INFRACAO", "code": "IB-77", "category": "Desmatamento Ilegal", "fine_cents": 250_000}
+            ],
+            "pgfn_divida_ativa": {
+                "inscricoes_count": 2,
+                "total_consolidado_cents": 500_000,
+                "sample_inscricoes": ["CDA-999"]
+            }
+        })
+        .to_string();
+
+        db.in_transaction(|tx| {
+            use capiba_store::sql_db::SqlParam;
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educação', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-recife', 'Prefeitura', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-multi', '12.345.678/0001-99', 'Multi Sancionada LTDA', 'PNCP', ?1, '2026-01-01T00:00:00Z')",
+                &[SqlParam::from(meta.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-multi', 'CT-MULTI', 'ctr-multi', 'pref-recife', 'br-pe-recife', 'educacao', 'Obra', 1_000_000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let graph = CsrCivicGraph::new();
+        graph.rebuild_from_sql(&db).expect("rebuild");
+
+        let rep = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 3)
+            .expect("analyze");
+        assert_eq!(rep.sanctioned_entities.len(), 5, "CGU + TCU + CNJ + IBAMA + PGFN (NADA_CONSTA skipped)");
+        assert!(rep.sanctioned_entities.iter().any(|s| s.contains("CGU CEIS 1002")));
+        assert!(rep.sanctioned_entities.iter().any(|s| s.contains("TCU Inidôneos")));
+        assert!(rep.sanctioned_entities.iter().any(|s| s.contains("CNJ CNIA")));
+        assert!(rep.sanctioned_entities.iter().any(|s| s.contains("IBAMA AUTO_INFRACAO IB-77")));
+        assert!(rep.sanctioned_entities.iter().any(|s| s.contains("PGFN SIDA CDA-999")));
     }
 
     #[cfg(feature = "postgres")]

@@ -9,6 +9,10 @@ use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
 use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
 use capiba_etl::connectors::cnes::{sync_cnes_batch_db, sync_cnes_bulk_db};
+use capiba_etl::connectors::compras_pgfn_tcu::{
+    sync_compras_gov_14133_db, sync_pgfn_divida_ativa_db, sync_tcu_certidoes_db,
+    sync_transferegov_extra_db,
+};
 use capiba_etl::connectors::facility_geo::sync_facility_geo_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
 use capiba_etl::connectors::ibge::{
@@ -30,11 +34,14 @@ use capiba_etl::connectors::qsa::{sync_qsa_for_contractors_db, sync_rfb_qsa_bulk
 use capiba_etl::connectors::registro_civil::sync_registro_civil_db;
 use capiba_etl::connectors::senado::ingest_senado_mandates_db;
 use capiba_etl::connectors::siconfi::{
-    sync_siconfi_batch_db, sync_siconfi_rreo_batch_db, sync_tesouro_transferencias_db,
+    sync_siconfi_batch_with_options_db, sync_siconfi_rreo_batch_with_options_db,
+    sync_tesouro_transferencias_db,
 };
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
-use capiba_etl::connectors::tce_captura::{sync_tce_pe_db, sync_tce_sp_db};
+use capiba_etl::connectors::tce_captura::{
+    sync_tce_ce_db, sync_tce_pe_db, sync_tce_rs_db, sync_tce_sp_db, sync_tcm_ba_db,
+};
 use capiba_etl::connectors::tse::{
     TseDumpSyncInput, import_tse_accounts_db, import_tse_candidates_csv_db, sync_tse_cycles_db,
     sync_tse_dump_db,
@@ -470,6 +477,14 @@ async fn main() {
     let mut download_missing = false;
     let mut sync_tce_pe = false;
     let mut sync_tce_sp = false;
+    let mut sync_tce_rs = false;
+    let mut sync_tce_ce = false;
+    let mut sync_tcm_ba = false;
+    let mut sync_compras_gov = false;
+    let mut sync_pgfn_divida = false;
+    let mut sync_tcu_certidoes = false;
+    let mut sync_transferegov_extra = false;
+    let mut all_municipalities = false;
     let mut sync_anatel = false;
     let mut anatel_fixa_only = false;
     let mut tse_years: Vec<i64> = Vec::new();
@@ -543,6 +558,14 @@ async fn main() {
             "--download-missing" => download_missing = true,
             "--sync-tce-pe" => sync_tce_pe = true,
             "--sync-tce-sp" => sync_tce_sp = true,
+            "--sync-tce-rs" => sync_tce_rs = true,
+            "--sync-tce-ce" => sync_tce_ce = true,
+            "--sync-tcm-ba" => sync_tcm_ba = true,
+            "--sync-compras-gov" => sync_compras_gov = true,
+            "--sync-pgfn-divida" => sync_pgfn_divida = true,
+            "--sync-tcu-certidoes" => sync_tcu_certidoes = true,
+            "--sync-transferegov-extra" => sync_transferegov_extra = true,
+            "--all-municipalities" => all_municipalities = true,
             "--sync-anatel" => sync_anatel = true,
             "--anatel-fixa-only" => anatel_fixa_only = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
@@ -760,13 +783,14 @@ async fn main() {
     }
 
     if sync_siconfi_rreo {
-        match sync_siconfi_rreo_batch_db(
+        match sync_siconfi_rreo_batch_with_options_db(
             &db,
             std::path::Path::new("data/raw"),
             opts.online,
             city_uf.as_deref(),
             batch_limit,
             &tse_years,
+            all_municipalities,
         )
         .await
         {
@@ -803,7 +827,15 @@ async fn main() {
     }
 
     if sync_siconfi {
-        match sync_siconfi_batch_db(&db, opts.online, city_uf.as_deref(), batch_limit).await {
+        match sync_siconfi_batch_with_options_db(
+            &db,
+            opts.online,
+            city_uf.as_deref(),
+            batch_limit,
+            all_municipalities,
+        )
+        .await
+        {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -972,6 +1004,101 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar TCE-SP Despesas: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tce_rs {
+        match sync_tce_rs_db(&db, std::path::Path::new("data/raw"), opts.online, &tse_years).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCE-RS LicitaCon: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tce_ce {
+        let yr = tse_years.first().copied().unwrap_or(2024);
+        match sync_tce_ce_db(&db, opts.online, batch_limit, yr).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCE-CE SIM: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tcm_ba {
+        let yr = tse_years.first().copied().unwrap_or(2024);
+        match sync_tcm_ba_db(&db, opts.online, batch_limit, yr).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCM-BA: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_compras_gov {
+        let yr = tse_years.first().copied().unwrap_or(2025);
+        match sync_compras_gov_14133_db(&db, opts.online, city_uf.as_deref(), batch_limit, yr).await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Compras.gov.br 14.133: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_pgfn_divida {
+        match sync_pgfn_divida_ativa_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar PGFN Dívida Ativa (SIDA): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tcu_certidoes {
+        match sync_tcu_certidoes_db(&db, opts.online, batch_limit).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCU Certidões Consolidadas: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_transferegov_extra {
+        match sync_transferegov_extra_db(&db, opts.online, batch_limit).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TransfereGov Fundo-a-Fundo & TED: {err}");
                 std::process::exit(1);
             }
         }

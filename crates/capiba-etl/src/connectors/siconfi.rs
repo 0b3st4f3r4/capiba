@@ -33,6 +33,8 @@ const SICONFI_DCA_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/
 pub const SICONFI_RREO_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo";
 pub const SICONFI_RGF_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rgf";
 pub const SICONFI_ENTES_URL: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/entes";
+pub const SICONFI_EXTRATO_ENTREGAS_URL: &str =
+    "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/extrato_entregas";
 
 pub const TESOURO_CKAN_PACKAGE_SHOW: &str =
     "https://www.tesourotransparente.gov.br/ckan/api/3/action/package_show";
@@ -309,21 +311,33 @@ pub fn persist_siconfi_loa_rows_db(
     Ok(cnt)
 }
 
-/// Sincroniza em lote a execução orçamentária LOA (`DCA-Anexo I-E` 2024/2023/2022) para os
-/// municípios ativos (ou filtrados por `uf_filter`/`limit`).
-pub async fn sync_siconfi_batch_db(
+fn select_siconfi_municipality_targets(
     db: &CivicSqlDb,
-    online: bool,
     uf_filter: Option<&str>,
     limit: Option<usize>,
-) -> StoreResult<SiconfiBatchReport> {
-    db.init_schema()?;
+    all_municipalities: bool,
+) -> StoreResult<Vec<(String, String)>> {
     let uf_parent = uf_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|u| format!("br-{}", u.to_lowercase()));
-    let targets: Vec<(String, String)> = if let Some(ref pid) = uf_parent {
-        db.query_rows(
+    let targets: Vec<(String, String)> = match (all_municipalities, uf_parent) {
+        (true, Some(ref pid)) => db.query_rows(
+            "SELECT m.id, m.ibge_code
+             FROM territories m
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+               AND m.parent_id = ?1
+             ORDER BY CASE WHEN m.id IN (SELECT DISTINCT territory_id FROM authority_territories) THEN 0 ELSE 1 END, m.id ASC",
+            &[SqlParam::from(pid)],
+        )?,
+        (true, None) => db.query_rows(
+            "SELECT m.id, m.ibge_code
+             FROM territories m
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+             ORDER BY CASE WHEN m.id IN (SELECT DISTINCT territory_id FROM authority_territories) THEN 0 ELSE 1 END, m.id ASC",
+            &[],
+        )?,
+        (false, Some(ref pid)) => db.query_rows(
             "SELECT DISTINCT m.id, m.ibge_code
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
@@ -331,25 +345,38 @@ pub async fn sync_siconfi_batch_db(
                AND m.parent_id = ?1
              ORDER BY m.id ASC",
             &[SqlParam::from(pid)],
-        )?
-    } else {
-        db.query_rows(
+        )?,
+        (false, None) => db.query_rows(
             "SELECT DISTINCT m.id, m.ibge_code
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
              WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
              ORDER BY m.id ASC",
             &[],
-        )?
+        )?,
     }
     .into_iter()
     .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
     .collect::<StoreResult<Vec<_>>>()?;
 
-    let selected: Vec<(String, String)> = match limit {
+    Ok(match limit {
         Some(n) if n > 0 => targets.into_iter().take(n).collect(),
         _ => targets,
-    };
+    })
+}
+
+/// Sincroniza em lote a execução orçamentária LOA (`DCA-Anexo I-E` 2024/2023/2022) para os
+/// municípios ativos (ou todos os 5.571 municípios quando `all_municipalities = true`),
+/// respeitando `uf_filter` e `limit`.
+pub async fn sync_siconfi_batch_with_options_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    all_municipalities: bool,
+) -> StoreResult<SiconfiBatchReport> {
+    db.init_schema()?;
+    let selected = select_siconfi_municipality_targets(db, uf_filter, limit, all_municipalities)?;
 
     let mut report = SiconfiBatchReport {
         municipalities_checked: selected.len(),
@@ -439,6 +466,15 @@ pub async fn sync_siconfi_batch_db(
     }
 
     Ok(report)
+}
+
+pub async fn sync_siconfi_batch_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+) -> StoreResult<SiconfiBatchReport> {
+    sync_siconfi_batch_with_options_db(db, online, uf_filter, limit, false).await
 }
 
 
@@ -778,6 +814,107 @@ pub(crate) fn parse_siconfi_rgf_metrics(
     }))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiconfiExtratoSummary {
+    pub has_dca: bool,
+    pub latest_rreo_period: Option<i64>,
+    pub latest_rgf_period: Option<(String, i64)>,
+}
+
+fn is_executive_siconfi_institution(instituicao: &str) -> bool {
+    let norm = normalize_pt_ascii(instituicao);
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.contains("camara")
+        || norm.contains("vereador")
+        || norm.contains("legislativ")
+        || norm.contains("previdencia")
+        || norm.contains("rpps")
+        || norm.contains("iprev")
+        || norm.contains("regime proprio")
+    {
+        return false;
+    }
+    norm.contains("prefeitura")
+        || norm.contains("municipio")
+        || norm.contains("executivo")
+        || norm.contains("governo")
+        || norm.contains("administracao direta")
+}
+
+/// Faz parsing de `/tt/extrato_entregas?id_ente={ibge}&an_referencia={ano}`,
+/// filtrando exclusivamente entregas do Poder Executivo (excluindo Câmara de Vereadores/RPPS).
+pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<SiconfiExtratoSummary, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI extrato_entregas: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(SiconfiExtratoSummary::default());
+    };
+
+    let mut summary = SiconfiExtratoSummary::default();
+    let mut best_rgf_rank: Option<(i64, bool)> = None;
+
+    for it in items {
+        let inst = it
+            .get("instituicao")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !is_executive_siconfi_institution(inst) {
+            continue;
+        }
+        let ent = normalize_pt_ascii(it.get("entregavel").and_then(Value::as_str).unwrap_or(""));
+        let per_str = it
+            .get("periodicidade")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let periodo = it.get("periodo").and_then(Value::as_i64).unwrap_or(0);
+
+        if ent.contains("dca") || ent.contains("balanco anual") {
+            summary.has_dca = true;
+        } else if (ent.contains("rreo") || ent.contains("resumido de execucao orcamentaria"))
+            && (1..=6).contains(&periodo)
+        {
+            summary.latest_rreo_period = Some(
+                summary
+                    .latest_rreo_period
+                    .map_or(periodo, |cur| cur.max(periodo)),
+            );
+        } else if (ent.contains("rgf") || ent.contains("gestao fiscal")) && periodo >= 1 {
+            let norm_per = if per_str == "S" { "S" } else { "Q" };
+            let end_month = if norm_per == "S" {
+                periodo * 6
+            } else {
+                periodo * 4
+            };
+            let rank = (end_month, norm_per == "Q");
+            if best_rgf_rank.is_none_or(|cur| rank > cur) {
+                best_rgf_rank = Some(rank);
+                summary.latest_rgf_period = Some((String::from(norm_per), periodo));
+            }
+        }
+    }
+    Ok(summary)
+}
+
+async fn fetch_siconfi_extrato_entregas(
+    client: &reqwest::Client,
+    ibge_code: &str,
+    year: i64,
+) -> Option<(SiconfiExtratoSummary, String, String)> {
+    let url = format!(
+        "{SICONFI_EXTRATO_ENTREGAS_URL}?id_ente={ibge_code}&an_referencia={year}"
+    );
+    let (status, bytes) = get_bytes_with_retry(client, &url, &[], 1).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let summary = parse_siconfi_extrato_entregas(&bytes).ok()?;
+    Some((summary, url, sha256_hex(&bytes)))
+}
+
 #[derive(Debug, Clone)]
 pub struct RreoYearBundle {
     pub rows: Vec<SiconfiRreoLoaRow>,
@@ -793,6 +930,7 @@ async fn fetch_siconfi_rreo_year_with_client(
     ibge_code: &str,
     year: i64,
     current_year: i64,
+    extrato_opt: Option<&(SiconfiExtratoSummary, String, String)>,
 ) -> OfficialFetchOutcome<RreoYearBundle> {
     let default_url = format!(
         "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo=6&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2002&id_ente={ibge_code}"
@@ -808,7 +946,32 @@ async fn fetch_siconfi_rreo_year_with_client(
         };
     }
 
-    let candidate_periods: &[i64] = &[6, 5, 4, 3, 2, 1];
+    let mut optimized_periods: Vec<i64> = Vec::new();
+    let candidate_periods: &[i64] = if let Some((ext, ext_url, ext_hash)) = extrato_opt {
+        match ext.latest_rreo_period {
+            Some(p) => {
+                optimized_periods.push(p);
+                for fallback_p in [6, 5, 4, 3, 2, 1] {
+                    if fallback_p != p && fallback_p < p {
+                        optimized_periods.push(fallback_p);
+                    }
+                }
+                &optimized_periods
+            }
+            None => {
+                return OfficialFetchOutcome::EntityOmissionVerified {
+                    reference_year: Some(year),
+                    source_url: ext_url.clone(),
+                    payload_sha256: ext_hash.clone(),
+                    detail: format!(
+                        "Omissão verificada via SICONFI extrato_entregas: Prefeitura sem RREO entregue em {year}."
+                    ),
+                };
+            }
+        }
+    } else {
+        &[6, 5, 4, 3, 2, 1]
+    };
     let mut verified_empty: Option<(String, String)> = None;
 
     for &periodo in candidate_periods {
@@ -887,6 +1050,7 @@ async fn fetch_siconfi_rgf_year_with_client(
     ibge_code: &str,
     year: i64,
     current_year: i64,
+    extrato_opt: Option<&(SiconfiExtratoSummary, String, String)>,
 ) -> OfficialFetchOutcome<SiconfiRgfMetrics> {
     let default_url = format!(
         "{SICONFI_RGF_BASE}?an_exercicio={year}&in_periodicidade=Q&nr_periodo=3&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge_code}"
@@ -902,10 +1066,40 @@ async fn fetch_siconfi_rgf_year_with_client(
         };
     }
 
-    let attempts: &[(&str, i64)] = &[("Q", 3), ("Q", 2), ("Q", 1), ("S", 2), ("S", 1)];
+    let mut optimized_attempts: Vec<(String, i64)> = Vec::new();
     let mut verified_empty: Option<(String, String)> = None;
+    let fallback_attempts: &[(&str, i64)] = &[("Q", 3), ("Q", 2), ("Q", 1), ("S", 2), ("S", 1)];
 
-    for &(per, num) in attempts {
+    let attempts: Vec<(&str, i64)> = if let Some((ext, ext_url, ext_hash)) = extrato_opt {
+        match ext.latest_rgf_period {
+            Some((ref per, num)) => {
+                optimized_attempts.push((per.clone(), num));
+                for &(fp, fn_) in fallback_attempts {
+                    if fp != per || fn_ != num {
+                        optimized_attempts.push((String::from(fp), fn_));
+                    }
+                }
+                optimized_attempts
+                    .iter()
+                    .map(|(p, n)| (p.as_str(), *n))
+                    .collect()
+            }
+            None => {
+                return OfficialFetchOutcome::EntityOmissionVerified {
+                    reference_year: Some(year),
+                    source_url: ext_url.clone(),
+                    payload_sha256: ext_hash.clone(),
+                    detail: format!(
+                        "Omissão verificada via SICONFI extrato_entregas: Executivo sem RGF entregue em {year}."
+                    ),
+                };
+            }
+        }
+    } else {
+        fallback_attempts.to_vec()
+    };
+
+    for (per, num) in attempts {
         let url = format!(
             "{SICONFI_RGF_BASE}?an_exercicio={year}&in_periodicidade={per}&nr_periodo={num}&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge_code}"
         );
@@ -1779,14 +1973,16 @@ pub struct SiconfiRreoBatchReport {
 
 /// Sincroniza em lote SICONFI RREO (`RREO-Anexo 01` e `02`, `2019..=2025`, `budget_basis='loa_authorized'`),
 /// SICONFI RGF (`rgf_despesa_pessoal_rcl_pct`, `rgf_dcl_rcl_pct`) e Tesouro CKAN Transferências
-/// (`fundeb-por-municipio.csv`, `fpm-por-municipio.csv`, `transferenciamensalmunicipios...csv` via `tabmun.csv`).
-pub async fn sync_siconfi_rreo_batch_db(
+/// (`fundeb-por-municipio.csv`, `fpm-por-municipio.csv`, `transferenciamensalmunicipios...csv` via `tabmun.csv`),
+/// otimizando as consultas por `/tt/extrato_entregas` (Poder Executivo) e suportando `--all-municipalities`.
+pub async fn sync_siconfi_rreo_batch_with_options_db(
     db: &CivicSqlDb,
     raw_dir: &Path,
     online: bool,
     uf_filter: Option<&str>,
     limit: Option<usize>,
     years: &[i64],
+    all_municipalities: bool,
 ) -> StoreResult<SiconfiRreoBatchReport> {
     db.init_schema()?;
     let target_years: Vec<i64> = if years.is_empty() {
@@ -1796,38 +1992,7 @@ pub async fn sync_siconfi_rreo_batch_db(
     };
     let current_year = current_utc_year();
 
-    let uf_parent = uf_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|u| format!("br-{}", u.to_lowercase()));
-    let targets: Vec<(String, String)> = if let Some(ref pid) = uf_parent {
-        db.query_rows(
-            "SELECT DISTINCT m.id, m.ibge_code
-             FROM authority_territories at
-             JOIN territories m ON m.id = at.territory_id
-             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
-               AND m.parent_id = ?1
-             ORDER BY m.id ASC",
-            &[SqlParam::from(pid)],
-        )?
-    } else {
-        db.query_rows(
-            "SELECT DISTINCT m.id, m.ibge_code
-             FROM authority_territories at
-             JOIN territories m ON m.id = at.territory_id
-             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
-             ORDER BY m.id ASC",
-            &[],
-        )?
-    }
-    .into_iter()
-    .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
-    .collect::<StoreResult<Vec<_>>>()?;
-
-    let selected: Vec<(String, String)> = match limit {
-        Some(n) if n > 0 => targets.into_iter().take(n).collect(),
-        _ => targets,
-    };
+    let selected = select_siconfi_municipality_targets(db, uf_filter, limit, all_municipalities)?;
 
     let mut report = SiconfiRreoBatchReport {
         years_requested: target_years.clone(),
@@ -1898,7 +2063,16 @@ pub async fn sync_siconfi_rreo_batch_db(
                 let mut rgf_empty: Option<(i64, String, String)> = None;
 
                 for yr in years_c {
-                    match fetch_siconfi_rreo_year_with_client(c, &ibge_c, yr, current_year).await {
+                    let extrato = fetch_siconfi_extrato_entregas(c, &ibge_c, yr).await;
+                    match fetch_siconfi_rreo_year_with_client(
+                        c,
+                        &ibge_c,
+                        yr,
+                        current_year,
+                        extrato.as_ref(),
+                    )
+                    .await
+                    {
                         OfficialFetchOutcome::Ingested { items, .. } => rreo_bundles.push(items),
                         OfficialFetchOutcome::EntityOmissionVerified {
                             reference_year,
@@ -1908,7 +2082,15 @@ pub async fn sync_siconfi_rreo_batch_db(
                         } => rreo_empty = Some((reference_year.unwrap_or(yr), source_url, payload_sha256)),
                         _ => {}
                     }
-                    match fetch_siconfi_rgf_year_with_client(c, &ibge_c, yr, current_year).await {
+                    match fetch_siconfi_rgf_year_with_client(
+                        c,
+                        &ibge_c,
+                        yr,
+                        current_year,
+                        extrato.as_ref(),
+                    )
+                    .await
+                    {
                         OfficialFetchOutcome::Ingested { items, .. } => rgf_list.push(items),
                         OfficialFetchOutcome::EntityOmissionVerified {
                             reference_year,
@@ -2112,6 +2294,18 @@ pub async fn sync_siconfi_rreo_batch_db(
     Ok(report)
 }
 
+pub async fn sync_siconfi_rreo_batch_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    years: &[i64],
+) -> StoreResult<SiconfiRreoBatchReport> {
+    sync_siconfi_rreo_batch_with_options_db(db, raw_dir, online, uf_filter, limit, years, false)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2305,6 +2499,67 @@ mod tests {
         assert!((mensal[0].fundeb_brl - 1000.0).abs() < 0.01);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_extrato_entregas_and_selects_all_municipalities() {
+        let payload = r#"{
+            "items": [
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Câmara de Vereadores de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":3,"periodicidade":"Q"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":2,"periodicidade":"Q"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório Resumido de Execução Orçamentária","periodo":5,"periodicidade":"B"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Balanço Anual (DCA)","periodo":1,"periodicidade":"A"}
+            ]
+        }"#.as_bytes();
+        let sum = parse_siconfi_extrato_entregas(payload).expect("extrato");
+        assert!(sum.has_dca);
+        assert_eq!(sum.latest_rreo_period, Some(5));
+        assert_eq!(sum.latest_rgf_period, Some((String::from("Q"), 2)));
+
+        let camara_only = r#"{
+            "items": [
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Câmara de Vereadores de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":3,"periodicidade":"Q"}
+            ]
+        }"#.as_bytes();
+        let sum2 = parse_siconfi_extrato_entregas(camara_only).expect("camara only");
+        assert!(!sum2.has_dca);
+        assert_eq!(sum2.latest_rreo_period, None);
+        assert_eq!(sum2.latest_rgf_period, None);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-recife', 'Prefeitura', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id)
+                 VALUES ('pref-recife', 'br-pe-recife')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let active_only = select_siconfi_municipality_targets(&db, None, None, false).expect("active");
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].0, "br-pe-recife");
+
+        let all_muns = select_siconfi_municipality_targets(&db, None, None, true).expect("all");
+        assert_eq!(all_muns.len(), 2);
+
+        let limited = select_siconfi_municipality_targets(&db, None, Some(1), true).expect("limited");
+        assert_eq!(limited.len(), 1);
     }
 }
 
