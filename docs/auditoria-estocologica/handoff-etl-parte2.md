@@ -38,3 +38,34 @@
 
 4. **Observabilidade digital ($\sigma$-álgebra de captação cívica, Cap. 15):**
    - Consolidar cobertura de conectividade móvel/banda larga por município/distrito em `anatel.rs` (`DEC-046`) para cruzar com densidade de relatos cívicos e explicitar territórios em **sombra digital** ($\mathbb{P}(\text{relato} \mid \text{evento}) \approx 0$ por falta de conectividade, evitando confusão com ausência de problema).
+
+---
+
+# Handoff para o 2º Swarm de ETL — Parte II / Bloco B (Filosofia & Epistemologia: Caps. 16–20)
+
+> **Escopo:** Achados tri-família do Bloco B (`DEC-050`, `#143`, `#145`, `parte2_blocoB_tri_family.md`).  
+> **Fronteira:** Itens dentro de `crates/capiba-etl/src/connectors/` permanecem exclusivamente sob responsabilidade do 2º Swarm de ETL.
+
+## 3. Defeitos `P1` em Conectores Atuais (Bloco B)
+
+### 3.1 Duplicação `compras_pgfn_tcu.rs` × `pncp.rs` e valor estimado de edital gravado como contrato ativo (`P1-B5`)
+- **Onde:** [compras_pgfn_tcu.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs#L524-L560) vs. [pncp.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/pncp.rs#L1688-L1724).
+- **Problema (Cap. 18 — Pluralismo sem Duplicação Espúria):**
+  1. `:524` gera `ct_id = format!("cgov-ct-{}", slugify(&item.numero_controle_pncp))` separado do ID criado por `pncp.rs` sobre o **mesmo** `numero_controle_pncp`, criando linhas duplicadas em `public_contracts` e distorcendo `UnverifiedHighValueSilence`, `detect_contract_splitting` e fluxos do grafo CSR (`graph.rs`).
+  2. `:525` grava `valor_estimado_brl` (estimativa de licitação) em `initial_value_cents` com `paid_value_cents = 0` e `status = 'active'` (`:539`), apesar de `valor_homologado_brl` já existir em `:530`.
+- **Ação esperada:** Unificar/deduplicar pela chave canônica `numero_controle_pncp`, preferir `valor_homologado_brl` quando contratado, e separar explicitamente estágio pré-contratual (`estimated_tender`) de `active` (`signed_contract`).
+
+### 3.2 Sanções CGU expiradas/cumpridas ou suspensas marcadas como `"cgu_sanctioned": true` ativo (`P1-B6`)
+- **Onde:** [cgu_sancoes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cgu_sancoes.rs#L539-L569).
+- **Problema (Cap. 19 — Assimetria de Risco):** `persist_cgu_sanctions_db` marca `"cgu_sanctioned": true` de forma cega mesmo quando todas as penalidades da contratada já expiraram (`end_date < today`) ou estão suspensas judicialmente. O lado consumidor em `graph.rs` e `lakehouse_sync.rs` já ganhou filtro de vigência na Onda 2B (`bc348e9`), mas o produtor ETL continua emitindo a flag booleana bruta.
+- **Ação esperada:** Classificar no overlay por empresa `status = active | expired | suspended` usando `end_date`/`situacao`, só setando `"cgu_sanctioned": true` (ou `"has_active_sanction": true`) quando houver ao menos uma sanção vigente, preservando o histórico vencido separado.
+
+## 4. Oportunidades de Dados para Elevar a Qualidade Analítica (Bloco B)
+
+1. **Preservação explícita de contradições entre fontes oficiais (`LPA2v`, Cap. 18):**
+   - Manter séries separadas e comparáveis entre **SICONFI × TCEs estaduais** ([tce_captura.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/tce_captura.rs)) e **PNCP × ComprasGov × Querido Diário** ([eixo_f_ouvidorias.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/eixo_f_ouvidorias.rs)), materializando divergências contábeis/contratuais no Silver/Gold sem sobrescrita silenciosa.
+2. **Transparência ativa, agnotologia e voz institucional (Caps. 17 & 20):**
+   - Enriquecer `eixo_f_ouvidorias.rs` com estatísticas **LAI / Fala.BR** (taxa de negativas, omissões de prazo, recursos providos em 1ª/2ª/CMRI) como sinal empírico de opacidade/contestabilidade.
+   - Extrair da **IBGE MUNIC** ([ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs)) existência, paridade e caráter deliberativo dos **Conselhos Municipais** (Saúde, Educação, Assistência Social, Conselho Tutelar).
+3. **Reabilitação documental & baixas objetivas (Cap. 19):**
+   - Ingerir vigência/baixas no **CEIS/CNEP**, certidões **CND RFB/PGFN** e anulações/distratos em Diários Oficiais (`sync_querido_diario_db`) para evitar estigma perpétuo sobre PMEs regularizadas.
