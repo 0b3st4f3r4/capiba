@@ -11,6 +11,8 @@ use capiba_store::error::{StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::security::ValidatedLlmEndpoint;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProtocol {
@@ -277,6 +279,7 @@ pub struct LlmCallRequest {
     pub api_key: Option<String>,
     pub system_prompt: String,
     pub user_prompt: String,
+    pub validated_endpoint: Option<ValidatedLlmEndpoint>,
 }
 
 pub struct LlmCallResponse {
@@ -288,13 +291,26 @@ pub struct LlmCallResponse {
     pub elapsed_ms: i64,
 }
 
-fn build_llm_http_client(timeout_secs: u64, target_url: &str) -> StoreResult<reqwest::Client> {
+fn build_llm_http_client(
+    timeout_secs: u64,
+    target_url: &str,
+    validated_endpoint: Option<&ValidatedLlmEndpoint>,
+) -> StoreResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("CapibaCivicTech/0.2 (https://github.com/0b3st4f3r4/capiba)");
-    if is_loopback_url(target_url) {
+    let points_to_loopback = is_loopback_url(target_url)
+        || validated_endpoint
+            .is_some_and(|ep| ep.resolved_addrs.iter().any(|sa| sa.ip().is_loopback()));
+    if points_to_loopback {
         builder = builder.no_proxy();
+    }
+    if let Some(ep) = validated_endpoint
+        && !ep.host.is_empty()
+        && !ep.resolved_addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(&ep.host, &ep.resolved_addrs);
     }
     builder.build().map_err(|e| {
         StoreError::BadRequest(format!("Falha ao inicializar cliente HTTP para LLM: {e}"))
@@ -475,7 +491,7 @@ pub async fn invoke_llm(req: &LlmCallRequest) -> StoreResult<LlmCallResponse> {
         LlmProtocol::GeminiGenerateContent => build_gemini_endpoint(&req.base_url, &req.model),
     };
 
-    let client = build_llm_http_client(30, &endpoint)?;
+    let client = build_llm_http_client(30, &endpoint, req.validated_endpoint.as_ref())?;
     let key_opt = req
         .api_key
         .as_deref()
@@ -640,4 +656,62 @@ pub async fn invoke_llm(req: &LlmCallRequest) -> StoreResult<LlmCallResponse> {
         total_tokens,
         elapsed_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+
+    use super::{LlmCallRequest, LlmProvider, invoke_llm};
+    use crate::security::ValidatedLlmEndpoint;
+
+    #[tokio::test]
+    async fn invoke_llm_pins_validated_dns_addrs_via_resolve_to_addrs() {
+        let router = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|State(expected): State<String>, Json(body): Json<Value>| async move {
+                    let model = body["model"].as_str().unwrap_or("m").to_owned();
+                    Json(json!({
+                        "model": model,
+                        "choices": [{ "message": { "role": "assistant", "content": format!("pinned:{expected}") } }]
+                    }))
+                }),
+            )
+            .with_state(String::from("ok"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let fake_host = "pinned-ssrf-test.invalid";
+        let base_url = format!("http://{fake_host}:{}/v1", addr.port());
+        let resp = invoke_llm(&LlmCallRequest {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: base_url.clone(),
+            model: String::from("test-model"),
+            api_key: Some(String::from("sk-test")),
+            system_prompt: String::from("sys"),
+            user_prompt: String::from("ping"),
+            validated_endpoint: Some(ValidatedLlmEndpoint {
+                url: base_url,
+                host: String::from(fake_host),
+                resolved_addrs: vec![addr],
+            }),
+        })
+        .await
+        .expect("pinned invoke_llm should connect directly to resolved_addrs without DNS");
+
+        assert_eq!(resp.content, "pinned:ok");
+        handle.abort();
+    }
 }

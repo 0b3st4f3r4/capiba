@@ -194,6 +194,8 @@ pub struct SurfaceGovernanceWiki {
     pub economic_and_fiscal_metrics: BTreeMap<String, Value>,
     pub institutional_metrics: BTreeMap<String, Value>,
     pub surface_implications: Vec<String>,
+    pub fiscal_data_error: bool,
+    pub fiscal_summary: Option<TerritoryFiscalSummaryOut>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +214,8 @@ pub struct CityWikiResponse {
     pub state_name: String,
     pub ibge_code: Option<String>,
     pub coordinates: (f64, f64),
+    pub coordinates_source: String,
+    pub is_capital_fallback: bool,
     pub lead_summary: String,
     pub wikipedia_url: Option<String>,
     pub wikidata_qid: Option<String>,
@@ -233,6 +237,8 @@ struct ResolvedWikiTerritory {
     ibge_code: Option<String>,
     lat: f64,
     lon: f64,
+    is_capital_fallback: bool,
+    coordinates_source: &'static str,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1205,7 +1211,33 @@ async fn resolve_wiki_territory(
             ))
         })?;
 
-    let uf = info.uf.unwrap_or_else(|| String::from("PE"));
+    let uf = info
+        .uf
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| state_def_for_uf(s).is_some())
+        .map(str::to_ascii_uppercase)
+        .or_else(|| {
+            info.ibge_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| c.len() >= 2)
+                .and_then(|c| BRAZIL_STATES.iter().find(|s| s.ibge_code == &c[..2]))
+                .map(|s| String::from(s.uf))
+        })
+        .or_else(|| {
+            info.municipality_id
+                .strip_prefix("br-")
+                .and_then(|rest| rest.split('-').next())
+                .filter(|s| s.len() == 2)
+                .and_then(state_def_for_uf)
+                .map(|s| String::from(s.uf))
+        })
+        .ok_or_else(|| {
+            StoreError::BadRequest(format!(
+                "Não foi possível determinar a UF do território '{tid}'."
+            ))
+        })?;
     let state_name = info.state_name.unwrap_or_else(|| {
         state_def_for_uf(&uf)
             .map(|s| String::from(s.name))
@@ -1216,7 +1248,13 @@ async fn resolve_wiki_territory(
             .map(|s| String::from(s.region))
             .unwrap_or_else(|| String::from("Brasil"))
     });
-    let (fb_lat, fb_lon) = uf_capital_fallback_coords(&uf);
+    let (lat, lon, is_capital_fallback, coordinates_source) = match (info.lat, info.lon) {
+        (Some(lat), Some(lon)) => (lat, lon, false, "territory_centroid"),
+        _ => {
+            let (fb_lat, fb_lon) = uf_capital_fallback_coords(&uf);
+            (fb_lat, fb_lon, true, "uf_capital_fallback")
+        }
+    };
 
     Ok(ResolvedWikiTerritory {
         requested_territory_id: info.requested_territory_id,
@@ -1226,8 +1264,10 @@ async fn resolve_wiki_territory(
         state_name,
         region,
         ibge_code: info.ibge_code,
-        lat: info.lat.unwrap_or(fb_lat),
-        lon: info.lon.unwrap_or(fb_lon),
+        lat,
+        lon,
+        is_capital_fallback,
+        coordinates_source,
     })
 }
 
@@ -2042,6 +2082,55 @@ async fn load_or_fetch_external_wiki(
     (data, status)
 }
 
+fn resolve_fiscal_surface_state(
+    res: capiba_store::error::StoreResult<TerritoryFiscalSummaryOut>,
+    db_mun_id: &str,
+) -> (Option<TerritoryFiscalSummaryOut>, bool) {
+    match res {
+        Ok(f) => (Some(f), false),
+        Err(err) => {
+            tracing::warn!(
+                territory_id = %db_mun_id,
+                error = %err,
+                "Falha ao consultar resumo fiscal PNCP/LOA na enciclopédia territorial"
+            );
+            (None, true)
+        }
+    }
+}
+
+fn insert_fiscal_metrics(
+    economic_and_fiscal_metrics: &mut BTreeMap<String, Value>,
+    fiscal_opt: Option<&TerritoryFiscalSummaryOut>,
+) {
+    if let Some(fiscal) = fiscal_opt {
+        if fiscal.loa_auth_brl > 0.0 {
+            economic_and_fiscal_metrics.insert(
+                String::from("loa_autorizado_brl"),
+                Value::from(round2(fiscal.loa_auth_brl)),
+            );
+            economic_and_fiscal_metrics.insert(
+                String::from("loa_pago_brl"),
+                Value::from(round2(fiscal.loa_paid_brl)),
+            );
+            economic_and_fiscal_metrics.insert(
+                String::from("loa_execucao_pct"),
+                Value::from(round2((fiscal.loa_paid_brl / fiscal.loa_auth_brl) * 100.0)),
+            );
+        }
+        economic_and_fiscal_metrics.insert(
+            String::from("contratos_pncp_qtd"),
+            Value::from(fiscal.contracts_count),
+        );
+        if fiscal.contracts_brl > 0.0 {
+            economic_and_fiscal_metrics.insert(
+                String::from("contratos_pncp_brl"),
+                Value::from(round2(fiscal.contracts_brl)),
+            );
+        }
+    }
+}
+
 /// Handler HTTP `GET /api/territories/{territory_id}/wiki?date=YYYY-MM-DD`.
 pub async fn territory_wiki_handler(
     State(state): State<AppState>,
@@ -2092,21 +2181,9 @@ pub async fn territory_wiki_handler(
             .flatten(),
     };
     let prov_opt = state.oltp.get_provenance(db_mun_id).await.ok();
-    let fiscal = state
-        .oltp
-        .get_territory_fiscal_summary(db_mun_id)
-        .await
-        .unwrap_or(TerritoryFiscalSummaryOut {
-            contracts_count: 0,
-            contracts_brl: 0.0,
-            loa_auth_brl: 0.0,
-            loa_paid_brl: 0.0,
-        });
-    let (contracts_count, contracts_brl, loa_auth_brl, loa_paid_brl) = (
-        fiscal.contracts_count,
-        fiscal.contracts_brl,
-        fiscal.loa_auth_brl,
-        fiscal.loa_paid_brl,
+    let (fiscal_opt, fiscal_data_error) = resolve_fiscal_surface_state(
+        state.oltp.get_territory_fiscal_summary(db_mun_id).await,
+        db_mun_id,
     );
 
     let biome_key = classify_brazil_biome(&info.uf, info.lat, info.lon);
@@ -2274,21 +2351,7 @@ pub async fn territory_wiki_handler(
             Value::from(v),
         );
     }
-    if loa_auth_brl > 0.0 {
-        economic_and_fiscal_metrics.insert(String::from("loa_autorizado_brl"), Value::from(round2(loa_auth_brl)));
-        economic_and_fiscal_metrics.insert(String::from("loa_pago_brl"), Value::from(round2(loa_paid_brl)));
-        economic_and_fiscal_metrics.insert(
-            String::from("loa_execucao_pct"),
-            Value::from(round2((loa_paid_brl / loa_auth_brl) * 100.0)),
-        );
-    }
-    economic_and_fiscal_metrics.insert(String::from("contratos_pncp_qtd"), Value::from(contracts_count));
-    if contracts_brl > 0.0 {
-        economic_and_fiscal_metrics.insert(
-            String::from("contratos_pncp_brl"),
-            Value::from(round2(contracts_brl)),
-        );
-    }
+    insert_fiscal_metrics(&mut economic_and_fiscal_metrics, fiscal_opt.as_ref());
 
     let mut institutional_metrics = BTreeMap::new();
     institutional_metrics.insert(String::from("autoridades_ativas"), Value::from(authorities_count));
@@ -2446,10 +2509,17 @@ pub async fn territory_wiki_handler(
         },
     };
 
-    let mut geo_highlights = vec![format!(
-        "Coordenadas centrais: {:.4}°, {:.4}° ({})",
-        info.lat, info.lon, solar.hemisphere
-    )];
+    let mut geo_highlights = vec![if info.is_capital_fallback {
+        format!(
+            "Coordenadas aproximadas (fallback capital da UF {}): {:.4}°, {:.4}° ({})",
+            info.uf, info.lat, info.lon, solar.hemisphere
+        )
+    } else {
+        format!(
+            "Coordenadas centrais: {:.4}°, {:.4}° ({})",
+            info.lat, info.lon, solar.hemisphere
+        )
+    }];
     if let Some(area) = ext.area_km2 {
         geo_highlights.push(format!("Área territorial (Wikidata): {:.1} km²", area));
     }
@@ -2492,9 +2562,16 @@ pub async fn territory_wiki_handler(
     if let Some(&renda) = ind_map.get("renda_domiciliar_per_capita_brl") {
         econ_highlights.push(format!("Renda domiciliar per capita: R$ {:.2}", renda));
     }
-    if contracts_count > 0 {
-        econ_highlights.push(format!(
-            "{contracts_count} contrato(s) público(s) PNCP auditados no banco local"
+    if let Some(ref fiscal) = fiscal_opt {
+        if fiscal.contracts_count > 0 {
+            econ_highlights.push(format!(
+                "{} contrato(s) público(s) PNCP auditados no banco local",
+                fiscal.contracts_count
+            ));
+        }
+    } else if fiscal_data_error {
+        econ_highlights.push(String::from(
+            "Resumo fiscal PNCP/LOA indisponível por erro de consulta ao banco local.",
         ));
     }
     let economy_section = WikiNarrativeSection {
@@ -2671,6 +2748,8 @@ pub async fn territory_wiki_handler(
         state_name: info.state_name.clone(),
         ibge_code: info.ibge_code,
         coordinates: (round4(info.lat), round4(info.lon)),
+        coordinates_source: String::from(info.coordinates_source),
+        is_capital_fallback: info.is_capital_fallback,
         lead_summary,
         wikipedia_url: ext.wikipedia_url,
         wikidata_qid: ext.wikidata_qid,
@@ -2740,6 +2819,8 @@ pub async fn territory_wiki_handler(
                 economic_and_fiscal_metrics,
                 institutional_metrics,
                 surface_implications: governance_implications,
+                fiscal_data_error,
+                fiscal_summary: fiscal_opt,
             },
         },
         sources,
@@ -2892,5 +2973,24 @@ mod tests {
         });
         assert_eq!(normalize_wikidata_area_km2(&claims), Some(218.84));
         assert_eq!(normalize_wikidata_altitude_m(&claims), Some(500.0));
+    }
+
+    #[test]
+    fn fiscal_error_sets_flag_and_omits_fabricated_zeros() {
+        let (fiscal_opt, fiscal_err) = resolve_fiscal_surface_state(
+            Err(StoreError::BadRequest(String::from("falha OLTP simulada"))),
+            "br-pe-recife",
+        );
+        assert!(fiscal_err);
+        assert!(fiscal_opt.is_none());
+
+        let mut metrics = BTreeMap::new();
+        insert_fiscal_metrics(&mut metrics, fiscal_opt.as_ref());
+        assert!(
+            !metrics.contains_key("contratos_pncp_qtd"),
+            "erro fiscal não pode inventar contratos_pncp_qtd=0: {metrics:?}"
+        );
+        assert!(!metrics.contains_key("contratos_pncp_brl"));
+        assert!(!metrics.contains_key("loa_autorizado_brl"));
     }
 }

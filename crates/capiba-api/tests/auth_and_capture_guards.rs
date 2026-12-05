@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::{Json, Router, routing::post};
-use capiba_api::security::validate_startup_secrets;
+use capiba_api::security::{validate_llm_base_url, validate_startup_secrets};
 use capiba_api::{AppState, create_router};
 use capiba_etl::run_offline_fixture;
 use capiba_store::env_file::EnvSource;
@@ -527,6 +527,160 @@ async fn assistant_byok_precedence_ssrf_and_startup_secrets_fail_closed() {
         "CAPIBA_SALT=prod-salt-999\nCAPIBA_IDENTITY_PEPPER=prod-pepper-888\nCAPIBA_SIGNING_SEED=prod-seed-777\n",
     );
     assert!(validate_startup_secrets("0.0.0.0:8000", &strong_env).is_ok());
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_ssrf_0e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let db_path = tmp.join("ssrf0e.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    // 1. validate_llm_base_url é fail-closed quando DNS falha e retorna IPs resolvidos
+    let dns_err = validate_llm_base_url("https://nonexistent-ssrf-check.invalid/v1", false).await;
+    assert!(
+        dns_err.is_err(),
+        "DNS failure must fail closed in validate_llm_base_url, got: {dns_err:?}"
+    );
+    let pinned_local = validate_llm_base_url("http://localhost:11434/v1", true)
+        .await
+        .expect("localhost with allow_local_llm=true should resolve and pin");
+    assert_eq!(pinned_local.host, "localhost");
+    assert!(
+        !pinned_local.resolved_addrs.is_empty()
+            && pinned_local
+                .resolved_addrs
+                .iter()
+                .all(|sa| sa.ip().is_loopback() && sa.port() == 11434),
+        "expected pinned loopback addrs on port 11434, got: {:?}",
+        pinned_local.resolved_addrs
+    );
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(payload): Json<Value>| async move {
+            let model = payload["model"].as_str().unwrap_or("m");
+            Json(json!({
+                "model": model,
+                "choices": [{ "message": { "role": "assistant", "content": "local-op-ok" } }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    // 2. Host: localhost NÃO dribla online_server quando CAPIBA_BIND é não-loopback (bind_is_non_loopback == true)
+    let env_non_loopback = EnvSource::parse(&format!(
+        "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_BIND=0.0.0.0:8000\nCAPIBA_ALLOW_LOCAL_LLM=true\nCAPIBA_DEEPSEEK_API_KEY=sk-srv-configured\n",
+        db_path.display(),
+        static_dir.display(),
+        web_dir.display()
+    ));
+    let op_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut state = AppState::from_env_source(&env_non_loopback).expect("state");
+    assert!(state.search.bind_is_non_loopback);
+    state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let app = create_router(state);
+
+    let (st, _, cfg) = send(
+        &app,
+        Method::GET,
+        "/api/assistant/config",
+        None,
+        &[("host", "localhost:8000")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        cfg["online_server"], true,
+        "Host: localhost cannot bypass online_server on non-loopback bind: {cfg}"
+    );
+
+    // 3. BYOK apontando para loopback com CAPIBA_ALLOW_LOCAL_LLM=true é bloqueado em modo online_server sem operador válido
+    let local_byok_url = format!("http://{addr}/v1");
+    let (st, _, err_no_op) = send(
+        &app,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("host", "localhost:8000"),
+            ("x-llm-provider", "openai_compatible"),
+            ("x-llm-api-key", "sk-byok"),
+            ("x-llm-base-url", &local_byok_url),
+        ],
+        Some(json!({ "prompt": "Teste BYOK local sem operador" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "BYOK loopback in online_server without operator must be blocked: {err_no_op}"
+    );
+
+    // 4. Assinatura de operador inválida também é rejeitada (401)
+    let (st, _, err_bad_op) = send(
+        &app,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("host", "localhost:8000"),
+            ("x-llm-provider", "openai_compatible"),
+            ("x-llm-api-key", "sk-byok"),
+            ("x-llm-base-url", &local_byok_url),
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", "00".repeat(64).as_str()),
+            ("x-capiba-nonce", "bad-op-nonce"),
+        ],
+        Some(json!({ "prompt": "Teste BYOK local operador inválido" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "Invalid operator sig must return 401: {err_bad_op}"
+    );
+
+    // 5. Operador válido libera BYOK local mesmo em modo online_server
+    let op_nonce = "byok-local-op-nonce-1";
+    let op_msg = format!("capiba:assistant-local-llm:v1|{local_byok_url}|{op_nonce}");
+    let op_sig = hex::encode(op_sk.sign(op_msg.as_bytes()).to_bytes());
+    let (st, _, ok_op) = send(
+        &app,
+        Method::POST,
+        "/api/assistant/ask",
+        None,
+        &[
+            ("host", "localhost:8000"),
+            ("x-llm-provider", "openai_compatible"),
+            ("x-llm-api-key", "sk-byok"),
+            ("x-llm-base-url", &local_byok_url),
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &op_sig),
+            ("x-capiba-nonce", op_nonce),
+        ],
+        Some(json!({ "prompt": "Teste BYOK local com operador válido" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "Valid operator signature should permit local BYOK: {ok_op}"
+    );
+    assert!(ok_op["answer"].as_str().unwrap().contains("local-op-ok"));
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);

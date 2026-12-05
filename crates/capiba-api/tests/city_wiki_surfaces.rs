@@ -67,6 +67,9 @@ async fn city_wiki_serves_three_surfaces_solar_cache_edge_cases_and_js_parity() 
     assert_eq!(rec_jun["city_name"], "Recife");
     assert_eq!(rec_jun["uf"], "PE");
     assert_eq!(rec_jun["ibge_code"], "2611606");
+    assert_eq!(rec_jun["coordinates_source"], "territory_centroid");
+    assert_eq!(rec_jun["is_capital_fallback"], false);
+    assert_eq!(rec_jun["surfaces"]["governance"]["fiscal_data_error"], false);
     assert_eq!(rec_jun["timezone"]["iana_id"], "America/Recife");
     assert_eq!(rec_jun["timezone"]["utc_offset_minutes"], -180);
     assert_eq!(rec_jun["surfaces"]["vital"]["biome_key"], "mata-atlantica");
@@ -362,6 +365,66 @@ console.log("SOLAR_PARITY_OK");
 
     assert!(capiba_api::security::CSP_POLICY.contains("img-src 'self' data:;"));
     assert!(capiba_api::security::CSP_POLICY.contains("connect-src 'self';"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn city_wiki_rejects_unknown_uf_exposes_capital_fallback_and_surfaces_fiscal_errors() {
+    let tmp = setup_test_dir("hardening");
+    let db_path = tmp.join("wiki_hardening.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("open db");
+        // Território sem UF determinável (sem metadata.uf, sem parent br-<uf>, sem ibge_code)
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json, created_at)
+             VALUES ('territorio-sem-uf', NULL, 'municipality', 'Sem UF', NULL, -10.0, -50.0, '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert unknown uf territory");
+        // Município com UF=BA conhecida, mas sem centróide próprio -> deve marcar is_capital_fallback=true
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json, created_at)
+             VALUES ('br-ba-sem-centroide', NULL, 'municipality', 'Cidade Sem Centróide', NULL, NULL, NULL, '{\"uf\":\"BA\"}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert missing centroid territory");
+    }
+
+    let mut state = AppState::new(
+        db_path.clone(),
+        static_dir.clone(),
+        web_dir.clone(),
+        String::from("wiki-hard-salt"),
+        "wiki-hard-seed",
+    )
+    .expect("state");
+    state.search.online_server_override = Some(false);
+    let app = create_router(state);
+
+    // 1. Território sem UF determinável deve retornar erro explícito (sem fallback silencioso para "PE")
+    let (st_no_uf, err_no_uf) = get_json(&app, "/api/territories/territorio-sem-uf/wiki").await;
+    assert_eq!(
+        st_no_uf,
+        StatusCode::BAD_REQUEST,
+        "território sem UF não pode assumir PE silenciosamente: {err_no_uf}"
+    );
+
+    // 2. Município sem centróide usa fallback da capital da UF, mas marca explicitamente
+    let (st_fb, fb_res) = get_json(&app, "/api/territories/br-ba-sem-centroide/wiki").await;
+    assert_eq!(st_fb, StatusCode::OK, "missing centroid failed: {fb_res}");
+    assert_eq!(fb_res["uf"], "BA");
+    assert_eq!(fb_res["coordinates_source"], "uf_capital_fallback");
+    assert_eq!(fb_res["is_capital_fallback"], true);
+    assert_eq!(fb_res["coordinates"][0], -12.9714);
+    assert_eq!(fb_res["coordinates"][1], -38.5014);
+    assert_eq!(fb_res["surfaces"]["governance"]["fiscal_data_error"], false);
+    assert!(fb_res["surfaces"]["governance"]["fiscal_summary"].is_object());
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -235,6 +235,26 @@ impl RateLimiter {
     }
 }
 
+/// Retorna `true` se o endereço de bind (`host:port` ou IP) apontar exclusivamente para loopback.
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    let host = trimmed
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(trimmed)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 /// Valida que segredos de desenvolvimento não sejam usados em bind não-loopback nem em
 /// loopback exposto via proxy reverso (`CAPIBA_TRUST_PROXY=true`) ou HSTS
 /// (`CAPIBA_HSTS_ENABLED=true`), salvo se `CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true` for explícito.
@@ -244,18 +264,7 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
     }
 
     let trimmed = bind_addr.trim();
-    let is_loopback = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        sa.ip().is_loopback()
-    } else if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
-        ip.is_loopback()
-    } else {
-        let host = trimmed
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(trimmed)
-            .trim_matches(['[', ']']);
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-    };
+    let is_loopback = is_loopback_bind(trimmed);
 
     let trust_proxy = env.get_bool("CAPIBA_TRUST_PROXY", false);
     let hsts_enabled = env.get_bool("CAPIBA_HSTS_ENABLED", false);
@@ -723,9 +732,22 @@ pub fn is_forbidden_llm_ip(ip: IpAddr, allow_local_llm: bool) -> bool {
     }
 }
 
+/// Resultado validado de [`validate_llm_base_url`] contendo a URL normalizada,
+/// o hostname e os endereços socket resolvidos para pinagem anti-TOCTOU no cliente HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedLlmEndpoint {
+    pub url: String,
+    pub host: String,
+    pub resolved_addrs: Vec<SocketAddr>,
+}
+
 /// Valida `x-llm-base-url` contra SSRF (HTTPS obrigatório, bloqueando IPs privados/link-local/loopback
-/// exceto loopback explícito quando `allow_local_llm == true`).
-pub async fn validate_llm_base_url(raw_url: &str, allow_local_llm: bool) -> StoreResult<String> {
+/// exceto loopback explícito quando `allow_local_llm == true`), com resolução DNS fail-closed e
+/// retorno dos IPs resolvidos para pinagem no `reqwest::Client`.
+pub async fn validate_llm_base_url(
+    raw_url: &str,
+    allow_local_llm: bool,
+) -> StoreResult<ValidatedLlmEndpoint> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|_| {
         StoreError::BadRequest(String::from("x-llm-base-url inválida."))
@@ -779,26 +801,43 @@ pub async fn validate_llm_base_url(raw_url: &str, allow_local_llm: bool) -> Stor
         )));
     }
 
-    if let Some(ip) = parsed_ip {
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let resolved_addrs = if let Some(ip) = parsed_ip {
         if is_forbidden_llm_ip(ip, allow_local_llm) {
             return Err(StoreError::BadRequest(String::from(
                 "Endereço IP privado, link-local ou loopback rejeitado em x-llm-base-url.",
             )));
         }
-    } else if !is_local_name {
-        let port = parsed.port_or_known_default().unwrap_or(443);
-        if let Ok(addrs) = tokio::net::lookup_host((host_raw, port)).await {
-            for sa in addrs {
-                if is_forbidden_llm_ip(sa.ip(), allow_local_llm) {
-                    return Err(StoreError::BadRequest(String::from(
-                        "x-llm-base-url resolve para IP privado, link-local ou loopback (SSRF bloqueado).",
-                    )));
-                }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_raw, port))
+            .await
+            .map_err(|_| {
+                StoreError::BadRequest(String::from(
+                    "Não foi possível resolver DNS para x-llm-base-url (fail-closed).",
+                ))
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(StoreError::BadRequest(String::from(
+                "Resolução DNS de x-llm-base-url não retornou endereços válidos.",
+            )));
+        }
+        for sa in &addrs {
+            if is_forbidden_llm_ip(sa.ip(), allow_local_llm) {
+                return Err(StoreError::BadRequest(String::from(
+                    "x-llm-base-url resolve para IP privado, link-local ou loopback (SSRF bloqueado).",
+                )));
             }
         }
-    }
+        addrs
+    };
 
-    Ok(trimmed.to_owned())
+    Ok(ValidatedLlmEndpoint {
+        url: trimmed.to_owned(),
+        host: host_lower,
+        resolved_addrs,
+    })
 }
 
 pub async fn rate_limit_middleware(

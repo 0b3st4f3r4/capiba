@@ -8,7 +8,7 @@ use capiba_api::scheduler::{
     FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
     checkpoint_wal_on_shutdown, checkpoint_wal_on_shutdown_db, spawn_background_jobs_with_store,
 };
-use capiba_api::security::validate_startup_secrets;
+use capiba_api::security::{is_loopback_bind, validate_startup_secrets};
 use capiba_api::{AppState, create_router};
 use capiba_store::env_file::EnvSource;
 use tracing_subscriber::EnvFilter;
@@ -142,13 +142,14 @@ async fn run_server(
         std::process::exit(1);
     }
 
-    let state = match AppState::from_env_source(&env) {
+    let mut state = match AppState::from_env_source(&env) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Falha ao inicializar AppState do Capiba: {e}");
             std::process::exit(1);
         }
     };
+    state.search.bind_is_non_loopback = !is_loopback_bind(&bind_addr);
     if let Err(e) = state.ensure_oltp_schema().await {
         eprintln!("Falha ao inicializar schema OLTP do Capiba: {e}");
         std::process::exit(1);

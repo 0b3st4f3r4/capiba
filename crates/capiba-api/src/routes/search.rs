@@ -24,7 +24,7 @@ use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
     validate_llm_model,
 };
-use crate::security::{header_str, validate_llm_base_url};
+use crate::security::{header_str, validate_llm_base_url, verify_operator_headers_async};
 use crate::state::{AppState, extract_session_token, require_citizen_async};
 
 const MAX_WEB_QUERY_CHARS: usize = 300;
@@ -144,7 +144,10 @@ pub fn resolve_online_server(state: &AppState, headers: &HeaderMap) -> bool {
     if let Some(overridden) = state.search.online_server_override {
         return overridden;
     }
-    if state.security.hsts_enabled || state.security.trust_proxy {
+    if state.search.bind_is_non_loopback
+        || state.security.hsts_enabled
+        || state.security.trust_proxy
+    {
         return true;
     }
     let host_hdr = header_str(headers, "host");
@@ -355,13 +358,45 @@ pub async fn assistant_ask_handler(
         state.search.llm_provider
     };
 
-    let base_url = if let Some(raw_custom) = custom_base_url_hdr {
-        validate_llm_base_url(&raw_custom, state.search.allow_local_llm).await?
+    let mut allow_local_for_request = state.search.allow_local_llm;
+    if online_server
+        && allow_local_for_request
+        && (custom_base_url_hdr.is_some() || provider != state.search.llm_provider)
+    {
+        let nonce = header_str(&headers, "x-capiba-nonce");
+        let base_for_sig = custom_base_url_hdr
+            .as_deref()
+            .unwrap_or_else(|| provider.default_base_url());
+        let op_msg = format!(
+            "capiba:assistant-local-llm:v1|{base_for_sig}|{}",
+            nonce.as_deref().unwrap_or("")
+        );
+        let is_valid_operator = verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce.as_deref(),
+            None,
+            "assistant-local-llm",
+            op_msg.as_bytes(),
+        )
+        .await?
+        .is_some();
+        if !is_valid_operator {
+            allow_local_for_request = false;
+        }
+    }
+
+    let validated_endpoint = if let Some(raw_custom) = custom_base_url_hdr {
+        Some(validate_llm_base_url(&raw_custom, allow_local_for_request).await?)
     } else if provider != state.search.llm_provider {
-        validate_llm_base_url(provider.default_base_url(), state.search.allow_local_llm).await?
+        Some(validate_llm_base_url(provider.default_base_url(), allow_local_for_request).await?)
     } else {
-        state.search.deepseek_base_url.trim_end_matches('/').to_owned()
+        None
     };
+    let base_url = validated_endpoint
+        .as_ref()
+        .map(|v| v.url.clone())
+        .unwrap_or_else(|| state.search.deepseek_base_url.trim_end_matches('/').to_owned());
 
     let selected_model = if let Some(m) = custom_model_hdr {
         validate_llm_model(&m, provider.protocol())?
@@ -374,7 +409,7 @@ pub async fn assistant_ask_handler(
     // Precedência BYOK: chave do usuário tem prioridade; fallback para chave do servidor exige sessão cidadã!
     let api_key: Option<String> = if let Some(sk) = session_key {
         Some(sk)
-    } else if provider.local_only() && state.search.allow_local_llm && is_loopback_url(&base_url) {
+    } else if provider.local_only() && allow_local_for_request && is_loopback_url(&base_url) {
         None
     } else if provider == state.search.llm_provider
         && let Some(srv) = state.search.deepseek_api_key.clone()
@@ -440,6 +475,7 @@ pub async fn assistant_ask_handler(
         api_key,
         system_prompt,
         user_prompt: prompt.clone(),
+        validated_endpoint,
     })
     .await?;
 

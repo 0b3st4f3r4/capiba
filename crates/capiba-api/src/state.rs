@@ -41,7 +41,7 @@ use crate::govbr::GovBrConfig;
 use crate::llm::LlmProvider;
 use crate::mtls::MtlsConfig;
 use crate::scheduler::SchedulerConfig;
-use crate::security::SecurityConfig;
+use crate::security::{SecurityConfig, is_loopback_bind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +158,7 @@ pub struct SearchConfig {
     pub deepseek_api_key: Option<String>,
     pub allow_local_llm: bool,
     pub online_server_override: Option<bool>,
+    pub bind_is_non_loopback: bool,
 }
 
 impl std::fmt::Debug for SearchConfig {
@@ -173,6 +174,7 @@ impl std::fmt::Debug for SearchConfig {
             )
             .field("allow_local_llm", &self.allow_local_llm)
             .field("online_server_override", &self.online_server_override)
+            .field("bind_is_non_loopback", &self.bind_is_non_loopback)
             .finish()
     }
 }
@@ -187,6 +189,7 @@ impl Default for SearchConfig {
             deepseek_api_key: None,
             allow_local_llm: false,
             online_server_override: None,
+            bind_is_non_loopback: false,
         }
     }
 }
@@ -268,6 +271,9 @@ impl SearchConfig {
             .unwrap_or_else(|| String::from("https://api.duckduckgo.com"));
         let allow_local_llm = env.get_bool("CAPIBA_ALLOW_LOCAL_LLM", false);
         let online_server_override = parse_optional_bool(env, "CAPIBA_ONLINE_SERVER");
+        let bind_is_non_loopback = env
+            .get("CAPIBA_BIND")
+            .is_some_and(|bind| !is_loopback_bind(&bind));
 
         let explicit_provider = env
             .get("CAPIBA_LLM_PROVIDER")
@@ -323,6 +329,7 @@ impl SearchConfig {
             deepseek_api_key,
             allow_local_llm,
             online_server_override,
+            bind_is_non_loopback,
         }
     }
 
