@@ -1,7 +1,7 @@
 # ADR: Arquitetura do Lakehouse Estocológico e Armazenamento Poliglota do Capiba
 
 > **Status**: Aceito (Documento Canônico de Arquitetura — Dezembro/2026)  
-> **Decisões Normativas Incorporadas**: `1-A` (Iceberg + Parquet + DataFusion), `2` (Traits OLTP SQLite/PostgreSQL + `IdentityVaultStore` isolado), `3` (GeoParquet/PMTiles + CSR Rust + Lance híbrido com LLM), e **Decisão 2-A** (`responses_total == 0` limita o teto reputacional a `Boundary`).
+> **Decisões Normativas Incorporadas**: `1-A` (Iceberg JSONL + Arrow/Parquet zero-float), `2` (Portas OLTP SQLite/PostgreSQL + `IdentityVaultStore` isolado + `CivicSqlDb`), `3` (PMTiles v3 + Grafo CSR Rust + Vetorial Híbrido `ParquetVectorStore` acoplado ao harness LLM), e **Decisão 2-A** (`responses_total == 0` limita o teto reputacional a `Boundary`). *(Evolução futura opcional: motor SQL DataFusion e formato `.lance` nativo.)*
 
 ---
 
@@ -33,8 +33,8 @@ flowchart TB
     subgraph LAKE["Lakehouse Público Estocológico (crates/capiba-lakehouse · Zero-PII · INT64 · Codd)"]
         BRONZE["1. Bronze CAS Imutável (LocalFS / Garage S3 + Espelho CAR/IPFS)<br/>Dumps brutos IBGE · SICONFI · PNCP · QSA · TSE · INEP · CNES · SUAS<br/>Endereçados por payload_sha256"]
         SILVER["2. Prata (Apache Iceberg v2/v3 + Parquet Zstd + GeoParquet)<br/>Tabelas Bitemporais (valid_time × system_time)<br/>Pares (value_i64, codd_tag_u8) · Nós/Arestas QSA×PNCP×TSE"]
-        GOLD["3. Ouro (Apache DataFusion + UDFs Pure-TCB capiba-stoch)<br/>widen_before_seal · LPA2v · Bitemporal · ReserveDynamics · core::diagnose<br/>Gera TerritoryStochSnapshot + Grafo CSR + PMTiles"]
-        LANCE["4. Vetorial + FTS Híbrido (Lance .lance)<br/>5 Coleções Zero-PII + EmbeddingSpec versionado<br/>Sob quarentena estocológica (Ordinal + FdeState::Neither/Both)"]
+        GOLD["3. Ouro (Lakehouse Sync + UDFs Pure-TCB capiba-stoch)<br/>widen_before_seal · LPA2v · Bitemporal · ReserveDynamics · core::diagnose<br/>Gera TerritoryStochSnapshot + Grafo CSR + PMTiles v3"]
+        LANCE["4. Vetorial + FTS Híbrido (LocalHybridVectorStore + ParquetVectorStore)<br/>5 Coleções Zero-PII + EmbeddingSpec versionado<br/>Sob quarentena estocológica (Ordinal + FdeState::Neither/Both)"]
         BRONZE --> SILVER --> GOLD
         SILVER --> LANCE
     end
@@ -59,14 +59,14 @@ flowchart TB
 ```
 
 ### Perfis de Implantação
-- **Perfil A — Nó Comunitário / Observatório / Sindicato**: Bronze em disco local/S3 + Iceberg/Parquet/Lance lidos por **DataFusion embutido** no binário Rust (zero JVM, zero daemon externo) + `SqliteCivicStore` (WAL + Litestream) + `redb` + `PMTiles`.
-- **Perfil B — Nó Nacional Federado**: Bronze em **Garage** (object storage S3 em Rust) + Iceberg/Parquet/GeoParquet/Lance + DataFusion + `PostgresCivicStore` (MVCC multi-writer) ou SQLite WAL com réplicas + `redb` federado com FROST `t-of-n`.
+- **Perfil A — Nó Comunitário / Observatório / Sindicato**: Bronze em disco local/S3 + Iceberg/Parquet/Vetorial Híbrido embutidos no binário Rust (zero JVM, zero daemon externo) + `SqliteCivicStore` (WAL + Litestream) + `redb` + `PMTiles`.
+- **Perfil B — Nó Nacional Federado**: Bronze em **Garage** (object storage S3 em Rust) + Iceberg/Parquet/PMTiles + `PostgresCivicStore` (MVCC multi-writer + `CivicSqlDb` no ETL/sync) ou SQLite WAL com réplicas + `redb` federado com FROST `t-of-n`.
 
 ---
 
 ## 3. Contrato das Camadas Especializadas
 
-### 3.1 Prata & Ouro (Apache Iceberg + Parquet + DataFusion)
+### 3.1 Prata & Ouro (Catálogo Iceberg JSONL + Apache Arrow / Parquet)
 - **Formato**: Parquet v2 com compressão Zstd, *hidden partitioning* `(uf, valid_year)` e evolução de schema ACID no catálogo Iceberg.
 - **Tabelas Canônicas**:
   - `silver_official_indicators`: `(value_i64, codd_tag_u8)` para IDEB, SIM, Censo 2022, Saneamento, Alfabetização + `source_payload_sha256`.
@@ -86,10 +86,10 @@ flowchart TB
 - Resolve travessias de 1–4 saltos em `< 1 ms` em RAM (ou `mmap` read-only) para anéis de sócios compartilhados, rotas Emenda → Contratada → Sócio e coincidências nominais com mandatos TSE (sempre com flag `homonymy_verification_required = true`).
 - As tabelas Parquet de nós/arestas permanecem abertas para consumo externo em DuckDB ou Kùzu.
 
-### 3.4 Vetorial Híbrido + LLM Conectada (`Lance` + `EmbeddingPort`)
+### 3.4 Vetorial Híbrido + LLM Conectada (`LocalHybridVectorStore` / `ParquetVectorStore` + `EmbeddingPort`)
 Para acoplar LLMs ([llm.rs](../crates/capiba-api/src/llm.rs)) e busca semântica ao harness estocológico ([harness.rs](../crates/capiba-api/src/harness.rs)) sem comprometer a TCB:
 
-1. **Engine Canônica**: **Lance (`.lance`)** *file-first* sobre Apache Arrow (mesmo armazenamento de arquivos do Iceberg, busca híbrida ANN + BM25 FTS + filtro escalar por `territory_id`/`valid_year`, portátil em *Fork Pacífico*).
+1. **Engine Atual**: `LocalHybridVectorStore` + `ParquetVectorStore` sobre Apache Arrow/Parquet (busca híbrida vetorial + lexical com filtro por `territory_id`/`valid_year`, portátil em *Fork Pacífico*; evolução futura opcional para formato `.lance` nativo).
 2. **4 Travas Estocológicas**:
    - **Zero PII**: ingestão vetorial aceita somente `SanitizedVectorChunk` (derivado de `SanitizedSummary` ou textos públicos oficiais).
    - **Anti-Colapso de Codd (Zero Top-K Forçado)**: abaixo do limiar calibrado de relevância, retorna `HybridRetrievalOutcome::NoGroundedEvidence { codd_status: ApplicableUnknown }`, alimentando `FdeState::Neither` e `archive_gaps`.
@@ -303,11 +303,11 @@ pub trait HybridVectorLakehousePort: Send + Sync {
 
 ---
 
-## 5. Roteiro de Execução em 4 Fases
+## 5. Status de Implementação & Evoluções Futuras
 
-| Fase | Escopo | Critério de Pronto |
+| Fase | Escopo | Status Atual no Repositório |
 | :--- | :--- | :--- |
-| **Fase 1 — Integridade Estocológica & Codd (P0)** | Corrigir `P0-1` (`Chao2` $10^6\times$ + `None`), `P0-2` (sinal de Meng), `P0-3` (`Level1Cue` via `core::step` + fim do sombreamento epistêmico), `P0-4`/`P0-7` (Codd em LOA e Eixo B + carga estrutural inteira), `P0-8` (`civic_stoch` precedência/Stage 2 + `widen_before_seal`), `P0-9` (domínios vitais + `TTR` + `ScaleKind::Ordinal`), **Decisão 2-A**, e criar `territory_stoch_snapshots`. | `cargo test --workspace` e `cargo clippy` limpos; validação sobre amostra real de `data/capiba_brasil.db`. |
-| **Fase 2 — Traits OLTP & Escala SQL** | Introduzir `CivicOltpStore` + `IdentityVaultStore` + `SqliteCivicStore` + `StoreConformanceSuite`; eliminar N+1/truncamento alfabético no ranking e verificação `O(N)` síncrona em `/api/health`; preparar `PostgresCivicStore`. | `AppState` desacoplado de `rusqlite::Connection`; p95 `< 50 ms` nos 5.571 municípios. |
-| **Fase 3 — `capiba-lakehouse` & Camadas Especializadas** | Implementar `BronzeCasPort`, `IcebergLakehousePort` (`iceberg-rust` + DataFusion + UDFs `capiba-stoch`), `GeoLakehousePort` (GeoParquet + PMTiles), `CivicGraphPort` (CSR Rust) e `HybridVectorLakehousePort` (Lance + `EmbeddingPort` acoplado ao `harness.rs`). | Pipeline `ETL → Bronze → Prata Iceberg → Ouro → OLTP Snapshots` + `ForkManifest` + grounding vetorial no `harness.rs`. |
-| **Fase 4 — WASM Zero-Trust, Mobile-First & Federação** | Provas Merkle/chain em `/api/ledger/proof/{id}` + `wasmAccept`/`wasmDiagnose` em `web/js/wasm-verifier.js`; Tira Nível 1 (`<= 10 bits/s`), Bottom Tab Bar mobile (`<= 760px`), alvos `>= 44×44px`, `@container` queries, `offline-queue.js` Kingman e UI de `RehabLattice`/Federação/`ForkManifest`. | Auditoria visual/a11y em `360×800`, `768×1024`, `1280×800` e paridade bit-a-bit servidor × WASM. |
+| **Fase 1 — Integridade Estocológica & Codd (P0)** | `Chao2`, sinal de Meng, `Level1Cue` (`<= 10 bits/s`), semântica Codd em LOA e Eixo B, `civic_stoch`, `ScaleKind::Ordinal`, **Decisão 2-A** e tabela `territory_stoch_snapshots`. | **Implementada** (`capiba-stoch`, `capiba-core`, `sql/schema.sql`, `reputation_repo.rs`). |
+| **Fase 2 — Traits OLTP & Escala SQL** | `CivicOltpStore` + `IdentityVaultStore` + `CivicSqlDb` + `SqliteCivicStore` + `PostgresCivicStore` + `StoreConformanceSuite` + paridade completa no ETL (`--postgres-url`), S2 `sync.rs`, `scheduler.rs` e `CsrCivicGraph` (zero `run_db` nas rotas). | **Implementada** (`capiba-store/src/{ports,sql_db,sqlite_adapter,postgres_adapter,conformance}.rs`, `capiba-etl`, `capiba-api`). |
+| **Fase 3 — `capiba-lakehouse` & Pipeline Real** | `BronzeCasPort` (`LocalFs` + `s3-object-store`), tabelas Prata/Ouro Arrow + Parquet zero-float (`iceberg_parquet.rs`), `PMTiles v3` (`HTTP 206`), grafo `CSR` em RAM e índice vetorial híbrido (`ParquetVectorStore`) acoplado ao `harness.rs` e ao ETL (`capiba-etl --sync-lakehouse` + `scheduler.rs`). | **Implementada** (`capiba-lakehouse`, `capiba-etl/src/lakehouse_sync.rs`, `routes/lakehouse.rs`). *Evolução futura opcional*: motor SQL DataFusion/Iceberg distribuído e formato nativo `.lance`. |
+| **Fase 4 — WASM Zero-Trust, Mobile-First, Anti-Goodhart & Federação** | `capiba-wasm` (`web/wasm/capiba_wasm.wasm`, ABI v1), `/api/ledger/proof/{id}`, Tira Nível 1 (`<= 10 bits/s`), PWA mobile-first (`css/01..05`), `offline-queue.js` DTN, Diagnóstico Não-Comparativo Anti-Goodhart (`DEC-003`), Cofre Temporal Anti-Retaliação e Federação ativa `FROST`/`HyParView`/mTLS (`federation_client.rs`). | **Implementada** (`capiba-wasm`, `capiba-federation`, `capiba-api`, `web/`). |

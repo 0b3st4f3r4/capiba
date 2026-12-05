@@ -1,0 +1,194 @@
+# Referência de API REST, CLI do ETL e Suíte de Testes
+
+Documento de consulta técnica direta, extraído diretamente de [`crates/capiba-api/src/lib.rs`](../crates/capiba-api/src/lib.rs), [`crates/capiba-etl/src/main.rs`](../crates/capiba-etl/src/main.rs) e [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+
+---
+
+## 1. Endpoints REST do `capiba-api`
+
+Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configurável via `CAPIBA_BIND`). Quando `CAPIBA_NODE_ROLE=read_replica`, rotas de escrita são recusadas pelo `read_replica_guard_middleware`.
+
+### 1.1 Saúde, Criptografia PQC, Busca Web & Assistente IA
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `GET /api/health` | Status do servidor, backend OLTP (`sqlite_wal` / `postgres`), papel do nó (`CAPIBA_NODE_ROLE`) e resumo de integridade. |
+| `GET /api/crypto/public-key` | Chave pública híbrida pós-quântica (`ed25519+ml-dsa-65`) e `key_fingerprint_sha256` para auditoria externa. |
+| `GET /api/domains` | Lista dos 10 macrocampos orçamentários LOA (`policy_domains`, Portaria MOG nº 42/1999). |
+| `GET /api/search/web?q=...` | Proxy seguro para busca web (DuckDuckGo Instant Answer), preservando `connect-src 'self'` na CSP. |
+| `GET /api/assistant/config` | Estado de configuração do Assistente IA (provedores suportados e modo ativo, sem expor chaves). |
+| `POST /api/assistant/ask` | Consulta ao Assistente IA multi-provedor sob o **Harness Estocológico (`stochology-v1`)** com citações verificadas e `receipt_sha256`. |
+
+### 1.2 Autenticação Cidadã Soberana, 2FA, Gov.br, Passes Cegos & Localização em Memória
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `POST /api/auth/register` | Cadastro cidadão com CPF único (`HMAC-SHA256`), Argon2id e suporte a `fixed_residence`, `unhoused_vulnerability` e `unhoused_nomadic_choice`. |
+| `POST /api/auth/login` | Autenticação soberana por CPF/senha (dispara desafio 2FA OTP quando aplicável). |
+| `POST /api/auth/2fa/verify` / `resend` | Validação ou reenvio do código OTP de 6 dígitos por e-mail. |
+| `POST /api/auth/email/send-verification` | Envio de verificação de e-mail da conta autenticada. |
+| `GET` / `PATCH` / `PUT /api/auth/me` | Leitura e atualização cadastral respeitando janela deslizante (`CAPIBA_PROFILE_UPDATES_MAX` / `WINDOW_DAYS`). |
+| `POST /api/auth/logout` | Encerramento da sessão ativa. |
+| `POST /api/auth/eligibility-pass` | Emissão de passe de elegibilidade territorial sem exposição de CPF. |
+| `GET /api/auth/pass-broker/info` · `POST /api/auth/pass-broker/issue` | Informações e emissão de passe territorial cego/efêmero entre IdP e nós consumidores. |
+| `POST /api/auth/temporary-stays` · `DELETE /api/auth/temporary-stays/{stay_id}` | Criação (`1..=90` dias) e cancelamento de estadia temporária em outro município. |
+| `GET /api/auth/govbr/{status,config,start,callback,pending}` · `POST /api/auth/govbr/complete-registration` | Integração opcional Login Único Gov.br (OAuth2/OIDC com `PKCE S256`, `state` e `nonce`). |
+| `POST /api/location/resolve` | Valida em memória se coordenadas do dispositivo pertencem a um território (`RawDeviceCoords`, zero gravação de GPS). |
+| `POST /api/location/auto-city` | Detecta automaticamente o município do usuário pelas coordenadas **100% em memória** (nunca persiste lat/lon). |
+
+### 1.3 Catálogo Nacional, Territórios, Enciclopédia Viva & Rede Pública
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `GET /api/states` | Lista as 27 Unidades Federativas do Brasil. |
+| `GET /api/states/overview` | Panorama agregado das 27 UFs (municípios ativos, população, sinais, contratos, omissões verificadas). |
+| `GET /api/municipalities` | Lista municípios ativos ordenados por população (IBGE Censo 2022). |
+| `GET /api/municipalities/search` | Busca nos 5.571 municípios brasileiros por nome e/ou UF (`?q=...&uf=...&limit=...`). |
+| `POST /api/municipalities/activate` | Ativa e enriquece sob demanda qualquer município do catálogo nacional via APIs oficiais. |
+| `GET /api/municipalities/compare` | Comparador lado a lado entre 2 e 4 municípios ativos (`?ids=...`). |
+| `GET /api/territories` | Lista territórios/subdivisões (municípios, RPAs, distritos, bairros, setores). |
+| `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE e sinais). |
+| `GET /api/territories/{territory_id}/provenance` | Proveniência oficial dos 6 Eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`) + `payload_sha256`. |
+| `GET /api/territories/{territory_id}/geojson` | Malha GeoJSON oficial do território (RPAs, bairros Censo 2022, distritos, setores urbano/rural). |
+| `GET /api/territories/{territory_id}/hero-image` · `/meta` | Imagem do panorama hero (banco curado local ou silhueta por bioma) e metadados/créditos. |
+| `GET /api/territories/{territory_id}/wiki` | **Enciclopédia Viva do Território** nas 3 Superfícies (`S_vital`, `S_epi`, `S_gov`) + ciclo solar/fuso (`?date=YYYY-MM-DD`). |
+| `GET /api/facilities` | Equipamentos públicos reais (CNES, INEP, SUAS, SIPIA, MinC, IPEA). |
+| `GET /api/authorities` | Órgãos públicos e autoridades cadastradas no território. |
+| `POST /api/authorities/{authority_id}/official-channels` | Curadoria auditada de canal oficial por OSC verificada (somente `.gov.br`, `.leg.br`, `.mp.br`, `.jus.br`, `.def.br`, `.tc.br`). |
+| `GET /api/community-orgs` | Organizações da sociedade civil (OSCs) verificadas ou pré-cadastradas. |
+| `GET /api/community-orgs/{org_id}/rehab` | Estado CRDT (`RehabLattice`) de reabilitação/elegibilidade da OSC. |
+
+### 1.4 Sinais Algedônicos, Matriz 3D/RACI & Anti-Maquiagem
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `POST /api/signals/preview-routing` | Simula o roteamento determinístico da Matriz 3D (4 estágios RACI + Top-3 parlamentares + foro judicial) antes de enviar. |
+| `GET /api/signals/similar` | Busca sinais coletivos similares no mesmo território para evitar duplicação e incentivar `me-too`. |
+| `GET /api/signals` · `POST /api/signals` | Listagem pública de sinais e criação de novo sinal (passa obrigatoriamente por `sanitize_signal_text` ECA/LGPD). |
+| `GET /api/signals/{signal_id}` | Detalhe completo do sinal, linha do tempo, alvos RACI e eventos oficiais. |
+| `POST /api/signals/{signal_id}/corroborate` | Corroboração por organização comunitária verificada. |
+| `POST /api/signals/{signal_id}/me-too` | Adesão cidadã `"Eu também passo por isso!"` (soma corroboração sem expor CPF). |
+| `POST /api/signals/{signal_id}/authorities` | Inclusão auditada de co-responsável por OSC verificada (`community_org_addition`). |
+| `POST /api/signals/{signal_id}/dossier` | Emissão de dossiê verificável do sinal. |
+| `GET /api/signals/{signal_id}/dispatch-pack` | Gera pacote de ofício pronto para protocolo (Fala.BR/SEI/MP) assinado com `ed25519+ml-dsa-65` + canais oficiais. |
+| `POST /api/signals/{signal_id}/respond` | Registra resposta oficial (move para `response_under_review` — nunca encerra unilateralmente). |
+| `POST /api/signals/{signal_id}/contest` | Contestação comunitária com evidência (dispara escalonamento automático estágio +1). |
+| `POST /api/signals/{signal_id}/escalate` | Escalonamento explícito por SLA vencido. |
+| `POST /api/signals/{signal_id}/confirm-resolution` | Confirmação comunitária em campo encerrando como `resolved_confirmed`. |
+
+### 1.5 Diagnóstico & Reputação 4D, Capital Público & Sistema 3\*
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `GET /api/reputation/rankings` | Diagnóstico 4D Anti-Goodhart (Piso de Leontief, Selo de Carga Estrutural, Codd, Decisão 2-A) filtrável por perfil e território. |
+| `GET /api/reputation/{entity_type}/{entity_id}` | Perfil completo dos 2 Índices Transparentes para `authority`, `facility`, `territory`, `mandate` ou `contractor`. |
+| `GET /api/capital/contracts` | Contratos públicos reais (PNCP) com alertas de divergência financeira × campo. |
+| `GET /api/capital/loa` | Execução orçamentária real (SICONFI DCA-Anexo I-E) em centavos inteiros (`i64`). |
+| `GET /api/capital/amendments` | Emendas parlamentares reais (TransfereGov/MGI) vinculadas ao território. |
+| `GET /api/capital/qsa-alerts` | Alertas societários (sócios compartilhados e coincidência nominal com mandatos TSE marcada para checagem de homonímia). |
+| `GET /api/capital/equivocations` | Certificados de equivocação / contradição detectados em auditorias. |
+| `GET /api/audit/silent-high-value` | Fila proativa **Sistema 3\*** de contratos `>= R$ 500.000,00` sem relatos nem vistorias em campo. |
+| `POST /api/audit/field-audits` | Registra vistoria comunitária `S3*` (`regular_verified`, `irregularity_found`, `access_denied`) no `audit_ledger`. |
+
+### 1.6 Audit Ledger, Lakehouse, Federação, Cofre Temporal & Notificações
+| Método & Rota | Descrição |
+| :--- | :--- |
+| `GET /api/ledger/verify` | Verifica a integridade da hash-chain SHA-256 do `audit_ledger` (incremental a partir de checkpoint). |
+| `GET /api/ledger/proof/{checkpoint_id}` | Prova Merkle e intervalo do checkpoint para verificação independente no cliente WASM. |
+| `POST /api/ledger/checkpoints` | Gera novo checkpoint Merkle assinado em `ed25519+ml-dsa-65`. |
+| `GET /api/ledger/anchors` | Lista âncoras Merkle PQC publicadas em `data/merkle_anchors.jsonl`. |
+| `GET /api/lakehouse/manifest` | **Manifesto de Fork Pacífico** do Lakehouse (`Bronze CAS`, tabelas `Iceberg/Parquet`, coleções vetoriais, SHA-256). |
+| `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas`). |
+| `GET /api/tiles/br.pmtiles` | Arquivo vetorial `PMTiles v3` servido com suporte a `HTTP 206 Range Requests`. |
+| `GET /api/federation/status` · `metrics` · `cue` · `audit-drilldown` | Estado da federação (`HyParView`, `Level1Cue <= 10 bits/s`, métricas lock-free e drill-down Nível 2). |
+| `POST /api/federation/peers/announce` | Anúncio/ingresso de par na topologia `HyParView`. |
+| `POST /api/federation/frost/{ceremony,dkg/init,round1,round2,super-checkpoint}` | Orquestração local e distribuída de DKG e cerimônias de limiar `FROST t-of-n` + `ML-DSA-65`. |
+| `POST /api/federation/fork-manifest` | Registro auditável de linhagem de *fork* pacífico (`ForkLocalLineage`). |
+| `POST /api/federation/emergency-lease` · `care-ledger` · `solar/reading` · `s3star/reconcile` | Contratos operacionais de emergência, cuidado alostático, telemetria solar e reconciliação CRDT `S3*`. |
+| `GET /api/federation/events` · `POST /api/federation/events/push` | Replicação S2 (outbox/cursor) entre nós federados (protegido por mTLS quando habilitado). |
+| `POST /api/vault/seal` · `GET /api/vault/verify/{seal_id}` | **Cofre Temporal Anti-Retaliação**: selagem de hash SHA-256 sem login/PII e verificação PQC + `CustodyLedger`. |
+| `GET /api/notifications/algedonic` | Notificações algedônicas permanentes geradas automaticamente pelas atualizações reais dos dados. |
+
+---
+
+## 2. Referência da CLI `capiba-etl`
+
+Execute via `cargo run -p capiba-etl -- <opções>` (ou diretamente com o binário `capiba-etl` em container). Se `--db-path` não for informado e `data/capiba_brasil.db` existir, ele é selecionado automaticamente.
+
+### 2.1 Orquestração Nacional & Ativação de Municípios
+| Comando / Flag | O que faz |
+| :--- | :--- |
+| `--brasil` *(ou padrão sem flags de conector)* | Executa o pipeline nacional oficial: catálogo dos **5.571 municípios**, ativação dos municípios `>= 100.000` hab., malhas IBGE, Censo 2022, SICONFI, CNES, PNCP, TransfereGov, Senado e bairros. |
+| `--offline` | Gera a base piloto determinística offline (`offline_fixture/`, **exclusiva para testes sem internet**). |
+| `--sync-catalog` | Sincroniza apenas o catálogo nacional IBGE dos 5.571 municípios. |
+| `--activate-above-pop [N]` | Ativa municípios com população acima de `N` (padrão `100000`). |
+| `--city <Nome> --uf <UF>` ou `--ibge <Código>` | Ativa e enriquece um município específico sob demanda (ex.: `--city Caruaru --uf PE` ou `--ibge 3543402`). |
+| `--db-path <caminho>` / `--static-dir <dir>` | Sobrescreve os caminhos do banco SQLite e dos arquivos GeoJSON estáticos. |
+
+### 2.2 Sincronização Modular por Eixo / Fonte Oficial
+| Flag | Fonte / Escopo | Filtros opcionais |
+| :--- | :--- | :--- |
+| `--sync-pncp` | Contratos reais PNCP (janelas `<= 365d`) + QSA automático | `--uf <UF>` |
+| `--sync-qsa` | Quadro societário (Receita Federal) para até 50 CNPJs contratados | — |
+| `--sync-tse` | Eleições TSE (ciclos `2022`, `2024`, `2026`) + Câmara Leg. 57 | `--uf <UF>`, `--years 2022,2024,2026` |
+| `--sync-senado` | 81 Senadores reais + canais oficiais `.senado.leg.br` | — |
+| `--sync-suas` | CRAS, CREAS e Centro Pop (SAGI/MDS CadSUAS) | `--uf <UF>` |
+| `--sync-inep` | Escolas e creches públicas (INEP Censo Escolar) | `--uf <UF>` |
+| `--sync-oscs` | Organizações da Sociedade Civil (Mapa das OSCs / IPEA) | `--uf <UF>` |
+| `--sync-sipia` | Conselhos Tutelares (SIPIA / MDHC) | `--uf <UF>` |
+| `--sync-mapas-culturais` | Espaços culturais e esportivos (Rede Mapas Culturais / MinC) | `--uf <UF>`, `--limit <N>` |
+| `--sync-outcomes` | IDEB 2023 + Mortalidade Infantil SIM 2022 + PIB/Renda IBGE (cidades ativas) | — |
+| `--sync-outcomes-all` | IDEB 2023 + SIM + PIB/Renda IBGE para todos os 5.570 municípios | — |
+| `--sync-bairros` | Bairros oficiais do IBGE Censo 2022 (tabela territorial) | — |
+| `--sync-bairros-geojson` | Malhas GeoJSON oficiais de bairros do IBGE | — |
+| `--sync-setores-rurais` | Distritos e setores censitários urbanos/rurais em lote | `--uf <UF>`, `--limit <N>` |
+
+### 2.3 Importadores Manuais, Lakehouse & Corpus Bundle
+| Flag / Subcomando | Uso |
+| :--- | :--- |
+| `--import-tse-cand <arquivo.csv>` | Importa candidatos eleitos reais a partir de CSV oficial do TSE. |
+| `--import-inep <arquivo.csv>` | Importa escolas e creches públicas a partir de CSV oficial do INEP. |
+| `--import-mapas-culturais <arquivo.json>` | Importa espaços culturais a partir de export JSON do Mapas Culturais (`--uf <UF>` opcional). |
+| `sync-tse-dump --db <path> --cand-zip <zip> [--votes-zip <zip>] --year <2022\|2024\|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>] [--uf <UF>]` | Ingestão offline verificada por SHA-256 a partir de arquivos ZIP oficiais do TSE. |
+| `--sync-lakehouse [--lakehouse-dir <dir>]` | Materializa Bronze CAS, tabelas Prata/Ouro Arrow/Parquet, `PMTiles v3`, grafo CSR e índice vetorial híbrido a partir do banco e malhas locais. |
+| `--export-corpus-bundle <dir> [--signing-seed <seed>]` | Exporta pacote portátil e assinado (`corpus-bundle`) de dados públicos e GeoJSON para réplicas ou *forks*. |
+| `--apply-corpus-bundle <dir>` | Aplica um pacote `corpus-bundle` verificado em um banco/diretório estático local. |
+
+### 2.4 Subcomandos de Manutenção & Ativos
+| Subcomando | Uso |
+| :--- | :--- |
+| `purge-synthetic --db <path>` | Audita e remove registros legados com marcadores sintéticos em bancos antigos. |
+| `migrate-identity --db <public_db> --identity-db <identity_db>` | Separa tabelas de identidade cidadã para o cofre LGPD isolado (`capiba_identity.db`). |
+| `re-enrich-offline --db <path> --static-dir <dir> [--limit <N>] [--online] [--dry-run]` | Reenriquece e normaliza metadados territoriais em lote. |
+| `sync-hero-bank [--output <dir>]` | Sincroniza o banco curado de imagens hero das capitais em `web/assets/hero`. |
+
+---
+
+## 3. Suíte de Testes e Verificações Contínuas
+
+O workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) executa as verificações abaixo a cada `push` em `main` e `pull_request`:
+
+```bash
+# 1. Compilação estrita #![no_std] para WebAssembly
+cargo check -p capiba-core --target wasm32-unknown-unknown
+cargo check -p capiba-wasm --target wasm32-unknown-unknown
+
+# 2. Linter estrito sem warnings em todo o workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Todos os testes unitários, compile_fail, conformidade e integração (inclui 17 suítes em crates/capiba-api/tests/)
+cargo test --workspace
+
+# 4. Sintaxe dos módulos ES nativos do PWA
+for f in web/app.js web/sw.js web/offline-queue.js web/js/*.js; do node --check "$f"; done
+
+# 5. Validação de scripts shell de deploy/k3s/VPS-BR
+bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh deploy/vps-br/gen-mtls-certs.sh
+
+# 6. Lint e renderização do Umbrella Helm Chart (produção e values-k3s.yaml)
+helm dependency build deploy/helm/capiba
+helm lint deploy/helm/capiba
+helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
+```
+
+As 17 suítes de integração em `crates/capiba-api/tests/` cobrem:
+- `auth_and_capture_guards.rs`, `auth_email_2fa_and_govbr.rs`, `unlinkable_ephemeral_pseudonym.rs` (conta cidadã, 2FA, Gov.br PKCE, passes cegos e guardas anti-captura);
+- `codd_and_leontief_reputation.rs`, `community_quorum_delta_status_zero.rs`, `state_machine_atomicity.rs` (Piso de Leontief, Codd, Decisão 2-A, anti-maquiagem e atomicidade);
+- `territory_multilayer.rs`, `city_wiki_surfaces.rs`, `hero_image_bank.rs`, `e2e_brasil.rs` (malhas multicamada, Enciclopédia Viva 3 Superfícies, Hero Bank e E2E nacional);
+- `lakehouse_and_vector_harness.rs`, `oltp_ports_and_ledger_proof.rs`, `phase4_wasm_and_pwa_contract.rs` (Lakehouse, portas OLTP, provas Merkle e contrato PWA/WASM);
+- `federation_active_client_e2e.rs`, `federation_frost_and_fork.rs`, `cybernetics_multi_instance.rs`, `temporal_vault_and_legal_packs.rs` (FROST distribuído, HyParView, Fork Pacífico, multi-instância e Cofre Temporal).

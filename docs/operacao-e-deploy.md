@@ -39,12 +39,23 @@ Em produção, **substitua obrigatoriamente** `global.secrets.salt` e `global.se
 | `global.env.trustProxy` | `CAPIBA_TRUST_PROXY` | `"true"` | Lê `X-Forwarded-For` enviado pelo Ingress (Traefik/NGINX) no rate-limiting. |
 | `global.env.rateLimitWritePerMin` | `CAPIBA_RATE_LIMIT_WRITE_PER_MIN` | `"60"` | Limite de escrita por IP em 60s (`0` desabilita). |
 | `global.env.rateLimitReadPerMin` | `CAPIBA_RATE_LIMIT_READ_PER_MIN` | `"600"` | Limite de leitura por IP em 60s (`0` desabilita). |
-| `global.env.etlCronHours` | `CAPIBA_ETL_CRON_HOURS` | `"0"` | Job interno opcional de reavaliação QSA (`0` = usar CronJobs do `capiba-etl`). |
+| `global.env.etlCronHours` | `CAPIBA_ETL_CRON_HOURS` | `"0"` | Job interno opcional de reavaliação QSA + sincronização Lakehouse (`0` = usar CronJobs do `capiba-etl`). |
 | `global.env.merkleAnchorHours` | `CAPIBA_MERKLE_ANCHOR_HOURS` | `"24"` | Frequência em horas de gravação de checkpoint Merkle PQC em JSONL. |
 | `global.env.govbrAuthorizeUrl` | `CAPIBA_GOVBR_AUTHORIZE_URL` | `https://sso.acesso.gov.br/authorize` | Endpoint OIDC do Gov.br (`sso.staging.acesso.gov.br` em homologação). |
 
+### 2.2 Variáveis Adicionais do Servidor, Lakehouse, Federação & IA (`.env.example`)
+
+Além das chaves acima, o `capiba-api` suporta configuração declarativa (via `.env` ou ambiente do container) para segregação LGPD, Lakehouse, federação ativa e Assistente IA sob Harness Estocológico:
+
+| Categoria | Variáveis Principais | Finalidade |
+| :--- | :--- | :--- |
+| **Cofre LGPD & Segurança** | `CAPIBA_IDENTITY_DB_PATH`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_ALLOW_INSECURE_DEV_SECRETS`, `CAPIBA_TRUSTED_IDP_PUBKEYS`, `CAPIBA_OPERATOR_PUBKEYS` | Isola `capiba_identity.db` (somente em `primary`/`idp`), exige segredos fortes fora de loopback e define chaves confiáveis da federação. |
+| **Lakehouse & Corpus** | `CAPIBA_LAKEHOUSE_DIR`, `CAPIBA_CORPUS_BUNDLE_DIR`, `CAPIBA_STATIC_GEOJSON_URL`, `CAPIBA_BACKUP_DIR` | Diretório Bronze/Iceberg/PMTiles/CSR/Vetorial, pacote portátil de corpus e snapshots de custódia no shutdown. |
+| **Federação & Solar** | `CAPIBA_ENV`, `CAPIBA_NODE_ROLE`, `CAPIBA_NODE_ID`, `CAPIBA_CUSTODY_PATH`, `CAPIBA_FEDERATION_PEERS`, `CAPIBA_S2_SYNC_INTERVAL_SECS`, `CAPIBA_SOLAR_POLL_INTERVAL_SECS` | Papel cibernético, caminho `redb` (`capiba_custody.redb`), pares FROST, replicação S2 e watchdog solar. |
+| **IA & Embeddings (Opcional)** | `CAPIBA_LLM_PROVIDER`, `CAPIBA_LLM_API_KEY` / `DEEPSEEK_API_KEY`, `CAPIBA_LLM_MODEL`, `CAPIBA_LLM_BASE_URL`, `CAPIBA_ALLOW_LOCAL_LLM`, `CAPIBA_EMBEDDING_*` | Proxy seguro do Assistente IA (`POST /api/assistant/ask`) e embedder opcional para busca híbrida vetorial no Lakehouse. |
+
 Cabeçalhos aplicados por `crates/capiba-api/src/security.rs` em **todas as respostas**:
-- `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`
+- `Content-Security-Policy`: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`
 - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(), microphone=(), payment=(), geolocation=(self)`.
 
 ---
@@ -180,7 +191,7 @@ Um observatório externo deve fixar `public_key.key_fingerprint_sha256` na prime
 
 Todo `push` em `main` e `pull_request` executa automaticamente:
 1. `cargo check -p capiba-core --target wasm32-unknown-unknown` (`#![no_std]`, zero floats);
-2. `cargo clippy --workspace --all-targets -- -D warnings`;
+2. `cargo clippy --workspace --all-targets -- -D warnings` (cobrindo todos os 8 crates);
 3. `cargo test --workspace`;
 4. `node --check` em `web/app.js`, `web/sw.js`, `web/offline-queue.js` e `web/js/*.js`;
 5. `bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh deploy/vps-br/gen-mtls-certs.sh`;

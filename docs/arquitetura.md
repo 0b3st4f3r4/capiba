@@ -1,8 +1,8 @@
 # Arquitetura do Capiba
 
-Documento técnico canônico da arquitetura do **Capiba** — plataforma cívica nacional de inteligência territorial, observabilidade 4D anti-sombra e algedonia antifraude, 100% implementada em **Rust** (edition 2024, `#![forbid(unsafe_code)]` em todo o workspace) e desenhada para operar sobre **todos os 5.571 municípios e 27 Unidades Federativas do Brasil** sob a política de **Zero Dado Sintético em Produção**.
+Documento técnico canônico da arquitetura do **Capiba** — plataforma cívica nacional de inteligência territorial, observabilidade 4D anti-sombra e algedonia antifraude, 100% implementada em **Rust** (edition 2024, **8 crates** no workspace, `#![forbid(unsafe_code)]` em todo o código de aplicação e núcleo) e desenhada para operar sobre **todos os 5.571 municípios e 27 Unidades Federativas do Brasil** sob a política de **Zero Dado Sintético em Produção**.
 
-Para o contrato completo das fontes oficiais (6 Eixos A–F) consulte [docs/matriz-dados-nacionais.md](matriz-dados-nacionais.md). Para deploy enxuto em produção, hardening, backups Litestream e auditoria das âncoras Merkle PQC consulte [docs/operacao-e-deploy.md](operacao-e-deploy.md).
+Para a visão didática ponta-a-ponta com capturas de tela veja [docs/guia-ponta-a-ponta.md](guia-ponta-a-ponta.md). Para o contrato completo das fontes oficiais (6 Eixos A–F) consulte [docs/matriz-dados-nacionais.md](matriz-dados-nacionais.md). Para a arquitetura detalhada das 5 camadas do Lakehouse e portas OLTP veja [docs/arquitetura-lakehouse-estocologico.md](arquitetura-lakehouse-estocologico.md). Para deploy enxuto em produção, hardening, backups Litestream e auditoria das âncoras Merkle PQC consulte [docs/operacao-e-deploy.md](operacao-e-deploy.md).
 
 ---
 
@@ -11,87 +11,104 @@ Para o contrato completo das fontes oficiais (6 Eixos A–F) consulte [docs/matr
 ```mermaid
 flowchart LR
     subgraph ETL["1. capiba-etl (Ingestão Oficial Nacional)"]
-        PUB["Fontes Oficiais Primárias<br/>IBGE · SICONFI · PNCP · QSA/RFB<br/>TransfereGov · CNES · INEP · SUAS · SIPIA · OSCs · TSE"]
-        CON["common/ + connectors/ + national/<br/>Zero Dado Sintético + SHA-256"]
+        PUB["Fontes Oficiais Primárias<br/>IBGE · SICONFI · PNCP · QSA/RFB · TransfereGov<br/>CNES · INEP · SUAS · SIPIA · IPEA · MinC · TSE"]
+        CON["common/ + connectors/ + national/ + lakehouse_sync.rs<br/>Zero Dado Sintético + SHA-256"]
         PUB --> CON
     end
 
-    subgraph CORE["2. capiba-core (#![no_std] / WASM) + capiba-store (SQLite WAL)"]
-        TCB["TCB Puro (zero deps · zero float)<br/>RawCpf · RawDeviceCoords · SanitizedSummary<br/>Leontief 4D · 2 Índices · Divergência × Campo · SHA-256"]
-        STORE["SQLite WAL (28 tabelas · triggers imutáveis)<br/>Argon2id · Ed25519 + ML-DSA-65 (FIPS 204)"]
+    subgraph CORE["2. capiba-stoch + capiba-core (#![no_std]) + capiba-store"]
+        TCB["TCB Puro (zero deps · zero float)<br/>CoddValue · Bitemporal · LPA2v · RawCpf · RawDeviceCoords<br/>SanitizedSummary · Leontief 4D · Divergência × Campo"]
+        STORE["CivicOltpStore: SQLite WAL (37 tabelas · 10 triggers) ou Postgres 16+<br/>IdentityVaultStore isolado (8 tabelas · Argon2id · HMAC · 2FA/Gov.br)<br/>Ed25519 + ML-DSA-65 (FIPS 204)"]
         TCB --> STORE
     end
 
-    subgraph API["3. capiba-api (Axum 0.8)"]
-        SEC["security.rs<br/>CSP Estrita · HSTS · Rate-Limit"]
-        ROUTES["routes/* + scheduler.rs<br/>REST API · Âncoras Merkle · Graceful WAL"]
+    subgraph LAKE_FED["3. capiba-lakehouse & capiba-federation"]
+        LAKE["Bronze CAS · Iceberg/Parquet zero-float<br/>PMTiles HTTP 206 · Grafo CSR · Vetorial Híbrido"]
+        FED["FROST t-of-n · HyParView 2PC · redb L24<br/>Watchdog Solar · ForkLocalLineage"]
+    end
+
+    subgraph API["4. capiba-api (Axum 0.8)"]
+        SEC["security.rs + mtls.rs<br/>CSP + 'wasm-unsafe-eval' · HSTS · Rate-Limit"]
+        ROUTES["14 módulos de rotas + scheduler.rs + harness.rs<br/>Wiki 3 Superfícies · Cofre Temporal · IA Estocológica"]
         SEC --> ROUTES
     end
 
-    subgraph UX["4. PWA Zero-Build (web/)"]
-        PWA["Módulos ES Nativos (web/app.js + web/js/*.js)<br/>uf-themes.css (27 UFs) · sw.js (capiba-shell-v27)"]
+    subgraph UX["5. PWA Zero-Build + capiba-wasm (web/)"]
+        PWA["css/01..05 + uf-themes.css (27 UFs) + 24 módulos ES<br/>capiba_wasm.wasm (ABI v1) · offline-queue.js · sw.js (v62)"]
     end
 
     CON --> STORE
+    CON --> LAKE
+    LAKE --> STORE
     STORE --> ROUTES
+    LAKE --> ROUTES
+    FED <--> ROUTES
     ROUTES <--> PWA
 ```
 
 ### Princípios Arquiteturais Invioláveis
 
-- **Segurança por construção**: `#![forbid(unsafe_code)]` em todo o workspace; tipos opacos `RawCpf` e `RawDeviceCoords` sem `Debug`, `Display`, `Clone` ou `Serialize` (verificados por doctests `compile_fail`); `SanitizedSummary` com construtor privado impondo guardrail ECA/LGPD antes de qualquer persistência.
-- **Determinismo e aritmética inteira**: zero ponto flutuante (`#![deny(clippy::float_arithmetic)]`) no núcleo TCB (`capiba-core`), usando ponto fixo `SCALE = 1_000_000` (ppm) e valores monetários em centavos inteiros (`i64`).
-- **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico; integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream.
+- **Segurança por construção**: `#![forbid(unsafe_code)]` em todo o código de aplicação e núcleo (`capiba-wasm/src/abi.rs` concentra e isola a única fronteira FFI linear para WebAssembly, verificada em runtime por `boundary_tests`); tipos opacos `RawCpf` e `RawDeviceCoords` sem `Debug`, `Display`, `Clone` ou `Serialize` (verificados por doctests `compile_fail`); `SanitizedSummary` com construtor privado impondo guardrail ECA/LGPD antes de qualquer persistência.
+- **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (8 tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`37` tabelas) nem para o Lakehouse.
+- **Determinismo e aritmética inteira**: zero ponto flutuante (`#![deny(clippy::float_arithmetic)]`) no núcleo TCB (`capiba-stoch` + `capiba-core`) e nas camadas Prata/Ouro do Lakehouse, usando ponto fixo `SCALE = 1_000_000` (ppm), valores monetários em centavos inteiros (`i64`) e semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`).
+- **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico normativo; integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream (ou PostgreSQL 16+ opcional).
 - **Zero Dado Sintético em Produção**: cada dimensão só é pontuada com base em dados oficiais primários carimbados em `territory_data_provenance` (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`). A fixture `offline_fixture/` existe apenas para testes determinísticos locais sem rede e não é executada pela CLI nem pelo `--brasil`.
 
 ---
 
-## 2. Arquitetura dos 4 Crates do Workspace
+## 2. Arquitetura dos 8 Crates do Workspace
 
-### 2.1 `crates/capiba-core` — Núcleo TCB Puro (`#![no_std]` + `alloc`, WASM)
+### 2.1 `crates/capiba-stoch` e `crates/capiba-core` — Núcleo TCB Puro (`#![no_std]` + `alloc`, WASM)
 
-Compilável para `wasm32-unknown-unknown`, com **zero dependências externas**, `#![forbid(unsafe_code)]` e `#![deny(clippy::float_arithmetic)]`:
+Ambos são compiláveis para `wasm32-unknown-unknown`, com **zero dependências externas de terceiros**, `#![forbid(unsafe_code)]` e `#![deny(clippy::float_arithmetic)]`:
+
+- **`capiba-stoch`** (núcleo formal estocológico internalizado): `core/` (`step`, `accept`, `diagnose`, `Thresholds`, `ControlTape`, `sha256`), `math/` (`epistemic.rs` com `CoddValue`, `governance.rs` com `Bitemporal`, `vital.rs`, `paraconsistent.rs` com `FdeState` e `ScaleKind::Ordinal`, `LPA2v`), `crdt/` (`RehabLattice`, `StoreCarryQueue`, `LeontiefEpochState`) e `disclosure.rs` (`Level1Cue` de 8 bits `<= 10 bits/s` e `Level2AuditDrilldown`).
+- **`capiba-core`** (Base de Confiança Cívica):
 
 | Módulo | Responsabilidade |
 | :--- | :--- |
 | `cpf.rs` | `RawCpf` opaco (módulo 11 oficial, conversão exclusiva para `CpfHash` via HMAC-SHA256 e `MaskedCpf` `***.***.***-XX`), normalização PT-ASCII (`normalize_pt_ascii`), `normalize_cep`, `hash_address` e `pseudonymize_actor`. |
 | `geo.rs` | `RawDeviceCoords` opaco em micrograus inteiros, tabela cosseno inteira `0°..36°` cobrindo todo o território nacional, `approx_distance_meters`, `MAX_ACCEPTABLE_ACCURACY_M = 3_000` m e `MUNICIPALITY_MAX_RADIUS_M = 45_000` m. |
-| `privacy.rs` | Guardrail determinístico ECA/LGPD (`sanitize_signal_text` → `SanitizedSummary`): bloqueia PII (CPF, telefone, e-mail, documentos) e redireciona relatos individuais envolvendo menores para **Disque 100 / 190**. |
-| `algedonia.rs` | Pontuação algedônica determinística inteira (`compute_algedonic_score_x100`) e máquina de camadas de confiança antifraude (`evaluate_next_trust_tier`). |
-| `reputation.rs` | Motor dos **2 Índices Transparentes** em `SCALE = 1_000_000`: Reputação 4D Anti-Sombra + Piso de Leontief (`compute_anti_shadow_reputation`) e Índice de Resultado & Transparência Oficial (`compute_official_outcome_index`). |
+| `privacy.rs` | Guardrail determinístico ECA/LGPD (`sanitize_signal_text` → `SanitizedSummary` e `sanitize_prompt_text`): bloqueia PII (CPF, telefone, e-mail, documentos) e redireciona relatos individuais envolvendo menores para **Disque 100 / 190**. |
+| `algedonia.rs` | Pontuação algedônica determinística inteira (`compute_algedonic_score_x100`), máquina de camadas de confiança antifraude (`evaluate_next_trust_tier`) e parada vital (`evaluate_vital_halt`). |
+| `reputation.rs` | Motor dos **2 Índices Transparentes** em `SCALE = 1_000_000`: Reputação 4D Anti-Sombra + Piso de Leontief (`compute_anti_shadow_reputation`, incluindo Decisão 2-A) e Índice de Resultado & Transparência Oficial (`compute_official_outcome_index`). |
 | `capital.rs` | Detector determinístico de Divergência Financeira × Campo e classificação Sistema 3\* (`evaluate_contract_audit`) em centavos inteiros (`i64`). |
+| `civic_stoch.rs` | Ponte determinística do harness de IA (`step`, `accept`, `diagnose`, `FdeState`, 7 sítios de guarda `T1`–`T7`, `compute_harness_receipt_hash`). |
 | `sha256.rs` & `ledger.rs` | SHA-256, HMAC-SHA256, comparação em tempo constante (`ct_eq`), encadeamento `compute_entry_hash`, verificação integral `verify_records` e cálculo de raiz de Merkle (`compute_merkle_root`). |
 
-### 2.2 `crates/capiba-store` — Persistência SQLite WAL & Criptografia Pós-Quântica
+### 2.2 `crates/capiba-wasm` — Verificador Zero-Trust em WebAssembly
 
-Opera sobre `sql/schema.sql` (**28 tabelas** com `PRAGMA foreign_keys = ON`, modo WAL e triggers imutáveis):
+Expõe exatamente **7 exports lineares** (`step`, `accept`, `diagnose`, `vectors_hash`, `abi_version`, `capiba_sha256`, `capiba_verify_merkle_root`) sem importações externas, compilados em `web/wasm/capiba_wasm.wasm`. O único ponto que usa ponteiros crus (`abi.rs`) é isolado e auditado em tempo de execução por `boundary_tests`.
 
-- **Segurança & PQC (`pqc.rs`, `auth_repo.rs`)**:
-  - Senhas cidadãs derivadas com **Argon2id** (`argon2`); CPF armazenado somente como `cpf_hash` (HMAC-SHA256) e `cpf_masked`.
-  - **Assinatura Híbrida Pós-Quântica (`ed25519+ml-dsa-65`)**: combina **Ed25519** (`ed25519-dalek`) e **NIST FIPS 204 ML-DSA-65** (`fips204`) em checkpoints Merkle, âncoras públicas e ofícios verificáveis (`dispatch-pack`).
-- **Repositórios Modulares**:
-  - `db.rs` e `error.rs`: inicialização idempotente do schema, migrações seguras e mapeamento de erros de domínio.
-  - `reputation_repo.rs`: **Reputação 4D Cívica** (Piso de Leontief, `axis_verdicts`, rankings e perfis de entidades), reexportando os módulos irmãos para compatibilidade.
-  - `official_index.rs`: consultas e agregação do **Índice de Resultado & Transparência Oficial** (`evaluate_official_outcome_index`, `compute_official_outcome_bundle` sobre `territory_indicators`, `budget_execution_loa` e `territory_data_provenance`).
-  - `comparison_repo.rs`: inteligência comparativa nacional (`compare_municipalities`) e visão consolidada das 27 UFs (`get_states_overview`).
-  - `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs` e `ledger_repo.rs`: ciclo de vida de sinais, Matriz 3D/RACI, catálogo nacional + proveniência dos 6 eixos, validação geográfica em memória, contratos/LOA/QSA/emendas/Sistema 3\* e ledger append-only.
+### 2.3 `crates/capiba-store` — Persistência OLTP Poliglota, Cofre LGPD & PQC
 
-### 2.3 `crates/capiba-etl` — Pipeline ETL Nacional Modular
+Opera sobre **SQLite WAL** (`bundled`, padrão) ou **PostgreSQL 16+** (`--features postgres`), por meio dos traits `CivicOltpStore` e `IdentityVaultStore` (`ports.rs`, `sqlite_adapter.rs`, `postgres_adapter.rs`, `conformance.rs`):
+- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **37 tabelas** + **10 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`).
+- **Cofre LGPD Isolado (`sql/identity_schema.sql` / `identity_schema_postgres.sql`)**: **8 tabelas** fisicamente separadas (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`).
+- **Segurança & PQC (`pqc.rs`, `auth_repo.rs`, `vault_repo.rs`)**: senhas com **Argon2id**, CPF somente como `HMAC-SHA256`, 2FA OTP por e-mail, Gov.br OIDC PKCE, passes territoriais cegos, Cofre Temporal Anti-Retaliação (`temporal_vault_seals`) e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`).
+- **Repositórios Modulares**: `db.rs`, `error.rs`, `reputation_repo.rs` (Diagnóstico 4D Anti-Goodhart e snapshots estocológicos `territory_stoch_snapshots`), `official_index.rs`, `comparison_repo.rs`, `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs`, `ledger_repo.rs`, `notifications_repo.rs` e `federation_sync_repo.rs`.
 
-Organizado por responsabilidade técnica e por fonte oficial primária, preservando todas as flags CLI (`--brasil`, `--sync-*`, `--import-*`, `--city`, `--uf`, `--ibge`, `--years`, `--offline`):
+### 2.4 `crates/capiba-lakehouse` e `crates/capiba-federation`
 
-- `common/`: infraestrutura compartilhada — `http.rs` (cliente HTTP/TLS e retries), `hash.rs` (SHA-256 streaming), `csv.rs` (decodificação Latin-1/Windows-1252/UTF-8 e streaming ZIP/CSV), `bairro_match.rs` (normalização PT-ASCII e pareamento de bairros oficiais) e `provenance.rs` (`OfficialFetchOutcome` e gravação em `territory_data_provenance`).
-- `connectors/`: um conector isolado por fonte oficial primária — `ibge.rs` (Localidades, Malhas v3, Censo 2022, 17.576 bairros ZIP), `siconfi.rs` (LOA + cache `/tt/entes`), `pncp.rs` (contratos em janelas ≤ 365 dias), `qsa.rs` (Receita Federal QSA via BrasilAPI/Minha Receita), `amendments.rs` (TransfereGov/MGI), `cnes.rs` (DataSUS 4 tipos públicos paralelos), `suas.rs` (CadSUAS/MDS), `oscs.rs` (Mapa das OSCs/IPEA), `inep.rs` (Censo Escolar ZIP/CSV), `sipia.rs` (Conselhos Tutelares/MDHC), `senado.rs` (81 Senadores), `camara.rs` (Legislatura 57), `tse.rs` (ciclos 2022/2024/2026 com status temporal `in_office`, `elected_transition_2027`, `ended`), `outcomes.rs` (IDEB 2023, SIM 2022, PIB/Renda IBGE) e `channels.rs` (validador estrito de domínios oficiais brasileiros + seed federal Eixo F).
-- `national/`: `orchestrator.rs` (orquestração `--brasil`, `BRAZIL_STATES`, ativação nacional) e `city_detail.rs` (enriquecimento completo sob demanda por município).
-- `offline_fixture/`: `mod.rs` (`run_offline_fixture`), `territory_seed.rs` e `capital_seed.rs` — uso estrito em testes determinísticos sem rede.
+- **`capiba-lakehouse`** (5 camadas públicas zero-PII): `bronze.rs` / `s3_bronze.rs` (CAS imutável por `payload_sha256`), `iceberg.rs` / `iceberg_parquet.rs` (Prata/Ouro Arrow+Parquet zero-float com `CoddMetricCell`), `geo.rs` (GeoParquet/Hilbert + `PMTiles v3` para `HTTP 206`), `graph.rs` (grafo societário `CSR` em RAM) e `vector.rs` (busca híbrida BM25 + vetorial sob quarentena estocológica).
+- **`capiba-federation`**: protocolo de pertencimento `HyParView` 2PC, DKG distribuído e assinatura de limiar **FROST `t-of-n`** + co-assinatura `ML-DSA-65` (`frost.rs`, `protocol.rs`), custódia bitemporal durável em `redb` (`custody/`), `AllostaticCareLedger` / `EmergencyLease` / `ForkLocalLineage` (`governance.rs`, `emergency.rs`), watchdog solar energético (`solar.rs`) e métricas lock-free (`metrics.rs`).
 
-### 2.4 `crates/capiba-api` — Servidor HTTP Axum 0.8 Modular
+### 2.5 `crates/capiba-etl` — Pipeline ETL Nacional Modular
 
-- `lib.rs` e `main.rs`: composição do `Router` (`create_router` / `create_router_with_security`), `into_make_service_with_connect_info::<SocketAddr>()` e shutdown gracioso (`SIGINT`/`SIGTERM`).
-- `state.rs`, `error.rs` e `dto.rs`: estado compartilhado `AppState`, execução assíncrona controlada no SQLite (`run_db`), tradução estruturada de `ApiError` (`422` ECA/LGPD, `403` elegibilidade territorial, `429` rate-limit) e DTOs tipados.
-- `routes/`: handlers separados por domínio funcional — `health.rs` (`/api/health`, `/api/crypto/public-key`, `/api/domains`), `auth.rs` (`/api/auth/*`, `/api/auth/govbr/config`, `/api/location/resolve`, `/api/location/auto-city`), `territories.rs` (`/api/states*`, `/api/municipalities*`, `/api/territories*`, `/api/facilities`, `/api/authorities*`, `/api/community-orgs`), `signals.rs` (`/api/signals*`, preview RACI, `me-too`, `dispatch-pack`, resposta/contestação/escalonamento/confirmação), `reputation.rs` (`/api/reputation/*`), `capital.rs` (`/api/capital/*`, `/api/audit/*`) e `ledger.rs` (`/api/ledger/*`).
-- `security.rs`: middleware de cabeçalhos de segurança (CSP estrita, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, HSTS condicional via `CAPIBA_HSTS_ENABLED`) e rate-limiting deslizante em memória por IP (`read`/`write`, `429` + `Retry-After`, suporte a `X-Forwarded-For` via `CAPIBA_TRUST_PROXY`).
-- `scheduler.rs`: jobs periódicos opcionais (`CAPIBA_ETL_CRON_HOURS`), geração e append de âncoras Merkle assinadas em JSONL (`CAPIBA_MERKLE_ANCHOR_HOURS`, `CAPIBA_MERKLE_ANCHOR_PATH`) e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento.
+Organizado por responsabilidade técnica e por fonte oficial primária (`--brasil`, `--sync-*`, `--import-*`, `--sync-lakehouse`, `--export-corpus-bundle`, `--apply-corpus-bundle`, subcomandos `purge-synthetic`, `migrate-identity`, `sync-tse-dump`, `re-enrich-offline`, `sync-hero-bank`):
+
+- `common/`: `http.rs`, `hash.rs`, `csv.rs`, `bairro_match.rs` e `provenance.rs`.
+- `connectors/`: `ibge.rs`, `ibge_malhas_bairros.rs`, `siconfi.rs`, `pncp.rs`, `qsa.rs`, `amendments.rs`, `cnes.rs`, `suas.rs`, `oscs.rs`, `inep.rs`, `sipia.rs`, `mapas_culturais.rs`, `senado.rs`, `camara.rs`, `tse.rs`, `outcomes.rs`, `channels.rs` e `hero_bank.rs`.
+- `national/`: `orchestrator.rs` e `city_detail.rs`.
+- `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs` e `offline_fixture/` (exclusivo para testes sem rede).
+
+### 2.6 `crates/capiba-api` — Servidor HTTP Axum 0.8 Modular
+
+- `lib.rs`, `main.rs`, `state.rs`, `error.rs`, `dto.rs`: composição do `Router`, execução assíncrona via `CivicOltpStore`, `IdentityVaultStore` e `CivicSqlDb` (zero `run_db` nas rotas), tradução de `ApiError` (`422` ECA/LGPD, `403` elegibilidade territorial, `429` rate-limit) e shutdown gracioso com `PRAGMA wal_checkpoint(TRUNCATE)` em modo SQLite.
+- `routes/` (14 módulos): `health.rs`, `search.rs`, `auth.rs`, `territories.rs`, `city_wiki.rs` (Enciclopédia Viva nas 3 Superfícies), `hero_image.rs`, `signals.rs`, `reputation.rs`, `capital.rs`, `ledger.rs`, `lakehouse.rs`, `federation.rs`, `vault.rs` e `notifications.rs`.
+- `security.rs` & `mtls.rs`: CSP estrita com `'wasm-unsafe-eval'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, HSTS condicional, CORS explícito, rate-limiting por IP, guarda `read_replica` e validação mTLS por fingerprint SHA-256.
+- `llm.rs` & `harness.rs`: proxy multi-provedor (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio) acoplado ao Harness Estocológico `stochology-v1` com verificação de citações e `NoGroundedEvidence`.
+- `scheduler.rs`, `federation_client.rs` & `sync.rs`: jobs periódicos de QSA/Lakehouse, âncoras Merkle PQC em JSONL, polling solar/alostático, replicação S2 e cerimônias FROST distribuídas.
 
 ---
 
@@ -192,24 +209,30 @@ stateDiagram-v2
 - **Anti-maquiagem**: uma resposta oficial move o sinal apenas para `response_under_review`. O encerramento (`resolved_confirmed`) exige validação comunitária em campo; contestação fundamentada (`contest`) dispara escalonamento imediato (`escalated`, estágio +1).
 - **Fechamento de laço desacoplado de adesão**: `GET /api/signals/{id}/dispatch-pack` gera ofício formal assinado com `ed25519+ml-dsa-65`, acompanhado de canais oficiais validados exclusivamente sob domínios públicos brasileiros (`.gov.br`, `.leg.br`, `.mp.br`, `.jus.br`, `.def.br`, `.tc.br`), permitindo protocolo imediato via Fala.BR, SEI, ouvidorias e MP.
 
+### 4.4 Cofre Temporal Anti-Retaliação & Passes Territoriais Cegos
+
+- **Cofre Temporal Pré-Retaliação (`/api/vault/seal`, `/api/vault/verify/{seal_id}`)**: permite selar a prova de anterioridade de qualquer arquivo (`SHA-256` calculado **100% no navegador**, zero upload, zero login e zero PII) assinada com chave efêmera do dispositivo, contrassinada em `ed25519+ml-dsa-65` e espelhada na fita bitemporal `CustodyLedger` (`redb`).
+- **Passes Territoriais Cegos (`/api/auth/pass-broker/{info,issue}`)**: desacoplam o IdP soberano (`capiba_identity.db`) dos nós consumidores/réplicas, emitindo passes de elegibilidade territorial verificáveis contra `CAPIBA_TRUSTED_IDP_PUBKEYS` sem expor o CPF entre nós federados.
+
 ---
 
-## 5. Reputação 4D Anti-Sombra, 2 Índices Transparentes e Sistema 3\*
+## 5. Diagnóstico 4D Anti-Goodhart, Enciclopédia Viva e Sistema 3\*
 
-Para eliminar a Lei de Goodhart e impedir que médias mascarem colapsos localizados ou omissões oficiais, o Capiba calcula **dois índices transparentes complementares** em aritmética inteira (`SCALE = 1_000_000`) lado a lado:
+Para eliminar a Lei de Goodhart e impedir que médias ou omissões mascarem colapsos localizados, o Capiba combina a **Enciclopédia Viva das 3 Superfícies** (`/api/territories/{id}/wiki`: `S_vital`, `S_epi`, `S_gov`), leitura **não-comparativa** na vitrine principal (`DEC-003`) e **dois índices transparentes complementares** em aritmética inteira (`SCALE = 1_000_000`):
 
 ### 5.1 Índice 1 — Nota de Responsividade Cívica (Reputação 4D Anti-Sombra + Piso de Leontief)
 
 Agregada de baixo para cima em equipamentos públicos, órgãos, territórios e mandatos (`compute_anti_shadow_reputation`):
 
 1. **3 eixos não-compensatórios**: `resolution_confirmed_ppm` (resolução confirmada em campo), `sla_compliance_ppm` (cumprimento de prazo) e `response_integrity_ppm` (respostas oficiais não contestadas por maquiagem).
-2. **Piso de Leontief (`min` dos 3 eixos)**:
-   - `insufficient_data` quando `< 3` sinais corroborados (`DEFAULT_MIN_QUORUM = 3`; `Missing != 0`);
+2. **Piso de Leontief (`min` dos 3 eixos) + Semântica Codd + Decisão 2-A**:
+   - `insufficient_data` quando `< 3` sinais corroborados (`DEFAULT_MIN_QUORUM = 3`);
+   - **Decisão 2-A**: havendo quórum elegível com `responses_total == 0` (`response_integrity_ppm = None` → `ApplicableUnknown / A-mark`), o teto fica contido em `boundary` ("Em Alerta") até haver resposta auditável;
    - `interior` ("Regular"): `>= 750_000` ppm (`>= 75%`);
    - `boundary` ("Em Alerta"): `450_000..=749_999` ppm (`45%–74.9%`);
    - `collapse` ("Crítico"): `< 450_000` ppm (`< 45%`).
 3. **Vereditos independentes por eixo (`axis_verdicts`)** + **Detector de Zona de Sombra (`shadow_masking_risk`)**: acende alerta sempre que eixos não-restritivos (`above floor`) também estão degradados (`< 75%`) ou o espalhamento entre melhor e pior eixo atinge `spread_ppm >= 300_000` (`30 p.p.`).
-4. **Derivada temporal Δ (`rapid_degradation_alert`)** + **Dispersão entre subunidades (`subunit_dispersion`)**: dispara alerta imediato diante de queda recente `>= 150_000` ppm (`15 p.p.`), mesmo acima de `75%`, sempre exibido junto ao **Selo de Carga Estrutural** (dados IBGE + cobertura de rede) para separar omissão de gestão de subfinanciamento crônico.
+4. **Derivada temporal Δ (`rapid_degradation_alert`)** + **Dispersão entre subunidades (`subunit_dispersion`)**: dispara alerta imediato diante de queda recente `>= 150_000` ppm (`15 p.p.`), mesmo acima de `75%`, sempre exibido junto ao **Selo de Carga Estrutural** (dados IBGE + cobertura de rede) e ao enquadramento `v_struct × v_op` para separar omissão de gestão de subfinanciamento crônico.
 
 ### 5.2 Índice 2 — Índice de Resultado & Transparência Oficial (`compute_official_outcome_index`)
 
@@ -230,15 +253,17 @@ Todos os valores financeiros são persistidos em **centavos inteiros (`i64`)** n
 
 ---
 
-## 6. Arquitetura do PWA Zero-Build (`web/`)
+## 6. Arquitetura do PWA Zero-Build (`web/`) e Verificador WASM
 
-Interface mobile-first servida diretamente pelo `capiba-api` sem bundler, transpilador ou dependência externa de runtime, usando **ES Modules nativos** e **conformidade total com a CSP estrita**:
+Interface mobile-first servida diretamente pelo `capiba-api` sem bundler, transpilador ou dependência externa de runtime, usando **ES Modules nativos**, **WASM Zero-Trust** e **conformidade total com a CSP estrita**:
 
-- **Orquestrador fino**: `web/app.js` conecta callbacks de navegação, listeners globais e bootstrap inicial.
-- **Módulos ES em `web/js/`** (sem dependências circulares):
-  - Base compartilhada: `state.js` (estado global, rótulos e registrador leve de navegação), `format.js` (`escapeHtml`, formatação numérica/temporal e hashes) e `api.js` (`apiRequest`, pseudônimo local e cabeçalhos de sessão).
-  - Módulos de domínio: `auth.js` (conta cidadã CPF único, inclusão habitacional e estadias temporárias), `map-br.js` (Mapa Interativo do Brasil 27 UFs SVG + comparador municipal), `territory.js` (seletor/ativação dos 5.571 municípios, detecção de cidade em memória, dossiê territorial, proveniência dos 6 eixos e emendas), `signals.js` (envio de sinal, preview Matriz 3D, similares/`me-too`, fila offline e auto-sync), `capital.js` (contratos PNCP, alertas QSA × TSE, emendas e fila Sistema 3\*), `reputation.js` (rankings e detalhe dos 2 Índices Transparentes 4D) e `curation.js` (ofício PQC + Fala.BR, curadoria de canais `.gov.br`, resposta/contestação/confirmação e verificação do ledger/Merkle).
+- **Orquestrador fino & Estilos Modulares**: `web/app.js` conecta callbacks de navegação e listeners globais; estilos divididos em `web/css/01-tokens.css` .. `05-a11y-utilities.css` + `web/uf-themes.css` (27 temas estaduais × claro/escuro/contraste).
+- **24 Módulos ES em `web/js/`**:
+  - Base compartilhada: `state.js`, `format.js`, `api.js`, `runtime-config.js`, `uf-theme.js`, `logo-theme.js`, `accessibility.js`.
+  - Autenticação, Criptografia & Omnibox: `auth.js`, `device-crypto.js`, `pass-broker.js`, `omnibox.js`, `notifications.js`.
+  - Território & Enciclopédia Viva: `territory.js` (mapa multicamada RPA/Distrito/Bairro/Rural, proveniência dos 6 eixos), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, fotos curadas e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador).
+  - Controle Social, Capital & Auditoria: `signals.js`, `reputation.js` (Diagnóstico 4D Anti-Goodhart), `capital.js`, `curation.js`, `vault.js` (Cofre Temporal Pré-Retaliação 100% local), `federation.js` e `wasm-verifier.js` (consome `web/wasm/capiba_wasm.wasm` para verificar hash-chain, raízes de Merkle e paridade matemática).
 - **Offline-first sem PII (`web/offline-queue.js` + `web/sw.js`)**:
-  - `offline-queue.js` persiste rascunhos pendentes em IndexedDB sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
-  - `sw.js` (`capiba-shell-v27`) faz pré-cache do app shell completo (HTML, CSS, `uf-themes.css`, `app.js`, `offline-queue.js` e todos os módulos `web/js/*.js`, incluindo `uf-theme.js`).
-- **Segurança no cliente**: CSP `script-src 'self'; object-src 'none'; frame-ancestors 'none'`, zero `<script>` inline, zero handlers HTML `on*=`, zero `eval`/`Function` e uso obrigatório de `escapeHtml` em todo dado dinâmico renderizado.
+  - `offline-queue.js` persiste rascunhos pendentes em IndexedDB (fila DTN Kingman) sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
+  - `sw.js` (`capiba-shell-v62`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
+- **Segurança no cliente**: CSP `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'`, zero `<script>` inline, zero handlers HTML `on*=`, zero `eval`/`Function` JS e uso obrigatório de `escapeHtml` em todo dado dinâmico renderizado.
