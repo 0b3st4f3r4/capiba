@@ -570,6 +570,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     // -------------------------------------------------------------------------
     let mut bronze_written = 0usize;
     let mut bronze_sha_by_axis: HashMap<String, String> = HashMap::new();
+    type ProvTuple = (String, String, Option<i32>, bool);
+    let mut prov_by_tid: HashMap<String, Vec<ProvTuple>> = HashMap::new();
 
     {
         struct ProvRow {
@@ -582,11 +584,13 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             cnt: i64,
             psha: String,
             chk: String,
+            is_truncated: bool,
         }
         let raw_rows = db
             .query_rows_async(
                 "SELECT territory_id, axis_code, source_code, source_label, status,
-                        reference_year, records_count, COALESCE(payload_sha256, ''), checked_at
+                        reference_year, records_count, COALESCE(payload_sha256, ''), checked_at,
+                        COALESCE(is_truncated, 0)
                  FROM territory_data_provenance
                  ORDER BY axis_code ASC, source_code ASC, territory_id ASC",
                 &[],
@@ -594,16 +598,26 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .await?;
         let mut rows = Vec::with_capacity(raw_rows.len());
         for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let src = r.get_string(2)?;
+            let status = r.get_string(4)?;
+            let yr = r.get_opt_i32(5)?;
+            let is_truncated = r.get_i64(9)? != 0;
+            prov_by_tid
+                .entry(tid.clone())
+                .or_default()
+                .push((src.clone(), status.clone(), yr, is_truncated));
             rows.push(ProvRow {
-                tid: r.get_string(0)?,
+                tid,
                 axis: r.get_string(1)?,
-                src: r.get_string(2)?,
+                src,
                 label: r.get_string(3)?,
-                status: r.get_string(4)?,
-                yr: r.get_opt_i32(5)?,
+                status,
+                yr,
                 cnt: r.get_i64(6)?,
                 psha: r.get_string(7)?,
                 chk: r.get_string(8)?,
+                is_truncated,
             });
         }
 
@@ -617,6 +631,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 "records_count": row.cnt,
                 "payload_sha256": row.psha,
                 "checked_at": row.chk,
+                "is_truncated": row.is_truncated,
             }));
         }
         for ((axis, src), items) in grouped {
@@ -686,14 +701,17 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let loa_raw_rows = db
         .query_rows_async(
             "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
-                    b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents
+                    b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
+                    COALESCE(b.budget_basis, 'dca_committed')
              FROM budget_execution_loa b
              JOIN territories t ON t.id = b.territory_id
              ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
             &[],
         )
         .await?;
-    let mut loa_by_tid_year: BTreeMap<(String, i32), (i64, i64, i64)> = BTreeMap::new();
+    // `(auth_total, comm_total, paid_total, loa_auth_only, loa_comm_only, has_loa_authorized_basis)`
+    type LoaYearAgg = (i64, i64, i64, i64, i64, bool);
+    let mut loa_by_tid_year: BTreeMap<(String, i32), LoaYearAgg> = BTreeMap::new();
     let mut latest_loa_auth_by_tid: BTreeMap<String, (i32, i64)> = BTreeMap::new();
     for r in &loa_raw_rows {
         let tid = r.get_string(0)?;
@@ -701,12 +719,20 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let auth = r.get_i64(5)?;
         let comm = r.get_i64(6)?;
         let paid = r.get_i64(8)?;
-        let e = loa_by_tid_year.entry((tid.clone(), yr)).or_insert((0, 0, 0));
+        let basis = r.get_string(9)?;
+        let e = loa_by_tid_year
+            .entry((tid.clone(), yr))
+            .or_insert((0, 0, 0, 0, 0, false));
         e.0 = e.0.saturating_add(auth.max(0));
         e.1 = e.1.saturating_add(comm.max(0));
         e.2 = e.2.saturating_add(paid.max(0));
+        if basis == "loa_authorized" {
+            e.3 = e.3.saturating_add(auth.max(0));
+            e.4 = e.4.saturating_add(comm.max(0));
+            e.5 = true;
+        }
     }
-    for ((tid, yr), &(auth, _, _)) in &loa_by_tid_year {
+    for ((tid, yr), &(auth, _, _, _, _, _)) in &loa_by_tid_year {
         latest_loa_auth_by_tid
             .entry(tid.clone())
             .and_modify(|cur| {
@@ -806,6 +832,44 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 &[],
             )
             .await?;
+
+        let raw_terr_parents = db
+            .query_rows_async("SELECT id, parent_id FROM territories", &[])
+            .await?;
+        let mut parent_by_tid: HashMap<String, Option<String>> =
+            HashMap::with_capacity(raw_terr_parents.len());
+        for r in &raw_terr_parents {
+            parent_by_tid.insert(r.get_string(0)?, r.get_opt_string(1)?);
+        }
+        let raw_fac_rows = db
+            .query_rows_async("SELECT territory_id, facility_type FROM public_facilities", &[])
+            .await?;
+        let mut fac_counts_by_tid: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        for r in &raw_fac_rows {
+            let ftid = r.get_string(0)?;
+            let ftype = r.get_string(1)?;
+            let dc = i64::from(matches!(ftype.as_str(), "ubs" | "caps" | "hospital_or_upa"));
+            let ds = i64::from(matches!(ftype.as_str(), "school" | "daycare"));
+            let dcult = i64::from(matches!(ftype.as_str(), "cultural_space" | "sports_space"));
+            if dc == 0 && ds == 0 && dcult == 0 {
+                continue;
+            }
+            let mut cur_opt = Some(ftid);
+            let mut visited: HashSet<String> = HashSet::new();
+            for _ in 0..16 {
+                let Some(cur) = cur_opt.take() else {
+                    break;
+                };
+                if !visited.insert(cur.clone()) {
+                    break;
+                }
+                let entry = fac_counts_by_tid.entry(cur.clone()).or_insert((0, 0, 0));
+                entry.0 = entry.0.saturating_add(dc);
+                entry.1 = entry.1.saturating_add(ds);
+                entry.2 = entry.2.saturating_add(dcult);
+                cur_opt = parent_by_tid.get(&cur).and_then(|p| p.clone());
+            }
+        }
 
         let is_triad_metric = |k: &str| -> bool {
             matches!(
@@ -919,8 +983,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .map(|(v, _, _)| (v + 500) / 1_000)
                 .or(Some(PNE_IDEB_ANOS_FINAIS_TARGET_X10));
             let loa_exec_ppm = loa_by_tid_year
-                .get(&(tid.to_owned(), yr))
-                .and_then(|&(auth, _, paid)| {
+                .range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
+                .next_back()
+                .filter(|((t, _), _)| t == tid)
+                .and_then(|(_, &(auth, _, paid, _, _, _))| {
                     (auth > 0).then(|| {
                         i64::try_from(
                             (i128::from(paid.max(0)) * 1_000_000) / i128::from(auth),
@@ -932,8 +998,96 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let pop_n = latest_by_key
                 .get("populacao_total")
                 .filter(|&&(v, _, _)| v > 0)
+                .map(|(v, _, _)| (v + 5_000) / 10_000);
+            let pop_total_denom = pop_n.filter(|&p| p >= 100);
+            let pop_youth = latest_by_key
+                .get("populacao_0_17")
                 .map(|(v, _, _)| (v + 5_000) / 10_000)
-                .or_else(|| latest_pop_by_tid.get(tid).map(|(_, p)| *p));
+                .filter(|&p| p >= 100);
+
+            let mut prov_status_asof: HashMap<&str, (&str, bool)> = HashMap::new();
+            let mut ingested_sources: u32 = 0;
+            let mut measured_zero_sources: u32 = 0;
+            let mut inapplicable_sources: u32 = 0;
+            let mut entity_omissions_verified: u32 = 0;
+            let mut pending_connectors: u32 = 0;
+            let mut unavailable_sources: u32 = 0;
+            let mut truncated_audited: u32 = 0;
+            if let Some(entries) = prov_by_tid.get(tid) {
+                for (src, status, ref_yr, is_trunc) in entries {
+                    if !ref_yr.is_none_or(|y| y <= yr) {
+                        continue;
+                    }
+                    prov_status_asof.insert(src.as_str(), (status.as_str(), *is_trunc));
+                    match status.as_str() {
+                        "ingested" => {
+                            ingested_sources = ingested_sources.saturating_add(1);
+                            if *is_trunc {
+                                truncated_audited = truncated_audited.saturating_add(1);
+                            }
+                        }
+                        "measured_zero" => {
+                            measured_zero_sources = measured_zero_sources.saturating_add(1);
+                            if *is_trunc {
+                                truncated_audited = truncated_audited.saturating_add(1);
+                            }
+                        }
+                        "inapplicable" => {
+                            inapplicable_sources = inapplicable_sources.saturating_add(1);
+                        }
+                        "entity_omission_verified" => {
+                            entity_omissions_verified = entity_omissions_verified.saturating_add(1);
+                        }
+                        "connector_pending" => {
+                            pending_connectors = pending_connectors.saturating_add(1);
+                        }
+                        "source_unavailable" => {
+                            unavailable_sources = unavailable_sources.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let is_source_audited_untruncated = |src: &str| -> bool {
+                prov_status_asof.get(src).is_some_and(|&(st, trunc)| {
+                    matches!(st, "ingested" | "measured_zero") && !trunc
+                })
+            };
+            let (cnes_count, school_count, cultural_count) =
+                fac_counts_by_tid.get(tid).copied().unwrap_or((0, 0, 0));
+            let cnes_per_100k_x100 = if let Some(pop) = pop_total_denom
+                && is_source_audited_untruncated("cnes_datasus")
+            {
+                Some((i128::from(cnes_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+            } else {
+                None
+            };
+            let schools_per_10k_youth_x100 = if let Some(youth) = pop_youth
+                && is_source_audited_untruncated("inep_censo_escolar")
+            {
+                Some((i128::from(school_count.max(0)) * 1_000_000 / i128::from(youth)) as i64)
+            } else {
+                None
+            };
+            let cultural_sports_per_100k_x100 = if let Some(pop) = pop_total_denom
+                && is_source_audited_untruncated("mapas_culturais")
+            {
+                Some((i128::from(cultural_count.max(0)) * 10_000_000 / i128::from(pop)) as i64)
+            } else {
+                None
+            };
+            let pncp_transparency_ppm =
+                is_source_audited_untruncated("pncp_contracts").then_some(1_000_000);
+            let audited_ok_total = ingested_sources
+                .saturating_add(measured_zero_sources)
+                .saturating_add(inapplicable_sources);
+            let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
+            let prov_denom = audited_ok_total.saturating_add(entity_omissions_verified);
+            let official_provenance_coverage_ppm = if prov_denom >= 3 {
+                Some((i64::from(audited_ok).saturating_mul(1_000_000)) / i64::from(prov_denom))
+            } else {
+                None
+            };
             let has_loa_ingested = u32::from(loa_exec_ppm.is_some());
             let score = compute_official_outcome_index(&OfficialOutcomeInput {
                 ideb_anos_iniciais_x10: get_tenth("ideb_anos_iniciais"),
@@ -944,8 +1098,17 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
                 literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
                 loa_execution_ppm: loa_exec_ppm,
-                ingested_sources: has_loa_ingested,
-                ..Default::default()
+                cnes_per_100k_x100,
+                schools_per_10k_youth_x100,
+                official_provenance_coverage_ppm,
+                pncp_transparency_ppm,
+                cultural_sports_per_100k_x100,
+                ingested_sources: ingested_sources.max(has_loa_ingested),
+                entity_omissions_verified,
+                pending_connectors,
+                unavailable_sources,
+                measured_zero_sources,
+                inapplicable_sources,
             });
             (
                 score.s_epi_ppm,
@@ -1009,13 +1172,20 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 let (h_epi, h_vital, h_gov, h_crit, is_prov, ref_per, pop_n, n_obs) =
                     compute_year_axes(&tid, yr);
                 let (s_epi, s_vital, s_gov, absorbed) = if yr == latest_yr && has_snapshot {
-                    (snap_epi, snap_vital, snap_gov, snap_critical)
+                    (
+                        h_epi.or(snap_epi),
+                        h_vital.or(snap_vital),
+                        h_gov.or(snap_gov),
+                        h_crit || (h_vital.is_none() && snap_critical),
+                    )
                 } else {
                     (h_epi, h_vital, h_gov, h_crit)
                 };
                 let theta = compute_external_theta(&tid, &uf, yr);
                 let (reserve_i64, reserve_known) = match loa_by_tid_year.get(&(tid.clone(), yr)) {
-                    Some(&(auth, comm, _)) if auth > 0 => ((auth.saturating_sub(comm)).max(0) / 100, true),
+                    Some(&(_, _, _, loa_auth, loa_comm, true)) if loa_auth > 0 => {
+                        ((loa_auth.saturating_sub(loa_comm)).max(0) / 100, true)
+                    }
                     _ => (0, false),
                 };
                 out.push(SilverRow::OfficialIndicator {
@@ -2448,13 +2618,23 @@ mod tests {
         assert!(lk_root.join("bronze/A/budget_execution_loa").exists());
         assert!(lk_root.join("bronze/A/public_contracts").exists());
 
-        // Multi-ano + theta externo real (não copia leontief_floor) + reserve_known
+        // Multi-ano + theta externo real (não copia leontief_floor) + reserve_known + preservação dos eixos disponíveis no Gold
         let lk = CapibaLakehouse::open_local(lk_root);
         let mult_traj = lk
             .iceberg
             .load_territory_trajectory_sync("br-pe-recife", 2020, 2030)
             .expect("recife trajectory");
         assert!(!mult_traj.points.is_empty());
+        let gold_pe_fixture = lk
+            .iceberg
+            .compute_gold_snapshots_sync(None, Some("PE"))
+            .expect("gold pe fixture");
+        let recife_gold_fixture = gold_pe_fixture
+            .iter()
+            .find(|g| g.territory_id == "br-pe-recife")
+            .expect("recife gold fixture");
+        assert!(recife_gold_fixture.s_vital_ppm.is_some());
+        assert!(recife_gold_fixture.s_gov_ppm.is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2486,9 +2666,9 @@ mod tests {
                 &[],
             )?;
             tx.execute(
-                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, updated_at)
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, budget_basis, source_name, updated_at)
                  VALUES
-                    ('br-pe-recife', 'educacao', 2023, '12', 100000000, 75000000, 70000000, 70000000, 'SICONFI', '2024-01-01T00:00:00Z')",
+                    ('br-pe-recife', 'educacao', 2023, '12', 100000000, 75000000, 70000000, 70000000, 'loa_authorized', 'SICONFI', '2024-01-01T00:00:00Z')",
                 &[],
             )?;
             // Dois contratos abaixo do corte S3* na mesma janela/órgão/empresa -> cluster de fracionamento
@@ -2568,6 +2748,16 @@ mod tests {
         assert!(recife_gold.s_epi_ppm.is_some());
         assert!(recife_gold.s_vital_ppm.is_some());
         assert!(recife_gold.s_gov_ppm.is_some());
+        assert_eq!(
+            (recife_gold.level1_packed_byte >> 6) & 0b11,
+            0,
+            "br-pe-recife com IDEB + saneamento + LOA deve manter CoddStatusTag::Known (bits 6..8 == 0)"
+        );
+        assert_ne!(
+            recife_gold.level1_packed_byte & 0b111,
+            3,
+            "br-pe-recife não pode cair em RegimeTag::Quarantine (3)"
+        );
 
         let diag = capiba_lakehouse::diagnostics::load_gold_diagnostics_report(lk.root_dir())
             .expect("load diag")
@@ -2671,6 +2861,152 @@ mod tests {
             .expect("risk report");
         assert!(!risk.sanctioned_entities.is_empty());
         assert!(!risk.amendment_to_contractor_chains.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dca_committed_emits_reserve_unknown_and_trajectory_prevents_lookahead_or_operator_jump() {
+        let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_wave2a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db_path = tmp.join("capiba.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat).expect("offline fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, metadata_json, created_at)
+                 VALUES ('br-pe-wave2a-test', NULL, 'municipality', 'Wave 2A Test', '{\"uf\":\"PE\"}', '2023-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // População registrada APENAS em 2025: não pode vazar via lookahead para 2023
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, updated_at)
+                 VALUES
+                    ('br-pe-wave2a-test', 'ideb_anos_iniciais', 50000, 'nota', 2023, 'INEP', 0, '2023-12-01T00:00:00Z'),
+                    ('br-pe-wave2a-test', 'ideb_anos_iniciais', 50000, 'nota', 2024, 'INEP', 0, '2024-12-01T00:00:00Z'),
+                    ('br-pe-wave2a-test', 'populacao_total', 320000000, 'hab', 2025, 'IBGE', 0, '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            // DCA comprometido (auth == comm) em 2023 e 2024: nunca deve fabricar reserve_known = true
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, budget_basis, source_name, updated_at)
+                 VALUES
+                    ('br-pe-wave2a-test', 'educacao', 2023, '12', 50000000, 50000000, 40000000, 40000000, 'dca_committed', 'SICONFI', '2024-01-01T00:00:00Z'),
+                    ('br-pe-wave2a-test', 'educacao', 2024, '12', 50000000, 50000000, 40000000, 40000000, 'dca_committed', 'SICONFI', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Excede 250 municípios para preservar snapshots pré-existentes no teste de fallback por eixo
+            for i in 0..255 {
+                let d_id = format!("br-zz-dummy-{i}");
+                let d_name = format!("Dummy {i}");
+                tx.execute(
+                    "INSERT INTO territories (id, parent_id, level, name, metadata_json, created_at)
+                     VALUES (?1, NULL, 'municipality', ?2, '{\"uf\":\"ZZ\"}', '2023-01-01T00:00:00Z')",
+                    &[
+                        capiba_store::sql_db::SqlParam::from(d_id.as_str()),
+                        capiba_store::sql_db::SqlParam::from(d_name.as_str()),
+                    ],
+                )?;
+            }
+            // Snapshot com s_gov_ppm muito inferior (ex.: 150_000) não pode causar salto de operador em 2024/2025
+            // enquanto snap_vital (600_000) resgata o eixo ausente em 2025 via fallback por eixo
+            tx.execute(
+                "INSERT INTO territory_stoch_snapshots (territory_id, territory_name, territory_level, uf_code, level1_packed_byte, reputation_verdict, s_epi_ppm, s_vital_ppm, s_gov_ppm, leontief_floor_ppm, critical_vital_alert, computed_at)
+                 VALUES ('br-pe-wave2a-test', 'Wave 2A Test', 'municipality', 'PE', 0, 'Em Alerta', 500000, 600000, 150000, 150000, 0, '2025-07-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed wave2a");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync wave2a");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-wave2a-test", 2020, 2030)
+            .expect("load traj");
+        let p2023 = traj.points.iter().find(|p| p.valid_year == 2023).expect("2023");
+        let p2024 = traj.points.iter().find(|p| p.valid_year == 2024).expect("2024");
+        let p2025 = traj.points.iter().find(|p| p.valid_year == 2025).expect("2025");
+
+        let silver_ind_rows = capiba_lakehouse::iceberg_parquet::read_silver_indicators_parquet(
+            &lk.root_dir()
+                .join("warehouse/capiba/silver_official_indicators/latest.parquet"),
+        )
+        .expect("read silver_official_indicators parquet");
+        let pop_for_year = |yr: i32| -> Option<i64> {
+            silver_ind_rows.iter().find_map(|row| match row {
+                capiba_lakehouse::iceberg::SilverRow::OfficialIndicator {
+                    territory_id,
+                    valid_year,
+                    population_n,
+                    ..
+                } if territory_id == "br-pe-wave2a-test" && *valid_year == yr => *population_n,
+                _ => None,
+            })
+        };
+
+        assert!(!p2023.reserve_known);
+        assert_eq!(p2023.reserve_i64, 0);
+        assert!(!p2024.reserve_known);
+        assert_eq!(p2024.reserve_i64, 0);
+
+        assert_eq!(pop_for_year(2023), None, "2025 pop must not leak back to 2023");
+        assert_eq!(pop_for_year(2024), None, "2025 pop must not leak back to 2024");
+        assert_eq!(pop_for_year(2025), Some(32_000));
+
+        assert_eq!(
+            p2023.s_gov_ppm,
+            Some(800_000),
+            "LOA 40M/50M em 2023 deve resultar em s_gov_ppm = 800_000"
+        );
+        assert_eq!(
+            p2024.s_gov_ppm,
+            Some(800_000),
+            "unchanged indicators/LOA must produce homogeneous s_gov_ppm without snapshot jump"
+        );
+        assert_eq!(
+            p2025.s_gov_ppm,
+            Some(800_000),
+            "latest_yr 2025 must carry homogeneous as-of LOA (800_000) instead of snapshot jump (150_000)"
+        );
+        assert_ne!(p2025.s_gov_ppm, Some(150_000));
+        assert_eq!(
+            p2025.s_vital_ppm,
+            Some(600_000),
+            "per-axis fallback must rescue missing vital axis on latest_yr without spurious Quarantine"
+        );
+
+        // Omissão verificada em territory_data_provenance deve reduzir s_gov_ppm no histórico
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, reference_year, records_count, checked_at)
+                 VALUES ('br-pe-wave2a-test', 'A', 'pncp_contracts', 'PNCP', 'entity_omission_verified', 2024, 0, '2024-06-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("insert omission provenance");
+        let rep_om = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync wave2a omission");
+        let lk_om = CapibaLakehouse::open_local(PathBuf::from(&rep_om.lakehouse_dir));
+        let traj_om = lk_om
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-wave2a-test", 2020, 2030)
+            .expect("load traj omission");
+        let p2023_om = traj_om.points.iter().find(|p| p.valid_year == 2023).expect("2023 om");
+        let p2024_om = traj_om.points.iter().find(|p| p.valid_year == 2024).expect("2024 om");
+        assert_eq!(p2023_om.s_gov_ppm, Some(800_000), "omissão de 2024 não pode vazar retroativamente para 2023");
+        assert!(
+            p2024_om.s_gov_ppm.is_some_and(|v| v < 800_000),
+            "entity_omission_verified em 2024 deve reduzir s_gov_ppm em 2024: got {:?}",
+            p2024_om.s_gov_ppm
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

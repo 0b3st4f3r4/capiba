@@ -52,7 +52,9 @@ impl GraphEntityKind {
 pub enum GraphEdgeKind {
     PartnerOf,
     ContractedBy,
+    ContractInTerritory,
     FundedByAmendment,
+    AmendmentToTerritory,
     MandateInTerritory,
     NominalMatchHomonymyCheck,
     SanctionedBy,
@@ -93,6 +95,12 @@ pub struct GraphRiskReport {
     #[serde(default)]
     pub sanctioned_entities: Vec<String>,
     pub homonymy_verification_required: bool,
+    #[serde(default)]
+    pub linked_contract_flow_cents: i64,
+    #[serde(default)]
+    pub linked_amendment_flow_cents: i64,
+    #[serde(default)]
+    pub linked_sanction_stock_cents: i64,
     pub total_linked_cents: i64,
     pub graph_sha256_hex: String,
 }
@@ -178,22 +186,103 @@ impl CsrCivicGraph {
             }
         }
 
-        // 2. Mandatos TSE (para verificação de homonímia + emendas)
-        let m_rows = query("SELECT id, holder_name, role_title FROM mandates")?;
-        let mut mandate_by_norm_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        // Pré-carrega contratos, emendas e escopo territorial para filtrar homonímia QSA x TSE
+        let terr_rows =
+            query("SELECT id, parent_id, COALESCE(metadata_json, '{}') FROM territories")?;
+        let mut terr_meta_map: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
+        for r in &terr_rows {
+            terr_meta_map.insert(r.get_string(0)?, (r.get_opt_string(1)?, r.get_string(2)?));
+        }
+
+        let pc_rows = query(
+            "SELECT id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    initial_value_cents + amendments_value_cents AS total_cents
+             FROM public_contracts",
+        )?;
+        let am_rows = query(
+            "SELECT id, mandate_id, territory_id, allocated_cents
+             FROM parliamentary_amendments",
+        )?;
+        let au_rows = query("SELECT id, scope_level FROM authority_units")?;
+        let at_rows = query("SELECT authority_unit_id, territory_id FROM authority_territories")?;
+        let mtv_rows = query("SELECT mandate_id, territory_id FROM mandate_territory_votes")?;
+
+        let mut scope_by_authority: BTreeMap<String, String> = BTreeMap::new();
+        for r in &au_rows {
+            scope_by_authority.insert(r.get_string(0)?, r.get_string(1)?);
+        }
+        let mut territories_by_authority: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &at_rows {
+            territories_by_authority
+                .entry(r.get_string(0)?)
+                .or_default()
+                .insert(r.get_string(1)?);
+        }
+        let mut territories_by_contractor: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &pc_rows {
+            let cid = r.get_string(2)?;
+            let aid = r.get_string(3)?;
+            let tid = r.get_string(4)?;
+            territories_by_contractor
+                .entry(cid)
+                .or_default()
+                .insert(tid.clone());
+            territories_by_authority.entry(aid).or_default().insert(tid);
+        }
+        let mut territories_by_mandate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &mtv_rows {
+            territories_by_mandate
+                .entry(r.get_string(0)?)
+                .or_default()
+                .insert(r.get_string(1)?);
+        }
+        for r in &am_rows {
+            territories_by_mandate
+                .entry(r.get_string(1)?)
+                .or_default()
+                .insert(r.get_string(2)?);
+        }
+
+        // 2. Mandatos TSE (para verificação de homonímia com escopo territorial + emendas)
+        struct MandateScope {
+            id: String,
+            scope_level: String,
+            territories: BTreeSet<String>,
+            ufs: BTreeSet<String>,
+        }
+        let m_rows = query("SELECT id, authority_unit_id, holder_name, role_title FROM mandates")?;
+        let mut mandate_by_norm_name: BTreeMap<String, Vec<MandateScope>> = BTreeMap::new();
         for r in &m_rows {
             let mid = r.get_string(0)?;
-            let holder = r.get_string(1)?;
-            let role = r.get_string(2)?;
+            let aid = r.get_string(1)?;
+            let holder = r.get_string(2)?;
+            let role = r.get_string(3)?;
             nodes.push(GraphNode {
                 kind: GraphEntityKind::Mandate,
                 id: mid.clone(),
                 label: format!("{holder} ({role})"),
             });
+            let mut m_terrs = territories_by_mandate.get(&mid).cloned().unwrap_or_default();
+            if let Some(a_terrs) = territories_by_authority.get(&aid) {
+                m_terrs.extend(a_terrs.iter().cloned());
+            }
+            let m_ufs: BTreeSet<String> = m_terrs
+                .iter()
+                .filter_map(|tid| resolve_uf_for_territory(tid, &terr_meta_map))
+                .collect();
+            let scope_level = scope_by_authority
+                .get(&aid)
+                .cloned()
+                .unwrap_or_default();
             mandate_by_norm_name
                 .entry(normalize_pt_ascii(&holder))
                 .or_default()
-                .push((mid, holder));
+                .push(MandateScope {
+                    id: mid,
+                    scope_level,
+                    territories: m_terrs,
+                    ufs: m_ufs,
+                });
         }
 
         // 3. Sócios QSA
@@ -213,37 +302,48 @@ impl CsrCivicGraph {
                 from_kind: GraphEntityKind::Partner,
                 from_id: pdoc_hash.clone(),
                 to_kind: GraphEntityKind::Contractor,
-                to_id: cid,
+                to_id: cid.clone(),
                 edge_kind: GraphEdgeKind::PartnerOf,
                 weight_cents: 0,
             });
             let norm = normalize_pt_ascii(&pname);
-            if let Some(matches) = mandate_by_norm_name.get(&norm) {
-                for (mid, _mholder) in matches {
-                    edges.push(GraphEdgeInput {
-                        from_kind: GraphEntityKind::Partner,
-                        from_id: pdoc_hash.clone(),
-                        to_kind: GraphEntityKind::Mandate,
-                        to_id: mid.clone(),
-                        edge_kind: GraphEdgeKind::NominalMatchHomonymyCheck,
-                        weight_cents: 0,
-                    });
+            if norm.split_whitespace().count() >= 2
+                && let Some(matches) = mandate_by_norm_name.get(&norm)
+            {
+                let c_terrs = territories_by_contractor
+                    .get(&cid)
+                    .cloned()
+                    .unwrap_or_default();
+                let c_ufs: BTreeSet<String> = c_terrs
+                    .iter()
+                    .filter_map(|tid| resolve_uf_for_territory(tid, &terr_meta_map))
+                    .collect();
+                for m in matches {
+                    let shares_tid = c_terrs.iter().any(|t| m.territories.contains(t));
+                    let shares_uf = c_ufs.iter().any(|u| m.ufs.contains(u));
+                    let unscoped_federal =
+                        m.scope_level == "federal" && m.ufs.is_empty();
+                    if shares_tid || shares_uf || unscoped_federal {
+                        edges.push(GraphEdgeInput {
+                            from_kind: GraphEntityKind::Partner,
+                            from_id: pdoc_hash.clone(),
+                            to_kind: GraphEntityKind::Mandate,
+                            to_id: m.id.clone(),
+                            edge_kind: GraphEdgeKind::NominalMatchHomonymyCheck,
+                            weight_cents: 0,
+                        });
+                    }
                 }
             }
         }
 
-        // 4. Contratos PNCP
-        let pc_rows = query(
-            "SELECT id, contract_number, contractor_id, territory_id,
-                    initial_value_cents + amendments_value_cents AS total_cents
-             FROM public_contracts",
-        )?;
+        // 4. Contratos PNCP (peso atribuído somente à aresta Contractor -> Contract para não duplicar em 2+ saltos)
         for r in &pc_rows {
             let ctrid = r.get_string(0)?;
             let cnum = r.get_string(1)?;
             let cid = r.get_string(2)?;
-            let tid = r.get_string(3)?;
-            let tot_cents = r.get_i64(4)?;
+            let tid = r.get_string(4)?;
+            let tot_cents = r.get_i64(5)?;
             nodes.push(GraphNode {
                 kind: GraphEntityKind::Contract,
                 id: ctrid.clone(),
@@ -267,16 +367,12 @@ impl CsrCivicGraph {
                 from_id: ctrid,
                 to_kind: GraphEntityKind::Territory,
                 to_id: tid,
-                edge_kind: GraphEdgeKind::ContractedBy,
-                weight_cents: tot_cents,
+                edge_kind: GraphEdgeKind::ContractInTerritory,
+                weight_cents: 0,
             });
         }
 
-        // 5. Emendas Parlamentares
-        let am_rows = query(
-            "SELECT id, mandate_id, territory_id, allocated_cents
-             FROM parliamentary_amendments",
-        )?;
+        // 5. Emendas Parlamentares (peso atribuído somente à aresta Mandate -> Amendment)
         for r in &am_rows {
             let amid = r.get_string(0)?;
             let mid = r.get_string(1)?;
@@ -305,13 +401,56 @@ impl CsrCivicGraph {
                 from_id: amid,
                 to_kind: GraphEntityKind::Territory,
                 to_id: tid,
-                edge_kind: GraphEdgeKind::MandateInTerritory,
-                weight_cents: alloc_cents,
+                edge_kind: GraphEdgeKind::AmendmentToTerritory,
+                weight_cents: 0,
             });
         }
 
         self.rebuild_from_edges(&nodes, &edges)
     }
+}
+
+fn extract_uf_from_territory_id(tid: &str) -> Option<String> {
+    let mut parts = tid.split('-');
+    if parts.next() != Some("br") {
+        return None;
+    }
+    let uf = parts.next()?;
+    (uf.len() == 2 && uf.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| uf.to_ascii_uppercase())
+}
+
+fn resolve_uf_for_territory(
+    tid: &str,
+    terr_meta_map: &BTreeMap<String, (Option<String>, String)>,
+) -> Option<String> {
+    if let Some(uf) = extract_uf_from_territory_id(tid) {
+        return Some(uf);
+    }
+    let mut cur_opt = Some(tid.to_owned());
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..16 {
+        let cur = cur_opt.take()?;
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        if let Some(uf) = extract_uf_from_territory_id(&cur) {
+            return Some(uf);
+        }
+        let Some((parent_opt, meta_raw)) = terr_meta_map.get(&cur) else {
+            break;
+        };
+        if let Ok(meta) = serde_json::from_str::<Value>(meta_raw)
+            && let Some(uf_str) = meta.get("uf").and_then(Value::as_str)
+        {
+            let uf_trim = uf_str.trim();
+            if uf_trim.len() == 2 && uf_trim.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Some(uf_trim.to_ascii_uppercase());
+            }
+        }
+        cur_opt = parent_opt.clone();
+    }
+    None
 }
 
 fn normalize_sanction_issuer(raw: &str, default_issuer: &str) -> String {
@@ -625,12 +764,16 @@ impl CivicGraphPort for CsrCivicGraph {
         dist[root_idx as usize] = Some(0);
         queue.push_back(root_idx);
 
-        let mut partner_to_contractors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut partner_to_contractors: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
         let mut amendment_chains: BTreeSet<String> = BTreeSet::new();
         let mut nominal_matches: BTreeSet<String> = BTreeSet::new();
         let mut sanctioned_entities: BTreeSet<String> = BTreeSet::new();
-        let mut seen_weighted_edges: BTreeSet<(u32, u32, GraphEdgeKind)> = BTreeSet::new();
-        let mut total_linked_cents: i64 = 0;
+        let mut seen_contract_nodes: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_amendment_nodes: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_sanction_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut linked_contract_flow_cents: i64 = 0;
+        let mut linked_amendment_flow_cents: i64 = 0;
+        let mut linked_sanction_stock_cents: i64 = 0;
         let mut visited_count = 0usize;
 
         while let Some(u) = queue.pop_front() {
@@ -646,28 +789,70 @@ impl CivicGraphPort for CsrCivicGraph {
                 let ek = g.edge_kinds[idx];
                 let w = g.edge_weights_cents[idx];
 
-                let edge_pair = if u <= v { (u, v, ek) } else { (v, u, ek) };
-                if seen_weighted_edges.insert(edge_pair) {
-                    total_linked_cents = total_linked_cents.saturating_add(w);
-                }
-
                 let nu = &g.nodes[u as usize];
                 let nv = &g.nodes[v as usize];
+
+                if w > 0 {
+                    match ek {
+                        GraphEdgeKind::ContractedBy | GraphEdgeKind::ContractInTerritory => {
+                            let contract_node_opt = if nu.kind == GraphEntityKind::Contract {
+                                Some(u)
+                            } else if nv.kind == GraphEntityKind::Contract {
+                                Some(v)
+                            } else {
+                                None
+                            };
+                            if let Some(c_idx) = contract_node_opt
+                                && seen_contract_nodes.insert(c_idx)
+                            {
+                                linked_contract_flow_cents =
+                                    linked_contract_flow_cents.saturating_add(w);
+                            }
+                        }
+                        GraphEdgeKind::FundedByAmendment
+                        | GraphEdgeKind::AmendmentToTerritory
+                        | GraphEdgeKind::MandateInTerritory => {
+                            let amend_node_opt = if nu.kind == GraphEntityKind::Amendment {
+                                Some(u)
+                            } else if nv.kind == GraphEntityKind::Amendment {
+                                Some(v)
+                            } else {
+                                None
+                            };
+                            if let Some(a_idx) = amend_node_opt
+                                && seen_amendment_nodes.insert(a_idx)
+                            {
+                                linked_amendment_flow_cents =
+                                    linked_amendment_flow_cents.saturating_add(w);
+                            }
+                        }
+                        GraphEdgeKind::SanctionedBy => {
+                            let edge_pair = if u <= v { (u, v) } else { (v, u) };
+                            if seen_sanction_edges.insert(edge_pair) {
+                                linked_sanction_stock_cents =
+                                    linked_sanction_stock_cents.saturating_add(w);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
 
                 if ek == GraphEdgeKind::PartnerOf {
                     if nu.kind == GraphEntityKind::Partner
                         && nv.kind == GraphEntityKind::Contractor
                     {
                         partner_to_contractors
-                            .entry(nu.label.clone())
-                            .or_default()
+                            .entry(nu.id.clone())
+                            .or_insert_with(|| (nu.label.clone(), BTreeSet::new()))
+                            .1
                             .insert(nv.label.clone());
                     } else if nv.kind == GraphEntityKind::Partner
                         && nu.kind == GraphEntityKind::Contractor
                     {
                         partner_to_contractors
-                            .entry(nv.label.clone())
-                            .or_default()
+                            .entry(nv.id.clone())
+                            .or_insert_with(|| (nv.label.clone(), BTreeSet::new()))
+                            .1
                             .insert(nu.label.clone());
                     }
                 }
@@ -683,7 +868,9 @@ impl CivicGraphPort for CsrCivicGraph {
                 }
                 if matches!(
                     ek,
-                    GraphEdgeKind::FundedByAmendment | GraphEdgeKind::MandateInTerritory
+                    GraphEdgeKind::FundedByAmendment
+                        | GraphEdgeKind::AmendmentToTerritory
+                        | GraphEdgeKind::MandateInTerritory
                 ) {
                     amendment_chains.insert(format!("{} -> {}", nu.label, nv.label));
                 }
@@ -704,15 +891,17 @@ impl CivicGraphPort for CsrCivicGraph {
         }
 
         let shared_partner_rings: Vec<String> = partner_to_contractors
-            .into_iter()
+            .into_values()
             .filter(|(_, ctrs)| ctrs.len() > 1)
-            .map(|(partner, ctrs)| {
+            .map(|(partner_label, ctrs)| {
                 let joined: Vec<String> = ctrs.into_iter().collect();
-                format!("Sócio comum '{partner}' em [{}]", joined.join(", "))
+                format!("Sócio comum '{partner_label}' em [{}]", joined.join(", "))
             })
             .collect();
 
         let homonymy_verification_required = !nominal_matches.is_empty();
+        let total_linked_cents =
+            linked_contract_flow_cents.saturating_add(linked_amendment_flow_cents);
 
         Ok(GraphRiskReport {
             root: g.nodes[root_idx as usize].clone(),
@@ -723,6 +912,9 @@ impl CivicGraphPort for CsrCivicGraph {
             nominal_mandate_matches: nominal_matches.into_iter().collect(),
             sanctioned_entities: sanctioned_entities.into_iter().collect(),
             homonymy_verification_required,
+            linked_contract_flow_cents,
+            linked_amendment_flow_cents,
+            linked_sanction_stock_cents,
             total_linked_cents,
             graph_sha256_hex: g.graph_sha256_hex.clone(),
         })
@@ -923,6 +1115,256 @@ mod tests {
         assert!(rep.sanctioned_entities.iter().any(|s| s.contains("CNJ CNIA")));
         assert!(rep.sanctioned_entities.iter().any(|s| s.contains("IBAMA AUTO_INFRACAO IB-77")));
         assert!(rep.sanctioned_entities.iter().any(|s| s.contains("PGFN SIDA CDA-999")));
+        assert_eq!(rep.linked_contract_flow_cents, 1_000_000);
+        assert_eq!(rep.total_linked_cents, 1_000_000);
+        assert_eq!(
+            rep.linked_sanction_stock_cents, 850_000,
+            "multi-issuer sanctions (CGU 100k + IBAMA 250k + PGFN 500k) must all sum without collapse"
+        );
+    }
+
+    #[test]
+    fn homonym_partners_with_distinct_pdoc_hash_do_not_form_false_ring() {
+        let graph = CsrCivicGraph::new();
+        let nodes = vec![
+            GraphNode {
+                kind: GraphEntityKind::Territory,
+                id: String::from("br-pe-recife"),
+                label: String::from("Recife"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("c1"),
+                label: String::from("Empresa Alfa"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("c2"),
+                label: String::from("Empresa Beta"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contract,
+                id: String::from("k1"),
+                label: String::from("CT-1"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contract,
+                id: String::from("k2"),
+                label: String::from("CT-2"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Partner,
+                id: String::from("pdoc-1"),
+                label: String::from("João da Silva"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Partner,
+                id: String::from("pdoc-2"),
+                label: String::from("João da Silva"),
+            },
+        ];
+        let edges = vec![
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Partner,
+                from_id: String::from("pdoc-1"),
+                to_kind: GraphEntityKind::Contractor,
+                to_id: String::from("c1"),
+                edge_kind: GraphEdgeKind::PartnerOf,
+                weight_cents: 0,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Partner,
+                from_id: String::from("pdoc-2"),
+                to_kind: GraphEntityKind::Contractor,
+                to_id: String::from("c2"),
+                edge_kind: GraphEdgeKind::PartnerOf,
+                weight_cents: 0,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contractor,
+                from_id: String::from("c1"),
+                to_kind: GraphEntityKind::Contract,
+                to_id: String::from("k1"),
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: 100_000,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contract,
+                from_id: String::from("k1"),
+                to_kind: GraphEntityKind::Territory,
+                to_id: String::from("br-pe-recife"),
+                edge_kind: GraphEdgeKind::ContractInTerritory,
+                weight_cents: 0,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contractor,
+                from_id: String::from("c2"),
+                to_kind: GraphEntityKind::Contract,
+                to_id: String::from("k2"),
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: 200_000,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contract,
+                from_id: String::from("k2"),
+                to_kind: GraphEntityKind::Territory,
+                to_id: String::from("br-pe-recife"),
+                edge_kind: GraphEdgeKind::ContractInTerritory,
+                weight_cents: 0,
+            },
+        ];
+        graph.rebuild_from_edges(&nodes, &edges).unwrap();
+        let rep = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 4)
+            .unwrap();
+        assert!(
+            rep.shared_partner_rings.is_empty(),
+            "homonym partners with distinct pdoc_hash must not form a false ring: {:?}",
+            rep.shared_partner_rings
+        );
+    }
+
+    #[test]
+    fn homonymy_mandate_match_respects_territorial_uf_scope() {
+        let conn = Connection::open_in_memory().expect("mem");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        db.init_schema().expect("schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES
+                    ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z'),
+                    ('recife-rpa-1', 'br-pe-recife', 'neighborhood', 'RPA 1 Recife', '2026-01-01T00:00:00Z'),
+                    ('br-pe-olinda', NULL, 'municipality', 'Olinda', '2026-01-01T00:00:00Z'),
+                    ('br-rs-porto-alegre', NULL, 'municipality', 'Porto Alegre', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educação', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES
+                    ('pref-recife', 'Pref Recife', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z'),
+                    ('cam-olinda', 'Câmara Olinda', 'legislative', 'legislative_house', 'municipal', '2026-01-01T00:00:00Z'),
+                    ('cam-poa', 'Câmara POA', 'legislative', 'legislative_house', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES
+                    ('cam-olinda', 'br-pe-olinda', 'primary'),
+                    ('cam-poa', 'br-rs-porto-alegre', 'primary')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, status, created_at)
+                 VALUES
+                    ('m-pe', 'cam-olinda', 'Carlos Alberto Santos', 'Vereador PE', '2025-01-01', 'active', '2025-01-01T00:00:00Z'),
+                    ('m-rs', 'cam-poa', 'Carlos Alberto Santos', 'Vereador RS', '2025-01-01', 'active', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-pe', '11.222.333/0001-44', 'Construtora PE LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name)
+                 VALUES ('ctr-pe', 'Carlos Alberto Santos', 'doc-carlos-pe', 'Sócio', 2025, 'RFB')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-pe', 'CT-PE', 'ctr-pe', 'pref-recife', 'recife-rpa-1', 'educacao', 'Obra', 100000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed scope");
+
+        let graph = CsrCivicGraph::new();
+        graph.rebuild_from_sql(&db).expect("rebuild");
+        let rep = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Contractor, "ctr-pe", 2)
+            .expect("analyze");
+        assert!(rep.homonymy_verification_required);
+        assert_eq!(rep.nominal_mandate_matches.len(), 1);
+        assert!(rep.nominal_mandate_matches[0].contains("Vereador PE"));
+        assert!(!rep.nominal_mandate_matches[0].contains("Vereador RS"));
+    }
+
+    #[test]
+    fn bfs_does_not_double_count_flows_and_separates_sanction_stock() {
+        let conn = Connection::open_in_memory().expect("mem");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        db.init_schema().expect("schema");
+
+        let meta = serde_json::json!({
+            "cgu_sanctions": [
+                {"registry": "CEIS", "code": "9001", "category": "IMPEDIMENTO", "fine_cents": 500_000}
+            ]
+        })
+        .to_string();
+
+        db.in_transaction(|tx| {
+            use capiba_store::sql_db::SqlParam;
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educação', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-recife', 'Pref Recife', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, status, created_at)
+                 VALUES ('m-rec', 'pref-recife', 'Maria Silva Sauro', 'Prefeita', '2025-01-01', 'active', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-flow', '33.444.555/0001-66', 'Fluxo LTDA', 'PNCP', ?1, '2026-01-01T00:00:00Z')",
+                &[SqlParam::from(meta.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-flow', 'CT-FLOW', 'ctr-flow', 'pref-recife', 'br-pe-recife', 'educacao', 'Obra', 1_000_000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO parliamentary_amendments (id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at)
+                 VALUES ('am-flow', 'm-rec', 'br-pe-recife', 'educacao', 2026, 300_000, 0, 'Emenda teste', 'Transparencia', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed flow");
+
+        let graph = CsrCivicGraph::new();
+        graph.rebuild_from_sql(&db).expect("rebuild");
+        let rep = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 4)
+            .expect("analyze");
+        assert_eq!(rep.linked_contract_flow_cents, 1_000_000);
+        assert_eq!(rep.linked_amendment_flow_cents, 300_000);
+        assert_eq!(rep.total_linked_cents, 1_300_000);
+        assert_eq!(rep.linked_sanction_stock_cents, 500_000);
+
+        let g = graph.inner.read().unwrap();
+        assert!(g.edge_kinds.contains(&GraphEdgeKind::ContractInTerritory));
+        assert!(g.edge_kinds.contains(&GraphEdgeKind::AmendmentToTerritory));
+        assert!(!g.edge_kinds.contains(&GraphEdgeKind::MandateInTerritory));
     }
 
     #[cfg(feature = "postgres")]
