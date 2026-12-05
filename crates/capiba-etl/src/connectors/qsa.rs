@@ -4,17 +4,17 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
 use chrono::{Datelike, Utc};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::hash::sha256_hex;
 use crate::common::http::build_http_client;
-use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance};
+use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QsaPartner {
@@ -276,19 +276,28 @@ pub async fn sync_qsa_for_contractors(
     online: bool,
     limit: usize,
 ) -> StoreResult<QsaSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_qsa_for_contractors_db(&db, online, limit).await
+}
+
+/// Versão dual-SQL de [`sync_qsa_for_contractors`] operando sobre [`CivicSqlDb`].
+pub async fn sync_qsa_for_contractors_db(
+    db: &CivicSqlDb,
+    online: bool,
+    limit: usize,
+) -> StoreResult<QsaSyncReport> {
     let candidates: Vec<(String, String)> = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        let mut stmt = conn.prepare(
+        db.init_schema()?;
+        let rows = db.query_rows(
             "SELECT c.id, c.cnpj
              FROM contractors c
              WHERE NOT EXISTS (SELECT 1 FROM contractor_partners_qsa q WHERE q.contractor_id = c.id)
              LIMIT ?1",
+            &[SqlParam::from(limit as i64)],
         )?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        rows.into_iter()
+            .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+            .collect::<StoreResult<Vec<_>>>()?
     };
 
     let mut checked = 0_usize;
@@ -299,21 +308,18 @@ pub async fn sync_qsa_for_contractors(
         checked += 1;
         if let Some(res) = fetch_rfb_qsa_for_cnpj(&cnpj, online).await {
             let now = utc_now_iso();
-            let mut conn = open_connection(db_path)?;
-            let tx = conn.transaction()?;
-            if let Some(ref inicio) = res.data_inicio_atividade {
-                // Registra data de abertura real no source_name para auditoria < 180 dias
-                tx.execute(
-                    "UPDATE contractors SET source_name = ?1 WHERE id = ?2",
-                    params![format!("Receita Federal QSA (Abertura: {inicio})"), cid],
-                )?;
-            }
-            {
-                let mut qstmt = tx.prepare(
-                    "INSERT OR IGNORE INTO contractor_partners_qsa (
-                        contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
-                     ) VALUES (?1, ?2, ?3, ?4, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')",
-                )?;
+            let inserted = db.in_transaction(|tx| {
+                if let Some(ref inicio) = res.data_inicio_atividade {
+                    // Registra data de abertura real no source_name para auditoria < 180 dias
+                    tx.execute(
+                        "UPDATE contractors SET source_name = ?1 WHERE id = ?2",
+                        &[
+                            SqlParam::from(format!("Receita Federal QSA (Abertura: {inicio})")),
+                            SqlParam::from(&cid),
+                        ],
+                    )?;
+                }
+                let mut ins_cnt = 0_usize;
                 for p in &res.partners {
                     let doc_sig = format!(
                         "{}|{}",
@@ -325,34 +331,42 @@ pub async fn sync_qsa_for_contractors(
                         .qualificacao
                         .as_deref()
                         .unwrap_or("Sócio-Administrador");
-                    let changed = qstmt.execute(params![cid, p.nome_socio, doc_hash, role])?;
-                    partners_inserted += changed;
+                    let changed = tx.execute(
+                        "INSERT INTO contractor_partners_qsa (
+                            contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
+                         ) VALUES (?1, ?2, ?3, ?4, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')
+                         ON CONFLICT DO NOTHING",
+                        &[
+                            SqlParam::from(&cid),
+                            SqlParam::from(&p.nome_socio),
+                            SqlParam::from(doc_hash),
+                            SqlParam::from(role),
+                        ],
+                    )?;
+                    ins_cnt += changed as usize;
                 }
-            }
-            // Atualiza proveniência `rfb_qsa` dos territórios onde essa contratada possui contratos
-            let terrs: Vec<String> = {
-                let mut ts = tx.prepare(
+                // Atualiza proveniência `rfb_qsa` dos territórios onde essa contratada possui contratos
+                let terr_rows = tx.query_rows(
                     "SELECT DISTINCT territory_id FROM public_contracts WHERE contractor_id = ?1",
+                    &[SqlParam::from(&cid)],
                 )?;
-                let rows: Vec<String> = ts
-                    .query_map([&cid], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
-            let outcome = classify_qsa_company_outcome(&res);
-            for tid in terrs {
-                record_outcome_provenance(
-                    &tx,
-                    &tid,
-                    "A",
-                    "rfb_qsa",
-                    "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
-                    &outcome,
-                    |v| v.len() as i64,
-                    &now,
-                )?;
-            }
-            tx.commit()?;
+                let outcome = classify_qsa_company_outcome(&res);
+                for tr in terr_rows {
+                    let tid = tr.get_string(0)?;
+                    record_outcome_provenance_db(
+                        tx,
+                        &tid,
+                        "A",
+                        "rfb_qsa",
+                        "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
+                        &outcome,
+                        |v| v.len() as i64,
+                        &now,
+                    )?;
+                }
+                Ok(ins_cnt)
+            })?;
+            partners_inserted += inserted;
             enriched += 1;
         }
     }
@@ -364,8 +378,6 @@ pub async fn sync_qsa_for_contractors(
     })
 }
 
-
-
 /// Calcula o hash determinístico do sócio para deduplicação idempotente em `contractor_partners_qsa`.
 pub fn compute_qsa_partner_doc_hash(partner_name: &str, doc_masked: Option<&str>) -> String {
     let doc_sig = format!(
@@ -376,35 +388,41 @@ pub fn compute_qsa_partner_doc_hash(partner_name: &str, doc_masked: Option<&str>
     sha256_hex(doc_sig.as_bytes())
 }
 
+#[allow(dead_code)]
 pub(crate) fn persist_qsa_company_result(
     tx: &Connection,
+    contractor_id: &str,
+    res: &QsaCompanyResult,
+) -> StoreResult<usize> {
+    persist_qsa_company_result_db(&SqliteConnRef(tx), contractor_id, res)
+}
+
+pub(crate) fn persist_qsa_company_result_db(
+    tx: &impl SqlExec,
     contractor_id: &str,
     res: &QsaCompanyResult,
 ) -> StoreResult<usize> {
     if let Some(ref inicio) = res.data_inicio_atividade {
         tx.execute(
             "UPDATE contractors SET source_name = ?1 WHERE id = ?2",
-            params![format!("Receita Federal QSA (Abertura: {inicio})"), contractor_id],
+            &[
+                SqlParam::from(format!("Receita Federal QSA (Abertura: {inicio})")),
+                SqlParam::from(contractor_id),
+            ],
         )?;
     }
 
-    let mut existing_hashes: HashSet<String> = {
-        let mut q = tx.prepare(
+    let mut existing_hashes: HashSet<String> = tx
+        .query_rows(
             "SELECT partner_doc_hash FROM contractor_partners_qsa WHERE contractor_id = ?1",
-        )?;
-        let rows: Vec<String> = q
-            .query_map([contractor_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter().collect()
-    };
+            &[SqlParam::from(contractor_id)],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_string(0).ok())
+        .collect();
 
     let ref_year = i64::from(Utc::now().year());
     let mut inserted = 0_usize;
-    let mut ins = tx.prepare(
-        "INSERT INTO contractor_partners_qsa (
-            contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'Receita Federal — Dados Abertos CNPJ/QSA')",
-    )?;
 
     for p in &res.partners {
         let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, p.doc_masked.as_deref());
@@ -416,8 +434,20 @@ pub(crate) fn persist_qsa_company_result(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Sócio-Administrador");
-        ins.execute(params![contractor_id, p.nome_socio, doc_hash, role, ref_year])?;
-        inserted += 1;
+        let changed = tx.execute(
+            "INSERT INTO contractor_partners_qsa (
+                contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'Receita Federal — Dados Abertos CNPJ/QSA')
+             ON CONFLICT DO NOTHING",
+            &[
+                SqlParam::from(contractor_id),
+                SqlParam::from(&p.nome_socio),
+                SqlParam::from(doc_hash),
+                SqlParam::from(role),
+                SqlParam::from(ref_year),
+            ],
+        )?;
+        inserted += changed as usize;
     }
 
     Ok(inserted)

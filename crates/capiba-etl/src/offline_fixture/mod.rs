@@ -7,13 +7,12 @@ pub mod territory_seed;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use capiba_store::db::{init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::{
-    append_event, create_signed_checkpoint, utc_now_iso, verify_chain,
+    append_event_tx, create_signed_checkpoint_tx, utc_now_iso, verify_chain_db,
 };
 use capiba_store::pqc::HybridKeypair;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -124,12 +123,52 @@ struct RpaAnalytics {
 
 /// Fixture síncrona 100% determinística offline (exclusiva para testes sem rede).
 pub fn run_offline_fixture(db_path: &Path, static_dir: &Path) -> StoreResult<EtlRunReport> {
-    let opts = EtlOptions {
-        db_path: db_path.to_path_buf(),
-        static_dir: static_dir.to_path_buf(),
-        online: false,
-        signing_seed: String::from("capiba-test-pqc-signing-seed-v1"),
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir DB: {e}")))?;
+    }
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    run_offline_fixture_db_inner(
+        &db,
+        &db_path.display().to_string(),
+        static_dir,
+        "capiba-test-pqc-signing-seed-v1",
+    )
+}
+
+/// Versão dual-SQL de [`run_offline_fixture`] operando diretamente sobre [`CivicSqlDb`]
+/// (SQLite ou PostgreSQL, sem arquivos SQLite locais no modo Postgres).
+pub fn run_offline_fixture_db(db: &CivicSqlDb, static_dir: &Path) -> StoreResult<EtlRunReport> {
+    let label = if db.is_postgres() {
+        String::from("postgres")
+    } else {
+        String::from("sqlite")
     };
+    run_offline_fixture_db_inner(db, &label, static_dir, "capiba-test-pqc-signing-seed-v1")
+}
+
+/// Versão dual-SQL de [`run_offline_fixture`] com `signing_seed` explícito.
+pub fn run_offline_fixture_db_with_seed(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    signing_seed: &str,
+) -> StoreResult<EtlRunReport> {
+    let label = if db.is_postgres() {
+        String::from("postgres")
+    } else {
+        String::from("sqlite")
+    };
+    run_offline_fixture_db_inner(db, &label, static_dir, signing_seed)
+}
+
+fn run_offline_fixture_db_inner(
+    db: &CivicSqlDb,
+    db_label: &str,
+    static_dir: &Path,
+    signing_seed: &str,
+) -> StoreResult<EtlRunReport> {
     let ibge = OfflineSourceSnapshot {
         live: false,
         source_name: String::from("IBGE Censo 2022 (fixture offline determinística)"),
@@ -144,21 +183,18 @@ pub fn run_offline_fixture(db_path: &Path, static_dir: &Path) -> StoreResult<Etl
         populacao_total: None,
         domicilios_ocupados: None,
     };
-    run_offline_fixture_inner(&opts, &ibge, &ckan)
+    run_offline_fixture_inner(db, db_label, static_dir, signing_seed, &ibge, &ckan)
 }
 
 fn run_offline_fixture_inner(
-    opts: &EtlOptions,
+    db: &CivicSqlDb,
+    db_label: &str,
+    static_dir: &Path,
+    signing_seed: &str,
     ibge: &OfflineSourceSnapshot,
     ckan: &OfflineSourceSnapshot,
 ) -> StoreResult<EtlRunReport> {
-    if let Some(parent) = opts.db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir DB: {e}")))?;
-    }
-    std::fs::create_dir_all(&opts.static_dir)
+    std::fs::create_dir_all(static_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir static: {e}")))?;
 
     let now_iso = utc_now_iso();
@@ -294,52 +330,49 @@ fn run_offline_fixture_inner(
     let mun_eq_10k = round2(((mun_pub_net as f64) * 10_000.0) / tot_0_17.max(1.0));
     let mun_osc_100k = round2(((mun_osc_cnt as f64) * 100_000.0) / tot_pop.max(1.0));
 
-    // Persistência SQLite em transação atômica
-    let mut conn = open_connection(&opts.db_path)?;
-    init_schema(&conn)?;
+    // Persistência dual-SQL (SQLite ou PostgreSQL) em transação atômica
+    db.init_schema()?;
 
-    let tx = conn.transaction()?;
+    let (indicators_count, cp) = db.in_transaction(|tx| {
+        // Fundação Nacional (Brasil + Órgãos Federais + Regras Universais Matriz 3D + Catálogo IBGE base)
+        crate::national::orchestrator::ensure_national_foundation_db(tx)?;
+        crate::national::orchestrator::seed_fallback_municipalities_catalog_db(tx)?;
 
-    // Fundação Nacional (Brasil + Órgãos Federais + Regras Universais Matriz 3D + Catálogo IBGE base)
-    crate::national::orchestrator::ensure_national_foundation(&tx)?;
-    crate::national::orchestrator::seed_fallback_municipalities_catalog(&tx)?;
-
-    // Territórios
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO territories (
-                id, parent_id, level, name, ibge_code, geometry_ref,
-                centroid_lat, centroid_lon, metadata_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                parent_id = excluded.parent_id,
-                level = excluded.level,
-                name = excluded.name,
-                ibge_code = excluded.ibge_code,
-                geometry_ref = excluded.geometry_ref,
-                centroid_lat = excluded.centroid_lat,
-                centroid_lon = excluded.centroid_lon,
-                metadata_json = excluded.metadata_json",
-        )?;
+        // Territórios
         for t in &territories {
-            stmt.execute(params![
-                t.id,
-                t.parent_id,
-                t.level,
-                t.name,
-                t.ibge_code,
-                t.geometry_ref,
-                t.centroid_lat,
-                t.centroid_lon,
-                t.metadata.to_string(),
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO territories (
+                    id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    parent_id = excluded.parent_id,
+                    level = excluded.level,
+                    name = excluded.name,
+                    ibge_code = excluded.ibge_code,
+                    geometry_ref = excluded.geometry_ref,
+                    centroid_lat = excluded.centroid_lat,
+                    centroid_lon = excluded.centroid_lon,
+                    metadata_json = excluded.metadata_json",
+                &[
+                    SqlParam::from(t.id.as_str()),
+                    SqlParam::from(t.parent_id.as_deref()),
+                    SqlParam::from(t.level.as_str()),
+                    SqlParam::from(t.name.as_str()),
+                    SqlParam::from(t.ibge_code.as_deref()),
+                    SqlParam::from(t.geometry_ref.as_deref()),
+                    SqlParam::from(t.centroid_lat),
+                    SqlParam::from(t.centroid_lon),
+                    SqlParam::from(t.metadata.to_string()),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
-    }
 
-    // Autoridades (primeiro sem escalation_target_id para evitar ciclos FK, depois UPDATE)
-    {
-        let mut stmt = tx.prepare(
+        // Autoridades (primeiro sem escalation_target_id para evitar ciclos FK, depois UPDATE)
+        let channels_merge_sql =
+            crate::common::merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
+        let auth_upsert_sql = format!(
             "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, escalation_target_id, sla_days,
@@ -353,236 +386,235 @@ fn run_offline_fixture_inner(
                 scope_level = excluded.scope_level,
                 can_receive_direct_dispatch = excluded.can_receive_direct_dispatch,
                 sla_days = excluded.sla_days,
-                official_channels_json = json_patch(
-                    CASE
-                        WHEN json_valid(excluded.official_channels_json)
-                         AND json_type(excluded.official_channels_json) = 'object'
-                        THEN excluded.official_channels_json
-                        ELSE '{}'
-                    END,
-                    CASE
-                        WHEN json_valid(authority_units.official_channels_json)
-                         AND json_type(authority_units.official_channels_json) = 'object'
-                        THEN authority_units.official_channels_json
-                        ELSE '{}'
-                    END
-                ),
-                active = 1",
-        )?;
+                official_channels_json = {channels_merge_sql},
+                active = 1"
+        );
         for u in &authorities {
-            stmt.execute(params![
-                u.id,
-                u.parent_unit_id,
-                u.name,
-                u.branch,
-                u.unit_kind,
-                u.scope_level,
-                u.can_receive_direct_dispatch,
-                u.sla_days,
-                u.official_channels.to_string(),
-                now_iso
-            ])?;
+            tx.execute(
+                &auth_upsert_sql,
+                &[
+                    SqlParam::from(u.id.as_str()),
+                    SqlParam::from(u.parent_unit_id.as_deref()),
+                    SqlParam::from(u.name.as_str()),
+                    SqlParam::from(u.branch.as_str()),
+                    SqlParam::from(u.unit_kind.as_str()),
+                    SqlParam::from(u.scope_level.as_str()),
+                    SqlParam::from(u.can_receive_direct_dispatch),
+                    SqlParam::from(u.sla_days),
+                    SqlParam::from(u.official_channels.to_string()),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
-        let mut esc_stmt = tx.prepare(
-            "UPDATE authority_units SET escalation_target_id = ?1 WHERE id = ?2",
-        )?;
         for u in &authorities {
             if let Some(ref esc) = u.escalation_target_id {
-                esc_stmt.execute(params![esc, u.id])?;
+                tx.execute(
+                    "UPDATE authority_units SET escalation_target_id = ?1 WHERE id = ?2",
+                    &[SqlParam::from(esc.as_str()), SqlParam::from(u.id.as_str())],
+                )?;
             }
         }
-    }
 
-    // Cobertura territorial de autoridades
-    {
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO authority_territories (
-                authority_unit_id, territory_id, coverage_role
-             ) VALUES (?1, ?2, ?3)",
-        )?;
+        // Cobertura territorial de autoridades
         for (aid, tid, role) in &coverages {
-            stmt.execute(params![aid, tid, role])?;
+            tx.execute(
+                "INSERT INTO authority_territories (
+                    authority_unit_id, territory_id, coverage_role
+                 ) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(authority_unit_id, territory_id) DO UPDATE SET
+                    coverage_role = excluded.coverage_role",
+                &[
+                    SqlParam::from(aid.as_str()),
+                    SqlParam::from(tid.as_str()),
+                    SqlParam::from(role.as_str()),
+                ],
+            )?;
         }
-    }
 
-    // Mandatos & Votos TSE
-    {
-        let mut mstmt = tx.prepare(
-            "INSERT INTO mandates (
-                id, authority_unit_id, legislative_house_id, holder_name,
-                role_title, tse_candidate_sq, party_acronym, term_start,
-                term_end, status, public_source_url, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET
-                authority_unit_id = excluded.authority_unit_id,
-                legislative_house_id = excluded.legislative_house_id,
-                holder_name = excluded.holder_name,
-                role_title = excluded.role_title,
-                tse_candidate_sq = excluded.tse_candidate_sq,
-                party_acronym = excluded.party_acronym,
-                term_start = excluded.term_start,
-                term_end = excluded.term_end,
-                status = excluded.status,
-                public_source_url = excluded.public_source_url",
-        )?;
+        // Mandatos & Votos TSE
         for m in &mandates {
-            mstmt.execute(params![
-                m.id,
-                m.authority_unit_id,
-                m.legislative_house_id,
-                m.holder_name,
-                m.role_title,
-                m.tse_candidate_sq,
-                m.party_acronym,
-                m.term_start,
-                m.term_end,
-                PROVENANCE_TSE_URL,
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO mandates (
+                    id, authority_unit_id, legislative_house_id, holder_name,
+                    role_title, tse_candidate_sq, party_acronym, term_start,
+                    term_end, status, public_source_url, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    authority_unit_id = excluded.authority_unit_id,
+                    legislative_house_id = excluded.legislative_house_id,
+                    holder_name = excluded.holder_name,
+                    role_title = excluded.role_title,
+                    tse_candidate_sq = excluded.tse_candidate_sq,
+                    party_acronym = excluded.party_acronym,
+                    term_start = excluded.term_start,
+                    term_end = excluded.term_end,
+                    status = excluded.status,
+                    public_source_url = excluded.public_source_url",
+                &[
+                    SqlParam::from(m.id.as_str()),
+                    SqlParam::from(m.authority_unit_id.as_str()),
+                    SqlParam::from(m.legislative_house_id.as_str()),
+                    SqlParam::from(m.holder_name.as_str()),
+                    SqlParam::from(m.role_title.as_str()),
+                    SqlParam::from(m.tse_candidate_sq.as_str()),
+                    SqlParam::from(m.party_acronym.as_str()),
+                    SqlParam::from(m.term_start.as_str()),
+                    SqlParam::from(m.term_end.as_str()),
+                    SqlParam::from(PROVENANCE_TSE_URL),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
 
-        let mut vstmt = tx.prepare(
-            "INSERT OR REPLACE INTO mandate_territory_votes (
-                mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
         for v in &tse_votes {
-            vstmt.execute(params![
-                v.mandate_id,
-                v.territory_id,
-                v.election_year,
-                v.nominal_votes,
-                v.vote_share_ppm,
-                v.source_name
-            ])?;
+            tx.execute(
+                "INSERT INTO mandate_territory_votes (
+                    mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
+                    nominal_votes = excluded.nominal_votes,
+                    vote_share_ppm = excluded.vote_share_ppm,
+                    source_name = excluded.source_name",
+                &[
+                    SqlParam::from(v.mandate_id.as_str()),
+                    SqlParam::from(v.territory_id.as_str()),
+                    SqlParam::from(v.election_year),
+                    SqlParam::from(v.nominal_votes),
+                    SqlParam::from(v.vote_share_ppm),
+                    SqlParam::from(v.source_name.as_str()),
+                ],
+            )?;
         }
-    }
 
-    // Regras Matriz 3D
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO competence_routing_rules (
-                id, policy_domain_code, demand_nature, federative_sphere,
-                target_unit_kind, target_scope_level, authority_unit_id,
-                raci_role, activation_stage, include_top_k_legislators, notes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET
-                policy_domain_code = excluded.policy_domain_code,
-                demand_nature = excluded.demand_nature,
-                federative_sphere = excluded.federative_sphere,
-                target_unit_kind = excluded.target_unit_kind,
-                target_scope_level = excluded.target_scope_level,
-                authority_unit_id = excluded.authority_unit_id,
-                raci_role = excluded.raci_role,
-                activation_stage = excluded.activation_stage,
-                include_top_k_legislators = excluded.include_top_k_legislators,
-                notes = excluded.notes",
-        )?;
+        // Regras Matriz 3D
         for r in &rules {
-            stmt.execute(params![
-                r.id,
-                r.policy_domain_code,
-                r.demand_nature,
-                r.federative_sphere,
-                r.target_unit_kind,
-                r.target_scope_level,
-                r.authority_unit_id,
-                r.raci_role,
-                r.activation_stage,
-                r.include_top_k_legislators,
-                r.notes
-            ])?;
+            tx.execute(
+                "INSERT INTO competence_routing_rules (
+                    id, policy_domain_code, demand_nature, federative_sphere,
+                    target_unit_kind, target_scope_level, authority_unit_id,
+                    raci_role, activation_stage, include_top_k_legislators, notes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    policy_domain_code = excluded.policy_domain_code,
+                    demand_nature = excluded.demand_nature,
+                    federative_sphere = excluded.federative_sphere,
+                    target_unit_kind = excluded.target_unit_kind,
+                    target_scope_level = excluded.target_scope_level,
+                    authority_unit_id = excluded.authority_unit_id,
+                    raci_role = excluded.raci_role,
+                    activation_stage = excluded.activation_stage,
+                    include_top_k_legislators = excluded.include_top_k_legislators,
+                    notes = excluded.notes",
+                &[
+                    SqlParam::from(r.id.as_str()),
+                    SqlParam::from(r.policy_domain_code.as_str()),
+                    SqlParam::from(r.demand_nature.as_str()),
+                    SqlParam::from(r.federative_sphere.as_str()),
+                    SqlParam::from(r.target_unit_kind.as_str()),
+                    SqlParam::from(r.target_scope_level.as_str()),
+                    SqlParam::from(r.authority_unit_id.as_deref()),
+                    SqlParam::from(r.raci_role.as_str()),
+                    SqlParam::from(r.activation_stage),
+                    SqlParam::from(r.include_top_k_legislators),
+                    SqlParam::from(r.notes.as_str()),
+                ],
+            )?;
         }
-    }
 
-    // Equipamentos públicos
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO public_facilities (
-                id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                managing_authority_id, name, address, lat, lon, source_name, external_id,
-                metadata_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}', ?13)
-             ON CONFLICT(id) DO UPDATE SET
-                territory_id = excluded.territory_id,
-                facility_type = excluded.facility_type,
-                managing_sphere = excluded.managing_sphere,
-                policy_domain_code = excluded.policy_domain_code,
-                managing_authority_id = excluded.managing_authority_id,
-                name = excluded.name,
-                address = excluded.address,
-                lat = excluded.lat,
-                lon = excluded.lon,
-                source_name = excluded.source_name,
-                external_id = excluded.external_id,
-                updated_at = excluded.updated_at",
-        )?;
+        // Equipamentos públicos
         for f in &facilities {
-            stmt.execute(params![
-                f.id,
-                f.territory_id,
-                f.facility_type,
-                f.managing_sphere,
-                f.policy_domain_code,
-                f.managing_authority_id,
-                f.name,
-                f.address,
-                f.lat,
-                f.lon,
-                f.source_name,
-                f.id,
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO public_facilities (
+                    id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                    managing_authority_id, name, address, lat, lon, source_name, external_id,
+                    metadata_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}', ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    territory_id = excluded.territory_id,
+                    facility_type = excluded.facility_type,
+                    managing_sphere = excluded.managing_sphere,
+                    policy_domain_code = excluded.policy_domain_code,
+                    managing_authority_id = excluded.managing_authority_id,
+                    name = excluded.name,
+                    address = excluded.address,
+                    lat = excluded.lat,
+                    lon = excluded.lon,
+                    source_name = excluded.source_name,
+                    external_id = excluded.external_id,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(f.id),
+                    SqlParam::from(f.territory_id),
+                    SqlParam::from(f.facility_type),
+                    SqlParam::from(f.managing_sphere),
+                    SqlParam::from(f.policy_domain_code),
+                    SqlParam::from(f.managing_authority_id),
+                    SqlParam::from(f.name),
+                    SqlParam::from(f.address),
+                    SqlParam::from(f.lat),
+                    SqlParam::from(f.lon),
+                    SqlParam::from(f.source_name),
+                    SqlParam::from(f.id),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
-    }
 
-    // Organizações populares
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO community_orgs (
-                id, name, territory_id, org_type, verification_status, contact_public_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                territory_id = excluded.territory_id,
-                org_type = excluded.org_type,
-                verification_status = excluded.verification_status,
-                contact_public_json = excluded.contact_public_json",
-        )?;
+        // Organizações populares
         for o in &community_orgs {
-            stmt.execute(params![
-                o.id,
-                o.name,
-                o.territory_id,
-                o.org_type,
-                o.verification_status,
-                o.contact_public.to_string(),
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO community_orgs (
+                    id, name, territory_id, org_type, verification_status, contact_public_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    territory_id = excluded.territory_id,
+                    org_type = excluded.org_type,
+                    verification_status = excluded.verification_status,
+                    contact_public_json = excluded.contact_public_json",
+                &[
+                    SqlParam::from(o.id),
+                    SqlParam::from(o.name),
+                    SqlParam::from(o.territory_id),
+                    SqlParam::from(o.org_type),
+                    SqlParam::from(o.verification_status),
+                    SqlParam::from(o.contact_public.to_string()),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
-    }
 
-    // Indicadores territoriais (Município + 6 RPAs = 84 indicadores)
-    let mut indicators_count = 0_usize;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO territory_indicators (
-                territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-
-        let mut ins_ind = |tid: &str, key: &str, val: f64, unit: &str, yr: i64, src: &str, url: &str| -> StoreResult<()> {
-            stmt.execute(params![
-                tid,
-                key,
-                crate::common::scale_metric_x10000(val),
-                unit,
-                yr,
-                src,
-                url,
-                now_iso
-            ])?;
+        // Indicadores territoriais (Município + 6 RPAs = 84 indicadores)
+        let mut indicators_count = 0_usize;
+        let mut ins_ind = |tid: &str,
+                           key: &str,
+                           val: f64,
+                           unit: &str,
+                           yr: i64,
+                           src: &str,
+                           url: &str|
+         -> StoreResult<()> {
+            tx.execute(
+                "INSERT INTO territory_indicators (
+                    territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                    source_name, source_url, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                    metric_value_x10000 = excluded.metric_value_x10000,
+                    unit = excluded.unit,
+                    source_url = excluded.source_url,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from(key),
+                    SqlParam::from(crate::common::scale_metric_x10000(val)),
+                    SqlParam::from(unit),
+                    SqlParam::from(yr),
+                    SqlParam::from(src),
+                    SqlParam::from(url),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
             indicators_count += 1;
             Ok(())
         };
@@ -625,151 +657,158 @@ fn run_offline_fixture_inner(
                 ins_ind(&r.territory_id, k, v, u, y, s, url)?;
             }
         }
-    }
 
-    // LOA (Execução orçamentária em centavos inteiros)
-    {
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO budget_execution_loa (
-                territory_id, authority_unit_id, policy_domain_code, fiscal_year,
-                loa_function_code, authorized_cents, committed_cents, liquidated_cents,
-                paid_cents, source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?;
+        // LOA (Execução orçamentária em centavos inteiros)
         for l in &loa_rows {
-            stmt.execute(params![
-                l.territory_id,
-                l.authority_unit_id,
-                l.policy_domain_code,
-                l.fiscal_year,
-                l.loa_function_code,
-                l.authorized_cents,
-                l.committed_cents,
-                l.liquidated_cents,
-                l.paid_cents,
-                LOA_SOURCE_NAME,
-                LOA_SOURCE_URL,
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO budget_execution_loa (
+                    territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+                    loa_function_code, authorized_cents, committed_cents, liquidated_cents,
+                    paid_cents, source_name, source_url, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
+                    authority_unit_id = excluded.authority_unit_id,
+                    loa_function_code = excluded.loa_function_code,
+                    authorized_cents = excluded.authorized_cents,
+                    committed_cents = excluded.committed_cents,
+                    liquidated_cents = excluded.liquidated_cents,
+                    paid_cents = excluded.paid_cents,
+                    source_url = excluded.source_url,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(l.territory_id),
+                    SqlParam::from(l.authority_unit_id),
+                    SqlParam::from(l.policy_domain_code),
+                    SqlParam::from(l.fiscal_year),
+                    SqlParam::from(l.loa_function_code),
+                    SqlParam::from(l.authorized_cents),
+                    SqlParam::from(l.committed_cents),
+                    SqlParam::from(l.liquidated_cents),
+                    SqlParam::from(l.paid_cents),
+                    SqlParam::from(LOA_SOURCE_NAME),
+                    SqlParam::from(LOA_SOURCE_URL),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
-    }
 
-    // Contratadas (CNPJ) & Contratos Públicos & Vínculos a equipamentos
-    {
-        let mut cstmt = tx.prepare(
-            "INSERT INTO contractors (
-                id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                cnpj = excluded.cnpj,
-                legal_name = excluded.legal_name,
-                trade_name = excluded.trade_name,
-                entity_kind = excluded.entity_kind,
-                source_name = excluded.source_name",
-        )?;
+        // Contratadas (CNPJ) & Contratos Públicos & Vínculos a equipamentos
         for c in &contractors {
-            cstmt.execute(params![
-                c.id,
-                c.cnpj,
-                c.legal_name,
-                c.trade_name,
-                c.entity_kind,
-                CONTRACTS_SOURCE_NAME,
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO contractors (
+                    id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    cnpj = excluded.cnpj,
+                    legal_name = excluded.legal_name,
+                    trade_name = excluded.trade_name,
+                    entity_kind = excluded.entity_kind,
+                    source_name = excluded.source_name",
+                &[
+                    SqlParam::from(c.id),
+                    SqlParam::from(c.cnpj),
+                    SqlParam::from(c.legal_name),
+                    SqlParam::from(c.trade_name),
+                    SqlParam::from(c.entity_kind),
+                    SqlParam::from(CONTRACTS_SOURCE_NAME),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
         }
 
-        let mut pstmt = tx.prepare(
-            "INSERT INTO public_contracts (
-                id, contract_number, contractor_id, authority_unit_id, territory_id,
-                policy_domain_code, object_summary, initial_value_cents,
-                amendments_value_cents, paid_value_cents, start_date, end_date,
-                status, source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', ?13, ?14, ?15)
-             ON CONFLICT(id) DO UPDATE SET
-                contract_number = excluded.contract_number,
-                contractor_id = excluded.contractor_id,
-                authority_unit_id = excluded.authority_unit_id,
-                territory_id = excluded.territory_id,
-                policy_domain_code = excluded.policy_domain_code,
-                object_summary = excluded.object_summary,
-                initial_value_cents = excluded.initial_value_cents,
-                amendments_value_cents = excluded.amendments_value_cents,
-                paid_value_cents = excluded.paid_value_cents,
-                start_date = excluded.start_date,
-                end_date = excluded.end_date,
-                status = excluded.status,
-                source_name = excluded.source_name,
-                source_url = excluded.source_url,
-                updated_at = excluded.updated_at",
-        )?;
-        let mut lstmt = tx.prepare(
-            "INSERT OR IGNORE INTO contract_facilities (contract_id, facility_id) VALUES (?1, ?2)",
-        )?;
         for ct in &contracts {
-            pstmt.execute(params![
-                ct.id,
-                ct.contract_number,
-                ct.contractor_id,
-                ct.authority_unit_id,
-                ct.territory_id,
-                ct.policy_domain_code,
-                ct.object_summary,
-                ct.initial_value_cents,
-                ct.amendments_value_cents,
-                ct.paid_value_cents,
-                ct.start_date,
-                ct.end_date,
-                CONTRACTS_SOURCE_NAME,
-                CONTRACTS_SOURCE_URL,
-                now_iso
-            ])?;
+            tx.execute(
+                "INSERT INTO public_contracts (
+                    id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    policy_domain_code, object_summary, initial_value_cents,
+                    amendments_value_cents, paid_value_cents, start_date, end_date,
+                    status, source_name, source_url, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                    contract_number = excluded.contract_number,
+                    contractor_id = excluded.contractor_id,
+                    authority_unit_id = excluded.authority_unit_id,
+                    territory_id = excluded.territory_id,
+                    policy_domain_code = excluded.policy_domain_code,
+                    object_summary = excluded.object_summary,
+                    initial_value_cents = excluded.initial_value_cents,
+                    amendments_value_cents = excluded.amendments_value_cents,
+                    paid_value_cents = excluded.paid_value_cents,
+                    start_date = excluded.start_date,
+                    end_date = excluded.end_date,
+                    status = excluded.status,
+                    source_name = excluded.source_name,
+                    source_url = excluded.source_url,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(ct.id),
+                    SqlParam::from(ct.contract_number),
+                    SqlParam::from(ct.contractor_id),
+                    SqlParam::from(ct.authority_unit_id),
+                    SqlParam::from(ct.territory_id),
+                    SqlParam::from(ct.policy_domain_code),
+                    SqlParam::from(ct.object_summary),
+                    SqlParam::from(ct.initial_value_cents),
+                    SqlParam::from(ct.amendments_value_cents),
+                    SqlParam::from(ct.paid_value_cents),
+                    SqlParam::from(ct.start_date),
+                    SqlParam::from(ct.end_date),
+                    SqlParam::from(CONTRACTS_SOURCE_NAME),
+                    SqlParam::from(CONTRACTS_SOURCE_URL),
+                    SqlParam::from(&now_iso),
+                ],
+            )?;
             for &fid in &ct.facility_ids {
-                lstmt.execute(params![ct.id, fid])?;
+                tx.execute(
+                    "INSERT INTO contract_facilities (contract_id, facility_id)
+                     VALUES (?1, ?2)
+                     ON CONFLICT DO NOTHING",
+                    &[SqlParam::from(ct.id), SqlParam::from(fid)],
+                )?;
             }
         }
-    }
 
-    // Evento no audit_ledger + Checkpoint Merkle assinado com PQC híbrido
-    let keypair = HybridKeypair::from_seed_material(&opts.signing_seed)?;
-    append_event(
-        &tx,
-        "etl_snapshot_loaded",
-        "br-pe-recife",
-        &json!({
-            "territories_count": territories.len(),
-            "indicators_count": indicators_count,
-            "facilities_count": facilities.len(),
-            "authorities_count": authorities.len(),
-            "mandates_count": mandates.len(),
-            "tse_votes_count": tse_votes.len(),
-            "routing_rules_count": rules.len(),
-            "community_orgs_count": community_orgs.len(),
-            "loa_rows_count": loa_rows.len(),
-            "contractors_count": contractors.len(),
-            "contracts_count": contracts.len(),
-            "ibge_live": ibge.live,
-            "recife_ckan_live": ckan.live,
-        }),
-        Some(&now_iso),
-    )?;
-    let cp = create_signed_checkpoint(&tx, Some("etl-recife-rust"), Some(&keypair), Some(&now_iso))?;
+        // Evento no audit_ledger + Checkpoint Merkle assinado com PQC híbrido
+        let keypair = HybridKeypair::from_seed_material(signing_seed)?;
+        append_event_tx(
+            tx,
+            "etl_snapshot_loaded",
+            "br-pe-recife",
+            &json!({
+                "territories_count": territories.len(),
+                "indicators_count": indicators_count,
+                "facilities_count": facilities.len(),
+                "authorities_count": authorities.len(),
+                "mandates_count": mandates.len(),
+                "tse_votes_count": tse_votes.len(),
+                "routing_rules_count": rules.len(),
+                "community_orgs_count": community_orgs.len(),
+                "loa_rows_count": loa_rows.len(),
+                "contractors_count": contractors.len(),
+                "contracts_count": contracts.len(),
+                "ibge_live": ibge.live,
+                "recife_ckan_live": ckan.live,
+            }),
+            Some(&now_iso),
+        )?;
+        let cp =
+            create_signed_checkpoint_tx(tx, Some("etl-recife-rust"), Some(&keypair), Some(&now_iso))?;
+        Ok((indicators_count, cp))
+    })?;
 
-    tx.commit()?;
-
-    let verification = verify_chain(&conn)?;
+    let verification = verify_chain_db(db)?;
 
     // Artefato estático no caminho canônico `municipalities/br-pe-recife.geojson`
     let rpas_geojson = build_rpas_geojson(&rpa_analytics);
-    let mun_dir = opts.static_dir.join("municipalities");
+    let mun_dir = static_dir.join("municipalities");
     std::fs::create_dir_all(&mun_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir municipalities: {e}")))?;
     let p_mun_geo = mun_dir.join("br-pe-recife.geojson");
     write_pretty_json(&p_mun_geo, &rpas_geojson)?;
 
     Ok(EtlRunReport {
-        db_path: opts.db_path.display().to_string(),
-        static_dir: opts.static_dir.display().to_string(),
+        db_path: String::from(db_label),
+        static_dir: static_dir.display().to_string(),
         ibge_live: ibge.live,
         recife_ckan_live: ckan.live,
         territories_count: territories.len(),
@@ -845,6 +884,7 @@ fn build_rpas_geojson(analytics: &[RpaAnalytics]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
 
     #[test]
     fn offline_fixture_seeds_all_tables_with_valid_fks_and_pqc_checkpoint() {

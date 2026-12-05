@@ -12,10 +12,10 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_etl::brazil::{
-    ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality,
-    extract_municipality_geojson_from_state, sync_ibge_national_catalog,
+    ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality_db,
+    extract_municipality_geojson_from_state, sync_ibge_national_catalog_db,
 };
-use capiba_etl::fase2::ensure_municipality_multilayer_geojson;
+use capiba_etl::fase2::ensure_municipality_multilayer_geojson_db;
 use capiba_store::error::StoreError;
 use capiba_store::ports::RegisterOfficialChannelInput;
 use capiba_store::reputation_repo::{MunicipalityComparisonItem, StateOverviewOut};
@@ -141,8 +141,8 @@ pub async fn search_municipalities_handler(
 
         let existing = state.oltp.count_municipalities_catalog().await?;
         if existing < 5_500 {
-            // Exceção não-OLTP (ETL local): ingestão do catálogo nacional IBGE no arquivo SQLite.
-            let _ = sync_ibge_national_catalog(&state.db_path, true).await;
+            let sql_db = state.civic_sql_db()?;
+            let _ = sync_ibge_national_catalog_db(&sql_db, true).await;
         }
     }
     let items = state
@@ -196,9 +196,9 @@ pub async fn activate_municipality_handler(
         .await?;
     }
 
-    // Exceção não-OLTP (ETL local): ativação municipal ingere fontes externas e GeoJSON locais.
-    let report = activate_municipality(
-        &state.db_path,
+    let sql_db = state.civic_sql_db()?;
+    let report = activate_municipality_db(
+        &sql_db,
         &state.static_data_dir,
         &ActivateMunicipalityInput {
             ibge_code: body.ibge_code,
@@ -296,14 +296,15 @@ pub async fn territory_geojson_handler(
         let _guard = lock.lock().await;
         let online = state.search.online_server_override != Some(false);
         let raw_cache_dir = db_dir.join("raw");
-        if let Ok(Some(enriched)) = ensure_municipality_multilayer_geojson(
-            &state.db_path,
-            &state.static_data_dir,
-            &raw_cache_dir,
-            &territory_id,
-            online,
-        )
-        .await
+        if let Ok(sql_db) = state.civic_sql_db()
+            && let Ok(Some(enriched)) = ensure_municipality_multilayer_geojson_db(
+                &sql_db,
+                &state.static_data_dir,
+                &raw_cache_dir,
+                &territory_id,
+                online,
+            )
+            .await
         {
             return Ok(Json(enriched));
         }

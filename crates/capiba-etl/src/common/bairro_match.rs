@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
-use rusqlite::{OptionalExtension, params};
+use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
 
 pub fn slugify(text: &str) -> String {
     let norm = normalize_pt_ascii(text);
@@ -96,12 +96,12 @@ impl TargetMunicipalities {
     }
 }
 
-pub fn resolve_target_municipalities(
-    conn: &Connection,
+pub fn resolve_target_municipalities_db(
+    db: &impl SqlExec,
     uf_filter: Option<&str>,
 ) -> StoreResult<TargetMunicipalities> {
-    let active_ids: HashSet<String> = {
-        let mut s = conn.prepare(
+    let active_ids: HashSet<String> = db
+        .query_rows(
             "SELECT DISTINCT m.id
              FROM territories m
              WHERE m.level = 'municipality'
@@ -109,37 +109,30 @@ pub fn resolve_target_municipalities(
                    EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = m.id)
                    OR EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = m.id)
                )",
-        )?;
-        let rows: HashSet<String> = s
-            .query_map([], |r| r.get::<_, String>(0))?
-            .flatten()
-            .collect();
-        rows
-    };
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_string(0).ok())
+        .collect();
 
     let mut targets = TargetMunicipalities::default();
     let uf_norm = uf_filter
         .map(|u| u.trim().to_uppercase())
         .filter(|u| u.len() == 2);
 
-    let mut stmt = conn.prepare(
+    let rows = db.query_rows(
         "SELECT id, parent_id, name, ibge_code
          FROM territories
          WHERE level = 'municipality'
          ORDER BY id ASC",
+        &[],
     )?;
-    let all_muns: Vec<(String, String, String, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
 
-    for (id, parent_id, name, ibge_code) in all_muns {
+    for r in rows {
+        let id = r.get_string(0)?;
+        let parent_id = r.get_opt_string(1)?.unwrap_or_default();
+        let name = r.get_string(2)?;
+        let ibge_code = r.get_opt_string(3)?.unwrap_or_default();
         let uf = parent_id
             .strip_prefix("br-")
             .unwrap_or("")
@@ -182,12 +175,20 @@ pub fn resolve_target_municipalities(
     Ok(targets)
 }
 
-pub fn find_managing_authority_for_domain(
+pub fn resolve_target_municipalities(
     conn: &Connection,
+    uf_filter: Option<&str>,
+) -> StoreResult<TargetMunicipalities> {
+    resolve_target_municipalities_db(&SqliteConnRef(conn), uf_filter)
+}
+
+pub fn find_managing_authority_for_domain_db(
+    db: &impl SqlExec,
     mun_tid: &str,
     domain: &str,
 ) -> Option<String> {
-    conn.query_row(
+    let like_pat = format!("%{domain}%");
+    db.query_opt(
         "SELECT u.id
          FROM authority_units u
          JOIN authority_territories at ON at.authority_unit_id = u.id
@@ -196,19 +197,30 @@ pub fn find_managing_authority_for_domain(
            AND u.unit_kind = 'secretariat_or_ministry'
            AND (
                u.policy_domain_code = ?2
-               OR u.policy_domain_code LIKE ('%' || ?2 || '%')
+               OR u.policy_domain_code LIKE ?3
            )
          LIMIT 1",
-        params![mun_tid, domain],
-        |r| r.get::<_, String>(0),
+        &[
+            SqlParam::from(mun_tid),
+            SqlParam::from(domain),
+            SqlParam::from(like_pat),
+        ],
     )
-    .optional()
     .ok()
     .flatten()
+    .and_then(|r| r.get_string(0).ok())
 }
 
-pub fn find_cmdca_for_municipality(conn: &Connection, mun_tid: &str) -> Option<String> {
-    conn.query_row(
+pub fn find_managing_authority_for_domain(
+    conn: &Connection,
+    mun_tid: &str,
+    domain: &str,
+) -> Option<String> {
+    find_managing_authority_for_domain_db(&SqliteConnRef(conn), mun_tid, domain)
+}
+
+pub fn find_cmdca_for_municipality_db(db: &impl SqlExec, mun_tid: &str) -> Option<String> {
+    db.query_opt(
         "SELECT u.id
          FROM authority_units u
          JOIN authority_territories at ON at.authority_unit_id = u.id
@@ -217,12 +229,15 @@ pub fn find_cmdca_for_municipality(conn: &Connection, mun_tid: &str) -> Option<S
            AND u.unit_kind = 'rights_or_policy_council'
          ORDER BY CASE WHEN lower(u.name) LIKE '%crian%' OR lower(u.id) LIKE '%cmdca%' THEN 0 ELSE 1 END
          LIMIT 1",
-        [mun_tid],
-        |r| r.get::<_, String>(0),
+        &[SqlParam::from(mun_tid)],
     )
-    .optional()
     .ok()
     .flatten()
+    .and_then(|r| r.get_string(0).ok())
+}
+
+pub fn find_cmdca_for_municipality(conn: &Connection, mun_tid: &str) -> Option<String> {
+    find_cmdca_for_municipality_db(&SqliteConnRef(conn), mun_tid)
 }
 
 pub fn normalize_bairro_key(raw: &str) -> String {
@@ -291,19 +306,15 @@ fn match_bairro_against_map(
     municipality_id.to_owned()
 }
 
-/// Normaliza acentos/caixa via `capiba_core::cpf::normalize_pt_ascii`, casa `raw_bairro` contra
-/// os bairros oficiais (`level = 'neighborhood'`) presentes em toda a subárvore de
-/// `municipality_id` (incluindo estruturas de 2 níveis como Município -> RPA -> Bairro) e
-/// retorna o `territory_id` exato do bairro ou `municipality_id` como fallback seguro.
-pub fn match_official_bairro(
-    conn: &Connection,
+pub fn match_official_bairro_db(
+    db: &impl SqlExec,
     municipality_id: &str,
     raw_bairro: Option<&str>,
 ) -> String {
     let Some(raw) = raw_bairro.map(str::trim).filter(|s| !s.is_empty()) else {
         return municipality_id.to_owned();
     };
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(rows) = db.query_rows(
         "WITH RECURSIVE sub(id) AS (
              SELECT id FROM territories WHERE id = ?1
              UNION ALL
@@ -313,14 +324,13 @@ pub fn match_official_bairro(
          FROM territories t
          JOIN sub s ON s.id = t.id
          WHERE t.level = 'neighborhood'",
+        &[SqlParam::from(municipality_id)],
     ) else {
         return municipality_id.to_owned();
     };
     let mut map: HashMap<String, String> = HashMap::new();
-    if let Ok(rows) = stmt.query_map([municipality_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) {
-        for (tid, name) in rows.flatten() {
+    for r in rows {
+        if let (Ok(tid), Ok(name)) = (r.get_string(0), r.get_string(1)) {
             let k = normalize_bairro_key(&name);
             if !k.is_empty() {
                 map.entry(k).or_insert(tid);
@@ -330,31 +340,43 @@ pub fn match_official_bairro(
     match_bairro_against_map(municipality_id, &map, Some(raw))
 }
 
+/// Normaliza acentos/caixa via `capiba_core::cpf::normalize_pt_ascii`, casa `raw_bairro` contra
+/// os bairros oficiais (`level = 'neighborhood'`) presentes em toda a subárvore de
+/// `municipality_id` (incluindo estruturas de 2 níveis como Município -> RPA -> Bairro) e
+/// retorna o `territory_id` exato do bairro ou `municipality_id` como fallback seguro.
+pub fn match_official_bairro(
+    conn: &Connection,
+    municipality_id: &str,
+    raw_bairro: Option<&str>,
+) -> String {
+    match_official_bairro_db(&SqliteConnRef(conn), municipality_id, raw_bairro)
+}
+
 /// Índice em memória de bairros oficiais por município para match O(1) em lotes grandes.
 pub struct BairroIndex {
     by_mun: HashMap<String, HashMap<String, String>>,
 }
 
 impl BairroIndex {
-    pub fn load_for_municipalities(conn: &Connection, mun_ids: &[&str]) -> StoreResult<Self> {
+    pub fn load_for_municipalities_db(db: &impl SqlExec, mun_ids: &[&str]) -> StoreResult<Self> {
         let mut by_mun: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE sub(id) AS (
-                 SELECT id FROM territories WHERE id = ?1
-                 UNION ALL
-                 SELECT t.id FROM territories t JOIN sub s ON t.parent_id = s.id
-             )
-             SELECT t.id, t.name
-             FROM territories t
-             JOIN sub s ON s.id = t.id
-             WHERE t.level = 'neighborhood'",
-        )?;
         for &mun_id in mun_ids {
             let mut map = HashMap::new();
-            let rows = stmt.query_map([mun_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for (tid, name) in rows.flatten() {
+            let rows = db.query_rows(
+                "WITH RECURSIVE sub(id) AS (
+                     SELECT id FROM territories WHERE id = ?1
+                     UNION ALL
+                     SELECT t.id FROM territories t JOIN sub s ON t.parent_id = s.id
+                 )
+                 SELECT t.id, t.name
+                 FROM territories t
+                 JOIN sub s ON s.id = t.id
+                 WHERE t.level = 'neighborhood'",
+                &[SqlParam::from(mun_id)],
+            )?;
+            for r in rows {
+                let tid = r.get_string(0)?;
+                let name = r.get_string(1)?;
                 let k = normalize_bairro_key(&name);
                 if !k.is_empty() {
                     map.entry(k).or_insert(tid);
@@ -365,6 +387,10 @@ impl BairroIndex {
             }
         }
         Ok(Self { by_mun })
+    }
+
+    pub fn load_for_municipalities(conn: &Connection, mun_ids: &[&str]) -> StoreResult<Self> {
+        Self::load_for_municipalities_db(&SqliteConnRef(conn), mun_ids)
     }
 
     pub fn resolve(&self, municipality_id: &str, raw_bairro: Option<&str>) -> String {

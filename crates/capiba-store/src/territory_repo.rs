@@ -15,6 +15,7 @@ use crate::ledger_repo::{append_event, utc_now_iso};
 use crate::routing_repo::{
     TERRITORY_ANCESTRY_SQL, TERRITORY_SUBTREE_SQL, get_territory_ancestry,
 };
+use crate::sql_db::{SqlExec, SqlParam, SqliteConnRef};
 
 fn parse_json_obj(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -695,10 +696,58 @@ pub fn list_territories_in_subtree(
     Ok(rows)
 }
 
+pub fn count_municipalities_catalog_db(db: &impl SqlExec) -> StoreResult<i64> {
+    let row = db
+        .query_opt("SELECT COUNT(*) FROM municipalities_catalog", &[])?
+        .ok_or_else(|| StoreError::BadRequest(String::from("Falha ao contar municípios.")))?;
+    row.get_i64(0)
+}
+
 pub fn count_municipalities_catalog(conn: &Connection) -> StoreResult<i64> {
-    let cnt: i64 =
-        conn.query_row("SELECT COUNT(*) FROM municipalities_catalog", [], |r| r.get(0))?;
-    Ok(cnt)
+    count_municipalities_catalog_db(&SqliteConnRef(conn))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_catalog_entry_db(
+    db: &impl SqlExec,
+    ibge_code: &str,
+    name: &str,
+    uf: &str,
+    state_name: &str,
+    region_name: &str,
+    centroid_lat: Option<f64>,
+    centroid_lon: Option<f64>,
+    updated_at: &str,
+) -> StoreResult<()> {
+    let norm = normalize_pt_ascii(name);
+    let uf_upper = uf.to_uppercase();
+    db.execute(
+        "INSERT INTO municipalities_catalog (
+            ibge_code, name, uf, state_name, region_name, normalized_name,
+            centroid_lat, centroid_lon, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(ibge_code) DO UPDATE SET
+            name = excluded.name,
+            uf = excluded.uf,
+            state_name = excluded.state_name,
+            region_name = excluded.region_name,
+            normalized_name = excluded.normalized_name,
+            centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
+            centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
+            updated_at = excluded.updated_at",
+        &[
+            SqlParam::from(ibge_code),
+            SqlParam::from(name),
+            SqlParam::from(uf_upper),
+            SqlParam::from(state_name),
+            SqlParam::from(region_name),
+            SqlParam::from(norm),
+            SqlParam::from(centroid_lat),
+            SqlParam::from(centroid_lon),
+            SqlParam::from(updated_at),
+        ],
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,34 +762,17 @@ pub fn upsert_catalog_entry(
     centroid_lon: Option<f64>,
     updated_at: &str,
 ) -> StoreResult<()> {
-    let norm = normalize_pt_ascii(name);
-    conn.execute(
-        "INSERT INTO municipalities_catalog (
-            ibge_code, name, uf, state_name, region_name, normalized_name,
-            centroid_lat, centroid_lon, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(ibge_code) DO UPDATE SET
-            name = excluded.name,
-            uf = excluded.uf,
-            state_name = excluded.state_name,
-            region_name = excluded.region_name,
-            normalized_name = excluded.normalized_name,
-            centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
-            centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
-            updated_at = excluded.updated_at",
-        params![
-            ibge_code,
-            name,
-            uf.to_uppercase(),
-            state_name,
-            region_name,
-            norm,
-            centroid_lat,
-            centroid_lon,
-            updated_at
-        ],
-    )?;
-    Ok(())
+    upsert_catalog_entry_db(
+        &SqliteConnRef(conn),
+        ibge_code,
+        name,
+        uf,
+        state_name,
+        region_name,
+        centroid_lat,
+        centroid_lon,
+        updated_at,
+    )
 }
 
 pub fn search_municipalities_catalog(
@@ -869,8 +901,8 @@ pub struct TerritoryProvenanceReportOut {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn upsert_data_provenance(
-    conn: &Connection,
+pub fn upsert_data_provenance_db(
+    db: &impl SqlExec,
     territory_id: &str,
     axis_code: &str,
     source_code: &str,
@@ -883,24 +915,24 @@ pub fn upsert_data_provenance(
     detail: &str,
     checked_at: &str,
 ) -> StoreResult<()> {
-    let prev: Option<crate::notifications_repo::PreviousProvenanceSnapshot> = conn
-        .query_row(
+    let prev: Option<crate::notifications_repo::PreviousProvenanceSnapshot> = db
+        .query_opt(
             "SELECT status, records_count, reference_year, payload_sha256
              FROM territory_data_provenance
              WHERE territory_id = ?1 AND source_code = ?2",
-            rusqlite::params![territory_id, source_code],
-            |r| {
-                Ok(crate::notifications_repo::PreviousProvenanceSnapshot {
-                    status: r.get(0)?,
-                    records_count: r.get(1)?,
-                    reference_year: r.get(2)?,
-                    payload_sha256: r.get(3)?,
-                })
-            },
-        )
-        .optional()?;
+            &[SqlParam::from(territory_id), SqlParam::from(source_code)],
+        )?
+        .map(|r| {
+            Ok::<_, StoreError>(crate::notifications_repo::PreviousProvenanceSnapshot {
+                status: r.get_string(0)?,
+                records_count: r.get_i64(1)?,
+                reference_year: r.get_opt_i64(2)?,
+                payload_sha256: r.get_opt_string(3)?,
+            })
+        })
+        .transpose()?;
 
-    conn.execute(
+    db.execute(
         "INSERT INTO territory_data_provenance (
             territory_id, axis_code, source_code, source_label, status,
             reference_year, records_count, source_url, payload_sha256, detail, checked_at
@@ -915,23 +947,23 @@ pub fn upsert_data_provenance(
             payload_sha256 = excluded.payload_sha256,
             detail = excluded.detail,
             checked_at = excluded.checked_at",
-        rusqlite::params![
-            territory_id,
-            axis_code,
-            source_code,
-            source_label,
-            status,
-            reference_year,
-            records_count.max(0),
-            source_url,
-            payload_sha256,
-            detail,
-            checked_at
+        &[
+            SqlParam::from(territory_id),
+            SqlParam::from(axis_code),
+            SqlParam::from(source_code),
+            SqlParam::from(source_label),
+            SqlParam::from(status),
+            SqlParam::from(reference_year),
+            SqlParam::from(records_count.max(0)),
+            SqlParam::from(source_url),
+            SqlParam::from(payload_sha256),
+            SqlParam::from(detail),
+            SqlParam::from(checked_at),
         ],
     )?;
 
-    let _ = crate::notifications_repo::record_provenance_update_notification(
-        conn,
+    let _ = crate::notifications_repo::record_provenance_update_notification_db(
+        db,
         prev.as_ref(),
         territory_id,
         axis_code,
@@ -945,6 +977,37 @@ pub fn upsert_data_provenance(
         checked_at,
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_data_provenance(
+    conn: &Connection,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    status: &str,
+    reference_year: Option<i64>,
+    records_count: i64,
+    source_url: Option<&str>,
+    payload_sha256: Option<&str>,
+    detail: &str,
+    checked_at: &str,
+) -> StoreResult<()> {
+    upsert_data_provenance_db(
+        &SqliteConnRef(conn),
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        status,
+        reference_year,
+        records_count,
+        source_url,
+        payload_sha256,
+        detail,
+        checked_at,
+    )
 }
 
 pub fn get_territory_provenance(

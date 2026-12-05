@@ -6,15 +6,16 @@ use std::fs;
 use std::path::Path;
 
 use capiba_core::sha256::{Sha256, hex_encode};
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::{OptionalExtension, params};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::common::http::build_http_client;
+use crate::common::merge_official_channels_upsert_sql;
 use crate::connectors::channels::is_official_brazilian_domain;
 use crate::connectors::tse::{classify_mandate_cycle, current_reference_date_ymd};
 use crate::national::orchestrator::{BRAZIL_STATES, find_state_by_uf};
@@ -36,42 +37,46 @@ pub struct CamaraDeputiesReport {
 
 
 
-pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<()> {
+pub(crate) fn ensure_federal_houses_db(tx: &impl SqlExec, now: &str) -> StoreResult<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO authority_units (
+        "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
          ) VALUES ('presidencia-br', NULL, 'Presidência da República (Ouvidoria-Geral / Casa Civil)',
                    'executive', 'executive_head', 'federal', 1, 30,
-                   '{\"portal\":\"https://www.gov.br/planalto\"}', 1, ?1)",
-        [now],
+                   '{\"portal\":\"https://www.gov.br/planalto\"}', 1, ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now)],
     )?;
     tx.execute(
-        "INSERT OR IGNORE INTO authority_units (
+        "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
          ) VALUES ('congresso-br', NULL, 'Congresso Nacional',
                    'legislative', 'legislative_house', 'federal', 1, 30,
-                   '{\"portal\":\"https://www.congressonacional.leg.br\"}', 1, ?1)",
-        [now],
+                   '{\"portal\":\"https://www.congressonacional.leg.br\"}', 1, ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now)],
     )?;
     tx.execute(
-        "INSERT OR IGNORE INTO authority_units (
+        "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
          ) VALUES ('camara-deputados-br', 'congresso-br', 'Câmara dos Deputados',
                    'legislative', 'legislative_house', 'federal', 1, 20,
-                   '{\"portal\":\"https://www.camara.leg.br\"}', 1, ?1)",
-        [now],
+                   '{\"portal\":\"https://www.camara.leg.br\"}', 1, ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now)],
     )?;
     tx.execute(
-        "INSERT OR IGNORE INTO authority_units (
+        "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
          ) VALUES ('senado-br', 'congresso-br', 'Senado Federal',
                    'legislative', 'legislative_house', 'federal', 1, 20,
-                   '{\"portal\":\"https://www12.senado.leg.br\"}', 1, ?1)",
-        [now],
+                   '{\"portal\":\"https://www12.senado.leg.br\"}', 1, ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now)],
     )?;
     for uid in [
         "presidencia-br",
@@ -80,12 +85,18 @@ pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<(
         "senado-br",
     ] {
         tx.execute(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, 'br', 'primary')",
-            [uid],
+            "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+             VALUES (?1, 'br', 'primary')
+             ON CONFLICT DO NOTHING",
+            &[SqlParam::from(uid)],
         )?;
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<()> {
+    ensure_federal_houses_db(&SqliteConnRef(tx), now)
 }
 
 
@@ -94,6 +105,17 @@ pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<(
 /// em `raw_cache_dir/camara_deputados_leg57.json` e validação estrita de e-mails `.camara.leg.br`.
 pub async fn sync_camara_deputies_2022(
     db_path: &Path,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<CamaraDeputiesReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_camara_deputies_2022_db(&db, raw_cache_dir, uf_filter, online).await
+}
+
+/// Versão dual-SQL de [`sync_camara_deputies_2022`] operando sobre [`CivicSqlDb`].
+pub async fn sync_camara_deputies_2022_db(
+    db: &CivicSqlDb,
     raw_cache_dir: &Path,
     uf_filter: Option<&str>,
     online: bool,
@@ -248,18 +270,18 @@ pub async fn sync_camara_deputies_2022(
     let cycle = classify_mandate_cycle(2022, "DEPUTADO FEDERAL", &ref_date);
     let now = utc_now_iso();
 
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let tx = conn.transaction()?;
-    ensure_federal_houses(&tx, &now)?;
+    db.init_schema()?;
+    let (deputies_upserted, verified_emails_count, states_covered) = db.in_transaction(|tx| {
+        ensure_federal_houses_db(tx, &now)?;
 
-    let mut deputies_upserted = 0_usize;
-    let mut verified_emails_count = 0_usize;
-    let mut per_state_counts: HashMap<String, usize> = HashMap::new();
-    let mut per_state_emails: HashMap<String, usize> = HashMap::new();
+        let mut deputies_upserted = 0_usize;
+        let mut verified_emails_count = 0_usize;
+        let mut per_state_counts: HashMap<String, usize> = HashMap::new();
+        let mut per_state_emails: HashMap<String, usize> = HashMap::new();
 
-    {
-        let mut astmt = tx.prepare(
+        let channels_merge_sql =
+            merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
+        let gab_upsert_sql = format!(
             "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, escalation_target_id, sla_days,
@@ -268,43 +290,9 @@ pub async fn sync_camara_deputies_2022(
                        1, 'camara-deputados-br', 20, ?3, 1, ?4)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
-                official_channels_json = json_patch(
-                    CASE
-                        WHEN json_valid(excluded.official_channels_json)
-                         AND json_type(excluded.official_channels_json) = 'object'
-                        THEN excluded.official_channels_json
-                        ELSE '{}'
-                    END,
-                    CASE
-                        WHEN json_valid(authority_units.official_channels_json)
-                         AND json_type(authority_units.official_channels_json) = 'object'
-                        THEN authority_units.official_channels_json
-                        ELSE '{}'
-                    END
-                ),
-                active = 1",
-        )?;
-        let mut atstmt = tx.prepare(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, ?2, 'primary')",
-        )?;
-        let mut mstmt = tx.prepare(
-            "INSERT INTO mandates (
-                id, authority_unit_id, legislative_house_id, holder_name,
-                role_title, tse_candidate_sq, party_acronym, term_start,
-                term_end, status, election_year, term_status, public_source_url, created_at
-             ) VALUES (?1, ?2, 'camara-deputados-br', ?3, 'Deputado(a) Federal', ?4, ?5,
-                       ?6, ?7, ?8, 2022, ?9, ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET
-                holder_name = excluded.holder_name,
-                party_acronym = excluded.party_acronym,
-                term_start = excluded.term_start,
-                term_end = excluded.term_end,
-                status = excluded.status,
-                election_year = excluded.election_year,
-                term_status = excluded.term_status,
-                public_source_url = excluded.public_source_url",
-        )?;
+                official_channels_json = {channels_merge_sql},
+                active = 1"
+        );
 
         // Deduplica por id de deputado (API pode retornar múltiplas entradas se houver licença/retorno)
         let mut seen_ids: HashSet<i64> = HashSet::new();
@@ -336,13 +324,13 @@ pub async fn sync_camara_deputies_2022(
             }
 
             let state_tid = format!("br-{}", st.uf.to_ascii_lowercase());
-            let state_exists: bool = tx
-                .query_row(
+            let state_exists = tx
+                .query_opt(
                     "SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)",
-                    [&state_tid],
-                    |r| r.get::<_, i64>(0),
+                    &[SqlParam::from(&state_tid)],
                 )?
-                != 0;
+                .and_then(|r| r.get_bool(0).ok())
+                .unwrap_or(false);
             if !state_exists {
                 continue;
             }
@@ -363,32 +351,59 @@ pub async fn sync_camara_deputies_2022(
             let gab_id = format!("gab-camara-{dep_id}");
             let mand_id = format!("mand-camara-57-{dep_id}");
 
-            astmt.execute(params![
-                gab_id,
-                format!("Gabinete Dep. Fed. {nome} ({partido}/{})", st.uf),
-                json!({
-                    "email_oficial": email,
-                    "pagina_oficial": profile_url,
-                    "dominio_validado": email.is_some(),
-                    "legislatura": 57,
-                })
-                .to_string(),
-                now
-            ])?;
-            atstmt.execute(params![gab_id, state_tid])?;
-            mstmt.execute(params![
-                mand_id,
-                gab_id,
-                nome,
-                format!("CAMARA-57-{dep_id}"),
-                partido,
-                cycle.term_start,
-                cycle.term_end,
-                cycle.status,
-                cycle.term_status,
-                profile_url,
-                now
-            ])?;
+            tx.execute(
+                &gab_upsert_sql,
+                &[
+                    SqlParam::from(&gab_id),
+                    SqlParam::from(format!("Gabinete Dep. Fed. {nome} ({partido}/{})", st.uf)),
+                    SqlParam::from(
+                        json!({
+                            "email_oficial": email,
+                            "pagina_oficial": profile_url,
+                            "dominio_validado": email.is_some(),
+                            "legislatura": 57,
+                        })
+                        .to_string(),
+                    ),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES (?1, ?2, 'primary')
+                 ON CONFLICT DO NOTHING",
+                &[SqlParam::from(&gab_id), SqlParam::from(&state_tid)],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (
+                    id, authority_unit_id, legislative_house_id, holder_name,
+                    role_title, tse_candidate_sq, party_acronym, term_start,
+                    term_end, status, election_year, term_status, public_source_url, created_at
+                 ) VALUES (?1, ?2, 'camara-deputados-br', ?3, 'Deputado(a) Federal', ?4, ?5,
+                           ?6, ?7, ?8, 2022, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    holder_name = excluded.holder_name,
+                    party_acronym = excluded.party_acronym,
+                    term_start = excluded.term_start,
+                    term_end = excluded.term_end,
+                    status = excluded.status,
+                    election_year = excluded.election_year,
+                    term_status = excluded.term_status,
+                    public_source_url = excluded.public_source_url",
+                &[
+                    SqlParam::from(&mand_id),
+                    SqlParam::from(&gab_id),
+                    SqlParam::from(nome),
+                    SqlParam::from(format!("CAMARA-57-{dep_id}")),
+                    SqlParam::from(partido),
+                    SqlParam::from(cycle.term_start),
+                    SqlParam::from(cycle.term_end),
+                    SqlParam::from(cycle.status),
+                    SqlParam::from(cycle.term_status),
+                    SqlParam::from(&profile_url),
+                    SqlParam::from(&now),
+                ],
+            )?;
 
             deputies_upserted += 1;
             *per_state_counts.entry(state_tid.clone()).or_insert(0) += 1;
@@ -397,61 +412,64 @@ pub async fn sync_camara_deputies_2022(
                 *per_state_emails.entry(state_tid).or_insert(0) += 1;
             }
         }
-    }
 
-    for st in BRAZIL_STATES {
-        let state_tid = format!("br-{}", st.uf.to_ascii_lowercase());
-        let Some(&cnt) = per_state_counts.get(&state_tid) else {
-            continue;
-        };
-        upsert_data_provenance(
-            &tx,
-            &state_tid,
-            "D",
-            "camara_deputados_mandatos",
-            "Câmara dos Deputados — Deputados Federais (57ª Legislatura / Eleição 2022)",
-            "ingested",
-            Some(2022),
-            cnt as i64,
-            Some(CAMARA_DEPUTIES_LEG57_URL),
-            Some(&payload_hash),
-            &format!(
-                "{cnt} deputados federais reais ingeridos via API Oficial da Câmara dos Deputados."
-            ),
-            &now,
-        )?;
-        let email_cnt = per_state_emails.get(&state_tid).copied().unwrap_or(0);
-        if email_cnt > 0 {
-            let prev_verified: i64 = tx
-                .query_row(
-                    "SELECT records_count FROM territory_data_provenance
-                     WHERE territory_id = ?1 AND source_code = 'canais_institucionais_verificados'",
-                    [&state_tid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            let total_verified = prev_verified.max(email_cnt as i64);
-            upsert_data_provenance(
-                &tx,
+        for st in BRAZIL_STATES {
+            let state_tid = format!("br-{}", st.uf.to_ascii_lowercase());
+            let Some(&cnt) = per_state_counts.get(&state_tid) else {
+                continue;
+            };
+            upsert_data_provenance_db(
+                tx,
                 &state_tid,
-                "F",
-                "canais_institucionais_verificados",
-                "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
+                "D",
+                "camara_deputados_mandatos",
+                "Câmara dos Deputados — Deputados Federais (57ª Legislatura / Eleição 2022)",
                 "ingested",
-                Some(2026),
-                total_verified,
+                Some(2022),
+                cnt as i64,
                 Some(CAMARA_DEPUTIES_LEG57_URL),
                 Some(&payload_hash),
                 &format!(
-                    "{email_cnt} e-mails oficiais .camara.leg.br validados (além da bancada do Senado)."
+                    "{cnt} deputados federais reais ingeridos via API Oficial da Câmara dos Deputados."
                 ),
                 &now,
             )?;
+            let email_cnt = per_state_emails.get(&state_tid).copied().unwrap_or(0);
+            if email_cnt > 0 {
+                let prev_verified: i64 = tx
+                    .query_opt(
+                        "SELECT records_count FROM territory_data_provenance
+                         WHERE territory_id = ?1 AND source_code = 'canais_institucionais_verificados'",
+                        &[SqlParam::from(&state_tid)],
+                    )?
+                    .and_then(|r| r.get_i64(0).ok())
+                    .unwrap_or(0);
+                let total_verified = prev_verified.max(email_cnt as i64);
+                upsert_data_provenance_db(
+                    tx,
+                    &state_tid,
+                    "F",
+                    "canais_institucionais_verificados",
+                    "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
+                    "ingested",
+                    Some(2026),
+                    total_verified,
+                    Some(CAMARA_DEPUTIES_LEG57_URL),
+                    Some(&payload_hash),
+                    &format!(
+                        "{email_cnt} e-mails oficiais .camara.leg.br validados (além da bancada do Senado)."
+                    ),
+                    &now,
+                )?;
+            }
         }
-    }
 
-    tx.commit()?;
+        Ok((
+            deputies_upserted,
+            verified_emails_count,
+            per_state_counts.len(),
+        ))
+    })?;
 
     Ok(CamaraDeputiesReport {
         source_url: String::from(CAMARA_DEPUTIES_LEG57_URL),
@@ -459,11 +477,10 @@ pub async fn sync_camara_deputies_2022(
         payload_sha256: Some(payload_hash),
         status: String::from("ingested"),
         deputies_upserted,
-        states_covered: per_state_counts.len(),
+        states_covered,
         verified_emails_count,
         detail: format!(
-            "{deputies_upserted} deputados federais (57ª Legislatura, ciclo 2022) ingeridos em {} UFs ({verified_emails_count} e-mails .camara.leg.br validados).",
-            per_state_counts.len()
+            "{deputies_upserted} deputados federais (57ª Legislatura, ciclo 2022) ingeridos em {states_covered} UFs ({verified_emails_count} e-mails .camara.leg.br validados).",
         ),
     })
 }
@@ -472,6 +489,7 @@ pub async fn sync_camara_deputies_2022(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
 
     #[tokio::test]
     async fn sync_camara_deputies_2022_from_cache_validates_official_emails() {

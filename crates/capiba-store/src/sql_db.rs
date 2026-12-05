@@ -157,6 +157,12 @@ impl From<&str> for SqlParam {
     }
 }
 
+impl From<&String> for SqlParam {
+    fn from(v: &String) -> Self {
+        Self::Text(v.clone())
+    }
+}
+
 impl From<bool> for SqlParam {
     fn from(v: bool) -> Self {
         Self::Bool(v)
@@ -861,7 +867,7 @@ fn read_only_err() -> StoreError {
     }
 }
 
-fn single_opt_row(rows: Vec<SqlRow>) -> StoreResult<Option<SqlRow>> {
+pub fn single_opt_row(rows: Vec<SqlRow>) -> StoreResult<Option<SqlRow>> {
     if rows.len() > 1 {
         return Err(StoreError::BadRequest(format!(
             "query_opt esperava no máximo 1 linha, retornou {}",
@@ -869,6 +875,70 @@ fn single_opt_row(rows: Vec<SqlRow>) -> StoreResult<Option<SqlRow>> {
         )));
     }
     Ok(rows.into_iter().next())
+}
+
+/// Interface comum de execução SQL síncrona para [`CivicSqlDb`], [`SqlTx`] e [`SqliteConnRef`].
+pub trait SqlExec {
+    fn is_postgres(&self) -> bool;
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64>;
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>>;
+    fn query_opt(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Option<SqlRow>> {
+        let rows = self.query_rows(sql, params)?;
+        single_opt_row(rows)
+    }
+}
+
+/// Adaptador leve sobre `&rusqlite::Connection` para delegação de wrappers legados.
+pub struct SqliteConnRef<'a>(pub &'a Connection);
+
+impl SqlExec for SqliteConnRef<'_> {
+    fn is_postgres(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
+        sqlite_execute_conn(self.0, sql, params)
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
+        sqlite_query_conn(self.0, sql, params)
+    }
+}
+
+impl SqlExec for SqlTx<'_> {
+    fn is_postgres(&self) -> bool {
+        SqlTx::is_postgres(self)
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
+        SqlTx::execute(self, sql, params)
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
+        SqlTx::query_rows(self, sql, params)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Option<SqlRow>> {
+        SqlTx::query_opt(self, sql, params)
+    }
+}
+
+impl SqlExec for CivicSqlDb {
+    fn is_postgres(&self) -> bool {
+        CivicSqlDb::is_postgres(self)
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
+        CivicSqlDb::execute(self, sql, params)
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
+        CivicSqlDb::query_rows(self, sql, params)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Option<SqlRow>> {
+        CivicSqlDb::query_opt(self, sql, params)
+    }
 }
 
 /// Conexão/pool SQL portável entre SQLite (`rusqlite`) e PostgreSQL (`deadpool-postgres`).

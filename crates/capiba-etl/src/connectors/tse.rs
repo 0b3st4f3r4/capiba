@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::{Sha256, hex_encode};
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::env_file::get_env_var;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::ledger_repo::{append_event, utc_now_iso};
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::ledger_repo::{append_event_tx, utc_now_iso};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -24,9 +24,10 @@ use crate::common::csv::{
 };
 use crate::common::hash::{hash_multiple_files, sha256_file as sha256_file_streaming, sha256_hex};
 use crate::common::http::build_http_client;
+use crate::common::merge_official_channels_upsert_sql;
 use crate::common::provenance::BatchImportReport;
 use crate::connectors::camara::{
-    CamaraDeputiesReport, ensure_federal_houses, sync_camara_deputies_2022,
+    CamaraDeputiesReport, ensure_federal_houses_db, sync_camara_deputies_2022_db,
 };
 use crate::national::orchestrator::find_state_by_uf;
 
@@ -540,7 +541,7 @@ fn compact_alnum(text: &str) -> String {
 }
 
 impl TerritoryAuthorityLookup {
-    fn load(conn: &Connection) -> StoreResult<Self> {
+    fn load_db(db: &impl SqlExec) -> StoreResult<Self> {
         let mut mun_by_norm = HashMap::new();
         let mut mun_by_slug = HashMap::new();
         let mut mun_by_compact = HashMap::new();
@@ -548,12 +549,14 @@ impl TerritoryAuthorityLookup {
         let mut state_uf_by_id: HashMap<String, String> = HashMap::new();
 
         {
-            let mut stmt = conn.prepare(
+            let q_rows = db.query_rows(
                 "SELECT id, parent_id, level, name FROM territories WHERE level IN ('country', 'state', 'municipality')",
+                &[],
             )?;
-            let rows: Vec<(String, Option<String>, String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
+            let rows: Vec<(String, Option<String>, String, String)> = q_rows
+                .into_iter()
+                .map(|r| Ok((r.get_string(0)?, r.get_opt_string(1)?, r.get_string(2)?, r.get_string(3)?)))
+                .collect::<StoreResult<Vec<_>>>()?;
 
             for (id, _pid, level, _name) in &rows {
                 known_territories.insert(id.clone());
@@ -591,27 +594,24 @@ impl TerritoryAuthorityLookup {
         let mut exec_head_by_terr = HashMap::new();
         let mut leg_house_by_terr = HashMap::new();
         {
-            let mut stmt = conn.prepare(
+            let q_rows = db.query_rows(
                 "SELECT at.territory_id, au.id, au.unit_kind
                  FROM authority_territories at
                  JOIN authority_units au ON au.id = at.authority_unit_id
                  WHERE au.unit_kind IN ('executive_head', 'legislative_house')
                  ORDER BY at.coverage_role ASC, au.id ASC",
+                &[],
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for r in rows.flatten() {
-                match r.2.as_str() {
+            for r in q_rows {
+                let tid = r.get_string(0)?;
+                let uid = r.get_string(1)?;
+                let kind = r.get_string(2)?;
+                match kind.as_str() {
                     "executive_head" => {
-                        exec_head_by_terr.entry(r.0).or_insert(r.1);
+                        exec_head_by_terr.entry(tid).or_insert(uid);
                     }
                     "legislative_house" => {
-                        leg_house_by_terr.entry(r.0).or_insert(r.1);
+                        leg_house_by_terr.entry(tid).or_insert(uid);
                     }
                     _ => {}
                 }
@@ -641,9 +641,9 @@ impl TerritoryAuthorityLookup {
         self.mun_by_compact.get(&(uf_upper.to_owned(), comp))
     }
 
-    fn ensure_exec_head(
+    fn ensure_exec_head_db(
         &mut self,
-        tx: &Connection,
+        tx: &impl SqlExec,
         terr_id: &str,
         fallback_id: String,
         fallback_name: &str,
@@ -654,25 +654,32 @@ impl TerritoryAuthorityLookup {
             return Ok(existing.clone());
         }
         tx.execute(
-            "INSERT OR IGNORE INTO authority_units (
+            "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
-             ) VALUES (?1, NULL, ?2, 'executive', 'executive_head', ?3, 1, 15, '{}', 1, ?4)",
-            params![fallback_id, fallback_name, scope_level, now],
+             ) VALUES (?1, NULL, ?2, 'executive', 'executive_head', ?3, 1, 15, '{}', 1, ?4)
+             ON CONFLICT DO NOTHING",
+            &[
+                SqlParam::from(&fallback_id),
+                SqlParam::from(fallback_name),
+                SqlParam::from(scope_level),
+                SqlParam::from(now),
+            ],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, ?2, 'primary')",
-            params![fallback_id, terr_id],
+            "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+             VALUES (?1, ?2, 'primary')
+             ON CONFLICT DO NOTHING",
+            &[SqlParam::from(&fallback_id), SqlParam::from(terr_id)],
         )?;
         self.exec_head_by_terr
             .insert(terr_id.to_owned(), fallback_id.clone());
         Ok(fallback_id)
     }
 
-    fn ensure_leg_house(
+    fn ensure_leg_house_db(
         &mut self,
-        tx: &Connection,
+        tx: &impl SqlExec,
         terr_id: &str,
         fallback_id: String,
         fallback_name: &str,
@@ -683,16 +690,23 @@ impl TerritoryAuthorityLookup {
             return Ok(existing.clone());
         }
         tx.execute(
-            "INSERT OR IGNORE INTO authority_units (
+            "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
-             ) VALUES (?1, NULL, ?2, 'legislative', 'legislative_house', ?3, 1, 15, '{}', 1, ?4)",
-            params![fallback_id, fallback_name, scope_level, now],
+             ) VALUES (?1, NULL, ?2, 'legislative', 'legislative_house', ?3, 1, 15, '{}', 1, ?4)
+             ON CONFLICT DO NOTHING",
+            &[
+                SqlParam::from(&fallback_id),
+                SqlParam::from(fallback_name),
+                SqlParam::from(scope_level),
+                SqlParam::from(now),
+            ],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, ?2, 'primary')",
-            params![fallback_id, terr_id],
+            "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+             VALUES (?1, ?2, 'primary')
+             ON CONFLICT DO NOTHING",
+            &[SqlParam::from(&fallback_id), SqlParam::from(terr_id)],
         )?;
         self.leg_house_by_terr
             .insert(terr_id.to_owned(), fallback_id.clone());
@@ -742,8 +756,30 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
     reference_date_ymd: &str,
     now_iso: &str,
 ) -> StoreResult<CandidatesStreamStats> {
-    let mut lookup = TerritoryAuthorityLookup::load(tx)?;
-    ensure_federal_houses(tx, now_iso)?;
+    ingest_tse_candidates_stream_db(
+        &SqliteConnRef(tx),
+        reader,
+        default_year,
+        uf_filter,
+        source_url,
+        reference_date_ymd,
+        now_iso,
+    )
+}
+
+/// Versão dual-SQL de [`ingest_tse_candidates_stream`] operando sobre [`SqlExec`].
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_tse_candidates_stream_db<R: BufRead>(
+    tx: &impl SqlExec,
+    reader: &mut R,
+    default_year: i64,
+    uf_filter: Option<&str>,
+    source_url: &str,
+    reference_date_ymd: &str,
+    now_iso: &str,
+) -> StoreResult<CandidatesStreamStats> {
+    let mut lookup = TerritoryAuthorityLookup::load_db(tx)?;
+    ensure_federal_houses_db(tx, now_iso)?;
 
     let mut raw_buf = Vec::with_capacity(4096);
     let header_bytes = reader.read_until(b'\n', &mut raw_buf).map_err(|e| {
@@ -785,7 +821,9 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
     let uf_filter_up = uf_filter.map(|s| s.trim().to_ascii_uppercase());
     let mut stats = CandidatesStreamStats::default();
 
-    let mut upsert_office_stmt = tx.prepare(
+    let channels_merge_sql =
+        merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
+    let upsert_office_sql = format!(
         "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, escalation_target_id, sla_days,
@@ -795,28 +833,13 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             parent_unit_id = excluded.parent_unit_id,
             name = excluded.name,
             scope_level = excluded.scope_level,
-            official_channels_json = json_patch(
-                CASE
-                    WHEN json_valid(excluded.official_channels_json)
-                     AND json_type(excluded.official_channels_json) = 'object'
-                    THEN excluded.official_channels_json
-                    ELSE '{}'
-                END,
-                CASE
-                    WHEN json_valid(authority_units.official_channels_json)
-                     AND json_type(authority_units.official_channels_json) = 'object'
-                    THEN authority_units.official_channels_json
-                    ELSE '{}'
-                END
-            ),
-            active = 1",
-    )?;
-    let mut link_terr_stmt = tx.prepare(
-        "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-         VALUES (?1, ?2, 'primary')",
-    )?;
-    let mut upsert_mandate_stmt = tx.prepare(
-        "INSERT INTO mandates (
+            official_channels_json = {channels_merge_sql},
+            active = 1"
+    );
+    let link_terr_sql = "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+         VALUES (?1, ?2, 'primary')
+         ON CONFLICT DO NOTHING";
+    let upsert_mandate_sql = "INSERT INTO mandates (
             id, authority_unit_id, legislative_house_id, holder_name,
             role_title, tse_candidate_sq, party_acronym, term_start,
             term_end, status, election_year, term_status, public_source_url, created_at
@@ -833,8 +856,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             status = excluded.status,
             election_year = excluded.election_year,
             term_status = excluded.term_status,
-            public_source_url = excluded.public_source_url",
-    )?;
+            public_source_url = excluded.public_source_url";
 
     loop {
         raw_buf.clear();
@@ -922,7 +944,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             if !lookup.known_territories.contains(&state_tid) {
                 continue;
             }
-            let gov_id = lookup.ensure_exec_head(
+            let gov_id = lookup.ensure_exec_head_db(
                 tx,
                 &state_tid,
                 format!("governo-{}", st.uf.to_ascii_lowercase()),
@@ -939,7 +961,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             if !lookup.known_territories.contains(&state_tid) {
                 continue;
             }
-            let gov_id = lookup.ensure_exec_head(
+            let gov_id = lookup.ensure_exec_head_db(
                 tx,
                 &state_tid,
                 format!("governo-{}", st.uf.to_ascii_lowercase()),
@@ -969,15 +991,21 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
                 "term_status": cycle.term_status,
             })
             .to_string();
-            upsert_office_stmt.execute(params![
-                gid,
-                "senado-br",
-                format!("Gabinete Sen. {holder_name} ({partido}/{})", st.uf),
-                "federal",
-                channels,
-                now_iso
-            ])?;
-            link_terr_stmt.execute(params![gid, state_tid])?;
+            tx.execute(
+                &upsert_office_sql,
+                &[
+                    SqlParam::from(&gid),
+                    SqlParam::from("senado-br"),
+                    SqlParam::from(format!("Gabinete Sen. {holder_name} ({partido}/{})", st.uf)),
+                    SqlParam::from("federal"),
+                    SqlParam::from(&channels),
+                    SqlParam::from(now_iso),
+                ],
+            )?;
+            tx.execute(
+                link_terr_sql,
+                &[SqlParam::from(&gid), SqlParam::from(&state_tid)],
+            )?;
             (
                 state_tid,
                 gid,
@@ -1000,15 +1028,24 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
                 "term_status": cycle.term_status,
             })
             .to_string();
-            upsert_office_stmt.execute(params![
-                gid,
-                "camara-deputados-br",
-                format!("Gabinete Dep. Fed. {holder_name} ({partido}/{})", st.uf),
-                "federal",
-                channels,
-                now_iso
-            ])?;
-            link_terr_stmt.execute(params![gid, state_tid])?;
+            tx.execute(
+                &upsert_office_sql,
+                &[
+                    SqlParam::from(&gid),
+                    SqlParam::from("camara-deputados-br"),
+                    SqlParam::from(format!(
+                        "Gabinete Dep. Fed. {holder_name} ({partido}/{})",
+                        st.uf
+                    )),
+                    SqlParam::from("federal"),
+                    SqlParam::from(&channels),
+                    SqlParam::from(now_iso),
+                ],
+            )?;
+            tx.execute(
+                link_terr_sql,
+                &[SqlParam::from(&gid), SqlParam::from(&state_tid)],
+            )?;
             (
                 state_tid,
                 gid,
@@ -1024,7 +1061,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             if !lookup.known_territories.contains(&state_tid) {
                 continue;
             }
-            let house_id = lookup.ensure_leg_house(
+            let house_id = lookup.ensure_leg_house_db(
                 tx,
                 &state_tid,
                 format!("legislativo-{}", st.uf.to_ascii_lowercase()),
@@ -1045,15 +1082,24 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             } else {
                 "Deputado(a) Estadual"
             };
-            upsert_office_stmt.execute(params![
-                gid,
-                house_id,
-                format!("Gabinete Dep. Est. {holder_name} ({partido}/{})", st.uf),
-                "state",
-                channels,
-                now_iso
-            ])?;
-            link_terr_stmt.execute(params![gid, state_tid])?;
+            tx.execute(
+                &upsert_office_sql,
+                &[
+                    SqlParam::from(&gid),
+                    SqlParam::from(&house_id),
+                    SqlParam::from(format!(
+                        "Gabinete Dep. Est. {holder_name} ({partido}/{})",
+                        st.uf
+                    )),
+                    SqlParam::from("state"),
+                    SqlParam::from(&channels),
+                    SqlParam::from(now_iso),
+                ],
+            )?;
+            tx.execute(
+                link_terr_sql,
+                &[SqlParam::from(&gid), SqlParam::from(&state_tid)],
+            )?;
             (state_tid, gid, Some(house_id), role)
         } else if cargo_up.contains("VICE-PREFEITO") || cargo_up.contains("VICE PREFEITO") {
             let Some(mun_tid) = lookup.resolve_municipality(&uf_raw, ue_raw).cloned() else {
@@ -1061,7 +1107,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             };
             let slug = slugify(ue_raw);
             let uf_low = uf_raw.to_ascii_lowercase();
-            let pref_id = lookup.ensure_exec_head(
+            let pref_id = lookup.ensure_exec_head_db(
                 tx,
                 &mun_tid,
                 format!("prefeitura-{uf_low}-{slug}"),
@@ -1076,7 +1122,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             };
             let slug = slugify(ue_raw);
             let uf_low = uf_raw.to_ascii_lowercase();
-            let pref_id = lookup.ensure_exec_head(
+            let pref_id = lookup.ensure_exec_head_db(
                 tx,
                 &mun_tid,
                 format!("prefeitura-{uf_low}-{slug}"),
@@ -1091,7 +1137,7 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
             };
             let slug = slugify(ue_raw);
             let uf_low = uf_raw.to_ascii_lowercase();
-            let camara_id = lookup.ensure_leg_house(
+            let camara_id = lookup.ensure_leg_house_db(
                 tx,
                 &mun_tid,
                 format!("camara-{uf_low}-{slug}"),
@@ -1107,15 +1153,21 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
                 "term_status": cycle.term_status,
             })
             .to_string();
-            upsert_office_stmt.execute(params![
-                gid,
-                camara_id,
-                format!("Gabinete Ver. {holder_name} ({partido}/{uf_raw})"),
-                "municipal",
-                channels,
-                now_iso
-            ])?;
-            link_terr_stmt.execute(params![gid, mun_tid])?;
+            tx.execute(
+                &upsert_office_sql,
+                &[
+                    SqlParam::from(&gid),
+                    SqlParam::from(&camara_id),
+                    SqlParam::from(format!("Gabinete Ver. {holder_name} ({partido}/{uf_raw})")),
+                    SqlParam::from("municipal"),
+                    SqlParam::from(&channels),
+                    SqlParam::from(now_iso),
+                ],
+            )?;
+            tx.execute(
+                link_terr_sql,
+                &[SqlParam::from(&gid), SqlParam::from(&mun_tid)],
+            )?;
             (
                 mun_tid,
                 gid,
@@ -1129,22 +1181,25 @@ pub fn ingest_tse_candidates_stream<R: BufRead>(
         let mandate_id = format!("mand-tse-{year}-{sq}");
         let party_opt = (!partido.is_empty()).then_some(partido);
 
-        upsert_mandate_stmt.execute(params![
-            mandate_id,
-            unit_id,
-            house_opt,
-            holder_name,
-            role_title,
-            sq,
-            party_opt,
-            cycle.term_start,
-            cycle.term_end,
-            cycle.status,
-            year,
-            cycle.term_status,
-            source_url,
-            now_iso
-        ])?;
+        tx.execute(
+            upsert_mandate_sql,
+            &[
+                SqlParam::from(&mandate_id),
+                SqlParam::from(&unit_id),
+                SqlParam::from(house_opt),
+                SqlParam::from(holder_name),
+                SqlParam::from(role_title),
+                SqlParam::from(sq),
+                SqlParam::from(party_opt),
+                SqlParam::from(cycle.term_start),
+                SqlParam::from(cycle.term_end),
+                SqlParam::from(cycle.status),
+                SqlParam::from(year),
+                SqlParam::from(cycle.term_status),
+                SqlParam::from(source_url),
+                SqlParam::from(now_iso),
+            ],
+        )?;
 
         stats.mandates_upserted += 1;
         *stats.territory_counts.entry(terr_id).or_insert(0) += 1;
@@ -1169,21 +1224,31 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
     year: i64,
     uf_filter: Option<&str>,
 ) -> StoreResult<VotesStreamStats> {
+    ingest_tse_votes_stream_db(&SqliteConnRef(tx), reader, year, uf_filter)
+}
+
+/// Versão dual-SQL de [`ingest_tse_votes_stream`] operando sobre [`SqlExec`].
+pub fn ingest_tse_votes_stream_db<R: BufRead>(
+    tx: &impl SqlExec,
+    reader: &mut R,
+    year: i64,
+    uf_filter: Option<&str>,
+) -> StoreResult<VotesStreamStats> {
     // Carrega índice `SQ_CANDIDATO -> mandate_id` apenas dos mandatos eleitos deste ciclo
     let mut mandate_by_sq: HashMap<String, String> = HashMap::new();
     {
-        let mut stmt = tx.prepare(
+        let prefix_pattern = format!("mand-tse-{year}-%");
+        let rows = tx.query_rows(
             "SELECT tse_candidate_sq, id
              FROM mandates
              WHERE tse_candidate_sq IS NOT NULL
                AND (election_year = ?1 OR id LIKE ?2)",
+            &[SqlParam::from(year), SqlParam::from(prefix_pattern)],
         )?;
-        let prefix_pattern = format!("mand-tse-{year}-%");
-        let rows = stmt.query_map(params![year, prefix_pattern], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for r in rows.flatten() {
-            mandate_by_sq.insert(r.0, r.1);
+        for r in rows {
+            if let (Ok(sq), Ok(mid)) = (r.get_string(0), r.get_string(1)) {
+                mandate_by_sq.insert(sq, mid);
+            }
         }
     }
 
@@ -1191,7 +1256,7 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
         return Ok(VotesStreamStats::default());
     }
 
-    let lookup = TerritoryAuthorityLookup::load(tx)?;
+    let lookup = TerritoryAuthorityLookup::load_db(tx)?;
     let mut raw_buf = Vec::with_capacity(4096);
     let header_bytes = reader.read_until(b'\n', &mut raw_buf).map_err(|e| {
         StoreError::BadRequest(format!("Erro ao ler cabeçalho CSV votacao_candidato_munzona: {e}"))
@@ -1304,16 +1369,6 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
     }
 
     let source_name = format!("TSE Dados Abertos — Votação Nominal Município/Zona {year}");
-    let mut upsert_vote_stmt = tx.prepare(
-        "INSERT INTO mandate_territory_votes (
-            mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
-            nominal_votes = excluded.nominal_votes,
-            vote_share_ppm = excluded.vote_share_ppm,
-            source_name = excluded.source_name",
-    )?;
-
     for ((mandate_id, terr_id), (turno, votes, role_key)) in best_by_pair {
         let share_ppm: i64 = role_totals
             .get(&(terr_id.clone(), role_key, turno))
@@ -1321,14 +1376,23 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
             .filter(|&tot| tot > 0)
             .map(|tot| crate::common::share_to_ppm((votes as f64) / (tot as f64)))
             .unwrap_or(0);
-        upsert_vote_stmt.execute(params![
-            mandate_id,
-            terr_id,
-            year,
-            votes,
-            share_ppm,
-            source_name
-        ])?;
+        tx.execute(
+            "INSERT INTO mandate_territory_votes (
+                mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
+                nominal_votes = excluded.nominal_votes,
+                vote_share_ppm = excluded.vote_share_ppm,
+                source_name = excluded.source_name",
+            &[
+                SqlParam::from(&mandate_id),
+                SqlParam::from(&terr_id),
+                SqlParam::from(year),
+                SqlParam::from(votes),
+                SqlParam::from(share_ppm),
+                SqlParam::from(&source_name),
+            ],
+        )?;
         stats.votes_upserted += 1;
         *stats.territory_counts.entry(terr_id).or_insert(0) += 1;
     }
@@ -1336,8 +1400,8 @@ pub fn ingest_tse_votes_stream<R: BufRead>(
     Ok(stats)
 }
 
-fn collect_unavailable_provenance_targets(
-    tx: &Connection,
+fn collect_unavailable_provenance_targets_db(
+    tx: &impl SqlExec,
     year: i64,
     uf_filter: Option<&str>,
 ) -> StoreResult<Vec<String>> {
@@ -1347,19 +1411,16 @@ fn collect_unavailable_provenance_targets(
     if year != 2024 {
         // Ciclos estaduais/federais: país + estados filtrados
         if uf_low.is_none() {
-            let has_br: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM territories WHERE id = 'br')",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?
-                != 0;
+            let has_br = tx
+                .query_opt("SELECT EXISTS(SELECT 1 FROM territories WHERE id = 'br')", &[])?
+                .and_then(|r| r.get_bool(0).ok())
+                .unwrap_or(false);
             if has_br {
                 targets.insert(String::from("br"));
             }
         }
-        let mut s = tx.prepare("SELECT id FROM territories WHERE level = 'state'")?;
-        for id in s.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+        for r in tx.query_rows("SELECT id FROM territories WHERE level = 'state'", &[])? {
+            let id = r.get_string(0)?;
             if let Some(ref u) = uf_low
                 && id != format!("br-{u}")
             {
@@ -1370,38 +1431,40 @@ fn collect_unavailable_provenance_targets(
     }
 
     // Municípios já ativos (com proveniência registrada no banco)
-    let mut m = tx.prepare(
+    for r in tx.query_rows(
         "SELECT DISTINCT t.id, t.parent_id
          FROM territories t
          JOIN territory_data_provenance p ON p.territory_id = t.id
          WHERE t.level = 'municipality'",
-    )?;
-    for row in m
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-        .flatten()
-    {
+        &[],
+    )? {
+        let id = r.get_string(0)?;
+        let pid = r.get_opt_string(1)?;
         if let Some(ref u) = uf_low
-            && row.1.as_deref() != Some(format!("br-{u}").as_str())
+            && pid.as_deref() != Some(format!("br-{u}").as_str())
         {
             continue;
         }
-        targets.insert(row.0);
+        targets.insert(id);
     }
 
     Ok(targets.into_iter().collect())
 }
 
-
-
-
-/// Sincroniza os ciclos eleitorais oficiais do TSE (`2022`, `2024`, `2026`) com download streaming +
-/// cache local em `raw_cache_dir` (`data/raw/tse/`), leitura streaming de ZIP/CSV sem estourar RAM,
-/// upsert em `mandates` e `mandate_territory_votes`, e proveniência auditável com `SHA-256`.
-///
-/// Quando `years` inclui `2022`, também sincroniza os Deputados Federais em exercício (57ª Legislatura)
-/// da API Oficial da Câmara dos Deputados (`dadosabertos.camara.leg.br`).
 pub async fn sync_tse_cycles(
     db_path: &Path,
+    raw_cache_dir: &Path,
+    years: &[i64],
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<TseSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_tse_cycles_db(&db, raw_cache_dir, years, uf_filter, online).await
+}
+
+/// Versão dual-SQL de [`sync_tse_cycles`] operando sobre [`CivicSqlDb`].
+pub async fn sync_tse_cycles_db(
+    db: &CivicSqlDb,
     raw_cache_dir: &Path,
     years: &[i64],
     uf_filter: Option<&str>,
@@ -1422,6 +1485,8 @@ pub async fn sync_tse_cycles(
     let mut total_votes = 0_usize;
     let mut all_touched: HashSet<String> = HashSet::new();
 
+    db.init_schema()?;
+
     for &year in &requested_years {
         let (source_code, source_label) = provenance_meta_for_year(year);
         let cand_url = tse_cand_url(year);
@@ -1438,34 +1503,33 @@ pub async fn sync_tse_cycles(
         .await?;
 
         let now = utc_now_iso();
-        let mut conn = open_connection(db_path)?;
-        init_schema(&conn)?;
 
         match cand_dataset {
             CachedDataset::Unavailable { status, detail } => {
-                let tx = conn.transaction()?;
-                let targets = collect_unavailable_provenance_targets(
-                    &tx,
-                    year,
-                    normalized_uf.as_deref(),
-                )?;
-                for tid in &targets {
-                    upsert_data_provenance(
-                        &tx,
-                        tid,
-                        "D",
-                        source_code,
-                        source_label,
-                        status,
-                        Some(year),
-                        0,
-                        Some(&cand_url),
-                        None,
-                        &detail,
-                        &now,
+                let touched_len = db.in_transaction(|tx| {
+                    let targets = collect_unavailable_provenance_targets_db(
+                        tx,
+                        year,
+                        normalized_uf.as_deref(),
                     )?;
-                }
-                tx.commit()?;
+                    for tid in &targets {
+                        upsert_data_provenance_db(
+                            tx,
+                            tid,
+                            "D",
+                            source_code,
+                            source_label,
+                            status,
+                            Some(year),
+                            0,
+                            Some(&cand_url),
+                            None,
+                            &detail,
+                            &now,
+                        )?;
+                    }
+                    Ok(targets.len())
+                })?;
 
                 cycle_reports.push(TseCycleReport {
                     year,
@@ -1482,16 +1546,15 @@ pub async fn sync_tse_cycles(
                     mandates_upserted: 0,
                     votes_rows_read: 0,
                     votes_upserted: 0,
-                    territories_touched: targets.len(),
+                    territories_touched: touched_len,
                 });
             }
             CachedDataset::ZipFile {
                 path: cand_path,
                 sha256: cand_hash,
             } => {
-                let mut cand_stats = CandidatesStreamStats::default();
-                {
-                    let tx = conn.transaction()?;
+                let cand_stats = db.in_transaction(|tx| {
+                    let mut cand_stats = CandidatesStreamStats::default();
                     let zip_file = File::open(&cand_path).map_err(|e| {
                         StoreError::BadRequest(format!(
                             "Erro ao abrir ZIP TSE {}: {e}",
@@ -1514,8 +1577,8 @@ pub async fn sync_tse_cycles(
                             ))
                         })?;
                         let mut reader = BufReader::with_capacity(64 * 1024, entry);
-                        let part = ingest_tse_candidates_stream(
-                            &tx,
+                        let part = ingest_tse_candidates_stream_db(
+                            tx,
                             &mut reader,
                             year,
                             normalized_uf.as_deref(),
@@ -1529,8 +1592,8 @@ pub async fn sync_tse_cycles(
                             *cand_stats.territory_counts.entry(tid).or_insert(0) += c;
                         }
                     }
-                    tx.commit()?;
-                }
+                    Ok(cand_stats)
+                })?;
 
                 // Agora tenta ingerir votação nominal por município/zona (se disponível em cache ou online)
                 let votes_dataset = resolve_or_download_tse_dataset(
@@ -1544,39 +1607,40 @@ pub async fn sync_tse_cycles(
                 .await?;
 
                 let (votes_cache_path, votes_hash, votes_stats, votes_note) =
-                    ingest_votes_dataset(
-                        &mut conn,
+                    ingest_votes_dataset_db(
+                        db,
                         votes_dataset,
                         year,
                         normalized_uf.as_deref(),
                     )?;
 
-                let tx = conn.transaction()?;
-                let mut touched_counts = cand_stats.territory_counts.clone();
-                for (tid, c) in &votes_stats.territory_counts {
-                    *touched_counts.entry(tid.clone()).or_insert(0) += *c;
-                }
-                for (tid, rec_cnt) in &touched_counts {
-                    all_touched.insert(tid.clone());
-                    upsert_data_provenance(
-                        &tx,
-                        tid,
-                        "D",
-                        source_code,
-                        source_label,
-                        "ingested",
-                        Some(year),
-                        *rec_cnt as i64,
-                        Some(&cand_url),
-                        Some(&cand_hash),
-                        &format!(
-                            "Ciclo TSE {year} ingerido: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
-                            cand_stats.mandates_upserted, votes_stats.votes_upserted
-                        ),
-                        &now,
-                    )?;
-                }
-                tx.commit()?;
+                let touched_len = db.in_transaction(|tx| {
+                    let mut touched_counts = cand_stats.territory_counts.clone();
+                    for (tid, c) in &votes_stats.territory_counts {
+                        *touched_counts.entry(tid.clone()).or_insert(0) += *c;
+                    }
+                    for (tid, rec_cnt) in &touched_counts {
+                        all_touched.insert(tid.clone());
+                        upsert_data_provenance_db(
+                            tx,
+                            tid,
+                            "D",
+                            source_code,
+                            source_label,
+                            "ingested",
+                            Some(year),
+                            *rec_cnt as i64,
+                            Some(&cand_url),
+                            Some(&cand_hash),
+                            &format!(
+                                "Ciclo TSE {year} ingerido: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
+                                cand_stats.mandates_upserted, votes_stats.votes_upserted
+                            ),
+                            &now,
+                        )?;
+                    }
+                    Ok(touched_counts.len())
+                })?;
 
                 total_mandates += cand_stats.mandates_upserted;
                 total_votes += votes_stats.votes_upserted;
@@ -1598,16 +1662,15 @@ pub async fn sync_tse_cycles(
                     mandates_upserted: cand_stats.mandates_upserted,
                     votes_rows_read: votes_stats.rows_read,
                     votes_upserted: votes_stats.votes_upserted,
-                    territories_touched: touched_counts.len(),
+                    territories_touched: touched_len,
                 });
             }
             CachedDataset::CsvFiles {
                 paths: cand_paths,
                 sha256: cand_hash,
             } => {
-                let mut cand_stats = CandidatesStreamStats::default();
-                {
-                    let tx = conn.transaction()?;
+                let cand_stats = db.in_transaction(|tx| {
+                    let mut cand_stats = CandidatesStreamStats::default();
                     for csv_path in &cand_paths {
                         let f = File::open(csv_path).map_err(|e| {
                             StoreError::BadRequest(format!(
@@ -1616,8 +1679,8 @@ pub async fn sync_tse_cycles(
                             ))
                         })?;
                         let mut reader = BufReader::with_capacity(64 * 1024, f);
-                        let part = ingest_tse_candidates_stream(
-                            &tx,
+                        let part = ingest_tse_candidates_stream_db(
+                            tx,
                             &mut reader,
                             year,
                             normalized_uf.as_deref(),
@@ -1631,8 +1694,8 @@ pub async fn sync_tse_cycles(
                             *cand_stats.territory_counts.entry(tid).or_insert(0) += c;
                         }
                     }
-                    tx.commit()?;
-                }
+                    Ok(cand_stats)
+                })?;
 
                 let votes_dataset = resolve_or_download_tse_dataset(
                     raw_cache_dir,
@@ -1645,39 +1708,40 @@ pub async fn sync_tse_cycles(
                 .await?;
 
                 let (votes_cache_path, votes_hash, votes_stats, votes_note) =
-                    ingest_votes_dataset(
-                        &mut conn,
+                    ingest_votes_dataset_db(
+                        db,
                         votes_dataset,
                         year,
                         normalized_uf.as_deref(),
                     )?;
 
-                let tx = conn.transaction()?;
-                let mut touched_counts = cand_stats.territory_counts.clone();
-                for (tid, c) in &votes_stats.territory_counts {
-                    *touched_counts.entry(tid.clone()).or_insert(0) += *c;
-                }
-                for (tid, rec_cnt) in &touched_counts {
-                    all_touched.insert(tid.clone());
-                    upsert_data_provenance(
-                        &tx,
-                        tid,
-                        "D",
-                        source_code,
-                        source_label,
-                        "ingested",
-                        Some(year),
-                        *rec_cnt as i64,
-                        Some(&cand_url),
-                        Some(&cand_hash),
-                        &format!(
-                            "Ciclo TSE {year} ingerido de CSV local: {} mandatos eleitos, {} votos municipais. {votes_note}",
-                            cand_stats.mandates_upserted, votes_stats.votes_upserted
-                        ),
-                        &now,
-                    )?;
-                }
-                tx.commit()?;
+                let touched_len = db.in_transaction(|tx| {
+                    let mut touched_counts = cand_stats.territory_counts.clone();
+                    for (tid, c) in &votes_stats.territory_counts {
+                        *touched_counts.entry(tid.clone()).or_insert(0) += *c;
+                    }
+                    for (tid, rec_cnt) in &touched_counts {
+                        all_touched.insert(tid.clone());
+                        upsert_data_provenance_db(
+                            tx,
+                            tid,
+                            "D",
+                            source_code,
+                            source_label,
+                            "ingested",
+                            Some(year),
+                            *rec_cnt as i64,
+                            Some(&cand_url),
+                            Some(&cand_hash),
+                            &format!(
+                                "Ciclo TSE {year} ingerido de CSV local: {} mandatos eleitos, {} votos municipais. {votes_note}",
+                                cand_stats.mandates_upserted, votes_stats.votes_upserted
+                            ),
+                            &now,
+                        )?;
+                    }
+                    Ok(touched_counts.len())
+                })?;
 
                 total_mandates += cand_stats.mandates_upserted;
                 total_votes += votes_stats.votes_upserted;
@@ -1704,7 +1768,7 @@ pub async fn sync_tse_cycles(
                     mandates_upserted: cand_stats.mandates_upserted,
                     votes_rows_read: votes_stats.rows_read,
                     votes_upserted: votes_stats.votes_upserted,
-                    territories_touched: touched_counts.len(),
+                    territories_touched: touched_len,
                 });
             }
         }
@@ -1713,8 +1777,8 @@ pub async fn sync_tse_cycles(
     // Complemento oficial para o ciclo 2022: 513 Deputados Federais reais (57ª Legislatura)
     // via API Oficial da Câmara dos Deputados (mesmo quando cdn.tse.jus.br retorna HTTP 403 WAF).
     let camara_report = if requested_years.contains(&2022) {
-        let rep = sync_camara_deputies_2022(
-            db_path,
+        let rep = sync_camara_deputies_2022_db(
+            db,
             raw_cache_dir,
             normalized_uf.as_deref(),
             online,
@@ -1807,6 +1871,15 @@ pub fn sync_tse_dump(
     db_path: &Path,
     input: &TseDumpSyncInput<'_>,
 ) -> StoreResult<TseDumpSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_tse_dump_db(&db, input)
+}
+
+/// Versão dual-SQL de [`sync_tse_dump`] operando sobre [`CivicSqlDb`].
+pub fn sync_tse_dump_db(
+    db: &CivicSqlDb,
+    input: &TseDumpSyncInput<'_>,
+) -> StoreResult<TseDumpSyncReport> {
     if !matches!(input.year, 2022 | 2024 | 2026) {
         return Err(StoreError::BadRequest(format!(
             "Ano eleitoral TSE inválido: {} (esperado 2022, 2024 ou 2026).",
@@ -1843,139 +1916,138 @@ pub fn sync_tse_dump(
     let ref_date = current_reference_date_ymd();
     let now = utc_now_iso();
 
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let tx = conn.transaction()?;
-
-    let mut cand_stats = CandidatesStreamStats::default();
-    {
-        let zip_file = File::open(input.cand_zip).map_err(|e| {
-            StoreError::BadRequest(format!(
-                "Erro ao abrir ZIP TSE {}: {e}",
-                input.cand_zip.display()
-            ))
-        })?;
-        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
-            StoreError::BadRequest(format!(
-                "ZIP TSE inválido {}: {e}",
-                input.cand_zip.display()
-            ))
-        })?;
-        let entries = select_zip_csv_entries(
-            &mut archive,
-            normalized_uf.as_deref(),
-            input.year != 2024,
-        );
-        for entry_name in entries {
-            let entry = archive.by_name(&entry_name).map_err(|e| {
+    db.init_schema()?;
+    let (cand_stats, votes_stats, touched_len, ledger_entry) = db.in_transaction(|tx| {
+        let mut cand_stats = CandidatesStreamStats::default();
+        {
+            let zip_file = File::open(input.cand_zip).map_err(|e| {
                 StoreError::BadRequest(format!(
-                    "Erro ao ler entrada {entry_name} em {}: {e}",
+                    "Erro ao abrir ZIP TSE {}: {e}",
                     input.cand_zip.display()
                 ))
             })?;
-            let mut reader = BufReader::with_capacity(64 * 1024, entry);
-            let part = ingest_tse_candidates_stream(
-                &tx,
-                &mut reader,
-                input.year,
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "ZIP TSE inválido {}: {e}",
+                    input.cand_zip.display()
+                ))
+            })?;
+            let entries = select_zip_csv_entries(
+                &mut archive,
                 normalized_uf.as_deref(),
-                &cand_url,
-                &ref_date,
-                &now,
-            )?;
-            cand_stats.rows_read += part.rows_read;
-            cand_stats.mandates_upserted += part.mandates_upserted;
-            for (tid, c) in part.territory_counts {
-                *cand_stats.territory_counts.entry(tid).or_insert(0) += c;
+                input.year != 2024,
+            );
+            for entry_name in entries {
+                let entry = archive.by_name(&entry_name).map_err(|e| {
+                    StoreError::BadRequest(format!(
+                        "Erro ao ler entrada {entry_name} em {}: {e}",
+                        input.cand_zip.display()
+                    ))
+                })?;
+                let mut reader = BufReader::with_capacity(64 * 1024, entry);
+                let part = ingest_tse_candidates_stream_db(
+                    tx,
+                    &mut reader,
+                    input.year,
+                    normalized_uf.as_deref(),
+                    &cand_url,
+                    &ref_date,
+                    &now,
+                )?;
+                cand_stats.rows_read += part.rows_read;
+                cand_stats.mandates_upserted += part.mandates_upserted;
+                for (tid, c) in part.territory_counts {
+                    *cand_stats.territory_counts.entry(tid).or_insert(0) += c;
+                }
             }
         }
-    }
 
-    let mut votes_stats = VotesStreamStats::default();
-    if let Some(vp) = input.votes_zip {
-        let zip_file = File::open(vp).map_err(|e| {
-            StoreError::BadRequest(format!(
-                "Erro ao abrir ZIP votação TSE {}: {e}",
-                vp.display()
-            ))
-        })?;
-        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
-            StoreError::BadRequest(format!(
-                "ZIP votação TSE inválido {}: {e}",
-                vp.display()
-            ))
-        })?;
-        let entries = select_zip_csv_entries(&mut archive, normalized_uf.as_deref(), false);
-        for entry_name in entries {
-            let entry = archive.by_name(&entry_name).map_err(|e| {
+        let mut votes_stats = VotesStreamStats::default();
+        if let Some(vp) = input.votes_zip {
+            let zip_file = File::open(vp).map_err(|e| {
                 StoreError::BadRequest(format!(
-                    "Erro ao ler entrada {entry_name} em {}: {e}",
+                    "Erro ao abrir ZIP votação TSE {}: {e}",
                     vp.display()
                 ))
             })?;
-            let mut reader = BufReader::with_capacity(64 * 1024, entry);
-            let part =
-                ingest_tse_votes_stream(&tx, &mut reader, input.year, normalized_uf.as_deref())?;
-            votes_stats.rows_read += part.rows_read;
-            votes_stats.votes_upserted += part.votes_upserted;
-            for (tid, c) in part.territory_counts {
-                *votes_stats.territory_counts.entry(tid).or_insert(0) += c;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "ZIP votação TSE inválido {}: {e}",
+                    vp.display()
+                ))
+            })?;
+            let entries = select_zip_csv_entries(&mut archive, normalized_uf.as_deref(), false);
+            for entry_name in entries {
+                let entry = archive.by_name(&entry_name).map_err(|e| {
+                    StoreError::BadRequest(format!(
+                        "Erro ao ler entrada {entry_name} em {}: {e}",
+                        vp.display()
+                    ))
+                })?;
+                let mut reader = BufReader::with_capacity(64 * 1024, entry);
+                let part =
+                    ingest_tse_votes_stream_db(tx, &mut reader, input.year, normalized_uf.as_deref())?;
+                votes_stats.rows_read += part.rows_read;
+                votes_stats.votes_upserted += part.votes_upserted;
+                for (tid, c) in part.territory_counts {
+                    *votes_stats.territory_counts.entry(tid).or_insert(0) += c;
+                }
             }
         }
-    }
 
-    let mut touched_counts = cand_stats.territory_counts.clone();
-    for (tid, c) in &votes_stats.territory_counts {
-        *touched_counts.entry(tid.clone()).or_insert(0) += *c;
-    }
+        let mut touched_counts = cand_stats.territory_counts.clone();
+        for (tid, c) in &votes_stats.territory_counts {
+            *touched_counts.entry(tid.clone()).or_insert(0) += *c;
+        }
 
-    let votes_note = match &votes_hash {
-        Some(vh) => format!(
-            "Votação nominal ingerida ({} registros; SHA-256 {vh}).",
-            votes_stats.votes_upserted
-        ),
-        None => String::from("Somente mandatos (consulta_cand) ingeridos."),
-    };
-
-    for (tid, rec_cnt) in &touched_counts {
-        upsert_data_provenance(
-            &tx,
-            tid,
-            "D",
-            source_code,
-            source_label,
-            "ingested",
-            Some(input.year),
-            *rec_cnt as i64,
-            Some(&cand_url),
-            Some(&cand_hash),
-            &format!(
-                "Dump TSE {} verificado via SHA-256: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
-                input.year, cand_stats.mandates_upserted, votes_stats.votes_upserted
+        let votes_note = match &votes_hash {
+            Some(vh) => format!(
+                "Votação nominal ingerida ({} registros; SHA-256 {vh}).",
+                votes_stats.votes_upserted
             ),
-            &now,
+            None => String::from("Somente mandatos (consulta_cand) ingeridos."),
+        };
+
+        for (tid, rec_cnt) in &touched_counts {
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "D",
+                source_code,
+                source_label,
+                "ingested",
+                Some(input.year),
+                *rec_cnt as i64,
+                Some(&cand_url),
+                Some(&cand_hash),
+                &format!(
+                    "Dump TSE {} verificado via SHA-256: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
+                    input.year, cand_stats.mandates_upserted, votes_stats.votes_upserted
+                ),
+                &now,
+            )?;
+        }
+
+        let ledger_entry = append_event_tx(
+            tx,
+            "tse_dump_ingested",
+            &format!("tse:{}", input.year),
+            &json!({
+                "year": input.year,
+                "source_code": source_code,
+                "cand_zip": input.cand_zip.file_name().and_then(|s| s.to_str()).unwrap_or("consulta_cand.zip"),
+                "cand_sha256": cand_hash,
+                "votes_zip": input.votes_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+                "votes_sha256": votes_hash,
+                "mandates_upserted": cand_stats.mandates_upserted,
+                "votes_upserted": votes_stats.votes_upserted,
+                "territories_touched": touched_counts.len(),
+            }),
+            Some(&now),
         )?;
-    }
 
-    let ledger_entry = append_event(
-        &tx,
-        "tse_dump_ingested",
-        &format!("tse:{}", input.year),
-        &json!({
-            "year": input.year,
-            "source_code": source_code,
-            "cand_zip": input.cand_zip.file_name().and_then(|s| s.to_str()).unwrap_or("consulta_cand.zip"),
-            "cand_sha256": cand_hash,
-            "votes_zip": input.votes_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
-            "votes_sha256": votes_hash,
-            "mandates_upserted": cand_stats.mandates_upserted,
-            "votes_upserted": votes_stats.votes_upserted,
-            "territories_touched": touched_counts.len(),
-        }),
-        Some(&now),
-    )?;
-
-    tx.commit()?;
+        Ok((cand_stats, votes_stats, touched_counts.len(), ledger_entry))
+    })?;
 
     Ok(TseDumpSyncReport {
         year: input.year,
@@ -1988,13 +2060,13 @@ pub fn sync_tse_dump(
         mandates_upserted: cand_stats.mandates_upserted,
         votes_rows_read: votes_stats.rows_read,
         votes_upserted: votes_stats.votes_upserted,
-        territories_touched: touched_counts.len(),
+        territories_touched: touched_len,
         ledger_seq: ledger_entry.seq,
     })
 }
 
-fn ingest_votes_dataset(
-    conn: &mut Connection,
+fn ingest_votes_dataset_db(
+    db: &CivicSqlDb,
     dataset: CachedDataset,
     year: i64,
     uf_filter: Option<&str>,
@@ -2004,37 +2076,38 @@ fn ingest_votes_dataset(
             Ok((None, None, VotesStreamStats::default(), detail))
         }
         CachedDataset::ZipFile { path, sha256 } => {
-            let mut stats = VotesStreamStats::default();
-            let tx = conn.transaction()?;
-            let zip_file = File::open(&path).map_err(|e| {
-                StoreError::BadRequest(format!(
-                    "Erro ao abrir ZIP votação TSE {}: {e}",
-                    path.display()
-                ))
-            })?;
-            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
-                StoreError::BadRequest(format!(
-                    "ZIP votação TSE inválido {}: {e}",
-                    path.display()
-                ))
-            })?;
-            let entries = select_zip_csv_entries(&mut archive, uf_filter, false);
-            for entry_name in entries {
-                let entry = archive.by_name(&entry_name).map_err(|e| {
+            let stats = db.in_transaction(|tx| {
+                let mut stats = VotesStreamStats::default();
+                let zip_file = File::open(&path).map_err(|e| {
                     StoreError::BadRequest(format!(
-                        "Erro ao ler entrada {entry_name} em {}: {e}",
+                        "Erro ao abrir ZIP votação TSE {}: {e}",
                         path.display()
                     ))
                 })?;
-                let mut reader = BufReader::with_capacity(64 * 1024, entry);
-                let part = ingest_tse_votes_stream(&tx, &mut reader, year, uf_filter)?;
-                stats.rows_read += part.rows_read;
-                stats.votes_upserted += part.votes_upserted;
-                for (tid, c) in part.territory_counts {
-                    *stats.territory_counts.entry(tid).or_insert(0) += c;
+                let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+                    StoreError::BadRequest(format!(
+                        "ZIP votação TSE inválido {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                let entries = select_zip_csv_entries(&mut archive, uf_filter, false);
+                for entry_name in entries {
+                    let entry = archive.by_name(&entry_name).map_err(|e| {
+                        StoreError::BadRequest(format!(
+                            "Erro ao ler entrada {entry_name} em {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    let mut reader = BufReader::with_capacity(64 * 1024, entry);
+                    let part = ingest_tse_votes_stream_db(tx, &mut reader, year, uf_filter)?;
+                    stats.rows_read += part.rows_read;
+                    stats.votes_upserted += part.votes_upserted;
+                    for (tid, c) in part.territory_counts {
+                        *stats.territory_counts.entry(tid).or_insert(0) += c;
+                    }
                 }
-            }
-            tx.commit()?;
+                Ok(stats)
+            })?;
             Ok((
                 Some(path.display().to_string()),
                 Some(sha256),
@@ -2043,24 +2116,25 @@ fn ingest_votes_dataset(
             ))
         }
         CachedDataset::CsvFiles { paths, sha256 } => {
-            let mut stats = VotesStreamStats::default();
-            let tx = conn.transaction()?;
-            for p in &paths {
-                let f = File::open(p).map_err(|e| {
-                    StoreError::BadRequest(format!(
-                        "Erro ao abrir CSV votação TSE {}: {e}",
-                        p.display()
-                    ))
-                })?;
-                let mut reader = BufReader::with_capacity(64 * 1024, f);
-                let part = ingest_tse_votes_stream(&tx, &mut reader, year, uf_filter)?;
-                stats.rows_read += part.rows_read;
-                stats.votes_upserted += part.votes_upserted;
-                for (tid, c) in part.territory_counts {
-                    *stats.territory_counts.entry(tid).or_insert(0) += c;
+            let stats = db.in_transaction(|tx| {
+                let mut stats = VotesStreamStats::default();
+                for p in &paths {
+                    let f = File::open(p).map_err(|e| {
+                        StoreError::BadRequest(format!(
+                            "Erro ao abrir CSV votação TSE {}: {e}",
+                            p.display()
+                        ))
+                    })?;
+                    let mut reader = BufReader::with_capacity(64 * 1024, f);
+                    let part = ingest_tse_votes_stream_db(tx, &mut reader, year, uf_filter)?;
+                    stats.rows_read += part.rows_read;
+                    stats.votes_upserted += part.votes_upserted;
+                    for (tid, c) in part.territory_counts {
+                        *stats.territory_counts.entry(tid).or_insert(0) += c;
+                    }
                 }
-            }
-            tx.commit()?;
+                Ok(stats)
+            })?;
             let joined = paths
                 .iter()
                 .map(|p| p.display().to_string())
@@ -2076,10 +2150,14 @@ fn ingest_votes_dataset(
     }
 }
 
-
-
 /// cobrindo as 3 esferas (Prefeito, Vereador, Governador, Dep. Estadual, Dep. Federal, Senador).
 pub fn import_tse_candidates_csv(db_path: &Path, csv_path: &Path) -> StoreResult<BatchImportReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    import_tse_candidates_csv_db(&db, csv_path)
+}
+
+/// Versão dual-SQL de [`import_tse_candidates_csv`] operando sobre [`CivicSqlDb`].
+pub fn import_tse_candidates_csv_db(db: &CivicSqlDb, csv_path: &Path) -> StoreResult<BatchImportReport> {
     let raw = std::fs::read(csv_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV TSE {}: {e}", csv_path.display())))?;
     let file_hash = sha256_hex(&raw);
@@ -2107,154 +2185,173 @@ pub fn import_tse_candidates_csv(db_path: &Path, csv_path: &Path) -> StoreResult
     let i_partido = col("SG_PARTIDO")?;
     let i_sit = col("DS_SIT_TOT_TURNO")?;
 
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
+    db.init_schema()?;
     let now = utc_now_iso();
-    let tx = conn.transaction()?;
+    let (rows_read, rows_imported, touched_len) = db.in_transaction(|tx| {
+        let mut rows_read = 0_usize;
+        let mut rows_imported = 0_usize;
+        let mut touched: HashSet<String> = HashSet::new();
 
-    let mut rows_read = 0_usize;
-    let mut rows_imported = 0_usize;
-    let mut touched: HashSet<String> = HashSet::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            rows_read += 1;
+            let fields = parse_csv_line_semicolon(line);
+            let sit = normalize_pt_ascii(fields.get(i_sit).map(String::as_str).unwrap_or("")).to_uppercase();
+            if !sit.contains("ELEITO") || sit.contains("NAO ELEITO") || sit.contains("SUPLENTE") {
+                continue;
+            }
 
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        rows_read += 1;
-        let fields = parse_csv_line_semicolon(line);
-        let sit = normalize_pt_ascii(fields.get(i_sit).map(String::as_str).unwrap_or("")).to_uppercase();
-        if !sit.contains("ELEITO") || sit.contains("NAO ELEITO") || sit.contains("SUPLENTE") {
-            continue;
-        }
+            let ano = fields.get(i_ano).map(String::as_str).unwrap_or("2024").trim();
+            let uf = fields.get(i_uf).map(String::as_str).unwrap_or("").trim().to_uppercase();
+            let ue = fields.get(i_ue).map(String::as_str).unwrap_or("").trim();
+            let cargo = normalize_pt_ascii(fields.get(i_cargo).map(String::as_str).unwrap_or("")).to_uppercase();
+            let sq = fields.get(i_sq).map(String::as_str).unwrap_or("").trim();
+            let nome = fields.get(i_nome).map(String::as_str).unwrap_or("").trim();
+            let partido = fields.get(i_partido).map(String::as_str).unwrap_or("").trim();
+            if uf.len() != 2 || sq.is_empty() || nome.is_empty() {
+                continue;
+            }
+            let uf_low = uf.to_lowercase();
+            let (terr_id, house_id, scope, role_title, is_exec) = if cargo.contains("PREFEITO") && !cargo.contains("VICE") {
+                let slug = slugify(ue);
+                (format!("br-{uf_low}-{slug}"), format!("prefeitura-{uf_low}-{slug}"), "municipal", "Prefeito(a) Municipal", true)
+            } else if cargo.contains("VEREADOR") {
+                let slug = slugify(ue);
+                (format!("br-{uf_low}-{slug}"), format!("camara-{uf_low}-{slug}"), "municipal", "Vereador(a) — Câmara Municipal", false)
+            } else if cargo.contains("GOVERNADOR") && !cargo.contains("VICE") {
+                (format!("br-{uf_low}"), format!("governo-{uf_low}"), "state", "Governador(a) do Estado", true)
+            } else if cargo.contains("DEPUTADO ESTADUAL") || cargo.contains("DEPUTADO DISTRITAL") {
+                (format!("br-{uf_low}"), format!("legislativo-{uf_low}"), "state", "Deputado(a) Estadual", false)
+            } else if cargo.contains("DEPUTADO FEDERAL") {
+                (format!("br-{uf_low}"), String::from("congresso-br"), "federal", "Deputado(a) Federal", false)
+            } else if cargo.contains("SENADOR") {
+                (format!("br-{uf_low}"), String::from("senado-br"), "federal", "Senador(a) da República", false)
+            } else {
+                continue;
+            };
 
-        let ano = fields.get(i_ano).map(String::as_str).unwrap_or("2024").trim();
-        let uf = fields.get(i_uf).map(String::as_str).unwrap_or("").trim().to_uppercase();
-        let ue = fields.get(i_ue).map(String::as_str).unwrap_or("").trim();
-        let cargo = normalize_pt_ascii(fields.get(i_cargo).map(String::as_str).unwrap_or("")).to_uppercase();
-        let sq = fields.get(i_sq).map(String::as_str).unwrap_or("").trim();
-        let nome = fields.get(i_nome).map(String::as_str).unwrap_or("").trim();
-        let partido = fields.get(i_partido).map(String::as_str).unwrap_or("").trim();
-        if uf.len() != 2 || sq.is_empty() || nome.is_empty() {
-            continue;
-        }
-        let uf_low = uf.to_lowercase();
-        let (terr_id, house_id, scope, role_title, is_exec) = if cargo.contains("PREFEITO") && !cargo.contains("VICE") {
-            let slug = slugify(ue);
-            (format!("br-{uf_low}-{slug}"), format!("prefeitura-{uf_low}-{slug}"), "municipal", "Prefeito(a) Municipal", true)
-        } else if cargo.contains("VEREADOR") {
-            let slug = slugify(ue);
-            (format!("br-{uf_low}-{slug}"), format!("camara-{uf_low}-{slug}"), "municipal", "Vereador(a) — Câmara Municipal", false)
-        } else if cargo.contains("GOVERNADOR") && !cargo.contains("VICE") {
-            (format!("br-{uf_low}"), format!("governo-{uf_low}"), "state", "Governador(a) do Estado", true)
-        } else if cargo.contains("DEPUTADO ESTADUAL") || cargo.contains("DEPUTADO DISTRITAL") {
-            (format!("br-{uf_low}"), format!("legislativo-{uf_low}"), "state", "Deputado(a) Estadual", false)
-        } else if cargo.contains("DEPUTADO FEDERAL") {
-            (format!("br-{uf_low}"), String::from("congresso-br"), "federal", "Deputado(a) Federal", false)
-        } else if cargo.contains("SENADOR") {
-            (format!("br-{uf_low}"), String::from("senado-br"), "federal", "Senador(a) da República", false)
-        } else {
-            continue;
-        };
-
-        // Confirma existência do território na base nacional
-        let terr_exists: bool = tx
-            .query_row("SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)", [&terr_id], |r| {
-                r.get::<_, i64>(0)
-            })?
-            != 0;
-        if !terr_exists {
-            continue;
-        }
-
-        let unit_id = if is_exec {
-            house_id.clone()
-        } else {
-            let gid = format!("gab-tse-{ano}-{sq}");
-            tx.execute(
-                "INSERT OR IGNORE INTO authority_units (
-                    id, parent_unit_id, name, branch, unit_kind, scope_level,
-                    can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
-                 ) VALUES (?1, NULL, ?2, 'legislative', 'parliamentary_office', ?3, 1, 15, '{}', 1, ?4)",
-                params![gid, format!("Gabinete {nome} ({partido}/{uf})"), scope, now],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-                 VALUES (?1, ?2, 'primary')",
-                params![gid, terr_id],
-            )?;
-            gid
-        };
-
-        let house_opt: Option<String> = if is_exec {
-            None
-        } else {
-            let h_exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
-                    [&house_id],
-                    |r| r.get::<_, i64>(0),
+            // Confirma existência do território na base nacional
+            let terr_exists = tx
+                .query_opt(
+                    "SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)",
+                    &[SqlParam::from(&terr_id)],
                 )?
-                != 0;
-            if h_exists { Some(house_id) } else { None }
-        };
+                .and_then(|r| r.get_bool(0).ok())
+                .unwrap_or(false);
+            if !terr_exists {
+                continue;
+            }
 
-        // Para executivo, confirma existência da unidade
-        let unit_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
-                [&unit_id],
-                |r| r.get::<_, i64>(0),
-            )?
-            != 0;
-        if !unit_exists {
-            continue;
+            let unit_id = if is_exec {
+                house_id.clone()
+            } else {
+                let gid = format!("gab-tse-{ano}-{sq}");
+                tx.execute(
+                    "INSERT INTO authority_units (
+                        id, parent_unit_id, name, branch, unit_kind, scope_level,
+                        can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
+                     ) VALUES (?1, NULL, ?2, 'legislative', 'parliamentary_office', ?3, 1, 15, '{}', 1, ?4)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        SqlParam::from(&gid),
+                        SqlParam::from(format!("Gabinete {nome} ({partido}/{uf})")),
+                        SqlParam::from(scope),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                     VALUES (?1, ?2, 'primary')
+                     ON CONFLICT DO NOTHING",
+                    &[SqlParam::from(&gid), SqlParam::from(&terr_id)],
+                )?;
+                gid
+            };
+
+            let house_opt: Option<String> = if is_exec {
+                None
+            } else {
+                let h_exists = tx
+                    .query_opt(
+                        "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
+                        &[SqlParam::from(&house_id)],
+                    )?
+                    .and_then(|r| r.get_bool(0).ok())
+                    .unwrap_or(false);
+                if h_exists { Some(house_id) } else { None }
+            };
+
+            // Para executivo, confirma existência da unidade
+            let unit_exists = tx
+                .query_opt(
+                    "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
+                    &[SqlParam::from(&unit_id)],
+                )?
+                .and_then(|r| r.get_bool(0).ok())
+                .unwrap_or(false);
+            if !unit_exists {
+                continue;
+            }
+
+            let mid = format!("mand-tse-{ano}-{sq}");
+            let (t_start, t_end) = if ano == "2024" {
+                ("2025-01-01", "2028-12-31")
+            } else {
+                ("2023-01-01", "2026-12-31")
+            };
+            tx.execute(
+                "INSERT INTO mandates (
+                    id, authority_unit_id, legislative_house_id, holder_name,
+                    role_title, tse_candidate_sq, party_acronym, term_start,
+                    term_end, status, public_source_url, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', 'https://dadosabertos.tse.jus.br/', ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    holder_name = excluded.holder_name,
+                    party_acronym = excluded.party_acronym,
+                    status = 'active'",
+                &[
+                    SqlParam::from(&mid),
+                    SqlParam::from(&unit_id),
+                    SqlParam::from(house_opt),
+                    SqlParam::from(nome),
+                    SqlParam::from(role_title),
+                    SqlParam::from(sq),
+                    SqlParam::from(partido),
+                    SqlParam::from(t_start),
+                    SqlParam::from(t_end),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            rows_imported += 1;
+            touched.insert(terr_id);
         }
 
-        let mid = format!("mand-tse-{ano}-{sq}");
-        let (t_start, t_end) = if ano == "2024" {
-            ("2025-01-01", "2028-12-31")
-        } else {
-            ("2023-01-01", "2026-12-31")
-        };
-        tx.execute(
-            "INSERT INTO mandates (
-                id, authority_unit_id, legislative_house_id, holder_name,
-                role_title, tse_candidate_sq, party_acronym, term_start,
-                term_end, status, public_source_url, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', 'https://dadosabertos.tse.jus.br/', ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                holder_name = excluded.holder_name,
-                party_acronym = excluded.party_acronym,
-                status = 'active'",
-            params![mid, unit_id, house_opt, nome, role_title, sq, partido, t_start, t_end, now],
-        )?;
-        rows_imported += 1;
-        touched.insert(terr_id);
-    }
-
-    for tid in &touched {
-        upsert_data_provenance(
-            &tx,
-            tid,
-            "D",
-            "tse_eleicoes_2024_municipal",
-            "TSE Dados Abertos — Mandatos Eleitos Oficiais (Batch CSV)",
-            "ingested",
-            Some(2024),
-            rows_imported as i64,
-            Some("https://dadosabertos.tse.jus.br/"),
-            Some(&file_hash),
-            "Mandatos reais importados de dump CSV oficial do TSE.",
-            &now,
-        )?;
-    }
-    tx.commit()?;
+        for tid in &touched {
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "D",
+                "tse_eleicoes_2024_municipal",
+                "TSE Dados Abertos — Mandatos Eleitos Oficiais (Batch CSV)",
+                "ingested",
+                Some(2024),
+                rows_imported as i64,
+                Some("https://dadosabertos.tse.jus.br/"),
+                Some(&file_hash),
+                "Mandatos reais importados de dump CSV oficial do TSE.",
+                &now,
+            )?;
+        }
+        Ok((rows_read, rows_imported, touched.len()))
+    })?;
 
     Ok(BatchImportReport {
         source_code: String::from("tse_eleicoes_csv"),
         rows_read,
         rows_imported,
-        territories_touched: touched.len(),
+        territories_touched: touched_len,
         file_sha256: file_hash,
     })
 }
@@ -2263,6 +2360,7 @@ pub fn import_tse_candidates_csv(db_path: &Path, csv_path: &Path) -> StoreResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
     use capiba_store::capital_repo::evaluate_qsa_risk_alerts;
     use zip::write::SimpleFileOptions;
 
@@ -2497,7 +2595,7 @@ mod tests {
                 .query_row(
                     "SELECT status, payload_sha256 FROM territory_data_provenance
                      WHERE territory_id = ?1 AND source_code = ?2",
-                    params![tid, sc],
+                    rusqlite::params![tid, sc],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .expect("provenance row");

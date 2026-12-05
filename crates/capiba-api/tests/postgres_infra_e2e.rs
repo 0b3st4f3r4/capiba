@@ -410,3 +410,272 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     peer_srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
+    let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
+    let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ if require_pg => {
+            panic!("CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_POSTGRES_URL definida");
+        }
+        _ => return,
+    };
+    let id_pg_url = match std::env::var("CAPIBA_TEST_IDENTITY_POSTGRES_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ if require_pg => {
+            panic!("CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_IDENTITY_POSTGRES_URL definida");
+        }
+        _ => return,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("capiba_pg_zero_sqlite_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let static_dir = tmp.join("static");
+    let lakehouse_dir = tmp.join("lakehouse");
+    std::fs::create_dir_all(&static_dir).expect("mkdir static");
+    std::fs::create_dir_all(&lakehouse_dir).expect("mkdir lakehouse");
+
+    // Caminhos SQLite inexistentes (diretório pai não existe) garantem falha imediata se houver qualquer abertura SQLite.
+    let never_sqlite_pub = tmp.join("forbidden_sqlite_dir").join("public.db");
+    let never_sqlite_id = tmp.join("forbidden_sqlite_dir").join("identity.db");
+
+    let env_pg = make_env(&[
+        ("CAPIBA_NODE_ROLE", String::from("primary")),
+        ("CAPIBA_NODE_ID", String::from("node-pg-zero-sqlite")),
+        ("CAPIBA_OLTP_BACKEND", String::from("postgres")),
+        ("CAPIBA_DATABASE_URL", pg_url.clone()),
+        ("CAPIBA_IDENTITY_DATABASE_URL", id_pg_url.clone()),
+        ("CAPIBA_DB_PATH", never_sqlite_pub.display().to_string()),
+        ("CAPIBA_IDENTITY_DB_PATH", never_sqlite_id.display().to_string()),
+        ("CAPIBA_CUSTODY_PATH", tmp.join("pg_custody.redb").display().to_string()),
+        ("CAPIBA_STATIC_DATA_DIR", static_dir.display().to_string()),
+        ("CAPIBA_LAKEHOUSE_DIR", lakehouse_dir.display().to_string()),
+        ("CAPIBA_WEB_DIR", web_dir_path().display().to_string()),
+        ("CAPIBA_SALT", String::from("pg-zero-sqlite-salt")),
+        ("CAPIBA_IDENTITY_PEPPER", String::from("pg-zero-sqlite-pepper")),
+        ("CAPIBA_SIGNING_SEED", String::from("pg-zero-sqlite-seed-v1")),
+    ]);
+
+    let state = AppState::from_env_source(&env_pg).expect("AppState postgres primary");
+    assert!(!never_sqlite_pub.exists(), "SQLite public DB não deve ser criado em modo Postgres");
+    assert!(!never_sqlite_id.exists(), "SQLite identity DB não deve ser criado em modo Postgres");
+
+    state.ensure_oltp_schema().await.expect("ensure_oltp_schema");
+    let pg_db = state.civic_sql_db().expect("civic_sql_db");
+    assert!(pg_db.is_postgres());
+
+    // Limpa bancos público e de identidade antes de executar o pipeline completo
+    let pool = pg_db.pg_pool().expect("pg pool");
+    let client = pool.get().await.expect("pg client");
+    client
+        .batch_execute(
+            "TRUNCATE TABLE federation_applied_events, federation_peer_cursors, federation_outbox_events,
+             federation_peers, algedonic_notifications, temporal_vault_seals,
+             s3star_witness_attestations, field_audits_s3star, contract_facilities,
+             public_contracts, contractor_partners_qsa, contractors, parliamentary_amendments,
+             mandate_territory_votes, mandates, community_org_rehab_states, equivocation_certificates,
+             signal_community_attestations, consumed_capabilities, authority_events, signal_corroborations,
+             signal_authority_targets, algedonic_signals, community_orgs,
+             territory_stoch_snapshots, territory_data_provenance, territory_indicators,
+             budget_execution_loa, authority_territories, authority_units, public_facilities,
+             competence_routing_rules, ledger_checkpoints, audit_ledger, municipalities_catalog, territories
+             RESTART IDENTITY CASCADE;",
+        )
+        .await
+        .expect("truncate pg public");
+    drop(client);
+
+    let id_db = capiba_store::sql_db::CivicSqlDb::connect_postgres(&id_pg_url).expect("connect id pg");
+    let id_pool = id_db.pg_pool().expect("id pool");
+    let id_client = id_pool.get().await.expect("id client");
+    id_client
+        .batch_execute(
+            "TRUNCATE TABLE govbr_pending_signups, govbr_oauth_states, citizen_email_challenges,
+             territorial_pass_daily_counters, citizen_profile_updates, citizen_temporary_stays,
+             citizen_sessions, citizen_accounts CASCADE;",
+        )
+        .await
+        .expect("truncate pg identity");
+    drop(id_client);
+
+    // 1. ETL completo em Postgres (zero SQLite): offline fixture + fundação nacional
+    let etl_rep = capiba_etl::run_offline_fixture_db(&pg_db, &static_dir)
+        .expect("run_offline_fixture_db pg");
+    assert!(etl_rep.territories_count > 0);
+    assert!(etl_rep.authorities_count > 0);
+    assert!(etl_rep.ledger_valid);
+    capiba_etl::ensure_national_foundation_db(&pg_db).expect("ensure_national_foundation_db");
+    capiba_etl::seed_fallback_municipalities_catalog_db(&pg_db)
+        .expect("seed_fallback_municipalities_catalog_db");
+
+    // 2. Sync Lakehouse direto do Postgres (zero SQLite)
+    let lk_rep = capiba_etl::sync_lakehouse_from_db(&pg_db, &static_dir, Some(&lakehouse_dir))
+        .await
+        .expect("sync_lakehouse_from_db pg");
+    assert!(lk_rep.graph_nodes_count > 0);
+    assert!(lk_rep.gold_snapshots_count > 0);
+
+    // 3. Exercita todas as principais rotas REST da capiba-api em modo Postgres
+    let app = create_router(state.clone());
+
+    async fn call_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = bearer {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let req_body = if let Some(v) = body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&v).expect("json body"))
+        } else {
+            Body::empty()
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).expect("req"))
+            .await
+            .expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let json_val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
+        });
+        (status, json_val)
+    }
+
+    let (st, health) = call_json(&app, Method::GET, "/api/health", None, None).await;
+    assert_eq!(st, StatusCode::OK, "health: {health}");
+    assert_eq!(health["oltp_backend"], "postgres_mvcc");
+
+    let (st, muns) =
+        call_json(&app, Method::GET, "/api/territories?level=municipality", None, None).await;
+    assert_eq!(st, StatusCode::OK, "territories: {muns}");
+    assert!(
+        muns.as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["id"] == "br-pe-recife")),
+        "esperado br-pe-recife em /api/territories: {muns}"
+    );
+
+    let (st, dossier) =
+        call_json(&app, Method::GET, "/api/territories/br-pe-recife/dossier", None, None).await;
+    assert_eq!(st, StatusCode::OK, "dossier: {dossier}");
+    assert_eq!(dossier["territory"]["id"], "br-pe-recife");
+
+    let (st, reg) = call_json(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-pg-e2e-forte",
+            "display_name": "Cidadã PG E2E",
+            "housing_status": "fixed_residence",
+            "cep": "51220-000",
+            "address_street": "Rua do Recife, 100",
+            "address_neighborhood": "Ibura",
+            "territory_id": "br-pe-recife-ibura"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "register pg identity: {reg}");
+    let token = reg["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned();
+
+    let (st, login) = call_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-pg-e2e-forte"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login pg identity: {login}");
+
+    // Rota auto-city migrada de run_db para state.civic_sql_db() + *_db
+    let (st, auto_city) = call_json(
+        &app,
+        Method::POST,
+        "/api/location/auto-city",
+        Some(&token),
+        Some(json!({
+            "lat": -8.0476,
+            "lon": -34.8770,
+            "online": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "auto-city pg: {auto_city}");
+    assert_eq!(auto_city["detected"], true);
+
+    let (st, sig_created) = call_json(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&token),
+        Some(json!({
+            "territory_id": "br-pe-recife",
+            "policy_domain_code": "educacao",
+            "demand_nature": "service_or_infrastructure_gap",
+            "severity": 4,
+            "summary": "Creche sem abastecimento regular de água no Recife (PG E2E)"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create signal pg: {sig_created}");
+
+    let (st, signals) = call_json(&app, Method::GET, "/api/signals", None, None).await;
+    assert_eq!(st, StatusCode::OK, "list signals pg: {signals}");
+    assert!(
+        signals.as_array().is_some_and(|arr| !arr.is_empty()),
+        "signals vazio em PG"
+    );
+
+    let (st, rep) = call_json(
+        &app,
+        Method::GET,
+        "/api/reputation/authority/prefeitura-recife",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reputation pg: {rep}");
+
+    let (st, graph) = call_json(
+        &app,
+        Method::GET,
+        "/api/lakehouse/graph/territory/br-pe-recife?max_hops=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "lakehouse graph pg: {graph}");
+
+    let (st, ledger) = call_json(&app, Method::GET, "/api/ledger/verify", None, None).await;
+    assert_eq!(st, StatusCode::OK, "ledger verify pg: {ledger}");
+    assert_eq!(ledger["valid"], true);
+
+    assert!(
+        !never_sqlite_pub.exists(),
+        "Nenhum arquivo SQLite público deve ser criado no modo Postgres"
+    );
+    assert!(
+        !never_sqlite_id.exists(),
+        "Nenhum arquivo SQLite de identidade deve ser criado no modo Postgres"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

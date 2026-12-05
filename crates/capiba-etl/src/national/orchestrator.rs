@@ -8,14 +8,14 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{Connection, DEFAULT_POLICY_DOMAINS, init_schema, open_connection};
+use capiba_store::db::{Connection, DEFAULT_POLICY_DOMAINS};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::{
-    append_event, create_signed_checkpoint, utc_now_iso, verify_chain,
+    append_event_tx, create_signed_checkpoint_tx, utc_now_iso, verify_chain_db,
 };
 use capiba_store::pqc::HybridKeypair;
-use capiba_store::territory_repo::{count_municipalities_catalog, upsert_catalog_entry};
-use rusqlite::{OptionalExtension, params};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::{count_municipalities_catalog_db, upsert_catalog_entry_db};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -108,12 +108,12 @@ pub fn find_state_by_ibge_prefix(ibge_code: &str) -> Option<&'static StateDef> {
 }
 
 /// Popula o catálogo offline mínimo (27 capitais + cidades polo) garantindo busca instantânea mesmo sem internet.
-pub fn seed_fallback_municipalities_catalog(conn: &Connection) -> StoreResult<usize> {
+pub fn seed_fallback_municipalities_catalog_db(db: &impl SqlExec) -> StoreResult<usize> {
     let now = utc_now_iso();
     let mut cnt = 0;
     for s in BRAZIL_STATES {
-        upsert_catalog_entry(
-            conn,
+        upsert_catalog_entry_db(
+            db,
             s.capital_ibge,
             s.capital,
             s.uf,
@@ -127,8 +127,8 @@ pub fn seed_fallback_municipalities_catalog(conn: &Connection) -> StoreResult<us
     }
     for &(ibge, name, uf, lat, lon, _) in EXTRA_HUB_CITIES {
         if let Some(st) = find_state_by_uf(uf) {
-            upsert_catalog_entry(
-                conn,
+            upsert_catalog_entry_db(
+                db,
                 ibge,
                 name,
                 st.uf,
@@ -144,79 +144,96 @@ pub fn seed_fallback_municipalities_catalog(conn: &Connection) -> StoreResult<us
     Ok(cnt)
 }
 
+/// Wrapper compatível SQLite para `seed_fallback_municipalities_catalog_db`.
+pub fn seed_fallback_municipalities_catalog(conn: &Connection) -> StoreResult<usize> {
+    seed_fallback_municipalities_catalog_db(&SqliteConnRef(conn))
+}
+
 /// Sincroniza os **5.570 municípios brasileiros** diretamente da API oficial de Localidades do IBGE.
 pub async fn sync_ibge_national_catalog(db_path: &Path, online: bool) -> StoreResult<usize> {
-    let conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    seed_fallback_municipalities_catalog(&conn)?;
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_ibge_national_catalog_db(&db, online).await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `sync_ibge_national_catalog`.
+pub async fn sync_ibge_national_catalog_db(db: &CivicSqlDb, online: bool) -> StoreResult<usize> {
+    db.init_schema()?;
+    seed_fallback_municipalities_catalog_db(db)?;
 
     if !online {
-        return Ok(count_municipalities_catalog(&conn)? as usize);
+        return Ok(count_municipalities_catalog_db(db)? as usize);
     }
 
-    let existing = count_municipalities_catalog(&conn)?;
+    let existing = count_municipalities_catalog_db(db)?;
     if existing >= 5_500 {
         return Ok(existing as usize);
     }
-    drop(conn);
 
     let Ok(client) = build_http_client(10) else {
-        let conn = open_connection(db_path)?;
-        return Ok(count_municipalities_catalog(&conn)? as usize);
+        return Ok(count_municipalities_catalog_db(db)? as usize);
     };
 
     let resp = match client.get(IBGE_ALL_MUNICIPALITIES_URL).send().await {
         Ok(r) if r.status().is_success() => r,
         _ => {
-            let conn = open_connection(db_path)?;
-            return Ok(count_municipalities_catalog(&conn)? as usize);
+            return Ok(count_municipalities_catalog_db(db)? as usize);
         }
     };
 
     let Ok(Value::Array(items)) = resp.json::<Value>().await else {
-        let conn = open_connection(db_path)?;
-        return Ok(count_municipalities_catalog(&conn)? as usize);
+        return Ok(count_municipalities_catalog_db(db)? as usize);
     };
 
-    let mut conn = open_connection(db_path)?;
     let now = utc_now_iso();
-    let tx = conn.transaction()?;
-    for item in items {
-        let ibge_code = match item.get("id") {
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::String(s)) => s.clone(),
-            _ => continue,
-        };
-        let Some(name) = item.get("nome").and_then(Value::as_str) else {
-            continue;
-        };
-        let uf = item
-            .pointer("/microrregiao/mesorregiao/UF/sigla")
-            .or_else(|| item.pointer("/regiao-imediata/regiao-intermediaria/UF/sigla"))
-            .and_then(Value::as_str)
-            .or_else(|| find_state_by_ibge_prefix(&ibge_code).map(|s| s.uf))
-            .unwrap_or("BR");
-        let st_def = find_state_by_uf(uf);
-        let state_name = st_def.map(|s| s.name).unwrap_or(uf);
-        let region_name = st_def.map(|s| s.region).unwrap_or("Brasil");
-        upsert_catalog_entry(&tx, &ibge_code, name, uf, state_name, region_name, None, None, &now)?;
-    }
-    tx.commit()?;
-    Ok(count_municipalities_catalog(&conn)? as usize)
+    db.in_transaction(|tx| -> StoreResult<()> {
+        for item in &items {
+            let ibge_code = match item.get("id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            let Some(name) = item.get("nome").and_then(Value::as_str) else {
+                continue;
+            };
+            let uf = item
+                .pointer("/microrregiao/mesorregiao/UF/sigla")
+                .or_else(|| item.pointer("/regiao-imediata/regiao-intermediaria/UF/sigla"))
+                .and_then(Value::as_str)
+                .or_else(|| find_state_by_ibge_prefix(&ibge_code).map(|s| s.uf))
+                .unwrap_or("BR");
+            let st_def = find_state_by_uf(uf);
+            let state_name = st_def.map(|s| s.name).unwrap_or(uf);
+            let region_name = st_def.map(|s| s.region).unwrap_or("Brasil");
+            upsert_catalog_entry_db(
+                tx,
+                &ibge_code,
+                name,
+                uf,
+                state_name,
+                region_name,
+                None,
+                None,
+                &now,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(count_municipalities_catalog_db(db)? as usize)
 }
 
 /// Garante a fundação nacional: território `br`, órgãos federais com especialização LOA e
 /// regras genéricas universais da Matriz 3D (`authority_unit_id = NULL`) válidas para TODOS os
 /// 5.570 municípios brasileiros.
-pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
+pub fn ensure_national_foundation_db(db: &impl SqlExec) -> StoreResult<()> {
     let now = utc_now_iso();
 
-    conn.execute(
-        "INSERT OR IGNORE INTO territories (
+    db.execute(
+        "INSERT INTO territories (
             id, parent_id, level, name, ibge_code, geometry_ref,
             centroid_lat, centroid_lon, metadata_json, created_at
-         ) VALUES ('br', NULL, 'country', 'Brasil', '76', NULL, -14.2350, -51.9253, '{\"iso2\":\"BR\"}', ?1)",
-        [&now],
+         ) VALUES ('br', NULL, 'country', 'Brasil', '76', NULL, -14.2350, -51.9253, '{\"iso2\":\"BR\"}', ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now.as_str())],
     )?;
 
     // Órgãos federais (com policy_domain_code para resolução universal!)
@@ -242,31 +259,41 @@ pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
     ];
 
     for &(id, parent, name, branch, kind, disp, sla, dom) in fed_units {
-        conn.execute(
+        db.execute(
             "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, sla_days, policy_domain_code,
                 official_channels_json, active, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, 'federal', ?6, ?7, ?8, '{}', 1, ?9)
              ON CONFLICT(id) DO UPDATE SET
-                policy_domain_code = COALESCE(excluded.policy_domain_code, authority_units.policy_domain_code)",
-            params![id, parent, name, branch, kind, disp, sla, dom, now],
+                policy_domain_code = COALESCE(EXCLUDED.policy_domain_code, authority_units.policy_domain_code)",
+            &[
+                SqlParam::from(id),
+                SqlParam::from(parent),
+                SqlParam::from(name),
+                SqlParam::from(branch),
+                SqlParam::from(kind),
+                SqlParam::Int(disp),
+                SqlParam::Int(sla),
+                SqlParam::from(dom),
+                SqlParam::from(now.as_str()),
+            ],
         )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, 'br', 'primary')",
-            [id],
+        db.execute(
+            "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+             VALUES (?1, 'br', 'primary')
+             ON CONFLICT DO NOTHING",
+            &[SqlParam::from(id)],
         )?;
     }
 
     // Regras universais da Matriz 3D (`authority_unit_id = NULL`) — válidas para QUALQUER município do Brasil!
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO competence_routing_rules (
+    let insert_rule_sql = "INSERT INTO competence_routing_rules (
             id, policy_domain_code, demand_nature, federative_sphere,
             target_unit_kind, target_scope_level, authority_unit_id,
             raci_role, activation_stage, include_top_k_legislators, notes
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
-    )?;
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)
+         ON CONFLICT DO NOTHING";
     let mut seq = 0_usize;
     let mut add_u = |domain: &str,
                      nature: &str,
@@ -279,18 +306,22 @@ pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
                      notes: &str|
      -> StoreResult<()> {
         seq += 1;
-        stmt.execute(params![
-            format!("nat-rule-{seq:04}"),
-            domain,
-            nature,
-            sphere,
-            kind,
-            scope,
-            role,
-            stage,
-            top_k,
-            notes
-        ])?;
+        let rid = format!("nat-rule-{seq:04}");
+        db.execute(
+            insert_rule_sql,
+            &[
+                SqlParam::from(rid.as_str()),
+                SqlParam::from(domain),
+                SqlParam::from(nature),
+                SqlParam::from(sphere),
+                SqlParam::from(kind),
+                SqlParam::from(scope),
+                SqlParam::from(role),
+                SqlParam::Int(stage),
+                SqlParam::Int(top_k),
+                SqlParam::from(notes),
+            ],
+        )?;
         Ok(())
     };
 
@@ -381,26 +412,33 @@ pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+/// Wrapper compatível SQLite para `ensure_national_foundation_db`.
+pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
+    ensure_national_foundation_db(&SqliteConnRef(conn))
+}
+
 /// Garante o estado (UF) e todo seu grafo institucional (Governo, Secretarias LOA, Assembleia,
 /// MP Estadual, Defensoria, Controladoria, TCE e TJ com inércia judicial).
-pub fn ensure_state_scaffolding(conn: &Connection, st: &StateDef) -> StoreResult<String> {
+pub fn ensure_state_scaffolding_db(db: &impl SqlExec, st: &StateDef) -> StoreResult<String> {
     let now = utc_now_iso();
     let uf_low = st.uf.to_lowercase();
     let state_tid = format!("br-{uf_low}");
+    let meta_json = json!({"uf": st.uf, "region": st.region, "capital": st.capital}).to_string();
 
-    conn.execute(
-        "INSERT OR IGNORE INTO territories (
+    db.execute(
+        "INSERT INTO territories (
             id, parent_id, level, name, ibge_code, geometry_ref,
             centroid_lat, centroid_lon, metadata_json, created_at
-         ) VALUES (?1, 'br', 'state', ?2, ?3, NULL, ?4, ?5, ?6, ?7)",
-        params![
-            state_tid,
-            st.name,
-            st.ibge_code,
-            st.lat,
-            st.lon,
-            json!({"uf": st.uf, "region": st.region, "capital": st.capital}).to_string(),
-            now
+         ) VALUES (?1, 'br', 'state', ?2, ?3, NULL, ?4, ?5, ?6, ?7)
+         ON CONFLICT DO NOTHING",
+        &[
+            SqlParam::from(state_tid.as_str()),
+            SqlParam::from(st.name),
+            SqlParam::from(st.ibge_code),
+            SqlParam::Float(st.lat),
+            SqlParam::Float(st.lon),
+            SqlParam::from(meta_json.as_str()),
+            SqlParam::from(now.as_str()),
         ],
     )?;
 
@@ -435,34 +473,46 @@ pub fn ensure_state_scaffolding(conn: &Connection, st: &StateDef) -> StoreResult
 
     // Para PE, não sobrescreve os IDs detalhados já existentes, mas garante cobertura caso seja banco limpo
     let pe_already_detailed = st.uf == "PE"
-        && conn
-            .query_row(
-                "SELECT 1 FROM authority_units WHERE id = 'see-pe' LIMIT 1",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
+        && db
+            .query_opt("SELECT 1 FROM authority_units WHERE id = 'see-pe' LIMIT 1", &[])?
             .is_some();
 
     if !pe_already_detailed {
         for (id, parent, name, branch, kind, disp, sla, dom) in units {
-            conn.execute(
-                "INSERT OR IGNORE INTO authority_units (
+            db.execute(
+                "INSERT INTO authority_units (
                     id, parent_unit_id, name, branch, unit_kind, scope_level,
                     can_receive_direct_dispatch, sla_days, policy_domain_code,
                     official_channels_json, active, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'state', ?6, ?7, ?8, '{}', 1, ?9)",
-                params![id, parent, name, branch, kind, disp, sla, dom, now],
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'state', ?6, ?7, ?8, '{}', 1, ?9)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(id.as_str()),
+                    SqlParam::from(parent.as_deref()),
+                    SqlParam::from(name.as_str()),
+                    SqlParam::from(branch),
+                    SqlParam::from(kind),
+                    SqlParam::Int(disp),
+                    SqlParam::Int(sla),
+                    SqlParam::from(dom),
+                    SqlParam::from(now.as_str()),
+                ],
             )?;
-            conn.execute(
-                "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-                 VALUES (?1, ?2, 'primary')",
-                params![id, state_tid],
+            db.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES (?1, ?2, 'primary')
+                 ON CONFLICT DO NOTHING",
+                &[SqlParam::from(id.as_str()), SqlParam::from(state_tid.as_str())],
             )?;
         }
     }
 
     Ok(state_tid)
+}
+
+/// Wrapper compatível SQLite para `ensure_state_scaffolding_db`.
+pub fn ensure_state_scaffolding(conn: &Connection, st: &StateDef) -> StoreResult<String> {
+    ensure_state_scaffolding_db(&SqliteConnRef(conn), st)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,20 +714,36 @@ pub async fn activate_municipality(
     static_dir: &Path,
     input: &ActivateMunicipalityInput,
 ) -> StoreResult<ActivateMunicipalityReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    activate_municipality_db(&db, static_dir, input).await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `activate_municipality`.
+pub async fn activate_municipality_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    input: &ActivateMunicipalityInput,
+) -> StoreResult<ActivateMunicipalityReport> {
     // 1. Resolve (ibge_code, name, uf, lat, lon, approx_pop) no catálogo/fallback
     let (ibge_code, base_name, base_uf, fallback_lat, fallback_lon, fallback_pop) = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        seed_fallback_municipalities_catalog(&conn)?;
+        db.init_schema()?;
+        seed_fallback_municipalities_catalog_db(db)?;
 
         if let Some(ref code) = input.ibge_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let cat: Option<(String, String, Option<f64>, Option<f64>)> = conn
-                .query_row(
+            let cat: Option<(String, String, Option<f64>, Option<f64>)> = db
+                .query_opt(
                     "SELECT name, uf, centroid_lat, centroid_lon FROM municipalities_catalog WHERE ibge_code = ?1",
-                    [code],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
+                    &[SqlParam::from(*code)],
+                )?
+                .map(|r| -> StoreResult<_> {
+                    Ok((
+                        r.get_string(0)?,
+                        r.get_string(1)?,
+                        r.get_opt_f64(2)?,
+                        r.get_opt_f64(3)?,
+                    ))
+                })
+                .transpose()?;
             if let Some((n, u, clat, clon)) = cat {
                 let st = find_state_by_uf(&u);
                 let pop = BRAZIL_STATES
@@ -720,6 +786,7 @@ pub async fn activate_municipality(
             }
         } else if let Some(ref raw_name) = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_pt_ascii(raw_name);
+            let like_pat = format!("%{norm}%");
             let uf_filter = input
                 .uf
                 .as_deref()
@@ -729,25 +796,48 @@ pub async fn activate_municipality(
             #[allow(clippy::type_complexity)]
             let row: Option<(String, String, String, Option<f64>, Option<f64>)> =
                 if let Some(ref uf) = uf_filter {
-                    conn.query_row(
+                    db.query_opt(
                         "SELECT ibge_code, name, uf, centroid_lat, centroid_lon
                          FROM municipalities_catalog
                          WHERE (normalized_name = ?1 OR normalized_name LIKE ?2) AND uf = ?3
                          ORDER BY CASE WHEN normalized_name = ?1 THEN 0 ELSE 1 END LIMIT 1",
-                        params![norm, format!("%{norm}%"), uf],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )
-                    .optional()?
+                        &[
+                            SqlParam::from(norm.as_str()),
+                            SqlParam::from(like_pat.as_str()),
+                            SqlParam::from(uf.as_str()),
+                        ],
+                    )?
+                    .map(|r| -> StoreResult<_> {
+                        Ok((
+                            r.get_string(0)?,
+                            r.get_string(1)?,
+                            r.get_string(2)?,
+                            r.get_opt_f64(3)?,
+                            r.get_opt_f64(4)?,
+                        ))
+                    })
+                    .transpose()?
                 } else {
-                    conn.query_row(
+                    db.query_opt(
                         "SELECT ibge_code, name, uf, centroid_lat, centroid_lon
                          FROM municipalities_catalog
                          WHERE normalized_name = ?1 OR normalized_name LIKE ?2
                          ORDER BY CASE WHEN normalized_name = ?1 THEN 0 ELSE 1 END LIMIT 1",
-                        params![norm, format!("%{norm}%")],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )
-                    .optional()?
+                        &[
+                            SqlParam::from(norm.as_str()),
+                            SqlParam::from(like_pat.as_str()),
+                        ],
+                    )?
+                    .map(|r| -> StoreResult<_> {
+                        Ok((
+                            r.get_string(0)?,
+                            r.get_string(1)?,
+                            r.get_string(2)?,
+                            r.get_opt_f64(3)?,
+                            r.get_opt_f64(4)?,
+                        ))
+                    })
+                    .transpose()?
                 };
 
             if let Some((code, n, u, clat, clon)) = row {
@@ -799,50 +889,60 @@ pub async fn activate_municipality(
 
     // Caminho rápido local: verifica se já está totalmente ativo OU já tem Censo 2022 + malha estadual local
     let (local_has_pop, local_has_state_geo) = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        let existing_fast: Option<(String, String, bool)> = conn
-            .query_row(
+        let existing_fast: Option<(String, String, bool)> = db
+            .query_opt(
                 "SELECT t.id, t.name,
                         EXISTS(SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id)
                  FROM territories t
                  WHERE t.id = ?1 OR (t.ibge_code = ?2 AND t.level = 'municipality')
                  LIMIT 1",
-                params![pre_tid, ibge_code],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
-            )
-            .optional()?;
+                &[SqlParam::from(pre_tid.as_str()), SqlParam::from(ibge_code.as_str())],
+            )?
+            .map(|r| -> StoreResult<_> {
+                Ok((r.get_string(0)?, r.get_string(1)?, r.get_bool(2)?))
+            })
+            .transpose()?;
 
         if let Some((existing_id, existing_name, true)) = existing_fast
-            && crate::national::city_detail::municipality_has_full_detail(&conn, &existing_id)?
+            && crate::national::city_detail::municipality_has_full_detail_db(db, &existing_id)?
         {
-            ensure_national_foundation(&conn)?;
-            ensure_state_scaffolding(&conn, pre_st)?;
-            let sub_cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
-                [&existing_id],
-                |r| r.get(0),
-            )?;
-            let fac_cnt: i64 = conn.query_row(
-                "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
-                 SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM s)",
-                [&existing_id],
-                |r| r.get(0),
-            )?;
-            let auth_cnt: i64 = conn.query_row(
-                "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
-                 SELECT COUNT(DISTINCT authority_unit_id) FROM authority_territories WHERE territory_id IN (SELECT id FROM s)",
-                [&existing_id],
-                |r| r.get(0),
-            )?;
-            let pop_val: f64 = conn
-                .query_row(
+            ensure_national_foundation_db(db)?;
+            ensure_state_scaffolding_db(db, pre_st)?;
+            let sub_cnt: i64 = db
+                .query_opt(
+                    "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
+                    &[SqlParam::from(existing_id.as_str())],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            let fac_cnt: i64 = db
+                .query_opt(
+                    "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
+                     SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM s)",
+                    &[SqlParam::from(existing_id.as_str())],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            let auth_cnt: i64 = db
+                .query_opt(
+                    "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
+                     SELECT COUNT(DISTINCT authority_unit_id) FROM authority_territories WHERE territory_id IN (SELECT id FROM s)",
+                    &[SqlParam::from(existing_id.as_str())],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            let pop_val: f64 = db
+                .query_opt(
                     "SELECT metric_value_x10000 FROM territory_indicators
                      WHERE territory_id = ?1 AND metric_key = 'populacao_total'
                      ORDER BY reference_year DESC LIMIT 1",
-                    [&existing_id],
-                    |r| r.get::<_, i64>(0),
-                )
+                    &[SqlParam::from(existing_id.as_str())],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
                 .map(crate::common::unscale_metric_x10000)
                 .unwrap_or(fallback_pop);
             let geo_path_str = static_dir
@@ -866,14 +966,14 @@ pub async fn activate_municipality(
             });
         }
 
-        let has_pop: bool = conn
-            .query_row(
+        let has_pop: bool = db
+            .query_opt(
                 "SELECT EXISTS(SELECT 1 FROM territory_indicators WHERE territory_id = ?1 AND metric_key = 'populacao_total')",
-                [&pre_tid],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+                &[SqlParam::from(pre_tid.as_str())],
+            )?
+            .map(|r| r.get_bool(0))
+            .transpose()?
+            .unwrap_or(false);
         let has_geo = static_dir
             .join("states")
             .join(format!("br-{}.geojson", pre_st.uf.to_lowercase()))
@@ -906,49 +1006,62 @@ pub async fn activate_municipality(
         .unwrap_or((fallback_lat, fallback_lon));
 
     // Verifica se o município já está com detalhamento completo; caso contrário provisiona fundação municipal
-    let (lat, lon, pop, households, now, snap) = {
-        let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let existing: Option<(String, bool, Option<f64>, Option<f64>)> = conn
-        .query_row(
+    let existing: Option<(String, bool, Option<f64>, Option<f64>)> = db
+        .query_opt(
             "SELECT t.id,
                     EXISTS(SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id) AS has_auth,
                     t.centroid_lat, t.centroid_lon
              FROM territories t
              WHERE t.id = ?1 OR (t.ibge_code = ?2 AND t.level = 'municipality')
              LIMIT 1",
-            params![mun_tid, snap.ibge_code],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
+            &[SqlParam::from(mun_tid.as_str()), SqlParam::from(snap.ibge_code.as_str())],
+        )?
+        .map(|r| -> StoreResult<_> {
+            Ok((
+                r.get_string(0)?,
+                r.get_bool(1)?,
+                r.get_opt_f64(2)?,
+                r.get_opt_f64(3)?,
+            ))
+        })
+        .transpose()?;
 
     let mun_dir = static_dir.join("municipalities");
     let _ = std::fs::create_dir_all(&mun_dir);
     let geo_file = mun_dir.join(format!("{mun_tid}.geojson"));
 
     if let Some((ref existing_id, true, _, _)) = existing
-        && crate::national::city_detail::municipality_has_full_detail(&conn, existing_id)?
+        && crate::national::city_detail::municipality_has_full_detail_db(db, existing_id)?
     {
         // Já possui detalhamento completo (ex.: Recife ou cidade já enriquecida)
-        ensure_national_foundation(&conn)?;
-        ensure_state_scaffolding(&conn, st)?;
-        let sub_cnt: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
-            [existing_id],
-            |r| r.get(0),
-        )?;
-        let fac_cnt: i64 = conn.query_row(
-            "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
-             SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM s)",
-            [existing_id],
-            |r| r.get(0),
-        )?;
-        let auth_cnt: i64 = conn.query_row(
-            "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
-             SELECT COUNT(DISTINCT authority_unit_id) FROM authority_territories WHERE territory_id IN (SELECT id FROM s)",
-            [existing_id],
-            |r| r.get(0),
-        )?;
+        ensure_national_foundation_db(db)?;
+        ensure_state_scaffolding_db(db, st)?;
+        let sub_cnt: i64 = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
+                &[SqlParam::from(existing_id.as_str())],
+            )?
+            .map(|r| r.get_i64(0))
+            .transpose()?
+            .unwrap_or(0);
+        let fac_cnt: i64 = db
+            .query_opt(
+                "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
+                 SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM s)",
+                &[SqlParam::from(existing_id.as_str())],
+            )?
+            .map(|r| r.get_i64(0))
+            .transpose()?
+            .unwrap_or(0);
+        let auth_cnt: i64 = db
+            .query_opt(
+                "WITH RECURSIVE s(id) AS (SELECT id FROM territories WHERE id = ?1 UNION ALL SELECT t.id FROM territories t JOIN s ON t.parent_id = s.id)
+                 SELECT COUNT(DISTINCT authority_unit_id) FROM authority_territories WHERE territory_id IN (SELECT id FROM s)",
+                &[SqlParam::from(existing_id.as_str())],
+            )?
+            .map(|r| r.get_i64(0))
+            .transpose()?
+            .unwrap_or(0);
         let geo_path_str = geo_file.display().to_string();
         return Ok(ActivateMunicipalityReport {
             territory_id: existing_id.clone(),
@@ -971,25 +1084,25 @@ pub async fn activate_municipality(
         Some((_, _, Some(elat), Some(elon))) => (elat, elon),
         _ => (lat, lon),
     };
-    let existing_pop: Option<f64> = conn
-        .query_row(
+    let existing_pop: Option<f64> = db
+        .query_opt(
             "SELECT metric_value_x10000 FROM territory_indicators
              WHERE territory_id = ?1 AND metric_key = 'populacao_total'
              ORDER BY reference_year DESC LIMIT 1",
-            [&mun_tid],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
+            &[SqlParam::from(mun_tid.as_str())],
+        )?
+        .map(|r| r.get_i64(0))
+        .transpose()?
         .map(crate::common::unscale_metric_x10000);
-    let existing_dom: Option<f64> = conn
-        .query_row(
+    let existing_dom: Option<f64> = db
+        .query_opt(
             "SELECT metric_value_x10000 FROM territory_indicators
              WHERE territory_id = ?1 AND metric_key = 'domicilios_ocupados'
              ORDER BY reference_year DESC LIMIT 1",
-            [&mun_tid],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
+            &[SqlParam::from(mun_tid.as_str())],
+        )?
+        .map(|r| r.get_i64(0))
+        .transpose()?
         .map(crate::common::unscale_metric_x10000);
     let final_pop = if snap.live {
         snap.population
@@ -1009,140 +1122,156 @@ pub async fn activate_municipality(
 
     // 3. Provisionamento completo e atômico do novo município brasileiro!
     let now = utc_now_iso();
-    let tx = conn.transaction()?;
-    ensure_national_foundation(&tx)?;
-    let state_tid = ensure_state_scaffolding(&tx, st)?;
-    upsert_catalog_entry(
-        &tx,
-        &snap.ibge_code,
-        &snap.name,
-        st.uf,
-        st.name,
-        st.region,
-        Some(lat),
-        Some(lon),
-        &now,
-    )?;
+    let pop = snap.population.max(1_000.0);
+    let households = snap.households;
 
-    let geo_rel_ref = format!("data/static/municipalities/{mun_tid}.geojson");
-
-    // Município (idempotente se já veio do ETL nacional dos 5.570 municípios)
-    tx.execute(
-        "INSERT INTO territories (
-            id, parent_id, level, name, ibge_code, geometry_ref,
-            centroid_lat, centroid_lon, metadata_json, created_at
-         ) VALUES (?1, ?2, 'municipality', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(id) DO UPDATE SET
-            geometry_ref = excluded.geometry_ref,
-            centroid_lat = COALESCE(territories.centroid_lat, excluded.centroid_lat),
-            centroid_lon = COALESCE(territories.centroid_lon, excluded.centroid_lon),
-            metadata_json = excluded.metadata_json",
-        params![
-            mun_tid,
-            state_tid,
-            snap.name,
-            snap.ibge_code,
-            geo_rel_ref,
-            lat,
-            lon,
-            json!({
-                "uf": st.uf,
-                "state_name": st.name,
-                "region": st.region,
-            })
-            .to_string(),
-            now
-        ],
-    )?;
-
-    // Persiste Censo 2022 oficial quando veio de Agregados 4714 ou catálogo oficial de capitais/polos IBGE
-    let known_censo_pop = snap.has_official_pop
-        || BRAZIL_STATES
-            .iter()
-            .any(|s| s.capital_ibge == snap.ibge_code)
-        || EXTRA_HUB_CITIES.iter().any(|c| c.0 == snap.ibge_code);
-    if existing_pop.is_none() && known_censo_pop && snap.population > 0.0 {
-        tx.execute(
-            "INSERT OR IGNORE INTO territory_indicators (
-                territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                source_name, source_url, updated_at
-             ) VALUES (?1, 'populacao_total', ?2, 'hab', 2022,
-                       'IBGE Censo Demográfico 2022 (Tabela 4714)',
-                       'https://servicodados.ibge.gov.br/api/v3/agregados/4714', ?3)",
-            params![mun_tid, crate::common::scale_metric_x10000(snap.population), now],
+    db.in_transaction(|tx| -> StoreResult<()> {
+        ensure_national_foundation_db(tx)?;
+        let state_tid = ensure_state_scaffolding_db(tx, st)?;
+        upsert_catalog_entry_db(
+            tx,
+            &snap.ibge_code,
+            &snap.name,
+            st.uf,
+            st.name,
+            st.region,
+            Some(lat),
+            Some(lon),
+            &now,
         )?;
-    }
 
-    // Grafo Institucional Municipal completo (3 Poderes + MP + Controle + Conselhos + CT)
-    let key = format!("{uf_low}-{city_slug}");
-    let pref_id = format!("prefeitura-{key}");
-    let camara_id = format!("camara-{key}");
-    let cmdca_id = format!("cmdca-{key}");
-    let ct_id = format!("ct-{key}-sede");
-    let sec_educ = format!("sec-educ-{key}");
-    let sec_saude = format!("sec-saude-{key}");
-    let sec_suas = format!("sec-suas-{key}");
-    let sec_cult = format!("sec-cult-{key}");
-    let sec_infra = format!("sec-infra-{key}");
-    let sec_mob = format!("sec-mob-{key}");
-    let sec_seg = format!("sec-seg-{key}");
-    let sec_amb = format!("sec-amb-{key}");
-    let sec_plan = format!("sec-plan-{key}");
-    let cgm_id = format!("cgm-{key}");
-    let com_cam = format!("comissao-camara-{key}");
-    let mp_com = format!("mp-comarca-{key}");
-    let vara_com = format!("vara-comarca-{key}");
+        let geo_rel_ref = format!("data/static/municipalities/{mun_tid}.geojson");
+        let meta_json = json!({
+            "uf": st.uf,
+            "state_name": st.name,
+            "region": st.region,
+        })
+        .to_string();
 
-    #[allow(clippy::type_complexity)]
-    let mun_units: Vec<(String, Option<String>, String, &str, &str, &str, i64, i64, Option<&str>)> = vec![
-        (pref_id.clone(), None, format!("Prefeitura Municipal de {} ({})", snap.name, st.uf), "executive", "executive_head", "municipal", 1, 15, None),
-        (sec_educ.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Educação de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("educacao")),
-        (sec_saude.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Saúde de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("saude")),
-        (sec_suas.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Assistência Social e Direitos Humanos de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("assistencia_social,infancia_juventude")),
-        (sec_cult.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Cultura, Esporte e Lazer de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 15, Some("cultura_esporte_lazer")),
-        (sec_infra.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Obras, Saneamento e Habitação de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("infraestrutura_saneamento_habitacao")),
-        (sec_mob.clone(), Some(pref_id.clone()), format!("Órgão Municipal de Mobilidade e Trânsito de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("mobilidade_transporte")),
-        (sec_seg.clone(), Some(pref_id.clone()), format!("Secretaria de Segurança Cidadã / Guarda Municipal de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("seguranca_ordem_publica")),
-        (sec_amb.clone(), Some(pref_id.clone()), format!("Secretaria de Meio Ambiente e Defesa Civil de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 5, Some("meio_ambiente_defesa_civil")),
-        (sec_plan.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Planejamento e Orçamento de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 15, Some("orcamento_integridade_administracao")),
-        (cmdca_id.clone(), None, format!("CMDCA — Conselho Municipal dos Direitos da Criança e do Adolescente de {}", snap.name), "participatory_council", "rights_or_policy_council", "municipal", 1, 10, Some("infancia_juventude")),
-        (ct_id.clone(), Some(cmdca_id.clone()), format!("Conselho Tutelar de {} ({})", snap.name, st.uf), "participatory_council", "tutelary_council", "sub_municipal", 1, 7, None),
-        (cgm_id.clone(), None, format!("Controladoria e Ouvidoria-Geral do Município de {}", snap.name), "audit_and_control", "comptroller_or_ombudsman", "municipal", 1, 15, None),
-        (camara_id.clone(), None, format!("Câmara Municipal de {} ({})", snap.name, st.uf), "legislative", "legislative_house", "municipal", 1, 15, None),
-        (com_cam.clone(), Some(camara_id.clone()), format!("Comissões Permanentes da Câmara Municipal de {}", snap.name), "legislative", "legislative_committee", "municipal", 1, 15, None),
-        (mp_com.clone(), None, format!("Promotoria de Justiça da Comarca de {} ({})", snap.name, st.mp_acronym), "public_prosecutor", "prosecutor_office", "municipal", 1, 15, None),
-        (vara_com.clone(), None, format!("Vara da Fazenda Pública e Infância da Comarca de {} ({})", snap.name, st.tj_acronym), "judiciary", "judicial_court_or_vara", "municipal", 0, 30, None),
-    ];
-
-    for (id, parent, name, branch, kind, scope, disp, sla, dom) in mun_units {
+        // Município (idempotente se já veio do ETL nacional dos 5.570 municípios)
         tx.execute(
-            "INSERT OR IGNORE INTO authority_units (
-                id, parent_unit_id, name, branch, unit_kind, scope_level,
-                can_receive_direct_dispatch, sla_days, policy_domain_code,
-                official_channels_json, active, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '{}', 1, ?10)",
-            params![id, parent, name, branch, kind, scope, disp, sla, dom, now],
+            "INSERT INTO territories (
+                id, parent_id, level, name, ibge_code, geometry_ref,
+                centroid_lat, centroid_lon, metadata_json, created_at
+             ) VALUES (?1, ?2, 'municipality', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                geometry_ref = EXCLUDED.geometry_ref,
+                centroid_lat = COALESCE(territories.centroid_lat, EXCLUDED.centroid_lat),
+                centroid_lon = COALESCE(territories.centroid_lon, EXCLUDED.centroid_lon),
+                metadata_json = EXCLUDED.metadata_json",
+            &[
+                SqlParam::from(mun_tid.as_str()),
+                SqlParam::from(state_tid.as_str()),
+                SqlParam::from(snap.name.as_str()),
+                SqlParam::from(snap.ibge_code.as_str()),
+                SqlParam::from(geo_rel_ref.as_str()),
+                SqlParam::Float(lat),
+                SqlParam::Float(lon),
+                SqlParam::from(meta_json.as_str()),
+                SqlParam::from(now.as_str()),
+            ],
         )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES (?1, ?2, 'primary')",
-            params![id, mun_tid],
-        )?;
-    }
 
-        let pop = snap.population.max(1_000.0);
+        // Persiste Censo 2022 oficial quando veio de Agregados 4714 ou catálogo oficial de capitais/polos IBGE
+        let known_censo_pop = snap.has_official_pop
+            || BRAZIL_STATES
+                .iter()
+                .any(|s| s.capital_ibge == snap.ibge_code)
+            || EXTRA_HUB_CITIES.iter().any(|c| c.0 == snap.ibge_code);
+        if existing_pop.is_none() && known_censo_pop && snap.population > 0.0 {
+            tx.execute(
+                "INSERT INTO territory_indicators (
+                    territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                    source_name, source_url, updated_at
+                 ) VALUES (?1, 'populacao_total', ?2, 'hab', 2022,
+                           'IBGE Censo Demográfico 2022 (Tabela 4714)',
+                           'https://servicodados.ibge.gov.br/api/v3/agregados/4714', ?3)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(mun_tid.as_str()),
+                    SqlParam::Int(crate::common::scale_metric_x10000(snap.population)),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
+        }
 
-        // Commit da fundação municipal base (17 autoridades; zero OSCs/fóruns sintéticos) antes do I/O assíncrono
-        tx.commit()?;
-        let hh = snap.households;
-        (lat, lon, pop, hh, now, snap)
-    };
+        // Grafo Institucional Municipal completo (3 Poderes + MP + Controle + Conselhos + CT)
+        let key = format!("{uf_low}-{city_slug}");
+        let pref_id = format!("prefeitura-{key}");
+        let camara_id = format!("camara-{key}");
+        let cmdca_id = format!("cmdca-{key}");
+        let ct_id = format!("ct-{key}-sede");
+        let sec_educ = format!("sec-educ-{key}");
+        let sec_saude = format!("sec-saude-{key}");
+        let sec_suas = format!("sec-suas-{key}");
+        let sec_cult = format!("sec-cult-{key}");
+        let sec_infra = format!("sec-infra-{key}");
+        let sec_mob = format!("sec-mob-{key}");
+        let sec_seg = format!("sec-seg-{key}");
+        let sec_amb = format!("sec-amb-{key}");
+        let sec_plan = format!("sec-plan-{key}");
+        let cgm_id = format!("cgm-{key}");
+        let com_cam = format!("comissao-camara-{key}");
+        let mp_com = format!("mp-comarca-{key}");
+        let vara_com = format!("vara-comarca-{key}");
+
+        #[allow(clippy::type_complexity)]
+        let mun_units: Vec<(String, Option<String>, String, &str, &str, &str, i64, i64, Option<&str>)> = vec![
+            (pref_id.clone(), None, format!("Prefeitura Municipal de {} ({})", snap.name, st.uf), "executive", "executive_head", "municipal", 1, 15, None),
+            (sec_educ.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Educação de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("educacao")),
+            (sec_saude.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Saúde de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("saude")),
+            (sec_suas.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Assistência Social e Direitos Humanos de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("assistencia_social,infancia_juventude")),
+            (sec_cult.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Cultura, Esporte e Lazer de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 15, Some("cultura_esporte_lazer")),
+            (sec_infra.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Obras, Saneamento e Habitação de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("infraestrutura_saneamento_habitacao")),
+            (sec_mob.clone(), Some(pref_id.clone()), format!("Órgão Municipal de Mobilidade e Trânsito de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("mobilidade_transporte")),
+            (sec_seg.clone(), Some(pref_id.clone()), format!("Secretaria de Segurança Cidadã / Guarda Municipal de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 10, Some("seguranca_ordem_publica")),
+            (sec_amb.clone(), Some(pref_id.clone()), format!("Secretaria de Meio Ambiente e Defesa Civil de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 5, Some("meio_ambiente_defesa_civil")),
+            (sec_plan.clone(), Some(pref_id.clone()), format!("Secretaria Municipal de Planejamento e Orçamento de {}", snap.name), "executive", "secretariat_or_ministry", "municipal", 1, 15, Some("orcamento_integridade_administracao")),
+            (cmdca_id.clone(), None, format!("CMDCA — Conselho Municipal dos Direitos da Criança e do Adolescente de {}", snap.name), "participatory_council", "rights_or_policy_council", "municipal", 1, 10, Some("infancia_juventude")),
+            (ct_id.clone(), Some(cmdca_id.clone()), format!("Conselho Tutelar de {} ({})", snap.name, st.uf), "participatory_council", "tutelary_council", "sub_municipal", 1, 7, None),
+            (cgm_id.clone(), None, format!("Controladoria e Ouvidoria-Geral do Município de {}", snap.name), "audit_and_control", "comptroller_or_ombudsman", "municipal", 1, 15, None),
+            (camara_id.clone(), None, format!("Câmara Municipal de {} ({})", snap.name, st.uf), "legislative", "legislative_house", "municipal", 1, 15, None),
+            (com_cam.clone(), Some(camara_id.clone()), format!("Comissões Permanentes da Câmara Municipal de {}", snap.name), "legislative", "legislative_committee", "municipal", 1, 15, None),
+            (mp_com.clone(), None, format!("Promotoria de Justiça da Comarca de {} ({})", snap.name, st.mp_acronym), "public_prosecutor", "prosecutor_office", "municipal", 1, 15, None),
+            (vara_com.clone(), None, format!("Vara da Fazenda Pública e Infância da Comarca de {} ({})", snap.name, st.tj_acronym), "judiciary", "judicial_court_or_vara", "municipal", 0, 30, None),
+        ];
+
+        for (id, parent, name, branch, kind, scope, disp, sla, dom) in mun_units {
+            tx.execute(
+                "INSERT INTO authority_units (
+                    id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, sla_days, policy_domain_code,
+                    official_channels_json, active, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '{}', 1, ?10)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(id.as_str()),
+                    SqlParam::from(parent.as_deref()),
+                    SqlParam::from(name.as_str()),
+                    SqlParam::from(branch),
+                    SqlParam::from(kind),
+                    SqlParam::from(scope),
+                    SqlParam::Int(disp),
+                    SqlParam::Int(sla),
+                    SqlParam::from(dom),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES (?1, ?2, 'primary')
+                 ON CONFLICT DO NOTHING",
+                &[SqlParam::from(id.as_str()), SqlParam::from(mun_tid.as_str())],
+            )?;
+        }
+        Ok(())
+    })?;
 
     // 4. Detalhamento completo nível Recife (subregiões clicáveis, bairros IBGE/CNES, 12 indicadores
     //    por região, rede de equipamentos + CNES real, CTs regionais, orgs comunitárias, mandatos +
     //    votos por região, LOA real SICONFI e 5 contratos vinculados Sistema 3*)
-    let enriched = crate::national::city_detail::enrich_municipality_full_detail(
-        db_path,
+    let enriched = crate::national::city_detail::enrich_municipality_full_detail_db(
+        db,
         &crate::national::city_detail::EnrichCityParams {
             mun_tid: &mun_tid,
             ibge_code: &snap.ibge_code,
@@ -1160,30 +1289,31 @@ pub async fn activate_municipality(
     .await?;
 
     // Evento de auditoria no ledger append-only
-    let mut conn = open_connection(db_path)?;
-    let tx_log = conn.transaction()?;
-    append_event(
-        &tx_log,
-        "municipality_activated",
-        &mun_tid,
-        &json!({
-            "ibge_code": snap.ibge_code,
-            "name": snap.name,
-            "uf": st.uf,
-            "ibge_live": snap.live,
-            "siconfi_live": enriched.siconfi_live,
-            "cnes_live_count": enriched.cnes_live_count,
-            "subregions_count": enriched.subregions_count,
-            "neighborhoods_count": enriched.neighborhoods_count,
-            "facilities_count": enriched.facilities_count,
-            "authorities_count": enriched.authorities_count,
-            "loa_rows_count": enriched.loa_rows_count,
-            "contracts_count": enriched.contracts_count,
-            "population_total": pop,
-        }),
-        Some(&now),
-    )?;
-    tx_log.commit()?;
+    let payload = json!({
+        "ibge_code": snap.ibge_code,
+        "name": snap.name,
+        "uf": st.uf,
+        "ibge_live": snap.live,
+        "siconfi_live": enriched.siconfi_live,
+        "cnes_live_count": enriched.cnes_live_count,
+        "subregions_count": enriched.subregions_count,
+        "neighborhoods_count": enriched.neighborhoods_count,
+        "facilities_count": enriched.facilities_count,
+        "authorities_count": enriched.authorities_count,
+        "loa_rows_count": enriched.loa_rows_count,
+        "contracts_count": enriched.contracts_count,
+        "population_total": pop,
+    });
+    db.in_transaction(|tx_log| {
+        append_event_tx(
+            tx_log,
+            "municipality_activated",
+            &mun_tid,
+            &payload,
+            Some(&now),
+        )?;
+        Ok(())
+    })?;
 
     Ok(ActivateMunicipalityReport {
         territory_id: mun_tid,
@@ -1346,6 +1476,17 @@ pub async fn activate_municipalities_above_population(
     min_population: f64,
     online: bool,
 ) -> StoreResult<ActivatePopBatchReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    activate_municipalities_above_population_db(&db, static_dir, min_population, online).await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `activate_municipalities_above_population`.
+pub async fn activate_municipalities_above_population_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    min_population: f64,
+    online: bool,
+) -> StoreResult<ActivatePopBatchReport> {
     struct TargetCity {
         tid: String,
         ibge_code: String,
@@ -1355,9 +1496,9 @@ pub async fn activate_municipalities_above_population(
     }
 
     let targets: Vec<TargetCity> = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        let mut stmt = conn.prepare(
+        db.init_schema()?;
+        let min_pop_x10000 = crate::common::scale_metric_x10000(min_population);
+        let rows = db.query_rows(
             "SELECT t.id, t.ibge_code, t.name, t.parent_id, t.metadata_json,
                     EXISTS(SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id) AS has_auth
              FROM territories t
@@ -1365,24 +1506,19 @@ pub async fn activate_municipalities_above_population(
              WHERE t.level = 'municipality'
                AND t.ibge_code IS NOT NULL
                AND ti.metric_key = 'populacao_total'
-             GROUP BY t.id
+             GROUP BY t.id, t.ibge_code, t.name, t.parent_id, t.metadata_json
              HAVING MAX(ti.metric_value_x10000) >= ?1
              ORDER BY MAX(ti.metric_value_x10000) DESC, t.name ASC",
+            &[SqlParam::Int(min_pop_x10000)],
         )?;
         let mut rows_out = Vec::new();
-        let min_pop_x10000 = crate::common::scale_metric_x10000(min_population);
-        let mapped = stmt.query_map([min_pop_x10000], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)? != 0,
-            ))
-        })?;
-        for row in mapped {
-            let (tid, ibge_code, name, parent_id, meta_raw, has_auth) = row?;
+        for row in rows {
+            let tid = row.get_string(0)?;
+            let ibge_code = row.get_string(1)?;
+            let name = row.get_string(2)?;
+            let parent_id = row.get_opt_string(3)?;
+            let meta_raw = row.get_string(4)?;
+            let has_auth = row.get_bool(5)?;
             let uf = serde_json::from_str::<Value>(&meta_raw)
                 .ok()
                 .and_then(|v| v.get("uf").and_then(Value::as_str).map(str::to_uppercase))
@@ -1396,7 +1532,7 @@ pub async fn activate_municipalities_above_population(
                 .or_else(|| find_state_by_ibge_prefix(&ibge_code).map(|s| s.uf.to_owned()))
                 .unwrap_or_else(|| String::from("BR"));
             let full = has_auth
-                && crate::national::city_detail::municipality_has_full_detail(&conn, &tid)
+                && crate::national::city_detail::municipality_has_full_detail_db(db, &tid)
                     .unwrap_or(false);
             rows_out.push(TargetCity {
                 tid,
@@ -1419,8 +1555,8 @@ pub async fn activate_municipalities_above_population(
             already_active += 1;
             continue;
         }
-        let res = activate_municipality(
-            db_path,
+        let res = activate_municipality_db(
+            db,
             static_dir,
             &ActivateMunicipalityInput {
                 ibge_code: Some(target.ibge_code),
@@ -1446,23 +1582,24 @@ pub async fn activate_municipalities_above_population(
     }
 
     if newly_activated > 0 {
-        let mut conn = open_connection(db_path)?;
         let now = utc_now_iso();
-        let tx = conn.transaction()?;
-        append_event(
-            &tx,
-            "municipalities_population_batch_activated",
-            "br",
-            &json!({
-                "min_population": min_population,
-                "total_matching": total_matching,
-                "already_active": already_active,
-                "newly_activated": newly_activated,
-                "failed": failed,
-            }),
-            Some(&now),
-        )?;
-        tx.commit()?;
+        let payload = json!({
+            "min_population": min_population,
+            "total_matching": total_matching,
+            "already_active": already_active,
+            "newly_activated": newly_activated,
+            "failed": failed,
+        });
+        db.in_transaction(|tx| {
+            append_event_tx(
+                tx,
+                "municipalities_population_batch_activated",
+                "br",
+                &payload,
+                Some(&now),
+            )?;
+            Ok(())
+        })?;
     }
 
     Ok(ActivatePopBatchReport {
@@ -1484,20 +1621,44 @@ pub async fn run_national_brazil_etl(
     online: bool,
     signing_seed: &str,
 ) -> StoreResult<NationalEtlReport> {
-    // 1. Inicializa o schema e a fundação federativa nacional (zero dado sintético de piloto)
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
     {
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir DB: {e}")))?;
-        }
-        std::fs::create_dir_all(static_dir)
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir static: {e}")))?;
-        let conn_init = open_connection(db_path)?;
-        init_schema(&conn_init)?;
-        ensure_national_foundation(&conn_init)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir DB: {e}")))?;
     }
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    let label = db_path.display().to_string();
+    run_national_brazil_etl_in(&db, &label, static_dir, online, signing_seed).await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `run_national_brazil_etl`.
+pub async fn run_national_brazil_etl_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    online: bool,
+    signing_seed: &str,
+) -> StoreResult<NationalEtlReport> {
+    let label = if db.is_postgres() {
+        "postgres"
+    } else {
+        "sqlite"
+    };
+    run_national_brazil_etl_in(db, label, static_dir, online, signing_seed).await
+}
+
+async fn run_national_brazil_etl_in(
+    db: &CivicSqlDb,
+    db_label: &str,
+    static_dir: &Path,
+    online: bool,
+    signing_seed: &str,
+) -> StoreResult<NationalEtlReport> {
+    // 1. Inicializa o schema e a fundação federativa nacional (zero dado sintético de piloto)
+    std::fs::create_dir_all(static_dir)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir static: {e}")))?;
+    db.init_schema()?;
+    ensure_national_foundation_db(db)?;
 
     let states_dir = static_dir.join("states");
     std::fs::create_dir_all(&states_dir)
@@ -1679,33 +1840,27 @@ pub async fn run_national_brazil_etl(
 
     // 2. Gravação atômica dos 27 estados + 5.570 municípios + indicadores Censo 2022
     let now = utc_now_iso();
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let tx = conn.transaction()?;
-
-    ensure_national_foundation(&tx)?;
-    for st in BRAZIL_STATES {
-        ensure_state_scaffolding(&tx, st)?;
-    }
-
     let mut mun_terr_inserted = 0_usize;
-    {
-        let mut tstmt = tx.prepare(
-            "INSERT INTO territories (
+
+    db.in_transaction(|tx| -> StoreResult<()> {
+        ensure_national_foundation_db(tx)?;
+        for st in BRAZIL_STATES {
+            ensure_state_scaffolding_db(tx, st)?;
+        }
+
+        let upsert_mun_sql = "INSERT INTO territories (
                 id, parent_id, level, name, ibge_code, geometry_ref,
                 centroid_lat, centroid_lon, metadata_json, created_at
              ) VALUES (?1, ?2, 'municipality', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
-                ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-                centroid_lat = COALESCE(excluded.centroid_lat, territories.centroid_lat),
-                centroid_lon = COALESCE(excluded.centroid_lon, territories.centroid_lon)",
-        )?;
-        let mut istmt = tx.prepare(
-            "INSERT OR IGNORE INTO territory_indicators (
+                ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+                centroid_lat = COALESCE(EXCLUDED.centroid_lat, territories.centroid_lat),
+                centroid_lon = COALESCE(EXCLUDED.centroid_lon, territories.centroid_lon)";
+        let insert_ind_sql = "INSERT INTO territory_indicators (
                 territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT DO NOTHING";
 
         for (code, name, uf, state_name, region_name) in &ibge_cities {
             let st_opt = find_state_by_uf(uf);
@@ -1727,8 +1882,8 @@ pub async fn run_national_brazil_etl(
                 .map(|(a, b)| (Some(a), Some(b)))
                 .unwrap_or((st_opt.map(|s| s.lat), st_opt.map(|s| s.lon)));
 
-            upsert_catalog_entry(
-                &tx,
+            upsert_catalog_entry_db(
+                tx,
                 code,
                 name,
                 uf,
@@ -1744,23 +1899,27 @@ pub async fn run_national_brazil_etl(
             let tid = format!("br-{uf_low}-{slug}");
             let state_tid = format!("br-{uf_low}");
             let geo_ref = format!("data/static/states/br-{uf_low}.geojson#{code}");
+            let meta_json = json!({
+                "uf": uf,
+                "state_name": state_name,
+                "region": region_name,
+            })
+            .to_string();
 
-            tstmt.execute(params![
-                tid,
-                state_tid,
-                name,
-                code,
-                geo_ref,
-                clat,
-                clon,
-                json!({
-                    "uf": uf,
-                    "state_name": state_name,
-                    "region": region_name,
-                })
-                .to_string(),
-                now
-            ])?;
+            tx.execute(
+                upsert_mun_sql,
+                &[
+                    SqlParam::from(tid.as_str()),
+                    SqlParam::from(state_tid.as_str()),
+                    SqlParam::from(name.as_str()),
+                    SqlParam::from(code.as_str()),
+                    SqlParam::from(geo_ref.as_str()),
+                    clat.map(SqlParam::Float).unwrap_or(SqlParam::Null),
+                    clon.map(SqlParam::Float).unwrap_or(SqlParam::Null),
+                    SqlParam::from(meta_json.as_str()),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
             mun_terr_inserted += 1;
 
             let src = "IBGE Censo Demográfico 2022 (API Oficial)";
@@ -1769,78 +1928,87 @@ pub async fn run_national_brazil_etl(
             if let Some(&pop) = pop_by_ibge.get(code)
                 && pop > 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "populacao_total",
-                    crate::common::scale_metric_x10000(pop),
-                    "hab",
-                    2022,
-                    src,
-                    url,
-                    now
-                ])?;
+                tx.execute(
+                    insert_ind_sql,
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from("populacao_total"),
+                        SqlParam::Int(crate::common::scale_metric_x10000(pop)),
+                        SqlParam::from("hab"),
+                        SqlParam::Int(2022),
+                        SqlParam::from(src),
+                        SqlParam::from(url.as_str()),
+                        SqlParam::from(now.as_str()),
+                    ],
+                )?;
             }
             if let Some(&dom) = dom_by_ibge.get(code)
                 && dom > 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "domicilios_ocupados",
-                    crate::common::scale_metric_x10000(dom),
-                    "domicilios",
-                    2022,
-                    src,
-                    url,
-                    now
-                ])?;
+                tx.execute(
+                    insert_ind_sql,
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from("domicilios_ocupados"),
+                        SqlParam::Int(crate::common::scale_metric_x10000(dom)),
+                        SqlParam::from("domicilios"),
+                        SqlParam::Int(2022),
+                        SqlParam::from(src),
+                        SqlParam::from(url.as_str()),
+                        SqlParam::from(now.as_str()),
+                    ],
+                )?;
             }
             if let Some(&san) = san_by_ibge.get(code)
                 && san >= 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "saneamento_adequado_pct",
-                    crate::common::scale_metric_x10000(san),
-                    "%",
-                    2022,
-                    src,
-                    url,
-                    now
-                ])?;
+                tx.execute(
+                    insert_ind_sql,
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from("saneamento_adequado_pct"),
+                        SqlParam::Int(crate::common::scale_metric_x10000(san)),
+                        SqlParam::from("%"),
+                        SqlParam::Int(2022),
+                        SqlParam::from(src),
+                        SqlParam::from(url.as_str()),
+                        SqlParam::from(now.as_str()),
+                    ],
+                )?;
             }
             if let Some(&lit) = lit_by_ibge.get(code)
                 && lit > 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "taxa_alfabetizacao_pct",
-                    crate::common::scale_metric_x10000(lit),
-                    "%",
-                    2022,
-                    src,
-                    url,
-                    now
-                ])?;
+                tx.execute(
+                    insert_ind_sql,
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from("taxa_alfabetizacao_pct"),
+                        SqlParam::Int(crate::common::scale_metric_x10000(lit)),
+                        SqlParam::from("%"),
+                        SqlParam::Int(2022),
+                        SqlParam::from(src),
+                        SqlParam::from(url.as_str()),
+                        SqlParam::from(now.as_str()),
+                    ],
+                )?;
             }
         }
-    }
-    tx.commit()?;
+        Ok(())
+    })?;
 
     // 2.5. Fase 2/3 Nacional: 17.576 Bairros Oficiais IBGE + 81 Senadores Reais + Canais Federais Validados
-    let bairros_rep = crate::connectors::ibge::ingest_ibge_official_bairros(db_path, online).await?;
-    let senado_rep = crate::connectors::senado::ingest_senado_mandates(db_path, online).await?;
-    {
-        let conn_f = open_connection(db_path)?;
-        let _ = crate::connectors::channels::seed_verified_federal_channels(&conn_f)?;
-    }
-    let _outcomes_recife = crate::connectors::outcomes::sync_outcomes_batch(db_path, online, true).await?;
+    let bairros_rep = crate::connectors::ibge::ingest_ibge_official_bairros_db(db, online).await?;
+    let senado_rep = crate::connectors::senado::ingest_senado_mandates_db(db, online).await?;
+    let _ = crate::connectors::channels::seed_verified_federal_channels_db(db)?;
+    let _outcomes_recife = crate::connectors::outcomes::sync_outcomes_batch_db(db, online, true).await?;
 
     // 3. Pré-ativa em modo Zero Dado Sintético (IBGE 9514 + SICONFI LOA + CNES público filtrado +
     //    TransfereGov Emendas reais + PNCP + proveniência dos 6 eixos) todas as 27 capitais + 17 cidades-polo!
     let mut capitals_activated = 0_usize;
     for st in BRAZIL_STATES {
-        let res = activate_municipality(
-            db_path,
+        let res = activate_municipality_db(
+            db,
             static_dir,
             &ActivateMunicipalityInput {
                 ibge_code: Some(String::from(st.capital_ibge)),
@@ -1857,8 +2025,8 @@ pub async fn run_national_brazil_etl(
 
     let mut hubs_enriched = 0_usize;
     for &(code, name, uf, _, _, _) in EXTRA_HUB_CITIES {
-        let res = activate_municipality(
-            db_path,
+        let res = activate_municipality_db(
+            db,
             static_dir,
             &ActivateMunicipalityInput {
                 ibge_code: Some(String::from(code)),
@@ -1876,8 +2044,8 @@ pub async fn run_national_brazil_etl(
     // 3.5. Ativa por padrão todos os municípios >= 100 mil habitantes usando Censo 2022 +
     //      malhas estaduais locais (online=false neste lote para provisionamento imediato sem
     //      rajada HTTP de 275x6 chamadas; enriquecimento externo roda sob demanda/scheduler).
-    let pop_batch = activate_municipalities_above_population(
-        db_path,
+    let pop_batch = activate_municipalities_above_population_db(
+        db,
         static_dir,
         DEFAULT_MIN_ACTIVATION_POPULATION,
         false,
@@ -1885,50 +2053,49 @@ pub async fn run_national_brazil_etl(
     .await?;
 
     // 4. Evento nacional no audit_ledger + Checkpoint Merkle assinado com PQC híbrido
-    let mut conn = open_connection(db_path)?;
-    let catalog_cnt = count_municipalities_catalog(&conn)? as usize;
+    let catalog_cnt = count_municipalities_catalog_db(db)? as usize;
     let keypair = HybridKeypair::from_seed_material(signing_seed)?;
-    let tx = conn.transaction()?;
-    append_event(
-        &tx,
-        "national_brazil_etl_loaded",
-        "br",
-        &json!({
-            "zero_synthetic_policy": true,
-            "states_count": BRAZIL_STATES.len(),
-            "municipalities_catalog_count": catalog_cnt,
-            "municipalities_territories_count": mun_terr_inserted,
-            "municipalities_with_censo2022_pop": pop_by_ibge.len(),
-            "municipalities_with_censo2022_households": dom_by_ibge.len(),
-            "municipalities_with_censo2022_sanitation": san_by_ibge.len(),
-            "municipalities_with_censo2022_literacy": lit_by_ibge.len(),
-            "municipalities_with_ibge_centroids": centroid_by_ibge.len(),
-            "ibge_divisions_municipalities": ibge_divisions.by_mun.len(),
-            "ibge_official_bairros_count": bairros_rep.bairros_inserted,
-            "senators_ingested_count": senado_rep.senators_ingested,
-            "state_geojson_files_count": state_geo_files,
-            "pre_activated_capitals_count": capitals_activated,
-            "enriched_hub_cities_count": hubs_enriched,
-            "activated_above_100k_count": pop_batch.total_matching.saturating_sub(pop_batch.failed),
-        }),
-        Some(&now),
-    )?;
-    let cp = create_signed_checkpoint(
-        &tx,
-        Some("etl-brasil-nacional-zero-sintetico-v1"),
-        Some(&keypair),
-        Some(&now),
-    )?;
-    tx.commit()?;
+    let event_payload = json!({
+        "zero_synthetic_policy": true,
+        "states_count": BRAZIL_STATES.len(),
+        "municipalities_catalog_count": catalog_cnt,
+        "municipalities_territories_count": mun_terr_inserted,
+        "municipalities_with_censo2022_pop": pop_by_ibge.len(),
+        "municipalities_with_censo2022_households": dom_by_ibge.len(),
+        "municipalities_with_censo2022_sanitation": san_by_ibge.len(),
+        "municipalities_with_censo2022_literacy": lit_by_ibge.len(),
+        "municipalities_with_ibge_centroids": centroid_by_ibge.len(),
+        "ibge_divisions_municipalities": ibge_divisions.by_mun.len(),
+        "ibge_official_bairros_count": bairros_rep.bairros_inserted,
+        "senators_ingested_count": senado_rep.senators_ingested,
+        "state_geojson_files_count": state_geo_files,
+        "pre_activated_capitals_count": capitals_activated,
+        "enriched_hub_cities_count": hubs_enriched,
+        "activated_above_100k_count": pop_batch.total_matching.saturating_sub(pop_batch.failed),
+    });
+    let cp = db.in_transaction(|tx| {
+        append_event_tx(
+            tx,
+            "national_brazil_etl_loaded",
+            "br",
+            &event_payload,
+            Some(&now),
+        )?;
+        create_signed_checkpoint_tx(
+            tx,
+            Some("etl-brasil-nacional-zero-sintetico-v1"),
+            Some(&keypair),
+            Some(&now),
+        )
+    })?;
 
-    let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
-    let ver = verify_chain(&conn)?;
-    drop(conn);
+    let _ = capiba_store::notifications_repo::sync_notifications_from_data_db(db, None);
+    let ver = verify_chain_db(db)?;
 
-    let lakehouse_report = crate::lakehouse_sync::sync_lakehouse(db_path, static_dir, None).await?;
+    let lakehouse_report = crate::lakehouse_sync::sync_lakehouse_from_db(db, static_dir, None).await?;
 
     Ok(NationalEtlReport {
-        db_path: db_path.display().to_string(),
+        db_path: String::from(db_label),
         static_dir: static_dir.display().to_string(),
         zero_synthetic_policy: true,
         states_count: BRAZIL_STATES.len(),

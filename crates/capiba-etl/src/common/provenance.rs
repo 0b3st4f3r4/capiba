@@ -3,7 +3,8 @@
 
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
-use capiba_store::territory_repo::upsert_data_provenance;
+use capiba_store::sql_db::{SqlExec, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -40,8 +41,8 @@ pub enum OfficialFetchOutcome<T> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn record_outcome_provenance<T, F>(
-    tx: &Connection,
+pub fn record_outcome_provenance_db<T, F>(
+    db: &impl SqlExec,
     territory_id: &str,
     axis_code: &str,
     source_code: &str,
@@ -60,8 +61,8 @@ where
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance(
-            tx,
+        } => upsert_data_provenance_db(
+            db,
             territory_id,
             axis_code,
             source_code,
@@ -79,8 +80,8 @@ where
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance(
-            tx,
+        } => upsert_data_provenance_db(
+            db,
             territory_id,
             axis_code,
             source_code,
@@ -98,8 +99,8 @@ where
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance(
-            tx,
+        } => upsert_data_provenance_db(
+            db,
             territory_id,
             axis_code,
             source_code,
@@ -117,8 +118,8 @@ where
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance(
-            tx,
+        } => upsert_data_provenance_db(
+            db,
             territory_id,
             axis_code,
             source_code,
@@ -131,21 +132,49 @@ where
             detail,
             checked_at,
         ),
-        OfficialFetchOutcome::SourceUnavailable { source_url, detail } => upsert_data_provenance(
-            tx,
-            territory_id,
-            axis_code,
-            source_code,
-            source_label,
-            "source_unavailable",
-            None,
-            0,
-            Some(source_url.as_str()),
-            None,
-            detail,
-            checked_at,
-        ),
+        OfficialFetchOutcome::SourceUnavailable { source_url, detail } => {
+            upsert_data_provenance_db(
+                db,
+                territory_id,
+                axis_code,
+                source_code,
+                source_label,
+                "source_unavailable",
+                None,
+                0,
+                Some(source_url.as_str()),
+                None,
+                detail,
+                checked_at,
+            )
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_outcome_provenance<T, F>(
+    tx: &Connection,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    outcome: &OfficialFetchOutcome<T>,
+    count_fn: F,
+    checked_at: &str,
+) -> StoreResult<()>
+where
+    F: FnOnce(&T) -> i64,
+{
+    record_outcome_provenance_db(
+        &SqliteConnRef(tx),
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        outcome,
+        count_fn,
+        checked_at,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

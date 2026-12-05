@@ -4,9 +4,11 @@
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde_json::json;
+
+use crate::common::merge_json_objects;
 
 /// Validador estrito do Eixo F: aceita exclusivamente domínios governamentais/institucionais oficiais.
 pub fn is_official_brazilian_domain(url_or_email: &str) -> bool {
@@ -31,6 +33,11 @@ pub fn is_official_brazilian_domain(url_or_email: &str) -> bool {
 
 /// Semeia canais oficiais federais validados por domínio estrito (`.gov.br`, `.mp.br`, `.def.br`, `.tc.br`).
 pub fn seed_verified_federal_channels(conn: &Connection) -> StoreResult<usize> {
+    seed_verified_federal_channels_db(&SqliteConnRef(conn))
+}
+
+/// Versão dual-SQL de [`seed_verified_federal_channels`] operando sobre [`SqlExec`].
+pub fn seed_verified_federal_channels_db(db: &impl SqlExec) -> StoreResult<usize> {
     let now = utc_now_iso();
     let channels: &[(&str, &str, &str)] = &[
         ("cgu-br", "falabr", "https://falabr.cgu.gov.br/"),
@@ -56,35 +63,32 @@ pub fn seed_verified_federal_channels(conn: &Connection) -> StoreResult<usize> {
         if !is_official_brazilian_domain(url) {
             continue;
         }
-        let changed = conn.execute(
-            "UPDATE authority_units
-             SET official_channels_json = json_patch(
-                 ?1,
-                 CASE
-                     WHEN json_valid(official_channels_json)
-                      AND json_type(official_channels_json) = 'object'
-                     THEN official_channels_json
-                     ELSE '{}'
-                 END
-             )
-             WHERE id = ?2",
-            params![
-                json!({
-                    key: url,
-                    "dominio_validado": true,
-                    "verified_at": now,
-                })
-                .to_string(),
-                unit_id
-            ],
+        let Some(existing_row) = db.query_opt(
+            "SELECT official_channels_json FROM authority_units WHERE id = ?1",
+            &[SqlParam::from(unit_id)],
+        )?
+        else {
+            continue;
+        };
+        let existing_raw = existing_row.get_opt_string(0)?.unwrap_or_default();
+        let base_json = json!({
+            key: url,
+            "dominio_validado": true,
+            "verified_at": now,
+        })
+        .to_string();
+        let merged = merge_json_objects(&base_json, &existing_raw);
+        let changed = db.execute(
+            "UPDATE authority_units SET official_channels_json = ?1 WHERE id = ?2",
+            &[SqlParam::from(merged), SqlParam::from(unit_id)],
         )?;
         if changed > 0 {
             updated += 1;
         }
     }
 
-    upsert_data_provenance(
-        conn,
+    upsert_data_provenance_db(
+        db,
         "br",
         "F",
         "falabr_cgu_ouvidorias",

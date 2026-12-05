@@ -5,16 +5,16 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use capiba_store::db::{init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::common::merge_official_channels_upsert_sql;
 use crate::common::bairro_match::{
-    BairroIndex, find_cmdca_for_municipality, resolve_target_municipalities, slugify,
+    BairroIndex, find_cmdca_for_municipality_db, resolve_target_municipalities_db, slugify,
 };
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, normalize_header_key, parse_brazil_coords,
@@ -302,15 +302,22 @@ pub async fn sync_sipia_cts(
     uf_filter: Option<&str>,
     online: bool,
 ) -> StoreResult<AxisBSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_sipia_cts_db(&db, raw_cache_dir, uf_filter, online).await
+}
+
+pub async fn sync_sipia_cts_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<AxisBSyncReport> {
     let cache_dir = source_cache_dir(raw_cache_dir, "sipia");
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache SIPIA: {e}")))?;
 
-    let targets = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        resolve_target_municipalities(&conn, uf_filter)?
-    };
+    db.init_schema()?;
+    let targets = resolve_target_municipalities_db(db, uf_filter)?;
 
     let source_label = "MDHC — SIPIA / Cadastro Nacional de Conselhos Tutelares";
 
@@ -355,28 +362,27 @@ pub async fn sync_sipia_cts(
     }
 
     let now = utc_now_iso();
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
 
     let Some(ref data_path) = cached_file else {
-        let tx = conn.transaction()?;
-        for m in &targets.list {
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "sipia_conselhos_tutelares",
-                source_label,
-                "source_unavailable",
-                None,
-                0,
-                Some(SIPIA_PORTAL_URL),
-                None,
-                &unavail_reason,
-                &now,
-            )?;
-        }
-        tx.commit()?;
+        db.in_transaction(|tx| {
+            for m in &targets.list {
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "sipia_conselhos_tutelares",
+                    source_label,
+                    "source_unavailable",
+                    None,
+                    0,
+                    Some(SIPIA_PORTAL_URL),
+                    None,
+                    &unavail_reason,
+                    &now,
+                )?;
+            }
+            Ok(())
+        })?;
         return Ok(AxisBSyncReport {
             source_code: String::from("sipia_conselhos_tutelares"),
             source_label: String::from(source_label),
@@ -439,20 +445,27 @@ pub async fn sync_sipia_cts(
     };
 
     let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
-    let bairro_index = BairroIndex::load_for_municipalities(&conn, &mun_id_refs)?;
+    let bairro_index = BairroIndex::load_for_municipalities_db(db, &mun_id_refs)?;
     let mut cmdca_by_mun: HashMap<String, Option<String>> = HashMap::new();
     for m in &targets.list {
-        cmdca_by_mun.insert(m.id.clone(), find_cmdca_for_municipality(&conn, &m.id));
+        cmdca_by_mun.insert(m.id.clone(), find_cmdca_for_municipality_db(db, &m.id));
     }
 
-    let tx = conn.transaction()?;
-    let mut authorities_upserted = 0_usize;
-    let mut facilities_upserted = 0_usize;
-    let mut bairro_matches = 0_usize;
-    let mut count_by_mun: HashMap<String, usize> = HashMap::new();
+    let (
+        authorities_upserted,
+        facilities_upserted,
+        bairro_matches,
+        muns_ingested,
+        muns_measured_zero,
+    ) = db.in_transaction(|tx| {
+        let mut authorities_upserted = 0_usize;
+        let mut facilities_upserted = 0_usize;
+        let mut bairro_matches = 0_usize;
+        let mut count_by_mun: HashMap<String, usize> = HashMap::new();
 
-    {
-        let mut astmt = tx.prepare(
+        let channels_merge_sql =
+            merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
+        let auth_upsert_sql = format!(
             "INSERT INTO authority_units (
                 id, parent_unit_id, name, branch, unit_kind, scope_level,
                 can_receive_direct_dispatch, escalation_target_id, sla_days,
@@ -463,48 +476,9 @@ pub async fn sync_sipia_cts(
                 parent_unit_id = COALESCE(excluded.parent_unit_id, authority_units.parent_unit_id),
                 name = excluded.name,
                 policy_domain_code = 'infancia_juventude',
-                official_channels_json = json_patch(
-                    CASE
-                        WHEN json_valid(excluded.official_channels_json)
-                         AND json_type(excluded.official_channels_json) = 'object'
-                        THEN excluded.official_channels_json
-                        ELSE '{}'
-                    END,
-                    CASE
-                        WHEN json_valid(authority_units.official_channels_json)
-                         AND json_type(authority_units.official_channels_json) = 'object'
-                        THEN authority_units.official_channels_json
-                        ELSE '{}'
-                    END
-                ),
-                active = 1",
-        )?;
-
-        let mut atstmt = tx.prepare(
-            "INSERT OR IGNORE INTO authority_territories (
-                authority_unit_id, territory_id, coverage_role
-             ) VALUES (?1, ?2, ?3)",
-        )?;
-
-        let mut fstmt = tx.prepare(
-            "INSERT INTO public_facilities (
-                id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                managing_authority_id, name, address, lat, lon, source_name, external_id,
-                metadata_json, updated_at
-             ) VALUES (?1, ?2, 'ct_headquarters', 'sub_municipal', 'infancia_juventude',
-                       ?3, ?4, ?5, ?6, ?7, 'MDHC — SIPIA Conselhos Tutelares (Oficial)', ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                territory_id = excluded.territory_id,
-                managing_authority_id = excluded.managing_authority_id,
-                name = excluded.name,
-                address = COALESCE(excluded.address, public_facilities.address),
-                lat = COALESCE(excluded.lat, public_facilities.lat),
-                lon = COALESCE(excluded.lon, public_facilities.lon),
-                source_name = excluded.source_name,
-                external_id = excluded.external_id,
-                metadata_json = excluded.metadata_json,
-                updated_at = excluded.updated_at",
-        )?;
+                official_channels_json = {channels_merge_sql},
+                active = 1"
+        );
 
         for ct in &records {
             let mun = ct
@@ -542,14 +516,44 @@ pub async fn sync_sipia_cts(
             {
                 channels.insert("portal", json!(site));
             }
-            let channels_json = serde_json::to_string(&channels).unwrap_or_else(|_| String::from("{}"));
+            let channels_json =
+                serde_json::to_string(&channels).unwrap_or_else(|_| String::from("{}"));
 
-            astmt.execute(params![auth_id, cmdca_parent, ct.name, channels_json, now])?;
+            tx.execute(
+                &auth_upsert_sql,
+                &[
+                    SqlParam::from(&auth_id),
+                    SqlParam::from(cmdca_parent),
+                    SqlParam::from(&ct.name),
+                    SqlParam::from(&channels_json),
+                    SqlParam::from(&now),
+                ],
+            )?;
             authorities_upserted += 1;
 
-            atstmt.execute(params![auth_id, mun.id, "primary"])?;
+            tx.execute(
+                "INSERT INTO authority_territories (
+                    authority_unit_id, territory_id, coverage_role
+                 ) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(&auth_id),
+                    SqlParam::from(&mun.id),
+                    SqlParam::from("primary"),
+                ],
+            )?;
             if resolved_tid != mun.id {
-                atstmt.execute(params![auth_id, resolved_tid, "headquarters"])?;
+                tx.execute(
+                    "INSERT INTO authority_territories (
+                        authority_unit_id, territory_id, coverage_role
+                     ) VALUES (?1, ?2, ?3)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        SqlParam::from(&auth_id),
+                        SqlParam::from(&resolved_tid),
+                        SqlParam::from("headquarters"),
+                    ],
+                )?;
             }
 
             let addr = ct.address.clone().unwrap_or_else(|| {
@@ -568,66 +572,91 @@ pub async fn sync_sipia_cts(
             })
             .to_string();
 
-            fstmt.execute(params![
-                fac_id,
-                resolved_tid,
-                auth_id,
-                ct.name,
-                addr,
-                ct.lat,
-                ct.lon,
-                ct.external_id,
-                meta,
-                now
-            ])?;
+            tx.execute(
+                "INSERT INTO public_facilities (
+                    id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                    managing_authority_id, name, address, lat, lon, source_name, external_id,
+                    metadata_json, updated_at
+                 ) VALUES (?1, ?2, 'ct_headquarters', 'sub_municipal', 'infancia_juventude',
+                           ?3, ?4, ?5, ?6, ?7, 'MDHC — SIPIA Conselhos Tutelares (Oficial)', ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    territory_id = excluded.territory_id,
+                    managing_authority_id = excluded.managing_authority_id,
+                    name = excluded.name,
+                    address = COALESCE(excluded.address, public_facilities.address),
+                    lat = COALESCE(excluded.lat, public_facilities.lat),
+                    lon = COALESCE(excluded.lon, public_facilities.lon),
+                    source_name = excluded.source_name,
+                    external_id = excluded.external_id,
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(&fac_id),
+                    SqlParam::from(&resolved_tid),
+                    SqlParam::from(&auth_id),
+                    SqlParam::from(&ct.name),
+                    SqlParam::from(&addr),
+                    SqlParam::from(ct.lat),
+                    SqlParam::from(ct.lon),
+                    SqlParam::from(&ct.external_id),
+                    SqlParam::from(&meta),
+                    SqlParam::from(&now),
+                ],
+            )?;
             facilities_upserted += 1;
             *count_by_mun.entry(mun.id.clone()).or_insert(0) += 1;
         }
-    }
 
-    let mut muns_ingested = 0_usize;
-    let mut muns_measured_zero = 0_usize;
+        let mut muns_ingested = 0_usize;
+        let mut muns_measured_zero = 0_usize;
 
-    for m in &targets.list {
-        let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
-        if cnt > 0 {
-            muns_ingested += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "sipia_conselhos_tutelares",
-                source_label,
-                "ingested",
-                Some(2026),
-                cnt as i64,
-                Some(&used_url),
-                payload_hash.as_deref(),
-                &format!(
-                    "{cnt} Conselhos Tutelares reais (SIPIA/MDHC) sincronizados em authority_units e public_facilities."
-                ),
-                &now,
-            )?;
-        } else {
-            muns_measured_zero += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "sipia_conselhos_tutelares",
-                source_label,
-                "measured_zero",
-                Some(2026),
-                0,
-                Some(&used_url),
-                payload_hash.as_deref(),
-                "Base oficial SIPIA/MDHC processada com 0 registros de Conselho Tutelar para este município (zero medido).",
-                &now,
-            )?;
+        for m in &targets.list {
+            let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
+            if cnt > 0 {
+                muns_ingested += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "sipia_conselhos_tutelares",
+                    source_label,
+                    "ingested",
+                    Some(2026),
+                    cnt as i64,
+                    Some(&used_url),
+                    payload_hash.as_deref(),
+                    &format!(
+                        "{cnt} Conselhos Tutelares reais (SIPIA/MDHC) sincronizados em authority_units e public_facilities."
+                    ),
+                    &now,
+                )?;
+            } else {
+                muns_measured_zero += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "sipia_conselhos_tutelares",
+                    source_label,
+                    "measured_zero",
+                    Some(2026),
+                    0,
+                    Some(&used_url),
+                    payload_hash.as_deref(),
+                    "Base oficial SIPIA/MDHC processada com 0 registros de Conselho Tutelar para este município (zero medido).",
+                    &now,
+                )?;
+            }
         }
-    }
 
-    tx.commit()?;
+        Ok((
+            authorities_upserted,
+            facilities_upserted,
+            bairro_matches,
+            muns_ingested,
+            muns_measured_zero,
+        ))
+    })?;
 
     let status = if muns_ingested > 0 {
         "ingested"
@@ -665,6 +694,7 @@ pub async fn sync_sipia_cts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
     use crate::connectors::test_helpers::setup_axis_b_test_db;
 
     #[tokio::test]

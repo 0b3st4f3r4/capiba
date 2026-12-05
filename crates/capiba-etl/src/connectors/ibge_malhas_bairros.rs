@@ -11,11 +11,11 @@ use std::io::Write;
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::open_connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::{Connection, OpenFlags, params};
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -855,9 +855,20 @@ fn read_setores_from_uf_gpkg(
 
 /// Baixa (com cache em `data/raw/ibge/BR_bairros_CD2022.gpkg`) e gera os arquivos GeoJSON
 /// oficiais por município em `static_dir/municipalities/{mun_id}.geojson`, além de atualizar os
-/// centroides reais dos bairros no banco SQLite e a proveniência do Eixo E.
+/// centroides reais dos bairros no banco Capiba (`&CivicSqlDb`) e a proveniência do Eixo E.
 pub async fn sync_ibge_bairros_geojson(
     db_path: &Path,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    online: bool,
+) -> StoreResult<IbgeBairrosGeoJsonReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_ibge_bairros_geojson_db(&db, static_dir, raw_cache_dir, online).await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `sync_ibge_bairros_geojson`.
+pub async fn sync_ibge_bairros_geojson_db(
+    db: &CivicSqlDb,
     static_dir: &Path,
     raw_cache_dir: &Path,
     online: bool,
@@ -894,20 +905,15 @@ pub async fn sync_ibge_bairros_geojson(
     let gpkg = Connection::open_with_flags(&gpkg_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let meta = inspect_gpkg_schema(&gpkg, GpkgLayerKind::Bairros)?;
 
-    let mut conn = open_connection(db_path)?;
     let now = utc_now_iso();
 
     let mut mun_by_ibge: HashMap<String, String> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT ibge_code, id FROM territories
-             WHERE level = 'municipality' AND ibge_code IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for r in rows {
-            let (ibge, tid) = r?;
-            mun_by_ibge.insert(ibge, tid);
-        }
+    for r in db.query_rows(
+        "SELECT ibge_code, id FROM territories
+         WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+        &[],
+    )? {
+        mun_by_ibge.insert(r.get_string(0)?, r.get_string(1)?);
     }
 
     // Indexa bairros e distritos existentes para vincular parent_id correto e não perder FKs de equipamentos.
@@ -917,56 +923,43 @@ pub async fn sync_ibge_bairros_geojson(
     let mut sub_to_mun: HashMap<String, String> = HashMap::new();
     let mut district_by_mun_code: HashMap<(String, String), String> = HashMap::new();
     let mut district_by_mun_norm: HashMap<(String, String), String> = HashMap::new();
-    {
-        let mut s_sub = conn.prepare(
-            "SELECT id, parent_id, name, ibge_code FROM territories WHERE level = 'rpa_or_district' AND parent_id IS NOT NULL",
-        )?;
-        for (sid, pid, sname, scode) in s_sub
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?
-            .flatten()
-        {
-            sub_to_mun.insert(sid.clone(), pid.clone());
-            if let Some(code) = scode.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()) {
-                district_by_mun_code
-                    .entry((pid.clone(), code))
-                    .or_insert_with(|| sid.clone());
-            }
-            let dnorm = normalize_pt_ascii(&sname);
-            if !dnorm.is_empty() {
-                district_by_mun_norm.entry((pid, dnorm)).or_insert(sid);
-            }
+    for r in db.query_rows(
+        "SELECT id, parent_id, name, ibge_code FROM territories WHERE level = 'rpa_or_district' AND parent_id IS NOT NULL",
+        &[],
+    )? {
+        let sid = r.get_string(0)?;
+        let pid = r.get_string(1)?;
+        let sname = r.get_string(2)?;
+        let scode = r.get_opt_string(3)?;
+        sub_to_mun.insert(sid.clone(), pid.clone());
+        if let Some(code) = scode.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()) {
+            district_by_mun_code
+                .entry((pid.clone(), code))
+                .or_insert_with(|| sid.clone());
         }
+        let dnorm = normalize_pt_ascii(&sname);
+        if !dnorm.is_empty() {
+            district_by_mun_norm.entry((pid, dnorm)).or_insert(sid);
+        }
+    }
 
-        let mut stmt = conn.prepare(
-            "SELECT id, parent_id, name, ibge_code FROM territories WHERE level = 'neighborhood'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-        for r in rows {
-            let (id, parent_opt, name, code_opt) = r?;
-            if let Some(code) = code_opt {
-                existing_by_code.insert(code, id.clone());
-            }
-            if let Some(pid) = parent_opt {
-                existing_parent_by_nb_id.insert(id.clone(), pid.clone());
-                let mun_tid = sub_to_mun.get(&pid).cloned().unwrap_or(pid);
-                let norm = normalize_pt_ascii(&name);
-                if !norm.is_empty() {
-                    existing_by_mun_norm.entry((mun_tid, norm)).or_insert(id);
-                }
+    for r in db.query_rows(
+        "SELECT id, parent_id, name, ibge_code FROM territories WHERE level = 'neighborhood'",
+        &[],
+    )? {
+        let id = r.get_string(0)?;
+        let parent_opt = r.get_opt_string(1)?;
+        let name = r.get_string(2)?;
+        let code_opt = r.get_opt_string(3)?;
+        if let Some(code) = code_opt {
+            existing_by_code.insert(code, id.clone());
+        }
+        if let Some(pid) = parent_opt {
+            existing_parent_by_nb_id.insert(id.clone(), pid.clone());
+            let mun_tid = sub_to_mun.get(&pid).cloned().unwrap_or(pid);
+            let norm = normalize_pt_ascii(&name);
+            if !norm.is_empty() {
+                existing_by_mun_norm.entry((mun_tid, norm)).or_insert(id);
             }
         }
     }
@@ -1011,26 +1004,20 @@ pub async fn sync_ibge_bairros_geojson(
     let mut centroids_updated = 0usize;
     let mut covered_muns: HashSet<String> = HashSet::new();
 
-    let tx = conn.transaction()?;
-    {
-        let mut upsert_stmt = tx.prepare(
-            "INSERT INTO territories
-             (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
-             VALUES (?1, ?2, 'neighborhood', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               parent_id = excluded.parent_id,
-               name = excluded.name,
-               ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-               centroid_lat = excluded.centroid_lat,
-               centroid_lon = excluded.centroid_lon",
-        )?;
-        let mut upd_centroid_stmt = tx.prepare(
-            "UPDATE territories SET ibge_code = COALESCE(ibge_code, ?1), centroid_lat = ?2, centroid_lon = ?3 WHERE id = ?4",
-        )?;
-        let mut upd_parent_stmt = tx.prepare(
-            "UPDATE territories SET parent_id = ?1 WHERE id = ?2",
-        )?;
+    let upsert_bairro_sql = "INSERT INTO territories
+         (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
+         VALUES (?1, ?2, 'neighborhood', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_id = EXCLUDED.parent_id,
+           name = EXCLUDED.name,
+           ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+           centroid_lat = EXCLUDED.centroid_lat,
+           centroid_lon = EXCLUDED.centroid_lon";
+    let upd_centroid_sql =
+        "UPDATE territories SET ibge_code = COALESCE(ibge_code, ?1), centroid_lat = ?2, centroid_lon = ?3 WHERE id = ?4";
+    let upd_parent_sql = "UPDATE territories SET parent_id = ?1 WHERE id = ?2";
 
+    db.in_transaction(|tx| -> StoreResult<()> {
         let mut gstmt = gpkg.prepare(&sql)?;
         let mut grows = gstmt.query([])?;
         while let Some(row) = grows.next()? {
@@ -1076,7 +1063,15 @@ pub async fn sync_ibge_bairros_geojson(
                 existing_by_mun_norm.get(&(mun_tid.clone(), norm)).cloned()
             });
             let (tid, district_tid_opt) = if let Some(existing_id) = matched_id {
-                let changed = upd_centroid_stmt.execute(params![cd_bairro, lat, lon, existing_id])?;
+                let changed = tx.execute(
+                    upd_centroid_sql,
+                    &[
+                        SqlParam::from(cd_bairro),
+                        SqlParam::Float(lat),
+                        SqlParam::Float(lon),
+                        SqlParam::from(existing_id.as_str()),
+                    ],
+                )?;
                 if changed > 0 {
                     centroids_updated += 1;
                 }
@@ -1089,7 +1084,13 @@ pub async fn sync_ibge_bairros_geojson(
                     if let Some(ref dtid) = inferred_dist_tid
                         && existing_parent.as_deref() == Some(mun_tid.as_str())
                     {
-                        let _ = upd_parent_stmt.execute(params![dtid, existing_id]);
+                        let _ = tx.execute(
+                            upd_parent_sql,
+                            &[
+                                SqlParam::from(dtid.as_str()),
+                                SqlParam::from(existing_id.as_str()),
+                            ],
+                        );
                     }
                     inferred_dist_tid.clone()
                 };
@@ -1108,17 +1109,21 @@ pub async fn sync_ibge_bairros_geojson(
                     "source": "IBGE Censo 2022 — Malha Oficial de Bairros (GPKG)"
                 })
                 .to_string();
-                upsert_stmt.execute(params![
-                    new_id,
-                    resolved_parent,
-                    nm_bairro,
-                    cd_bairro,
-                    format!("ibge:censo2022:malha_bairro:{cd_bairro}"),
-                    lat,
-                    lon,
-                    meta_json,
-                    now
-                ])?;
+                let geom_ref = format!("ibge:censo2022:malha_bairro:{cd_bairro}");
+                tx.execute(
+                    upsert_bairro_sql,
+                    &[
+                        SqlParam::from(new_id.as_str()),
+                        SqlParam::from(resolved_parent),
+                        SqlParam::from(nm_bairro),
+                        SqlParam::from(cd_bairro),
+                        SqlParam::from(geom_ref.as_str()),
+                        SqlParam::Float(lat),
+                        SqlParam::Float(lon),
+                        SqlParam::from(meta_json.as_str()),
+                        SqlParam::from(now.as_str()),
+                    ],
+                )?;
                 upserted_count += 1;
                 existing_by_code.insert(cd_bairro.to_owned(), new_id.clone());
                 (new_id, inferred_dist_tid)
@@ -1152,40 +1157,43 @@ pub async fn sync_ibge_bairros_geojson(
                     "geometry": geometry_json,
                 }));
         }
-    }
 
-    // Só considera o município coberto por bairros quando existem >= 2 polígonos de bairros;
-    // municípios com apenas 1 registro (ex.: Passo Fundo/RS) seguem para subdistritos/distritos/setores.
-    for (mun_tid, feats) in &features_by_mun {
-        if feats.len() >= 2 {
-            covered_muns.insert(mun_tid.clone());
+        // Só considera o município coberto por bairros quando existem >= 2 polígonos de bairros;
+        // municípios com apenas 1 registro (ex.: Passo Fundo/RS) seguem para subdistritos/distritos/setores.
+        for (mun_tid, feats) in &features_by_mun {
+            if feats.len() >= 2 {
+                covered_muns.insert(mun_tid.clone());
+            }
         }
-    }
 
-    for mun_tid in &covered_muns {
-        let nb_cnt: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM territories
-             WHERE (parent_id = ?1 OR parent_id IN (SELECT id FROM territories WHERE parent_id = ?1))
-               AND level = 'neighborhood'",
-            [mun_tid],
-            |r| r.get(0),
-        )?;
-        upsert_data_provenance(
-            &tx,
-            mun_tid,
-            "E",
-            "ibge_malhas_bairros_setores",
-            "IBGE Censo 2022 — Malha Vetorial Oficial de Bairros (GPKG + Censo)",
-            "ingested",
-            Some(2022),
-            nb_cnt,
-            Some(IBGE_BAIRROS_GPKG_URL),
-            Some(&payload_sha256),
-            &format!("{nb_cnt} bairros oficiais com polígonos vetoriais e centroides IBGE Censo 2022."),
-            &now,
-        )?;
-    }
-    tx.commit()?;
+        for mun_tid in &covered_muns {
+            let nb_cnt: i64 = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM territories
+                     WHERE (parent_id = ?1 OR parent_id IN (SELECT id FROM territories WHERE parent_id = ?1))
+                       AND level = 'neighborhood'",
+                    &[SqlParam::from(mun_tid.as_str())],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            upsert_data_provenance_db(
+                tx,
+                mun_tid,
+                "E",
+                "ibge_malhas_bairros_setores",
+                "IBGE Censo 2022 — Malha Vetorial Oficial de Bairros (GPKG + Censo)",
+                "ingested",
+                Some(2022),
+                nb_cnt,
+                Some(IBGE_BAIRROS_GPKG_URL),
+                Some(&payload_sha256),
+                &format!("{nb_cnt} bairros oficiais com polígonos vetoriais e centroides IBGE Censo 2022."),
+                &now,
+            )?;
+        }
+        Ok(())
+    })?;
 
     let mun_geo_dir = static_dir.join("municipalities");
     std::fs::create_dir_all(&mun_geo_dir)
@@ -1216,23 +1224,17 @@ pub async fn sync_ibge_bairros_geojson(
     // + registro de distritos e setores rurais para cidades interioranas cobertas apenas na sede urbana
     let mut missing_by_uf: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
     let mut covered_rural_by_uf: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT m.id, m.ibge_code, m.parent_id
-             FROM territories m
-             WHERE m.level = 'municipality'
-               AND m.ibge_code IS NOT NULL
-               AND m.id IN (SELECT DISTINCT territory_id FROM authority_territories)",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for r in rows {
-            let (mun_id, ibge, parent_id) = r?;
+    for r in db.query_rows(
+        "SELECT DISTINCT m.id, m.ibge_code, m.parent_id
+         FROM territories m
+         WHERE m.level = 'municipality'
+           AND m.ibge_code IS NOT NULL
+           AND m.id IN (SELECT DISTINCT territory_id FROM authority_territories)",
+        &[],
+    )? {
+        let mun_id = r.get_string(0)?;
+        let ibge = r.get_string(1)?;
+        let parent_id = r.get_opt_string(2)?;
             let Some(uf) = parent_id
                 .as_deref()
                 .and_then(|p| p.strip_prefix("br-"))
@@ -1246,7 +1248,6 @@ pub async fn sync_ibge_bairros_geojson(
             } else {
                 missing_by_uf.entry(uf).or_default().insert(ibge, mun_id);
             }
-        }
     }
 
     let mut all_ufs: BTreeSet<String> = missing_by_uf.keys().cloned().collect();
@@ -1320,49 +1321,45 @@ pub async fn sync_ibge_bairros_geojson(
 
             if !best_for_mun.is_empty() {
                 let mut existing_children: HashMap<String, HashMap<String, String>> = HashMap::new();
-                {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, parent_id, ibge_code FROM territories
-                         WHERE parent_id IN (SELECT id FROM territories WHERE parent_id = ?1)
-                           AND ibge_code IS NOT NULL",
-                    )?;
-                    let uf_parent = format!("br-{}", uf.to_ascii_lowercase());
-                    let rows = stmt.query_map([&uf_parent], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })?;
-                    for r in rows {
-                        let (cid, pid, code) = r?;
-                        existing_children.entry(pid).or_default().insert(code, cid);
-                    }
+                let uf_parent = format!("br-{}", uf.to_ascii_lowercase());
+                for r in db.query_rows(
+                    "SELECT id, parent_id, ibge_code FROM territories
+                     WHERE parent_id IN (SELECT id FROM territories WHERE parent_id = ?1)
+                       AND ibge_code IS NOT NULL",
+                    &[SqlParam::from(uf_parent.as_str())],
+                )? {
+                    let cid = r.get_string(0)?;
+                    let pid = r.get_string(1)?;
+                    let code = r.get_string(2)?;
+                    existing_children.entry(pid).or_default().insert(code, cid);
                 }
 
-                let tx2 = conn.transaction()?;
-                {
-                    let mut upsert_div = tx2.prepare(
-                        "INSERT INTO territories
-                         (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
-                         VALUES (?1, ?2, 'rpa_or_district', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                         ON CONFLICT(id) DO UPDATE SET
-                           name = excluded.name,
-                           ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-                           centroid_lat = excluded.centroid_lat,
-                           centroid_lon = excluded.centroid_lon",
-                    )?;
-                    let mut upd_div_centroid = tx2.prepare(
-                        "UPDATE territories SET centroid_lat = ?1, centroid_lon = ?2 WHERE id = ?3",
-                    )?;
+                let upsert_div_sql = "INSERT INTO territories
+                     (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
+                     VALUES (?1, ?2, 'rpa_or_district', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                       name = EXCLUDED.name,
+                       ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+                       centroid_lat = EXCLUDED.centroid_lat,
+                       centroid_lon = EXCLUDED.centroid_lon";
+                let upd_div_centroid_sql =
+                    "UPDATE territories SET centroid_lat = ?1, centroid_lon = ?2 WHERE id = ?3";
 
+                db.in_transaction(|tx2| -> StoreResult<()> {
                     for (mun_tid, (kind, src_url, uf_sha, rows)) in &best_for_mun {
                         let code_map = existing_children.get(mun_tid);
                         let mut mun_features = Vec::with_capacity(rows.len());
                         for r in rows {
                             parsed_count += 1;
                             let tid = if let Some(eid) = code_map.and_then(|m| m.get(&r.div_code)) {
-                                let chg = upd_div_centroid.execute(params![r.lat, r.lon, eid])?;
+                                let chg = tx2.execute(
+                                    upd_div_centroid_sql,
+                                    &[
+                                        SqlParam::Float(r.lat),
+                                        SqlParam::Float(r.lon),
+                                        SqlParam::from(eid.as_str()),
+                                    ],
+                                )?;
                                 if chg > 0 {
                                     centroids_updated += 1;
                                 }
@@ -1376,17 +1373,22 @@ pub async fn sync_ibge_bairros_geojson(
                                     "source": "IBGE Censo 2022 — Malha Oficial Intramunicipal (GPKG)"
                                 })
                                 .to_string();
-                                upsert_div.execute(params![
-                                    new_id,
-                                    r.mun_tid,
-                                    r.div_name,
-                                    r.div_code,
-                                    format!("ibge:censo2022:{}:{}", kind.folder(), r.div_code),
-                                    r.lat,
-                                    r.lon,
-                                    meta_json,
-                                    now
-                                ])?;
+                                let geom_ref =
+                                    format!("ibge:censo2022:{}:{}", kind.folder(), r.div_code);
+                                tx2.execute(
+                                    upsert_div_sql,
+                                    &[
+                                        SqlParam::from(new_id.as_str()),
+                                        SqlParam::from(r.mun_tid.as_str()),
+                                        SqlParam::from(r.div_name.as_str()),
+                                        SqlParam::from(r.div_code.as_str()),
+                                        SqlParam::from(geom_ref.as_str()),
+                                        SqlParam::Float(r.lat),
+                                        SqlParam::Float(r.lon),
+                                        SqlParam::from(meta_json.as_str()),
+                                        SqlParam::from(now.as_str()),
+                                    ],
+                                )?;
                                 upserted_count += 1;
                                 new_id
                             };
@@ -1431,8 +1433,8 @@ pub async fn sync_ibge_bairros_geojson(
                         files_written += 1;
 
                         let div_cnt = rows.len() as i64;
-                        upsert_data_provenance(
-                            &tx2,
+                        upsert_data_provenance_db(
+                            tx2,
                             mun_tid,
                             "E",
                             "ibge_malhas_bairros_setores",
@@ -1449,8 +1451,8 @@ pub async fn sync_ibge_bairros_geojson(
                             &now,
                         )?;
                     }
-                }
-                tx2.commit()?;
+                    Ok(())
+                })?;
             }
 
             // 3º nível oficial IBGE Censo 2022:
@@ -1481,21 +1483,18 @@ pub async fn sync_ibge_bairros_geojson(
                 && let Ok(by_mun_setores) = read_setores_from_uf_gpkg(&set_gpkg, &setores_targets)
                 && !by_mun_setores.is_empty()
             {
-                let tx3 = conn.transaction()?;
-                {
-                    let mut upsert_setor = tx3.prepare(
-                        "INSERT INTO territories
-                         (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
-                         VALUES (?1, ?2, 'census_tract', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                         ON CONFLICT(id) DO UPDATE SET
-                           parent_id = excluded.parent_id,
-                           name = excluded.name,
-                           ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-                           centroid_lat = excluded.centroid_lat,
-                           centroid_lon = excluded.centroid_lon,
-                           metadata_json = excluded.metadata_json",
-                    )?;
+                let upsert_setor_sql = "INSERT INTO territories
+                     (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
+                     VALUES (?1, ?2, 'census_tract', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                       parent_id = EXCLUDED.parent_id,
+                       name = EXCLUDED.name,
+                       ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+                       centroid_lat = EXCLUDED.centroid_lat,
+                       centroid_lon = EXCLUDED.centroid_lon,
+                       metadata_json = EXCLUDED.metadata_json";
 
+                db.in_transaction(|tx3| -> StoreResult<()> {
                     for (mun_tid, rows) in &by_mun_setores {
                         let is_covered_city = covered_muns.contains(mun_tid.as_str());
                         if !is_covered_city && rows.len() < 2 {
@@ -1530,17 +1529,21 @@ pub async fn sync_ibge_bairros_geojson(
                                 "source": "IBGE Censo 2022 — Malha de Setores Censitários (GPKG)"
                             })
                             .to_string();
-                            upsert_setor.execute(params![
-                                tid,
-                                parent_tid,
-                                r.div_name,
-                                r.div_code,
-                                format!("ibge:censo2022:setores:{}", r.div_code),
-                                r.lat,
-                                r.lon,
-                                meta_json,
-                                now
-                            ])?;
+                            let geom_ref = format!("ibge:censo2022:setores:{}", r.div_code);
+                            tx3.execute(
+                                upsert_setor_sql,
+                                &[
+                                    SqlParam::from(tid.as_str()),
+                                    SqlParam::from(parent_tid.as_str()),
+                                    SqlParam::from(r.div_name.as_str()),
+                                    SqlParam::from(r.div_code.as_str()),
+                                    SqlParam::from(geom_ref.as_str()),
+                                    SqlParam::Float(r.lat),
+                                    SqlParam::Float(r.lon),
+                                    SqlParam::from(meta_json.as_str()),
+                                    SqlParam::from(now.as_str()),
+                                ],
+                            )?;
                             upserted_count += 1;
                             if r.is_rural {
                                 rural_cnt += 1;
@@ -1602,8 +1605,8 @@ pub async fn sync_ibge_bairros_geojson(
                         files_written += 1;
 
                         let setor_cnt = rows.len() as i64;
-                        upsert_data_provenance(
-                            &tx3,
+                        upsert_data_provenance_db(
+                            tx3,
                             mun_tid,
                             "E",
                             "ibge_malhas_bairros_setores",
@@ -1619,8 +1622,8 @@ pub async fn sync_ibge_bairros_geojson(
                             &now,
                         )?;
                     }
-                }
-                tx3.commit()?;
+                    Ok(())
+                })?;
             }
 
             // Consolida GeoJSON multi-camada (Distritos + Bairros Urbanos + Setores Rurais) para cidades cobertas
@@ -1629,124 +1632,130 @@ pub async fn sync_ibge_bairros_geojson(
             covered_to_rewrite.extend(rural_features_by_covered_mun.keys().cloned());
 
             if !covered_to_rewrite.is_empty() {
-                let tx4 = conn.transaction()?;
-                let mut upd_dist_centroid = tx4.prepare(
-                    "UPDATE territories SET centroid_lat = ?1, centroid_lon = ?2 WHERE id = ?3",
-                )?;
+                let upd_dist_centroid_sql =
+                    "UPDATE territories SET centroid_lat = ?1, centroid_lon = ?2 WHERE id = ?3";
 
-                for mun_tid in covered_to_rewrite {
-                    let bairro_feats = features_by_mun.get(&mun_tid).cloned().unwrap_or_default();
-                    let rural_feats = rural_features_by_covered_mun
-                        .remove(&mun_tid)
-                        .unwrap_or_default();
-                    let dist_rows = district_polys_covered.remove(&mun_tid).unwrap_or_default();
+                db.in_transaction(|tx4| -> StoreResult<()> {
+                    for mun_tid in covered_to_rewrite {
+                        let bairro_feats = features_by_mun.get(&mun_tid).cloned().unwrap_or_default();
+                        let rural_feats = rural_features_by_covered_mun
+                            .remove(&mun_tid)
+                            .unwrap_or_default();
+                        let dist_rows = district_polys_covered.remove(&mun_tid).unwrap_or_default();
 
-                    let mut district_feats = Vec::with_capacity(dist_rows.len());
-                    for dr in dist_rows {
-                        parsed_count += 1;
-                        let did = resolve_district_tid(
-                            &mun_tid,
-                            Some(dr.div_code.as_str()),
-                            Some(dr.div_name.as_str()),
-                        )
-                        .unwrap_or_else(|| format!("{}-dist-{}", mun_tid, dr.div_code));
-                        let changed = upd_dist_centroid.execute(params![dr.lat, dr.lon, did])?;
-                        if changed > 0 {
-                            centroids_updated += 1;
-                        }
-                        district_feats.push(json!({
-                            "type": "Feature",
-                            "id": did,
-                            "properties": {
+                        let mut district_feats = Vec::with_capacity(dist_rows.len());
+                        for dr in dist_rows {
+                            parsed_count += 1;
+                            let did = resolve_district_tid(
+                                &mun_tid,
+                                Some(dr.div_code.as_str()),
+                                Some(dr.div_name.as_str()),
+                            )
+                            .unwrap_or_else(|| format!("{}-dist-{}", mun_tid, dr.div_code));
+                            let changed = tx4.execute(
+                                upd_dist_centroid_sql,
+                                &[
+                                    SqlParam::Float(dr.lat),
+                                    SqlParam::Float(dr.lon),
+                                    SqlParam::from(did.as_str()),
+                                ],
+                            )?;
+                            if changed > 0 {
+                                centroids_updated += 1;
+                            }
+                            district_feats.push(json!({
+                                "type": "Feature",
                                 "id": did,
-                                "territory_id": did,
-                                "parent_id": mun_tid,
-                                "name": dr.div_name,
-                                "short_name": dr.div_name,
-                                "ibge_code": dr.div_code,
-                                "level": "rpa_or_district",
-                                "layer_kind": "district",
-                                "centroid_lat": dr.lat,
-                                "centroid_lon": dr.lon,
+                                "properties": {
+                                    "id": did,
+                                    "territory_id": did,
+                                    "parent_id": mun_tid,
+                                    "name": dr.div_name,
+                                    "short_name": dr.div_name,
+                                    "ibge_code": dr.div_code,
+                                    "level": "rpa_or_district",
+                                    "layer_kind": "district",
+                                    "centroid_lat": dr.lat,
+                                    "centroid_lon": dr.lon,
+                                },
+                                "geometry": dr.geometry_json,
+                            }));
+                        }
+
+                        let mut covered_district_ids: HashSet<String> = HashSet::new();
+                        for f in bairro_feats.iter().chain(rural_feats.iter()) {
+                            if let Some(did) = f
+                                .pointer("/properties/district_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                covered_district_ids.insert(did.to_owned());
+                            }
+                        }
+
+                        let mut combined_features = Vec::new();
+                        combined_features.extend(bairro_feats.iter().cloned());
+                        combined_features.extend(rural_feats.iter().cloned());
+                        for df in &district_feats {
+                            let did = df
+                                .pointer("/properties/territory_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !did.is_empty() && !covered_district_ids.contains(did) {
+                                combined_features.push(df.clone());
+                            }
+                        }
+
+                        let out_path = mun_geo_dir.join(format!("{mun_tid}.geojson"));
+                        let fc = json!({
+                            "type": "FeatureCollection",
+                            "name": mun_tid,
+                            "source": format!("IBGE Censo 2022 — Bairros, Distritos e Zona Rural ({uf})"),
+                            "layers": {
+                                "districts": district_feats,
+                                "neighborhoods": bairro_feats,
+                                "rural": rural_feats,
                             },
-                            "geometry": dr.geometry_json,
-                        }));
-                    }
+                            "features": combined_features,
+                        });
+                        let mut f = File::create(&out_path).map_err(|e| {
+                            StoreError::BadRequest(format!("Erro ao criar {}: {e}", out_path.display()))
+                        })?;
+                        serde_json::to_writer(&mut f, &fc).map_err(|e| {
+                            StoreError::BadRequest(format!("Erro ao gravar {}: {e}", out_path.display()))
+                        })?;
+                        f.write_all(b"\n").map_err(|e| {
+                            StoreError::BadRequest(format!(
+                                "Erro ao escrever {}: {e}",
+                                out_path.display()
+                            ))
+                        })?;
 
-                    let mut covered_district_ids: HashSet<String> = HashSet::new();
-                    for f in bairro_feats.iter().chain(rural_feats.iter()) {
-                        if let Some(did) = f
-                            .pointer("/properties/district_id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
+                        if let Some(&rcnt) = rural_setores_count_by_mun.get(&mun_tid)
+                            && rcnt > 0
                         {
-                            covered_district_ids.insert(did.to_owned());
+                            let nb_total = bairro_feats.len() as i64 + rcnt;
+                            upsert_data_provenance_db(
+                                tx4,
+                                &mun_tid,
+                                "E",
+                                "ibge_malhas_bairros_setores",
+                                "IBGE Censo 2022 — Bairros Urbanos + Setores Rurais + Distritos",
+                                "ingested",
+                                Some(2022),
+                                nb_total,
+                                Some(IBGE_BAIRROS_GPKG_URL),
+                                Some(&payload_sha256),
+                                &format!(
+                                    "{} bairros urbanos + {rcnt} setores rurais oficiais com polígonos IBGE Censo 2022.",
+                                    bairro_feats.len()
+                                ),
+                                &now,
+                            )?;
                         }
                     }
-
-                    let mut combined_features = Vec::new();
-                    combined_features.extend(bairro_feats.iter().cloned());
-                    combined_features.extend(rural_feats.iter().cloned());
-                    for df in &district_feats {
-                        let did = df
-                            .pointer("/properties/territory_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if !did.is_empty() && !covered_district_ids.contains(did) {
-                            combined_features.push(df.clone());
-                        }
-                    }
-
-                    let out_path = mun_geo_dir.join(format!("{mun_tid}.geojson"));
-                    let fc = json!({
-                        "type": "FeatureCollection",
-                        "name": mun_tid,
-                        "source": format!("IBGE Censo 2022 — Bairros, Distritos e Zona Rural ({uf})"),
-                        "layers": {
-                            "districts": district_feats,
-                            "neighborhoods": bairro_feats,
-                            "rural": rural_feats,
-                        },
-                        "features": combined_features,
-                    });
-                    let mut f = File::create(&out_path).map_err(|e| {
-                        StoreError::BadRequest(format!("Erro ao criar {}: {e}", out_path.display()))
-                    })?;
-                    serde_json::to_writer(&mut f, &fc).map_err(|e| {
-                        StoreError::BadRequest(format!("Erro ao gravar {}: {e}", out_path.display()))
-                    })?;
-                    f.write_all(b"\n").map_err(|e| {
-                        StoreError::BadRequest(format!(
-                            "Erro ao escrever {}: {e}",
-                            out_path.display()
-                        ))
-                    })?;
-
-                    if let Some(&rcnt) = rural_setores_count_by_mun.get(&mun_tid)
-                        && rcnt > 0
-                    {
-                        let nb_total = bairro_feats.len() as i64 + rcnt;
-                        upsert_data_provenance(
-                            &tx4,
-                            &mun_tid,
-                            "E",
-                            "ibge_malhas_bairros_setores",
-                            "IBGE Censo 2022 — Bairros Urbanos + Setores Rurais + Distritos",
-                            "ingested",
-                            Some(2022),
-                            nb_total,
-                            Some(IBGE_BAIRROS_GPKG_URL),
-                            Some(&payload_sha256),
-                            &format!(
-                                "{} bairros urbanos + {rcnt} setores rurais oficiais com polígonos IBGE Censo 2022.",
-                                bairro_feats.len()
-                            ),
-                            &now,
-                        )?;
-                    }
-                }
-                drop(upd_dist_centroid);
-                tx4.commit()?;
+                    Ok(())
+                })?;
             }
         }
     }
@@ -1795,16 +1804,61 @@ pub async fn ensure_municipality_multilayer_geojson(
     mun_tid: &str,
     online: bool,
 ) -> StoreResult<Option<Value>> {
+    let db_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"));
+    let geojson_cache_dir = db_dir.join("geojson-cache");
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    ensure_municipality_multilayer_geojson_in(
+        &db,
+        &geojson_cache_dir,
+        static_dir,
+        raw_cache_dir,
+        mun_tid,
+        online,
+    )
+    .await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `ensure_municipality_multilayer_geojson`.
+pub async fn ensure_municipality_multilayer_geojson_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    mun_tid: &str,
+    online: bool,
+) -> StoreResult<Option<Value>> {
+    let geojson_cache_dir = raw_cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(raw_cache_dir)
+        .join("geojson-cache");
+    ensure_municipality_multilayer_geojson_in(
+        db,
+        &geojson_cache_dir,
+        static_dir,
+        raw_cache_dir,
+        mun_tid,
+        online,
+    )
+    .await
+}
+
+async fn ensure_municipality_multilayer_geojson_in(
+    db: &CivicSqlDb,
+    geojson_cache_dir: &Path,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    mun_tid: &str,
+    online: bool,
+) -> StoreResult<Option<Value>> {
     let safe_id = mun_tid.replace(['/', '\\', '.'], "");
     if safe_id.is_empty() {
         return Ok(None);
     }
 
-    let db_dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("data"));
-    let cache_geo_path = db_dir.join("geojson-cache").join(format!("{safe_id}.geojson"));
+    let cache_geo_path = geojson_cache_dir.join(format!("{safe_id}.geojson"));
     let static_geo_path = static_dir
         .join("municipalities")
         .join(format!("{safe_id}.geojson"));
@@ -1823,7 +1877,6 @@ pub async fn ensure_municipality_multilayer_geojson(
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
-    let conn = open_connection(db_path)?;
     struct MunRow {
         level: String,
         name: String,
@@ -1831,21 +1884,21 @@ pub async fn ensure_municipality_multilayer_geojson(
         parent_id: Option<String>,
         meta_json: String,
     }
-    let mun_row: Option<MunRow> = conn
-        .query_row(
+    let mun_row: Option<MunRow> = db
+        .query_opt(
             "SELECT level, name, ibge_code, parent_id, metadata_json FROM territories WHERE id = ?1",
-            [mun_tid],
-            |r| {
-                Ok(MunRow {
-                    level: r.get(0)?,
-                    name: r.get(1)?,
-                    ibge_code: r.get(2)?,
-                    parent_id: r.get(3)?,
-                    meta_json: r.get(4)?,
-                })
-            },
-        )
-        .ok();
+            &[SqlParam::from(mun_tid)],
+        )?
+        .map(|r| -> StoreResult<MunRow> {
+            Ok(MunRow {
+                level: r.get_string(0)?,
+                name: r.get_string(1)?,
+                ibge_code: r.get_opt_string(2)?,
+                parent_id: r.get_opt_string(3)?,
+                meta_json: r.get_string(4)?,
+            })
+        })
+        .transpose()?;
     let Some(mrow) = mun_row else {
         return Ok(None);
     };
@@ -1881,22 +1934,15 @@ pub async fn ensure_municipality_multilayer_geojson(
         ibge_code: Option<String>,
     }
     let mut rpas: Vec<RpaRow> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, ibge_code FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
-        )?;
-        for r in stmt
-            .query_map([mun_tid], |r| {
-                Ok(RpaRow {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    ibge_code: r.get(2)?,
-                })
-            })?
-            .flatten()
-        {
-            rpas.push(r);
-        }
+    for r in db.query_rows(
+        "SELECT id, name, ibge_code FROM territories WHERE parent_id = ?1 AND level = 'rpa_or_district'",
+        &[SqlParam::from(mun_tid)],
+    )? {
+        rpas.push(RpaRow {
+            id: r.get_string(0)?,
+            name: r.get_string(1)?,
+            ibge_code: r.get_opt_string(2)?,
+        });
     }
 
     let existing_features: Vec<Value> = existing_fc
@@ -1999,23 +2045,29 @@ pub async fn ensure_municipality_multilayer_geojson(
     let mut district_feats: Vec<Value> = Vec::new();
     let mut rural_feats: Vec<Value> = Vec::new();
 
-    let mut conn = conn;
-    let tx = conn.transaction()?;
-    {
-        let mut upsert_dist = tx.prepare(
-            "INSERT INTO territories
-             (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
-             VALUES (?1, ?2, 'rpa_or_district', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-               centroid_lat = excluded.centroid_lat,
-               centroid_lon = excluded.centroid_lon",
-        )?;
-        let mut upd_dist_centroid = tx.prepare(
-            "UPDATE territories SET ibge_code = COALESCE(ibge_code, ?1), centroid_lat = ?2, centroid_lon = ?3 WHERE id = ?4",
-        )?;
+    let upsert_dist_sql = "INSERT INTO territories
+         (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
+         VALUES (?1, ?2, 'rpa_or_district', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           name = EXCLUDED.name,
+           ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+           centroid_lat = EXCLUDED.centroid_lat,
+           centroid_lon = EXCLUDED.centroid_lon";
+    let upd_dist_centroid_sql =
+        "UPDATE territories SET ibge_code = COALESCE(ibge_code, ?1), centroid_lat = ?2, centroid_lon = ?3 WHERE id = ?4";
+    let upd_nb_parent_sql = "UPDATE territories SET parent_id = ?1 WHERE id = ?2";
+    let upsert_setor_sql = "INSERT INTO territories
+         (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
+         VALUES (?1, ?2, 'census_tract', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_id = EXCLUDED.parent_id,
+           name = EXCLUDED.name,
+           ibge_code = COALESCE(territories.ibge_code, EXCLUDED.ibge_code),
+           centroid_lat = EXCLUDED.centroid_lat,
+           centroid_lon = EXCLUDED.centroid_lon,
+           metadata_json = EXCLUDED.metadata_json";
 
+    db.in_transaction(|tx| -> StoreResult<()> {
         if district_rows.len() >= 2 {
             for dr in &district_rows {
                 let dnorm = normalize_pt_ascii(&dr.div_name);
@@ -2025,12 +2077,15 @@ pub async fn ensure_municipality_multilayer_geojson(
                     .get(&dr.div_code)
                     .or_else(|| district_by_norm.get(&dnorm))
                 {
-                    let _ = upd_dist_centroid.execute(params![
-                        dr.div_code,
-                        dr.lat,
-                        dr.lon,
-                        existing_id
-                    ])?;
+                    let _ = tx.execute(
+                        upd_dist_centroid_sql,
+                        &[
+                            SqlParam::from(dr.div_code.as_str()),
+                            SqlParam::Float(dr.lat),
+                            SqlParam::Float(dr.lon),
+                            SqlParam::from(existing_id.as_str()),
+                        ],
+                    )?;
                     existing_id.clone()
                 } else {
                     let new_id = format!("{}-dist-{}", mun_tid, crate::common::bairro_match::slugify(&dr.div_name));
@@ -2043,17 +2098,21 @@ pub async fn ensure_municipality_multilayer_geojson(
                         "source": "IBGE Censo 2022 — Malha Oficial de Distritos (GPKG)"
                     })
                     .to_string();
-                    upsert_dist.execute(params![
-                        new_id,
-                        mun_tid,
-                        dr.div_name,
-                        dr.div_code,
-                        format!("ibge:censo2022:distritos:{}", dr.div_code),
-                        dr.lat,
-                        dr.lon,
-                        meta_json,
-                        now
-                    ])?;
+                    let geom_ref = format!("ibge:censo2022:distritos:{}", dr.div_code);
+                    tx.execute(
+                        upsert_dist_sql,
+                        &[
+                            SqlParam::from(new_id.as_str()),
+                            SqlParam::from(mun_tid),
+                            SqlParam::from(dr.div_name.as_str()),
+                            SqlParam::from(dr.div_code.as_str()),
+                            SqlParam::from(geom_ref.as_str()),
+                            SqlParam::Float(dr.lat),
+                            SqlParam::Float(dr.lon),
+                            SqlParam::from(meta_json.as_str()),
+                            SqlParam::from(now.as_str()),
+                        ],
+                    )?;
                     territories_updated = true;
                     new_id
                 };
@@ -2085,27 +2144,14 @@ pub async fn ensure_municipality_multilayer_geojson(
 
         // Atualiza parent_id dos bairros urbanos existentes para o distrito correspondente (quando aplicável)
         let mut nb_meta_rows: Vec<(String, String, String)> = Vec::new();
-        {
-            let mut nstmt = tx.prepare(
-                "SELECT id, parent_id, metadata_json FROM territories
-                 WHERE parent_id = ?1 AND level = 'neighborhood'",
-            )?;
-            for r in nstmt
-                .query_map([mun_tid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .flatten()
-            {
-                nb_meta_rows.push(r);
-            }
+        for r in tx.query_rows(
+            "SELECT id, parent_id, metadata_json FROM territories
+             WHERE parent_id = ?1 AND level = 'neighborhood'",
+            &[SqlParam::from(mun_tid)],
+        )? {
+            nb_meta_rows.push((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?));
         }
         let mut nb_parent_map: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-        let mut upd_nb_parent =
-            tx.prepare("UPDATE territories SET parent_id = ?1 WHERE id = ?2")?;
         for (nid, _cur_parent, meta_raw) in nb_meta_rows {
             let mv = serde_json::from_str::<Value>(&meta_raw).ok();
             let dname = mv
@@ -2130,7 +2176,10 @@ pub async fn ensure_municipality_multilayer_geojson(
                 })
                 .cloned();
             if let Some(ref did) = resolved {
-                let _ = upd_nb_parent.execute(params![did, nid])?;
+                let _ = tx.execute(
+                    upd_nb_parent_sql,
+                    &[SqlParam::from(did.as_str()), SqlParam::from(nid.as_str())],
+                )?;
                 territories_updated = true;
             }
             nb_parent_map.insert(nid, (resolved, dname));
@@ -2138,19 +2187,6 @@ pub async fn ensure_municipality_multilayer_geojson(
 
         // Setores rurais (quando já há bairros urbanos) ou setores completos
         let has_urban_bairros = existing_feat_count >= 2;
-        let mut upsert_setor = tx.prepare(
-            "INSERT INTO territories
-             (id, parent_id, level, name, ibge_code, geometry_ref, centroid_lat, centroid_lon, metadata_json, created_at)
-             VALUES (?1, ?2, 'census_tract', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               parent_id = excluded.parent_id,
-               name = excluded.name,
-               ibge_code = COALESCE(territories.ibge_code, excluded.ibge_code),
-               centroid_lat = excluded.centroid_lat,
-               centroid_lon = excluded.centroid_lon,
-               metadata_json = excluded.metadata_json",
-        )?;
-
         for r in &setor_rows {
             if has_urban_bairros && !r.is_rural {
                 continue;
@@ -2183,17 +2219,21 @@ pub async fn ensure_municipality_multilayer_geojson(
                 "source": "IBGE Censo 2022 — Malha de Setores Censitários (GPKG)"
             })
             .to_string();
-            upsert_setor.execute(params![
-                tid,
-                parent_tid,
-                r.div_name,
-                r.div_code,
-                format!("ibge:censo2022:setores:{}", r.div_code),
-                r.lat,
-                r.lon,
-                meta_json,
-                now
-            ])?;
+            let geom_ref = format!("ibge:censo2022:setores:{}", r.div_code);
+            tx.execute(
+                upsert_setor_sql,
+                &[
+                    SqlParam::from(tid.as_str()),
+                    SqlParam::from(parent_tid.as_str()),
+                    SqlParam::from(r.div_name.as_str()),
+                    SqlParam::from(r.div_code.as_str()),
+                    SqlParam::from(geom_ref.as_str()),
+                    SqlParam::Float(r.lat),
+                    SqlParam::Float(r.lon),
+                    SqlParam::from(meta_json.as_str()),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
             territories_updated = true;
 
             rural_feats.push(json!({
@@ -2220,31 +2260,20 @@ pub async fn ensure_municipality_multilayer_geojson(
 
         // Enriquece também as properties dos bairros urbanos preservados com parent_id / district_id
         let _ = nb_parent_map;
-    }
-    tx.commit()?;
+        Ok(())
+    })?;
 
     // Recarrega mapa de distritos dos bairros após commit para enriquecer properties
     let mut nb_lookup: HashMap<String, (String, Option<String>)> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.parent_id, p.name
-             FROM territories t
-             LEFT JOIN territories p ON p.id = t.parent_id AND p.level = 'rpa_or_district'
-             WHERE (t.parent_id = ?1 OR t.parent_id IN (SELECT id FROM territories WHERE parent_id = ?1))
-               AND t.level = 'neighborhood'",
-        )?;
-        for r in stmt
-            .query_map([mun_tid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .flatten()
-        {
-            nb_lookup.insert(r.0, (r.1, r.2));
-        }
+    for r in db.query_rows(
+        "SELECT t.id, t.parent_id, p.name
+         FROM territories t
+         LEFT JOIN territories p ON p.id = t.parent_id AND p.level = 'rpa_or_district'
+         WHERE (t.parent_id = ?1 OR t.parent_id IN (SELECT id FROM territories WHERE parent_id = ?1))
+           AND t.level = 'neighborhood'",
+        &[SqlParam::from(mun_tid)],
+    )? {
+        nb_lookup.insert(r.get_string(0)?, (r.get_string(1)?, r.get_opt_string(2)?));
     }
 
     let enriched_bairros: Vec<Value> = existing_features
@@ -2341,10 +2370,61 @@ pub async fn sync_ibge_multilayer_rural_batch(
     limit: Option<usize>,
     online: bool,
 ) -> StoreResult<RuralBatchReport> {
-    let conn = open_connection(db_path)?;
-    capiba_store::db::init_schema(&conn)?;
-    let targets = crate::common::bairro_match::resolve_target_municipalities(&conn, uf_filter)?;
-    drop(conn);
+    let db_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"));
+    let geojson_cache_dir = db_dir.join("geojson-cache");
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_ibge_multilayer_rural_batch_in(
+        &db,
+        &geojson_cache_dir,
+        static_dir,
+        raw_cache_dir,
+        uf_filter,
+        limit,
+        online,
+    )
+    .await
+}
+
+/// Versão agnóstica de backend (`&CivicSqlDb`: SQLite ou Postgres) de `sync_ibge_multilayer_rural_batch`.
+pub async fn sync_ibge_multilayer_rural_batch_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    online: bool,
+) -> StoreResult<RuralBatchReport> {
+    let geojson_cache_dir = raw_cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(raw_cache_dir)
+        .join("geojson-cache");
+    sync_ibge_multilayer_rural_batch_in(
+        db,
+        &geojson_cache_dir,
+        static_dir,
+        raw_cache_dir,
+        uf_filter,
+        limit,
+        online,
+    )
+    .await
+}
+
+async fn sync_ibge_multilayer_rural_batch_in(
+    db: &CivicSqlDb,
+    geojson_cache_dir: &Path,
+    static_dir: &Path,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    online: bool,
+) -> StoreResult<RuralBatchReport> {
+    db.init_schema()?;
+    let targets = crate::common::bairro_match::resolve_target_municipalities_db(db, uf_filter)?;
 
     let mut ordered = targets.list;
     ordered.sort_by(|a, b| a.uf.cmp(&b.uf).then(a.id.cmp(&b.id)));
@@ -2359,8 +2439,9 @@ pub async fn sync_ibge_multilayer_rural_batch(
     let now = utc_now_iso();
 
     for mun in ordered {
-        match ensure_municipality_multilayer_geojson(
-            db_path,
+        match ensure_municipality_multilayer_geojson_in(
+            db,
+            geojson_cache_dir,
             static_dir,
             raw_cache_dir,
             &mun.id,
@@ -2388,24 +2469,22 @@ pub async fn sync_ibge_multilayer_rural_batch(
                     report.municipalities_enriched += 1;
                     report.district_features_total += districts;
                     report.rural_and_tract_features_total += rural;
-                    if let Ok(c) = open_connection(db_path) {
-                        let _ = upsert_data_provenance(
-                            &c,
-                            &mun.id,
-                            "E",
-                            "ibge_malhas_bairros_setores",
-                            "IBGE Malhas de Bairros (~1.150 cidades) e Setores Censitários Urbano/Rural",
-                            "ingested",
-                            Some(2022),
-                            total_feats as i64,
-                            Some("https://www.ibge.gov.br/geociencias/organizacao-do-territorio/malhas-territoriais.html"),
-                            None,
-                            &format!(
-                                "Sincronização batch multicamada: {districts} distritos e {rural} setores urbanos/rurais."
-                            ),
-                            &now,
-                        );
-                    }
+                    let _ = upsert_data_provenance_db(
+                        db,
+                        &mun.id,
+                        "E",
+                        "ibge_malhas_bairros_setores",
+                        "IBGE Malhas de Bairros (~1.150 cidades) e Setores Censitários Urbano/Rural",
+                        "ingested",
+                        Some(2022),
+                        total_feats as i64,
+                        Some("https://www.ibge.gov.br/geociencias/organizacao-do-territorio/malhas-territoriais.html"),
+                        None,
+                        &format!(
+                            "Sincronização batch multicamada: {districts} distritos e {rural} setores urbanos/rurais."
+                        ),
+                        &now,
+                    );
                 }
             }
             Ok(None) => {}

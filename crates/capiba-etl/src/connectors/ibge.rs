@@ -5,11 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use capiba_store::db::{init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -317,6 +316,14 @@ pub async fn ingest_ibge_official_bairros(
     db_path: &Path,
     online: bool,
 ) -> StoreResult<IbgeBairrosReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    ingest_ibge_official_bairros_db(&db, online).await
+}
+
+pub async fn ingest_ibge_official_bairros_db(
+    db: &CivicSqlDb,
+    online: bool,
+) -> StoreResult<IbgeBairrosReport> {
     if !online {
         return Ok(IbgeBairrosReport {
             bairros_inserted: 0,
@@ -359,54 +366,29 @@ pub async fn ingest_ibge_official_bairros(
         .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV IBGE: {e}")))?;
     let csv_text = decode_latin1(&csv_bytes);
 
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
+    db.init_schema()?;
 
     // Mapeia ibge_code (7 dígitos) -> (territory_id, centroid_lat, centroid_lon)
     let mut mun_by_ibge: HashMap<String, (String, Option<f64>, Option<f64>)> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT ibge_code, id, centroid_lat, centroid_lon
-             FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<f64>>(2)?,
-                r.get::<_, Option<f64>>(3)?,
-            ))
-        })?;
-        for r in rows.flatten() {
-            mun_by_ibge.insert(r.0, (r.1, r.2, r.3));
+    for r in db.query_rows(
+        "SELECT ibge_code, id, centroid_lat, centroid_lon
+         FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+        &[],
+    )? {
+        if let (Ok(code), Ok(id), Ok(lat), Ok(lon)) = (
+            r.get_string(0),
+            r.get_string(1),
+            r.get_opt_f64(2),
+            r.get_opt_f64(3),
+        ) {
+            mun_by_ibge.insert(code, (id, lat, lon));
         }
     }
 
     let now = utc_now_iso();
-    let tx = conn.transaction()?;
-    let mut bairros_inserted = 0_usize;
-    let mut covered_muns: HashSet<String> = HashSet::new();
-
-    {
-        let mut tstmt = tx.prepare(
-            "INSERT INTO territories (
-                id, parent_id, level, name, ibge_code, geometry_ref,
-                centroid_lat, centroid_lon, metadata_json, created_at
-             ) VALUES (?1, ?2, 'neighborhood', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                ibge_code = excluded.ibge_code,
-                metadata_json = excluded.metadata_json",
-        )?;
-        let mut istmt = tx.prepare(
-            "INSERT INTO territory_indicators (
-                territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 2022, 'IBGE Censo 2022 — Agregados por Bairro (Oficial)', ?5, ?6)
-             ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                metric_value_x10000 = excluded.metric_value_x10000,
-                updated_at = excluded.updated_at",
-        )?;
+    let (bairros_inserted, municipalities_covered) = db.in_transaction(|tx| {
+        let mut bairros_inserted = 0_usize;
+        let mut covered_muns: HashSet<String> = HashSet::new();
 
         let mut lines = csv_text.lines();
         let header_line = lines.next().unwrap_or("");
@@ -455,80 +437,116 @@ pub async fn ingest_ibge_official_bairros(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
 
-            tstmt.execute(params![
-                tid,
-                mun_tid,
-                nm_bairro,
-                cd_bairro,
-                format!("ibge:censo2022:bairro:{cd_bairro}"),
-                mlat,
-                mlon,
-                json!({
-                    "cd_bairro": cd_bairro,
-                    "distrito": dist_name,
-                    "area_km2": area_km2,
-                    "source": "IBGE Censo 2022 — Agregados por Bairro"
-                })
-                .to_string(),
-                now
-            ])?;
+            tx.execute(
+                "INSERT INTO territories (
+                    id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json, created_at
+                 ) VALUES (?1, ?2, 'neighborhood', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    ibge_code = excluded.ibge_code,
+                    metadata_json = excluded.metadata_json",
+                &[
+                    SqlParam::from(&tid),
+                    SqlParam::from(mun_tid),
+                    SqlParam::from(nm_bairro),
+                    SqlParam::from(cd_bairro),
+                    SqlParam::from(format!("ibge:censo2022:bairro:{cd_bairro}")),
+                    SqlParam::from(*mlat),
+                    SqlParam::from(*mlon),
+                    SqlParam::from(
+                        json!({
+                            "cd_bairro": cd_bairro,
+                            "distrito": dist_name,
+                            "area_km2": area_km2,
+                            "source": "IBGE Censo 2022 — Agregados por Bairro"
+                        })
+                        .to_string(),
+                    ),
+                    SqlParam::from(&now),
+                ],
+            )?;
             bairros_inserted += 1;
             covered_muns.insert(mun_tid.clone());
 
             if let Some(pop) = cols.get(i_v1).and_then(|s| s.trim().parse::<f64>().ok())
                 && pop >= 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "populacao_total",
-                    crate::common::scale_metric_x10000(pop),
-                    "hab",
-                    IBGE_BAIRROS_ZIP_URL,
-                    now
-                ])?;
+                tx.execute(
+                    "INSERT INTO territory_indicators (
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                        source_name, source_url, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, 2022, 'IBGE Censo 2022 — Agregados por Bairro (Oficial)', ?5, ?6)
+                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                        metric_value_x10000 = excluded.metric_value_x10000,
+                        updated_at = excluded.updated_at",
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("populacao_total"),
+                        SqlParam::from(crate::common::scale_metric_x10000(pop)),
+                        SqlParam::from("hab"),
+                        SqlParam::from(IBGE_BAIRROS_ZIP_URL),
+                        SqlParam::from(&now),
+                    ],
+                )?;
             }
             if let Some(dom) = cols.get(i_v7).and_then(|s| s.trim().parse::<f64>().ok())
                 && dom >= 0.0
             {
-                istmt.execute(params![
-                    tid,
-                    "domicilios_ocupados",
-                    crate::common::scale_metric_x10000(dom),
-                    "domicilios",
-                    IBGE_BAIRROS_ZIP_URL,
-                    now
-                ])?;
+                tx.execute(
+                    "INSERT INTO territory_indicators (
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                        source_name, source_url, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, 2022, 'IBGE Censo 2022 — Agregados por Bairro (Oficial)', ?5, ?6)
+                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                        metric_value_x10000 = excluded.metric_value_x10000,
+                        updated_at = excluded.updated_at",
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("domicilios_ocupados"),
+                        SqlParam::from(crate::common::scale_metric_x10000(dom)),
+                        SqlParam::from("domicilios"),
+                        SqlParam::from(IBGE_BAIRROS_ZIP_URL),
+                        SqlParam::from(&now),
+                    ],
+                )?;
             }
         }
-    }
 
-    // Registra proveniência Eixo E (`ibge_malhas_bairros_setores`) nos municípios cobertos pelo Censo 2022 Bairros
-    for mun_tid in &covered_muns {
-        let nb_cnt: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'neighborhood'",
-            [mun_tid],
-            |r| r.get(0),
-        )?;
-        upsert_data_provenance(
-            &tx,
-            mun_tid,
-            "E",
-            "ibge_malhas_bairros_setores",
-            "IBGE Censo 2022 — Bairros Oficiais (População e Domicílios por Bairro)",
-            "ingested",
-            Some(2022),
-            nb_cnt,
-            Some(IBGE_BAIRROS_ZIP_URL),
-            Some(&payload_hash),
-            &format!("{nb_cnt} bairros oficiais do Censo 2022 com população e domicílios reais."),
-            &now,
-        )?;
-    }
+        // Registra proveniência Eixo E (`ibge_malhas_bairros_setores`) nos municípios cobertos pelo Censo 2022 Bairros
+        for mun_tid in &covered_muns {
+            let nb_cnt: i64 = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM territories WHERE parent_id = ?1 AND level = 'neighborhood'",
+                    &[SqlParam::from(mun_tid)],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            upsert_data_provenance_db(
+                tx,
+                mun_tid,
+                "E",
+                "ibge_malhas_bairros_setores",
+                "IBGE Censo 2022 — Bairros Oficiais (População e Domicílios por Bairro)",
+                "ingested",
+                Some(2022),
+                nb_cnt,
+                Some(IBGE_BAIRROS_ZIP_URL),
+                Some(&payload_hash),
+                &format!(
+                    "{nb_cnt} bairros oficiais do Censo 2022 com população e domicílios reais."
+                ),
+                &now,
+            )?;
+        }
 
-    tx.commit()?;
+        Ok((bairros_inserted, covered_muns.len()))
+    })?;
+
     Ok(IbgeBairrosReport {
         bairros_inserted,
-        municipalities_covered: covered_muns.len(),
+        municipalities_covered,
         payload_sha256: Some(payload_hash),
     })
 }

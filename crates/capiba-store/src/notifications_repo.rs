@@ -6,7 +6,7 @@
 //! e marcos de sinais algedônicos), sendo protegidas por triggers SQLite contra UPDATE/DELETE.
 
 use capiba_core::sha256::sha256_hex;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -17,6 +17,7 @@ use crate::capital_repo::{
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
 use crate::routing_repo::{TERRITORY_SUBTREE_SQL, get_territory_ancestry};
+use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
 
 pub const VALID_POLARITIES: &[&str] = &["pain", "pleasure", "info"];
 pub const VALID_CATEGORIES: &[&str] = &[
@@ -91,8 +92,8 @@ pub struct PreviousProvenanceSnapshot {
     pub payload_sha256: Option<String>,
 }
 
-pub fn record_algedonic_notification(
-    conn: &Connection,
+pub fn record_algedonic_notification_db(
+    db: &impl SqlExec,
     input: &NewAlgedonicNotification<'_>,
 ) -> StoreResult<bool> {
     if !VALID_CATEGORIES.contains(&input.category) {
@@ -110,34 +111,42 @@ pub fn record_algedonic_notification(
 
     let dedup_key = sha256_hex(input.dedup_seed.as_bytes());
     let severity = input.severity.clamp(1, 5);
-    let rows = conn.execute(
-        "INSERT OR IGNORE INTO algedonic_notifications (
+    let rows = db.execute(
+        "INSERT INTO algedonic_notifications (
             dedup_key, territory_id, category, polarity, severity,
             title, summary, source_code, entity_type, entity_id,
             payload_sha256, metadata_json, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            dedup_key,
-            input.territory_id,
-            input.category,
-            input.polarity,
-            severity,
-            input.title,
-            input.summary,
-            input.source_code,
-            input.entity_type,
-            input.entity_id,
-            input.payload_sha256,
-            input.metadata_json,
-            input.created_at,
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (dedup_key) DO NOTHING",
+        &[
+            SqlParam::from(dedup_key),
+            SqlParam::from(input.territory_id),
+            SqlParam::from(input.category),
+            SqlParam::from(input.polarity),
+            SqlParam::from(severity),
+            SqlParam::from(input.title),
+            SqlParam::from(input.summary),
+            SqlParam::from(input.source_code),
+            SqlParam::from(input.entity_type),
+            SqlParam::from(input.entity_id),
+            SqlParam::from(input.payload_sha256),
+            SqlParam::from(input.metadata_json),
+            SqlParam::from(input.created_at),
         ],
     )?;
     Ok(rows > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn record_provenance_update_notification(
+pub fn record_algedonic_notification(
     conn: &Connection,
+    input: &NewAlgedonicNotification<'_>,
+) -> StoreResult<bool> {
+    record_algedonic_notification_db(&SqliteConnRef(conn), input)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_provenance_update_notification_db(
+    db: &impl SqlExec,
     prev: Option<&PreviousProvenanceSnapshot>,
     territory_id: &str,
     axis_code: &str,
@@ -223,8 +232,8 @@ pub fn record_provenance_update_notification(
         return Ok(false);
     };
 
-    record_algedonic_notification(
-        conn,
+    record_algedonic_notification_db(
+        db,
         &NewAlgedonicNotification {
             dedup_seed: &dedup_seed,
             territory_id: Some(territory_id),
@@ -241,6 +250,63 @@ pub fn record_provenance_update_notification(
             created_at: checked_at,
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_provenance_update_notification(
+    conn: &Connection,
+    prev: Option<&PreviousProvenanceSnapshot>,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    status: &str,
+    reference_year: Option<i64>,
+    records_count: i64,
+    payload_sha256: Option<&str>,
+    detail: &str,
+    checked_at: &str,
+) -> StoreResult<bool> {
+    record_provenance_update_notification_db(
+        &SqliteConnRef(conn),
+        prev,
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        status,
+        reference_year,
+        records_count,
+        payload_sha256,
+        detail,
+        checked_at,
+    )
+}
+
+/// Versão dual-SQL de [`sync_notifications_from_data`] operando sobre SQLite ou PostgreSQL.
+pub fn sync_notifications_from_data_db(
+    db: &CivicSqlDb,
+    territory_id: Option<&str>,
+) -> StoreResult<usize> {
+    if db.is_postgres() {
+        #[cfg(feature = "postgres")]
+        {
+            use crate::ports::TerritoryStorePort;
+            let tid_owned = territory_id.map(str::to_owned);
+            return db.run_pg_blocking(|store| {
+                Box::pin(async move {
+                    store.sync_notifications_for_territory(tid_owned.as_deref()).await
+                })
+            });
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Backend PostgreSQL requer --features postgres.",
+            )));
+        }
+    }
+    db.with_sqlite_conn(|conn| sync_notifications_from_data(conn, territory_id))
 }
 
 /// Reconcilia notificações algedônicas permanentes a partir dos dados reais atualmente

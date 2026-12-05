@@ -6,16 +6,15 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::common::bairro_match::{
-    BairroIndex, TargetMunicipalities, TargetMunicipality, resolve_target_municipalities,
+    BairroIndex, TargetMunicipalities, TargetMunicipality, resolve_target_municipalities_db,
 };
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, normalize_cnpj_digits, parse_brazil_coords,
@@ -506,15 +505,22 @@ pub async fn sync_oscs_ipea(
     uf_filter: Option<&str>,
     online: bool,
 ) -> StoreResult<AxisBSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_oscs_ipea_db(&db, raw_cache_dir, uf_filter, online).await
+}
+
+pub async fn sync_oscs_ipea_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<AxisBSyncReport> {
     let cache_dir = source_cache_dir(raw_cache_dir, "oscs");
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache OSCs: {e}")))?;
 
-    let targets = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        resolve_target_municipalities(&conn, uf_filter)?
-    };
+    db.init_schema()?;
+    let targets = resolve_target_municipalities_db(db, uf_filter)?;
 
     let source_label = "IPEA — Mapa das Organizações da Sociedade Civil (OSCs)";
 
@@ -603,48 +609,19 @@ pub async fn sync_oscs_ipea(
     }
 
     let now = utc_now_iso();
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-
     let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
-    let bairro_index = BairroIndex::load_for_municipalities(&conn, &mun_id_refs)?;
+    let bairro_index = BairroIndex::load_for_municipalities_db(db, &mun_id_refs)?;
 
-    let tx = conn.transaction()?;
-    let mut facilities_upserted = 0_usize;
-    let mut orgs_upserted = 0_usize;
-    let mut bairro_matches = 0_usize;
-
-    {
-        let mut fstmt = tx.prepare(
-            "INSERT INTO public_facilities (
-                id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                managing_authority_id, name, address, lat, lon, source_name, external_id,
-                metadata_json, updated_at
-             ) VALUES (?1, ?2, 'osc', 'community_nonprofit', ?3, NULL, ?4, ?5, ?6, ?7,
-                       'IPEA — Mapa das OSCs (Base Oficial)', ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                territory_id = excluded.territory_id,
-                policy_domain_code = excluded.policy_domain_code,
-                name = excluded.name,
-                address = COALESCE(excluded.address, public_facilities.address),
-                lat = COALESCE(excluded.lat, public_facilities.lat),
-                lon = COALESCE(excluded.lon, public_facilities.lon),
-                source_name = excluded.source_name,
-                external_id = excluded.external_id,
-                metadata_json = excluded.metadata_json,
-                updated_at = excluded.updated_at",
-        )?;
-
-        let mut ostmt = tx.prepare(
-            "INSERT INTO community_orgs (
-                id, name, territory_id, org_type, verification_status,
-                contact_public_json, created_at
-             ) VALUES (?1, ?2, ?3, 'osc_mapa_ipea', 'pending', ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                territory_id = excluded.territory_id,
-                contact_public_json = excluded.contact_public_json",
-        )?;
+    let (
+        facilities_upserted,
+        orgs_upserted,
+        bairro_matches,
+        muns_ingested,
+        muns_measured_zero,
+    ) = db.in_transaction(|tx| {
+        let mut facilities_upserted = 0_usize;
+        let mut orgs_upserted = 0_usize;
+        let mut bairro_matches = 0_usize;
 
         for m in &targets.list {
             let Some(recs) = selected_by_mun.get(&m.id) else {
@@ -675,18 +652,37 @@ pub async fn sync_oscs_ipea(
                 })
                 .to_string();
 
-                fstmt.execute(params![
-                    fid,
-                    resolved_tid,
-                    osc.policy_domain,
-                    display_name,
-                    osc.address,
-                    osc.lat,
-                    osc.lon,
-                    osc.cnpj,
-                    meta,
-                    now
-                ])?;
+                tx.execute(
+                    "INSERT INTO public_facilities (
+                        id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                        managing_authority_id, name, address, lat, lon, source_name, external_id,
+                        metadata_json, updated_at
+                     ) VALUES (?1, ?2, 'osc', 'community_nonprofit', ?3, NULL, ?4, ?5, ?6, ?7,
+                               'IPEA — Mapa das OSCs (Base Oficial)', ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        territory_id = excluded.territory_id,
+                        policy_domain_code = excluded.policy_domain_code,
+                        name = excluded.name,
+                        address = COALESCE(excluded.address, public_facilities.address),
+                        lat = COALESCE(excluded.lat, public_facilities.lat),
+                        lon = COALESCE(excluded.lon, public_facilities.lon),
+                        source_name = excluded.source_name,
+                        external_id = excluded.external_id,
+                        metadata_json = excluded.metadata_json,
+                        updated_at = excluded.updated_at",
+                    &[
+                        SqlParam::from(&fid),
+                        SqlParam::from(&resolved_tid),
+                        SqlParam::from(&osc.policy_domain),
+                        SqlParam::from(display_name),
+                        SqlParam::from(osc.address.as_deref()),
+                        SqlParam::from(osc.lat),
+                        SqlParam::from(osc.lon),
+                        SqlParam::from(&osc.cnpj),
+                        SqlParam::from(&meta),
+                        SqlParam::from(&now),
+                    ],
+                )?;
                 facilities_upserted += 1;
 
                 // Pré-cadastro auditável (`pending`) para OSCs de defesa de direitos/assistência
@@ -703,76 +699,100 @@ pub async fn sync_oscs_ipea(
                         "source_url": MAPA_OSC_BASE_PAGE_URL,
                     })
                     .to_string();
-                    ostmt.execute(params![oid, display_name, resolved_tid, contact, now])?;
+                    tx.execute(
+                        "INSERT INTO community_orgs (
+                            id, name, territory_id, org_type, verification_status,
+                            contact_public_json, created_at
+                         ) VALUES (?1, ?2, ?3, 'osc_mapa_ipea', 'pending', ?4, ?5)
+                         ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            territory_id = excluded.territory_id,
+                            contact_public_json = excluded.contact_public_json",
+                        &[
+                            SqlParam::from(&oid),
+                            SqlParam::from(display_name),
+                            SqlParam::from(&resolved_tid),
+                            SqlParam::from(&contact),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
                     pre_reg_count += 1;
                     orgs_upserted += 1;
                 }
             }
         }
-    }
 
-    let mut muns_ingested = 0_usize;
-    let mut muns_measured_zero = 0_usize;
-    let mut muns_unavail = 0_usize;
+        let mut muns_ingested = 0_usize;
+        let mut muns_measured_zero = 0_usize;
 
-    for m in &targets.list {
-        let total_active = total_active_by_mun.get(&m.id).copied().unwrap_or(0);
-        let indexed = selected_by_mun.get(&m.id).map(Vec::len).unwrap_or(0);
-        if total_active > 0 {
-            muns_ingested += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "mapa_oscs_ipea",
-                source_label,
-                "ingested",
-                Some(2026),
-                total_active as i64,
-                Some(&used_url),
-                payload_hash.as_deref(),
-                &format!(
-                    "{total_active} OSCs ativas oficiais identificadas no Mapa das OSCs/IPEA ({indexed} indexadas prioritariamente em equipamentos/rede cívica)."
-                ),
-                &now,
-            )?;
-        } else if covered_muns.contains(&m.id) {
-            muns_measured_zero += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "mapa_oscs_ipea",
-                source_label,
-                "measured_zero",
-                Some(2026),
-                0,
-                Some(&used_url),
-                payload_hash.as_deref(),
-                "Base oficial do Mapa das OSCs/IPEA consultada (HTTP 200) com 0 OSCs ativas cadastradas neste município (zero medido).",
-                &now,
-            )?;
-        } else {
-            muns_unavail += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "mapa_oscs_ipea",
-                source_label,
-                "source_unavailable",
-                None,
-                0,
-                Some(MAPA_OSC_BASE_PAGE_URL),
-                None,
-                "Modo offline sem CSV/JSON em data/raw/oscs/ ou indisponibilidade temporária do portal IPEA Mapa das OSCs.",
-                &now,
-            )?;
+        for m in &targets.list {
+            let total_active = total_active_by_mun.get(&m.id).copied().unwrap_or(0);
+            let indexed = selected_by_mun.get(&m.id).map(Vec::len).unwrap_or(0);
+            if total_active > 0 {
+                muns_ingested += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "mapa_oscs_ipea",
+                    source_label,
+                    "ingested",
+                    Some(2026),
+                    total_active as i64,
+                    Some(&used_url),
+                    payload_hash.as_deref(),
+                    &format!(
+                        "{total_active} OSCs ativas oficiais identificadas no Mapa das OSCs/IPEA ({indexed} indexadas prioritariamente em equipamentos/rede cívica)."
+                    ),
+                    &now,
+                )?;
+            } else if covered_muns.contains(&m.id) {
+                muns_measured_zero += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "mapa_oscs_ipea",
+                    source_label,
+                    "measured_zero",
+                    Some(2026),
+                    0,
+                    Some(&used_url),
+                    payload_hash.as_deref(),
+                    "Base oficial do Mapa das OSCs/IPEA consultada (HTTP 200) com 0 OSCs ativas cadastradas neste município (zero medido).",
+                    &now,
+                )?;
+            } else {
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "mapa_oscs_ipea",
+                    source_label,
+                    "source_unavailable",
+                    None,
+                    0,
+                    Some(MAPA_OSC_BASE_PAGE_URL),
+                    None,
+                    "Modo offline sem CSV/JSON em data/raw/oscs/ ou indisponibilidade temporária do portal IPEA Mapa das OSCs.",
+                    &now,
+                )?;
+            }
         }
-    }
 
-    tx.commit()?;
+        Ok((
+            facilities_upserted,
+            orgs_upserted,
+            bairro_matches,
+            muns_ingested,
+            muns_measured_zero,
+        ))
+    })?;
 
+    let muns_unavail = targets
+        .list
+        .len()
+        .saturating_sub(muns_ingested + muns_measured_zero);
     let status = if muns_ingested > 0 {
         "ingested"
     } else if muns_measured_zero > 0 {
@@ -826,6 +846,7 @@ mod tests {
     use rusqlite::OptionalExtension;
 
     use super::*;
+    use capiba_store::db::open_connection;
     use crate::connectors::test_helpers::setup_axis_b_test_db;
 
     #[tokio::test]

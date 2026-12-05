@@ -6,15 +6,13 @@
 
 use std::path::Path;
 
-use capiba_store::db::{
-    Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
-};
+use capiba_store::db::open_identity_connection;
 use capiba_store::error::{StoreError, StoreResult};
-use rusqlite::{OptionalExtension, params};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use serde::{Deserialize, Serialize};
 
 use crate::common::unscale_metric_x10000;
-use crate::national::city_detail::{EnrichCityParams, enrich_municipality_full_detail};
+use crate::national::city_detail::{EnrichCityParams, enrich_municipality_full_detail_db};
 use crate::national::orchestrator::{find_state_by_ibge_prefix, find_state_by_uf};
 
 const SYNTHETIC_ORG_WHERE: &str = "
@@ -61,23 +59,39 @@ pub struct MigrateIdentityReport {
     pub remaining_citizen_tables_in_public_db: usize,
 }
 
-fn table_exists(conn: &Connection, table: &str) -> StoreResult<bool> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |r| r.get(0),
-    )?;
-    Ok(exists != 0)
+fn table_exists_db(db: &impl SqlExec, table: &str) -> StoreResult<bool> {
+    let sql = if db.is_postgres() {
+        "SELECT EXISTS(
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = current_schema() AND table_name = ?1
+         )"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)"
+    };
+    let row = db
+        .query_opt(sql, &[SqlParam::from(table)])?
+        .ok_or_else(|| StoreError::BadRequest(String::from("Falha ao checar tabela.")))?;
+    row.get_bool(0)
 }
 
-fn column_is_nullable(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
+fn column_is_nullable_db(db: &impl SqlExec, table: &str, column: &str) -> StoreResult<bool> {
+    if db.is_postgres() {
+        let row = db.query_opt(
+            "SELECT is_nullable
+             FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = ?1 AND column_name = ?2",
+            &[SqlParam::from(table), SqlParam::from(column)],
+        )?;
+        return Ok(row
+            .and_then(|r| r.get_string(0).ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("YES")));
+    }
     let pragma = format!("PRAGMA table_info({table})");
-    let mut stmt = conn.prepare(&pragma)?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let name: String = r.get(1)?;
+    let rows = db.query_rows(&pragma, &[])?;
+    for r in rows {
+        let name = r.get_string(1)?;
         if name == column {
-            let notnull: i64 = r.get(3)?;
+            let notnull = r.get_i64(3)?;
             return Ok(notnull == 0);
         }
     }
@@ -110,123 +124,128 @@ pub fn purge_synthetic(db_path: &Path) -> StoreResult<PurgeSyntheticReport> {
             db_path.display()
         )));
     }
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    purge_synthetic_db(&db, &db_path.display().to_string())
+}
 
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
+/// Versão dual-SQL de [`purge_synthetic`] operando sobre [`CivicSqlDb`] (SQLite ou PostgreSQL).
+pub fn purge_synthetic_db(db: &CivicSqlDb, db_label: &str) -> StoreResult<PurgeSyntheticReport> {
+    db.init_schema()?;
+    let s3star_org_nullable =
+        column_is_nullable_db(db, "field_audits_s3star", "community_org_id")?;
 
-    let s3star_org_nullable = column_is_nullable(&conn, "field_audits_s3star", "community_org_id")?;
+    db.in_transaction(|tx| {
+        let mut rep = PurgeSyntheticReport {
+            db_path: String::from(db_label),
+            ..Default::default()
+        };
 
-    let tx = conn.transaction()?;
-    let mut rep = PurgeSyntheticReport {
-        db_path: db_path.display().to_string(),
-        ..Default::default()
-    };
+        // 1. Limpa referências operacionais a community_orgs sintéticas/piloto antes de removê-las
+        let mut org_fk_cleared = 0_usize;
+        let clear_targets_sql = format!(
+            "UPDATE signal_authority_targets SET added_by_org_id = NULL
+             WHERE added_by_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+        );
+        org_fk_cleared += tx.execute(&clear_targets_sql, &[])? as usize;
 
-    // 1. Limpa referências operacionais a community_orgs sintéticas/piloto antes de removê-las
-    let mut org_fk_cleared = 0_usize;
-    let clear_targets_sql = format!(
-        "UPDATE signal_authority_targets SET added_by_org_id = NULL
-         WHERE added_by_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
-    );
-    org_fk_cleared += tx.execute(&clear_targets_sql, [])?;
-
-    let clear_corrob_sql = format!(
-        "UPDATE signal_corroborations SET community_org_id = NULL
-         WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
-    );
-    org_fk_cleared += tx.execute(&clear_corrob_sql, [])?;
-
-    let clear_events_sql = format!(
-        "UPDATE authority_events SET community_org_id = NULL
-         WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
-    );
-    org_fk_cleared += tx.execute(&clear_events_sql, [])?;
-
-    let clear_s3star_sql = if s3star_org_nullable {
-        format!(
-            "UPDATE field_audits_s3star SET community_org_id = NULL
+        let clear_corrob_sql = format!(
+            "UPDATE signal_corroborations SET community_org_id = NULL
              WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
-        )
-    } else {
-        format!(
-            "DELETE FROM field_audits_s3star
+        );
+        org_fk_cleared += tx.execute(&clear_corrob_sql, &[])? as usize;
+
+        let clear_events_sql = format!(
+            "UPDATE authority_events SET community_org_id = NULL
              WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
-        )
-    };
-    org_fk_cleared += tx.execute(&clear_s3star_sql, [])?;
-    rep.community_orgs_fk_cleared = org_fk_cleared;
+        );
+        org_fk_cleared += tx.execute(&clear_events_sql, &[])? as usize;
 
-    let del_orgs_sql = format!("DELETE FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE}");
-    rep.community_orgs_purged = tx.execute(&del_orgs_sql, [])?;
+        let clear_s3star_sql = if s3star_org_nullable {
+            format!(
+                "UPDATE field_audits_s3star SET community_org_id = NULL
+                 WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+            )
+        } else {
+            format!(
+                "DELETE FROM field_audits_s3star
+                 WHERE community_org_id IN (SELECT id FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE})"
+            )
+        };
+        org_fk_cleared += tx.execute(&clear_s3star_sql, &[])? as usize;
+        rep.community_orgs_fk_cleared = org_fk_cleared;
 
-    // 2. Remove contratos piloto (ct-rec-% e Referência Piloto) e suas ligações em contract_facilities
-    let del_cf_sql = format!(
-        "DELETE FROM contract_facilities
-         WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
-    );
-    rep.contract_facilities_purged = tx.execute(&del_cf_sql, [])?;
+        let del_orgs_sql = format!("DELETE FROM community_orgs WHERE {SYNTHETIC_ORG_WHERE}");
+        rep.community_orgs_purged = tx.execute(&del_orgs_sql, &[])? as usize;
 
-    let clear_s3star_contract_sql = format!(
-        "UPDATE field_audits_s3star SET contract_id = NULL
-         WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
-    );
-    rep.public_contracts_fk_cleared = tx.execute(&clear_s3star_contract_sql, [])?;
+        // 2. Remove contratos piloto (ct-rec-% e Referência Piloto) e suas ligações em contract_facilities
+        let del_cf_sql = format!(
+            "DELETE FROM contract_facilities
+             WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
+        );
+        rep.contract_facilities_purged = tx.execute(&del_cf_sql, &[])? as usize;
 
-    let del_contracts_sql = format!("DELETE FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE}");
-    rep.public_contracts_purged = tx.execute(&del_contracts_sql, [])?;
+        let clear_s3star_contract_sql = format!(
+            "UPDATE field_audits_s3star SET contract_id = NULL
+             WHERE contract_id IN (SELECT id FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE})"
+        );
+        rep.public_contracts_fk_cleared = tx.execute(&clear_s3star_contract_sql, &[])? as usize;
 
-    // 3. Remove indicadores piloto/sintéticos de Recife
-    rep.territory_indicators_purged = tx.execute(
-        "DELETE FROM territory_indicators
-         WHERE metric_key IN (
-             'habitantes_por_ct',
-             'indice_cobertura_rede_protecao',
-             'oscs_por_100k_hab'
-         )
-           AND (
-               source_name LIKE '%Rede Recife%'
-               OR source_name LIKE '%Piloto%'
-               OR source_name LIKE '%Capiba ETL%'
-           )",
-        [],
-    )?;
+        let del_contracts_sql =
+            format!("DELETE FROM public_contracts WHERE {SYNTHETIC_CONTRACTS_WHERE}");
+        rep.public_contracts_purged = tx.execute(&del_contracts_sql, &[])? as usize;
 
-    // 4. Reclassifica falsos positivos históricos de entity_omission_verified
-    rep.provenance_reclassified_measured_zero = tx.execute(
-        "UPDATE territory_data_provenance
-         SET status = 'measured_zero'
-         WHERE status = 'entity_omission_verified'
-           AND source_code IN (
-               'parliamentary_amendments',
-               'transferegov_emendas',
-               'mapa_oscs_ipea',
-               'ipea_oscs',
-               'cnes_datasus',
-               'censo_suas_mds',
-               'inep_censo_escolar',
-               'sipia_conselhos_tutelares',
-               'ibge_censo2022_detalhado',
-               'inep_ideb_snis_sim'
-           )",
-        [],
-    )?;
+        // 3. Remove indicadores piloto/sintéticos de Recife
+        rep.territory_indicators_purged = tx.execute(
+            "DELETE FROM territory_indicators
+             WHERE metric_key IN (
+                 'habitantes_por_ct',
+                 'indice_cobertura_rede_protecao',
+                 'oscs_por_100k_hab'
+             )
+               AND (
+                   source_name LIKE '%Rede Recife%'
+                   OR source_name LIKE '%Piloto%'
+                   OR source_name LIKE '%Capiba ETL%'
+               )",
+            &[],
+        )? as usize;
 
-    rep.provenance_reclassified_inapplicable = tx.execute(
-        "UPDATE territory_data_provenance
-         SET status = 'inapplicable'
-         WHERE status = 'entity_omission_verified'
-           AND (
-               (territory_id = 'br-df-brasilia' AND source_code IN ('siconfi_loa', 'siconfi'))
-               OR (source_code = 'rfb_qsa' AND records_count = 0)
-           )",
-        [],
-    )?;
+        // 4. Reclassifica falsos positivos históricos de entity_omission_verified
+        rep.provenance_reclassified_measured_zero = tx.execute(
+            "UPDATE territory_data_provenance
+             SET status = 'measured_zero'
+             WHERE status = 'entity_omission_verified'
+               AND source_code IN (
+                   'parliamentary_amendments',
+                   'transferegov_emendas',
+                   'mapa_oscs_ipea',
+                   'ipea_oscs',
+                   'cnes_datasus',
+                   'censo_suas_mds',
+                   'inep_censo_escolar',
+                   'sipia_conselhos_tutelares',
+                   'ibge_censo2022_detalhado',
+                   'inep_ideb_snis_sim'
+               )",
+            &[],
+        )? as usize;
 
-    rep.total_provenance_reclassified =
-        rep.provenance_reclassified_measured_zero + rep.provenance_reclassified_inapplicable;
+        rep.provenance_reclassified_inapplicable = tx.execute(
+            "UPDATE territory_data_provenance
+             SET status = 'inapplicable'
+             WHERE status = 'entity_omission_verified'
+               AND (
+                   (territory_id = 'br-df-brasilia' AND source_code IN ('siconfi_loa', 'siconfi'))
+                   OR (source_code = 'rfb_qsa' AND records_count = 0)
+               )",
+            &[],
+        )? as usize;
 
-    tx.commit()?;
-    Ok(rep)
+        rep.total_provenance_reclassified =
+            rep.provenance_reclassified_measured_zero + rep.provenance_reclassified_inapplicable;
+
+        Ok(rep)
+    })
 }
 
 /// Migra todas as tabelas PII (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`,
@@ -248,143 +267,169 @@ pub fn migrate_identity(
         )));
     }
 
-    let mut id_conn = open_identity_connection(identity_db_path)?;
-    init_identity_schema(&id_conn)?;
+    let id_conn = open_identity_connection(identity_db_path)?;
+    capiba_store::db::init_identity_schema(&id_conn)?;
     set_owner_only_permissions(identity_db_path)?;
+    let id_db = CivicSqlDb::from_sqlite_connection(id_conn);
+    let pub_db = CivicSqlDb::open_sqlite(public_db_path)?;
 
-    let mut pub_conn = open_connection(public_db_path)?;
+    let rep = migrate_identity_db(
+        &pub_db,
+        &id_db,
+        &public_db_path.display().to_string(),
+        &identity_db_path.display().to_string(),
+    )?;
+    set_owner_only_permissions(identity_db_path)?;
+    Ok(rep)
+}
 
-    let has_accounts = table_exists(&pub_conn, "citizen_accounts")?;
-    let has_sessions = table_exists(&pub_conn, "citizen_sessions")?;
-    let has_stays = table_exists(&pub_conn, "citizen_temporary_stays")?;
-    let has_updates = table_exists(&pub_conn, "citizen_profile_updates")?;
+/// Versão dual-SQL de [`migrate_identity`] operando sobre [`CivicSqlDb`] (SQLite e/ou PostgreSQL).
+pub fn migrate_identity_db(
+    pub_db: &CivicSqlDb,
+    id_db: &CivicSqlDb,
+    pub_label: &str,
+    id_label: &str,
+) -> StoreResult<MigrateIdentityReport> {
+    let has_accounts = table_exists_db(pub_db, "citizen_accounts")?;
+    let has_sessions = table_exists_db(pub_db, "citizen_sessions")?;
+    let has_stays = table_exists_db(pub_db, "citizen_temporary_stays")?;
+    let has_updates = table_exists_db(pub_db, "citizen_profile_updates")?;
 
     let mut rep = MigrateIdentityReport {
-        public_db_path: public_db_path.display().to_string(),
-        identity_db_path: identity_db_path.display().to_string(),
+        public_db_path: String::from(pub_label),
+        identity_db_path: String::from(id_label),
         ..Default::default()
     };
 
-    {
-        let id_tx = id_conn.transaction()?;
+    let account_rows = if has_accounts {
+        pub_db.query_rows(
+            "SELECT id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
+                    cep, address_neighborhood, address_city, address_state, address_hash,
+                    reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
+             FROM citizen_accounts",
+            &[],
+        )?
+    } else {
+        Vec::new()
+    };
+    let session_rows = if has_sessions {
+        pub_db.query_rows(
+            "SELECT token_hash, account_id, created_at, expires_at FROM citizen_sessions",
+            &[],
+        )?
+    } else {
+        Vec::new()
+    };
+    let stay_rows = if has_stays {
+        pub_db.query_rows(
+            "SELECT id, account_id, territory_id, rpa_id, stay_reason, cep,
+                    starts_at, expires_at, active, created_at
+             FROM citizen_temporary_stays",
+            &[],
+        )?
+    } else {
+        Vec::new()
+    };
+    let update_rows = if has_updates {
+        pub_db.query_rows(
+            "SELECT id, account_id, changed_fields_json, created_at FROM citizen_profile_updates",
+            &[],
+        )?
+    } else {
+        Vec::new()
+    };
 
-        if has_accounts {
-            let mut sel = pub_conn.prepare(
-                "SELECT id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
-                        cep, address_neighborhood, address_city, address_state, address_hash,
-                        reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
-                 FROM citizen_accounts",
-            )?;
-            let mut ins = id_tx.prepare(
-                "INSERT OR IGNORE INTO citizen_accounts (
+    id_db.in_transaction(|id_tx| {
+        for r in &account_rows {
+            let changed = id_tx.execute(
+                "INSERT INTO citizen_accounts (
                     id, cpf_hash, cpf_masked, display_name, password_hash, housing_status,
                     cep, address_neighborhood, address_city, address_state, address_hash,
                     reference_facility_id, home_territory_id, home_rpa_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(r.get_string(0)?),
+                    SqlParam::from(r.get_string(1)?),
+                    SqlParam::from(r.get_string(2)?),
+                    SqlParam::from(r.get_string(3)?),
+                    SqlParam::from(r.get_string(4)?),
+                    SqlParam::from(r.get_string(5)?),
+                    SqlParam::from(r.get_opt_string(6)?),
+                    SqlParam::from(r.get_string(7)?),
+                    SqlParam::from(r.get_string(8)?),
+                    SqlParam::from(r.get_string(9)?),
+                    SqlParam::from(r.get_opt_string(10)?),
+                    SqlParam::from(r.get_opt_string(11)?),
+                    SqlParam::from(r.get_string(12)?),
+                    SqlParam::from(r.get_opt_string(13)?),
+                    SqlParam::from(r.get_string(14)?),
+                    SqlParam::from(r.get_string(15)?),
+                ],
             )?;
-            let mut rows = sel.query([])?;
-            while let Some(r) = rows.next()? {
-                let changed = ins.execute(params![
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, Option<String>>(13)?,
-                    r.get::<_, String>(14)?,
-                    r.get::<_, String>(15)?,
-                ])?;
-                rep.accounts_migrated += changed;
-            }
+            rep.accounts_migrated += changed as usize;
         }
 
-        if has_sessions {
-            let mut sel = pub_conn.prepare(
-                "SELECT token_hash, account_id, created_at, expires_at FROM citizen_sessions",
+        for r in &session_rows {
+            let changed = id_tx.execute(
+                "INSERT INTO citizen_sessions (token_hash, account_id, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(r.get_string(0)?),
+                    SqlParam::from(r.get_string(1)?),
+                    SqlParam::from(r.get_string(2)?),
+                    SqlParam::from(r.get_string(3)?),
+                ],
             )?;
-            let mut ins = id_tx.prepare(
-                "INSERT OR IGNORE INTO citizen_sessions (token_hash, account_id, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut rows = sel.query([])?;
-            while let Some(r) = rows.next()? {
-                let changed = ins.execute(params![
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ])?;
-                rep.sessions_migrated += changed;
-            }
+            rep.sessions_migrated += changed as usize;
         }
 
-        if has_stays {
-            let mut sel = pub_conn.prepare(
-                "SELECT id, account_id, territory_id, rpa_id, stay_reason, cep,
-                        starts_at, expires_at, active, created_at
-                 FROM citizen_temporary_stays",
-            )?;
-            let mut ins = id_tx.prepare(
-                "INSERT OR IGNORE INTO citizen_temporary_stays (
+        for r in &stay_rows {
+            let changed = id_tx.execute(
+                "INSERT INTO citizen_temporary_stays (
                     id, account_id, territory_id, rpa_id, stay_reason, cep,
                     starts_at, expires_at, active, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(r.get_string(0)?),
+                    SqlParam::from(r.get_string(1)?),
+                    SqlParam::from(r.get_string(2)?),
+                    SqlParam::from(r.get_opt_string(3)?),
+                    SqlParam::from(r.get_string(4)?),
+                    SqlParam::from(r.get_opt_string(5)?),
+                    SqlParam::from(r.get_string(6)?),
+                    SqlParam::from(r.get_string(7)?),
+                    SqlParam::from(r.get_i64(8)?),
+                    SqlParam::from(r.get_string(9)?),
+                ],
             )?;
-            let mut rows = sel.query([])?;
-            while let Some(r) = rows.next()? {
-                let changed = ins.execute(params![
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, String>(9)?,
-                ])?;
-                rep.temporary_stays_migrated += changed;
-            }
+            rep.temporary_stays_migrated += changed as usize;
         }
 
-        if has_updates {
-            let mut sel = pub_conn.prepare(
-                "SELECT id, account_id, changed_fields_json, created_at FROM citizen_profile_updates",
+        for r in &update_rows {
+            let changed = id_tx.execute(
+                "INSERT INTO citizen_profile_updates (id, account_id, changed_fields_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(r.get_string(0)?),
+                    SqlParam::from(r.get_string(1)?),
+                    SqlParam::from(r.get_string(2)?),
+                    SqlParam::from(r.get_string(3)?),
+                ],
             )?;
-            let mut ins = id_tx.prepare(
-                "INSERT OR IGNORE INTO citizen_profile_updates (id, account_id, changed_fields_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut rows = sel.query([])?;
-            while let Some(r) = rows.next()? {
-                let changed = ins.execute(params![
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ])?;
-                rep.profile_updates_migrated += changed;
-            }
+            rep.profile_updates_migrated += changed as usize;
         }
 
-        id_tx.commit()?;
-    }
+        Ok(())
+    })?;
 
-    let _ = id_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    set_owner_only_permissions(identity_db_path)?;
+    let _ = id_db.checkpoint_wal();
 
     // Remove as tabelas PII do banco público dentro de transação atômica
-    {
-        let pub_tx = pub_conn.transaction()?;
+    pub_db.in_transaction(|pub_tx| {
         for (present, tbl) in [
             (has_updates, "citizen_profile_updates"),
             (has_stays, "citizen_temporary_stays"),
@@ -392,18 +437,23 @@ pub fn migrate_identity(
             (has_accounts, "citizen_accounts"),
         ] {
             if present {
-                pub_tx.execute_batch(&format!("DROP TABLE IF EXISTS {tbl};"))?;
+                pub_tx.execute(&format!("DROP TABLE IF EXISTS {tbl}"), &[])?;
                 rep.tables_dropped.push(String::from(tbl));
             }
         }
-        pub_tx.commit()?;
-    }
+        Ok(())
+    })?;
 
-    let remaining: i64 = pub_conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'citizen_%'",
-        [],
-        |r| r.get(0),
-    )?;
+    let remaining_sql = if pub_db.is_postgres() {
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name LIKE 'citizen_%'"
+    } else {
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'citizen_%'"
+    };
+    let remaining: i64 = pub_db
+        .query_opt(remaining_sql, &[])?
+        .ok_or_else(|| StoreError::BadRequest(String::from("Falha ao contar tabelas citizen_.")))?
+        .get_i64(0)?;
     rep.remaining_citizen_tables_in_public_db = remaining as usize;
 
     Ok(rep)
@@ -459,12 +509,31 @@ pub async fn re_enrich_offline(
             db_path.display()
         )));
     }
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    re_enrich_offline_db(
+        &db,
+        &db_path.display().to_string(),
+        static_dir,
+        limit,
+        online,
+        dry_run,
+    )
+    .await
+}
+
+/// Versão dual-SQL de [`re_enrich_offline`] operando sobre [`CivicSqlDb`].
+pub async fn re_enrich_offline_db(
+    db: &CivicSqlDb,
+    db_label: &str,
+    static_dir: &Path,
+    limit: Option<usize>,
+    online: bool,
+    dry_run: bool,
+) -> StoreResult<ReEnrichOfflineReport> {
+    db.init_schema()?;
 
     let targets: Vec<OfflineMunTarget> = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-
-        let mut stmt = conn.prepare(
+        let rows = db.query_rows(
             "SELECT t.id,
                     COALESCE(t.ibge_code, ''),
                     t.name,
@@ -478,54 +547,19 @@ pub async fn re_enrich_offline(
                AND p.detail LIKE 'Modo offline%'
              GROUP BY t.id, t.ibge_code, t.name, t.parent_id, t.centroid_lat, t.centroid_lon
              ORDER BY offline_sources DESC, t.id ASC",
-        )?;
-
-        struct OfflineMunRow {
-            tid: String,
-            ibge_code: String,
-            name: String,
-            parent_id: String,
-            lat: Option<f64>,
-            lon: Option<f64>,
-            offline_cnt: i64,
-        }
-
-        let rows: Vec<OfflineMunRow> = stmt
-            .query_map([], |r| {
-                Ok(OfflineMunRow {
-                    tid: r.get(0)?,
-                    ibge_code: r.get(1)?,
-                    name: r.get(2)?,
-                    parent_id: r.get(3)?,
-                    lat: r.get(4)?,
-                    lon: r.get(5)?,
-                    offline_cnt: r.get(6)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut pop_stmt = conn.prepare(
-            "SELECT metric_value_x10000 FROM territory_indicators
-             WHERE territory_id = ?1 AND metric_key = 'populacao_total'
-             ORDER BY reference_year DESC LIMIT 1",
-        )?;
-        let mut dom_stmt = conn.prepare(
-            "SELECT metric_value_x10000 FROM territory_indicators
-             WHERE territory_id = ?1 AND metric_key = 'domicilios_ocupados'
-             ORDER BY reference_year DESC LIMIT 1",
+            &[],
         )?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let OfflineMunRow {
-                tid,
-                ibge_code,
-                name,
-                parent_id,
-                lat,
-                lon,
-                offline_cnt,
-            } = row;
+            let tid = row.get_string(0)?;
+            let ibge_code = row.get_string(1)?;
+            let name = row.get_string(2)?;
+            let parent_id = row.get_string(3)?;
+            let lat = row.get_opt_f64(4)?;
+            let lon = row.get_opt_f64(5)?;
+            let offline_cnt = row.get_i64(6)?;
+
             let uf = parent_id
                 .strip_prefix("br-")
                 .filter(|s| s.len() == 2)
@@ -533,15 +567,25 @@ pub async fn re_enrich_offline(
                 .or_else(|| find_state_by_ibge_prefix(&ibge_code).map(|s| s.uf.to_owned()))
                 .unwrap_or_else(|| String::from("BR"));
 
-            let pop = pop_stmt
-                .query_row([&tid], |r| r.get::<_, i64>(0))
-                .optional()?
+            let pop = db
+                .query_opt(
+                    "SELECT metric_value_x10000 FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+                     ORDER BY reference_year DESC LIMIT 1",
+                    &[SqlParam::from(&tid)],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
                 .map(unscale_metric_x10000)
                 .filter(|&v| v > 0.0)
                 .unwrap_or(50_000.0);
-            let dom = dom_stmt
-                .query_row([&tid], |r| r.get::<_, i64>(0))
-                .optional()?
+            let dom = db
+                .query_opt(
+                    "SELECT metric_value_x10000 FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'domicilios_ocupados'
+                     ORDER BY reference_year DESC LIMIT 1",
+                    &[SqlParam::from(&tid)],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
                 .map(unscale_metric_x10000)
                 .filter(|&v| v > 0.0)
                 .unwrap_or_else(|| (pop / 2.85).round());
@@ -569,7 +613,7 @@ pub async fn re_enrich_offline(
     let sample_limit = 20_usize.min(selected.len());
 
     let mut report = ReEnrichOfflineReport {
-        db_path: db_path.display().to_string(),
+        db_path: String::from(db_label),
         static_dir: static_dir.display().to_string(),
         dry_run,
         online,
@@ -624,7 +668,7 @@ pub async fn re_enrich_offline(
             preloaded_divisions: None,
         };
 
-        match enrich_municipality_full_detail(db_path, &params_in).await {
+        match enrich_municipality_full_detail_db(db, &params_in).await {
             Ok(_) => {
                 report.municipalities_succeeded += 1;
             }
@@ -642,6 +686,7 @@ pub async fn re_enrich_offline(
 
 #[cfg(test)]
 mod tests {
+    use capiba_store::db::open_connection;
     use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_chain};
     use capiba_store::territory_repo::upsert_data_provenance;
 

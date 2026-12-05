@@ -11,16 +11,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{Connection, init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde_json::{Value, json};
 
 use crate::common::bairro_match::{
-    BairroIndex, TargetMunicipalities, TargetMunicipality, find_managing_authority_for_domain,
-    resolve_target_municipalities,
+    BairroIndex, TargetMunicipalities, TargetMunicipality, find_managing_authority_for_domain_db,
+    resolve_target_municipalities_db,
 };
 use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{build_http_client, percent_encode_query};
@@ -234,57 +233,38 @@ pub fn parse_mapas_culturais_json_items(raw_json: &str) -> Result<Vec<CulturalSp
     Ok(out)
 }
 
-fn persist_municipality_spaces(
-    conn: &mut Connection,
+fn persist_municipality_spaces_db(
+    db: &CivicSqlDb,
     mun: &TargetMunicipality,
     spaces: &[CulturalSpaceRecord],
     payload_sha256: &str,
     source_url: &str,
     now: &str,
 ) -> StoreResult<(usize, usize)> {
-    let bairro_idx = BairroIndex::load_for_municipalities(conn, &[mun.id.as_str()])?;
-    let tx = conn.transaction()?;
-
-    tx.execute(
-        "DELETE FROM public_facilities
-         WHERE source_name = 'mapas_culturais_minc'
-           AND (
-             territory_id = ?1
-             OR territory_id IN (SELECT id FROM territories WHERE parent_id = ?1)
-             OR territory_id IN (
-                 SELECT id FROM territories WHERE parent_id IN (SELECT id FROM territories WHERE parent_id = ?1)
-             )
-           )",
-        [&mun.id],
-    )?;
-
-    let mut inserted = 0_usize;
-    let mut bairro_matches = 0_usize;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO public_facilities
-             (id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, address, lat, lon, source_name, external_id, metadata_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'cultura_esporte_lazer', ?5, ?6, ?7, ?8, ?9, 'mapas_culturais_minc', ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-               territory_id = excluded.territory_id,
-               facility_type = excluded.facility_type,
-               managing_sphere = excluded.managing_sphere,
-               managing_authority_id = excluded.managing_authority_id,
-               name = excluded.name,
-               address = excluded.address,
-               lat = excluded.lat,
-               lon = excluded.lon,
-               metadata_json = excluded.metadata_json,
-               updated_at = excluded.updated_at",
+    let bairro_idx = BairroIndex::load_for_municipalities_db(db, &[mun.id.as_str()])?;
+    db.in_transaction(|tx| {
+        tx.execute(
+            "DELETE FROM public_facilities
+             WHERE source_name = 'mapas_culturais_minc'
+               AND (
+                 territory_id = ?1
+                 OR territory_id IN (SELECT id FROM territories WHERE parent_id = ?1)
+                 OR territory_id IN (
+                     SELECT id FROM territories WHERE parent_id IN (SELECT id FROM territories WHERE parent_id = ?1)
+                 )
+               )",
+            &[SqlParam::from(&mun.id)],
         )?;
 
+        let mut inserted = 0_usize;
+        let mut bairro_matches = 0_usize;
         for rec in spaces.iter().take(MAX_SPACES_PER_MUNICIPALITY) {
             let tid = bairro_idx.resolve(&mun.id, rec.bairro_raw.as_deref());
             if tid != mun.id {
                 bairro_matches += 1;
             }
             let auth_id =
-                find_managing_authority_for_domain(&tx, &mun.id, "cultura_esporte_lazer");
+                find_managing_authority_for_domain_db(tx, &mun.id, "cultura_esporte_lazer");
             let fid = format!("fac-mc-{}-{}", mun.ibge7, rec.external_id);
             let meta = json!({
                 "source": "Rede Mapas Culturais / MinC",
@@ -295,57 +275,72 @@ fn persist_municipality_spaces(
             })
             .to_string();
 
-            stmt.execute(params![
-                fid,
-                tid,
-                rec.facility_type,
-                rec.managing_sphere,
-                auth_id,
-                rec.name,
-                rec.address,
-                rec.lat,
-                rec.lon,
-                rec.external_id,
-                meta,
-                now,
-            ])?;
+            tx.execute(
+                "INSERT INTO public_facilities
+                 (id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, address, lat, lon, source_name, external_id, metadata_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'cultura_esporte_lazer', ?5, ?6, ?7, ?8, ?9, 'mapas_culturais_minc', ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   territory_id = excluded.territory_id,
+                   facility_type = excluded.facility_type,
+                   managing_sphere = excluded.managing_sphere,
+                   managing_authority_id = excluded.managing_authority_id,
+                   name = excluded.name,
+                   address = excluded.address,
+                   lat = excluded.lat,
+                   lon = excluded.lon,
+                   metadata_json = excluded.metadata_json,
+                   updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(&fid),
+                    SqlParam::from(&tid),
+                    SqlParam::from(rec.facility_type),
+                    SqlParam::from(rec.managing_sphere),
+                    SqlParam::from(auth_id),
+                    SqlParam::from(&rec.name),
+                    SqlParam::from(rec.address.as_deref()),
+                    SqlParam::from(rec.lat),
+                    SqlParam::from(rec.lon),
+                    SqlParam::from(&rec.external_id),
+                    SqlParam::from(&meta),
+                    SqlParam::from(now),
+                ],
+            )?;
             inserted += 1;
         }
-    }
 
-    let status = if spaces.is_empty() {
-        "measured_zero"
-    } else {
-        "ingested"
-    };
-    let detail = if spaces.is_empty() {
-        "Consulta Mapas Culturais / MinC concluída com 0 espaços cadastrados no município."
-            .to_owned()
-    } else {
-        format!(
-            "{} espaços culturais e esportivos oficiais indexados via Mapas Culturais / MinC ({} armazenados em public_facilities).",
-            spaces.len(),
-            inserted
-        )
-    };
+        let status = if spaces.is_empty() {
+            "measured_zero"
+        } else {
+            "ingested"
+        };
+        let detail = if spaces.is_empty() {
+            "Consulta Mapas Culturais / MinC concluída com 0 espaços cadastrados no município."
+                .to_owned()
+        } else {
+            format!(
+                "{} espaços culturais e esportivos oficiais indexados via Mapas Culturais / MinC ({} armazenados em public_facilities).",
+                spaces.len(),
+                inserted
+            )
+        };
 
-    upsert_data_provenance(
-        &tx,
-        &mun.id,
-        "B",
-        "mapas_culturais",
-        "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
-        status,
-        Some(2025),
-        spaces.len() as i64,
-        Some(source_url),
-        Some(payload_sha256),
-        &detail,
-        now,
-    )?;
+        upsert_data_provenance_db(
+            tx,
+            &mun.id,
+            "B",
+            "mapas_culturais",
+            "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
+            status,
+            Some(2025),
+            spaces.len() as i64,
+            Some(source_url),
+            Some(payload_sha256),
+            &detail,
+            now,
+        )?;
 
-    tx.commit()?;
-    Ok((inserted, bairro_matches))
+        Ok((inserted, bairro_matches))
+    })
 }
 
 async fn fetch_municipality_mapas_culturais(
@@ -397,9 +392,17 @@ pub fn import_mapas_culturais_json(
     json_path: &Path,
     uf_filter: Option<&str>,
 ) -> StoreResult<AxisBSyncReport> {
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let targets = resolve_target_municipalities(&conn, uf_filter)?;
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    import_mapas_culturais_json_db(&db, json_path, uf_filter)
+}
+
+pub fn import_mapas_culturais_json_db(
+    db: &CivicSqlDb,
+    json_path: &Path,
+    uf_filter: Option<&str>,
+) -> StoreResult<AxisBSyncReport> {
+    db.init_schema()?;
+    let targets = resolve_target_municipalities_db(db, uf_filter)?;
     let raw = std::fs::read_to_string(json_path).map_err(|e| {
         StoreError::BadRequest(format!(
             "Falha ao ler JSON Mapas Culturais '{}': {e}",
@@ -458,8 +461,8 @@ pub fn import_mapas_culturais_json(
 
     for (idx, spaces) in by_mun_idx {
         let mun = &targets.list[idx];
-        let (ins, b_matches) = persist_municipality_spaces(
-            &mut conn,
+        let (ins, b_matches) = persist_municipality_spaces_db(
+            db,
             mun,
             &spaces,
             &digest,
@@ -484,9 +487,18 @@ pub async fn sync_mapas_culturais(
     limit: Option<usize>,
     online: bool,
 ) -> StoreResult<AxisBSyncReport> {
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let targets: TargetMunicipalities = resolve_target_municipalities(&conn, uf_filter)?;
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_mapas_culturais_db(&db, uf_filter, limit, online).await
+}
+
+pub async fn sync_mapas_culturais_db(
+    db: &CivicSqlDb,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    online: bool,
+) -> StoreResult<AxisBSyncReport> {
+    db.init_schema()?;
+    let targets: TargetMunicipalities = resolve_target_municipalities_db(db, uf_filter)?;
     let now = utc_now_iso();
 
     let selected: Vec<&TargetMunicipality> = match limit {
@@ -524,8 +536,8 @@ pub async fn sync_mapas_culturais(
         for mun in &selected {
             let detail =
                 "Modo offline: execute `capiba-etl --online --sync-mapas-culturais` ou `--import-mapas-culturais <json>`.";
-            upsert_data_provenance(
-                &conn,
+            upsert_data_provenance_db(
+                db,
                 &mun.id,
                 "B",
                 "mapas_culturais",
@@ -550,8 +562,8 @@ pub async fn sync_mapas_culturais(
         match fetch_municipality_mapas_culturais(&client, mun).await {
             Ok((spaces, digest, src_url)) => {
                 rep.records_read += spaces.len();
-                let (ins, b_matches) = persist_municipality_spaces(
-                    &mut conn,
+                let (ins, b_matches) = persist_municipality_spaces_db(
+                    db,
                     mun,
                     &spaces,
                     &digest,
@@ -568,8 +580,8 @@ pub async fn sync_mapas_culturais(
             }
             Err(err_msg) => {
                 rep.municipalities_unavailable += 1;
-                upsert_data_provenance(
-                    &conn,
+                upsert_data_provenance_db(
+                    db,
                     &mun.id,
                     "B",
                     "mapas_culturais",
@@ -601,6 +613,7 @@ pub async fn sync_mapas_culturais(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
     use crate::connectors::test_helpers::setup_axis_b_test_db;
 
     #[test]

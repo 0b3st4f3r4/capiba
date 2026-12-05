@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use axum::http::HeaderMap;
 use capiba_core::sha256::{hmac_sha256, sha256};
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
+#[cfg(feature = "postgres")]
+use capiba_etl::brazil::{ensure_national_foundation_db, seed_fallback_municipalities_catalog_db};
 use capiba_federation::{
     AllostaticCareLedger, CustodyHeads, CustodyLedger, FederationError, GuardianNodeInfo,
     HyParViewOverlay, LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig, SolarWatchdogEngine,
@@ -597,7 +599,22 @@ impl AppState {
         let mtls = MtlsConfig::from_env_source(env);
         let federation_client = FederationClientConfig::from_env_source(env)?;
 
-        let mut state = Self::new_with_paths_and_role(
+        let oltp_backend = env
+            .get("CAPIBA_OLTP_BACKEND")
+            .unwrap_or_else(|| String::from("sqlite"))
+            .trim()
+            .to_ascii_lowercase();
+        let use_postgres = match oltp_backend.as_str() {
+            "" | "sqlite" | "sqlite_wal" => false,
+            "postgres" | "postgresql" | "postgres_mvcc" => true,
+            other => {
+                return Err(StoreError::BadRequest(format!(
+                    "CAPIBA_OLTP_BACKEND inválido ('{other}'); use 'sqlite' ou 'postgres'."
+                )));
+            }
+        };
+
+        let mut state = Self::new_with_paths_and_role_inner(
             db_path,
             identity_db_path,
             custody_path,
@@ -607,54 +624,42 @@ impl AppState {
             identity_pepper,
             &signing_seed,
             role,
+            !use_postgres,
         )?;
-        let oltp_backend = env
-            .get("CAPIBA_OLTP_BACKEND")
-            .unwrap_or_else(|| String::from("sqlite"))
-            .trim()
-            .to_ascii_lowercase();
-        match oltp_backend.as_str() {
-            "" | "sqlite" | "sqlite_wal" => {}
-            "postgres" | "postgresql" | "postgres_mvcc" => {
-                #[cfg(feature = "postgres")]
-                {
-                    let pg_url = env
-                        .get("CAPIBA_DATABASE_URL")
+        if use_postgres {
+            #[cfg(feature = "postgres")]
+            {
+                let pg_url = env
+                    .get("CAPIBA_DATABASE_URL")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        StoreError::BadRequest(String::from(
+                            "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
+                        ))
+                    })?;
+                let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
+                state.oltp = Arc::new(pg_civic.clone());
+                if role.has_identity_db() {
+                    let pg_id_url = env
+                        .get("CAPIBA_IDENTITY_DATABASE_URL")
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
                             StoreError::BadRequest(String::from(
-                                "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
+                                "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
                             ))
                         })?;
-                    let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
-                    state.oltp = Arc::new(pg_civic.clone());
-                    if role.has_identity_db() {
-                        let pg_id_url = env
-                            .get("CAPIBA_IDENTITY_DATABASE_URL")
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                StoreError::BadRequest(String::from(
-                                    "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
-                                ))
-                            })?;
-                        let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
-                        state.identity_store = Some(Arc::new(pg_id.clone()));
-                        state.pg_identity = Some(pg_id);
-                    }
-                    state.pg_civic = Some(pg_civic);
+                    let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
+                    state.identity_store = Some(Arc::new(pg_id.clone()));
+                    state.pg_identity = Some(pg_id);
                 }
-                #[cfg(not(feature = "postgres"))]
-                {
-                    return Err(StoreError::BadRequest(String::from(
-                        "CAPIBA_OLTP_BACKEND=postgres requer capiba-api compilado com --features postgres.",
-                    )));
-                }
+                state.pg_civic = Some(pg_civic);
             }
-            other => {
-                return Err(StoreError::BadRequest(format!(
-                    "CAPIBA_OLTP_BACKEND inválido ('{other}'); use 'sqlite' ou 'postgres'."
+            #[cfg(not(feature = "postgres"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "CAPIBA_OLTP_BACKEND=postgres requer capiba-api compilado com --features postgres.",
                 )));
             }
         }
@@ -787,19 +792,48 @@ impl AppState {
         signing_seed: &str,
         role: NodeRole,
     ) -> StoreResult<Self> {
-        if role.is_read_replica() {
-            let _ro = open_readonly_connection(&db_path)?;
-        } else {
-            let conn = open_connection(&db_path)?;
-            init_schema(&conn)?;
-            ensure_national_foundation(&conn)?;
-            seed_fallback_municipalities_catalog(&conn)?;
-            let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
-        }
+        Self::new_with_paths_and_role_inner(
+            db_path,
+            identity_db_path,
+            custody_path,
+            static_data_dir,
+            web_dir,
+            salt,
+            identity_pepper,
+            signing_seed,
+            role,
+            true,
+        )
+    }
 
-        if role.has_identity_db() {
-            let id_conn = open_identity_connection(&identity_db_path)?;
-            init_identity_schema(&id_conn)?;
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_paths_and_role_inner(
+        db_path: PathBuf,
+        identity_db_path: PathBuf,
+        custody_path: PathBuf,
+        static_data_dir: PathBuf,
+        web_dir: PathBuf,
+        salt: String,
+        identity_pepper: String,
+        signing_seed: &str,
+        role: NodeRole,
+        open_sqlite: bool,
+    ) -> StoreResult<Self> {
+        if open_sqlite {
+            if role.is_read_replica() {
+                let _ro = open_readonly_connection(&db_path)?;
+            } else {
+                let conn = open_connection(&db_path)?;
+                init_schema(&conn)?;
+                ensure_national_foundation(&conn)?;
+                seed_fallback_municipalities_catalog(&conn)?;
+                let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
+            }
+
+            if role.has_identity_db() {
+                let id_conn = open_identity_connection(&identity_db_path)?;
+                init_identity_schema(&id_conn)?;
+            }
         }
 
         let ed_signing_seed_bytes = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
@@ -875,6 +909,18 @@ impl AppState {
                 && !self.role.is_read_replica()
             {
                 pg.init_schema().await?;
+                let sql_db = pg.sql_db();
+                tokio::task::spawn_blocking(move || -> StoreResult<()> {
+                    ensure_national_foundation_db(&sql_db)?;
+                    seed_fallback_municipalities_catalog_db(&sql_db)?;
+                    let _ = capiba_store::notifications_repo::sync_notifications_from_data_db(
+                        &sql_db,
+                        None,
+                    );
+                    Ok(())
+                })
+                .await
+                .map_err(|e| StoreError::BadRequest(format!("Erro ao inicializar fundação PG: {e}")))??;
             }
             if let Some(ref pg_id) = self.pg_identity {
                 pg_id.init_identity_schema().await?;

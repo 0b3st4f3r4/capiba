@@ -1,38 +1,119 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use capiba_etl::connectors::channels::seed_verified_federal_channels;
+use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
-use capiba_etl::connectors::ibge::ingest_ibge_official_bairros;
+use capiba_etl::connectors::ibge::ingest_ibge_official_bairros_db;
 use capiba_etl::connectors::ibge_malhas_bairros::{
-    sync_ibge_bairros_geojson, sync_ibge_multilayer_rural_batch,
+    sync_ibge_bairros_geojson_db, sync_ibge_multilayer_rural_batch_db,
 };
-use capiba_etl::connectors::inep::{import_inep_schools_csv, sync_inep_schools};
+use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
 use capiba_etl::connectors::mapas_culturais::{
-    import_mapas_culturais_json, sync_mapas_culturais,
+    import_mapas_culturais_json_db, sync_mapas_culturais_db,
 };
-use capiba_etl::connectors::oscs::sync_oscs_ipea;
-use capiba_etl::connectors::outcomes::sync_outcomes_batch;
-use capiba_etl::connectors::pncp::sync_pncp_and_qsa;
-use capiba_etl::connectors::qsa::sync_qsa_for_contractors;
-use capiba_etl::connectors::senado::ingest_senado_mandates;
-use capiba_etl::connectors::sipia::sync_sipia_cts;
-use capiba_etl::connectors::suas::sync_suas_mds;
+use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
+use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
+use capiba_etl::connectors::pncp::sync_pncp_and_qsa_db;
+use capiba_etl::connectors::qsa::sync_qsa_for_contractors_db;
+use capiba_etl::connectors::senado::ingest_senado_mandates_db;
+use capiba_etl::connectors::sipia::sync_sipia_cts_db;
+use capiba_etl::connectors::suas::sync_suas_mds_db;
 use capiba_etl::connectors::tse::{
-    TseDumpSyncInput, import_tse_candidates_csv, sync_tse_cycles, sync_tse_dump,
+    TseDumpSyncInput, import_tse_candidates_csv_db, sync_tse_cycles_db, sync_tse_dump_db,
 };
-use capiba_etl::corpus_bundle::{apply_corpus_bundle, export_corpus_bundle};
-use capiba_etl::lakehouse_sync::sync_lakehouse;
+use capiba_etl::corpus_bundle::{apply_corpus_bundle_db, export_corpus_bundle_db};
+use capiba_etl::lakehouse_sync::sync_lakehouse_from_db;
 use capiba_etl::maintenance::{
-    migrate_identity, purge_synthetic, re_enrich_offline,
+    migrate_identity_db, purge_synthetic_db, re_enrich_offline_db,
 };
 use capiba_etl::national::orchestrator::{
     ActivateMunicipalityInput, DEFAULT_MIN_ACTIVATION_POPULATION,
-    activate_municipalities_above_population, activate_municipality, run_national_brazil_etl,
-    sync_ibge_national_catalog,
+    activate_municipalities_above_population_db, activate_municipality_db, run_national_brazil_etl,
+    run_national_brazil_etl_db, sync_ibge_national_catalog_db,
 };
 use capiba_etl::EtlOptions;
+use capiba_store::sql_db::CivicSqlDb;
+
+fn resolve_postgres_url(explicit_url: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(u) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(u.to_owned()));
+    }
+    let backend = capiba_store::env_file::get_env_var("CAPIBA_OLTP_BACKEND")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let env_pg = capiba_store::env_file::get_env_var("CAPIBA_POSTGRES_URL")
+        .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_DATABASE_URL"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if backend == "postgres" || backend == "postgresql" {
+        return env_pg.map(Some).ok_or_else(|| {
+            String::from(
+                "CAPIBA_OLTP_BACKEND=postgres exige --postgres-url, CAPIBA_POSTGRES_URL ou CAPIBA_DATABASE_URL definida.",
+            )
+        });
+    }
+    Ok(capiba_store::env_file::get_env_var("CAPIBA_POSTGRES_URL")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn open_cli_db(postgres_url: Option<&str>, db_path: &Path) -> Result<(CivicSqlDb, String), String> {
+    if let Some(pg_url) = resolve_postgres_url(postgres_url)? {
+        #[cfg(feature = "postgres")]
+        {
+            let db = CivicSqlDb::connect_postgres(&pg_url).map_err(|e| e.to_string())?;
+            return Ok((db, String::from("postgres")));
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = pg_url;
+            return Err(String::from(
+                "Backend PostgreSQL solicitado, mas este binário capiba-etl foi compilado sem `--features postgres`.",
+            ));
+        }
+    }
+    let db = CivicSqlDb::open_sqlite(db_path).map_err(|e| e.to_string())?;
+    Ok((db, db_path.display().to_string()))
+}
+
+fn open_identity_cli_db(
+    identity_postgres_url: Option<&str>,
+    identity_db_path: Option<&Path>,
+) -> Result<(CivicSqlDb, String), String> {
+    let env_id_pg = capiba_store::env_file::get_env_var("CAPIBA_IDENTITY_POSTGRES_URL")
+        .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_IDENTITY_DATABASE_URL"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let pg_opt = identity_postgres_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(env_id_pg);
+    if let Some(pg_url) = pg_opt {
+        #[cfg(feature = "postgres")]
+        {
+            let db = CivicSqlDb::connect_postgres(&pg_url).map_err(|e| e.to_string())?;
+            return Ok((db, String::from("postgres_identity")));
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = pg_url;
+            return Err(String::from(
+                "Backend PostgreSQL de identidade solicitado, mas `capiba-etl` foi compilado sem `--features postgres`.",
+            ));
+        }
+    }
+    let Some(id_path) = identity_db_path else {
+        return Err(String::from(
+            "Informe --identity-db <identity_db> ou --identity-postgres-url <url>",
+        ));
+    };
+    let id_conn = capiba_store::db::open_identity_connection(id_path).map_err(|e| e.to_string())?;
+    let db = CivicSqlDb::from_sqlite_connection(id_conn);
+    Ok((db, id_path.display().to_string()))
+}
 
 async fn handle_subcommand() -> Option<i32> {
     let mut raw_args = std::env::args().skip(1).peekable();
@@ -52,27 +133,44 @@ async fn handle_subcommand() -> Option<i32> {
     match cmd.as_str() {
         "purge-synthetic" | "migrate-identity" => {
             let mut db_path: Option<PathBuf> = None;
+            let mut postgres_url: Option<String> = None;
             let mut identity_db_path: Option<PathBuf> = None;
+            let mut identity_postgres_url: Option<String> = None;
 
             while let Some(arg) = raw_args.next() {
                 match arg.as_str() {
                     "--db" | "--db-path" => {
                         db_path = raw_args.next().map(PathBuf::from);
                     }
+                    "--postgres-url" => {
+                        postgres_url = raw_args.next();
+                    }
                     "--identity-db" => {
                         identity_db_path = raw_args.next().map(PathBuf::from);
+                    }
+                    "--identity-postgres-url" => {
+                        identity_postgres_url = raw_args.next();
                     }
                     _ => {}
                 }
             }
 
-            let Some(db) = db_path else {
-                eprintln!("Uso: capiba-etl {cmd} --db <caminho_db>");
+            let pg_resolved = resolve_postgres_url(postgres_url.as_deref());
+            if pg_resolved.as_ref().ok().and_then(|o| o.as_ref()).is_none() && db_path.is_none() {
+                eprintln!("Uso: capiba-etl {cmd} (--db <caminho_db> | --postgres-url <url>)");
                 return Some(1);
+            }
+            let fallback_db = db_path.unwrap_or_else(|| PathBuf::from("data/capiba_brasil.db"));
+            let (db, db_label) = match open_cli_db(postgres_url.as_deref(), &fallback_db) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return Some(1);
+                }
             };
 
             if cmd == "purge-synthetic" {
-                return match purge_synthetic(&db) {
+                return match purge_synthetic_db(&db, &db_label) {
                     Ok(rep) => {
                         println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                         Some(0)
@@ -84,13 +182,17 @@ async fn handle_subcommand() -> Option<i32> {
                 };
             }
 
-            let Some(id_db) = identity_db_path else {
-                eprintln!(
-                    "Uso: capiba-etl migrate-identity --db <public_db> --identity-db <identity_db>"
-                );
-                return Some(1);
+            let (id_db, id_label) = match open_identity_cli_db(
+                identity_postgres_url.as_deref(),
+                identity_db_path.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Uso: capiba-etl migrate-identity --db <public_db> --identity-db <identity_db> ({err})");
+                    return Some(1);
+                }
             };
-            match migrate_identity(&db, &id_db) {
+            match migrate_identity_db(&db, &id_db, &db_label, &id_label) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     Some(0)
@@ -103,6 +205,7 @@ async fn handle_subcommand() -> Option<i32> {
         }
         "sync-tse-dump" => {
             let mut db_path: Option<PathBuf> = None;
+            let mut postgres_url: Option<String> = None;
             let mut cand_zip: Option<PathBuf> = None;
             let mut votes_zip: Option<PathBuf> = None;
             let mut year: Option<i64> = None;
@@ -113,6 +216,7 @@ async fn handle_subcommand() -> Option<i32> {
             while let Some(arg) = raw_args.next() {
                 match arg.as_str() {
                     "--db" | "--db-path" => db_path = raw_args.next().map(PathBuf::from),
+                    "--postgres-url" => postgres_url = raw_args.next(),
                     "--cand-zip" => cand_zip = raw_args.next().map(PathBuf::from),
                     "--votes-zip" => votes_zip = raw_args.next().map(PathBuf::from),
                     "--year" => {
@@ -125,11 +229,26 @@ async fn handle_subcommand() -> Option<i32> {
                 }
             }
 
-            let (Some(db), Some(cand), Some(yr)) = (db_path, cand_zip, year) else {
+            let pg_resolved = resolve_postgres_url(postgres_url.as_deref());
+            let (Some(cand), Some(yr)) = (cand_zip, year) else {
                 eprintln!(
-                    "Uso: capiba-etl sync-tse-dump --db <path> --cand-zip <zip> [--votes-zip <zip>] --year <2022|2024|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>]"
+                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) --cand-zip <zip> [--votes-zip <zip>] --year <2022|2024|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>]"
                 );
                 return Some(1);
+            };
+            if pg_resolved.as_ref().ok().and_then(|o| o.as_ref()).is_none() && db_path.is_none() {
+                eprintln!(
+                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) --cand-zip <zip> ..."
+                );
+                return Some(1);
+            }
+            let fallback_db = db_path.unwrap_or_else(|| PathBuf::from("data/capiba_brasil.db"));
+            let (db, _) = match open_cli_db(postgres_url.as_deref(), &fallback_db) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return Some(1);
+                }
             };
 
             let input = TseDumpSyncInput {
@@ -140,7 +259,7 @@ async fn handle_subcommand() -> Option<i32> {
                 expected_votes_sha256: expected_votes_sha256.as_deref(),
                 uf_filter: uf_filter.as_deref(),
             };
-            match sync_tse_dump(&db, &input) {
+            match sync_tse_dump_db(&db, &input) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     Some(0)
@@ -153,6 +272,7 @@ async fn handle_subcommand() -> Option<i32> {
         }
         "re-enrich-offline" => {
             let mut db_path: Option<PathBuf> = None;
+            let mut postgres_url: Option<String> = None;
             let mut static_dir: Option<PathBuf> = None;
             let mut limit: Option<usize> = None;
             let mut online = false;
@@ -161,6 +281,7 @@ async fn handle_subcommand() -> Option<i32> {
             while let Some(arg) = raw_args.next() {
                 match arg.as_str() {
                     "--db" | "--db-path" => db_path = raw_args.next().map(PathBuf::from),
+                    "--postgres-url" => postgres_url = raw_args.next(),
                     "--static-dir" => static_dir = raw_args.next().map(PathBuf::from),
                     "--limit" => {
                         limit = raw_args.next().and_then(|v| v.trim().parse::<usize>().ok());
@@ -171,15 +292,24 @@ async fn handle_subcommand() -> Option<i32> {
                 }
             }
 
-            let Some(db) = db_path else {
+            let pg_resolved = resolve_postgres_url(postgres_url.as_deref());
+            if pg_resolved.as_ref().ok().and_then(|o| o.as_ref()).is_none() && db_path.is_none() {
                 eprintln!(
-                    "Uso: capiba-etl re-enrich-offline --db <path> --static-dir <dir> [--limit <N>] [--online] [--dry-run]"
+                    "Uso: capiba-etl re-enrich-offline (--db <path> | --postgres-url <url>) --static-dir <dir> [--limit <N>] [--online] [--dry-run]"
                 );
                 return Some(1);
+            }
+            let fallback_db = db_path.unwrap_or_else(|| PathBuf::from("data/capiba_brasil.db"));
+            let (db, db_label) = match open_cli_db(postgres_url.as_deref(), &fallback_db) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return Some(1);
+                }
             };
             let stat = static_dir.unwrap_or_else(|| EtlOptions::default().static_dir);
 
-            match re_enrich_offline(&db, &stat, limit, online, dry_run).await {
+            match re_enrich_offline_db(&db, &db_label, &stat, limit, online, dry_run).await {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     Some(0)
@@ -229,6 +359,7 @@ async fn main() {
 
     let mut opts = EtlOptions::default();
     let mut explicit_db_path = capiba_store::env_file::get_env_var("CAPIBA_DB_PATH").is_some();
+    let mut postgres_url: Option<String> = None;
     let mut ibge_code: Option<String> = None;
     let mut city_name: Option<String> = None;
     let mut city_uf: Option<String> = None;
@@ -312,6 +443,9 @@ async fn main() {
             "--export-corpus-bundle" => export_corpus_dir = args.next().map(PathBuf::from),
             "--apply-corpus-bundle" => apply_corpus_dir = args.next().map(PathBuf::from),
             "--signing-seed" => signing_seed_arg = args.next(),
+            "--postgres-url" => {
+                postgres_url = args.next();
+            }
             "--db-path" => {
                 if let Some(v) = args.next() {
                     opts.db_path = PathBuf::from(v);
@@ -334,8 +468,25 @@ async fn main() {
         opts.db_path = PathBuf::from("data/capiba_brasil.db");
     }
 
+    let resolved_pg = match resolve_postgres_url(postgres_url.as_deref()) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
+    let is_postgres = resolved_pg.is_some();
+
+    let (db, db_label) = match open_cli_db(resolved_pg.as_deref(), &opts.db_path) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("Erro ao conectar banco ETL: {err}");
+            std::process::exit(1);
+        }
+    };
+
     if sync_lakehouse_flag {
-        match sync_lakehouse(&opts.db_path, &opts.static_dir, lakehouse_dir_arg.as_deref()).await {
+        match sync_lakehouse_from_db(&db, &opts.static_dir, lakehouse_dir_arg.as_deref()).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -351,7 +502,7 @@ async fn main() {
         let seed = signing_seed_arg
             .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_CORPUS_SIGNING_SEED"))
             .or_else(|| capiba_store::env_file::get_env_var("CAPIBA_SIGNING_SEED"));
-        match export_corpus_bundle(&opts.db_path, &opts.static_dir, &out_dir, seed.as_deref()) {
+        match export_corpus_bundle_db(&db, &opts.static_dir, &out_dir, seed.as_deref()) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -364,7 +515,8 @@ async fn main() {
     }
 
     if let Some(in_dir) = apply_corpus_dir {
-        match apply_corpus_bundle(&opts.db_path, &opts.static_dir, &in_dir, &[]) {
+        let staging_dir = in_dir.join(".staging");
+        match apply_corpus_bundle_db(&db, &db_label, &staging_dir, &opts.static_dir, &in_dir, &[]) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -377,8 +529,8 @@ async fn main() {
     }
 
     if let Some(min_pop) = activate_above_pop {
-        match activate_municipalities_above_population(
-            &opts.db_path,
+        match activate_municipalities_above_population_db(
+            &db,
             &opts.static_dir,
             min_pop,
             opts.online,
@@ -397,8 +549,8 @@ async fn main() {
     }
 
     if sync_suas {
-        match sync_suas_mds(
-            &opts.db_path,
+        match sync_suas_mds_db(
+            &db,
             std::path::Path::new("data/raw"),
             city_uf.as_deref(),
             opts.online,
@@ -417,8 +569,8 @@ async fn main() {
     }
 
     if sync_oscs {
-        match sync_oscs_ipea(
-            &opts.db_path,
+        match sync_oscs_ipea_db(
+            &db,
             std::path::Path::new("data/raw"),
             city_uf.as_deref(),
             opts.online,
@@ -437,8 +589,8 @@ async fn main() {
     }
 
     if sync_inep {
-        match sync_inep_schools(
-            &opts.db_path,
+        match sync_inep_schools_db(
+            &db,
             std::path::Path::new("data/raw"),
             city_uf.as_deref(),
             opts.online,
@@ -457,8 +609,8 @@ async fn main() {
     }
 
     if sync_sipia {
-        match sync_sipia_cts(
-            &opts.db_path,
+        match sync_sipia_cts_db(
+            &db,
             std::path::Path::new("data/raw"),
             city_uf.as_deref(),
             opts.online,
@@ -477,7 +629,7 @@ async fn main() {
     }
 
     if sync_pncp {
-        match sync_pncp_and_qsa(&opts.db_path, opts.online, city_uf.as_deref(), 5).await {
+        match sync_pncp_and_qsa_db(&db, opts.online, city_uf.as_deref(), 5).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -490,8 +642,8 @@ async fn main() {
     }
 
     if sync_tse {
-        match sync_tse_cycles(
-            &opts.db_path,
+        match sync_tse_cycles_db(
+            &db,
             std::path::Path::new("data/raw/tse"),
             &tse_years,
             city_uf.as_deref(),
@@ -511,10 +663,8 @@ async fn main() {
     }
 
     if sync_outcomes || sync_outcomes_all {
-        if let Ok(conn) = capiba_store::db::open_connection(&opts.db_path) {
-            let _ = seed_verified_federal_channels(&conn);
-        }
-        match sync_outcomes_batch(&opts.db_path, opts.online, !sync_outcomes_all).await {
+        let _ = seed_verified_federal_channels_db(&db);
+        match sync_outcomes_batch_db(&db, opts.online, !sync_outcomes_all).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -527,7 +677,7 @@ async fn main() {
     }
 
     if let Some(json_p) = import_mapas_culturais_path {
-        match import_mapas_culturais_json(&opts.db_path, &json_p, city_uf.as_deref()) {
+        match import_mapas_culturais_json_db(&db, &json_p, city_uf.as_deref()) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -540,9 +690,7 @@ async fn main() {
     }
 
     if sync_mapas_culturais_flag {
-        match sync_mapas_culturais(&opts.db_path, city_uf.as_deref(), batch_limit, opts.online)
-            .await
-        {
+        match sync_mapas_culturais_db(&db, city_uf.as_deref(), batch_limit, opts.online).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -555,8 +703,8 @@ async fn main() {
     }
 
     if sync_setores_rurais {
-        match sync_ibge_multilayer_rural_batch(
-            &opts.db_path,
+        match sync_ibge_multilayer_rural_batch_db(
+            &db,
             &opts.static_dir,
             std::path::Path::new("data/raw"),
             city_uf.as_deref(),
@@ -577,8 +725,8 @@ async fn main() {
     }
 
     if sync_bairros_geojson {
-        match sync_ibge_bairros_geojson(
-            &opts.db_path,
+        match sync_ibge_bairros_geojson_db(
+            &db,
             &opts.static_dir,
             std::path::Path::new("data/raw"),
             opts.online,
@@ -597,7 +745,7 @@ async fn main() {
     }
 
     if sync_bairros {
-        match ingest_ibge_official_bairros(&opts.db_path, opts.online).await {
+        match ingest_ibge_official_bairros_db(&db, opts.online).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -610,7 +758,7 @@ async fn main() {
     }
 
     if sync_senado {
-        match ingest_senado_mandates(&opts.db_path, opts.online).await {
+        match ingest_senado_mandates_db(&db, opts.online).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -623,7 +771,7 @@ async fn main() {
     }
 
     if sync_qsa {
-        match sync_qsa_for_contractors(&opts.db_path, opts.online, 50).await {
+        match sync_qsa_for_contractors_db(&db, opts.online, 50).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -636,7 +784,7 @@ async fn main() {
     }
 
     if let Some(csv) = import_tse_cand {
-        match import_tse_candidates_csv(&opts.db_path, &csv) {
+        match import_tse_candidates_csv_db(&db, &csv) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -649,7 +797,7 @@ async fn main() {
     }
 
     if let Some(csv) = import_inep {
-        match import_inep_schools_csv(&opts.db_path, &csv) {
+        match import_inep_schools_csv_db(&db, &csv) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;
@@ -662,7 +810,7 @@ async fn main() {
     }
 
     if sync_catalog {
-        match sync_ibge_national_catalog(&opts.db_path, opts.online).await {
+        match sync_ibge_national_catalog_db(&db, opts.online).await {
             Ok(total) => {
                 println!("{{\"catalog_municipalities\": {total}}}");
                 return;
@@ -681,7 +829,7 @@ async fn main() {
             uf: city_uf,
             online: opts.online,
         };
-        match activate_municipality(&opts.db_path, &opts.static_dir, &input).await {
+        match activate_municipality_db(&db, &opts.static_dir, &input).await {
             Ok(rep) => {
                 println!(
                     "{}",
@@ -696,17 +844,22 @@ async fn main() {
         return;
     }
 
-    if !explicit_db_path {
-        opts.db_path = PathBuf::from("data/capiba_brasil.db");
-    }
-    match run_national_brazil_etl(
-        &opts.db_path,
-        &opts.static_dir,
-        opts.online,
-        &opts.signing_seed,
-    )
-    .await
-    {
+    let etl_res = if is_postgres {
+        run_national_brazil_etl_db(&db, &opts.static_dir, opts.online, &opts.signing_seed).await
+    } else {
+        if !explicit_db_path {
+            opts.db_path = PathBuf::from("data/capiba_brasil.db");
+        }
+        drop(db);
+        run_national_brazil_etl(
+            &opts.db_path,
+            &opts.static_dir,
+            opts.online,
+            &opts.signing_seed,
+        )
+        .await
+    };
+    match etl_res {
         Ok(report) => {
             println!(
                 "{}",

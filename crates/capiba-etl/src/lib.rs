@@ -19,17 +19,25 @@ pub use crate::lakehouse_sync::{
 
 pub use crate::national::city_detail::{
     EnrichCityParams, EnrichCityResult, enrich_municipality_full_detail,
-    municipality_has_full_detail,
+    enrich_municipality_full_detail_db, municipality_has_full_detail,
+    municipality_has_full_detail_db,
 };
 pub use crate::national::orchestrator::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, ActivatePopBatchReport, BRAZIL_STATES,
     DEFAULT_MIN_ACTIVATION_POPULATION, EXTRA_HUB_CITIES, IBGE_ALL_MUNICIPALITIES_URL,
-    NationalEtlReport, StateDef, activate_municipalities_above_population, activate_municipality,
-    ensure_national_foundation, ensure_state_scaffolding, extract_municipality_geojson_from_state,
+    NationalEtlReport, StateDef, activate_municipalities_above_population,
+    activate_municipalities_above_population_db, activate_municipality, activate_municipality_db,
+    ensure_national_foundation, ensure_national_foundation_db, ensure_state_scaffolding,
+    ensure_state_scaffolding_db, extract_municipality_geojson_from_state,
     find_state_by_ibge_prefix, find_state_by_uf, reverse_lookup_brazil_city,
-    run_national_brazil_etl, seed_fallback_municipalities_catalog, sync_ibge_national_catalog,
+    run_national_brazil_etl, run_national_brazil_etl_db, seed_fallback_municipalities_catalog,
+    seed_fallback_municipalities_catalog_db, sync_ibge_national_catalog,
+    sync_ibge_national_catalog_db,
 };
-pub use crate::offline_fixture::{EtlOptions, EtlRunReport, run_offline_fixture};
+pub use crate::offline_fixture::{
+    EtlOptions, EtlRunReport, run_offline_fixture, run_offline_fixture_db,
+    run_offline_fixture_db_with_seed,
+};
 
 /// Reexports de compatibilidade para consumidores legados (`capiba-api`).
 pub mod brazil {
@@ -54,17 +62,24 @@ pub mod fase2 {
     pub use crate::common::provenance::BatchImportReport;
     pub use crate::connectors::amendments::{
         TransfereGovEmenda, fetch_transferegov_emendas_for_city, persist_transferegov_emendas,
+        persist_transferegov_emendas_db,
     };
     pub use crate::connectors::channels::is_official_brazilian_domain;
-    pub use crate::connectors::ibge::{IbgeBairrosReport, ingest_ibge_official_bairros};
-    pub use crate::connectors::ibge_malhas_bairros::{
-        IbgeBairrosGeoJsonReport, ensure_municipality_multilayer_geojson, sync_ibge_bairros_geojson,
+    pub use crate::connectors::ibge::{
+        IbgeBairrosReport, ingest_ibge_official_bairros, ingest_ibge_official_bairros_db,
     };
-    pub use crate::connectors::inep::import_inep_schools_csv;
+    pub use crate::connectors::ibge_malhas_bairros::{
+        IbgeBairrosGeoJsonReport, ensure_municipality_multilayer_geojson,
+        ensure_municipality_multilayer_geojson_db, sync_ibge_bairros_geojson,
+        sync_ibge_bairros_geojson_db,
+    };
+    pub use crate::connectors::inep::{import_inep_schools_csv, import_inep_schools_csv_db};
     pub use crate::connectors::qsa::{
         QsaCompanyResult, QsaPartner, QsaSyncReport, fetch_rfb_qsa_for_cnpj,
-        sync_qsa_for_contractors,
+        sync_qsa_for_contractors, sync_qsa_for_contractors_db,
     };
-    pub use crate::connectors::senado::{SenadoIngestReport, ingest_senado_mandates};
-    pub use crate::connectors::tse::import_tse_candidates_csv;
+    pub use crate::connectors::senado::{
+        SenadoIngestReport, ingest_senado_mandates, ingest_senado_mandates_db,
+    };
+    pub use crate::connectors::tse::{import_tse_candidates_csv, import_tse_candidates_csv_db};
 }

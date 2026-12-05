@@ -4,16 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{init_schema, open_connection};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::common::bairro_match::{
-    BairroIndex, find_managing_authority_for_domain, resolve_target_municipalities, slugify,
+    BairroIndex, find_managing_authority_for_domain_db, resolve_target_municipalities_db, slugify,
 };
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, normalize_header_key, parse_brazil_coords,
@@ -503,14 +502,23 @@ pub async fn sync_suas_mds(
     uf_filter: Option<&str>,
     online: bool,
 ) -> StoreResult<AxisBSyncReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_suas_mds_db(&db, raw_cache_dir, uf_filter, online).await
+}
+
+pub async fn sync_suas_mds_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<AxisBSyncReport> {
     let cache_dir = source_cache_dir(raw_cache_dir, "suas");
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache SUAS: {e}")))?;
 
+    db.init_schema()?;
     let (targets, active_ibge6) = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        let t = resolve_target_municipalities(&conn, uf_filter)?;
+        let t = resolve_target_municipalities_db(db, uf_filter)?;
         let active6: HashSet<String> = t
             .list
             .iter()
@@ -622,45 +630,25 @@ pub async fn sync_suas_mds(
     };
 
     let now = utc_now_iso();
-    let mut conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-
     let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
-    let bairro_index = BairroIndex::load_for_municipalities(&conn, &mun_id_refs)?;
+    let bairro_index = BairroIndex::load_for_municipalities_db(db, &mun_id_refs)?;
 
     let mut auth_by_mun: HashMap<String, Option<String>> = HashMap::new();
     for m in &targets.list {
-        let aid = find_managing_authority_for_domain(&conn, &m.id, "assistencia_social");
+        let aid = find_managing_authority_for_domain_db(db, &m.id, "assistencia_social");
         auth_by_mun.insert(m.id.clone(), aid);
     }
 
-    let tx = conn.transaction()?;
-    let mut facilities_upserted = 0_usize;
-    let mut bairro_matches = 0_usize;
-    let mut count_by_mun: HashMap<String, usize> = HashMap::new();
-
-    {
-        let mut fstmt = tx.prepare(
-            "INSERT INTO public_facilities (
-                id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                managing_authority_id, name, address, lat, lon, source_name, external_id,
-                metadata_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 'assistencia_social', ?5, ?6, ?7, ?8, ?9,
-                       'MDS/SAGI — CadSUAS / Censo SUAS (Oficial)', ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-                territory_id = excluded.territory_id,
-                facility_type = excluded.facility_type,
-                managing_sphere = excluded.managing_sphere,
-                managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
-                name = excluded.name,
-                address = COALESCE(excluded.address, public_facilities.address),
-                lat = COALESCE(excluded.lat, public_facilities.lat),
-                lon = COALESCE(excluded.lon, public_facilities.lon),
-                source_name = excluded.source_name,
-                external_id = excluded.external_id,
-                metadata_json = excluded.metadata_json,
-                updated_at = excluded.updated_at",
-        )?;
+    let (
+        facilities_upserted,
+        bairro_matches,
+        muns_ingested,
+        muns_measured_zero,
+        muns_unavail,
+    ) = db.in_transaction(|tx| {
+        let mut facilities_upserted = 0_usize;
+        let mut bairro_matches = 0_usize;
+        let mut count_by_mun: HashMap<String, usize> = HashMap::new();
 
         for u in &all_units {
             let mun = u
@@ -698,85 +686,112 @@ pub async fn sync_suas_mds(
                 "source_url": CADSUAS_FORM_URL,
             })
             .to_string();
-            fstmt.execute(params![
-                fid,
-                resolved_tid,
-                u.facility_type(),
-                u.managing_sphere(),
-                managing_auth,
-                u.name,
-                addr,
-                u.lat,
-                u.lon,
-                u.identificador,
-                meta,
-                now
-            ])?;
+            tx.execute(
+                "INSERT INTO public_facilities (
+                    id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                    managing_authority_id, name, address, lat, lon, source_name, external_id,
+                    metadata_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'assistencia_social', ?5, ?6, ?7, ?8, ?9,
+                           'MDS/SAGI — CadSUAS / Censo SUAS (Oficial)', ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    territory_id = excluded.territory_id,
+                    facility_type = excluded.facility_type,
+                    managing_sphere = excluded.managing_sphere,
+                    managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
+                    name = excluded.name,
+                    address = COALESCE(excluded.address, public_facilities.address),
+                    lat = COALESCE(excluded.lat, public_facilities.lat),
+                    lon = COALESCE(excluded.lon, public_facilities.lon),
+                    source_name = excluded.source_name,
+                    external_id = excluded.external_id,
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(&fid),
+                    SqlParam::from(&resolved_tid),
+                    SqlParam::from(u.facility_type()),
+                    SqlParam::from(u.managing_sphere()),
+                    SqlParam::from(managing_auth),
+                    SqlParam::from(&u.name),
+                    SqlParam::from(&addr),
+                    SqlParam::from(u.lat),
+                    SqlParam::from(u.lon),
+                    SqlParam::from(&u.identificador),
+                    SqlParam::from(&meta),
+                    SqlParam::from(&now),
+                ],
+            )?;
             facilities_upserted += 1;
             *count_by_mun.entry(mun.id.clone()).or_insert(0) += 1;
         }
-    }
 
-    let mut muns_ingested = 0_usize;
-    let mut muns_measured_zero = 0_usize;
-    let mut muns_unavail = 0_usize;
+        let mut muns_ingested = 0_usize;
+        let mut muns_measured_zero = 0_usize;
+        let mut muns_unavail = 0_usize;
 
-    for m in &targets.list {
-        let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
-        if cnt > 0 {
-            muns_ingested += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "censo_suas_mds",
-                source_label,
-                "ingested",
-                Some(2026),
-                cnt as i64,
-                Some(CADSUAS_FORM_URL),
-                combined_hash.as_deref(),
-                &format!(
-                    "{cnt} equipamentos reais do SUAS (CRAS/CREAS/Centro POP) ingeridos via CadSUAS/MDS."
-                ),
-                &now,
-            )?;
-        } else if ufs_ok.contains(&m.uf) {
-            muns_measured_zero += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "censo_suas_mds",
-                source_label,
-                "measured_zero",
-                Some(2026),
-                0,
-                Some(CADSUAS_FORM_URL),
-                combined_hash.as_deref(),
-                "Consulta oficial ao CadSUAS/MDS concluída (HTTP 200) com 0 unidades CRAS/CREAS/Centro POP registradas para este município (zero medido).",
-                &now,
-            )?;
-        } else {
-            muns_unavail += 1;
-            upsert_data_provenance(
-                &tx,
-                &m.id,
-                "B",
-                "censo_suas_mds",
-                source_label,
-                "source_unavailable",
-                None,
-                0,
-                Some(CADSUAS_FORM_URL),
-                None,
-                "Modo offline sem cache local em data/raw/suas/ ou indisponibilidade temporária do CadSUAS/MDS.",
-                &now,
-            )?;
+        for m in &targets.list {
+            let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
+            if cnt > 0 {
+                muns_ingested += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "censo_suas_mds",
+                    source_label,
+                    "ingested",
+                    Some(2026),
+                    cnt as i64,
+                    Some(CADSUAS_FORM_URL),
+                    combined_hash.as_deref(),
+                    &format!(
+                        "{cnt} equipamentos reais do SUAS (CRAS/CREAS/Centro POP) ingeridos via CadSUAS/MDS."
+                    ),
+                    &now,
+                )?;
+            } else if ufs_ok.contains(&m.uf) {
+                muns_measured_zero += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "censo_suas_mds",
+                    source_label,
+                    "measured_zero",
+                    Some(2026),
+                    0,
+                    Some(CADSUAS_FORM_URL),
+                    combined_hash.as_deref(),
+                    "Consulta oficial ao CadSUAS/MDS concluída (HTTP 200) com 0 unidades CRAS/CREAS/Centro POP registradas para este município (zero medido).",
+                    &now,
+                )?;
+            } else {
+                muns_unavail += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "censo_suas_mds",
+                    source_label,
+                    "source_unavailable",
+                    None,
+                    0,
+                    Some(CADSUAS_FORM_URL),
+                    None,
+                    "Modo offline sem cache local em data/raw/suas/ ou indisponibilidade temporária do CadSUAS/MDS.",
+                    &now,
+                )?;
+            }
         }
-    }
 
-    tx.commit()?;
+        Ok((
+            facilities_upserted,
+            bairro_matches,
+            muns_ingested,
+            muns_measured_zero,
+            muns_unavail,
+        ))
+    })?;
 
     let status = if muns_ingested > 0 {
         "ingested"
@@ -830,6 +845,7 @@ pub async fn sync_suas_mds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
     use crate::connectors::test_helpers::setup_axis_b_test_db;
 
     #[test]

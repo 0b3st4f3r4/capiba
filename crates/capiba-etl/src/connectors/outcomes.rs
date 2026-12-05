@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
-use rusqlite::params;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -193,66 +193,85 @@ pub fn persist_city_outcomes(
     m: &CityOutcomeMetrics,
     now: &str,
 ) -> StoreResult<usize> {
-    let mut istmt = tx.prepare(
-        "INSERT INTO territory_indicators (
+    persist_city_outcomes_db(&SqliteConnRef(tx), mun_tid, m, now)
+}
+
+pub fn persist_city_outcomes_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    m: &CityOutcomeMetrics,
+    now: &str,
+) -> StoreResult<usize> {
+    let sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = excluded.metric_value_x10000,
-            updated_at = excluded.updated_at",
-    )?;
+            updated_at = excluded.updated_at";
     let mut cnt = 0_usize;
     if let Some(v) = m.ideb_anos_iniciais {
-        istmt.execute(params![
-            mun_tid,
-            "ideb_anos_iniciais",
-            crate::common::scale_metric_x10000(v),
-            "nota_0_10",
-            2023,
-            "INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)",
-            IBGE_IDEB_2023_BASE,
-            now
-        ])?;
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("ideb_anos_iniciais"),
+                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from("nota_0_10"),
+                SqlParam::from(2023_i64),
+                SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
+                SqlParam::from(IBGE_IDEB_2023_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
         cnt += 1;
     }
     if let Some(v) = m.ideb_anos_finais {
-        istmt.execute(params![
-            mun_tid,
-            "ideb_anos_finais",
-            crate::common::scale_metric_x10000(v),
-            "nota_0_10",
-            2023,
-            "INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)",
-            IBGE_IDEB_2023_BASE,
-            now
-        ])?;
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("ideb_anos_finais"),
+                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from("nota_0_10"),
+                SqlParam::from(2023_i64),
+                SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
+                SqlParam::from(IBGE_IDEB_2023_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
         cnt += 1;
     }
     if let Some(v) = m.taxa_mortalidade_infantil {
-        istmt.execute(params![
-            mun_tid,
-            "taxa_mortalidade_infantil",
-            crate::common::scale_metric_x10000(v),
-            "obitos_por_1000_nv",
-            2022,
-            "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil 2022 (Oficial)",
-            IBGE_SIM_2022_BASE,
-            now
-        ])?;
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("taxa_mortalidade_infantil"),
+                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from("obitos_por_1000_nv"),
+                SqlParam::from(2022_i64),
+                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil 2022 (Oficial)"),
+                SqlParam::from(IBGE_SIM_2022_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
         cnt += 1;
     }
     if let Some(v) = m.pib_per_capita_brl {
-        istmt.execute(params![
-            mun_tid,
-            "pib_per_capita_brl",
-            crate::common::scale_metric_x10000(v),
-            "BRL",
-            2021,
-            "IBGE Contas Municipais — PIB per capita 2021 (Oficial)",
-            IBGE_PIB_2021_BASE,
-            now
-        ])?;
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("pib_per_capita_brl"),
+                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from("BRL"),
+                SqlParam::from(2021_i64),
+                SqlParam::from("IBGE Contas Municipais — PIB per capita 2021 (Oficial)"),
+                SqlParam::from(IBGE_PIB_2021_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
         cnt += 1;
     }
     Ok(cnt)
@@ -299,6 +318,16 @@ pub async fn sync_outcomes_batch(
     online: bool,
     only_active: bool,
 ) -> StoreResult<OutcomesBatchReport> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_outcomes_batch_db(&db, online, only_active).await
+}
+
+/// Versão dual-SQL de [`sync_outcomes_batch`] operando sobre [`CivicSqlDb`].
+pub async fn sync_outcomes_batch_db(
+    db: &CivicSqlDb,
+    online: bool,
+    only_active: bool,
+) -> StoreResult<OutcomesBatchReport> {
     if !online {
         return Ok(OutcomesBatchReport {
             municipalities_checked: 0,
@@ -308,8 +337,7 @@ pub async fn sync_outcomes_batch(
         });
     }
     let targets: Vec<(String, String)> = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
+        db.init_schema()?;
         let sql = if only_active {
             "SELECT DISTINCT m.id, m.ibge_code
              FROM authority_territories at
@@ -319,11 +347,10 @@ pub async fn sync_outcomes_batch(
             "SELECT id, ibge_code FROM territories
              WHERE level = 'municipality' AND ibge_code IS NOT NULL AND length(ibge_code) = 7"
         };
-        let mut s = conn.prepare(sql)?;
-        let rows: Vec<(String, String)> = s
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        db.query_rows(sql, &[])?
+            .into_iter()
+            .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+            .collect::<StoreResult<Vec<_>>>()?
     };
 
     let Ok(client_v3) = build_http_client(20) else {
@@ -369,126 +396,130 @@ pub async fn sync_outcomes_batch(
 
     if renda_bytes_opt.is_some() || pib_bytes_opt.is_some() {
         let now = utc_now_iso();
-        let mut conn = open_connection(db_path)?;
 
         // Carrega população Censo 2022 para derivar PIB per capita oficial quando Pesquisas v1 estiver fora
-        let pop_by_tid: HashMap<String, f64> = {
-            let mut ps = conn.prepare(
+        let pop_by_tid: HashMap<String, f64> = db
+            .query_rows(
                 "SELECT territory_id, metric_value_x10000 FROM territory_indicators
                  WHERE metric_key = 'populacao_total' AND reference_year = 2022",
-            )?;
-            let rows: Vec<(String, f64)> = ps
-                .query_map([], |r| {
-                    let val_x10000: i64 = r.get(1)?;
-                    Ok((r.get(0)?, crate::common::unscale_metric_x10000(val_x10000)))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter().collect()
-        };
+                &[],
+            )?
+            .into_iter()
+            .filter_map(|r| {
+                let tid = r.get_string(0).ok()?;
+                let val_x10000 = r.get_i64(1).ok()?;
+                Some((tid, crate::common::unscale_metric_x10000(val_x10000)))
+            })
+            .collect();
 
-        let tx = conn.transaction()?;
-        if let Some(ref raw_renda) = renda_bytes_opt {
-            let renda_hash = sha256_hex(raw_renda);
-            let renda_map = parse_ibge_agregado_n6_map(raw_renda, "2022");
-            if !renda_map.is_empty() {
-                let mut rstmt = tx.prepare(
-                    "INSERT INTO territory_indicators (
-                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                        source_name, source_url, updated_at
-                     ) VALUES (?1, 'renda_domiciliar_per_capita_brl', ?2, 'BRL', 2022,
-                               'IBGE Censo Demográfico 2022 — Rendimento Domiciliar per capita (Tabela 10295)',
-                               ?3, ?4)
-                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                        metric_value_x10000 = excluded.metric_value_x10000,
-                        updated_at = excluded.updated_at",
-                )?;
-                for (tid, ibge7) in &targets {
-                    if let Some(&v) = renda_map.get(ibge7) {
-                        rstmt.execute(params![
-                            tid,
-                            crate::common::scale_metric_x10000(v),
-                            IBGE_RENDA_2022_ALL_URL,
-                            now
-                        ])?;
-                        renda_inserted += 1;
-                        upsert_data_provenance(
-                            &tx,
-                            tid,
-                            "C",
-                            "ibge_censo2022_renda_setores",
-                            "IBGE Censo 2022 — Rendimento Domiciliar per capita (Tabela 10295)",
-                            "ingested",
-                            Some(2022),
-                            1,
-                            Some(IBGE_RENDA_2022_ALL_URL),
-                            Some(&renda_hash),
-                            &format!("Rendimento domiciliar per capita oficial Censo 2022: R$ {v:.2}/mês."),
-                            &now,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        if let Some(ref raw_pib) = pib_bytes_opt {
-            let pib_hash = sha256_hex(raw_pib);
-            let pib_map = parse_ibge_agregado_n6_map(raw_pib, "2021");
-            if !pib_map.is_empty() {
-                let mut pstmt = tx.prepare(
-                    "INSERT INTO territory_indicators (
-                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                        source_name, source_url, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, 2021,
-                               'IBGE Contas Municipais — PIB 2021 (Tabela 5938)',
-                               ?5, ?6)
-                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                        metric_value_x10000 = excluded.metric_value_x10000,
-                        updated_at = excluded.updated_at",
-                )?;
-                for (tid, ibge7) in &targets {
-                    if let Some(&pib_mil) = pib_map.get(ibge7) {
-                        pstmt.execute(params![
-                            tid,
-                            "pib_municipal_mil_brl",
-                            crate::common::scale_metric_x10000(pib_mil),
-                            "mil_BRL",
-                            IBGE_PIB_5938_ALL_URL,
-                            now
-                        ])?;
-                        indicators_inserted += 1;
-                        if let Some(&pop) = pop_by_tid.get(tid)
-                            && pop > 0.0
-                        {
-                            let pib_pc = ((pib_mil * 1000.0) / pop * 100.0).round() / 100.0;
-                            pstmt.execute(params![
+        db.in_transaction(|tx| {
+            if let Some(ref raw_renda) = renda_bytes_opt {
+                let renda_hash = sha256_hex(raw_renda);
+                let renda_map = parse_ibge_agregado_n6_map(raw_renda, "2022");
+                if !renda_map.is_empty() {
+                    for (tid, ibge7) in &targets {
+                        if let Some(&v) = renda_map.get(ibge7) {
+                            tx.execute(
+                                "INSERT INTO territory_indicators (
+                                    territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                                    source_name, source_url, updated_at
+                                 ) VALUES (?1, 'renda_domiciliar_per_capita_brl', ?2, 'BRL', 2022,
+                                           'IBGE Censo Demográfico 2022 — Rendimento Domiciliar per capita (Tabela 10295)',
+                                           ?3, ?4)
+                                 ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                                    metric_value_x10000 = excluded.metric_value_x10000,
+                                    updated_at = excluded.updated_at",
+                                &[
+                                    SqlParam::from(tid),
+                                    SqlParam::from(crate::common::scale_metric_x10000(v)),
+                                    SqlParam::from(IBGE_RENDA_2022_ALL_URL),
+                                    SqlParam::from(&now),
+                                ],
+                            )?;
+                            renda_inserted += 1;
+                            upsert_data_provenance_db(
+                                tx,
                                 tid,
-                                "pib_per_capita_brl",
-                                crate::common::scale_metric_x10000(pib_pc),
-                                "BRL",
-                                IBGE_PIB_5938_ALL_URL,
-                                now
-                            ])?;
-                            indicators_inserted += 1;
+                                "C",
+                                "ibge_censo2022_renda_setores",
+                                "IBGE Censo 2022 — Rendimento Domiciliar per capita (Tabela 10295)",
+                                "ingested",
+                                Some(2022),
+                                1,
+                                Some(IBGE_RENDA_2022_ALL_URL),
+                                Some(&renda_hash),
+                                &format!("Rendimento domiciliar per capita oficial Censo 2022: R$ {v:.2}/mês."),
+                                &now,
+                            )?;
                         }
-                        upsert_data_provenance(
-                            &tx,
-                            tid,
-                            "C",
-                            "ibge_pib_municipal_5938",
-                            "IBGE Contas Municipais — PIB Municipal 2021 (Tabela 5938)",
-                            "ingested",
-                            Some(2021),
-                            1,
-                            Some(IBGE_PIB_5938_ALL_URL),
-                            Some(&pib_hash),
-                            &format!("PIB municipal oficial 2021: R$ {pib_mil:.0} mil."),
-                            &now,
-                        )?;
                     }
                 }
             }
-        }
-        tx.commit()?;
+
+            if let Some(ref raw_pib) = pib_bytes_opt {
+                let pib_hash = sha256_hex(raw_pib);
+                let pib_map = parse_ibge_agregado_n6_map(raw_pib, "2021");
+                if !pib_map.is_empty() {
+                    let pib_sql = "INSERT INTO territory_indicators (
+                            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                            source_name, source_url, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, 2021,
+                                   'IBGE Contas Municipais — PIB 2021 (Tabela 5938)',
+                                   ?5, ?6)
+                         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                            metric_value_x10000 = excluded.metric_value_x10000,
+                            updated_at = excluded.updated_at";
+                    for (tid, ibge7) in &targets {
+                        if let Some(&pib_mil) = pib_map.get(ibge7) {
+                            tx.execute(
+                                pib_sql,
+                                &[
+                                    SqlParam::from(tid),
+                                    SqlParam::from("pib_municipal_mil_brl"),
+                                    SqlParam::from(crate::common::scale_metric_x10000(pib_mil)),
+                                    SqlParam::from("mil_BRL"),
+                                    SqlParam::from(IBGE_PIB_5938_ALL_URL),
+                                    SqlParam::from(&now),
+                                ],
+                            )?;
+                            indicators_inserted += 1;
+                            if let Some(&pop) = pop_by_tid.get(tid)
+                                && pop > 0.0
+                            {
+                                let pib_pc = ((pib_mil * 1000.0) / pop * 100.0).round() / 100.0;
+                                tx.execute(
+                                    pib_sql,
+                                    &[
+                                        SqlParam::from(tid),
+                                        SqlParam::from("pib_per_capita_brl"),
+                                        SqlParam::from(crate::common::scale_metric_x10000(pib_pc)),
+                                        SqlParam::from("BRL"),
+                                        SqlParam::from(IBGE_PIB_5938_ALL_URL),
+                                        SqlParam::from(&now),
+                                    ],
+                                )?;
+                                indicators_inserted += 1;
+                            }
+                            upsert_data_provenance_db(
+                                tx,
+                                tid,
+                                "C",
+                                "ibge_pib_municipal_5938",
+                                "IBGE Contas Municipais — PIB Municipal 2021 (Tabela 5938)",
+                                "ingested",
+                                Some(2021),
+                                1,
+                                Some(IBGE_PIB_5938_ALL_URL),
+                                Some(&pib_hash),
+                                &format!("PIB municipal oficial 2021: R$ {pib_mil:.0} mil."),
+                                &now,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
 
     // 2. IBGE Pesquisas v1 (IDEB 2023 + Mortalidade Infantil SIM 2022 + PIB per capita 2021)
@@ -554,38 +585,37 @@ pub async fn sync_outcomes_batch(
         let chunk_hash = sha256_hex(&combined);
 
         let now = utc_now_iso();
-        let mut conn = open_connection(db_path)?;
-        let tx = conn.transaction()?;
-
-        for (tid, ibge7) in chunk {
-            let ibge6 = &ibge7[..6];
-            let m = CityOutcomeMetrics {
-                ideb_anos_iniciais: m_ideb.get(&(78187, ibge6.to_owned())).copied(),
-                ideb_anos_finais: m_ideb.get(&(78192, ibge6.to_owned())).copied(),
-                taxa_mortalidade_infantil: m_sim.get(&(30279, ibge6.to_owned())).copied(),
-                pib_per_capita_brl: m_pib.get(&(47001, ibge6.to_owned())).copied(),
-            };
-            let n = persist_city_outcomes(&tx, tid, &m, &now)?;
-            if n > 0 {
-                with_outcomes += 1;
-                indicators_inserted += n;
-                upsert_data_provenance(
-                    &tx,
-                    tid,
-                    "C",
-                    "inep_ideb_snis_sim",
-                    "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
-                    "ingested",
-                    Some(2023),
-                    n as i64,
-                    Some(IBGE_IDEB_2023_BASE),
-                    Some(&chunk_hash),
-                    &format!("{n} indicadores reais de resultado ingeridos em lote oficial IBGE/INEP/SIM."),
-                    &now,
-                )?;
+        db.in_transaction(|tx| {
+            for (tid, ibge7) in chunk {
+                let ibge6 = &ibge7[..6];
+                let m = CityOutcomeMetrics {
+                    ideb_anos_iniciais: m_ideb.get(&(78187, ibge6.to_owned())).copied(),
+                    ideb_anos_finais: m_ideb.get(&(78192, ibge6.to_owned())).copied(),
+                    taxa_mortalidade_infantil: m_sim.get(&(30279, ibge6.to_owned())).copied(),
+                    pib_per_capita_brl: m_pib.get(&(47001, ibge6.to_owned())).copied(),
+                };
+                let n = persist_city_outcomes_db(tx, tid, &m, &now)?;
+                if n > 0 {
+                    with_outcomes += 1;
+                    indicators_inserted += n;
+                    upsert_data_provenance_db(
+                        tx,
+                        tid,
+                        "C",
+                        "inep_ideb_snis_sim",
+                        "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
+                        "ingested",
+                        Some(2023),
+                        n as i64,
+                        Some(IBGE_IDEB_2023_BASE),
+                        Some(&chunk_hash),
+                        &format!("{n} indicadores reais de resultado ingeridos em lote oficial IBGE/INEP/SIM."),
+                        &now,
+                    )?;
+                }
             }
-        }
-        tx.commit()?;
+            Ok(())
+        })?;
 
         if total_chunks > 1 && chunk_idx + 1 < total_chunks {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;

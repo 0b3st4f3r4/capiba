@@ -4,7 +4,7 @@
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
-use rusqlite::params;
+use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
 use serde_json::Value;
 
 use crate::common::bairro_match::slugify;
@@ -236,108 +236,125 @@ pub fn persist_transferegov_emendas(
     items: &[TransfereGovEmenda],
     now: &str,
 ) -> StoreResult<usize> {
+    persist_transferegov_emendas_db(&SqliteConnRef(tx), mun_tid, uf, items, now)
+}
+
+pub fn persist_transferegov_emendas_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    uf: &str,
+    items: &[TransfereGovEmenda],
+    now: &str,
+) -> StoreResult<usize> {
     if items.is_empty() {
         return Ok(0);
     }
     // Garante casa legislativa federal de referência para mandatos de deputados/senadores autores de emendas
     tx.execute(
-        "INSERT OR IGNORE INTO authority_units (
+        "INSERT INTO authority_units (
             id, parent_unit_id, name, branch, unit_kind, scope_level,
             can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
          ) VALUES ('congresso-br', NULL, 'Congresso Nacional (Câmara e Senado)', 'legislative',
                    'legislative_house', 'federal', 1, 20,
-                   '{\"portal\":\"https://www.congressonacional.leg.br\"}', 1, ?1)",
-        [now],
+                   '{\"portal\":\"https://www.congressonacional.leg.br\"}', 1, ?1)
+         ON CONFLICT DO NOTHING",
+        &[SqlParam::from(now)],
     )?;
 
     let state_tid = format!("br-{}", uf.to_lowercase());
     let mut inserted = 0_usize;
 
-    let mut astmt = tx.prepare(
-        "INSERT OR IGNORE INTO authority_units (
-            id, parent_unit_id, name, branch, unit_kind, scope_level,
-            can_receive_direct_dispatch, escalation_target_id, sla_days,
-            official_channels_json, active, created_at
-         ) VALUES (?1, 'congresso-br', ?2, 'legislative', 'parliamentary_office', 'federal',
-                   1, 'congresso-br', 20, '{}', 1, ?3)",
+    let sen_rows = tx.query_rows(
+        "SELECT id, holder_name FROM mandates WHERE status = 'active' AND id LIKE 'mand-sen-%'",
+        &[],
     )?;
-    let mut atstmt = tx.prepare(
-        "INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-         VALUES (?1, ?2, 'secondary')",
-    )?;
-    let mut mstmt = tx.prepare(
-        "INSERT OR IGNORE INTO mandates (
-            id, authority_unit_id, legislative_house_id, holder_name,
-            role_title, tse_candidate_sq, party_acronym, term_start,
-            term_end, status, public_source_url, created_at
-         ) VALUES (?1, ?2, 'congresso-br', ?3, 'Parlamentar Federal (Autor de Emenda — TransfereGov)',
-                   ?4, NULL, '2023-02-01', '2027-01-31', 'active',
-                   'https://www.gov.br/transferegov', ?5)",
-    )?;
-    let mut estmt = tx.prepare(
-        "INSERT INTO parliamentary_amendments (
-            id, mandate_id, territory_id, policy_domain_code, facility_id,
-            fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, 0, ?7,
-                   'TransfereGov / MGI — Transferências Especiais (API Oficial)', ?8)
-         ON CONFLICT(id) DO UPDATE SET
-            allocated_cents = excluded.allocated_cents,
-            purpose = excluded.purpose,
-            updated_at = excluded.updated_at",
-    )?;
+    let sen_mandates: Vec<(String, String)> = sen_rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.get_string(0).ok()?;
+            let name = r.get_string(1).ok()?;
+            Some((id, normalize_pt_ascii(&name)))
+        })
+        .collect();
 
     for em in items {
         // Tenta casar pelo nome normalizado com um mandato real já existente (ex.: 81 Senadores!)
         let norm_author = normalize_pt_ascii(&em.parlamentar_nome);
-        let existing_mandate: Option<String> = {
-            let mut q = tx.prepare(
-                "SELECT id, holder_name FROM mandates WHERE status = 'active' AND id LIKE 'mand-sen-%'",
-            )?;
-            let mut found = None;
-            for r in q
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-                .flatten()
-            {
-                if normalize_pt_ascii(&r.1) == norm_author {
-                    found = Some(r.0);
-                    break;
-                }
-            }
-            found
-        };
+        let existing_mandate = sen_mandates
+            .iter()
+            .find(|(_, norm_name)| norm_name == &norm_author)
+            .map(|(id, _)| id.clone());
 
         let mandate_id = if let Some(mid) = existing_mandate {
             mid
         } else {
             let gab_id = format!("gab-fed-tg-{}", slugify(&em.parlamentar_codigo));
             let mid = format!("mand-fed-tg-{}", slugify(&em.parlamentar_codigo));
-            astmt.execute(params![
-                gab_id,
-                format!("Gabinete Parlamentar — {} (TransfereGov)", em.parlamentar_nome),
-                now
-            ])?;
-            atstmt.execute(params![gab_id, state_tid])?;
-            mstmt.execute(params![
-                mid,
-                gab_id,
-                em.parlamentar_nome,
-                format!("TG-{}", em.parlamentar_codigo),
-                now
-            ])?;
+            tx.execute(
+                "INSERT INTO authority_units (
+                    id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, escalation_target_id, sla_days,
+                    official_channels_json, active, created_at
+                 ) VALUES (?1, 'congresso-br', ?2, 'legislative', 'parliamentary_office', 'federal',
+                           1, 'congresso-br', 20, '{}', 1, ?3)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(&gab_id),
+                    SqlParam::from(format!(
+                        "Gabinete Parlamentar — {} (TransfereGov)",
+                        em.parlamentar_nome
+                    )),
+                    SqlParam::from(now),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES (?1, ?2, 'secondary')
+                 ON CONFLICT DO NOTHING",
+                &[SqlParam::from(&gab_id), SqlParam::from(&state_tid)],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (
+                    id, authority_unit_id, legislative_house_id, holder_name,
+                    role_title, tse_candidate_sq, party_acronym, term_start,
+                    term_end, status, public_source_url, created_at
+                 ) VALUES (?1, ?2, 'congresso-br', ?3, 'Parlamentar Federal (Autor de Emenda — TransfereGov)',
+                           ?4, NULL, '2023-02-01', '2027-01-31', 'active',
+                           'https://www.gov.br/transferegov', ?5)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    SqlParam::from(&mid),
+                    SqlParam::from(&gab_id),
+                    SqlParam::from(&em.parlamentar_nome),
+                    SqlParam::from(format!("TG-{}", em.parlamentar_codigo)),
+                    SqlParam::from(now),
+                ],
+            )?;
             mid
         };
 
         let em_id = format!("emenda-tg-{}", em.id_plano_acao);
-        estmt.execute(params![
-            em_id,
-            mandate_id,
-            mun_tid,
-            em.policy_domain_code,
-            em.ano,
-            em.allocated_cents,
-            em.purpose,
-            now
-        ])?;
+        tx.execute(
+            "INSERT INTO parliamentary_amendments (
+                id, mandate_id, territory_id, policy_domain_code, facility_id,
+                fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, 0, ?7,
+                       'TransfereGov / MGI — Transferências Especiais (API Oficial)', ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                allocated_cents = excluded.allocated_cents,
+                purpose = excluded.purpose,
+                updated_at = excluded.updated_at",
+            &[
+                SqlParam::from(&em_id),
+                SqlParam::from(&mandate_id),
+                SqlParam::from(mun_tid),
+                SqlParam::from(em.policy_domain_code),
+                SqlParam::from(em.ano),
+                SqlParam::from(em.allocated_cents),
+                SqlParam::from(&em.purpose),
+                SqlParam::from(now),
+            ],
+        )?;
         inserted += 1;
     }
 

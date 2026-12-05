@@ -6,12 +6,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::territory_repo::upsert_data_provenance;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use chrono::{Datelike, NaiveDate, Utc};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,10 +19,10 @@ use crate::common::bairro_match::slugify;
 use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, percent_encode_query};
-use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance};
+use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
 use crate::connectors::qsa::{
     QsaCompanyResult, fetch_rfb_qsa_for_cnpj, is_qsa_structurally_inapplicable,
-    persist_qsa_company_result,
+    persist_qsa_company_result_db,
 };
 use crate::connectors::siconfi::{SICONFI_ENTES_URL, get_siconfi_municipal_cnpj};
 
@@ -1479,13 +1479,13 @@ pub async fn fetch_city_pncp_contracts_with_pop(
 /// Resolve uma `authority_unit_id` existente no banco para o município e macrocampo LOA,
 /// compatível tanto com os municípios padronizados (`prefeitura-{uf}-{slug}`, `sec-*-{uf}-{slug}`)
 /// quanto com o piloto Recife (`prefeitura-recife`, `sec-educ-recife`, `sesau-recife`, etc.).
-fn resolve_contract_authority_unit(
-    tx: &Connection,
+fn resolve_contract_authority_unit_db(
+    tx: &impl SqlExec,
     mun_tid: &str,
     policy_domain_code: &str,
 ) -> StoreResult<Option<String>> {
     // 1. Procura unidade municipal vinculada ao território cuja `policy_domain_code` contenha o domínio.
-    let mut stmt = tx.prepare(
+    let rows = tx.query_rows(
         "SELECT u.id, u.policy_domain_code, u.unit_kind
          FROM authority_units u
          JOIN authority_territories at ON at.authority_unit_id = u.id
@@ -1499,10 +1499,12 @@ fn resolve_contract_authority_unit(
              WHEN 'executive_head' THEN 3
              ELSE 4
          END, u.id ASC",
+        &[SqlParam::from(mun_tid)],
     )?;
-    let units: Vec<(String, Option<String>, String)> = stmt
-        .query_map([mun_tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let units: Vec<(String, Option<String>, String)> = rows
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_opt_string(1)?, r.get_string(2)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
 
     for (uid, dom_opt, _) in &units {
         if let Some(dom) = dom_opt
@@ -1540,17 +1542,16 @@ fn resolve_contract_authority_unit(
     }
 
     // 4. Último fallback: qualquer unidade ativa vinculada diretamente ao município.
-    let any_unit: Option<String> = tx
-        .query_row(
+    let any_unit = tx
+        .query_opt(
             "SELECT u.id
              FROM authority_units u
              JOIN authority_territories at ON at.authority_unit_id = u.id
              WHERE at.territory_id = ?1 AND u.active = 1
              LIMIT 1",
-            [mun_tid],
-            |r| r.get(0),
-        )
-        .optional()?;
+            &[SqlParam::from(mun_tid)],
+        )?
+        .and_then(|r| r.get_string(0).ok());
     Ok(any_unit)
 }
 
@@ -1565,39 +1566,20 @@ pub fn persist_city_pncp_contracts(
     fallback_source_url: &str,
     now: &str,
 ) -> StoreResult<(usize, usize)> {
+    persist_city_pncp_contracts_db(&SqliteConnRef(tx), mun_tid, items, fallback_source_url, now)
+}
+
+/// Versão dual-SQL de [`persist_city_pncp_contracts`] operando sobre [`SqlExec`].
+pub fn persist_city_pncp_contracts_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    items: &[RealPncpContract],
+    fallback_source_url: &str,
+    now: &str,
+) -> StoreResult<(usize, usize)> {
     if items.is_empty() {
         return Ok((0, 0));
     }
-
-    let mut cstmt = tx.prepare(
-        "INSERT INTO contractors (
-            id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-         ) VALUES (?1, ?2, ?3, ?3, ?4, 'PNCP (API Oficial)', ?5)
-         ON CONFLICT(id) DO UPDATE SET
-            legal_name = excluded.legal_name,
-            entity_kind = excluded.entity_kind",
-    )?;
-    let mut pstmt = tx.prepare(
-        "INSERT INTO public_contracts (
-            id, contract_number, contractor_id, authority_unit_id, territory_id,
-            policy_domain_code, object_summary, initial_value_cents,
-            amendments_value_cents, paid_value_cents, start_date, end_date,
-            status, source_name, source_url, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, 'active',
-                   'PNCP — Portal Nacional de Contratações Públicas (Oficial)', ?12, ?13)
-         ON CONFLICT(id) DO UPDATE SET
-            contract_number = excluded.contract_number,
-            contractor_id = excluded.contractor_id,
-            authority_unit_id = excluded.authority_unit_id,
-            policy_domain_code = excluded.policy_domain_code,
-            object_summary = excluded.object_summary,
-            initial_value_cents = excluded.initial_value_cents,
-            amendments_value_cents = excluded.amendments_value_cents,
-            start_date = excluded.start_date,
-            end_date = excluded.end_date,
-            source_url = excluded.source_url,
-            updated_at = excluded.updated_at",
-    )?;
 
     let mut auth_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut seen_contractors: HashSet<String> = HashSet::new();
@@ -1607,7 +1589,7 @@ pub fn persist_city_pncp_contracts(
         let auth_id = if let Some(cached) = auth_cache.get(&c.policy_domain_code) {
             cached.clone()
         } else {
-            let resolved = resolve_contract_authority_unit(tx, mun_tid, &c.policy_domain_code)?;
+            let resolved = resolve_contract_authority_unit_db(tx, mun_tid, &c.policy_domain_code)?;
             auth_cache.insert(c.policy_domain_code.clone(), resolved.clone());
             resolved
         };
@@ -1616,27 +1598,34 @@ pub fn persist_city_pncp_contracts(
         };
 
         // Reutiliza contratada existente pelo CNPJ (com ou sem máscara) para respeitar UNIQUE(cnpj) e FKs.
-        let existing_cid: Option<String> = tx
-            .query_row(
+        let existing_cid = tx
+            .query_opt(
                 "SELECT id FROM contractors
                  WHERE replace(replace(replace(cnpj, '.', ''), '/', ''), '-', '') = ?1
                  LIMIT 1",
-                [&c.supplier_cnpj],
-                |r| r.get(0),
-            )
-            .optional()?;
+                &[SqlParam::from(&c.supplier_cnpj)],
+            )?
+            .and_then(|r| r.get_string(0).ok());
 
         let final_cid = if let Some(eid) = existing_cid {
             eid
         } else {
             let cid = format!("pncp-forn-{}", slugify(&c.supplier_cnpj));
-            cstmt.execute(params![
-                cid,
-                c.supplier_cnpj,
-                c.supplier_name,
-                c.supplier_kind,
-                now
-            ])?;
+            tx.execute(
+                "INSERT INTO contractors (
+                    id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, 'PNCP (API Oficial)', ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    legal_name = excluded.legal_name,
+                    entity_kind = excluded.entity_kind",
+                &[
+                    SqlParam::from(&cid),
+                    SqlParam::from(&c.supplier_cnpj),
+                    SqlParam::from(&c.supplier_name),
+                    SqlParam::from(&c.supplier_kind),
+                    SqlParam::from(now),
+                ],
+            )?;
             cid
         };
         seen_contractors.insert(final_cid.clone());
@@ -1648,35 +1637,56 @@ pub fn persist_city_pncp_contracts(
             c.source_url.as_str()
         };
 
-        pstmt.execute(params![
-            ct_id,
-            c.contract_number,
-            final_cid,
-            authority_unit_id,
-            mun_tid,
-            c.policy_domain_code,
-            c.object_summary,
-            c.initial_value_cents.max(0),
-            c.amendments_value_cents.max(0),
-            c.start_date,
-            c.end_date,
-            contract_url,
-            now
-        ])?;
+        tx.execute(
+            "INSERT INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id,
+                policy_domain_code, object_summary, initial_value_cents,
+                amendments_value_cents, paid_value_cents, start_date, end_date,
+                status, source_name, source_url, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, 'active',
+                       'PNCP — Portal Nacional de Contratações Públicas (Oficial)', ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                contract_number = excluded.contract_number,
+                contractor_id = excluded.contractor_id,
+                authority_unit_id = excluded.authority_unit_id,
+                policy_domain_code = excluded.policy_domain_code,
+                object_summary = excluded.object_summary,
+                initial_value_cents = excluded.initial_value_cents,
+                amendments_value_cents = excluded.amendments_value_cents,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                source_url = excluded.source_url,
+                updated_at = excluded.updated_at",
+            &[
+                SqlParam::from(&ct_id),
+                SqlParam::from(&c.contract_number),
+                SqlParam::from(&final_cid),
+                SqlParam::from(&authority_unit_id),
+                SqlParam::from(mun_tid),
+                SqlParam::from(&c.policy_domain_code),
+                SqlParam::from(&c.object_summary),
+                SqlParam::from(c.initial_value_cents.max(0)),
+                SqlParam::from(c.amendments_value_cents.max(0)),
+                SqlParam::from(&c.start_date),
+                SqlParam::from(c.end_date.as_deref()),
+                SqlParam::from(contract_url),
+                SqlParam::from(now),
+            ],
+        )?;
         contracts_upserted += 1;
     }
 
     Ok((seen_contractors.len(), contracts_upserted))
 }
 
-fn record_pncp_provenance(
-    tx: &Connection,
+fn record_pncp_provenance_db(
+    tx: &impl SqlExec,
     mun_tid: &str,
     outcome: &OfficialFetchOutcome<Vec<RealPncpContract>>,
     persisted_count: usize,
     checked_at: &str,
 ) -> StoreResult<()> {
-    record_outcome_provenance(
+    record_outcome_provenance_db(
         tx,
         mun_tid,
         "A",
@@ -1698,8 +1708,8 @@ struct ActiveCityTarget {
     population: Option<f64>,
 }
 
-fn load_active_municipalities(
-    conn: &Connection,
+fn load_active_municipalities_db(
+    db: &impl SqlExec,
     uf_filter: Option<&str>,
 ) -> StoreResult<Vec<ActiveCityTarget>> {
     let uf_parent = uf_filter
@@ -1707,9 +1717,8 @@ fn load_active_municipalities(
         .filter(|s| !s.is_empty())
         .map(|u| format!("br-{}", u.to_lowercase()));
 
-    let mut rows = Vec::new();
-    if let Some(ref parent_id) = uf_parent {
-        let mut stmt = conn.prepare(
+    let q_rows = if let Some(ref parent_id) = uf_parent {
+        db.query_rows(
             "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value_x10000) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
@@ -1721,27 +1730,10 @@ fn load_active_municipalities(
                AND m.parent_id = ?1
              GROUP BY m.id, m.name, m.ibge_code, m.parent_id
              ORDER BY m.id ASC",
-        )?;
-        let iter = stmt.query_map([parent_id], |r| {
-            let pid: String = r.get(3)?;
-            let uf = pid
-                .strip_prefix("br-")
-                .unwrap_or("BR")
-                .to_uppercase();
-            let pop_x10000: Option<i64> = r.get(4)?;
-            Ok(ActiveCityTarget {
-                territory_id: r.get(0)?,
-                name: r.get(1)?,
-                ibge_code: r.get(2)?,
-                uf,
-                population: pop_x10000.map(crate::common::unscale_metric_x10000),
-            })
-        })?;
-        for item in iter {
-            rows.push(item?);
-        }
+            &[SqlParam::from(parent_id)],
+        )?
     } else {
-        let mut stmt = conn.prepare(
+        db.query_rows(
             "SELECT m.id, m.name, m.ibge_code, m.parent_id, MAX(ti.metric_value_x10000) AS pop
              FROM authority_territories at
              JOIN territories m ON m.id = at.territory_id
@@ -1752,25 +1744,25 @@ fn load_active_municipalities(
                AND length(m.ibge_code) = 7
              GROUP BY m.id, m.name, m.ibge_code, m.parent_id
              ORDER BY m.id ASC",
-        )?;
-        let iter = stmt.query_map([], |r| {
-            let pid: String = r.get(3)?;
-            let uf = pid
-                .strip_prefix("br-")
-                .unwrap_or("BR")
-                .to_uppercase();
-            let pop_x10000: Option<i64> = r.get(4)?;
-            Ok(ActiveCityTarget {
-                territory_id: r.get(0)?,
-                name: r.get(1)?,
-                ibge_code: r.get(2)?,
-                uf,
-                population: pop_x10000.map(crate::common::unscale_metric_x10000),
-            })
-        })?;
-        for item in iter {
-            rows.push(item?);
-        }
+            &[],
+        )?
+    };
+
+    let mut rows = Vec::with_capacity(q_rows.len());
+    for r in q_rows {
+        let pid = r.get_string(3)?;
+        let uf = pid
+            .strip_prefix("br-")
+            .unwrap_or("BR")
+            .to_uppercase();
+        let pop_x10000 = r.get_opt_i64(4)?;
+        rows.push(ActiveCityTarget {
+            territory_id: r.get_string(0)?,
+            name: r.get_string(1)?,
+            ibge_code: r.get_string(2)?,
+            uf,
+            population: pop_x10000.map(crate::common::unscale_metric_x10000),
+        });
     }
     Ok(rows)
 }
@@ -1786,11 +1778,19 @@ pub async fn sync_pncp_and_qsa(
     uf_filter: Option<&str>,
     top_qsa_per_city: usize,
 ) -> StoreResult<PncpQsaSyncReport> {
-    let targets = {
-        let conn = open_connection(db_path)?;
-        init_schema(&conn)?;
-        load_active_municipalities(&conn, uf_filter)?
-    };
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    sync_pncp_and_qsa_db(&db, online, uf_filter, top_qsa_per_city).await
+}
+
+/// Versão dual-SQL de [`sync_pncp_and_qsa`] operando sobre [`CivicSqlDb`].
+pub async fn sync_pncp_and_qsa_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+    top_qsa_per_city: usize,
+) -> StoreResult<PncpQsaSyncReport> {
+    db.init_schema()?;
+    let targets = load_active_municipalities_db(db, uf_filter)?;
 
     let mut report = PncpQsaSyncReport::default();
     if targets.is_empty() {
@@ -1836,44 +1836,49 @@ pub async fn sync_pncp_and_qsa(
             };
 
         let now = utc_now_iso();
-        let mut conn = open_connection(db_path)?;
-        let tx = conn.transaction()?;
-
-        for (city, outcome) in outcomes {
-            report.municipalities_checked += 1;
-            let mut persisted_contracts = 0_usize;
-            match &outcome {
-                OfficialFetchOutcome::Ingested {
-                    items, source_url, ..
-                } => {
-                    let (c_up, ct_up) = persist_city_pncp_contracts(
-                        &tx,
-                        &city.territory_id,
-                        items,
-                        source_url,
-                        &now,
-                    )?;
-                    persisted_contracts = ct_up;
-                    report.contractors_upserted += c_up;
-                    report.contracts_upserted += ct_up;
-                    report.municipalities_ingested += 1;
+        db.in_transaction(|tx| {
+            for (city, outcome) in outcomes {
+                report.municipalities_checked += 1;
+                let mut persisted_contracts = 0_usize;
+                match &outcome {
+                    OfficialFetchOutcome::Ingested {
+                        items, source_url, ..
+                    } => {
+                        let (c_up, ct_up) = persist_city_pncp_contracts_db(
+                            tx,
+                            &city.territory_id,
+                            items,
+                            source_url,
+                            &now,
+                        )?;
+                        persisted_contracts = ct_up;
+                        report.contractors_upserted += c_up;
+                        report.contracts_upserted += ct_up;
+                        report.municipalities_ingested += 1;
+                    }
+                    OfficialFetchOutcome::MeasuredZero { .. } => {
+                        report.municipalities_measured_zero += 1;
+                    }
+                    OfficialFetchOutcome::Inapplicable { .. } => {
+                        report.municipalities_inapplicable += 1;
+                    }
+                    OfficialFetchOutcome::EntityOmissionVerified { .. } => {
+                        report.municipalities_omission_verified += 1;
+                    }
+                    OfficialFetchOutcome::SourceUnavailable { .. } => {
+                        report.municipalities_unavailable += 1;
+                    }
                 }
-                OfficialFetchOutcome::MeasuredZero { .. } => {
-                    report.municipalities_measured_zero += 1;
-                }
-                OfficialFetchOutcome::Inapplicable { .. } => {
-                    report.municipalities_inapplicable += 1;
-                }
-                OfficialFetchOutcome::EntityOmissionVerified { .. } => {
-                    report.municipalities_omission_verified += 1;
-                }
-                OfficialFetchOutcome::SourceUnavailable { .. } => {
-                    report.municipalities_unavailable += 1;
-                }
+                record_pncp_provenance_db(
+                    tx,
+                    &city.territory_id,
+                    &outcome,
+                    persisted_contracts,
+                    &now,
+                )?;
             }
-            record_pncp_provenance(&tx, &city.territory_id, &outcome, persisted_contracts, &now)?;
-        }
-        tx.commit()?;
+            Ok(())
+        })?;
     }
 
     // Etapa 2: QSA automático (Receita Federal via BrasilAPI / Minha Receita) para os Top-N CNPJs por cidade.
@@ -1886,9 +1891,8 @@ pub async fn sync_pncp_and_qsa(
 
     for city in &targets {
         // Seleciona os Top-N fornecedores PJ (CNPJ 14 dígitos) de maior valor contratado na cidade.
-        let top_contractors: Vec<(String, String, bool)> = {
-            let conn = open_connection(db_path)?;
-            let mut stmt = conn.prepare(
+        let top_contractors: Vec<(String, String, bool)> = db
+            .query_rows(
                 "SELECT c.id,
                         c.cnpj,
                         EXISTS(SELECT 1 FROM contractor_partners_qsa q WHERE q.contractor_id = c.id) AS has_qsa
@@ -1899,15 +1903,14 @@ pub async fn sync_pncp_and_qsa(
                  GROUP BY c.id, c.cnpj
                  ORDER BY SUM(pc.initial_value_cents + pc.amendments_value_cents) DESC
                  LIMIT ?2",
-            )?;
-            let rows: Vec<(String, String, bool)> = stmt
-                .query_map(
-                    params![city.territory_id, top_qsa_per_city as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
+                &[
+                    SqlParam::from(&city.territory_id),
+                    SqlParam::from(top_qsa_per_city as i64),
+                ],
+            )?
+            .into_iter()
+            .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_bool(2)?)))
+            .collect::<StoreResult<Vec<_>>>()?;
 
         if top_contractors.is_empty() {
             continue;
@@ -1949,10 +1952,8 @@ pub async fn sync_pncp_and_qsa(
                 if !is_qsa_structurally_inapplicable(&qsa) {
                     city_all_inapplicable = false;
                 }
-                let mut conn = open_connection(db_path)?;
-                let tx = conn.transaction()?;
-                let inserted = persist_qsa_company_result(&tx, cid, &qsa)?;
-                tx.commit()?;
+                let inserted =
+                    db.in_transaction(|tx| persist_qsa_company_result_db(tx, cid, &qsa))?;
 
                 report.qsa_contractors_enriched += 1;
                 report.qsa_partners_inserted += inserted;
@@ -1964,15 +1965,17 @@ pub async fn sync_pncp_and_qsa(
 
         // Atualiza proveniência `rfb_qsa` para a cidade com base na contagem real de sócios gravados.
         let now = utc_now_iso();
-        let conn = open_connection(db_path)?;
-        let city_partners_total: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT q.id)
-             FROM contractor_partners_qsa q
-             JOIN public_contracts pc ON pc.contractor_id = q.contractor_id
-             WHERE pc.territory_id = ?1",
-            [&city.territory_id],
-            |r| r.get(0),
-        )?;
+        let city_partners_total: i64 = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT q.id)
+                 FROM contractor_partners_qsa q
+                 JOIN public_contracts pc ON pc.contractor_id = q.contractor_id
+                 WHERE pc.territory_id = ?1",
+                &[SqlParam::from(&city.territory_id)],
+            )?
+            .map(|r| r.get_i64(0))
+            .transpose()?
+            .unwrap_or(0);
         let ref_year = i64::from(Utc::now().year());
 
         if city_partners_total > 0 {
@@ -1981,8 +1984,8 @@ pub async fn sync_pncp_and_qsa(
             } else {
                 Some(sha256_hex(city_qsa_hashes.join("|").as_bytes()))
             };
-            upsert_data_provenance(
-                &conn,
+            upsert_data_provenance_db(
+                db,
                 &city.territory_id,
                 "A",
                 "rfb_qsa",
@@ -2013,8 +2016,8 @@ pub async fn sync_pncp_and_qsa(
                     "CNPJs consultados na Receita Federal retornaram HTTP 200 com 0 sócios listados no QSA (zero medido).",
                 )
             };
-            upsert_data_provenance(
-                &conn,
+            upsert_data_provenance_db(
+                db,
                 &city.territory_id,
                 "A",
                 "rfb_qsa",
@@ -2030,8 +2033,8 @@ pub async fn sync_pncp_and_qsa(
                 &now,
             )?;
         } else if !city_had_existing_qsa {
-            upsert_data_provenance(
-                &conn,
+            upsert_data_provenance_db(
+                db,
                 &city.territory_id,
                 "A",
                 "rfb_qsa",
@@ -2053,6 +2056,8 @@ pub async fn sync_pncp_and_qsa(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_store::db::open_connection;
+    use crate::connectors::qsa::persist_qsa_company_result;
 
     #[test]
     fn validates_pncp_365_day_window_limits() {

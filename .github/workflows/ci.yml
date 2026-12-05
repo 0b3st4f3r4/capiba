@@ -89,3 +89,53 @@ jobs:
                   yaml.safe_load(fh)
               print(f"OK: {path}")
           EOF
+
+  postgres-parity:
+    name: PostgreSQL 16 Parity & E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: capiba
+          POSTGRES_PASSWORD: capiba_ci_password
+          POSTGRES_DB: capiba
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CAPIBA_REQUIRE_PG_TESTS: "1"
+      CAPIBA_TEST_POSTGRES_URL: postgres://capiba:capiba_ci_password@127.0.0.1:5432/capiba
+      CAPIBA_TEST_IDENTITY_POSTGRES_URL: postgres://capiba:capiba_ci_password@127.0.0.1:5432/capiba_identity
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (stable + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create identity database on PostgreSQL 16
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          PGPASSWORD=capiba_ci_password psql -h 127.0.0.1 -U capiba -d capiba -c "CREATE DATABASE capiba_identity;" || true
+
+      - name: Run Clippy across PostgreSQL-enabled crates (deny warnings)
+        run: cargo clippy -p capiba-store -p capiba-lakehouse -p capiba-etl -p capiba-api --features postgres --all-targets -- -D warnings
+
+      - name: Run PostgreSQL 16 parity & zero-SQLite E2E test suites
+        run: |
+          cargo test -p capiba-store --features postgres -- --test-threads=1
+          cargo test -p capiba-lakehouse --features postgres -- --test-threads=1
+          cargo test -p capiba-etl --features postgres -- --test-threads=1
+          cargo test -p capiba-api --features postgres --test postgres_infra_e2e -- --test-threads=1

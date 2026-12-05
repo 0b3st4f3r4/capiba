@@ -14,6 +14,9 @@ use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
 use crate::pqc::HybridKeypair;
+use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+
+const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEntryOut {
@@ -87,24 +90,31 @@ pub fn canonical_json(value: &Value) -> String {
     serde_json::to_string(&sort_value(value)).unwrap_or_else(|_| String::from("{}"))
 }
 
-pub fn append_event(
-    conn: &Connection,
+pub fn append_event_tx(
+    tx: &impl SqlExec,
     event_type: &str,
     entity_id: &str,
     payload: &Value,
     created_at: Option<&str>,
 ) -> StoreResult<LedgerEntryOut> {
+    if tx.is_postgres() {
+        let _ = tx.query_opt(
+            "SELECT pg_advisory_xact_lock(?1)",
+            &[SqlParam::from(PG_LEDGER_XACT_LOCK_KEY)],
+        )?;
+    }
+
     let ts = created_at.map(String::from).unwrap_or_else(utc_now_iso);
     let payload_str = canonical_json(payload);
     let payload_hash = sha256_hex(payload_str.as_bytes());
 
-    let last: Option<(i64, String)> = conn
-        .query_row(
+    let last = tx
+        .query_opt(
             "SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+            &[],
+        )?
+        .map(|r| Ok::<_, StoreError>((r.get_i64(0)?, r.get_string(1)?)))
+        .transpose()?;
 
     let (next_seq, prev_hash) = match last {
         None => (1, String::from(GENESIS_HASH)),
@@ -120,20 +130,20 @@ pub fn append_event(
         &ts,
     );
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO audit_ledger (
             seq, event_type, entity_id, payload_json,
             payload_hash, prev_hash, entry_hash, created_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            next_seq,
-            event_type,
-            entity_id,
-            payload_str,
-            payload_hash,
-            prev_hash,
-            entry_hash,
-            ts
+        &[
+            SqlParam::from(next_seq),
+            SqlParam::from(event_type),
+            SqlParam::from(entity_id),
+            SqlParam::from(&payload_str),
+            SqlParam::from(&payload_hash),
+            SqlParam::from(&prev_hash),
+            SqlParam::from(&entry_hash),
+            SqlParam::from(&ts),
         ],
     )?;
 
@@ -149,49 +159,89 @@ pub fn append_event(
     })
 }
 
-pub fn verify_chain(conn: &Connection) -> StoreResult<ChainVerification> {
-    let mut stmt = conn.prepare(
+pub fn append_event_db(
+    db: &CivicSqlDb,
+    event_type: &str,
+    entity_id: &str,
+    payload: &Value,
+    created_at: Option<&str>,
+) -> StoreResult<LedgerEntryOut> {
+    db.in_transaction(|tx| append_event_tx(tx, event_type, entity_id, payload, created_at))
+}
+
+pub fn append_event(
+    conn: &Connection,
+    event_type: &str,
+    entity_id: &str,
+    payload: &Value,
+    created_at: Option<&str>,
+) -> StoreResult<LedgerEntryOut> {
+    append_event_tx(
+        &SqliteConnRef(conn),
+        event_type,
+        entity_id,
+        payload,
+        created_at,
+    )
+}
+
+pub fn verify_chain_db(db: &impl SqlExec) -> StoreResult<ChainVerification> {
+    let rows = db.query_rows(
         "SELECT seq, event_type, entity_id, payload_json,
                 payload_hash, prev_hash, entry_hash, created_at
          FROM audit_ledger
          ORDER BY seq ASC",
+        &[],
     )?;
-    let records: Vec<LedgerRecord> = stmt
-        .query_map([], |r| {
+    let records = rows
+        .iter()
+        .map(|r| {
             Ok(LedgerRecord {
-                seq: r.get(0)?,
-                event_type: r.get(1)?,
-                entity_id: r.get(2)?,
-                payload_json: r.get(3)?,
-                payload_hash: r.get(4)?,
-                prev_hash: r.get(5)?,
-                entry_hash: r.get(6)?,
-                created_at: r.get(7)?,
+                seq: r.get_i64(0)?,
+                event_type: r.get_string(1)?,
+                entity_id: r.get_string(2)?,
+                payload_json: r.get_string(3)?,
+                payload_hash: r.get_string(4)?,
+                prev_hash: r.get_string(5)?,
+                entry_hash: r.get_string(6)?,
+                created_at: r.get_string(7)?,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })
+        .collect::<StoreResult<Vec<_>>>()?;
 
     Ok(verify_records(&records))
 }
 
-pub fn create_signed_checkpoint(
-    conn: &Connection,
+pub fn verify_chain(conn: &Connection) -> StoreResult<ChainVerification> {
+    verify_chain_db(&SqliteConnRef(conn))
+}
+
+pub fn create_signed_checkpoint_tx(
+    tx: &impl SqlExec,
     external_anchor_ref: Option<&str>,
     keypair: Option<&HybridKeypair>,
     created_at: Option<&str>,
 ) -> StoreResult<LedgerCheckpointOut> {
-    let last_end: Option<i64> = conn
-        .query_row("SELECT MAX(seq_end) FROM ledger_checkpoints", [], |r| r.get(0))
-        .optional()?
-        .flatten();
+    if tx.is_postgres() {
+        let _ = tx.query_opt(
+            "SELECT pg_advisory_xact_lock(?1)",
+            &[SqlParam::from(PG_LEDGER_XACT_LOCK_KEY)],
+        )?;
+    }
+
+    let last_end: Option<i64> = tx
+        .query_opt("SELECT MAX(seq_end) FROM ledger_checkpoints", &[])?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten());
     let seq_start = last_end.map(|v| v + 1).unwrap_or(1);
 
-    let mut stmt = conn.prepare(
+    let ledger_rows = tx.query_rows(
         "SELECT seq, entry_hash FROM audit_ledger WHERE seq >= ?1 ORDER BY seq ASC",
+        &[SqlParam::from(seq_start)],
     )?;
-    let rows: Vec<(i64, String)> = stmt
-        .query_map([seq_start], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = ledger_rows
+        .iter()
+        .map(|r| Ok((r.get_i64(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<Vec<(i64, String)>>>()?;
 
     if rows.is_empty() {
         return Err(StoreError::BadRequest(String::from(
@@ -219,24 +269,29 @@ pub fn create_signed_checkpoint(
         (None, None)
     };
 
-    conn.execute(
-        "INSERT INTO ledger_checkpoints (
-            seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
-            external_anchor_ref, signature_scheme, signature_hex, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            actual_start,
-            actual_end,
-            entry_count,
-            merkle_root,
-            last_entry_hash,
-            external_anchor_ref,
-            sig_scheme,
-            sig_hex,
-            ts
-        ],
-    )?;
-    let id = conn.last_insert_rowid();
+    let inserted = tx
+        .query_opt(
+            "INSERT INTO ledger_checkpoints (
+                seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                external_anchor_ref, signature_scheme, signature_hex, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            RETURNING id",
+            &[
+                SqlParam::from(actual_start),
+                SqlParam::from(actual_end),
+                SqlParam::from(entry_count),
+                SqlParam::from(&merkle_root),
+                SqlParam::from(&last_entry_hash),
+                SqlParam::from(external_anchor_ref),
+                SqlParam::from(sig_scheme.as_deref()),
+                SqlParam::from(sig_hex.as_deref()),
+                SqlParam::from(&ts),
+            ],
+        )?
+        .ok_or_else(|| {
+            StoreError::BadRequest(String::from("Falha ao inserir checkpoint do ledger."))
+        })?;
+    let id = inserted.get_i64(0)?;
 
     Ok(LedgerCheckpointOut {
         id,
@@ -250,6 +305,31 @@ pub fn create_signed_checkpoint(
         signature_hex: sig_hex,
         created_at: ts,
     })
+}
+
+pub fn create_signed_checkpoint_db(
+    db: &CivicSqlDb,
+    external_anchor_ref: Option<&str>,
+    keypair: Option<&HybridKeypair>,
+    created_at: Option<&str>,
+) -> StoreResult<LedgerCheckpointOut> {
+    db.in_transaction(|tx| {
+        create_signed_checkpoint_tx(tx, external_anchor_ref, keypair, created_at)
+    })
+}
+
+pub fn create_signed_checkpoint(
+    conn: &Connection,
+    external_anchor_ref: Option<&str>,
+    keypair: Option<&HybridKeypair>,
+    created_at: Option<&str>,
+) -> StoreResult<LedgerCheckpointOut> {
+    create_signed_checkpoint_tx(
+        &SqliteConnRef(conn),
+        external_anchor_ref,
+        keypair,
+        created_at,
+    )
 }
 
 pub fn latest_checkpoint(conn: &Connection) -> StoreResult<Option<LedgerCheckpointOut>> {

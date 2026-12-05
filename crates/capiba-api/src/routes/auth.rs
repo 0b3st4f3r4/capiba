@@ -11,8 +11,8 @@ use axum::http::header::{HeaderValue, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use capiba_etl::brazil::{
-    ActivateMunicipalityInput, activate_municipality, reverse_lookup_brazil_city,
-    sync_ibge_national_catalog,
+    ActivateMunicipalityInput, activate_municipality_db, reverse_lookup_brazil_city,
+    sync_ibge_national_catalog_db,
 };
 use capiba_store::auth_repo::{
     CompleteGovBrRegistrationInput, GovBrLoginOutcome, GovBrOidcStatus, RegisterCitizenInput,
@@ -31,7 +31,7 @@ use crate::dto::{
 };
 use crate::email::send_two_factor_code_email;
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, extract_session_token, require_citizen_async, run_db};
+use crate::state::{AppState, extract_session_token, require_citizen_async};
 
 fn build_session_cookie(token: &str, hsts_enabled: bool) -> HeaderValue {
     let secure_attr = if hsts_enabled { "; Secure" } else { "" };
@@ -833,16 +833,22 @@ pub async fn auto_city_location_handler(
         let ibge_code_opt = muni_info.as_ref().and_then(|i| i.ibge_code.clone());
         let uf_opt = muni_info.and_then(|i| i.uf);
 
-        // Exceção não-OLTP (ETL local): checa readiness local de detalhe completo antes de acionar activate_municipality.
+        // Checa readiness de detalhe completo no backend SQL ativo (SQLite ou PostgreSQL) antes de acionar activate_municipality_db.
+        let sql_db = state.civic_sql_db()?;
         let mun_id_for_detail = mun_id.clone();
-        let has_full_detail = run_db(&state, move |conn| {
-            capiba_etl::city_detail::municipality_has_full_detail(conn, &mun_id_for_detail)
+        let db_for_detail = sql_db.clone();
+        let has_full_detail = tokio::task::spawn_blocking(move || {
+            capiba_etl::city_detail::municipality_has_full_detail_db(
+                &db_for_detail,
+                &mun_id_for_detail,
+            )
         })
-        .await?;
+        .await
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
 
         if !has_full_detail {
-            let rep = activate_municipality(
-                &state.db_path,
+            let rep = activate_municipality_db(
+                &sql_db,
                 &state.static_data_dir,
                 &ActivateMunicipalityInput {
                     ibge_code: ibge_code_opt,
@@ -897,8 +903,9 @@ pub async fn auto_city_location_handler(
         .await?;
 
     if let Some(m) = catalog_match {
-        let rep = activate_municipality(
-            &state.db_path,
+        let sql_db = state.civic_sql_db()?;
+        let rep = activate_municipality_db(
+            &sql_db,
             &state.static_data_dir,
             &ActivateMunicipalityInput {
                 ibge_code: Some(m.ibge_code),
@@ -929,9 +936,10 @@ pub async fn auto_city_location_handler(
     if body.online
         && let Some((city_name, city_uf)) = reverse_lookup_brazil_city(body.lat, body.lon).await
     {
-        let _ = sync_ibge_national_catalog(&state.db_path, true).await;
-        let rep = activate_municipality(
-            &state.db_path,
+        let sql_db = state.civic_sql_db()?;
+        let _ = sync_ibge_national_catalog_db(&sql_db, true).await;
+        let rep = activate_municipality_db(
+            &sql_db,
             &state.static_data_dir,
             &ActivateMunicipalityInput {
                 ibge_code: None,

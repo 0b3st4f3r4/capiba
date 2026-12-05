@@ -13,17 +13,19 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use capiba_core::sha256::{Sha256, hex_encode};
-use capiba_store::db::{Connection, init_schema, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::pqc::{
     HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, verify_with_public_key,
 };
+use capiba_store::sql_db::{CivicSqlDb, SqlParam, SqlRow};
 use serde::{Deserialize, Serialize};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
 use crate::common::hash::sha256_file;
+use crate::common::merge_official_channels_upsert_sql;
 
 pub const CORPUS_BUNDLE_FILENAME: &str = "corpus-bundle.zip";
 pub const CORPUS_MANIFEST_FILENAME: &str = "corpus-manifest.json";
@@ -159,8 +161,9 @@ fn stream_file_to_zip<W: Write + std::io::Seek>(
     })
 }
 
-/// Exporta `capiba_brasil.db` (após `VACUUM INTO`) + `static/**/*.geojson` para
-/// `<out_dir>/corpus-bundle.zip` e grava `<out_dir>/corpus-manifest.json`.
+/// Exporta `capiba_brasil.db` (após `VACUUM INTO` no SQLite ou dump para SQLite temporário
+/// no PostgreSQL) + `static/**/*.geojson` para `<out_dir>/corpus-bundle.zip` e grava
+/// `<out_dir>/corpus-manifest.json`.
 pub fn export_corpus_bundle(
     db_path: &Path,
     static_dir: &Path,
@@ -173,6 +176,17 @@ pub fn export_corpus_bundle(
             db_path.display()
         )));
     }
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    export_corpus_bundle_db(&db, static_dir, out_dir, signing_seed)
+}
+
+/// Versão dual-SQL de [`export_corpus_bundle`] operando sobre [`CivicSqlDb`] (SQLite ou PostgreSQL).
+pub fn export_corpus_bundle_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    out_dir: &Path,
+    signing_seed: Option<&str>,
+) -> StoreResult<CorpusBundleExportReport> {
     fs::create_dir_all(out_dir).map_err(|e| {
         StoreError::BadRequest(format!(
             "Erro ao criar diretório de saída {}: {e}",
@@ -186,10 +200,14 @@ pub fn export_corpus_bundle(
         let _ = fs::remove_file(&temp_vacuum_db);
     }
 
-    {
-        let conn = open_connection(db_path)?;
-        let escaped = temp_vacuum_db.display().to_string().replace('\'', "''");
-        conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    if db.is_postgres() {
+        export_corpus_sqlite_snapshot_from_db(db, &temp_vacuum_db)?;
+    } else {
+        db.with_sqlite_conn(|conn| {
+            let escaped = temp_vacuum_db.display().to_string().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+            Ok(())
+        })?;
     }
 
     let geojson_files = collect_geojson_files(static_dir)?;
@@ -487,11 +505,13 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
             ),
             (
                 "authority_territories",
-                "INSERT OR IGNORE INTO main.authority_territories (
+                "INSERT INTO main.authority_territories (
                     authority_unit_id, territory_id, coverage_role
                  )
                  SELECT authority_unit_id, territory_id, coverage_role
-                 FROM bundle_db.authority_territories",
+                 FROM bundle_db.authority_territories
+                 WHERE 1=1
+                 ON CONFLICT DO NOTHING",
             ),
             (
                 "mandates",
@@ -601,31 +621,37 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
             ),
             (
                 "community_orgs",
-                "INSERT OR IGNORE INTO main.community_orgs (
+                "INSERT INTO main.community_orgs (
                     id, name, territory_id, org_type, verification_status,
                     public_key_pem, contact_public_json, created_at
                  )
                  SELECT id, name, territory_id, org_type, verification_status,
                         public_key_pem, contact_public_json, created_at
-                 FROM bundle_db.community_orgs",
+                 FROM bundle_db.community_orgs
+                 WHERE 1=1
+                 ON CONFLICT DO NOTHING",
             ),
             (
                 "contractors",
-                "INSERT OR IGNORE INTO main.contractors (
+                "INSERT INTO main.contractors (
                     id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
                  )
                  SELECT id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-                 FROM bundle_db.contractors",
+                 FROM bundle_db.contractors
+                 WHERE 1=1
+                 ON CONFLICT DO NOTHING",
             ),
             (
                 "contractor_partners_qsa",
-                "INSERT OR IGNORE INTO main.contractor_partners_qsa (
+                "INSERT INTO main.contractor_partners_qsa (
                     contractor_id, partner_name, partner_doc_hash,
                     role_description, reference_year, source_name
                  )
                  SELECT contractor_id, partner_name, partner_doc_hash,
                         role_description, reference_year, source_name
-                 FROM bundle_db.contractor_partners_qsa",
+                 FROM bundle_db.contractor_partners_qsa
+                 WHERE 1=1
+                 ON CONFLICT DO NOTHING",
             ),
             (
                 "public_contracts",
@@ -655,9 +681,11 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
             ),
             (
                 "contract_facilities",
-                "INSERT OR IGNORE INTO main.contract_facilities (contract_id, facility_id)
+                "INSERT INTO main.contract_facilities (contract_id, facility_id)
                  SELECT contract_id, facility_id
-                 FROM bundle_db.contract_facilities",
+                 FROM bundle_db.contract_facilities
+                 WHERE 1=1
+                 ON CONFLICT DO NOTHING",
             ),
             (
                 "budget_execution_loa",
@@ -785,11 +813,734 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
     Ok(merged_tables)
 }
 
+fn sqlite_source_has_table(src_db: &CivicSqlDb, table_name: &str) -> StoreResult<bool> {
+    let row = src_db.query_opt(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        &[SqlParam::from(table_name)],
+    )?;
+    Ok(row.and_then(|r| r.get_bool(0).ok()).unwrap_or(false))
+}
+
+fn copy_corpus_tables_between_dbs(
+    src_db: &CivicSqlDb,
+    dst_db: &CivicSqlDb,
+    check_sqlite_master: bool,
+) -> StoreResult<Vec<String>> {
+    let has_table = |tbl: &str| -> StoreResult<bool> {
+        if check_sqlite_master {
+            sqlite_source_has_table(src_db, tbl)
+        } else {
+            Ok(true)
+        }
+    };
+
+    let policy_domains = if has_table("policy_domains")? {
+        Some(src_db.query_rows(
+            "SELECT code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
+             FROM policy_domains",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let catalog = if has_table("municipalities_catalog")? {
+        Some(src_db.query_rows(
+            "SELECT ibge_code, name, uf, state_name, region_name, normalized_name,
+                    centroid_lat, centroid_lon, updated_at
+             FROM municipalities_catalog",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let territories = if has_table("territories")? {
+        Some(src_db.query_rows(
+            "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json, created_at
+             FROM territories",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let authority_units = if has_table("authority_units")? {
+        Some(src_db.query_rows(
+            "SELECT id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, escalation_target_id, sla_days,
+                    policy_domain_code, official_channels_json, active, created_at
+             FROM authority_units",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let authority_territories = if has_table("authority_territories")? {
+        Some(src_db.query_rows(
+            "SELECT authority_unit_id, territory_id, coverage_role FROM authority_territories",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let mandates = if has_table("mandates")? {
+        Some(src_db.query_rows(
+            "SELECT id, authority_unit_id, legislative_house_id, holder_name, role_title,
+                    tse_candidate_sq, party_acronym, term_start, term_end, status,
+                    election_year, term_status, public_source_url, created_at
+             FROM mandates",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let mandate_votes = if has_table("mandate_territory_votes")? {
+        Some(src_db.query_rows(
+            "SELECT mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+             FROM mandate_territory_votes",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let routing_rules = if has_table("competence_routing_rules")? {
+        Some(src_db.query_rows(
+            "SELECT id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
+                    target_scope_level, authority_unit_id, raci_role, activation_stage,
+                    include_top_k_legislators, notes
+             FROM competence_routing_rules",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let indicators = if has_table("territory_indicators")? {
+        Some(src_db.query_rows(
+            "SELECT territory_id, metric_key, metric_value_x10000, unit,
+                    reference_year, source_name, source_url, updated_at
+             FROM territory_indicators",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let facilities = if has_table("public_facilities")? {
+        Some(src_db.query_rows(
+            "SELECT id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                    managing_authority_id, name, address, lat, lon, source_name,
+                    external_id, metadata_json, updated_at
+             FROM public_facilities",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let community_orgs = if has_table("community_orgs")? {
+        Some(src_db.query_rows(
+            "SELECT id, name, territory_id, org_type, verification_status,
+                    public_key_pem, contact_public_json, created_at
+             FROM community_orgs",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let contractors = if has_table("contractors")? {
+        Some(src_db.query_rows(
+            "SELECT id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+             FROM contractors",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let qsa = if has_table("contractor_partners_qsa")? {
+        Some(src_db.query_rows(
+            "SELECT contractor_id, partner_name, partner_doc_hash,
+                    role_description, reference_year, source_name
+             FROM contractor_partners_qsa",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let contracts = if has_table("public_contracts")? {
+        Some(src_db.query_rows(
+            "SELECT id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    policy_domain_code, object_summary, initial_value_cents,
+                    amendments_value_cents, paid_value_cents, start_date, end_date,
+                    status, source_name, source_url, updated_at
+             FROM public_contracts",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let contract_facilities = if has_table("contract_facilities")? {
+        Some(src_db.query_rows(
+            "SELECT contract_id, facility_id FROM contract_facilities",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let loa = if has_table("budget_execution_loa")? {
+        Some(src_db.query_rows(
+            "SELECT territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+                    loa_function_code, authorized_cents, committed_cents,
+                    liquidated_cents, paid_cents, source_name, source_url, updated_at
+             FROM budget_execution_loa",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let amendments = if has_table("parliamentary_amendments")? {
+        Some(src_db.query_rows(
+            "SELECT id, mandate_id, territory_id, policy_domain_code, facility_id,
+                    fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
+             FROM parliamentary_amendments",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let provenance = if has_table("territory_data_provenance")? {
+        Some(src_db.query_rows(
+            "SELECT territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, source_url, payload_sha256, detail, checked_at
+             FROM territory_data_provenance",
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let snapshots = if has_table("territory_stoch_snapshots")? {
+        Some(src_db.query_rows(
+            "SELECT territory_id, territory_name, territory_level, uf_code,
+                    level1_packed_byte, reputation_verdict, leontief_floor_ppm,
+                    official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
+                    v_struct_ppm, v_op_ppm, critical_vital_alert,
+                    opacity_alert, blind_spot_warning, computed_at
+             FROM territory_stoch_snapshots",
+            &[],
+        )?)
+    } else {
+        None
+    };
+
+    fn p_str(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
+        Ok(SqlParam::from(r.get_string(i)?))
+    }
+    fn p_opt_str(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
+        Ok(SqlParam::from(r.get_opt_string(i)?))
+    }
+    fn p_i64(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
+        Ok(SqlParam::from(r.get_i64(i)?))
+    }
+    fn p_opt_i64(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
+        Ok(SqlParam::from(r.get_opt_i64(i)?))
+    }
+    fn p_opt_f64(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
+        Ok(SqlParam::from(r.get_opt_f64(i)?))
+    }
+
+    dst_db.in_transaction(|tx| {
+        let mut merged = Vec::new();
+        if let Some(ref rows) = policy_domains {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO policy_domains (
+                        code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(code) DO UPDATE SET
+                        popular_label = excluded.popular_label,
+                        loa_function_code = excluded.loa_function_code,
+                        loa_subfunction_codes = excluded.loa_subfunction_codes,
+                        pilot_priority = excluded.pilot_priority,
+                        description = excluded.description",
+                    &[p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?],
+                )?;
+            }
+            merged.push(String::from("policy_domains"));
+        }
+        if let Some(ref rows) = catalog {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO municipalities_catalog (
+                        ibge_code, name, uf, state_name, region_name, normalized_name,
+                        centroid_lat, centroid_lon, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(ibge_code) DO UPDATE SET
+                        name = excluded.name,
+                        uf = excluded.uf,
+                        state_name = excluded.state_name,
+                        region_name = excluded.region_name,
+                        normalized_name = excluded.normalized_name,
+                        centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
+                        centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
+                        p_str(r, 5)?, p_opt_f64(r, 6)?, p_opt_f64(r, 7)?, p_str(r, 8)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("municipalities_catalog"));
+        }
+        if let Some(ref rows) = territories {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO territories (
+                        id, parent_id, level, name, ibge_code, geometry_ref,
+                        centroid_lat, centroid_lon, metadata_json, created_at
+                     ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        level = excluded.level,
+                        name = excluded.name,
+                        ibge_code = COALESCE(excluded.ibge_code, territories.ibge_code),
+                        geometry_ref = COALESCE(excluded.geometry_ref, territories.geometry_ref),
+                        centroid_lat = COALESCE(excluded.centroid_lat, territories.centroid_lat),
+                        centroid_lon = COALESCE(excluded.centroid_lon, territories.centroid_lon),
+                        metadata_json = CASE
+                            WHEN territories.metadata_json = '{}' THEN excluded.metadata_json
+                            ELSE territories.metadata_json
+                        END",
+                    &[
+                        p_str(r, 0)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?, p_opt_str(r, 5)?,
+                        p_opt_f64(r, 6)?, p_opt_f64(r, 7)?, p_str(r, 8)?, p_str(r, 9)?,
+                    ],
+                )?;
+            }
+            for r in rows {
+                if let Some(pid) = r.get_opt_string(1)? {
+                    tx.execute(
+                        "UPDATE territories SET parent_id = COALESCE(?1, parent_id) WHERE id = ?2",
+                        &[SqlParam::from(pid), p_str(r, 0)?],
+                    )?;
+                }
+            }
+            merged.push(String::from("territories"));
+        }
+        if let Some(ref rows) = authority_units {
+            let channels_sql = merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
+            let sql = format!(
+                "INSERT INTO authority_units (
+                    id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, escalation_target_id, sla_days,
+                    policy_domain_code, official_channels_json, active, created_at
+                 ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    branch = excluded.branch,
+                    unit_kind = excluded.unit_kind,
+                    scope_level = excluded.scope_level,
+                    can_receive_direct_dispatch = excluded.can_receive_direct_dispatch,
+                    sla_days = excluded.sla_days,
+                    policy_domain_code = COALESCE(excluded.policy_domain_code, authority_units.policy_domain_code),
+                    official_channels_json = {channels_sql},
+                    active = excluded.active"
+            );
+            for r in rows {
+                tx.execute(
+                    &sql,
+                    &[
+                        p_str(r, 0)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?, p_str(r, 5)?,
+                        p_i64(r, 6)?, p_i64(r, 8)?, p_opt_str(r, 9)?, p_str(r, 10)?,
+                        p_i64(r, 11)?, p_str(r, 12)?,
+                    ],
+                )?;
+            }
+            for r in rows {
+                let p_uid = r.get_opt_string(1)?;
+                let esc = r.get_opt_string(7)?;
+                if p_uid.is_some() || esc.is_some() {
+                    tx.execute(
+                        "UPDATE authority_units
+                         SET parent_unit_id = COALESCE(?1, parent_unit_id),
+                             escalation_target_id = COALESCE(?2, escalation_target_id)
+                         WHERE id = ?3",
+                        &[SqlParam::from(p_uid), SqlParam::from(esc), p_str(r, 0)?],
+                    )?;
+                }
+            }
+            merged.push(String::from("authority_units"));
+        }
+        if let Some(ref rows) = authority_territories {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT DO NOTHING",
+                    &[p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?],
+                )?;
+            }
+            merged.push(String::from("authority_territories"));
+        }
+        if let Some(ref rows) = mandates {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO mandates (
+                        id, authority_unit_id, legislative_house_id, holder_name, role_title,
+                        tse_candidate_sq, party_acronym, term_start, term_end, status,
+                        election_year, term_status, public_source_url, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     ON CONFLICT(id) DO UPDATE SET
+                        authority_unit_id = excluded.authority_unit_id,
+                        legislative_house_id = excluded.legislative_house_id,
+                        holder_name = excluded.holder_name,
+                        role_title = excluded.role_title,
+                        tse_candidate_sq = COALESCE(excluded.tse_candidate_sq, mandates.tse_candidate_sq),
+                        party_acronym = COALESCE(excluded.party_acronym, mandates.party_acronym),
+                        term_start = excluded.term_start,
+                        term_end = excluded.term_end,
+                        status = excluded.status,
+                        election_year = COALESCE(excluded.election_year, mandates.election_year),
+                        term_status = excluded.term_status,
+                        public_source_url = COALESCE(excluded.public_source_url, mandates.public_source_url)",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_opt_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
+                        p_opt_str(r, 5)?, p_opt_str(r, 6)?, p_str(r, 7)?, p_opt_str(r, 8)?,
+                        p_str(r, 9)?, p_opt_i64(r, 10)?, p_str(r, 11)?, p_opt_str(r, 12)?, p_str(r, 13)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("mandates"));
+        }
+        if let Some(ref rows) = mandate_votes {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO mandate_territory_votes (
+                        mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
+                        nominal_votes = excluded.nominal_votes,
+                        vote_share_ppm = excluded.vote_share_ppm,
+                        source_name = excluded.source_name",
+                    &[p_str(r, 0)?, p_str(r, 1)?, p_i64(r, 2)?, p_i64(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?],
+                )?;
+            }
+            merged.push(String::from("mandate_territory_votes"));
+        }
+        if let Some(ref rows) = routing_rules {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO competence_routing_rules (
+                        id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
+                        target_scope_level, authority_unit_id, raci_role, activation_stage,
+                        include_top_k_legislators, notes
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(id) DO UPDATE SET
+                        policy_domain_code = excluded.policy_domain_code,
+                        demand_nature = excluded.demand_nature,
+                        federative_sphere = excluded.federative_sphere,
+                        target_unit_kind = excluded.target_unit_kind,
+                        target_scope_level = excluded.target_scope_level,
+                        authority_unit_id = excluded.authority_unit_id,
+                        raci_role = excluded.raci_role,
+                        activation_stage = excluded.activation_stage,
+                        include_top_k_legislators = excluded.include_top_k_legislators,
+                        notes = excluded.notes",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
+                        p_str(r, 5)?, p_str(r, 6)?, p_str(r, 7)?, p_i64(r, 8)?, p_i64(r, 9)?, p_str(r, 10)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("competence_routing_rules"));
+        }
+        if let Some(ref rows) = indicators {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO territory_indicators (
+                        territory_id, metric_key, metric_value_x10000, unit,
+                        reference_year, source_name, source_url, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                        metric_value_x10000 = excluded.metric_value_x10000,
+                        unit = excluded.unit,
+                        source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_i64(r, 2)?, p_str(r, 3)?,
+                        p_i64(r, 4)?, p_str(r, 5)?, p_opt_str(r, 6)?, p_str(r, 7)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("territory_indicators"));
+        }
+        if let Some(ref rows) = facilities {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO public_facilities (
+                        id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                        managing_authority_id, name, address, lat, lon, source_name,
+                        external_id, metadata_json, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     ON CONFLICT(id) DO UPDATE SET
+                        territory_id = excluded.territory_id,
+                        facility_type = excluded.facility_type,
+                        managing_sphere = excluded.managing_sphere,
+                        policy_domain_code = COALESCE(excluded.policy_domain_code, public_facilities.policy_domain_code),
+                        managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
+                        name = excluded.name,
+                        address = COALESCE(excluded.address, public_facilities.address),
+                        lat = COALESCE(excluded.lat, public_facilities.lat),
+                        lon = COALESCE(excluded.lon, public_facilities.lon),
+                        source_name = excluded.source_name,
+                        external_id = COALESCE(excluded.external_id, public_facilities.external_id),
+                        metadata_json = excluded.metadata_json,
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?,
+                        p_opt_str(r, 5)?, p_str(r, 6)?, p_opt_str(r, 7)?, p_opt_f64(r, 8)?,
+                        p_opt_f64(r, 9)?, p_str(r, 10)?, p_opt_str(r, 11)?, p_str(r, 12)?, p_str(r, 13)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("public_facilities"));
+        }
+        if let Some(ref rows) = community_orgs {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO community_orgs (
+                        id, name, territory_id, org_type, verification_status,
+                        public_key_pem, contact_public_json, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?,
+                        p_str(r, 4)?, p_opt_str(r, 5)?, p_str(r, 6)?, p_str(r, 7)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("community_orgs"));
+        }
+        if let Some(ref rows) = contractors {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO contractors (
+                        id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_opt_str(r, 3)?,
+                        p_str(r, 4)?, p_str(r, 5)?, p_str(r, 6)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("contractors"));
+        }
+        if let Some(ref rows) = qsa {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO contractor_partners_qsa (
+                        contractor_id, partner_name, partner_doc_hash,
+                        role_description, reference_year, source_name
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?,
+                        p_opt_str(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("contractor_partners_qsa"));
+        }
+        if let Some(ref rows) = contracts {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO public_contracts (
+                        id, contract_number, contractor_id, authority_unit_id, territory_id,
+                        policy_domain_code, object_summary, initial_value_cents,
+                        amendments_value_cents, paid_value_cents, start_date, end_date,
+                        status, source_name, source_url, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                     ON CONFLICT(id) DO UPDATE SET
+                        contract_number = excluded.contract_number,
+                        object_summary = excluded.object_summary,
+                        initial_value_cents = excluded.initial_value_cents,
+                        amendments_value_cents = excluded.amendments_value_cents,
+                        paid_value_cents = excluded.paid_value_cents,
+                        end_date = COALESCE(excluded.end_date, public_contracts.end_date),
+                        status = excluded.status,
+                        source_name = excluded.source_name,
+                        source_url = COALESCE(excluded.source_url, public_contracts.source_url),
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
+                        p_str(r, 5)?, p_str(r, 6)?, p_i64(r, 7)?, p_i64(r, 8)?, p_i64(r, 9)?,
+                        p_str(r, 10)?, p_opt_str(r, 11)?, p_str(r, 12)?, p_str(r, 13)?,
+                        p_opt_str(r, 14)?, p_str(r, 15)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("public_contracts"));
+        }
+        if let Some(ref rows) = contract_facilities {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO contract_facilities (contract_id, facility_id)
+                     VALUES (?1, ?2)
+                     ON CONFLICT DO NOTHING",
+                    &[p_str(r, 0)?, p_str(r, 1)?],
+                )?;
+            }
+            merged.push(String::from("contract_facilities"));
+        }
+        if let Some(ref rows) = loa {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO budget_execution_loa (
+                        territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+                        loa_function_code, authorized_cents, committed_cents,
+                        liquidated_cents, paid_cents, source_name, source_url, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
+                        authority_unit_id = COALESCE(excluded.authority_unit_id, budget_execution_loa.authority_unit_id),
+                        loa_function_code = excluded.loa_function_code,
+                        authorized_cents = excluded.authorized_cents,
+                        committed_cents = excluded.committed_cents,
+                        liquidated_cents = excluded.liquidated_cents,
+                        paid_cents = excluded.paid_cents,
+                        source_url = COALESCE(excluded.source_url, budget_execution_loa.source_url),
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_opt_str(r, 1)?, p_str(r, 2)?, p_i64(r, 3)?,
+                        p_str(r, 4)?, p_i64(r, 5)?, p_i64(r, 6)?, p_i64(r, 7)?,
+                        p_i64(r, 8)?, p_str(r, 9)?, p_opt_str(r, 10)?, p_str(r, 11)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("budget_execution_loa"));
+        }
+        if let Some(ref rows) = amendments {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO parliamentary_amendments (
+                        id, mandate_id, territory_id, policy_domain_code, facility_id,
+                        fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(id) DO UPDATE SET
+                        allocated_cents = excluded.allocated_cents,
+                        paid_cents = excluded.paid_cents,
+                        purpose = excluded.purpose,
+                        source_name = excluded.source_name,
+                        updated_at = excluded.updated_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?,
+                        p_i64(r, 5)?, p_i64(r, 6)?, p_i64(r, 7)?, p_str(r, 8)?, p_str(r, 9)?, p_str(r, 10)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("parliamentary_amendments"));
+        }
+        if let Some(ref rows) = provenance {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO territory_data_provenance (
+                        territory_id, axis_code, source_code, source_label, status,
+                        reference_year, records_count, source_url, payload_sha256, detail, checked_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(territory_id, source_code) DO UPDATE SET
+                        axis_code = excluded.axis_code,
+                        source_label = excluded.source_label,
+                        status = excluded.status,
+                        reference_year = excluded.reference_year,
+                        records_count = excluded.records_count,
+                        source_url = COALESCE(excluded.source_url, territory_data_provenance.source_url),
+                        payload_sha256 = COALESCE(excluded.payload_sha256, territory_data_provenance.payload_sha256),
+                        detail = excluded.detail,
+                        checked_at = excluded.checked_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
+                        p_opt_i64(r, 5)?, p_i64(r, 6)?, p_opt_str(r, 7)?, p_opt_str(r, 8)?,
+                        p_str(r, 9)?, p_str(r, 10)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("territory_data_provenance"));
+        }
+        if let Some(ref rows) = snapshots {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO territory_stoch_snapshots (
+                        territory_id, territory_name, territory_level, uf_code,
+                        level1_packed_byte, reputation_verdict, leontief_floor_ppm,
+                        official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
+                        v_struct_ppm, v_op_ppm, critical_vital_alert,
+                        opacity_alert, blind_spot_warning, computed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                     ON CONFLICT(territory_id) DO UPDATE SET
+                        territory_name = excluded.territory_name,
+                        territory_level = excluded.territory_level,
+                        uf_code = excluded.uf_code,
+                        level1_packed_byte = excluded.level1_packed_byte,
+                        reputation_verdict = excluded.reputation_verdict,
+                        leontief_floor_ppm = excluded.leontief_floor_ppm,
+                        official_score_ppm = excluded.official_score_ppm,
+                        s_epi_ppm = excluded.s_epi_ppm,
+                        s_vital_ppm = excluded.s_vital_ppm,
+                        s_gov_ppm = excluded.s_gov_ppm,
+                        v_struct_ppm = excluded.v_struct_ppm,
+                        v_op_ppm = excluded.v_op_ppm,
+                        critical_vital_alert = excluded.critical_vital_alert,
+                        opacity_alert = excluded.opacity_alert,
+                        blind_spot_warning = excluded.blind_spot_warning,
+                        computed_at = excluded.computed_at",
+                    &[
+                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_opt_str(r, 3)?,
+                        p_i64(r, 4)?, p_str(r, 5)?, p_opt_i64(r, 6)?, p_opt_i64(r, 7)?,
+                        p_opt_i64(r, 8)?, p_opt_i64(r, 9)?, p_opt_i64(r, 10)?,
+                        p_opt_i64(r, 11)?, p_opt_i64(r, 12)?, p_i64(r, 13)?,
+                        p_i64(r, 14)?, p_i64(r, 15)?, p_str(r, 16)?,
+                    ],
+                )?;
+            }
+            merged.push(String::from("territory_stoch_snapshots"));
+        }
+        Ok(merged)
+    })
+}
+
+fn export_corpus_sqlite_snapshot_from_db(src_db: &CivicSqlDb, dst_sqlite: &Path) -> StoreResult<()> {
+    let dst_db = CivicSqlDb::open_sqlite(dst_sqlite)?;
+    dst_db.init_schema()?;
+    let _ = copy_corpus_tables_between_dbs(src_db, &dst_db, false)?;
+    Ok(())
+}
+
 /// Verifica manifesto SHA-256 (e assinatura PQC se presente), extrai `static/**/*.geojson`
 /// atomicamente e aplica merge das tabelas ETL em `db_path` preservando runtime e
 /// `official_channels_json`.
 pub fn apply_corpus_bundle(
     db_path: &Path,
+    static_dir: &Path,
+    in_dir: &Path,
+    trusted_signer_pks: &[HybridPublicKeyInfo],
+) -> StoreResult<CorpusBundleApplyReport> {
+    let temp_db_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(temp_db_dir).map_err(|e| {
+        StoreError::BadRequest(format!("Erro ao criar {}: {e}", temp_db_dir.display()))
+    })?;
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    apply_corpus_bundle_db(
+        &db,
+        &db_path.display().to_string(),
+        temp_db_dir,
+        static_dir,
+        in_dir,
+        trusted_signer_pks,
+    )
+}
+
+/// Versão dual-SQL de [`apply_corpus_bundle`] operando sobre [`CivicSqlDb`] (SQLite ou PostgreSQL).
+pub fn apply_corpus_bundle_db(
+    db: &CivicSqlDb,
+    db_label: &str,
+    staging_dir: &Path,
     static_dir: &Path,
     in_dir: &Path,
     trusted_signer_pks: &[HybridPublicKeyInfo],
@@ -884,14 +1635,10 @@ pub fn apply_corpus_bundle(
         .map_err(|e| StoreError::BadRequest(format!("ZIP de corpus inválido: {e}")))?;
 
     let pid = std::process::id();
-    let temp_db_dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(temp_db_dir).map_err(|e| {
-        StoreError::BadRequest(format!("Erro ao criar {}: {e}", temp_db_dir.display()))
+    fs::create_dir_all(staging_dir).map_err(|e| {
+        StoreError::BadRequest(format!("Erro ao criar {}: {e}", staging_dir.display()))
     })?;
-    let temp_bundle_db = temp_db_dir.join(format!(".capiba_bundle_apply_{pid}.db"));
+    let temp_bundle_db = staging_dir.join(format!(".capiba_bundle_apply_{pid}.db"));
 
     let mut extracted_geojson = 0_usize;
     let mut seen_paths = BTreeSet::new();
@@ -946,15 +1693,19 @@ pub fn apply_corpus_bundle(
         return Err(err);
     }
 
-    let conn = open_connection(db_path)?;
-    init_schema(&conn)?;
-    let merge_res = merge_bundle_tables(&conn, &temp_bundle_db);
+    db.init_schema()?;
+    let merge_res = if db.is_postgres() {
+        let src_db = CivicSqlDb::open_sqlite_readonly(&temp_bundle_db)?;
+        copy_corpus_tables_between_dbs(&src_db, db, true)
+    } else {
+        db.with_sqlite_conn(|conn| merge_bundle_tables(conn, &temp_bundle_db))
+    };
     let _ = fs::remove_file(&temp_bundle_db);
     let tables_merged = merge_res?;
 
     Ok(CorpusBundleApplyReport {
         in_dir: in_dir.display().to_string(),
-        db_path: db_path.display().to_string(),
+        db_path: String::from(db_label),
         static_dir: static_dir.display().to_string(),
         bundle_sha256: actual_bundle_sha,
         geojson_extracted: extracted_geojson,

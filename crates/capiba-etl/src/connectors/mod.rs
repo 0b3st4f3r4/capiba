@@ -42,26 +42,30 @@ pub(crate) mod test_helpers {
         let conn = open_connection(&db).expect("open");
         let now = utc_now_iso();
         conn.execute(
-            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
-             VALUES ('br-sp', 'br', 'state', 'São Paulo', '35', ?1)",
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp', 'br', 'state', 'São Paulo', '35', ?1)
+             ON CONFLICT DO NOTHING",
             [&now],
         )
         .expect("ins sp");
         conn.execute(
-            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
-             VALUES ('br-sp-campinas', 'br-sp', 'municipality', 'Campinas', '3509502', ?1)",
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp-campinas', 'br-sp', 'municipality', 'Campinas', '3509502', ?1)
+             ON CONFLICT DO NOTHING",
             [&now],
         )
         .expect("ins campinas");
         conn.execute(
-            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
-             VALUES ('br-sp-campinas-ibgeb-3509502001', 'br-sp-campinas', 'neighborhood', 'Cambuí', '3509502001', ?1)",
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp-campinas-ibgeb-3509502001', 'br-sp-campinas', 'neighborhood', 'Cambuí', '3509502001', ?1)
+             ON CONFLICT DO NOTHING",
             [&now],
         )
         .expect("ins cambui");
         conn.execute(
-            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
-             VALUES ('br-sp-campinas-ibgeb-3509502002', 'br-sp-campinas', 'neighborhood', 'Barão Geraldo', '3509502002', ?1)",
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-sp-campinas-ibgeb-3509502002', 'br-sp-campinas', 'neighborhood', 'Barão Geraldo', '3509502002', ?1)
+             ON CONFLICT DO NOTHING",
             [&now],
         )
         .expect("ins barao");
