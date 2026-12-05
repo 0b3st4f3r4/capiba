@@ -2,12 +2,14 @@
 //! (Política Absoluta: Zero Dado Sintético em Produção).
 
 pub mod amendments;
+pub mod anatel;
 pub mod camara;
 pub mod capag;
 pub mod cgu_emendas;
 pub mod cgu_sancoes;
 pub mod channels;
 pub mod cnes;
+pub mod facility_geo;
 pub mod hero_bank;
 pub mod ibge;
 pub mod ibge_extras;
@@ -19,10 +21,12 @@ pub mod oscs;
 pub mod outcomes;
 pub mod pncp;
 pub mod qsa;
+pub mod registro_civil;
 pub mod senado;
 pub mod siconfi;
 pub mod sipia;
 pub mod suas;
+pub mod tce_captura;
 pub mod tse;
 
 #[cfg(test)]

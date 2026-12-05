@@ -3,11 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use capiba_etl::connectors::amendments::sync_transferegov_emendas_batch_db;
+use capiba_etl::connectors::anatel::sync_anatel_db;
 use capiba_etl::connectors::capag::sync_capag_db;
 use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
 use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
-use capiba_etl::connectors::cnes::sync_cnes_batch_db;
+use capiba_etl::connectors::cnes::{sync_cnes_batch_db, sync_cnes_bulk_db};
+use capiba_etl::connectors::facility_geo::sync_facility_geo_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
 use capiba_etl::connectors::ibge::{
     ingest_ibge_official_bairros_db, sync_ibge_censo2022_ages_batch_db,
@@ -24,13 +26,15 @@ use capiba_etl::connectors::mapas_culturais::{
 use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
 use capiba_etl::connectors::pncp::sync_pncp_and_qsa_with_limit_db;
-use capiba_etl::connectors::qsa::sync_qsa_for_contractors_db;
+use capiba_etl::connectors::qsa::{sync_qsa_for_contractors_db, sync_rfb_qsa_bulk_db};
+use capiba_etl::connectors::registro_civil::sync_registro_civil_db;
 use capiba_etl::connectors::senado::ingest_senado_mandates_db;
 use capiba_etl::connectors::siconfi::{
     sync_siconfi_batch_db, sync_siconfi_rreo_batch_db, sync_tesouro_transferencias_db,
 };
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
+use capiba_etl::connectors::tce_captura::{sync_tce_pe_db, sync_tce_sp_db};
 use capiba_etl::connectors::tse::{
     TseDumpSyncInput, import_tse_accounts_db, import_tse_candidates_csv_db, sync_tse_cycles_db,
     sync_tse_dump_db,
@@ -439,6 +443,7 @@ async fn main() {
     let mut batch_limit: Option<usize> = None;
     let mut sync_senado = false;
     let mut sync_qsa = false;
+    let mut sync_qsa_bulk = false;
     let mut sync_outcomes = false;
     let mut sync_outcomes_all = false;
     let mut sync_pncp = false;
@@ -452,6 +457,7 @@ async fn main() {
     let mut sync_siconfi_rreo = false;
     let mut sync_tesouro_transferencias = false;
     let mut sync_cnes = false;
+    let mut sync_cnes_bulk = false;
     let mut sync_amendments = false;
     let mut sync_cgu_sancoes = false;
     let mut sync_capag = false;
@@ -459,6 +465,13 @@ async fn main() {
     let mut sync_cgu_emendas = false;
     let mut sync_ipea = false;
     let mut sync_inpe = false;
+    let mut sync_registro_civil = false;
+    let mut sync_facility_geo = false;
+    let mut download_missing = false;
+    let mut sync_tce_pe = false;
+    let mut sync_tce_sp = false;
+    let mut sync_anatel = false;
+    let mut anatel_fixa_only = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
     let mut import_tse_accounts: Option<PathBuf> = None;
@@ -499,6 +512,7 @@ async fn main() {
             }
             "--sync-senado" => sync_senado = true,
             "--sync-qsa" => sync_qsa = true,
+            "--sync-qsa-bulk" => sync_qsa_bulk = true,
             "--sync-outcomes" => sync_outcomes = true,
             "--sync-outcomes-all" => sync_outcomes_all = true,
             "--sync-pncp" => sync_pncp = true,
@@ -512,6 +526,7 @@ async fn main() {
             "--sync-siconfi-rreo" => sync_siconfi_rreo = true,
             "--sync-tesouro-transferencias" => sync_tesouro_transferencias = true,
             "--sync-cnes" => sync_cnes = true,
+            "--sync-cnes-bulk" => sync_cnes_bulk = true,
             "--sync-amendments" => sync_amendments = true,
             "--sync-cgu-sancoes" => sync_cgu_sancoes = true,
             "--sync-capag" => sync_capag = true,
@@ -523,6 +538,13 @@ async fn main() {
                 sync_ipea = true;
                 sync_inpe = true;
             }
+            "--sync-registro-civil" => sync_registro_civil = true,
+            "--sync-facility-geo" => sync_facility_geo = true,
+            "--download-missing" => download_missing = true,
+            "--sync-tce-pe" => sync_tce_pe = true,
+            "--sync-tce-sp" => sync_tce_sp = true,
+            "--sync-anatel" => sync_anatel = true,
+            "--anatel-fixa-only" => anatel_fixa_only = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
             "--years" => {
@@ -793,6 +815,19 @@ async fn main() {
         }
     }
 
+    if sync_cnes_bulk {
+        match sync_cnes_bulk_db(&db, std::path::Path::new("data/raw"), city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar CNES Bulk FTP/DataSUS: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if sync_cnes {
         match sync_cnes_batch_db(&db, opts.online, city_uf.as_deref(), batch_limit).await {
             Ok(rep) => {
@@ -866,6 +901,97 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar CGU Emendas Parlamentares: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_registro_civil {
+        match sync_registro_civil_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+            &tse_years,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IBGE Registro Civil (2609/2684): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_facility_geo {
+        match sync_facility_geo_db(
+            &db,
+            &opts.static_dir,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            download_missing,
+            city_uf.as_deref(),
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao reatribuir equipamentos via Point-in-Polygon: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tce_pe {
+        let yr = tse_years.first().copied().unwrap_or(2024);
+        match sync_tce_pe_db(&db, opts.online, batch_limit, yr).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCE-PE Contratos: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tce_sp {
+        let yr = tse_years.first().copied().unwrap_or(2024);
+        match sync_tce_sp_db(&db, opts.online, batch_limit, yr).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar TCE-SP Despesas: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_anatel {
+        match sync_anatel_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            anatel_fixa_only,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar ANATEL Conectividade: {err}");
                 std::process::exit(1);
             }
         }
@@ -1021,6 +1147,19 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao ingerir Senado Federal: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_qsa_bulk {
+        match sync_rfb_qsa_bulk_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar RFB CNPJ/QSA Bulk: {err}");
                 std::process::exit(1);
             }
         }
