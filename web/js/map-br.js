@@ -183,21 +183,62 @@ export function renderSelectedUfDetail(uf, info) {
       </div>`
     : `<p class="item-meta" style="margin:0.35rem 0 0;">Nenhuma cidade ativa nesta UF ainda.</p>`;
 
+  const fmtSummaryLine = (title, summary, fallbackAvg, fmtFn) => {
+    if (summary && summary.median !== null && summary.median !== undefined) {
+      const rangeStr = `${fmtFn(summary.min)}..${fmtFn(summary.max)}`;
+      const worstStr = summary.worst_municipality_name
+        ? ` (pior: ${escapeHtml(summary.worst_municipality_name)})`
+        : "";
+      const weightedStr =
+        summary.population_weighted_mean !== null && summary.population_weighted_mean !== undefined
+          ? `${fmtFn(summary.population_weighted_mean)} (n=${escapeHtml(summary.population_weighted_n ?? 0)})`
+          : "Não ingerido";
+      return `
+        <div class="item-meta">
+          <strong>${escapeHtml(title)}:</strong>
+          Mediana <strong>${escapeHtml(fmtFn(summary.median))}</strong> ·
+          Faixa ${escapeHtml(rangeStr)}${worstStr} ·
+          n=${escapeHtml(summary.measured_municipalities ?? 0)} ·
+          Média ponderada por pop.: ${escapeHtml(weightedStr)}
+        </div>
+      `;
+    }
+    if (fallbackAvg !== null && fallbackAvg !== undefined) {
+      return `<div class="item-meta"><strong>${escapeHtml(title)}:</strong> ${escapeHtml(fmtFn(fallbackAvg))} (média simples)</div>`;
+    }
+    return `<div class="item-meta"><strong>${escapeHtml(title)}:</strong> <span class="badge badge-muted">Não ingerido</span></div>`;
+  };
+
+  const idebSummaryHtml = fmtSummaryLine(
+    "IDEB AI estadual",
+    info?.ideb_iniciais_summary,
+    info?.avg_ideb_iniciais,
+    (v) => formatNumber(v)
+  );
+  const rendaSummaryHtml = fmtSummaryLine(
+    "Renda per capita estadual",
+    info?.renda_per_capita_summary,
+    info?.avg_renda_per_capita_brl,
+    (v) => formatBrl(v)
+  );
+
   detailEl.innerHTML = `
     <div class="item-row" style="margin-top:0.4rem;">
       <div class="item-head">
         <strong>${escapeHtml(info?.name || uf)} (${escapeHtml(uf)})</strong>
         <span class="badge badge-primary">${escapeHtml(info?.active_municipalities ?? activeInUf.length)} / ${escapeHtml(info?.total_municipalities ?? "—")} municípios ativos</span>
       </div>
+      ${idebSummaryHtml}
+      ${rendaSummaryHtml}
       <div class="item-meta">
         Equipamentos: <strong>${escapeHtml(formatNumber(info?.facilities_count ?? 0))}</strong> ·
-        IDEB AI médio: <strong>${info?.avg_ideb_iniciais !== null && info?.avg_ideb_iniciais !== undefined ? escapeHtml(formatNumber(info.avg_ideb_iniciais)) : "—"}</strong> ·
-        Renda per capita média: <strong>${info?.avg_renda_per_capita_brl !== null && info?.avg_renda_per_capita_brl !== undefined ? escapeHtml(formatBrl(info.avg_renda_per_capita_brl)) : "—"}</strong>
+        Ingeridas: <strong>${escapeHtml(formatNumber(info?.ingested_sources ?? 0))}</strong> ·
+        Zero medido: <strong>${escapeHtml(formatNumber(info?.measured_zero_sources ?? 0))}</strong> ·
+        Não aplicável: <strong>${escapeHtml(formatNumber(info?.inapplicable_sources ?? 0))}</strong> ·
+        Omissões verificadas: <strong>${escapeHtml(formatNumber(info?.entity_omissions_verified ?? 0))}</strong> ·
+        Não ingeridas/pendentes: <strong>${escapeHtml(formatNumber((info?.pending_connectors ?? 0) + (info?.unavailable_sources ?? 0)))}</strong>
       </div>
-      <div class="item-meta">
-        Fontes ingeridas: <strong>${escapeHtml(formatNumber(info?.ingested_sources ?? 0))}</strong> ·
-        Omissões verificadas: <strong>${escapeHtml(formatNumber(info?.entity_omissions_verified ?? 0))}</strong>
-      </div>
+      ${info?.data_status_label ? `<div class="item-meta"><span class="badge badge-muted">${escapeHtml(info.data_status_label)}</span></div>` : ""}
       ${chipsHtml}
       <div class="btn-row" style="margin-top:0.5rem;">
         <button type="button" class="btn btn-secondary btn-sm" id="btn-open-uf-catalog">Buscar e ativar cidades de ${escapeHtml(uf)} no IBGE</button>
@@ -254,8 +295,92 @@ export async function handleCompareMunicipalities() {
       const flags = [];
       if (oi.critical_vital_alert) flags.push("Alerta Vital (S_vital)");
       if (oi.opacity_alert) flags.push(`-${oi.opacity_penalty_pct} p.p. opacidade`);
-      if (oi.epistemic_blind_spot?.warning) flags.push("Ponto Cego Meng/Chao2");
+      if (oi.epistemic_blind_spot?.warning) flags.push("Ponto Cego Epistêmico");
       return flags.length ? `${base} · ${flags.join(" · ")}` : base;
+    };
+
+    const coddStatusLabel = (statuses, keys) => {
+      const map = statuses || {};
+      for (const k of keys) {
+        const st = map[k];
+        if (!st) continue;
+        if (st === "connector_pending" || st === "source_unavailable") return "Não ingerido";
+        if (st === "entity_omission_verified") return "Omissão verificada";
+        if (st === "inapplicable") return "Não aplicável";
+        if (st === "measured_zero") return "Zero medido";
+      }
+      return "Não ingerido";
+    };
+
+    const fmtMetricOrCodd = (val, fmtFn, item, sourceKeys) => {
+      if (val !== null && val !== undefined) return fmtFn(val);
+      return coddStatusLabel(item.source_statuses, sourceKeys);
+    };
+
+    const fmtLoa = (r) => {
+      if (r.loa_authorized_brl != null || r.loa_paid_brl != null) {
+        const basisNote =
+          r.official_outcome_index?.indicators?.loa_budget_basis === "dca_committed"
+            ? " (Base DCA — LOA indisponível)"
+            : "";
+        return `${formatBrl(r.loa_authorized_brl)} / ${formatBrl(r.loa_paid_brl)}${basisNote}`;
+      }
+      return coddStatusLabel(r.source_statuses, ["siconfi_mun", "siconfi_loa", "siconfi"]);
+    };
+
+    const fmtContractsSummary = (r) => {
+      const stMap = r.source_statuses || {};
+      const pncpKeys = ["pncp_contracts", "pncp_contratos", "pncp"];
+      const pncpCount = Number(r.pncp_contracts_count ?? 0);
+      const pncpLabel =
+        pncpCount > 0 || pncpKeys.some((k) => stMap[k] === "ingested")
+          ? String(pncpCount)
+          : coddStatusLabel(stMap, pncpKeys);
+      const amKeys = [
+        "cgu_emendas_parlamentares",
+        "parliamentary_amendments",
+        "transferegov_emendas",
+        "emendas"
+      ];
+      const amCount = Number(r.amendments_count ?? 0);
+      const amLabel =
+        amCount > 0 || amKeys.some((k) => stMap[k] === "ingested")
+          ? String(amCount)
+          : coddStatusLabel(stMap, amKeys);
+      return `${pncpLabel} / ${amLabel} / ${r.qsa_alerts_count ?? 0}`;
+    };
+
+    const fmtStabilityAndVintages = (r) => {
+      const ind = r.official_outcome_index?.indicators || {};
+      const lowStab = Array.isArray(ind.low_stability_flags) ? ind.low_stability_flags : [];
+      const vintages = ind.indicator_vintages || {};
+      const provKeys = Object.entries(vintages)
+        .filter(([, v]) => v?.is_provisional)
+        .map(([k, v]) => `${k} (${v.reference_period || v.reference_year})`);
+      const parts = [];
+      if (lowStab.length) parts.push(`Baixa estabilidade: ${lowStab.join(", ")}`);
+      if (provKeys.length) parts.push(`Provisório: ${provKeys.join(", ")}`);
+      return parts.length ? parts.join(" · ") : "Consolidado";
+    };
+
+    const fmtFacilities = (r) => {
+      const stMap = r.source_statuses || {};
+      const axisBKeys = [
+        "cnes_datasus",
+        "inep_censo_escolar",
+        "censo_suas_mds",
+        "mapa_oscs_ipea",
+        "mapas_culturais",
+        "sipia_conselhos_tutelares"
+      ];
+      const facCount = Number(r.facilities_count ?? 0);
+      if (
+        facCount > 0 ||
+        axisBKeys.some((k) => stMap[k] === "ingested" || stMap[k] === "measured_zero")
+      ) {
+        return formatNumber(facCount);
+      }
+      return coddStatusLabel(stMap, axisBKeys);
     };
 
     const fmtCivic = (item) => {
@@ -270,17 +395,81 @@ export async function handleCompareMunicipalities() {
     const metrics = [
       ["Responsividade Cívica (Leontief)", (r) => fmtCivic(r)],
       ["Índice Resultado & Transparência Oficial", (r) => fmtOutcome(r)],
-      ["IDEB Anos Iniciais", (r) => (r.ideb_anos_iniciais != null ? formatNumber(r.ideb_anos_iniciais) : "—")],
-      ["IDEB Anos Finais", (r) => (r.ideb_anos_finais != null ? formatNumber(r.ideb_anos_finais) : "—")],
-      ["Mortalidade Infantil (‰)", (r) => (r.taxa_mortalidade_infantil != null ? formatNumber(r.taxa_mortalidade_infantil) : "—")],
-      ["Saneamento Adequado (%)", (r) => (r.saneamento_adequado_pct != null ? formatNumber(r.saneamento_adequado_pct, "%") : "—")],
-      ["Alfabetização 15+ (%)", (r) => (r.taxa_alfabetizacao_pct != null ? formatNumber(r.taxa_alfabetizacao_pct, "%") : "—")],
-      ["Renda per capita (IBGE)", (r) => formatBrl(r.renda_domiciliar_per_capita_brl)],
-      ["PIB per capita (IBGE)", (r) => formatBrl(r.pib_per_capita_brl)],
-      ["LOA Autorizado / Pago", (r) => `${formatBrl(r.loa_authorized_brl)} / ${formatBrl(r.loa_paid_brl)}`],
-      ["Contratos PNCP / Emendas / Alertas QSA", (r) => `${r.pncp_contracts_count ?? 0} / ${r.amendments_count ?? 0} / ${r.qsa_alerts_count ?? 0}`],
-      ["Equipamentos Públicos & OSCs", (r) => formatNumber(r.facilities_count ?? 0)],
-      ["Fontes Ingeridas / Omissões Verificadas", (r) => `${r.ingested_sources ?? 0} ingeridas · ${r.entity_omissions_verified ?? 0} omissão(ões)`]
+      [
+        "IDEB Anos Iniciais",
+        (r) =>
+          fmtMetricOrCodd(r.ideb_anos_iniciais, (v) => formatNumber(v), r, [
+            "ideb_inep",
+            "inep_ideb_snis_sim",
+            "inep_ideb",
+            "inep"
+          ])
+      ],
+      [
+        "IDEB Anos Finais",
+        (r) =>
+          fmtMetricOrCodd(r.ideb_anos_finais, (v) => formatNumber(v), r, [
+            "ideb_inep",
+            "inep_ideb_snis_sim",
+            "inep_ideb",
+            "inep"
+          ])
+      ],
+      [
+        "Mortalidade Infantil (‰)",
+        (r) =>
+          fmtMetricOrCodd(r.taxa_mortalidade_infantil, (v) => formatNumber(v), r, [
+            "ibge_registro_civil_vital",
+            "inep_ideb_snis_sim",
+            "sim_datasus",
+            "registro_civil"
+          ])
+      ],
+      [
+        "Saneamento Adequado (%)",
+        (r) =>
+          fmtMetricOrCodd(r.saneamento_adequado_pct, (v) => formatNumber(v, "%"), r, [
+            "sinisa_saneamento_2023",
+            "ibge_censo2022_extras",
+            "ibge_censo2022_detalhado",
+            "inep_ideb_snis_sim",
+            "snis_saneamento",
+            "ibge_censo"
+          ])
+      ],
+      [
+        "Alfabetização 15+ (%)",
+        (r) =>
+          fmtMetricOrCodd(r.taxa_alfabetizacao_pct, (v) => formatNumber(v, "%"), r, [
+            "ibge_censo2022_extras",
+            "ibge_censo2022_detalhado",
+            "ibge_censo2022_pop",
+            "ibge_censo"
+          ])
+      ],
+      [
+        "Renda per capita (IBGE)",
+        (r) =>
+          fmtMetricOrCodd(r.renda_domiciliar_per_capita_brl, (v) => formatBrl(v), r, [
+            "ibge_censo2022_renda_setores",
+            "ibge_censo2022_detalhado",
+            "ibge_censo"
+          ])
+      ],
+      [
+        "PIB per capita (IBGE)",
+        (r) =>
+          fmtMetricOrCodd(r.pib_per_capita_brl, (v) => formatBrl(v), r, [
+            "ibge_pib_municipal_5938",
+            "inep_ideb_snis_sim",
+            "ibge_pib"
+          ])
+      ],
+      ["LOA Autorizado / Pago", (r) => fmtLoa(r)],
+      ["Contratos PNCP / Emendas / Alertas QSA", (r) => fmtContractsSummary(r)],
+      ["Safras Provisórias & Estabilidade", (r) => fmtStabilityAndVintages(r)],
+      ["Equipamentos Públicos & OSCs", (r) => fmtFacilities(r)],
+      ["Fontes Ingeridas / Omissões / Não Ingeridas", (r) => `${r.ingested_sources ?? 0} ing. · ${r.entity_omissions_verified ?? 0} omiss. · ${(r.pending_connectors ?? 0) + (r.unavailable_sources ?? 0)} pendentes`]
     ];
 
     wrap.innerHTML = `

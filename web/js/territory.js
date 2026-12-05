@@ -34,7 +34,7 @@ import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme, formatSignalCount, getSignalTerm, UF_THEMES } from "./uf-theme.js";
 import { updateCityHeroVisual } from "./city-hero-bank.js";
 import { loadCityWiki } from "./city-wiki.js";
-import { decodeLevel1PackedByte } from "./wasm-verifier.js";
+import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 
 export function normalizeTerrName(str) {
   return String(str || "")
@@ -1177,11 +1177,12 @@ export async function loadTerritoryDossier(territoryId) {
   try {
     const slotSignal = createSlotSignal("dossier");
     const munId = state.activeMunicipality?.id || territoryId;
-    const [dossierRes, provRes, amendRes, repRes] = await Promise.allSettled([
+    const [dossierRes, provRes, amendRes, repRes, trajRes] = await Promise.allSettled([
       apiRequest(`/api/territories/${encodeURIComponent(territoryId)}/dossier`, { signal: slotSignal }),
       apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`, { signal: slotSignal }),
       apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`, { signal: slotSignal }),
-      apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`, { signal: slotSignal })
+      apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`, { signal: slotSignal }),
+      apiRequest(`/api/lakehouse/trajectories/${encodeURIComponent(territoryId)}`, { signal: slotSignal })
     ]);
     if (dossierRes.status !== "fulfilled") {
       throw dossierRes.reason;
@@ -1193,7 +1194,19 @@ export async function loadTerritoryDossier(territoryId) {
     const amendments =
       amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
     const territoryRep = repRes.status === "fulfilled" ? repRes.value : null;
+    const trajReport = trajRes.status === "fulfilled" ? trajRes.value : null;
     const t = dossier.territory;
+
+    const indicatorYears = (dossier.indicators || [])
+      .map((ind) => Number(ind.reference_year))
+      .filter((y) => Number.isFinite(y) && y > 0);
+    const indicatorsWindowLabel = indicatorYears.length
+      ? (() => {
+          const minY = Math.min(...indicatorYears);
+          const maxY = Math.max(...indicatorYears);
+          return minY === maxY ? String(minY) : `${minY}–${maxY}`;
+        })()
+      : null;
 
     const indicatorsHtml =
       dossier.indicators && dossier.indicators.length > 0
@@ -1204,7 +1217,10 @@ export async function loadTerritoryDossier(territoryId) {
               <div class="metric-box">
                 <span class="metric-label">${escapeHtml(formatIndicatorLabel(ind.metric_key))}</span>
                 <span class="metric-value">${escapeHtml(formatNumber(ind.metric_value, ind.unit))}</span>
-                <span class="metric-meta">${escapeHtml(ind.source_name)} (${escapeHtml(ind.reference_year)})</span>
+                <span class="metric-meta">
+                  ${escapeHtml(ind.source_name)} (${escapeHtml(ind.reference_period || ind.reference_year)})
+                  ${ind.is_provisional ? ' · <span class="badge badge-gold">Provisório</span>' : ""}
+                </span>
               </div>
             `
               )
@@ -1486,19 +1502,45 @@ export async function loadTerritoryDossier(territoryId) {
       repBlind && repBlind.warning
         ? `
         <div class="eca-banner" style="margin-bottom:0.85rem;" role="note">
-          <h3 style="margin:0 0 0.25rem;">${escapeHtml(repBlind.label || "Alerta de Ponto Cego Epistêmico (Meng / Chao2)")}</h3>
+          <h3 style="margin:0 0 0.25rem;">${escapeHtml(repBlind.label || "Alerta de Ponto Cego Epistêmico")}</h3>
           <p style="margin:0 0 0.35rem;">${escapeHtml(repBlind.detail)}</p>
           <div class="chip-list" style="margin:0;">
             <span class="badge badge-danger">Vulnerabilidade oficial: ${escapeHtml(repBlind.official_vulnerability_markers)}</span>
             <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(repBlind.signals_count)}</span>
-            <span class="badge badge-muted">Chao2 ≥ ${escapeHtml(repBlind.chao2_total_lower_bound)} · ${repMengLabel}</span>
+            <span class="badge badge-muted">Piso estrutural ≥ ${escapeHtml(repBlind.structural_vulnerability_lower_bound ?? repBlind.chao2_total_lower_bound)} (${escapeHtml(repBlind.estimator_kind || "marcadores oficiais")}) · ${repMengLabel}</span>
           </div>
         </div>
       `
         : "";
 
+    const fmtIdebAnchorBasis = (basis) => {
+      switch (basis) {
+        case "inep_municipal_target":
+          return "Meta municipal INEP";
+        case "pne_meta_7_national":
+          return "PNE Meta 7 nacional";
+        case "mixed_municipal_and_pne_meta_7":
+          return "Mista municipal + PNE";
+        default:
+          return basis || "";
+      }
+    };
+
     const leontiefDossierHtml = repOi
-      ? `
+      ? (() => {
+          const ind = repOi.indicators || {};
+          const worstLoa = ind.worst_loa_function || null;
+          const solvency = repOi.fiscal_solvency || null;
+          const lowStab = Array.isArray(ind.low_stability_flags) ? ind.low_stability_flags : [];
+          const truncated = Array.isArray(repOi.truncated_sources) ? repOi.truncated_sources : [];
+          const overlapped = Array.isArray(repOi.tied_or_overlapping_axes)
+            ? repOi.tied_or_overlapping_axes
+            : [];
+          const breached = Array.isArray(repOi.independently_breached_axes)
+            ? repOi.independently_breached_axes
+            : [];
+          const anchorLabel = fmtIdebAnchorBasis(ind.ideb_anchor_basis);
+          return `
         <div class="section-block">
           <h3>Superfícies Não-Compensáveis (Dobra Leontief) &amp; Carga Estrutural</h3>
           <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
@@ -1506,19 +1548,115 @@ export async function loadTerritoryDossier(territoryId) {
             <span class="badge badge-muted">Codd: ${escapeHtml(repOi.audited_metrics_count ?? 0)} auditada(s) · ${escapeHtml(repOi.not_audited_sources_count ?? 0)} pendente(s)</span>
             ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
             ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
+            ${repOi.binding_axis_inconclusive ? `<span class="badge badge-gold">Eixo limitante inconclusivo (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}
+            ${breached.length ? `<span class="badge badge-danger">Pisos violados: ${escapeHtml(breached.join(", "))}</span>` : ""}
+            ${anchorLabel ? `<span class="badge badge-muted">Âncora IDEB: ${escapeHtml(anchorLabel)}</span>` : ""}
+            ${ind.loa_budget_basis === "dca_committed" ? `<span class="badge badge-gold">Pago / Empenhado (base DCA — LOA indisponível)</span>` : ""}
+            ${truncated.length ? `<span class="badge badge-danger">Fonte(s) truncada(s): ${escapeHtml(truncated.join(", "))}</span>` : ""}
             ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · v_struct ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × v_op ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}</span>` : ""}
           </div>
           <div class="item-meta u-text-muted" style="margin-bottom:0.5rem;">
             Taxa descritiva (não comparativa): <strong>${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? `${escapeHtml(repOi.final_score_pct)}%` : "Não auditado"}</strong>
+            ${ind.population_total != null ? ` · Pop.: ${escapeHtml(formatNumber(ind.population_total))}` : ""}
+            ${ind.live_births_n != null ? ` · Nascidos vivos: ${escapeHtml(formatNumber(ind.live_births_n))}` : ""}
+            ${` · Equipamentos CNES/Escolas: ${escapeHtml(formatNumber(ind.cnes_facilities_n ?? 0))}/${escapeHtml(formatNumber(ind.school_facilities_n ?? 0))}`}
           </div>
           <div class="axis-list">
             ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
             ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
             ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
           </div>
+          ${
+            worstLoa
+              ? `<p class="item-meta" style="margin-top:0.35rem;">
+                  Pior função LOA (${escapeHtml(worstLoa.code)}): <strong>${escapeHtml(worstLoa.execution_pct)}%</strong> ·
+                  ${escapeHtml(worstLoa.budget_share_pct)}% da dotação (${worstLoa.is_material ? "material ≥ 5%" : "rubrica residual < 5% — não penaliza piso material"})
+                </p>`
+              : ""
+          }
+          ${
+            lowStab.length
+              ? `<p class="item-meta" style="margin-top:0.3rem;">
+                  <span class="badge badge-gold">Baixa estabilidade estatística: ${escapeHtml(lowStab.join(", "))}</span>
+                </p>`
+              : ""
+          }
+          ${
+            solvency && (solvency.capag_grade || solvency.transfers_plus_amendments_to_rcl_pct != null)
+              ? `<div class="chip-list" style="margin-top:0.35rem;">
+                  <span class="badge badge-primary">Nota CAPAG (${escapeHtml(solvency.capag_scale_kind || "ordinal")}): ${escapeHtml(solvency.capag_grade || "N/D")}</span>
+                  ${solvency.capag_ind2_poupanca != null ? `<span class="badge badge-muted">Poupança Corrente: ${escapeHtml(formatNumber(solvency.capag_ind2_poupanca))}</span>` : ""}
+                  ${solvency.capag_ind3_liquidez != null ? `<span class="badge badge-muted">Liquidez: ${escapeHtml(formatNumber(solvency.capag_ind3_liquidez))}</span>` : ""}
+                  ${solvency.transfers_plus_amendments_to_rcl_pct != null ? `<span class="badge badge-muted">(Emendas+Transf.)/RCL: ${escapeHtml(formatNumber(solvency.transfers_plus_amendments_to_rcl_pct))}%</span>` : ""}
+                  ${solvency.soft_budget_dependency_alert ? `<span class="badge badge-gold">Alerta: dependência orçamentária branda (DEC-040(b))</span>` : ""}
+                </div>`
+              : ""
+          }
           ${repLoad?.explanation ? `<p class="item-meta" style="margin-top:0.4rem;">${escapeHtml(repLoad.explanation)}</p>` : ""}
         </div>
-      `
+      `;
+        })()
+      : "";
+
+    const trajPoints = Array.isArray(trajReport?.points) ? trajReport.points : [];
+    let wasmTrajDiag = null;
+    if (trajPoints.length >= 2) {
+      wasmTrajDiag = await wasmDiagnoseTrajectory(
+        trajPoints.map((pt) => ({
+          s_epi: pt.s_epi_ppm ?? null,
+          s_vital: pt.absorbed ? null : (pt.s_vital_ppm ?? null),
+          s_gov: pt.s_gov_ppm ?? null,
+          theta_basin: pt.theta_basin_ppm ?? null,
+          absorbed: Boolean(pt.absorbed),
+          reserve: pt.reserve_known ? (pt.reserve_i64 ?? 0) : 0
+        }))
+      );
+    }
+    const trajectoryDossierHtml = trajPoints.length
+      ? (() => {
+          const span = `${trajPoints[0].valid_year}..${trajPoints[trajPoints.length - 1].valid_year}`;
+          const diagBadge =
+            wasmTrajDiag && wasmTrajDiag.ok
+              ? `<span class="badge ${wasmTrajDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM: ${escapeHtml(wasmTrajDiag.binding_axis || "None")}${wasmTrajDiag.absorbed ? ` · Absorvido passo ${escapeHtml(wasmTrajDiag.ruinStep ?? "?")}` : ""} (${escapeHtml(wasmTrajDiag.verified_by)})</span>`
+              : trajPoints.length >= 2
+                ? `<span class="badge badge-danger">Erro diagnóstico WASM (${escapeHtml(wasmTrajDiag?.error || "falha no contrato ABI")})</span>`
+                : `<span class="badge badge-muted">Diagnóstico longitudinal WASM requer ≥ 2 anos reais (sem teatro de 1 passo)</span>`;
+          const rows = trajPoints
+            .map(
+              (pt) => `
+              <li class="item-row">
+                <div class="item-head">
+                  <strong>Ano ${escapeHtml(pt.valid_year)}</strong>
+                  <span class="badge ${pt.absorbed ? "badge-danger" : "badge-primary"}">${pt.absorbed ? "Absorvido" : "Ativo"}</span>
+                </div>
+                <div class="item-meta">
+                  S_epi: ${escapeHtml(ppmToPctStr(pt.s_epi_ppm))} ·
+                  S_vital: ${escapeHtml(ppmToPctStr(pt.s_vital_ppm))} ·
+                  S_gov: ${escapeHtml(ppmToPctStr(pt.s_gov_ppm))} ·
+                  Θ_basin: ${escapeHtml(ppmToPctStr(pt.theta_basin_ppm))} ·
+                  Reserva: ${pt.reserve_known ? escapeHtml(formatNumber(pt.reserve_i64)) : "Desconhecida (Codd)"}
+                </div>
+                <div class="item-meta">
+                  Bitemporal: ex_ante ${escapeHtml(ppmToPctStr(pt.bitemporal_ex_ante_ppm))} ·
+                  kairos ${escapeHtml(ppmToPctStr(pt.bitemporal_kairos_ppm))} ·
+                  ex_post ${escapeHtml(ppmToPctStr(pt.bitemporal_ex_post_ppm))} ·
+                  responsabilidade ${escapeHtml(ppmToPctStr(pt.bitemporal_responsibility_ppm))}
+                </div>
+              </li>`
+            )
+            .join("");
+          return `
+            <details class="dossier-accordion">
+              <summary class="dossier-accordion-summary">
+                <span>Trajetória Bitemporal Multi-Ano (Lakehouse Ouro · ${escapeHtml(span)})</span>
+                <span class="dossier-accordion-meta">${diagBadge}</span>
+              </summary>
+              <div class="dossier-accordion-body">
+                <ul class="item-list">${rows}</ul>
+              </div>
+            </details>
+          `;
+        })()
       : "";
 
     const amendmentsHtml = amendFailed
@@ -1554,16 +1692,24 @@ export async function loadTerritoryDossier(territoryId) {
           Enviar ${escapeHtml(sigTerm.singular)} aqui
         </button>
       </div>
+      ${
+        dossier.data_resolution_note
+          ? `<div class="chip-list" style="margin:0.35rem 0 0.5rem;">
+              <span class="badge badge-gold">Resolução de dados: ${escapeHtml(dossier.data_resolution_note)}</span>
+            </div>`
+          : ""
+      }
 
       ${level1DossierHtml}
 
       <div class="section-block">
-        <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM)</h3>
+        <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM${indicatorsWindowLabel ? ` · Janela real: ${escapeHtml(indicatorsWindowLabel)}` : ""})</h3>
         ${indicatorsHtml}
       </div>
 
       ${blindSpotDossierHtml}
       ${leontiefDossierHtml}
+      ${trajectoryDossierHtml}
 
       <details class="dossier-accordion">
         <summary class="dossier-accordion-summary">
@@ -1634,11 +1780,15 @@ export async function loadTerritoryDossier(territoryId) {
         <summary class="dossier-accordion-summary">
           <span>${escapeHtml(sigTerm.Plural)} ${escapeHtml(sigTerm.Comunitarios)} no Território</span>
           <span class="dossier-accordion-meta">
+            ${Number(dossier.flagged_anomaly_count || 0) > 0 ? `<span class="badge badge-gold">${escapeHtml(dossier.flagged_anomaly_count)} anomalia(s) em quarentena</span> ` : ""}
             <span class="badge ${(dossier.signals || []).length > 0 ? "badge-accent" : "badge-muted"}">${escapeHtml((dossier.signals || []).length)}</span>
           </span>
         </summary>
         <div class="dossier-accordion-body">
           ${signalsHtml}
+          <p class="item-meta" role="note" style="margin-top:0.5rem;">
+            Nota de exclusão de quadro (DEC-033): ausência de relato digital não significa ausência de demanda em áreas com menor conectividade.
+          </p>
         </div>
       </details>
     `;

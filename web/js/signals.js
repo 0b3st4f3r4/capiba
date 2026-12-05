@@ -172,11 +172,11 @@ export async function handleSubmitSignal(event) {
         <h3>Sem conexão — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline DTN (IndexedDB)</h3>
         <p style="margin:0.25rem 0;">
           Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF · limite ${MAX_QUEUE_ITEMS} itens com prioridade vital) e será enviado automaticamente ao ledger assim que a conexão voltar.
-          ${qRes.shed_count > 0 ? `<br><strong>Contrapressão Kingman:</strong> ${qRes.shed_count} item(ns) não-vital(is) de menor prioridade foi(ram) descartado(s) para preservar espaço.` : ""}
+          ${qRes.shed_count > 0 ? `<br><strong>Proteção vital da fila DTN:</strong> ${qRes.shed_count} item(ns) não-vital(is) de menor prioridade foi(ram) descartado(s) para preservar espaço.` : ""}
         </p>
       `
         : `
-        <h3>Fila offline DTN cheia (Contrapressão de Kingman)</h3>
+        <h3>Fila offline DTN cheia (capacidade máxima com proteção vital)</h3>
         <p style="margin:0.25rem 0;">
           A fila local atingiu o limite de ${MAX_QUEUE_ITEMS} itens com prioridade maior ou vital protegida. Exporte um pacote DTN (.json) ou aguarde sincronização.
         </p>
@@ -341,7 +341,7 @@ export async function handleSubmitSignal(event) {
           </p>
         `
           : `
-          <h3>Fila offline DTN cheia (Contrapressão de Kingman)</h3>
+          <h3>Fila offline DTN cheia (capacidade máxima com proteção vital)</h3>
           <p style="margin:0.25rem 0;">
             A fila local atingiu o limite de ${MAX_QUEUE_ITEMS} itens com prioridade maior ou vital protegida.
           </p>
@@ -573,10 +573,12 @@ export async function refreshOfflineQueueBar() {
     elevated: "elevado",
     critical: "crítico"
   };
-  const pressureLabel = pressureLabels[stats.kingman_pressure_level] || "nominal";
-  const kingmanNote =
-    count > 0 ? ` · Kingman: ${pressureLabel} (${stats.rho_pct ?? stats.utilization_pct}% — proteção vital ativa)` : "";
-  const capacityText = ` (${count}/${stats.max_items}${stats.vital > 0 ? ` · ${stats.vital} vital(is) protegido(s)` : ""}${kingmanNote})`;
+  const pressureLevel = stats.queue_pressure_level || stats.kingman_pressure_level || "nominal";
+  const pressureLabel = pressureLabels[pressureLevel] || "nominal";
+  const occupancyLabel = stats.occupancy_label || `${count}/${stats.max_items}`;
+  const queueNote =
+    count > 0 ? ` · Pressão DTN: ${pressureLabel} (${stats.utilization_pct}% — proteção vital ativa)` : "";
+  const capacityText = ` (${occupancyLabel}${stats.vital > 0 ? ` · ${stats.vital} vital(is) protegido(s)` : ""}${queueNote})`;
 
   if (offline) {
     titleEl.textContent = "Modo Offline DTN Ativo";

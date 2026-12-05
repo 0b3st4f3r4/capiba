@@ -1,4 +1,4 @@
-/* Capiba PWA — Fila Offline DTN em IndexedDB com Contrapressão de Kingman (Zero-build ES Module)
+/* Capiba PWA — Fila Offline DTN Vital em IndexedDB com Proteção de Prioridade (len/64, Zero-build ES Module)
  * Armazena exclusivamente sinais coletivos sanitizados quando o dispositivo
  * está offline ou a rede falha. NUNCA persiste coordenadas GPS brutas nem CPF.
  */
@@ -148,7 +148,7 @@ async function insertRaw(record) {
   });
 }
 
-function selectKingmanVictim(existingItems, incomingRecord) {
+function selectVitalQueueVictim(existingItems, incomingRecord) {
   const incomingVital = isVitalSignal(incomingRecord);
   const incomingSeverity = Number(incomingRecord.payload?.severity ?? 3);
 
@@ -206,15 +206,15 @@ export async function enqueueSignal(rawPayload, options = {}) {
   let shedCount = 0;
 
   while (existing.length >= MAX_QUEUE_ITEMS) {
-    const decision = selectKingmanVictim(existing, record);
+    const decision = selectVitalQueueVictim(existing, record);
     if (decision.shedIncoming || !decision.victim) {
       return {
         id: null,
         enqueued: false,
         shed: true,
         shed_reason: isVitalSignal(record)
-          ? "kingman_vital_queue_full"
-          : "kingman_backpressure_protected_higher_priority",
+          ? "dtn_vital_queue_full"
+          : "dtn_backpressure_protected_higher_priority",
         shed_count: shedCount,
         ...record
       };
@@ -251,7 +251,7 @@ export async function getQueueStats() {
   const items = await listPendingSignals();
   const vital = items.filter((item) => isVitalSignal(item)).length;
   const utilizationPct = Math.round((items.length / MAX_QUEUE_ITEMS) * 100);
-  const kingmanPressureLevel =
+  const queuePressureLevel =
     utilizationPct >= 85 ? "critical" : utilizationPct >= 50 ? "elevated" : "nominal";
   let oldestQueuedAt = null;
   for (const item of items) {
@@ -264,9 +264,12 @@ export async function getQueueStats() {
     vital,
     non_vital: items.length - vital,
     max_items: MAX_QUEUE_ITEMS,
+    occupancy_label: `${items.length}/${MAX_QUEUE_ITEMS}`,
     utilization_pct: utilizationPct,
     rho_pct: utilizationPct,
-    kingman_pressure_level: kingmanPressureLevel,
+    queue_pressure_level: queuePressureLevel,
+    // Alias preservado para compatibilidade retroativa com signals.js / contrato Fase 4.
+    kingman_pressure_level: queuePressureLevel,
     shed_risk: utilizationPct >= 80,
     oldest_queued_at: oldestQueuedAt
   };

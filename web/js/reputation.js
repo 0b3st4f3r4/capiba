@@ -116,11 +116,45 @@ export async function loadReputationRankings() {
   const entityType = $("#rep-entity-type")?.value || "authority";
   const territoryScope = $("#rep-territory-scope")?.value || "active";
   const q = $("#rep-search")?.value.trim() || "";
+  const mandateStatus = state.reputationMandateStatus || "active";
   const params = new URLSearchParams({ entity_type: entityType, limit: "40" });
   if (q) params.set("q", q);
   if (territoryScope !== "all" && state.activeMunicipality?.id) {
     params.set("territory_id", state.activeMunicipality.id);
   }
+  if (entityType === "mandate") {
+    params.set("mandate_status", mandateStatus);
+  }
+
+  const mandateFilterBarHtml =
+    entityType === "mandate"
+      ? `<li class="item-row" style="padding:0.45rem 0.65rem;">
+          <div class="chip-list" style="margin:0;align-items:center;">
+            <span class="item-meta" style="margin-right:0.25rem;">Filtro de mandato (DEC-023):</span>
+            ${[
+              ["active", "Ativos"],
+              ["ended", "Encerrados"],
+              ["suspended", "Suspensos"],
+              ["all", "Todos"]
+            ]
+              .map(
+                ([val, label]) =>
+                  `<button type="button" class="btn btn-sm ${mandateStatus === val ? "btn-primary" : "btn-secondary"} js-rep-mandate-status" data-status="${val}">${label}</button>`
+              )
+              .join("")}
+          </div>
+        </li>`
+      : "";
+
+  const bindMandateFilterButtons = () => {
+    listEl.querySelectorAll(".js-rep-mandate-status").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.reputationMandateStatus = btn.dataset.status || "active";
+        state.selectedReputationKey = null;
+        loadReputationRankings();
+      });
+    });
+  };
 
   renderSkeletonRows(listEl, 4, true);
   try {
@@ -129,44 +163,48 @@ export async function loadReputationRankings() {
     });
     state.reputationItems = items;
     if (!items.length) {
-      listEl.innerHTML = `<li class="empty-state empty-state--epistemic">Nenhum perfil encontrado para o filtro territorial atual.</li>`;
+      listEl.innerHTML = `${mandateFilterBarHtml}<li class="empty-state empty-state--epistemic">Nenhum perfil encontrado para o filtro territorial atual.</li>`;
+      bindMandateFilterButtons();
       return;
     }
-    listEl.innerHTML = items
-      .map((item) => {
-        const rep = item.reputation;
-        const load = item.structural_load;
-        const oi = item.official_outcome_index;
-        const key = `${item.entity_type}:${item.entity_id}`;
-        const sealBadge = structuralLoadSealBadge(load);
-        const alertBadges = buildDiagnosticAlertBadges(rep, oi);
-        const coddBadges = buildDiagnosticCoddBadges(rep, oi);
-        return `
-          <li class="item-row item-row--interactive ${state.selectedReputationKey === key ? "selected" : ""}">
-            <button
-              type="button"
-              class="item-row-btn"
-              data-rep-type="${escapeHtml(item.entity_type)}"
-              data-rep-id="${escapeHtml(item.entity_id)}"
-              aria-current="${state.selectedReputationKey === key ? "true" : "false"}"
-            >
-              <div class="item-head">
-                <strong>${escapeHtml(item.name)}</strong>
-                <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)}</span>
-              </div>
-              <div class="item-meta">${escapeHtml(item.subtitle)}${rep.binding_axis_label ? ` · Gargalo: ${escapeHtml(rep.binding_axis_label)}` : ""}</div>
-              <div class="chip-list u-mt-xs">
-                ${sealBadge}
-                ${alertBadges.join("")}
-                ${coddBadges.join("")}
-                <span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
-              </div>
-            </button>
-          </li>
-        `;
-      })
-      .join("");
+    listEl.innerHTML =
+      mandateFilterBarHtml +
+      items
+        .map((item) => {
+          const rep = item.reputation;
+          const load = item.structural_load;
+          const oi = item.official_outcome_index;
+          const key = `${item.entity_type}:${item.entity_id}`;
+          const sealBadge = structuralLoadSealBadge(load);
+          const alertBadges = buildDiagnosticAlertBadges(rep, oi);
+          const coddBadges = buildDiagnosticCoddBadges(rep, oi);
+          return `
+            <li class="item-row item-row--interactive ${state.selectedReputationKey === key ? "selected" : ""}">
+              <button
+                type="button"
+                class="item-row-btn"
+                data-rep-type="${escapeHtml(item.entity_type)}"
+                data-rep-id="${escapeHtml(item.entity_id)}"
+                aria-current="${state.selectedReputationKey === key ? "true" : "false"}"
+              >
+                <div class="item-head">
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)}</span>
+                </div>
+                <div class="item-meta">${escapeHtml(item.subtitle)}${rep.binding_axis_label ? ` · Gargalo: ${escapeHtml(rep.binding_axis_label)}` : ""}</div>
+                <div class="chip-list u-mt-xs">
+                  ${sealBadge}
+                  ${alertBadges.join("")}
+                  ${coddBadges.join("")}
+                  <span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
+                </div>
+              </button>
+            </li>
+          `;
+        })
+        .join("");
 
+    bindMandateFilterButtons();
     listEl.querySelectorAll("button[data-rep-id]").forEach((btn) => {
       btn.addEventListener("click", () =>
         loadReputationProfile(btn.dataset.repType, btn.dataset.repId, { scrollIntoViewOnMobile: true })
@@ -276,6 +314,9 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     const level1VitalAlert = Boolean(d1?.vital_alert ?? oi?.critical_vital_alert);
     const level1OpacityAlert = Boolean(d1?.opacity_alert ?? oi?.opacity_alert);
     const level1BlindSpot = Boolean(d1?.blind_spot_warning ?? oi?.epistemic_blind_spot?.warning);
+    const subDisp = p.related?.subunit_dispersion || null;
+    const level1SubunitCollapse =
+      subDisp?.worst_floor_pct != null && Number(subDisp.worst_floor_pct) < 45;
     const level1CoddCoverage =
       d1?.codd_coverage_label ||
       (oi
@@ -293,6 +334,11 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
       if (level1OpacityAlert) {
         pills.push(
           `<span class="badge badge-danger">Opacidade Real${oi?.opacity_penalty_pct ? ` (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)` : ""}</span>`
+        );
+      }
+      if (level1SubunitCollapse) {
+        pills.push(
+          `<span class="badge badge-danger">Colapso em subunidade (${escapeHtml(subDisp.worst_subunit?.name || "subunidade")}: ${escapeHtml(subDisp.worst_floor_pct)}%)</span>`
         );
       }
       if (level1BlindSpot) {
@@ -349,12 +395,39 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           : official.s_gov_ppm !== null && official.s_gov_ppm !== undefined
             ? Number((official.s_gov_ppm / 10000).toFixed(1))
             : null;
+      const worstLoa = official.indicators?.worst_loa_function || null;
+      const truncated = Array.isArray(official.truncated_sources) ? official.truncated_sources : [];
+      const overlapped = Array.isArray(official.tied_or_overlapping_axes)
+        ? official.tied_or_overlapping_axes
+        : [];
+      const breached = Array.isArray(official.independently_breached_axes)
+        ? official.independently_breached_axes
+        : [];
       return `
         <div class="axis-list" style="margin-top:0.55rem;">
           ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
           ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
           ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
         </div>
+        ${
+          official.binding_axis_inconclusive || truncated.length || official.indicators?.loa_budget_basis === "dca_committed"
+            ? `<div class="chip-list" style="margin-top:0.4rem;">
+                ${official.binding_axis_inconclusive ? `<span class="badge badge-gold">Eixo limitante inconclusivo (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}
+                ${breached.length ? `<span class="badge badge-danger">Pisos violados: ${escapeHtml(breached.join(", "))}</span>` : ""}
+                ${official.indicators?.loa_budget_basis === "dca_committed" ? `<span class="badge badge-gold">Pago / Empenhado (base DCA — LOA indisponível)</span>` : ""}
+                ${truncated.length ? `<span class="badge badge-danger">Fonte(s) truncada(s): ${escapeHtml(truncated.join(", "))}</span>` : ""}
+              </div>`
+            : ""
+        }
+        ${
+          worstLoa
+            ? `<div class="item-meta" style="margin-top:0.3rem;">
+                Pior função LOA (${escapeHtml(worstLoa.code)}): <strong>${escapeHtml(worstLoa.execution_pct)}%</strong> ·
+                ${escapeHtml(worstLoa.budget_share_pct)}% da dotação
+                (${worstLoa.is_material ? "material ≥ 5%" : "rubrica residual < 5% — não penaliza piso material"})
+              </div>`
+            : ""
+        }
       `;
     };
 
@@ -367,12 +440,12 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
       blindSpot && blindSpot.warning
         ? `
         <div class="eca-banner" style="margin-top:0.65rem;" role="note">
-          <h4 style="margin:0 0 0.25rem;">${escapeHtml(blindSpot.label || "Alerta de Ponto Cego Epistêmico (Meng / Chao2)")}</h4>
+          <h4 style="margin:0 0 0.25rem;">${escapeHtml(blindSpot.label || "Alerta de Ponto Cego Epistêmico")}</h4>
           <p style="margin:0 0 0.35rem;">${escapeHtml(blindSpot.detail)}</p>
           <div class="chip-list" style="margin:0;">
             <span class="badge badge-danger">Marcadores de vulnerabilidade: ${escapeHtml(blindSpot.official_vulnerability_markers)}</span>
             <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(blindSpot.signals_count)}</span>
-            <span class="badge badge-muted">Chao2 limite inferior: ≥ ${escapeHtml(blindSpot.chao2_total_lower_bound)} (não observados ≥ ${escapeHtml(blindSpot.unobserved_lower_bound)})</span>
+            <span class="badge badge-muted">Piso estrutural de vulnerabilidade: ≥ ${escapeHtml(blindSpot.structural_vulnerability_lower_bound ?? blindSpot.chao2_total_lower_bound)} (${escapeHtml(blindSpot.estimator_kind || "marcadores oficiais")})</span>
             <span class="badge badge-muted">${blindSpotMengLabel} · Nível corrigido: ${escapeHtml(ppmToPctText(blindSpot.debiased_level_ppm))}</span>
           </div>
         </div>
@@ -503,10 +576,29 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
               Confirmados em campo: <strong>${escapeHtml(rep.confirmed_resolutions)}</strong> · Respostas contestadas: <strong>${escapeHtml(rep.contested_responses)}</strong>.
             </p>
             ${
-              p.related?.subunit_dispersion
-                ? `<p class="item-meta">Dispersão entre subunidades: <strong>${escapeHtml(p.related.subunit_dispersion.subunits_degraded)}</strong> degradada(s) de ${escapeHtml(p.related.subunit_dispersion.subunits_with_signals)} monitorada(s) (total: ${escapeHtml(p.related.subunit_dispersion.subunits_total)}).</p>`
+              subDisp
+                ? `<p class="item-meta">
+                    Dispersão entre subunidades (${escapeHtml(subDisp.subunits_degraded)} degradada(s) de ${escapeHtml(subDisp.subunits_with_signals)} monitorada(s) · total ${escapeHtml(subDisp.subunits_total)}):
+                    ${subDisp.worst_floor_pct != null ? ` pior: <strong>${escapeHtml(subDisp.worst_subunit?.name || "—")} (${escapeHtml(subDisp.worst_floor_pct)}%)</strong>` : " sem piso apurado"}${subDisp.best_floor_pct != null ? ` · melhor: ${escapeHtml(subDisp.best_subunit?.name || "—")} (${escapeHtml(subDisp.best_floor_pct)}%)` : ""}${subDisp.dispersion_pct != null ? ` · amplitude: <strong>${escapeHtml(subDisp.dispersion_pct)} p.p.</strong>` : ""}.
+                  </p>`
                 : ""
             }
+            ${
+              p.related?.responsibility_window || p.related?.attribution_breakdown
+                ? `<div class="item-meta" style="margin-top:0.35rem;">
+                    <strong>Mandato &amp; Janela de Responsabilidade (DEC-023):</strong>
+                    status <code>${escapeHtml(p.related?.mandate_status || "—")}</code> ·
+                    janela ${escapeHtml(p.related?.responsibility_window?.start || "—")} &rarr; ${escapeHtml(p.related?.responsibility_window?.end || "—")} ·
+                    no mandato: ${escapeHtml(p.related?.attribution_breakdown?.in_term_signals ?? 0)} ·
+                    passivo herdado aberto: ${escapeHtml(p.related?.attribution_breakdown?.pre_term_inherited_signals ?? 0)} ·
+                    excluídos pré-posse encerrados: ${escapeHtml(p.related?.attribution_breakdown?.excluded_pre_term_closed_signals ?? 0)} ·
+                    pós-termo: ${escapeHtml(p.related?.attribution_breakdown?.excluded_post_term_signals ?? 0)}
+                  </div>`
+                : ""
+            }
+            <p class="item-meta" role="note" style="margin-top:0.4rem;">
+              Nota de cobertura (DEC-033): relatos digitais representam apenas quem tem acesso ao canal; ausência de relato &ne; ausência de carência.
+            </p>
           </div>
 
           ${

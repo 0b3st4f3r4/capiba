@@ -614,7 +614,7 @@ function normalizeStateRecord(raw) {
     r: asBigInt(s.r, 0n),
     tts: asBigInt(s.tts, 0n),
     ttrEff: asBigInt(s.ttrEff ?? s.ttr_eff, 0n),
-    nEff: asBigInt(s.nEff ?? s.n_eff, 1000n),
+    nEff: asBigInt(s.nEff ?? s.n_eff, 0n),
     defect: asBigInt(s.defect, 0n),
     reversible: asFlag(s.reversible, 1),
     govCorrupt: asFlag(s.govCorrupt ?? s.gov_corrupt, 0),
@@ -886,13 +886,16 @@ function normalizeTriples(triples) {
     const optScore = (val) => (val === undefined || val === null ? -1n : asBigInt(val, -1n));
     const absorbedVal =
       typeof t.absorbed === "boolean" ? (t.absorbed ? 1 : 0) : Number(t.absorbed ?? 0);
+    const rawReserve = Number(t.reserve ?? 0);
+    const truncReserve = Number.isFinite(rawReserve) ? Math.trunc(rawReserve) : 0;
+    const clampedReserve = Math.max(-2_147_483_648, Math.min(2_147_483_647, truncReserve));
     return {
       sEpi: optScore(t.sEpi ?? t.s_epi),
       sVital: optScore(t.sVital ?? t.s_vital),
       sGov: optScore(t.sGov ?? t.s_gov),
       thetaBasin: optScore(t.thetaBasin ?? t.theta_basin),
       absorbed: absorbedVal,
-      reserve: Math.trunc(Number(t.reserve ?? 0))
+      reserve: clampedReserve
     };
   });
 }

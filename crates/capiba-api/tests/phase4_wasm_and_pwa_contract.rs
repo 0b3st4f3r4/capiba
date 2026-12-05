@@ -461,6 +461,8 @@ import { pathToFileURL } from "node:url";
 const input = JSON.parse(fs.readFileSync(process.env.CAPIBA_PARITY_JSON, "utf8"));
 const wasmMod = await import(pathToFileURL(input.wasmPath.replace("wasm/capiba_wasm.wasm", "js/wasm-verifier.js")).href);
 const queueMod = await import(pathToFileURL(input.queuePath).href);
+const capitalMod = await import(pathToFileURL(input.wasmPath.replace("wasm/capiba_wasm.wasm", "js/capital.js")).href);
+const formatMod = await import(pathToFileURL(input.wasmPath.replace("wasm/capiba_wasm.wasm", "js/format.js")).href);
 
 const {
   EXPECTED_VECTORS_HASH_HEX,
@@ -566,14 +568,93 @@ for (const dc of input.diagnoseCases) {
   assert.equal(fb.bindingAxis, w.bindingAxis);
 }
 
+// Absorbing barrier & i32 reserve clamping parity (WASM)
+const clampedDiagWasm = await wasmDiagnoseTrajectory([
+  { s_epi: 400_000, s_vital: 500_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 3_000_000_000 },
+  { s_epi: 400_000, s_vital: 300_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 3_000_000_000 }
+]);
+assert.equal(clampedDiagWasm.ok, true);
+assert.equal(clampedDiagWasm.terminalReserve, 2_147_483_647);
+
+const absorbedValidWasm = await wasmDiagnoseTrajectory([
+  { s_epi: 400_000, s_vital: 300_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 900 },
+  { s_epi: 400_000, s_vital: null, s_gov: 600_000, theta_basin: 200_000, absorbed: true, reserve: 0 }
+]);
+assert.equal(absorbedValidWasm.ok, true);
+assert.equal(absorbedValidWasm.absorbed, true);
+assert.equal(absorbedValidWasm.ruinStep, 1);
+
+const absorbedBadWasm = await wasmDiagnoseTrajectory([
+  { s_epi: 400_000, s_vital: 300_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 900 },
+  { s_epi: 400_000, s_vital: 400_000, s_gov: 600_000, theta_basin: 200_000, absorbed: true, reserve: 0 }
+]);
+assert.equal(absorbedBadWasm.ok, false);
+
 // Modo fallback explícito (carregamento de URL inexistente zera wasmState.core)
 const fallbackLoad = await loadCapibaWasm("file:///nonexistent-capiba.wasm");
 assert.equal(fallbackLoad.loaded, false);
 assert.equal(fallbackLoad.verified_by, "js-fallback");
+const clampedDiagFb = await wasmDiagnoseTrajectory([
+  { s_epi: 400_000, s_vital: 500_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 3_000_000_000 },
+  { s_epi: 400_000, s_vital: 300_000, s_gov: 600_000, theta_basin: 500_000, absorbed: false, reserve: 3_000_000_000 }
+]);
+assert.equal(clampedDiagFb.ok, true);
+assert.equal(clampedDiagFb.verified_by, "js-fallback");
+assert.equal(clampedDiagFb.terminalReserve, 2_147_483_647);
+
+const stepNoNeff = { ...normBigIntState(input.stepCase.stateRec), nEff: undefined };
+const stepMissingNeffRes = await wasmStepRegime(stepNoNeff);
+assert.equal(stepMissingNeffRes.ok, false);
 const stepFb = await wasmStepRegime(normBigIntState(input.stepCase.stateRec));
 assert.equal(stepFb.ok, true);
 assert.equal(stepFb.verified_by, "js-fallback");
 assert.equal(stepFb.tag, input.stepCase.expectedTag);
+
+// computeConcentrationShares (C1/C3 & malformed BRL omission accounting)
+const concValid = capitalMod.computeConcentrationShares([
+  { total_value_cents: 500_000 },
+  { total_value_brl: "2500.00" },
+  { total_value_brl: "R$ 1.500,00" },
+  { total_value_brl: 500 },
+  { total_value_cents: 50_000 }
+]);
+assert.equal(concValid.sufficient, true);
+assert.equal(concValid.n_contracts, 5);
+assert.equal(concValid.n_total, 5);
+assert.equal(concValid.omitted_count, 0);
+assert.equal(concValid.c1_ppm, 500_000);
+assert.equal(concValid.c3_ppm, 900_000);
+
+const concSmall = capitalMod.computeConcentrationShares([
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 }
+]);
+assert.equal(concSmall.sufficient, false);
+assert.equal(concSmall.n_contracts, 4);
+assert.equal(concSmall.omitted_count, 0);
+
+const concMalformed = capitalMod.computeConcentrationShares([
+  { total_value_brl: "abc" },
+  { total_value_brl: Number.NaN },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 },
+  { total_value_cents: 100_000 }
+]);
+assert.equal(concMalformed.sufficient, true);
+assert.equal(concMalformed.n_contracts, 5);
+assert.equal(concMalformed.n_total, 7);
+assert.equal(concMalformed.omitted_count, 2);
+assert.equal(concMalformed.c1_ppm, 200_000);
+assert.equal(concMalformed.c3_ppm, 600_000);
+
+// XSS escapeHtml check
+const xssEscaped = formatMod.escapeHtml('<script>alert("x")</script>');
+assert.equal(xssEscaped.includes("<script>"), false);
+assert.equal(xssEscaped, "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
 
 // Kingman queue telemetry & eviction
 await queueMod.clearPendingSignals();
@@ -597,6 +678,8 @@ assert.equal(vitalRes.shed_count, 1);
 const stats = await queueMod.getQueueStats();
 assert.equal(stats.total, 64);
 assert.equal(stats.vital, 1);
+assert.equal(stats.occupancy_label, `${stats.total}/${stats.max_items}`);
+assert.equal(stats.queue_pressure_level, "critical");
 assert.equal(stats.kingman_pressure_level, "critical");
 assert.equal(stats.shed_risk, true);
 console.log("PHASE4_NODE_OK");
@@ -649,6 +732,8 @@ console.log("PHASE4_NODE_OK");
         "/api/federation/audit-drilldown",
         "/api/lakehouse/manifest",
         "/api/lakehouse/graph/",
+        "/api/lakehouse/trajectories/",
+        "/api/lakehouse/diagnostics",
         "/api/tiles/br.pmtiles",
         "/rehab",
     ] {
@@ -658,8 +743,61 @@ console.log("PHASE4_NODE_OK");
         );
     }
 
+    // Wave 1D contratos de honestidade epistêmica e zero rótulo falso Chao2
+    for js_file in ["js/reputation.js", "js/map-br.js", "js/territory.js"] {
+        let src = std::fs::read_to_string(web_dir.join(js_file)).expect("read js file");
+        assert!(
+            !src.contains("Chao2"),
+            "DEC-029: {js_file} não deve exibir rótulo falso 'Chao2'"
+        );
+    }
+    let map_js = std::fs::read_to_string(web_dir.join("js/map-br.js")).expect("read map-br.js");
+    for marker in [
+        "ideb_iniciais_summary",
+        "population_weighted_mean",
+        "Não ingerido",
+        "pncp_contracts",
+        "ideb_inep",
+        "ibge_registro_civil_vital",
+        "sinisa_saneamento_2023",
+        "siconfi_mun",
+    ] {
+        assert!(map_js.contains(marker), "map-br.js deveria conter {marker}");
+    }
+    let sig_js = std::fs::read_to_string(web_dir.join("js/signals.js")).expect("read signals.js");
+    assert!(
+        !sig_js.contains("Kingman"),
+        "DEC-021: signals.js não deve exibir rótulo 'Kingman' na UI"
+    );
+    let cap_js = std::fs::read_to_string(web_dir.join("js/capital.js")).expect("read capital.js");
+    for marker in [
+        "computeConcentrationShares",
+        "/api/lakehouse/diagnostics",
+        "Bunching S3* (global):",
+        "Murphy Brier S3* (global):",
+        "omitted_count",
+        "is_truncated",
+    ] {
+        assert!(cap_js.contains(marker), "capital.js deveria conter {marker}");
+    }
+    let terr_js = std::fs::read_to_string(web_dir.join("js/territory.js")).expect("read territory.js");
+    for marker in [
+        "data_resolution_note",
+        "flagged_anomaly_count",
+        "fiscal_solvency",
+        "ideb_anchor_basis",
+        "dca_committed",
+        "/api/lakehouse/trajectories/",
+    ] {
+        assert!(terr_js.contains(marker), "territory.js deveria conter {marker}");
+    }
+
     // DEC-003 Anti-Goodhart: listagem em reputation.js não exibe Piso % competitivo
     let rep_js = std::fs::read_to_string(web_dir.join("js/reputation.js")).expect("read reputation.js");
+    assert!(
+        rep_js.contains("Number(subDisp.worst_floor_pct) < 45"),
+        "DEC-017: limiar de colapso em subunidade deve ser < 45% (450_000 ppm)"
+    );
     assert!(
         !rep_js.contains("Piso ${rep.leontief_floor_pct}%"),
         "DEC-003: listagem não deve exibir Piso % competitivo"
@@ -672,6 +810,11 @@ console.log("PHASE4_NODE_OK");
         "epistemic_blind_spot",
         "A-mark",
         "rep-territory-scope",
+        "worst_subunit",
+        "mandate_status",
+        "responsibility_window",
+        "binding_axis_inconclusive",
+        "DEC-033",
     ] {
         assert!(
             rep_js.contains(marker),

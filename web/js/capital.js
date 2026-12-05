@@ -11,6 +11,104 @@ import {
   signMessageHex
 } from "./device-crypto.js";
 
+const MIN_CONTRACTS_FOR_CONCENTRATION = 5;
+
+function parseMoneyToCentsBigInt(c) {
+  if (!c || typeof c !== "object") return 0n;
+  if (c.total_value_cents !== undefined && c.total_value_cents !== null) {
+    if (typeof c.total_value_cents === "bigint") {
+      return c.total_value_cents > 0n ? c.total_value_cents : 0n;
+    }
+    if (typeof c.total_value_cents === "number") {
+      return Number.isSafeInteger(c.total_value_cents) && c.total_value_cents > 0
+        ? BigInt(c.total_value_cents)
+        : 0n;
+    }
+    if (typeof c.total_value_cents === "string") {
+      const s = c.total_value_cents.trim();
+      if (/^\d+$/.test(s)) {
+        const parsed = BigInt(s);
+        return parsed > 0n ? parsed : 0n;
+      }
+    }
+    return 0n;
+  }
+
+  const rawBrl = c.total_value_brl;
+  if (rawBrl === undefined || rawBrl === null) return 0n;
+  if (typeof rawBrl === "number") {
+    if (!Number.isFinite(rawBrl) || rawBrl <= 0) return 0n;
+    const [whole, frac = ""] = rawBrl.toFixed(2).split(".");
+    if (!/^\d+$/.test(whole)) return 0n;
+    const cents = BigInt(whole) * 100n + BigInt(frac.padEnd(2, "0").slice(0, 2));
+    return cents > 0n ? cents : 0n;
+  }
+  if (typeof rawBrl === "string") {
+    const cleaned = rawBrl.trim().replace(/^R\$\s*/i, "");
+    if (!cleaned) return 0n;
+    let whole = "";
+    let frac = "00";
+    if (/^\d+(?:\.\d{1,2})?$/.test(cleaned)) {
+      const parts = cleaned.split(".");
+      whole = parts[0];
+      frac = (parts[1] || "").padEnd(2, "0");
+    } else if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(cleaned) || /^\d+,\d{1,2}$/.test(cleaned)) {
+      const parts = cleaned.split(",");
+      whole = parts[0].replace(/\./g, "");
+      frac = (parts[1] || "").padEnd(2, "0");
+    } else {
+      return 0n;
+    }
+    const cents = BigInt(whole) * 100n + BigInt(frac);
+    return cents > 0n ? cents : 0n;
+  }
+  return 0n;
+}
+
+export function computeConcentrationShares(contracts) {
+  const list = Array.isArray(contracts) ? contracts : [];
+  const values = list
+    .map((c) => parseMoneyToCentsBigInt(c))
+    .filter((v) => v > 0n)
+    .sort((a, b) => (b > a ? 1 : b < a ? -1 : 0));
+
+  const n_total = list.length;
+  const omitted_count = n_total - values.length;
+
+  if (values.length < MIN_CONTRACTS_FOR_CONCENTRATION) {
+    return {
+      sufficient: false,
+      n_contracts: values.length,
+      n_total,
+      omitted_count,
+      c1_ppm: null,
+      c3_ppm: null
+    };
+  }
+  const total = values.reduce((acc, v) => acc + v, 0n);
+  if (total <= 0n) {
+    return {
+      sufficient: false,
+      n_contracts: 0,
+      n_total,
+      omitted_count: n_total,
+      c1_ppm: null,
+      c3_ppm: null
+    };
+  }
+  const c1_ppm = Number((values[0] * 1_000_000n) / total);
+  const c3_sum = values.slice(0, 3).reduce((acc, v) => acc + v, 0n);
+  const c3_ppm = Number((c3_sum * 1_000_000n) / total);
+  return {
+    sufficient: true,
+    n_contracts: values.length,
+    n_total,
+    omitted_count,
+    c1_ppm,
+    c3_ppm
+  };
+}
+
 function formatS3ThresholdBasis(basis) {
   switch (basis) {
     case "loa_0_5pct_clamped":
@@ -61,15 +159,25 @@ export async function loadCapitalTraceability() {
   renderSkeletonRows(qsaEl, 2);
   renderSkeletonRows(amendEl, 2);
 
-  const [contractsRes, qsaRes, amendRes] = await Promise.allSettled([
+  const [contractsRes, qsaRes, amendRes, provRes] = await Promise.allSettled([
     apiRequest(`/api/capital/contracts${qs}`),
     apiRequest(`/api/capital/qsa-alerts${qs}`),
-    apiRequest(`/api/capital/amendments${qs}`)
+    apiRequest(`/api/capital/amendments${qs}`),
+    munId ? apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`) : Promise.resolve(null)
   ]);
 
   const contractsOk = contractsRes.status === "fulfilled" && Array.isArray(contractsRes.value);
   const qsaOk = qsaRes.status === "fulfilled" && Array.isArray(qsaRes.value);
   const amendOk = amendRes.status === "fulfilled" && Array.isArray(amendRes.value);
+  const prov = provRes.status === "fulfilled" ? provRes.value : null;
+  const pncpProv = Array.isArray(prov?.sources)
+    ? prov.sources.find(
+        (s) =>
+          s.source_code === "pncp_contracts" ||
+          s.source_code === "pncp_contratos" ||
+          s.source_code === "pncp"
+      )
+    : null;
 
   const contracts = contractsOk ? contractsRes.value : [];
   const qsaAlerts = qsaOk ? qsaRes.value : [];
@@ -87,8 +195,35 @@ export async function loadCapitalTraceability() {
       onRetry: loadCapitalTraceability
     });
   } else {
+    const shares = computeConcentrationShares(contracts);
+    const omittedBadge =
+      shares.omitted_count > 0
+        ? `<span class="badge badge-gold">${escapeHtml(shares.omitted_count)}/${escapeHtml(shares.n_total)} contrato(s) com valor inválido omitido(s) de C1/C3</span>`
+        : "";
+    const provBadges = pncpProv
+      ? `<span class="badge badge-muted">PNCP proveniência: ${escapeHtml(pncpProv.status)}</span>${
+          pncpProv.is_truncated
+            ? `<span class="badge badge-danger">Amostra PNCP truncada (${escapeHtml(pncpProv.records_count ?? contracts.length)}${pncpProv.source_total_records ? `/${escapeHtml(pncpProv.source_total_records)}` : ""}) — C1/C3 parciais</span>`
+            : ""
+        }`
+      : "";
+    const concentrationHtml = contracts.length
+      ? `<div class="chip-list" style="margin-bottom:0.55rem;">
+          ${
+            shares.sufficient
+              ? `<span class="badge badge-primary">Concentração C1: ${escapeHtml((shares.c1_ppm / 10000).toFixed(1))}%</span>
+                 <span class="badge badge-gold">C3 (top 3): ${escapeHtml((shares.c3_ppm / 10000).toFixed(1))}%</span>
+                 <span class="badge badge-muted">Amostra: n=${escapeHtml(shares.n_contracts)} contratos PNCP</span>`
+              : `<span class="badge badge-muted">Concentração C1/C3 omitida (n=${escapeHtml(shares.n_contracts)} &lt; 5 contratos PNCP — amostra insuficiente)</span>`
+          }
+          ${omittedBadge}
+          ${provBadges}
+        </div>`
+      : pncpProv
+        ? `<div class="chip-list" style="margin-bottom:0.55rem;">${provBadges}</div>`
+        : "";
     contractsEl.innerHTML = contracts.length
-      ? `<ul class="item-list">
+      ? `${concentrationHtml}<ul class="item-list">
         ${contracts
           .slice(0, 20)
           .map(
@@ -186,20 +321,79 @@ export async function loadSilentHighValueAuditQueue() {
   if (!listEl) return;
   listEl.innerHTML = `<li class="empty-state">Carregando fila proativa Sistema 3*…</li>`;
   try {
-    const munQ = state.activeMunicipality?.id
-      ? `&territory_id=${encodeURIComponent(state.activeMunicipality.id)}`
+    const activeTid = state.activeMunicipality?.id || "";
+    const munQ = activeTid
+      ? `&territory_id=${encodeURIComponent(activeTid)}`
       : "";
-    const items = await apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`);
+    const [silentRes, diagRes] = await Promise.allSettled([
+      apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`),
+      apiRequest("/api/lakehouse/diagnostics")
+    ]);
+    if (silentRes.status !== "fulfilled") {
+      throw silentRes.reason;
+    }
+    const items = silentRes.value;
+    const diag = diagRes.status === "fulfilled" ? diagRes.value : null;
+
+    const diagCardHtml = (() => {
+      if (!diag) return "";
+      const spotChecks = Array.isArray(diag.spot_checks) ? diag.spot_checks : [];
+      const scopedSpots = activeTid
+        ? spotChecks.filter((s) => s.territory_id === activeTid)
+        : spotChecks;
+      const splits = Array.isArray(diag.splitting_clusters) ? diag.splitting_clusters : [];
+      const scopedSplits = activeTid
+        ? splits.filter((cl) => cl.territory_id === activeTid)
+        : splits;
+      const bunch = diag.threshold_bunching || null;
+      const brier = diag.s3star_brier || null;
+      const ratePct = ((Number(diag.spot_check_rate_ppm ?? 50_000)) / 10_000).toFixed(1);
+      const bunchStr = bunch
+        ? bunch.just_below_share_ppm != null
+          ? `${(Number(bunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo na banda [80%..120%] (${bunch.just_below_n}/${bunch.evaluated_band_n})${bunch.single_entity_concentration_warning ? " · 1 único fornecedor" : ""}`
+          : `Quórum Codd insuficiente na banda [80%..120%] (${bunch.evaluated_band_n}/${bunch.min_quorum})`
+        : "Indisponível";
+      const brierStr = brier
+        ? `BS=${escapeHtml(brier.brier_ppm)} · REL=${escapeHtml(brier.reliability_ppm)} · RES=${escapeHtml(brier.resolution_ppm)} · UNC=${escapeHtml(brier.uncertainty_ppm)} ppm (n=${escapeHtml(brier.sample_n)}${brier.binary_alert_regime ? ", regime binário ex-ante" : ""}${brier.low_sample_warning ? ", amostra < 10" : ""})`
+        : "Sem vistorias S3* concluídas para Murphy Brier";
+      const splitsListHtml = scopedSplits.length
+        ? `<div class="item-meta" style="margin-top:0.25rem;">Fracionamento (Lei 14.133): ${scopedSplits
+            .slice(0, 3)
+            .map(
+              (cl) =>
+                `${escapeHtml(cl.contractor_cnpj)} (${escapeHtml(cl.policy_domain_code)}/${escapeHtml(cl.fiscal_year)}: ${escapeHtml(cl.below_threshold_contracts_n)} contratos = ${escapeHtml(formatBrl(Number(cl.cumulative_value_cents) / 100))})`
+            )
+            .join(" · ")}</div>`
+        : "";
+      return `
+        <li class="item-row" style="border-left:3px solid var(--primary);">
+          <div class="item-head">
+            <strong>Diagnósticos Ouro S3* (Lakehouse · Época ${escapeHtml(diag.epoch_key)})</strong>
+            <span class="badge ${bunch?.bunching_alert || scopedSplits.length ? "badge-danger" : "badge-primary"}">
+              Spot-checks ${escapeHtml(ratePct)}%: ${escapeHtml(scopedSpots.length)} no escopo (${escapeHtml(spotChecks.length)} total)
+            </span>
+          </div>
+          <div class="item-meta">
+            Bunching S3* (global): <strong>${escapeHtml(bunchStr)}</strong> ·
+            Clusters de fracionamento: <strong>${escapeHtml(scopedSplits.length)}</strong> (${escapeHtml(splits.length)} total)
+          </div>
+          <div class="item-meta">Murphy Brier S3* (global): ${brierStr}</div>
+          ${splitsListHtml}
+        </li>
+      `;
+    })();
+
     if (!items.length) {
       const contracts = await apiRequest(`/api/capital/contracts?limit=1${munQ}`);
       const hasContracts = Array.isArray(contracts) && contracts.length > 0;
-      listEl.innerHTML = hasContracts
+      const emptyMsg = hasContracts
         ? `<li class="empty-state">Os contratos ingeridos acima do limiar S3* neste escopo já possuem relatos ou vistorias registradas.</li>`
         : `<li class="empty-state empty-state--epistemic">Nenhum contrato PNCP ingerido para este escopo ainda (ausência de arquivo ≠ conformidade).</li>`;
+      listEl.innerHTML = `${diagCardHtml}${emptyMsg}`;
       return;
     }
 
-    listEl.innerHTML = items
+    listEl.innerHTML = diagCardHtml + items
       .map((c, idx) => {
         const thresholdBrl =
           c.applied_silence_threshold_cents != null

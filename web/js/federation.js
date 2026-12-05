@@ -76,19 +76,34 @@ async function renderFederationCard(statusRes, cueRes, drillRes) {
   }
 
   const epochState = cuePayload?.leontief_epoch_state || null;
-  let wasmEpochDiag = null;
-  if (epochState) {
-    const careBreached = Boolean(drillPayload?.level2_audit_drilldown?.retrospective_audit?.is_absorbed);
-    wasmEpochDiag = await wasmDiagnoseTrajectory([
-      {
-        s_epi: epochState.min_s_epi ?? null,
-        s_vital: careBreached ? null : (epochState.min_s_vital ?? null),
-        s_gov: epochState.min_s_gov ?? null,
-        theta_basin: null,
-        absorbed: careBreached,
-        reserve: 0
-      }
-    ]);
+  let trajReport = null;
+  let wasmMultiDiag = null;
+  if (state.activeMunicipality?.id) {
+    try {
+      trajReport = await apiRequest(
+        `/api/lakehouse/trajectories/${encodeURIComponent(state.activeMunicipality.id)}`,
+        { signal: createSlotSignal("fed-traj") }
+      );
+    } catch {
+      trajReport = null;
+    }
+  }
+  const trajPoints = Array.isArray(trajReport?.points) ? trajReport.points : [];
+  const trajSpanLabel = trajPoints.length
+    ? `${trajPoints[0].valid_year}..${trajPoints[trajPoints.length - 1].valid_year} (${trajPoints.length} ${trajPoints.length === 1 ? "ano" : "anos"})`
+    : null;
+  const latestTrajPoint = trajPoints.length ? trajPoints[trajPoints.length - 1] : null;
+  if (trajPoints.length >= 2) {
+    wasmMultiDiag = await wasmDiagnoseTrajectory(
+      trajPoints.map((pt) => ({
+        s_epi: pt.s_epi_ppm ?? null,
+        s_vital: pt.absorbed ? null : (pt.s_vital_ppm ?? null),
+        s_gov: pt.s_gov_ppm ?? null,
+        theta_basin: pt.theta_basin_ppm ?? null,
+        absorbed: Boolean(pt.absorbed),
+        reserve: pt.reserve_known ? (pt.reserve_i64 ?? 0) : 0
+      }))
+    );
   }
 
   const custody = drillPayload?.level2_audit_drilldown?.custody_heads || st.custody || {};
@@ -187,14 +202,22 @@ async function renderFederationCard(statusRes, cueRes, drillRes) {
             : ""
         }
         ${
-          wasmEpochDiag && wasmEpochDiag.ok
+          wasmMultiDiag && wasmMultiDiag.ok
             ? `<div class="chip-list u-mt-xs">
-                <span class="badge ${wasmEpochDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">
-                  WASM Diagnose Época: ${escapeHtml(wasmEpochDiag.binding_axis)} (${wasmEpochDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmEpochDiag.abi_version)}` : "JS Fallback"})
+                <span class="badge ${wasmMultiDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">
+                  WASM Trajetória (${escapeHtml(trajSpanLabel || "multi-ano")}): ${escapeHtml(wasmMultiDiag.binding_axis || "None")}${wasmMultiDiag.absorbed ? ` · Absorvido passo ${escapeHtml(wasmMultiDiag.ruinStep ?? "?")}` : ""} (${wasmMultiDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmMultiDiag.abi_version)}` : "JS Fallback"})
                 </span>
+                ${latestTrajPoint ? `<span class="badge badge-muted">Bitemporal ${escapeHtml(latestTrajPoint.valid_year)}: ex_ante ${escapeHtml(ppmToPctStr(latestTrajPoint.bitemporal_ex_ante_ppm))} · kairos ${escapeHtml(ppmToPctStr(latestTrajPoint.bitemporal_kairos_ppm))} · ex_post ${escapeHtml(ppmToPctStr(latestTrajPoint.bitemporal_ex_post_ppm))}</span>` : ""}
                 ${retro ? `<span class="badge badge-muted">Servidor retroativo: ${escapeHtml(retro.binding_axis || "None")}</span>` : ""}
               </div>`
-            : ""
+            : `<div class="chip-list u-mt-xs">
+                ${
+                  trajPoints.length >= 2
+                    ? `<span class="badge badge-danger">Erro diagnóstico WASM (${escapeHtml(wasmMultiDiag?.error || "falha no contrato ABI")})</span>`
+                    : `<span class="badge badge-muted">Diagnóstico longitudinal WASM pendente (&lt; 2 anos reais no Lakehouse — sem teatro de 1 passo${trajSpanLabel ? ` · ${escapeHtml(trajSpanLabel)}` : ""})</span>`
+                }
+                ${retro ? `<span class="badge badge-muted">Servidor retroativo: ${escapeHtml(retro.binding_axis || "None")}</span>` : ""}
+              </div>`
         }
       </div>
     </details>
