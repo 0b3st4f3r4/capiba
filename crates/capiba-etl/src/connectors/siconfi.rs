@@ -4,12 +4,17 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use capiba_store::error::StoreResult;
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::common::bairro_match::find_managing_authority_for_domain_db;
 use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
-use crate::common::http::build_http_client;
-use crate::common::provenance::OfficialFetchOutcome;
+use crate::common::http::{build_http_client, get_bytes_with_retry};
+use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
 
 const SICONFI_DCA_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/dca";
 pub const SICONFI_ENTES_URL: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/entes";
@@ -103,13 +108,13 @@ pub(crate) fn parse_siconfi_dca_rows(raw_bytes: &[u8], year: i64) -> Result<Vec<
 /// Busca execução orçamentária LOA real por função no Tesouro Nacional (SICONFI DCA-Anexo I-E).
 ///
 /// - Distrito Federal (`br-df-brasilia` / `5300108` / UF `"DF"`): retorna `Inapplicable` (não há DCA municipal);
-/// - Município com resposta HTTP 200 e 0 declarações DCA em 2022/2023: retorna `EntityOmissionVerified`.
+/// - Município com resposta HTTP 200 e 0 declarações DCA em 2024/2023/2022: retorna `EntityOmissionVerified`.
 pub async fn fetch_siconfi_loa(
     ibge_code: &str,
     online: bool,
 ) -> OfficialFetchOutcome<Vec<SiconfiLoaRow>> {
     let default_url = format!(
-        "{SICONFI_DCA_BASE}?an_exercicio=2023&no_anexo=DCA-Anexo%20I-E&id_ente={ibge_code}"
+        "{SICONFI_DCA_BASE}?an_exercicio=2024&no_anexo=DCA-Anexo%20I-E&id_ente={ibge_code}"
     );
     if is_distrito_federal_ibge(ibge_code) {
         return OfficialFetchOutcome::Inapplicable {
@@ -127,7 +132,7 @@ pub async fn fetch_siconfi_loa(
             detail: String::from("Modo offline ou código IBGE inválido."),
         };
     }
-    let Ok(client) = build_http_client(12) else {
+    let Ok(client) = build_http_client(20) else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: default_url,
             detail: String::from("Falha ao inicializar cliente HTTP SICONFI."),
@@ -136,19 +141,16 @@ pub async fn fetch_siconfi_loa(
 
     let mut verified_empty: Option<(i64, String, String)> = None;
 
-    for year in [2023_i64, 2022_i64] {
+    for year in [2024_i64, 2023_i64, 2022_i64] {
         let url = format!(
             "{SICONFI_DCA_BASE}?an_exercicio={year}&no_anexo=DCA-Anexo%20I-E&id_ente={ibge_code}"
         );
-        let Ok(resp) = client.get(&url).send().await else {
+        let Ok((status, raw_bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
             continue;
         };
-        if !resp.status().is_success() {
+        if !(200..300).contains(&status) {
             continue;
         }
-        let Ok(raw_bytes) = resp.bytes().await else {
-            continue;
-        };
         let hash = sha256_hex(&raw_bytes);
         let Ok(rows) = parse_siconfi_dca_rows(&raw_bytes, year) else {
             continue;
@@ -175,7 +177,7 @@ pub async fn fetch_siconfi_loa(
             source_url: url,
             payload_sha256: hash,
             detail: format!(
-                "Omissão verificada: município sem Declaração de Contas Anuais (DCA-Anexo I-E) publicada no SICONFI para {yr}/2023."
+                "Omissão verificada: município sem Declaração de Contas Anuais (DCA-Anexo I-E) publicada no SICONFI para {yr}/2023/2024."
             ),
         }
     } else {
@@ -186,23 +188,212 @@ pub async fn fetch_siconfi_loa(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiconfiBatchReport {
+    pub municipalities_checked: usize,
+    pub municipalities_ingested: usize,
+    pub municipalities_inapplicable: usize,
+    pub municipalities_omission_verified: usize,
+    pub municipalities_unavailable: usize,
+    pub loa_rows_upserted: usize,
+}
+
+pub fn persist_siconfi_loa_rows_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    items: &[SiconfiLoaRow],
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let upsert_loa_sql = "INSERT INTO budget_execution_loa (
+            territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+            loa_function_code, authorized_cents, committed_cents, liquidated_cents,
+            paid_cents, source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                   'Tesouro Nacional — SICONFI (DCA-Anexo I-E Oficial)', ?10, ?11)
+         ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
+            authority_unit_id = EXCLUDED.authority_unit_id,
+            loa_function_code = EXCLUDED.loa_function_code,
+            authorized_cents = EXCLUDED.authorized_cents,
+            committed_cents = EXCLUDED.committed_cents,
+            liquidated_cents = EXCLUDED.liquidated_cents,
+            paid_cents = EXCLUDED.paid_cents,
+            updated_at = EXCLUDED.updated_at";
+    let mut cnt = 0_usize;
+    for l in items {
+        let auth_id = find_managing_authority_for_domain_db(tx, mun_tid, l.policy_domain_code);
+        tx.execute(
+            upsert_loa_sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from(auth_id),
+                SqlParam::from(l.policy_domain_code),
+                SqlParam::Int(l.fiscal_year),
+                SqlParam::from(l.loa_function_code),
+                SqlParam::Int(l.authorized_cents),
+                SqlParam::Int(l.committed_cents),
+                SqlParam::Int(l.liquidated_cents),
+                SqlParam::Int(l.paid_cents),
+                SqlParam::from(source_url),
+                SqlParam::from(now),
+            ],
+        )?;
+        cnt += 1;
+    }
+    Ok(cnt)
+}
+
+/// Sincroniza em lote a execução orçamentária LOA (`DCA-Anexo I-E` 2024/2023/2022) para os
+/// municípios ativos (ou filtrados por `uf_filter`/`limit`).
+pub async fn sync_siconfi_batch_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+) -> StoreResult<SiconfiBatchReport> {
+    db.init_schema()?;
+    let uf_parent = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("br-{}", u.to_lowercase()));
+    let targets: Vec<(String, String)> = if let Some(ref pid) = uf_parent {
+        db.query_rows(
+            "SELECT DISTINCT m.id, m.ibge_code
+             FROM authority_territories at
+             JOIN territories m ON m.id = at.territory_id
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+               AND m.parent_id = ?1
+             ORDER BY m.id ASC",
+            &[SqlParam::from(pid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT DISTINCT m.id, m.ibge_code
+             FROM authority_territories at
+             JOIN territories m ON m.id = at.territory_id
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+             ORDER BY m.id ASC",
+            &[],
+        )?
+    }
+    .into_iter()
+    .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+    .collect::<StoreResult<Vec<_>>>()?;
+
+    let selected: Vec<(String, String)> = match limit {
+        Some(n) if n > 0 => targets.into_iter().take(n).collect(),
+        _ => targets,
+    };
+
+    let mut report = SiconfiBatchReport {
+        municipalities_checked: selected.len(),
+        municipalities_ingested: 0,
+        municipalities_inapplicable: 0,
+        municipalities_omission_verified: 0,
+        municipalities_unavailable: 0,
+        loa_rows_upserted: 0,
+    };
+    if selected.is_empty() {
+        return Ok(report);
+    }
+
+    for chunk in selected.chunks(4) {
+        let mut futs = Vec::with_capacity(chunk.len());
+        for (tid, ibge) in chunk {
+            let tid_c = tid.clone();
+            let ibge_c = ibge.clone();
+            futs.push(async move {
+                let out = fetch_siconfi_loa(&ibge_c, online).await;
+                (tid_c, out)
+            });
+        }
+        let outcomes = match futs.len() {
+            1 => vec![futs.pop().unwrap().await],
+            2 => {
+                let f1 = futs.pop().unwrap();
+                let f0 = futs.pop().unwrap();
+                let (r0, r1) = tokio::join!(f0, f1);
+                vec![r0, r1]
+            }
+            3 => {
+                let f2 = futs.pop().unwrap();
+                let f1 = futs.pop().unwrap();
+                let f0 = futs.pop().unwrap();
+                let (r0, r1, r2) = tokio::join!(f0, f1, f2);
+                vec![r0, r1, r2]
+            }
+            _ => {
+                let f3 = futs.pop().unwrap();
+                let f2 = futs.pop().unwrap();
+                let f1 = futs.pop().unwrap();
+                let f0 = futs.pop().unwrap();
+                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+                vec![r0, r1, r2, r3]
+            }
+        };
+
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            for (tid, outcome) in &outcomes {
+                match outcome {
+                    OfficialFetchOutcome::Ingested {
+                        items, source_url, ..
+                    } => {
+                        report.loa_rows_upserted +=
+                            persist_siconfi_loa_rows_db(tx, tid, items, source_url, &now)?;
+                        report.municipalities_ingested += 1;
+                    }
+                    OfficialFetchOutcome::Inapplicable { .. } => {
+                        report.municipalities_inapplicable += 1;
+                    }
+                    OfficialFetchOutcome::EntityOmissionVerified { .. } => {
+                        report.municipalities_omission_verified += 1;
+                    }
+                    OfficialFetchOutcome::MeasuredZero { .. } => {}
+                    OfficialFetchOutcome::SourceUnavailable { .. } => {
+                        report.municipalities_unavailable += 1;
+                    }
+                }
+                record_outcome_provenance_db(
+                    tx,
+                    tid,
+                    "A",
+                    "siconfi_loa",
+                    "Tesouro Nacional — SICONFI (LOA DCA-Anexo I-E)",
+                    outcome,
+                    |v| v.len() as i64,
+                    &now,
+                )?;
+            }
+            Ok(())
+        })?;
+        if online {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+    }
+
+    Ok(report)
+}
+
 
 /// Carrega (com cache em memória por processo) o mapa oficial `codigo_ibge_7 -> cnpj_14` de todos os
 /// 5.570 municípios brasileiros publicado pelo Tesouro Nacional (`SICONFI /tt/entes`).
-pub async fn get_siconfi_municipal_cnpj(ibge_code: &str) -> Option<String> {
+pub async fn get_siconfi_municipal_cnpj_map() -> Option<HashMap<String, String>> {
     let lock = SICONFI_MUNICIPAL_CNPJS.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
         && let Some(ref map) = *guard
     {
-        return map.get(ibge_code).cloned();
+        return Some(map.clone());
     }
 
     let client = build_http_client(25).ok()?;
-    let resp = client.get(SICONFI_ENTES_URL).send().await.ok()?;
-    if !resp.status().is_success() {
+    let (status, bytes) = get_bytes_with_retry(&client, SICONFI_ENTES_URL, &[], 2)
+        .await
+        .ok()?;
+    if !(200..300).contains(&status) {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
     let items = val.get("items").and_then(Value::as_array)?;
 
     let mut map = HashMap::with_capacity(items.len());
@@ -221,13 +412,19 @@ pub async fn get_siconfi_municipal_cnpj(ibge_code: &str) -> Option<String> {
         }
     }
 
-    let found = map.get(ibge_code).cloned();
     if !map.is_empty()
         && let Ok(mut guard) = lock.lock()
     {
-        *guard = Some(map);
+        *guard = Some(map.clone());
     }
-    found
+    (!map.is_empty()).then_some(map)
+}
+
+/// Carrega (com cache em memória por processo) o CNPJ oficial de 14 dígitos de um município
+/// (`SICONFI /tt/entes`).
+pub async fn get_siconfi_municipal_cnpj(ibge_code: &str) -> Option<String> {
+    let map = get_siconfi_municipal_cnpj_map().await?;
+    map.get(ibge_code).cloned()
 }
 
 #[cfg(test)]

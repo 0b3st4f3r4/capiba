@@ -22,7 +22,9 @@ use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::CivicGraphPort;
 use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
-    ParquetVectorStore, write_gold_snapshots_parquet, write_silver_indicators_parquet,
+    ParquetVectorStore, SilverAmendmentRow, SilverTerritoryMetricRow,
+    write_gold_snapshots_parquet, write_silver_amendments_parquet,
+    write_silver_indicators_parquet, write_silver_territory_metrics_parquet,
 };
 use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, EvidenceProvenanceClass, HttpEmbeddingAdapter,
@@ -783,7 +785,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze LOA: {e}")))?;
         let _ = lakehouse
             .bronze
-            .put_immutable_sync("B", "budget_execution_loa", &loa_payload)
+            .put_immutable_sync("A", "budget_execution_loa", &loa_payload)
             .map_err(map_lk_err)?;
         bronze_written += 1;
         silver_rows_written += append_partitioned_silver(
@@ -852,7 +854,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze contratos: {e}")))?;
         let _ = lakehouse
             .bronze
-            .put_immutable_sync("C", "public_contracts", &ctr_payload)
+            .put_immutable_sync("A", "public_contracts", &ctr_payload)
             .map_err(map_lk_err)?;
         bronze_written += 1;
         silver_rows_written += append_partitioned_silver(
@@ -1003,7 +1005,187 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         )?;
     }
 
-    // 2f. Gold Pure-TCB + Apache Parquet colunar zero-float
+    // 2f. Silver extra zero-float (Indicadores Territoriais + Emendas Parlamentares) + Bronze CAS por eixo
+    let silver_metric_rows: Vec<SilverTerritoryMetricRow> = {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT ti.territory_id, t.parent_id, t.metadata_json, ti.reference_year,
+                        ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name
+                 FROM territory_indicators ti
+                 JOIN territories t ON t.id = ti.territory_id
+                 ORDER BY ti.territory_id ASC, ti.reference_year ASC, ti.metric_key ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let pid = r.get_opt_string(1)?;
+            let meta = r.get_opt_string(2)?;
+            let yr = r.get_i32(3)?;
+            let key = r.get_string(4)?;
+            let val_x10000 = r.get_i64(5)?;
+            let unit = r.get_string(6)?;
+            let src = r.get_string(7)?;
+            out.push(SilverTerritoryMetricRow {
+                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
+                territory_id: tid,
+                valid_year: yr,
+                metric_key: key,
+                metric_value_x10000: val_x10000,
+                unit,
+                source_name: src,
+            });
+        }
+        out
+    };
+    if !silver_metric_rows.is_empty() {
+        let ind_payload = serde_json::to_vec(&silver_metric_rows)
+            .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze indicadores: {e}")))?;
+        let _ = lakehouse
+            .bronze
+            .put_immutable_sync("C", "territory_indicators_summary", &ind_payload)
+            .map_err(map_lk_err)?;
+        bronze_written += 1;
+    }
+
+    let silver_amendment_rows: Vec<SilverAmendmentRow> = {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT pa.id, pa.mandate_id, pa.territory_id, t.parent_id, t.metadata_json,
+                        pa.policy_domain_code, pa.fiscal_year, pa.allocated_cents, pa.paid_cents,
+                        pa.source_name
+                 FROM parliamentary_amendments pa
+                 JOIN territories t ON t.id = pa.territory_id
+                 ORDER BY pa.id ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            let aid = r.get_string(0)?;
+            let mid = r.get_string(1)?;
+            let tid = r.get_string(2)?;
+            let pid = r.get_opt_string(3)?;
+            let meta = r.get_opt_string(4)?;
+            let dom = r.get_string(5)?;
+            let yr = r.get_i32(6)?;
+            let alloc = r.get_i64(7)?;
+            let paid = r.get_i64(8)?;
+            let src = r.get_string(9)?;
+            out.push(SilverAmendmentRow {
+                amendment_id: aid,
+                mandate_id: mid,
+                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
+                territory_id: tid,
+                policy_domain_code: dom,
+                fiscal_year: yr,
+                allocated_cents: alloc,
+                paid_cents: paid,
+                source_name: src,
+            });
+        }
+        out
+    };
+    if !silver_amendment_rows.is_empty() {
+        let am_payload = serde_json::to_vec(&silver_amendment_rows)
+            .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze emendas: {e}")))?;
+        let _ = lakehouse
+            .bronze
+            .put_immutable_sync("A", "parliamentary_amendments", &am_payload)
+            .map_err(map_lk_err)?;
+        bronze_written += 1;
+    }
+
+    // Bronze CAS: Sanções CGU cruzadas (Zero-PII PJ), Rede Física agregada e Mandatos
+    {
+        let sanc_rows = db
+            .query_rows_async(
+                "SELECT id, cnpj, legal_name, COALESCE(metadata_json, '{}')
+                 FROM contractors
+                 WHERE COALESCE(metadata_json, '{}') LIKE '%cgu_sanctioned%'
+                 ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        if !sanc_rows.is_empty() {
+            let mut items = Vec::with_capacity(sanc_rows.len());
+            for r in &sanc_rows {
+                items.push(json!({
+                    "contractor_id": r.get_string(0)?,
+                    "cnpj": r.get_string(1)?,
+                    "legal_name": r.get_string(2)?,
+                    "metadata_json": r.get_string(3)?,
+                }));
+            }
+            let payload = serde_json::to_vec(&items)
+                .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze CGU Sanções: {e}")))?;
+            let _ = lakehouse
+                .bronze
+                .put_immutable_sync("A", "cgu_sanctions_matches", &payload)
+                .map_err(map_lk_err)?;
+            bronze_written += 1;
+        }
+
+        let fac_rows = db
+            .query_rows_async(
+                "SELECT pf.territory_id, pf.facility_type, pf.managing_sphere, COUNT(*)
+                 FROM public_facilities pf
+                 GROUP BY pf.territory_id, pf.facility_type, pf.managing_sphere
+                 ORDER BY pf.territory_id ASC, pf.facility_type ASC",
+                &[],
+            )
+            .await?;
+        if !fac_rows.is_empty() {
+            let mut items = Vec::with_capacity(fac_rows.len());
+            for r in &fac_rows {
+                items.push(json!({
+                    "territory_id": r.get_string(0)?,
+                    "facility_type": r.get_string(1)?,
+                    "managing_sphere": r.get_string(2)?,
+                    "count": r.get_i64(3)?,
+                }));
+            }
+            let payload = serde_json::to_vec(&items)
+                .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze equipamentos: {e}")))?;
+            let _ = lakehouse
+                .bronze
+                .put_immutable_sync("B", "public_facilities_summary", &payload)
+                .map_err(map_lk_err)?;
+            bronze_written += 1;
+        }
+
+        let mand_rows = db
+            .query_rows_async(
+                "SELECT id, holder_name, role_title, party_acronym, election_year, term_status, status
+                 FROM mandates ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        if !mand_rows.is_empty() {
+            let mut items = Vec::with_capacity(mand_rows.len());
+            for r in &mand_rows {
+                items.push(json!({
+                    "id": r.get_string(0)?,
+                    "holder_name": r.get_string(1)?,
+                    "role_title": r.get_string(2)?,
+                    "party_acronym": r.get_opt_string(3)?,
+                    "election_year": r.get_opt_i32(4)?,
+                    "term_status": r.get_string(5)?,
+                    "status": r.get_string(6)?,
+                }));
+            }
+            let payload = serde_json::to_vec(&items)
+                .map_err(|e| StoreError::BadRequest(format!("Erro JSON Bronze mandatos: {e}")))?;
+            let _ = lakehouse
+                .bronze
+                .put_immutable_sync("D", "mandates", &payload)
+                .map_err(map_lk_err)?;
+            bronze_written += 1;
+        }
+    }
+
+    // 2g. Gold Pure-TCB + Apache Parquet colunar zero-float
     let gold_snapshots = lakehouse
         .iceberg
         .compute_gold_snapshots_sync(None, None)
@@ -1017,6 +1199,26 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .join("silver_official_indicators")
                 .join("latest.parquet");
             let _ = write_silver_indicators_parquet(&official_rows, &p).map_err(map_lk_err)?;
+            parquet_files_written += 1;
+        }
+        if !silver_metric_rows.is_empty() {
+            let p = lakehouse_dir
+                .join("warehouse")
+                .join("capiba")
+                .join("silver_territory_indicators")
+                .join("latest.parquet");
+            let _ = write_silver_territory_metrics_parquet(&silver_metric_rows, &p)
+                .map_err(map_lk_err)?;
+            parquet_files_written += 1;
+        }
+        if !silver_amendment_rows.is_empty() {
+            let p = lakehouse_dir
+                .join("warehouse")
+                .join("capiba")
+                .join("silver_parliamentary_amendments")
+                .join("latest.parquet");
+            let _ = write_silver_amendments_parquet(&silver_amendment_rows, &p)
+                .map_err(map_lk_err)?;
             parquet_files_written += 1;
         }
         if !gold_snapshots.is_empty() {
@@ -1455,6 +1657,284 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
     }
 
+    // 4f. Enriquecimento Vetorial: Emendas Parlamentares -> LegalLoaCorpus
+    {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT pa.id, pa.territory_id, t.name, t.parent_id, t.metadata_json,
+                        pa.policy_domain_code, pa.fiscal_year, pa.allocated_cents, pa.paid_cents,
+                        pa.purpose, m.holder_name, m.role_title
+                 FROM parliamentary_amendments pa
+                 JOIN territories t ON t.id = pa.territory_id
+                 JOIN mandates m ON m.id = pa.mandate_id
+                 ORDER BY pa.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let amid = r.get_string(0)?;
+            let tid = r.get_string(1)?;
+            let tname = r.get_string(2)?;
+            let pid = r.get_opt_string(3)?;
+            let meta = r.get_opt_string(4)?;
+            let dom = r.get_string(5)?;
+            let yr = r.get_i32(6)?;
+            let alloc_c = r.get_i64(7)?;
+            let paid_c = r.get_i64(8)?;
+            let purpose = r.get_string(9)?;
+            let holder = r.get_string(10)?;
+            let role = r.get_string(11)?;
+            let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
+            let clean_purpose: String = purpose
+                .chars()
+                .map(|c| if c.is_ascii_digit() { ' ' } else { c })
+                .collect();
+            let raw = format!(
+                "Emenda parlamentar em {tname} ({uf}, dominio {dom}, exercicio {yr}) de {holder} ({role}): alocado {}, pago {}. Objeto: {}",
+                format_brl_human(alloc_c),
+                format_brl_human(paid_c),
+                clean_purpose.split_whitespace().collect::<Vec<_>>().join(" "),
+            );
+            let sha = sha256_hex(format!("{amid}|{raw}").as_bytes());
+            if let Some(chunk) = sanitize_to_chunk(ChunkInput {
+                chunk_id: format!("amend:{amid}"),
+                source_ref_id: format!("AMEND:{amid}"),
+                source_sha256_hex: sha,
+                territory_id: Some(tid),
+                uf: Some(uf),
+                policy_domain_code: Some(dom),
+                valid_year: Some(yr),
+                raw_text: &raw,
+                provenance: EvidenceProvenanceClass::OfficialPrimary,
+            }) {
+                chunks_by_col
+                    .entry(VectorCollection::LegalLoaCorpus)
+                    .or_default()
+                    .push(chunk);
+            }
+        }
+    }
+
+    // 4g. Enriquecimento Vetorial: Alertas CGU Sanções (CEIS/CNEP/CEPIM PJ) -> PncpContracts
+    {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT DISTINCT c.id, c.legal_name, c.metadata_json, pc.territory_id,
+                        t.name, t.parent_id, t.metadata_json
+                 FROM contractors c
+                 JOIN public_contracts pc ON pc.contractor_id = c.id
+                 JOIN territories t ON t.id = pc.territory_id
+                 WHERE COALESCE(c.metadata_json, '{}') LIKE '%cgu_sanctioned%'
+                 ORDER BY c.id ASC, pc.territory_id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let cid = r.get_string(0)?;
+            let legal = r.get_string(1)?;
+            let cmeta = r.get_string(2)?;
+            let tid = r.get_string(3)?;
+            let tname = r.get_string(4)?;
+            let pid = r.get_opt_string(5)?;
+            let tmeta = r.get_opt_string(6)?;
+            let uf = extract_uf(&tid, pid.as_deref(), None, tmeta.as_deref());
+            let regs: Vec<String> = serde_json::from_str::<Value>(&cmeta)
+                .ok()
+                .and_then(|v| v.get("cgu_sanctions").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| s.get("registry").and_then(Value::as_str).map(str::to_owned))
+                .collect::<std::collections::BTreeSet<String>>()
+                .into_iter()
+                .collect();
+            let reg_txt = if regs.is_empty() {
+                String::from("CEIS/CNEP/CEPIM")
+            } else {
+                regs.join("/")
+            };
+            let raw = format!(
+                "Alerta antifraude CGU ({reg_txt}) para contratada {legal} com contrato em {tname} ({uf})."
+            );
+            let sha = sha256_hex(format!("{cid}|{tid}|{raw}").as_bytes());
+            if let Some(chunk) = sanitize_to_chunk(ChunkInput {
+                chunk_id: format!("sanc:{cid}:{tid}"),
+                source_ref_id: format!("CGU-SANC:{cid}"),
+                source_sha256_hex: sha,
+                territory_id: Some(tid),
+                uf: Some(uf),
+                policy_domain_code: Some(String::from("orcamento_integridade_administracao")),
+                valid_year: Some(2026),
+                raw_text: &raw,
+                provenance: EvidenceProvenanceClass::OfficialPrimary,
+            }) {
+                chunks_by_col
+                    .entry(VectorCollection::PncpContracts)
+                    .or_default()
+                    .push(chunk);
+            }
+        }
+    }
+
+    // 4h. Enriquecimento Vetorial: Rede Física Agregada, Mandatos e Indicadores Nacionais -> PublicDocuments
+    {
+        let fac_rows = db
+            .query_rows_async(
+                "SELECT CASE WHEN t.level = 'neighborhood' AND t.parent_id IS NOT NULL THEN t.parent_id ELSE t.id END AS mun_id,
+                        pf.facility_type, COUNT(*)
+                 FROM public_facilities pf
+                 JOIN territories t ON t.id = pf.territory_id
+                 GROUP BY mun_id, pf.facility_type
+                 ORDER BY mun_id ASC, pf.facility_type ASC",
+                &[],
+            )
+            .await?;
+        let mut fac_by_mun: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+        for r in &fac_rows {
+            fac_by_mun
+                .entry(r.get_string(0)?)
+                .or_default()
+                .push((r.get_string(1)?, r.get_i64(2)?));
+        }
+
+        let terr_info_rows = db
+            .query_rows_async(
+                "SELECT id, name, parent_id, metadata_json FROM territories
+                 WHERE level IN ('country', 'state', 'municipality')",
+                &[],
+            )
+            .await?;
+        let mut terr_info: HashMap<String, (String, String)> = HashMap::with_capacity(terr_info_rows.len());
+        for r in &terr_info_rows {
+            let tid = r.get_string(0)?;
+            let name = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
+            terr_info.insert(tid, (name, uf));
+        }
+
+        for (tid, pairs) in fac_by_mun {
+            let Some((tname, uf)) = terr_info.get(&tid) else {
+                continue;
+            };
+            let total: i64 = pairs.iter().map(|(_, c)| *c).sum();
+            let breakdown: String = pairs
+                .iter()
+                .map(|(ft, c)| format!("{ft}: {c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let raw = format!(
+                "Rede fisica publica cadastrada em {tname} ({uf}): {total} equipamentos ({breakdown})."
+            );
+            let sha = sha256_hex(raw.as_bytes());
+            if let Some(chunk) = sanitize_to_chunk(ChunkInput {
+                chunk_id: format!("facsum:{tid}"),
+                source_ref_id: format!("FACSUM:{tid}"),
+                source_sha256_hex: sha,
+                territory_id: Some(tid),
+                uf: Some(uf.clone()),
+                policy_domain_code: None,
+                valid_year: Some(2025),
+                raw_text: &raw,
+                provenance: EvidenceProvenanceClass::OfficialPrimary,
+            }) {
+                chunks_by_col
+                    .entry(VectorCollection::PublicDocuments)
+                    .or_default()
+                    .push(chunk);
+            }
+        }
+
+        let mand_rows = db
+            .query_rows_async(
+                "SELECT at.territory_id, m.holder_name, m.role_title, COALESCE(m.party_acronym, 'S/P')
+                 FROM mandates m
+                 JOIN authority_territories at ON at.authority_unit_id = m.authority_unit_id
+                 WHERE m.status = 'active'
+                 ORDER BY at.territory_id ASC, m.holder_name ASC",
+                &[],
+            )
+            .await?;
+        let mut mand_by_tid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for r in &mand_rows {
+            let tid = r.get_string(0)?;
+            let list = mand_by_tid.entry(tid).or_default();
+            if list.len() < 12 {
+                list.push(format!(
+                    "{} ({}, {})",
+                    r.get_string(1)?,
+                    r.get_string(2)?,
+                    r.get_string(3)?
+                ));
+            }
+        }
+        for (tid, holders) in mand_by_tid {
+            let Some((tname, uf)) = terr_info.get(&tid) else {
+                continue;
+            };
+            let raw = format!(
+                "Mandatos eletivos ativos vinculados a {tname} ({uf}): {}.",
+                holders.join("; ")
+            );
+            let sha = sha256_hex(raw.as_bytes());
+            if let Some(chunk) = sanitize_to_chunk(ChunkInput {
+                chunk_id: format!("mand:{tid}"),
+                source_ref_id: format!("MAND:{tid}"),
+                source_sha256_hex: sha,
+                territory_id: Some(tid),
+                uf: Some(uf.clone()),
+                policy_domain_code: None,
+                valid_year: Some(2026),
+                raw_text: &raw,
+                provenance: EvidenceProvenanceClass::OfficialPrimary,
+            }) {
+                chunks_by_col
+                    .entry(VectorCollection::PublicDocuments)
+                    .or_default()
+                    .push(chunk);
+            }
+        }
+
+        let mut ind_by_tid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in &silver_metric_rows {
+            if !terr_info.contains_key(&row.territory_id) {
+                continue;
+            }
+            let list = ind_by_tid.entry(row.territory_id.clone()).or_default();
+            if list.len() < 14 {
+                let int_part = row.metric_value_x10000 / 10_000;
+                let frac_part = (row.metric_value_x10000.abs() % 10_000) / 100;
+                list.push(format!("{}={}.{:02} {}", row.metric_key, int_part, frac_part, row.unit));
+            }
+        }
+        for (tid, metrics) in ind_by_tid {
+            let Some((tname, uf)) = terr_info.get(&tid) else {
+                continue;
+            };
+            let raw = format!(
+                "Indicadores oficiais de {tname} ({uf}): {}.",
+                metrics.join("; ")
+            );
+            let sha = sha256_hex(raw.as_bytes());
+            if let Some(chunk) = sanitize_to_chunk(ChunkInput {
+                chunk_id: format!("inds:{tid}"),
+                source_ref_id: format!("INDS:{tid}"),
+                source_sha256_hex: sha,
+                territory_id: Some(tid),
+                uf: Some(uf.clone()),
+                policy_domain_code: None,
+                valid_year: Some(2026),
+                raw_text: &raw,
+                provenance: EvidenceProvenanceClass::OfficialPrimary,
+            }) {
+                chunks_by_col
+                    .entry(VectorCollection::PublicDocuments)
+                    .or_default()
+                    .push(chunk);
+            }
+        }
+    }
+
     let mut vector_chunks_upserted = 0usize;
     let mut vector_collections_updated = Vec::new();
     let parquet_vec = ParquetVectorStore::new(lakehouse_dir.to_path_buf());
@@ -1563,6 +2043,66 @@ mod tests {
         assert!(PathBuf::from(&rep.pmtiles_tiles_alias_path).exists());
         assert!(rep.vector_chunks_upserted > 0);
         assert_eq!(rep.manifest_sha256_hex.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_lakehouse_enriches_amendments_facilities_mandates_sanctions_and_indicators() {
+        let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_enrich_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db_path = tmp.join("capiba.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat).expect("offline fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "UPDATE contractors SET metadata_json = ?1
+                 WHERE id = (SELECT id FROM contractors LIMIT 1)",
+                &[capiba_store::sql_db::SqlParam::from(
+                    r#"{"cgu_sanctioned":true,"cgu_sanctions_count":1,"cgu_sanctions":[{"registry":"CEIS","code":"1002","category":"Impedimento","fine_cents":50000}]}"#,
+                )],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'capag_nota_score', 30000, 'nota_1_4', 2026, 'CAPAG', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO parliamentary_amendments (id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at)
+                 VALUES ('am-lk-test-1', (SELECT id FROM mandates LIMIT 1), 'br-pe-recife', 'educacao', 2025, 25000000, 10000000, 'Equipamentos escolares Recife', 'TransfereGov', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("enrich fixture");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync_lakehouse");
+        assert!(rep.parquet_files_written >= 4);
+        assert!(PathBuf::from(&rep.lakehouse_dir)
+            .join("warehouse/capiba/silver_territory_indicators/latest.parquet")
+            .exists());
+        assert!(PathBuf::from(&rep.lakehouse_dir)
+            .join("warehouse/capiba/silver_parliamentary_amendments/latest.parquet")
+            .exists());
+        assert!(rep.bronze_objects_total >= 5);
+
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let stats = lk.graph.rebuild_from_sql(&db).expect("rebuild csr");
+        assert!(stats.node_count > 0);
+        let risk = lk
+            .graph
+            .analyze_entity_neighborhood(
+                capiba_lakehouse::graph::GraphEntityKind::Territory,
+                "br-pe-recife",
+                4,
+            )
+            .expect("risk report");
+        assert!(!risk.sanctioned_entities.is_empty());
+        assert!(!risk.amendment_to_contractor_chains.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

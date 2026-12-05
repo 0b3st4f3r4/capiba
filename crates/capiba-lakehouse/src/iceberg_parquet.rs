@@ -317,6 +317,132 @@ pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<Silver
     Ok(out)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilverTerritoryMetricRow {
+    pub territory_id: String,
+    pub uf: String,
+    pub valid_year: i32,
+    pub metric_key: String,
+    pub metric_value_x10000: i64,
+    pub unit: String,
+    pub source_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilverAmendmentRow {
+    pub amendment_id: String,
+    pub mandate_id: String,
+    pub territory_id: String,
+    pub uf: String,
+    pub policy_domain_code: String,
+    pub fiscal_year: i32,
+    pub allocated_cents: i64,
+    pub paid_cents: i64,
+    pub source_name: String,
+}
+
+/// Escreve todos os indicadores territoriais (`territory_indicators`) em Parquet 100% inteiro (`metric_value_x10000`).
+pub fn write_silver_territory_metrics_parquet(
+    rows: &[SilverTerritoryMetricRow],
+    path: &Path,
+) -> LakehouseResult<u64> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("territory_id", DataType::Utf8, false),
+        Field::new("uf", DataType::Utf8, false),
+        Field::new("valid_year", DataType::Int32, false),
+        Field::new("metric_key", DataType::Utf8, false),
+        Field::new("metric_value_x10000", DataType::Int64, false),
+        Field::new("unit", DataType::Utf8, false),
+        Field::new("source_name", DataType::Utf8, false),
+    ]));
+    verify_zero_float_schema(&schema)?;
+
+    let mut territory_id = StringBuilder::new();
+    let mut uf = StringBuilder::new();
+    let mut valid_year = Int32Builder::new();
+    let mut metric_key = StringBuilder::new();
+    let mut metric_value = Int64Builder::new();
+    let mut unit = StringBuilder::new();
+    let mut source_name = StringBuilder::new();
+
+    for r in rows {
+        territory_id.append_value(&r.territory_id);
+        uf.append_value(&r.uf);
+        valid_year.append_value(r.valid_year);
+        metric_key.append_value(&r.metric_key);
+        metric_value.append_value(r.metric_value_x10000);
+        unit.append_value(&r.unit);
+        source_name.append_value(&r.source_name);
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(territory_id.finish()),
+        Arc::new(uf.finish()),
+        Arc::new(valid_year.finish()),
+        Arc::new(metric_key.finish()),
+        Arc::new(metric_value.finish()),
+        Arc::new(unit.finish()),
+        Arc::new(source_name.finish()),
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_metrics_batch", e))?;
+    write_batch_parquet(&batch, path)
+}
+
+/// Escreve emendas parlamentares (`parliamentary_amendments`) em Parquet 100% inteiro (centavos).
+pub fn write_silver_amendments_parquet(
+    rows: &[SilverAmendmentRow],
+    path: &Path,
+) -> LakehouseResult<u64> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("amendment_id", DataType::Utf8, false),
+        Field::new("mandate_id", DataType::Utf8, false),
+        Field::new("territory_id", DataType::Utf8, false),
+        Field::new("uf", DataType::Utf8, false),
+        Field::new("policy_domain_code", DataType::Utf8, false),
+        Field::new("fiscal_year", DataType::Int32, false),
+        Field::new("allocated_cents", DataType::Int64, false),
+        Field::new("paid_cents", DataType::Int64, false),
+        Field::new("source_name", DataType::Utf8, false),
+    ]));
+    verify_zero_float_schema(&schema)?;
+
+    let mut amendment_id = StringBuilder::new();
+    let mut mandate_id = StringBuilder::new();
+    let mut territory_id = StringBuilder::new();
+    let mut uf = StringBuilder::new();
+    let mut policy_domain_code = StringBuilder::new();
+    let mut fiscal_year = Int32Builder::new();
+    let mut allocated_cents = Int64Builder::new();
+    let mut paid_cents = Int64Builder::new();
+    let mut source_name = StringBuilder::new();
+
+    for r in rows {
+        amendment_id.append_value(&r.amendment_id);
+        mandate_id.append_value(&r.mandate_id);
+        territory_id.append_value(&r.territory_id);
+        uf.append_value(&r.uf);
+        policy_domain_code.append_value(&r.policy_domain_code);
+        fiscal_year.append_value(r.fiscal_year);
+        allocated_cents.append_value(r.allocated_cents);
+        paid_cents.append_value(r.paid_cents);
+        source_name.append_value(&r.source_name);
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(amendment_id.finish()),
+        Arc::new(mandate_id.finish()),
+        Arc::new(territory_id.finish()),
+        Arc::new(uf.finish()),
+        Arc::new(policy_domain_code.finish()),
+        Arc::new(fiscal_year.finish()),
+        Arc::new(allocated_cents.finish()),
+        Arc::new(paid_cents.finish()),
+        Arc::new(source_name.finish()),
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_amendments_batch", e))?;
+    write_batch_parquet(&batch, path)
+}
+
 /// Escreve snapshots Ouro (`GoldTerritorySnapshot`) em Parquet 100% inteiro/booleano/texto.
 pub fn write_gold_snapshots_parquet(
     rows: &[GoldTerritorySnapshot],

@@ -647,6 +647,17 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_mandates_cycle ON mandates(election_year, term_status)",
         [],
     )?;
+
+    let mut ctr_stmt = conn.prepare("PRAGMA table_info(contractors)")?;
+    let ctr_cols: Vec<String> = ctr_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !ctr_cols.iter().any(|c| c == "metadata_json") {
+        conn.execute(
+            "ALTER TABLE contractors ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )?;
+    }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
             ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);

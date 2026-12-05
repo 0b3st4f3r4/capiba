@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::hash::sha256_hex;
-use crate::common::http::build_http_client;
+use crate::common::http::{build_http_client, get_bytes_with_retry};
 use crate::common::provenance::OfficialFetchOutcome;
 
 
@@ -97,7 +97,7 @@ pub async fn fetch_city_outcomes(
             detail: String::from("Modo offline ou código IBGE inválido."),
         };
     }
-    let Ok(client) = build_http_client(10) else {
+    let Ok(client) = build_http_client(15) else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: summary_url,
             detail: String::from("Falha ao inicializar cliente HTTP IBGE Pesquisas."),
@@ -111,11 +111,12 @@ pub async fn fetch_city_outcomes(
     let fetch = |u: String| {
         let c = client.clone();
         async move {
-            let r = c.get(&u).send().await.ok()?;
-            if !r.status().is_success() {
-                return None;
+            let (status, bytes) = get_bytes_with_retry(&c, &u, &[], 2).await.ok()?;
+            if (200..300).contains(&status) {
+                Some(bytes)
+            } else {
+                None
             }
-            r.bytes().await.ok()
         }
     };
 
@@ -353,7 +354,7 @@ pub async fn sync_outcomes_batch_db(
             .collect::<StoreResult<Vec<_>>>()?
     };
 
-    let Ok(client_v3) = build_http_client(20) else {
+    let Ok(client_v3) = build_http_client(45) else {
         return Ok(OutcomesBatchReport {
             municipalities_checked: 0,
             municipalities_with_outcomes: 0,
@@ -361,7 +362,7 @@ pub async fn sync_outcomes_batch_db(
             renda_inserted: 0,
         });
     };
-    let Ok(client_v1) = build_http_client(8) else {
+    let Ok(client_v1) = build_http_client(20) else {
         return Ok(OutcomesBatchReport {
             municipalities_checked: 0,
             municipalities_with_outcomes: 0,
@@ -377,20 +378,16 @@ pub async fn sync_outcomes_batch_db(
 
     let (renda_bytes_opt, pib_bytes_opt) = tokio::join!(
         async {
-            let r = client_v3.get(IBGE_RENDA_2022_ALL_URL).send().await.ok()?;
-            if r.status().is_success() {
-                r.bytes().await.ok()
-            } else {
-                None
-            }
+            let (status, bytes) = get_bytes_with_retry(&client_v3, IBGE_RENDA_2022_ALL_URL, &[], 2)
+                .await
+                .ok()?;
+            (200..300).contains(&status).then_some(bytes)
         },
         async {
-            let r = client_v3.get(IBGE_PIB_5938_ALL_URL).send().await.ok()?;
-            if r.status().is_success() {
-                r.bytes().await.ok()
-            } else {
-                None
-            }
+            let (status, bytes) = get_bytes_with_retry(&client_v3, IBGE_PIB_5938_ALL_URL, &[], 2)
+                .await
+                .ok()?;
+            (200..300).contains(&status).then_some(bytes)
         }
     );
 
@@ -542,11 +539,8 @@ pub async fn sync_outcomes_batch_db(
         let fetch = |u: String| {
             let c = client_v1.clone();
             async move {
-                let r = c.get(&u).send().await.ok()?;
-                if !r.status().is_success() {
-                    return None;
-                }
-                r.bytes().await.ok()
+                let (status, bytes) = get_bytes_with_retry(&c, &u, &[], 2).await.ok()?;
+                (200..300).contains(&status).then_some(bytes)
             }
         };
 
@@ -610,6 +604,21 @@ pub async fn sync_outcomes_batch_db(
                         Some(IBGE_IDEB_2023_BASE),
                         Some(&chunk_hash),
                         &format!("{n} indicadores reais de resultado ingeridos em lote oficial IBGE/INEP/SIM."),
+                        &now,
+                    )?;
+                } else {
+                    upsert_data_provenance_db(
+                        tx,
+                        tid,
+                        "C",
+                        "inep_ideb_snis_sim",
+                        "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
+                        "measured_zero",
+                        Some(2023),
+                        0,
+                        Some(IBGE_IDEB_2023_BASE),
+                        Some(&chunk_hash),
+                        "Consulta IBGE Pesquisas v1 (IDEB 2023/SIM 2022/PIB 2021) retornou HTTP 200 sem valores publicados (zero medido).",
                         &now,
                     )?;
                 }

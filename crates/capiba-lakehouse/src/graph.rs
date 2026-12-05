@@ -14,6 +14,7 @@ use capiba_core::sha256::sha256_hex;
 use capiba_store::sql_db::{CivicSqlDb, SqlRow};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{LakehouseError, LakehouseResult};
 
@@ -26,6 +27,7 @@ pub enum GraphEntityKind {
     Amendment,
     Mandate,
     Territory,
+    Sanction,
 }
 
 impl GraphEntityKind {
@@ -37,6 +39,7 @@ impl GraphEntityKind {
             "amendment" => Ok(Self::Amendment),
             "mandate" => Ok(Self::Mandate),
             "territory" => Ok(Self::Territory),
+            "sanction" => Ok(Self::Sanction),
             other => Err(LakehouseError::BadRequest(format!(
                 "Tipo de entidade de grafo inválido: '{other}'"
             ))),
@@ -52,6 +55,7 @@ pub enum GraphEdgeKind {
     FundedByAmendment,
     MandateInTerritory,
     NominalMatchHomonymyCheck,
+    SanctionedBy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -86,6 +90,8 @@ pub struct GraphRiskReport {
     pub shared_partner_rings: Vec<String>,
     pub amendment_to_contractor_chains: Vec<String>,
     pub nominal_mandate_matches: Vec<String>,
+    #[serde(default)]
+    pub sanctioned_entities: Vec<String>,
     pub homonymy_verification_required: bool,
     pub total_linked_cents: i64,
     pub graph_sha256_hex: String,
@@ -137,20 +143,46 @@ impl CsrCivicGraph {
         let mut nodes: Vec<GraphNode> = Vec::new();
         let mut edges: Vec<GraphEdgeInput> = Vec::new();
 
-        // 1. Contratadas
+        // 1. Contratadas + Sanções CGU (CEIS/CNEP/CEPIM via metadata_json)
         let c_rows = query(
-            "SELECT id, cnpj, legal_name, COALESCE(trade_name, legal_name) FROM contractors",
+            "SELECT id, cnpj, legal_name, COALESCE(trade_name, legal_name), COALESCE(metadata_json, '{}')
+             FROM contractors",
         )?;
         for r in &c_rows {
             let id = r.get_string(0)?;
             let cnpj = r.get_string(1)?;
             let _legal = r.get_string(2)?;
             let display = r.get_string(3)?;
+            let meta_raw = r.get_string(4)?;
             nodes.push(GraphNode {
                 kind: GraphEntityKind::Contractor,
-                id,
+                id: id.clone(),
                 label: format!("{display} ({cnpj})"),
             });
+            if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw)
+                && let Some(sanctions) = meta.get("cgu_sanctions").and_then(Value::as_array)
+            {
+                for s in sanctions {
+                    let reg = s.get("registry").and_then(Value::as_str).unwrap_or("CGU");
+                    let code = s.get("code").and_then(Value::as_str).unwrap_or("SANC");
+                    let cat = s.get("category").and_then(Value::as_str).unwrap_or("Sanção");
+                    let fine = s.get("fine_cents").and_then(Value::as_i64).unwrap_or(0).max(0);
+                    let sid = format!("cgu:{reg}:{code}:{cnpj}");
+                    nodes.push(GraphNode {
+                        kind: GraphEntityKind::Sanction,
+                        id: sid.clone(),
+                        label: format!("CGU {reg} {code} ({cat})"),
+                    });
+                    edges.push(GraphEdgeInput {
+                        from_kind: GraphEntityKind::Contractor,
+                        from_id: id.clone(),
+                        to_kind: GraphEntityKind::Sanction,
+                        to_id: sid,
+                        edge_kind: GraphEdgeKind::SanctionedBy,
+                        weight_cents: fine,
+                    });
+                }
+            }
         }
 
         // 2. Mandatos TSE (para verificação de homonímia + emendas)
@@ -427,6 +459,7 @@ impl CivicGraphPort for CsrCivicGraph {
         let mut partner_to_contractors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut amendment_chains: BTreeSet<String> = BTreeSet::new();
         let mut nominal_matches: BTreeSet<String> = BTreeSet::new();
+        let mut sanctioned_entities: BTreeSet<String> = BTreeSet::new();
         let mut seen_weighted_edges: BTreeSet<(u32, u32, GraphEdgeKind)> = BTreeSet::new();
         let mut total_linked_cents: i64 = 0;
         let mut visited_count = 0usize;
@@ -485,6 +518,14 @@ impl CivicGraphPort for CsrCivicGraph {
                 ) {
                     amendment_chains.insert(format!("{} -> {}", nu.label, nv.label));
                 }
+                if ek == GraphEdgeKind::SanctionedBy {
+                    let (ctr_lbl, sanc_lbl) = if nu.kind == GraphEntityKind::Contractor {
+                        (&nu.label, &nv.label)
+                    } else {
+                        (&nv.label, &nu.label)
+                    };
+                    sanctioned_entities.insert(format!("{ctr_lbl} => {sanc_lbl}"));
+                }
 
                 if dist[v as usize].is_none() {
                     dist[v as usize] = Some(d_u + 1);
@@ -511,6 +552,7 @@ impl CivicGraphPort for CsrCivicGraph {
             shared_partner_rings,
             amendment_to_contractor_chains: amendment_chains.into_iter().collect(),
             nominal_mandate_matches: nominal_matches.into_iter().collect(),
+            sanctioned_entities: sanctioned_entities.into_iter().collect(),
             homonymy_verification_required,
             total_linked_cents,
             graph_sha256_hex: g.graph_sha256_hex.clone(),
@@ -582,6 +624,65 @@ mod tests {
         assert_eq!(report.shared_partner_rings.len(), 1);
         assert!(report.homonymy_verification_required);
         assert_eq!(report.nominal_mandate_matches.len(), 1);
+    }
+
+    #[test]
+    fn csr_detects_cgu_sanction_chain_through_contract() {
+        let graph = CsrCivicGraph::new();
+        let nodes = vec![
+            GraphNode {
+                kind: GraphEntityKind::Territory,
+                id: String::from("br-pe-recife"),
+                label: String::from("Recife"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contract,
+                id: String::from("pc-1"),
+                label: String::from("CT-01"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("ctr-1"),
+                label: String::from("Empresa Sancionada"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Sanction,
+                id: String::from("cgu:CEIS:1002"),
+                label: String::from("CGU CEIS 1002 (IMPEDIMENTO)"),
+            },
+        ];
+        let edges = vec![
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contractor,
+                from_id: String::from("ctr-1"),
+                to_kind: GraphEntityKind::Contract,
+                to_id: String::from("pc-1"),
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: 500_000,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contract,
+                from_id: String::from("pc-1"),
+                to_kind: GraphEntityKind::Territory,
+                to_id: String::from("br-pe-recife"),
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: 500_000,
+            },
+            GraphEdgeInput {
+                from_kind: GraphEntityKind::Contractor,
+                from_id: String::from("ctr-1"),
+                to_kind: GraphEntityKind::Sanction,
+                to_id: String::from("cgu:CEIS:1002"),
+                edge_kind: GraphEdgeKind::SanctionedBy,
+                weight_cents: 100_000,
+            },
+        ];
+        graph.rebuild_from_edges(&nodes, &edges).unwrap();
+        let rep = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 3)
+            .unwrap();
+        assert_eq!(rep.sanctioned_entities.len(), 1);
+        assert!(rep.sanctioned_entities[0].contains("CGU CEIS 1002"));
     }
 
     #[cfg(feature = "postgres")]

@@ -564,6 +564,7 @@ CREATE TABLE IF NOT EXISTS contractors (
         )
     ),
     source_name TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 

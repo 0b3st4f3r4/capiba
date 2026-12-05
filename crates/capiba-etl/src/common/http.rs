@@ -48,6 +48,53 @@ pub async fn safe_get_json(client: &reqwest::Client, url: &str) -> Result<Value,
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
+/// Realiza `GET` com tentativas e backoff exponencial em respostas transientes
+/// (`429`, `502`, `503`, `504` ou erro/timeout de rede), retornando `(status, bytes)`.
+pub async fn get_bytes_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    max_retries: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut last_err = String::from("Falha HTTP desconhecida");
+    for attempt in 0..=max_retries {
+        let mut req = client.get(url);
+        for &(k, v) in extra_headers {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let retry_after_ms = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| s.saturating_mul(1000).min(15_000));
+                if matches!(status, 429 | 502 | 503 | 504) && attempt < max_retries {
+                    let backoff = retry_after_ms.unwrap_or_else(|| 400_u64.saturating_mul(1_u64 << attempt.min(5)));
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                    last_err = format!("HTTP {status} em {url}");
+                    continue;
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("Erro ao ler corpo HTTP de {url}: {e}"))?;
+                return Ok((status, bytes.to_vec()));
+            }
+            Err(e) => {
+                last_err = format!("Erro de rede/timeout em {url}: {e}");
+                if attempt < max_retries {
+                    let backoff = 400_u64.saturating_mul(1_u64 << attempt.min(5));
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub fn percent_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     for b in input.as_bytes() {

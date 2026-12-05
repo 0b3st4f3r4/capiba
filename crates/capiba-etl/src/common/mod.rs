@@ -7,6 +7,7 @@ pub mod csv;
 pub mod hash;
 pub mod http;
 pub mod provenance;
+pub mod xlsx;
 
 /// Converte métrica em ponto flutuante para inteiro escalado (`* 10_000`) conforme `territory_indicators.metric_value_x10000`.
 #[inline]

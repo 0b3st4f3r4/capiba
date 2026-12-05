@@ -4,21 +4,26 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::common::csv::{decode_latin1_or_utf8 as decode_latin1, parse_csv_line_semicolon};
 use crate::common::hash::sha256_hex;
-use crate::common::http::build_http_client;
+use crate::common::http::{build_http_client, get_bytes_with_retry};
 use crate::common::provenance::OfficialFetchOutcome;
 
 pub const IBGE_DIVISIONS_FILE: &str = "ibge_divisions.json";
+pub const IBGE_9514_ALL_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos/2022/variaveis/93?localidades=N6[all]&classificacao=2[6794]|287[93070,93084,93085,6572,6573,6574,6557,6558,6559,6560]|286[113635]";
 const IBGE_BAIRROS_ZIP_URL: &str = "https://ftp.ibge.gov.br/Censos/Censo_Demografico_2022/Agregados_por_Setores_Censitarios/Agregados_por_Bairro_csv/Agregados_por_bairros_basico_BR_20260520.zip";
+
+type Ibge9514BatchCache = Option<(HashMap<String, Censo2022Ages>, String)>;
+static IBGE_9514_ALL_CACHE: OnceLock<Mutex<Ibge9514BatchCache>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MunDivisions {
@@ -176,15 +181,108 @@ pub async fn load_or_fetch_city_divisions(
     div
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Censo2022Ages {
     pub pop_0_17: f64,
     pub pop_0_3: f64,
 }
 
+fn accumulate_9514_age_category(ages: &mut Censo2022Ages, cid: &str, val_num: f64) -> bool {
+    match cid {
+        "93070" | "93084" | "93085" | "6572" | "6573" | "6574" => {
+            ages.pop_0_17 += val_num;
+            true
+        }
+        "6557" | "6558" | "6559" | "6560" => {
+            ages.pop_0_3 += val_num;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn extract_9514_age_cat_id(r: &Value) -> Option<&str> {
+    let cls = r.get("classificacoes").and_then(Value::as_array)?;
+    cls.iter().find_map(|c| {
+        if c.get("id").and_then(Value::as_str) == Some("287") {
+            c.get("categoria")
+                .and_then(Value::as_object)
+                .and_then(|m| m.keys().next().map(String::as_str))
+        } else {
+            None
+        }
+    })
+}
+
+/// Faz o parsing do lote nacional `N6[all]` do IBGE 9514 para todos os 5.570 municípios em 1 única resposta.
+pub fn parse_ibge_censo2022_ages_batch_payload(
+    raw_bytes: &[u8],
+) -> Result<(HashMap<String, Censo2022Ages>, String), String> {
+    let hash = sha256_hex(raw_bytes);
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido na resposta em lote IBGE 9514: {e}"))?;
+    let Some(resultados) = val.pointer("/0/resultados").and_then(Value::as_array) else {
+        return Ok((HashMap::new(), hash));
+    };
+
+    let mut out: HashMap<String, Censo2022Ages> = HashMap::new();
+    for r in resultados {
+        let Some(cid) = extract_9514_age_cat_id(r) else {
+            continue;
+        };
+        let Some(series) = r.get("series").and_then(Value::as_array) else {
+            continue;
+        };
+        for s in series {
+            let Some(ibge7) = s.pointer("/localidade/id").and_then(Value::as_str) else {
+                continue;
+            };
+            if ibge7.len() != 7 {
+                continue;
+            }
+            let val_num = s
+                .pointer("/serie/2022")
+                .and_then(Value::as_str)
+                .and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if val_num > 0.0 {
+                let entry = out.entry(ibge7.to_owned()).or_default();
+                let _ = accumulate_9514_age_category(entry, cid, val_num);
+            }
+        }
+    }
+    Ok((out, hash))
+}
+
+async fn get_or_fetch_ibge_9514_all() -> Option<(HashMap<String, Censo2022Ages>, String)> {
+    let lock = IBGE_9514_ALL_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some(ref cached) = *guard
+    {
+        return Some(cached.clone());
+    }
+    let client = build_http_client(35).ok()?;
+    let (status, bytes) = get_bytes_with_retry(&client, IBGE_9514_ALL_URL, &[], 2)
+        .await
+        .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let parsed = parse_ibge_censo2022_ages_batch_payload(&bytes).ok()?;
+    if parsed.0.is_empty() {
+        return None;
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(parsed.clone());
+    }
+    Some(parsed)
+}
+
 /// Consulta faixas etárias reais do Censo 2022 (`agregados/9514`):
 /// - `populacao_0_17` = 0..4 (`93070`) + 5..9 (`93084`) + 10..14 (`93085`) + 15 (`6572`) + 16 (`6573`) + 17 (`6574`)
 /// - `populacao_0_3`  = <1 (`6557`) + 1 (`6558`) + 2 (`6559`) + 3 (`6560`)
+///
+/// Usa primeiro o lote nacional em cache (`N6[all]`) para evitar 300+ requisições individuais.
 pub async fn fetch_ibge_censo2022_ages(
     ibge_code: &str,
     online: bool,
@@ -198,30 +296,49 @@ pub async fn fetch_ibge_censo2022_ages(
             detail: String::from("Modo offline ou código IBGE inválido."),
         };
     }
-    let Ok(client) = build_http_client(12) else {
+    if let Some((batch_map, batch_hash)) = get_or_fetch_ibge_9514_all().await {
+        if let Some(ages) = batch_map.get(ibge_code)
+            && ages.pop_0_17 > 0.0
+        {
+            return OfficialFetchOutcome::Ingested {
+                items: ages.clone(),
+                reference_year: Some(2022),
+                source_url: IBGE_9514_ALL_URL.to_owned(),
+                payload_sha256: batch_hash,
+                detail: format!(
+                    "IBGE Censo 2022 (tabela 9514 lote N6[all]): 0–17 = {}, 0–3 = {}.",
+                    ages.pop_0_17 as i64, ages.pop_0_3 as i64
+                ),
+            };
+        }
+        return OfficialFetchOutcome::MeasuredZero {
+            reference_year: Some(2022),
+            source_url: IBGE_9514_ALL_URL.to_owned(),
+            payload_sha256: batch_hash,
+            detail: String::from(
+                "Consulta IBGE Censo 2022 (9514 lote N6[all]) retornou HTTP 200 com 0 registros para faixas etárias 0–17 (zero medido).",
+            ),
+        };
+    }
+
+    let Ok(client) = build_http_client(15) else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
             detail: String::from("Falha ao inicializar cliente HTTP."),
         };
     };
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok((status, raw_bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
             detail: String::from("Timeout ou erro de rede na API IBGE Censo 2022 (9514)."),
         };
     };
-    if !resp.status().is_success() {
+    if !(200..300).contains(&status) {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
-            detail: format!("IBGE 9514 respondeu HTTP {}.", resp.status()),
+            detail: format!("IBGE 9514 respondeu HTTP {status}."),
         };
     }
-    let Ok(raw_bytes) = resp.bytes().await else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("Erro ao ler resposta IBGE 9514."),
-        };
-    };
     parse_ibge_censo2022_ages_payload(&raw_bytes, &url)
 }
 
@@ -245,45 +362,25 @@ pub(crate) fn parse_ibge_censo2022_ages_payload(
         };
     };
 
-    let mut pop_0_17 = 0.0_f64;
-    let mut pop_0_3 = 0.0_f64;
+    let mut ages = Censo2022Ages::default();
     let mut matched = 0_usize;
 
     for r in resultados {
-        let Some(cls) = r.get("classificacoes").and_then(Value::as_array) else {
+        let Some(cid) = extract_9514_age_cat_id(r) else {
             continue;
         };
-        let age_cat_id: Option<&str> = cls.iter().find_map(|c| {
-            if c.get("id").and_then(Value::as_str) == Some("287") {
-                c.get("categoria")
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.keys().next().map(String::as_str))
-            } else {
-                None
-            }
-        });
         let val_num = r
             .pointer("/series/0/serie/2022")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<f64>().ok())
+            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
             .unwrap_or(0.0);
 
-        if let Some(cid) = age_cat_id {
-            match cid {
-                "93070" | "93084" | "93085" | "6572" | "6573" | "6574" => {
-                    pop_0_17 += val_num;
-                    matched += 1;
-                }
-                "6557" | "6558" | "6559" | "6560" => {
-                    pop_0_3 += val_num;
-                    matched += 1;
-                }
-                _ => {}
-            }
+        if accumulate_9514_age_category(&mut ages, cid, val_num) {
+            matched += 1;
         }
     }
 
-    if matched == 0 || pop_0_17 <= 0.0 {
+    if matched == 0 || ages.pop_0_17 <= 0.0 {
         return OfficialFetchOutcome::MeasuredZero {
             reference_year: Some(2022),
             source_url: url.to_owned(),
@@ -292,16 +389,173 @@ pub(crate) fn parse_ibge_censo2022_ages_payload(
         };
     }
 
+    let detail = format!(
+        "IBGE Censo 2022 (tabela 9514): 0–17 = {}, 0–3 = {}.",
+        ages.pop_0_17 as i64, ages.pop_0_3 as i64
+    );
     OfficialFetchOutcome::Ingested {
-        items: Censo2022Ages { pop_0_17, pop_0_3 },
+        items: ages,
         reference_year: Some(2022),
         source_url: url.to_owned(),
         payload_sha256: hash,
-        detail: format!(
-            "IBGE Censo 2022 (tabela 9514): 0–17 = {}, 0–3 = {}.",
-            pop_0_17 as i64, pop_0_3 as i64
-        ),
+        detail,
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IbgeAgesBatchReport {
+    pub source_url: String,
+    pub payload_sha256: Option<String>,
+    pub municipalities_checked: usize,
+    pub municipalities_ingested: usize,
+    pub municipalities_measured_zero: usize,
+    pub indicators_upserted: usize,
+}
+
+pub fn persist_ibge_9514_ages_map_db(
+    tx: &impl SqlExec,
+    targets: &[(String, String)],
+    ages_map: &HashMap<String, Censo2022Ages>,
+    payload_hash: &str,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<(usize, usize, usize)> {
+    let upsert_ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, 'hab', 2022, 'IBGE Censo Demográfico 2022 (Tabela 9514 Oficial)', ?4, ?5)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            updated_at = EXCLUDED.updated_at";
+    let mut ingested = 0_usize;
+    let mut measured_zero = 0_usize;
+    let mut indicators = 0_usize;
+
+    for (tid, ibge7) in targets {
+        if let Some(ages) = ages_map.get(ibge7)
+            && ages.pop_0_17 > 0.0
+        {
+            tx.execute(
+                upsert_ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("populacao_0_17"),
+                    SqlParam::Int(crate::common::scale_metric_x10000(ages.pop_0_17)),
+                    SqlParam::from(source_url),
+                    SqlParam::from(now),
+                ],
+            )?;
+            tx.execute(
+                upsert_ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("populacao_0_3"),
+                    SqlParam::Int(crate::common::scale_metric_x10000(ages.pop_0_3)),
+                    SqlParam::from(source_url),
+                    SqlParam::from(now),
+                ],
+            )?;
+            indicators += 2;
+            ingested += 1;
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "C",
+                "ibge_censo2022_detalhado",
+                "IBGE Censo 2022 (População 0–17 e 0–3 anos exatas — Tabela 9514)",
+                "ingested",
+                Some(2022),
+                2,
+                Some(source_url),
+                Some(payload_hash),
+                &format!(
+                    "IBGE Censo 2022 (tabela 9514 lote N6[all]): 0–17 = {}, 0–3 = {}.",
+                    ages.pop_0_17 as i64, ages.pop_0_3 as i64
+                ),
+                now,
+            )?;
+        } else {
+            measured_zero += 1;
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "C",
+                "ibge_censo2022_detalhado",
+                "IBGE Censo 2022 (População 0–17 e 0–3 anos exatas — Tabela 9514)",
+                "measured_zero",
+                Some(2022),
+                0,
+                Some(source_url),
+                Some(payload_hash),
+                "IBGE Censo 2022 (9514 lote N6[all]): HTTP 200 com 0 registros para faixas 0–17.",
+                now,
+            )?;
+        }
+    }
+    Ok((ingested, measured_zero, indicators))
+}
+
+/// Sincroniza em 1 chamada nacional (`N6[all]`) `populacao_0_17` e `populacao_0_3` (Tabela 9514)
+/// para os municípios ativos (ou todos os 5.570 quando `only_active = false`).
+pub async fn sync_ibge_censo2022_ages_batch_db(
+    db: &CivicSqlDb,
+    online: bool,
+    only_active: bool,
+) -> StoreResult<IbgeAgesBatchReport> {
+    db.init_schema()?;
+    let sql = if only_active {
+        "SELECT DISTINCT m.id, m.ibge_code
+         FROM authority_territories at
+         JOIN territories m ON m.id = at.territory_id
+         WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+         ORDER BY m.id ASC"
+    } else {
+        "SELECT id, ibge_code FROM territories
+         WHERE level = 'municipality' AND ibge_code IS NOT NULL AND length(ibge_code) = 7
+         ORDER BY id ASC"
+    };
+    let targets: Vec<(String, String)> = db
+        .query_rows(sql, &[])?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    if !online || targets.is_empty() {
+        return Ok(IbgeAgesBatchReport {
+            source_url: IBGE_9514_ALL_URL.to_owned(),
+            payload_sha256: None,
+            municipalities_checked: targets.len(),
+            municipalities_ingested: 0,
+            municipalities_measured_zero: 0,
+            indicators_upserted: 0,
+        });
+    }
+
+    let Some((ages_map, payload_hash)) = get_or_fetch_ibge_9514_all().await else {
+        return Err(StoreError::BadRequest(String::from(
+            "Falha ao obter lote nacional IBGE Tabela 9514 (N6[all]).",
+        )));
+    };
+    let now = utc_now_iso();
+    let (ingested, measured_zero, indicators) = db.in_transaction(|tx| {
+        persist_ibge_9514_ages_map_db(
+            tx,
+            &targets,
+            &ages_map,
+            &payload_hash,
+            IBGE_9514_ALL_URL,
+            &now,
+        )
+    })?;
+
+    Ok(IbgeAgesBatchReport {
+        source_url: IBGE_9514_ALL_URL.to_owned(),
+        payload_sha256: Some(payload_hash),
+        municipalities_checked: targets.len(),
+        municipalities_ingested: ingested,
+        municipalities_measured_zero: measured_zero,
+        indicators_upserted: indicators,
+    })
 }
 
 
@@ -562,6 +816,40 @@ mod tests {
             "https://servicodados.ibge.gov.br/api/v3/agregados/9514/test",
         );
         assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+    }
+
+    #[test]
+    fn parses_ibge_9514_batch_n6_all_payload() {
+        let fixture = br#"[{
+            "id": "93",
+            "resultados": [
+                {
+                    "classificacoes": [{"id": "287", "categoria": {"93070": "0 a 4 anos"}}],
+                    "series": [
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "80000"}},
+                        {"localidade": {"id": "3550308"}, "serie": {"2022": "600000"}}
+                    ]
+                },
+                {
+                    "classificacoes": [{"id": "287", "categoria": {"6557": "Menos de 1 ano"}}],
+                    "series": [
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "15000"}}
+                    ]
+                },
+                {
+                    "classificacoes": [{"id": "287", "categoria": {"6572": "15 anos"}}],
+                    "series": [
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "20000"}}
+                    ]
+                }
+            ]
+        }]"#;
+        let (map, hash) = parse_ibge_censo2022_ages_batch_payload(fixture).expect("batch parse");
+        assert_eq!(hash.len(), 64);
+        assert_eq!(map.get("2611606").unwrap().pop_0_17, 100_000.0);
+        assert_eq!(map.get("2611606").unwrap().pop_0_3, 15_000.0);
+        assert_eq!(map.get("3550308").unwrap().pop_0_17, 600_000.0);
+        assert_eq!(map.get("3550308").unwrap().pop_0_3, 0.0);
     }
 }
 

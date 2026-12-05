@@ -3,12 +3,17 @@
 
 pub mod amendments;
 pub mod camara;
+pub mod capag;
+pub mod cgu_emendas;
+pub mod cgu_sancoes;
 pub mod channels;
 pub mod cnes;
 pub mod hero_bank;
 pub mod ibge;
+pub mod ibge_extras;
 pub mod ibge_malhas_bairros;
 pub mod inep;
+pub mod ipea_inpe;
 pub mod mapas_culturais;
 pub mod oscs;
 pub mod outcomes;

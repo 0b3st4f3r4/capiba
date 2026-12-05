@@ -1,19 +1,41 @@
 //! Conector Oficial TransfereGov / MGI — Emendas Parlamentares Reais
-//! ("Transferências Especiais / Emendas Pix" 2023–2025, Eixo A).
+//! ("Transferências Especiais / Emendas Pix" 2023–2026, Eixo A) em paginação em lote
+//! cruzada localmente via CNPJs oficiais SICONFI `/tt/entes`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::db::Connection;
-use capiba_store::error::StoreResult;
-use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::bairro_match::slugify;
+use crate::common::bairro_match::{resolve_target_municipalities_db, slugify};
+use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
-use crate::common::http::build_http_client;
+use crate::common::http::{build_http_client, get_bytes_with_retry};
 use crate::common::provenance::OfficialFetchOutcome;
+use crate::connectors::siconfi::get_siconfi_municipal_cnpj_map;
 
 const TRANSFEREGOV_EMENDAS_URL: &str =
     "https://api.transferegov.gestao.gov.br/transferenciasespeciais/plano_acao_especial";
+const TRANSFEREGOV_BULK_PAGE_SIZE: usize = 1000;
+const TRANSFEREGOV_MAX_PAGES: usize = 80;
+
+#[derive(Debug, Clone)]
+struct BulkTransfereGovRow {
+    uf: String,
+    benef_norm: String,
+    cnpj_14: String,
+    emenda: TransfereGovEmenda,
+}
+
+type BulkTransfereGovCache = Option<(Vec<BulkTransfereGovRow>, String)>;
+static TRANSFEREGOV_BULK_CACHE: OnceLock<Mutex<BulkTransfereGovCache>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct TransfereGovEmenda {
@@ -53,17 +75,165 @@ fn map_transferegov_area_to_domain(area: &str) -> &'static str {
     }
 }
 
-/// Busca Emendas Parlamentares reais (Transferências Especiais / Emendas Pix 2023–2025) para o município.
+fn parse_transferegov_item(it: &Value) -> Option<BulkTransfereGovRow> {
+    let benef_raw = it
+        .get("nome_beneficiario_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let benef_norm = normalize_pt_ascii(benef_raw).to_uppercase();
+    let uf = it
+        .get("uf_beneficiario_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    let id_plano = match it.get("id_plano_acao") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => return None,
+    };
+    let parl_nome = it
+        .get("nome_parlamentar_emenda_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if parl_nome.is_empty() {
+        return None;
+    }
+    let parl_cod = it
+        .get("codigo_parlamentar_emenda_plano_acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| slugify(&parl_nome));
+    let ano = it
+        .get("ano_plano_acao")
+        .and_then(Value::as_i64)
+        .unwrap_or(2024);
+    let custeio = it
+        .get("valor_custeio_plano_acao")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let invest = it
+        .get("valor_investimento_plano_acao")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let total_cents = ((custeio + invest) * 100.0).round() as i64;
+    if total_cents <= 0 {
+        return None;
+    }
+    let area = it
+        .get("codigo_descricao_areas_politicas_publicas_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("Transferência Especial (Emenda Parlamentar)");
+    let cod_emenda = it
+        .get("codigo_emenda_parlamentar_formatado_plano_acao")
+        .or_else(|| it.get("codigo_plano_acao"))
+        .and_then(Value::as_str)
+        .unwrap_or(&id_plano)
+        .to_owned();
+    let situacao = it
+        .get("situacao_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("REGISTRADA");
+    let cnpj_raw = it
+        .get("cnpj_beneficiario_plano_acao")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cnpj_14 = digits_only(&cnpj_raw);
+
+    Some(BulkTransfereGovRow {
+        uf,
+        benef_norm,
+        cnpj_14,
+        emenda: TransfereGovEmenda {
+            id_plano_acao: id_plano,
+            codigo_emenda: cod_emenda.clone(),
+            ano,
+            parlamentar_codigo: parl_cod,
+            parlamentar_nome: parl_nome,
+            beneficiary_cnpj: cnpj_raw,
+            policy_domain_code: map_transferegov_area_to_domain(area),
+            allocated_cents: total_cents,
+            purpose: format!("Emenda {cod_emenda} ({situacao}) — {area}"),
+        },
+    })
+}
+
+fn beneficiary_matches_city(benef_norm: &str, city_ascii: &str) -> bool {
+    let target_a = format!("MUNICIPIO DE {city_ascii}");
+    let target_b = format!("MUNICIPIO DA {city_ascii}");
+    let target_c = format!("MUNICIPIO DO {city_ascii}");
+    let target_d = format!("MUNICIPIO {city_ascii}");
+    benef_norm == target_a
+        || benef_norm == target_b
+        || benef_norm == target_c
+        || benef_norm == target_d
+        || benef_norm.ends_with(&format!(" DE {city_ascii}"))
+}
+
+async fn get_or_fetch_transferegov_bulk() -> Option<(Vec<BulkTransfereGovRow>, String)> {
+    let lock = TRANSFEREGOV_BULK_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some(ref cached) = *guard
+    {
+        return Some(cached.clone());
+    }
+    let client = build_http_client(30).ok()?;
+    let mut rows = Vec::new();
+    let mut raw_acc = Vec::new();
+    for page in 0..TRANSFEREGOV_MAX_PAGES {
+        let offset = page * TRANSFEREGOV_BULK_PAGE_SIZE;
+        let url = format!(
+            "{TRANSFEREGOV_EMENDAS_URL}?ano_plano_acao=gte.2023&limit={TRANSFEREGOV_BULK_PAGE_SIZE}&offset={offset}"
+        );
+        let (status, bytes) = get_bytes_with_retry(&client, &url, &[], 2).await.ok()?;
+        if !(200..300).contains(&status) {
+            if page == 0 {
+                return None;
+            }
+            break;
+        }
+        let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&bytes) else {
+            if page == 0 {
+                return None;
+            }
+            break;
+        };
+        raw_acc.extend_from_slice(&bytes);
+        let n = items.len();
+        for it in &items {
+            if let Some(parsed) = parse_transferegov_item(it) {
+                rows.push(parsed);
+            }
+        }
+        if n < TRANSFEREGOV_BULK_PAGE_SIZE {
+            break;
+        }
+    }
+    let hash = sha256_hex(&raw_acc);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((rows.clone(), hash.clone()));
+    }
+    Some((rows, hash))
+}
+
+/// Busca Emendas Parlamentares reais (Transferências Especiais / Emendas Pix 2023–2026) para o município.
 pub async fn fetch_transferegov_emendas_for_city(
     city_name: &str,
     uf: &str,
     online: bool,
 ) -> OfficialFetchOutcome<Vec<TransfereGovEmenda>> {
     let city_ascii = normalize_pt_ascii(city_name).to_uppercase();
+    let uf_upper = uf.trim().to_uppercase();
     let encoded_pattern = format!("*MUNICIPIO*{city_ascii}*").replace(' ', "%20");
     let url = format!(
-        "{TRANSFEREGOV_EMENDAS_URL}?uf_beneficiario_plano_acao=eq.{}&nome_beneficiario_plano_acao=ilike.{encoded_pattern}&ano_plano_acao=gte.2023&limit=50",
-        uf.to_uppercase()
+        "{TRANSFEREGOV_EMENDAS_URL}?uf_beneficiario_plano_acao=eq.{uf_upper}&nome_beneficiario_plano_acao=ilike.{encoded_pattern}&ano_plano_acao=gte.2023&limit=50"
     );
     if !online || city_ascii.is_empty() {
         return OfficialFetchOutcome::SourceUnavailable {
@@ -71,30 +241,54 @@ pub async fn fetch_transferegov_emendas_for_city(
             detail: String::from("Modo offline ou nome do município ausente."),
         };
     }
-    let Ok(client) = build_http_client(10) else {
+
+    if let Some((bulk_rows, bulk_hash)) = get_or_fetch_transferegov_bulk().await {
+        let items: Vec<TransfereGovEmenda> = bulk_rows
+            .iter()
+            .filter(|r| r.uf == uf_upper && beneficiary_matches_city(&r.benef_norm, &city_ascii))
+            .map(|r| r.emenda.clone())
+            .collect();
+        let bulk_url = format!("{TRANSFEREGOV_EMENDAS_URL}?ano_plano_acao=gte.2023");
+        if items.is_empty() {
+            return OfficialFetchOutcome::MeasuredZero {
+                reference_year: Some(2025),
+                source_url: bulk_url,
+                payload_sha256: bulk_hash,
+                detail: String::from(
+                    "Consulta em lote TransfereGov/MGI concluída (HTTP 200): nenhuma Transferência Especial registrada para o município em 2023–2026 (zero medido, não omissão).",
+                ),
+            };
+        }
+        let cnt = items.len();
+        return OfficialFetchOutcome::Ingested {
+            items,
+            reference_year: Some(2025),
+            source_url: bulk_url,
+            payload_sha256: bulk_hash,
+            detail: format!(
+                "{cnt} emendas parlamentares reais (Transferências Especiais) ingeridas via TransfereGov/MGI (lote nacional)."
+            ),
+        };
+    }
+
+    let Ok(client) = build_http_client(15) else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
             detail: String::from("Falha ao inicializar cliente HTTP TransfereGov."),
         };
     };
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok((status, raw_bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
             detail: String::from("Timeout ou erro de rede na API TransfereGov/MGI."),
         };
     };
-    if !resp.status().is_success() {
+    if !(200..300).contains(&status) {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
-            detail: format!("API TransfereGov respondeu HTTP {}.", resp.status()),
+            detail: format!("API TransfereGov respondeu HTTP {status}."),
         };
     }
-    let Ok(raw_bytes) = resp.bytes().await else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("Erro ao ler payload TransfereGov."),
-        };
-    };
     parse_transferegov_emendas_payload(&raw_bytes, &city_ascii, &url)
 }
 
@@ -113,97 +307,15 @@ pub(crate) fn parse_transferegov_emendas_payload(
         };
     };
 
-    // Filtra match exato do município (evita "MUNICIPIO DE SAO PAULO DO POTENGI" ao buscar "SAO PAULO")
-    let target_a = format!("MUNICIPIO DE {city_ascii}");
-    let target_b = format!("MUNICIPIO DA {city_ascii}");
-    let target_c = format!("MUNICIPIO DO {city_ascii}");
-    let target_d = format!("MUNICIPIO {city_ascii}");
-
     let mut out = Vec::new();
     for it in items {
-        let benef_raw = it
-            .get("nome_beneficiario_plano_acao")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let benef_norm = normalize_pt_ascii(benef_raw).to_uppercase();
-        if benef_norm != target_a
-            && benef_norm != target_b
-            && benef_norm != target_c
-            && benef_norm != target_d
-            && !benef_norm.ends_with(&format!(" DE {city_ascii}"))
-        {
+        let Some(parsed) = parse_transferegov_item(&it) else {
             continue;
-        }
-        let id_plano = match it.get("id_plano_acao") {
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::String(s)) => s.clone(),
-            _ => continue,
         };
-        let parl_nome = it
-            .get("nome_parlamentar_emenda_plano_acao")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if parl_nome.is_empty() {
+        if !beneficiary_matches_city(&parsed.benef_norm, city_ascii) {
             continue;
         }
-        let parl_cod = it
-            .get("codigo_parlamentar_emenda_plano_acao")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| slugify(&parl_nome));
-        let ano = it
-            .get("ano_plano_acao")
-            .and_then(Value::as_i64)
-            .unwrap_or(2024);
-        let custeio = it
-            .get("valor_custeio_plano_acao")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let invest = it
-            .get("valor_investimento_plano_acao")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let total_cents = ((custeio + invest) * 100.0).round() as i64;
-        if total_cents <= 0 {
-            continue;
-        }
-        let area = it
-            .get("codigo_descricao_areas_politicas_publicas_plano_acao")
-            .and_then(Value::as_str)
-            .unwrap_or("Transferência Especial (Emenda Parlamentar)");
-        let cod_emenda = it
-            .get("codigo_emenda_parlamentar_formatado_plano_acao")
-            .or_else(|| it.get("codigo_plano_acao"))
-            .and_then(Value::as_str)
-            .unwrap_or(&id_plano)
-            .to_owned();
-        let situacao = it
-            .get("situacao_plano_acao")
-            .and_then(Value::as_str)
-            .unwrap_or("REGISTRADA");
-        let cnpj = it
-            .get("cnpj_beneficiario_plano_acao")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-
-        out.push(TransfereGovEmenda {
-            id_plano_acao: id_plano,
-            codigo_emenda: cod_emenda.clone(),
-            ano,
-            parlamentar_codigo: parl_cod,
-            parlamentar_nome: parl_nome,
-            beneficiary_cnpj: cnpj,
-            policy_domain_code: map_transferegov_area_to_domain(area),
-            allocated_cents: total_cents,
-            purpose: format!("Emenda {cod_emenda} ({situacao}) — {area}"),
-        });
+        out.push(parsed.emenda);
     }
 
     if out.is_empty() {
@@ -212,7 +324,7 @@ pub(crate) fn parse_transferegov_emendas_payload(
             source_url: url.to_owned(),
             payload_sha256: hash,
             detail: String::from(
-                "Consulta TransfereGov/MGI concluída (HTTP 200): nenhuma Transferência Especial registrada para o município em 2023–2025 (zero medido, não omissão).",
+                "Consulta TransfereGov/MGI concluída (HTTP 200): nenhuma Transferência Especial registrada para o município em 2023–2026 (zero medido, não omissão).",
             ),
         };
     }
@@ -359,6 +471,130 @@ pub fn persist_transferegov_emendas_db(
     }
 
     Ok(inserted)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmendmentsBatchReport {
+    pub total_records_fetched: usize,
+    pub payload_sha256: Option<String>,
+    pub municipalities_checked: usize,
+    pub municipalities_ingested: usize,
+    pub municipalities_measured_zero: usize,
+    pub amendments_upserted: usize,
+}
+
+/// Sincroniza em lote nacional paginado todas as Transferências Especiais / Emendas Pix (2023–2026)
+/// do TransfereGov, cruzando por CNPJ municipal oficial (`SICONFI /tt/entes`) com fallback por nome+UF.
+pub async fn sync_transferegov_emendas_batch_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+) -> StoreResult<AmendmentsBatchReport> {
+    db.init_schema()?;
+    let targets = resolve_target_municipalities_db(db, uf_filter)?;
+    if !online || targets.list.is_empty() {
+        return Ok(AmendmentsBatchReport {
+            total_records_fetched: 0,
+            payload_sha256: None,
+            municipalities_checked: targets.list.len(),
+            municipalities_ingested: 0,
+            municipalities_measured_zero: 0,
+            amendments_upserted: 0,
+        });
+    }
+
+    let Some((bulk_rows, bulk_hash)) = get_or_fetch_transferegov_bulk().await else {
+        return Err(StoreError::BadRequest(String::from(
+            "Falha ao obter paginação em lote da API TransfereGov/MGI.",
+        )));
+    };
+    let cnpj_to_ibge: HashMap<String, String> = get_siconfi_municipal_cnpj_map()
+        .await
+        .map(|m| m.into_iter().map(|(ibge, cnpj)| (cnpj, ibge)).collect())
+        .unwrap_or_default();
+
+    let mut by_ibge: HashMap<String, Vec<TransfereGovEmenda>> = HashMap::new();
+    for row in &bulk_rows {
+        if let Some(ibge7) = cnpj_to_ibge.get(&row.cnpj_14)
+            && targets.by_ibge7.contains_key(ibge7)
+        {
+            by_ibge
+                .entry(ibge7.clone())
+                .or_default()
+                .push(row.emenda.clone());
+            continue;
+        }
+        // Fallback por UF + nome do município
+        if let Some(m) = targets.list.iter().find(|t| {
+            t.uf == row.uf
+                && beneficiary_matches_city(
+                    &row.benef_norm,
+                    &normalize_pt_ascii(&t.name).to_uppercase(),
+                )
+        }) {
+            by_ibge
+                .entry(m.ibge7.clone())
+                .or_default()
+                .push(row.emenda.clone());
+        }
+    }
+
+    let now = utc_now_iso();
+    let bulk_url = format!("{TRANSFEREGOV_EMENDAS_URL}?ano_plano_acao=gte.2023");
+    let mut ingested = 0_usize;
+    let mut measured_zero = 0_usize;
+    let mut upserted = 0_usize;
+
+    db.in_transaction(|tx| {
+        for m in &targets.list {
+            let items = by_ibge.get(&m.ibge7).map(Vec::as_slice).unwrap_or(&[]);
+            if items.is_empty() {
+                measured_zero += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "A",
+                    "parliamentary_amendments",
+                    "Emendas Parlamentares Reais (TransfereGov/MGI — Transferências Especiais)",
+                    "measured_zero",
+                    Some(2025),
+                    0,
+                    Some(&bulk_url),
+                    Some(&bulk_hash),
+                    "TransfereGov/MGI em lote (HTTP 200): 0 Transferências Especiais registradas em 2023–2026.",
+                    &now,
+                )?;
+            } else {
+                let n = persist_transferegov_emendas_db(tx, &m.id, &m.uf, items, &now)?;
+                upserted += n;
+                ingested += 1;
+                upsert_data_provenance_db(
+                    tx,
+                    &m.id,
+                    "A",
+                    "parliamentary_amendments",
+                    "Emendas Parlamentares Reais (TransfereGov/MGI — Transferências Especiais)",
+                    "ingested",
+                    Some(2025),
+                    n as i64,
+                    Some(&bulk_url),
+                    Some(&bulk_hash),
+                    &format!("{n} emendas parlamentares reais ingeridas em lote TransfereGov/MGI."),
+                    &now,
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok(AmendmentsBatchReport {
+        total_records_fetched: bulk_rows.len(),
+        payload_sha256: Some(bulk_hash),
+        municipalities_checked: targets.list.len(),
+        municipalities_ingested: ingested,
+        municipalities_measured_zero: measured_zero,
+        amendments_upserted: upserted,
+    })
 }
 
 #[cfg(test)]

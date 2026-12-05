@@ -1,0 +1,570 @@
+//! Conectores Oficiais IPEA Data OData v4 (`ADH_IDHM`, `ADH_GINI`, `AVIOL12_THOMIC`)
+//! e INPE BDQueimadas Mensal (Focos de Calor / Superfície Vital — Eixo C).
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
+use chrono::{Datelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::common::csv::{
+    decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
+    parse_delimited_line,
+};
+use crate::common::hash::{sha256_file, sha256_hex};
+use crate::common::http::{
+    build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
+};
+
+pub const IPEA_IDHM_URL: &str =
+    "https://www.ipeadata.gov.br/api/odata4/ValoresSerie(SERCODIGO='ADH_IDHM')";
+pub const IPEA_GINI_URL: &str =
+    "https://www.ipeadata.gov.br/api/odata4/ValoresSerie(SERCODIGO='ADH_GINI')";
+pub const IPEA_HOMIC_URL: &str =
+    "https://www.ipeadata.gov.br/api/odata4/ValoresSerie(SERCODIGO='AVIOL12_THOMIC')";
+pub const INPE_QUEIMADAS_MENSAL_BASE: &str =
+    "https://dataserver-coids.inpe.br/queimadas/queimadas/focos/csv/mensal/Brasil";
+
+#[derive(Debug, Clone)]
+pub struct IpeaLatestPoint {
+    pub ibge7: String,
+    pub year: i64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InpeMunAgg {
+    pub focos_count: usize,
+    pub max_dias_sem_chuva: f64,
+    pub sum_risco_fogo: f64,
+    pub valid_risco_count: usize,
+    pub total_frp: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpeaInpeSyncReport {
+    pub ipea_municipalities_touched: usize,
+    pub ipea_indicators_upserted: usize,
+    pub ipea_payload_sha256: Option<String>,
+    pub inpe_year_month: Option<String>,
+    pub inpe_rows_read: usize,
+    pub inpe_municipalities_touched: usize,
+    pub inpe_indicators_upserted: usize,
+    pub inpe_payload_sha256: Option<String>,
+}
+
+/// Extrai o último ano disponível por município (`NIVNOME == "Municípios"` e `TERCODIGO` 7 dígitos).
+pub(crate) fn parse_ipea_odata_latest(raw_bytes: &[u8]) -> HashMap<String, IpeaLatestPoint> {
+    let Ok(val) = serde_json::from_slice::<Value>(raw_bytes) else {
+        return HashMap::new();
+    };
+    let Some(items) = val.get("value").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+
+    let mut latest: HashMap<String, IpeaLatestPoint> = HashMap::new();
+    for it in items {
+        let niv = it.get("NIVNOME").and_then(Value::as_str).unwrap_or("");
+        if !niv.to_lowercase().contains("munic") {
+            continue;
+        }
+        let ter = digits_only(it.get("TERCODIGO").and_then(Value::as_str).unwrap_or(""));
+        if ter.len() != 7 {
+            continue;
+        }
+        let Some(year) = it
+            .get("VALDATA")
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(0..4))
+            .and_then(|y| y.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let Some(v) = it
+            .get("VALVALOR")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+        else {
+            continue;
+        };
+
+        let replace = latest
+            .get(&ter)
+            .is_none_or(|cur| year >= cur.year);
+        if replace {
+            latest.insert(
+                ter.clone(),
+                IpeaLatestPoint {
+                    ibge7: ter,
+                    year,
+                    value: v,
+                },
+            );
+        }
+    }
+    latest
+}
+
+pub(crate) fn parse_inpe_queimadas_csv(raw_bytes: &[u8]) -> (usize, HashMap<String, InpeMunAgg>) {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return (0, HashMap::new());
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+    let find_col = |names: &[&str]| names.iter().find_map(|&n| headers.get(n).copied());
+
+    let i_mun = find_col(&["municipio_id", "id_municipio", "codigo_ibge"]);
+    let i_dias = find_col(&["numero_dias_sem_chuva", "dias_sem_chuva"]);
+    let i_risco = find_col(&["risco_fogo"]);
+    let i_frp = find_col(&["frp"]);
+
+    let mut rows_read = 0_usize;
+    let mut agg: HashMap<String, InpeMunAgg> = HashMap::new();
+
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let get = |idx: Option<usize>| idx.and_then(|i| cols.get(i)).map(|s| s.trim());
+        let ibge7 = digits_only(get(i_mun).unwrap_or(""));
+        if ibge7.len() != 7 {
+            continue;
+        }
+        rows_read += 1;
+        let entry = agg.entry(ibge7).or_default();
+        entry.focos_count += 1;
+
+        if let Some(d) = get(i_dias).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            && d.is_finite()
+            && d >= 0.0
+            && d > entry.max_dias_sem_chuva
+        {
+            entry.max_dias_sem_chuva = d;
+        }
+        if let Some(r) = get(i_risco).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            && r.is_finite()
+            && (0.0..=1.0).contains(&r)
+        {
+            entry.sum_risco_fogo += r;
+            entry.valid_risco_count += 1;
+        }
+        if let Some(f) = get(i_frp).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            && f.is_finite()
+            && f > 0.0
+        {
+            entry.total_frp += f;
+        }
+    }
+
+    (rows_read, agg)
+}
+
+pub struct IpeaSeriesSpec<'a> {
+    pub metric_key: &'static str,
+    pub unit: &'static str,
+    pub source_name: &'static str,
+    pub source_url: &'a str,
+    pub points: &'a HashMap<String, IpeaLatestPoint>,
+}
+
+pub fn persist_ipea_series_db(
+    db: &CivicSqlDb,
+    series: &[IpeaSeriesSpec<'_>],
+    payload_sha256: &str,
+) -> StoreResult<(usize, usize)> {
+    let mun_by_ibge: HashMap<String, String> = db
+        .query_rows(
+            "SELECT ibge_code, id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<HashMap<_, _>>>()?;
+
+    let now = utc_now_iso();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut counts_by_tid: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut upserted = 0_usize;
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            updated_at = excluded.updated_at";
+
+    db.in_transaction(|tx| {
+        for spec in series {
+            for (ibge7, pt) in spec.points {
+                let Some(tid) = mun_by_ibge.get(ibge7) else {
+                    continue;
+                };
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from(spec.metric_key),
+                        SqlParam::Int(crate::common::scale_metric_x10000(pt.value)),
+                        SqlParam::from(spec.unit),
+                        SqlParam::Int(pt.year),
+                        SqlParam::from(spec.source_name),
+                        SqlParam::from(spec.source_url),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                upserted += 1;
+                touched.insert(tid.clone());
+                let entry = counts_by_tid.entry(tid.clone()).or_insert((0, pt.year));
+                entry.0 += 1;
+                entry.1 = entry.1.max(pt.year);
+            }
+        }
+
+        for (tid, (cnt, max_yr)) in &counts_by_tid {
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "C",
+                "ipeadata_indicadores",
+                "IPEA Data — IDHM, Índice de Gini e Taxa de Homicídios",
+                "ingested",
+                Some(*max_yr),
+                *cnt,
+                Some(IPEA_HOMIC_URL),
+                Some(payload_sha256),
+                &format!("{cnt} indicadores sociais/violência IPEA Data ingeridos (ref. até {max_yr})."),
+                &now,
+            )?;
+        }
+
+        Ok(())
+    })?;
+
+    Ok((touched.len(), upserted))
+}
+
+pub fn persist_inpe_queimadas_db(
+    db: &CivicSqlDb,
+    agg: &HashMap<String, InpeMunAgg>,
+    ref_year: i64,
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<(usize, usize)> {
+    let mun_by_ibge: HashMap<String, String> = db
+        .query_rows(
+            "SELECT ibge_code, id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<HashMap<_, _>>>()?;
+
+    let now = utc_now_iso();
+    let mut touched = 0_usize;
+    let mut upserted = 0_usize;
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'INPE — BDQueimadas / Programa Queimadas (Oficial)', ?6, ?7)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            updated_at = excluded.updated_at";
+
+    db.in_transaction(|tx| {
+        for (ibge7, tid) in &mun_by_ibge {
+            if let Some(m) = agg.get(ibge7) {
+                touched += 1;
+                let avg_risco = if m.valid_risco_count > 0 {
+                    m.sum_risco_fogo / (m.valid_risco_count as f64)
+                } else {
+                    0.0
+                };
+                for (key, val, unit) in [
+                    ("focos_queimadas_mes", m.focos_count as f64, "focos"),
+                    ("queimadas_max_dias_sem_chuva", m.max_dias_sem_chuva, "dias"),
+                    ("queimadas_risco_fogo_medio", avg_risco, "indice_0_1"),
+                    ("queimadas_frp_total_mw", m.total_frp, "MW"),
+                ] {
+                    tx.execute(
+                        ind_sql,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                            SqlParam::from(unit),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(source_url),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    upserted += 1;
+                }
+                upsert_data_provenance_db(
+                    tx,
+                    tid,
+                    "C",
+                    "inpe_bdqueimadas",
+                    "INPE — Programa Queimadas / Focos Mensais (Superfície Vital)",
+                    "ingested",
+                    Some(ref_year),
+                    m.focos_count as i64,
+                    Some(source_url),
+                    Some(payload_sha256),
+                    &format!(
+                        "{} focos de calor INPE detectados no mês (risco médio {:.2}, FRP {:.1} MW).",
+                        m.focos_count, avg_risco, m.total_frp
+                    ),
+                    &now,
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok((touched, upserted))
+}
+
+fn candidate_inpe_year_months() -> Vec<(i64, String)> {
+    let now = Utc::now().date_naive();
+    let mut y = now.year();
+    let mut m = now.month() as i32;
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        out.push((i64::from(y), format!("{y}{m:02}")));
+        m -= 1;
+        if m == 0 {
+            m = 12;
+            y -= 1;
+        }
+    }
+    out
+}
+
+/// Sincroniza IPEA Data (`ADH_IDHM`, `ADH_GINI`, `AVIOL12_THOMIC`) e INPE BDQueimadas mensal.
+pub async fn sync_ipea_inpe_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    online: bool,
+    run_ipea: bool,
+    run_inpe: bool,
+) -> StoreResult<IpeaInpeSyncReport> {
+    db.init_schema()?;
+    let mut rep = IpeaInpeSyncReport {
+        ipea_municipalities_touched: 0,
+        ipea_indicators_upserted: 0,
+        ipea_payload_sha256: None,
+        inpe_year_month: None,
+        inpe_rows_read: 0,
+        inpe_municipalities_touched: 0,
+        inpe_indicators_upserted: 0,
+        inpe_payload_sha256: None,
+    };
+
+    if run_ipea {
+        let ipea_dir = source_cache_dir(raw_cache_dir, "ipea");
+        std::fs::create_dir_all(&ipea_dir)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache IPEA: {e}")))?;
+
+        let client = if online {
+            Some(
+                build_http_client(120)
+                    .map_err(|e| StoreError::BadRequest(format!("Erro HTTP IPEA: {e}")))?,
+            )
+        } else {
+            None
+        };
+
+        let load_or_fetch = async |fname: &str, url: &str| -> Option<Vec<u8>> {
+            let p = ipea_dir.join(fname);
+            if p.is_file() && p.metadata().map(|m| m.len() > 50).unwrap_or(false) {
+                return std::fs::read(&p).ok();
+            }
+            let cli = client.as_ref()?;
+            let (status, bytes) = get_bytes_with_retry(cli, url, &[], 1).await.ok()?;
+            if (200..300).contains(&status) && !bytes.is_empty() {
+                let _ = std::fs::write(&p, &bytes);
+                Some(bytes)
+            } else {
+                None
+            }
+        };
+
+        let b_idhm = load_or_fetch("adh_idhm.json", IPEA_IDHM_URL).await;
+        let b_gini = load_or_fetch("adh_gini.json", IPEA_GINI_URL).await;
+        let b_homic = load_or_fetch("aviol12_thomic.json", IPEA_HOMIC_URL).await;
+
+        let mut combined = Vec::new();
+        let m_idhm = b_idhm
+            .as_ref()
+            .map(|b| {
+                combined.extend_from_slice(b);
+                parse_ipea_odata_latest(b)
+            })
+            .unwrap_or_default();
+        let m_gini = b_gini
+            .as_ref()
+            .map(|b| {
+                combined.extend_from_slice(b);
+                parse_ipea_odata_latest(b)
+            })
+            .unwrap_or_default();
+        let m_homic = b_homic
+            .as_ref()
+            .map(|b| {
+                combined.extend_from_slice(b);
+                parse_ipea_odata_latest(b)
+            })
+            .unwrap_or_default();
+
+        if !combined.is_empty() {
+            let hash = sha256_hex(&combined);
+            let series_specs = [
+                IpeaSeriesSpec {
+                    metric_key: "idhm",
+                    unit: "indice_0_1",
+                    source_name: "IPEA Data / Atlas Brasil — IDHM",
+                    source_url: IPEA_IDHM_URL,
+                    points: &m_idhm,
+                },
+                IpeaSeriesSpec {
+                    metric_key: "indice_gini",
+                    unit: "indice_0_1",
+                    source_name: "IPEA Data / Atlas Brasil — Índice de Gini",
+                    source_url: IPEA_GINI_URL,
+                    points: &m_gini,
+                },
+                IpeaSeriesSpec {
+                    metric_key: "taxa_homicidios_100k",
+                    unit: "por_100k_hab",
+                    source_name: "IPEA Data — Taxa de Homicídios (AVIOL12_THOMIC)",
+                    source_url: IPEA_HOMIC_URL,
+                    points: &m_homic,
+                },
+            ];
+            let (t, u) = persist_ipea_series_db(db, &series_specs, &hash)?;
+            rep.ipea_municipalities_touched = t;
+            rep.ipea_indicators_upserted = u;
+            rep.ipea_payload_sha256 = Some(hash);
+        }
+    }
+
+    if run_inpe {
+        let inpe_dir = source_cache_dir(raw_cache_dir, "inpe");
+        std::fs::create_dir_all(&inpe_dir)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache INPE: {e}")))?;
+
+        let mut chosen: Option<(i64, String, PathBuf, String)> = None;
+        for (yr, ym) in candidate_inpe_year_months() {
+            let p = inpe_dir.join(format!("focos_mensal_br_{ym}.csv"));
+            let url = format!("{INPE_QUEIMADAS_MENSAL_BASE}/focos_mensal_br_{ym}.csv");
+            if p.is_file() && p.metadata().map(|m| m.len() > 100).unwrap_or(false) {
+                chosen = Some((yr, ym, p, url));
+                break;
+            }
+            if online {
+                let client = build_http_client(120)
+                    .map_err(|e| StoreError::BadRequest(format!("Erro HTTP INPE: {e}")))?;
+                if let Ok((u, _)) = stream_download_to_cache(&client, &[url.as_str()], &p).await {
+                    chosen = Some((yr, ym, p, u));
+                    break;
+                }
+            }
+        }
+
+        if let Some((yr, ym, csv_path, used_url)) = chosen {
+            let hash = sha256_file(&csv_path)?;
+            let bytes = std::fs::read(&csv_path)
+                .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV INPE: {e}")))?;
+            let (rows_read, agg) = parse_inpe_queimadas_csv(&bytes);
+            let (touched, upserted) = persist_inpe_queimadas_db(db, &agg, yr, &hash, &used_url)?;
+            rep.inpe_year_month = Some(ym);
+            rep.inpe_rows_read = rows_read;
+            rep.inpe_municipalities_touched = touched;
+            rep.inpe_indicators_upserted = upserted;
+            rep.inpe_payload_sha256 = Some(hash);
+        }
+    }
+
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipea_and_inpe_fixtures_and_persists_indicators() {
+        let ipea_json = r#"{
+            "value": [
+                {"TERCODIGO": "2611606", "NIVNOME": "Municípios", "VALDATA": "2010-01-01T00:00:00-02:00", "VALVALOR": 0.772},
+                {"TERCODIGO": "26", "NIVNOME": "Estados", "VALDATA": "2010-01-01", "VALVALOR": 0.673}
+            ]
+        }"#
+        .as_bytes();
+        let ipea_map = parse_ipea_odata_latest(ipea_json);
+        assert_eq!(ipea_map.len(), 1);
+        assert_eq!(ipea_map.get("2611606").unwrap().year, 2010);
+
+        let inpe_csv = "\
+lat,lon,data_pas,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
+-8.05,-34.90,2026-11-10,2611606,Mata Atlantica,12,0.85,14.5
+-8.06,-34.91,2026-11-11,2611606,Mata Atlantica,15,0.95,25.5
+";
+        let (rows_read, inpe_agg) = parse_inpe_queimadas_csv(inpe_csv.as_bytes());
+        assert_eq!(rows_read, 2);
+        let rec = inpe_agg.get("2611606").unwrap();
+        assert_eq!(rec.focos_count, 2);
+        assert_eq!(rec.max_dias_sem_chuva, 15.0);
+        assert_eq!(rec.total_frp, 40.0);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let (it, iu) = persist_ipea_series_db(
+            &db,
+            &[IpeaSeriesSpec {
+                metric_key: "idhm",
+                unit: "indice_0_1",
+                source_name: "IPEA IDHM",
+                source_url: IPEA_IDHM_URL,
+                points: &ipea_map,
+            }],
+            &sha256_hex(ipea_json),
+        )
+        .expect("persist ipea");
+        assert_eq!((it, iu), (1, 1));
+
+        let (qt, qu) = persist_inpe_queimadas_db(
+            &db,
+            &inpe_agg,
+            2026,
+            &sha256_hex(inpe_csv.as_bytes()),
+            INPE_QUEIMADAS_MENSAL_BASE,
+        )
+        .expect("persist inpe");
+        assert_eq!((qt, qu), (1, 4));
+    }
+}

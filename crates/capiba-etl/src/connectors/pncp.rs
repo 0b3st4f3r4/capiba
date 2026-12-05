@@ -47,8 +47,8 @@ pub const PNCP_MAX_429_RETRIES: usize = 3;
 const PNCP_BACKOFF_BASE_MS: u64 = 500;
 /// Teto máximo de espera por tentativa (respeitando `Retry-After` sem travar o ETL).
 const PNCP_MAX_RETRY_DELAY_MS: u64 = 30_000;
-/// Timeout adequado à latência real observada no Serpro/PNCP (20–50s por consulta).
-const PNCP_HTTP_TIMEOUT_SECS: u64 = 60;
+/// Timeout adequado à latência real observada no Serpro/PNCP (falha rápida se API travar).
+const PNCP_HTTP_TIMEOUT_SECS: u64 = 30;
 /// Pausa cortês entre consultas externas de QSA (BrasilAPI / Minha Receita).
 const QSA_POLITE_DELAY_MS: u64 = 350;
 /// Limite mínimo de contratos recentes para encerrar busca em janelas anteriores sem chamadas extras.
@@ -985,16 +985,28 @@ where
     FutSleep: std::future::Future<Output = ()>,
 {
     for attempt in 0..=policy.max_429_retries {
-        let resp = do_req(url.to_owned()).await?;
-        if resp.status != 429 || attempt == policy.max_429_retries {
-            return Ok(resp);
+        match do_req(url.to_owned()).await {
+            Ok(resp) => {
+                if !matches!(resp.status, 429 | 502 | 503 | 504)
+                    || attempt == policy.max_429_retries
+                {
+                    return Ok(resp);
+                }
+                let delay_ms = compute_429_backoff_ms(
+                    attempt,
+                    resp.retry_after.as_deref(),
+                    policy.base_backoff_ms,
+                );
+                sleep_fn(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => {
+                if attempt >= 1 || attempt == policy.max_429_retries {
+                    return Err(err);
+                }
+                let delay_ms = compute_429_backoff_ms(attempt, None, policy.base_backoff_ms);
+                sleep_fn(Duration::from_millis(delay_ms)).await;
+            }
         }
-        let delay_ms = compute_429_backoff_ms(
-            attempt,
-            resp.retry_after.as_deref(),
-            policy.base_backoff_ms,
-        );
-        sleep_fn(Duration::from_millis(delay_ms)).await;
     }
     unreachable!("loop always returns on attempt == max_429_retries")
 }
@@ -1789,8 +1801,24 @@ pub async fn sync_pncp_and_qsa_db(
     uf_filter: Option<&str>,
     top_qsa_per_city: usize,
 ) -> StoreResult<PncpQsaSyncReport> {
+    sync_pncp_and_qsa_with_limit_db(db, online, uf_filter, top_qsa_per_city, None).await
+}
+
+/// Versão com `--limit` e circuit breaker contra timeouts consecutivos no Serpro/PNCP.
+pub async fn sync_pncp_and_qsa_with_limit_db(
+    db: &CivicSqlDb,
+    online: bool,
+    uf_filter: Option<&str>,
+    top_qsa_per_city: usize,
+    limit: Option<usize>,
+) -> StoreResult<PncpQsaSyncReport> {
     db.init_schema()?;
-    let targets = load_active_municipalities_db(db, uf_filter)?;
+    let mut targets = load_active_municipalities_db(db, uf_filter)?;
+    if let Some(n) = limit
+        && n > 0
+    {
+        targets.truncate(n);
+    }
 
     let mut report = PncpQsaSyncReport::default();
     if targets.is_empty() {
@@ -1803,9 +1831,28 @@ pub async fn sync_pncp_and_qsa_db(
     }
 
     // Etapa 1: Ingestão PNCP em pequenos pares concorrentes (evita sobrecarga no Serpro/PNCP).
-    for pair in targets.chunks(2) {
+    let mut consecutive_unavailable = 0_usize;
+    let mut circuit_tripped = false;
+    for (pair_idx, pair) in targets.chunks(2).enumerate() {
+        if online && pair_idx > 0 && !circuit_tripped {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let outcomes: Vec<(&ActiveCityTarget, OfficialFetchOutcome<Vec<RealPncpContract>>)> =
-            if pair.len() == 2 {
+            if circuit_tripped {
+                pair.iter()
+                    .map(|c| {
+                        (
+                            c,
+                            OfficialFetchOutcome::SourceUnavailable {
+                                source_url: format!("{PNCP_CONTRACTS_BASE}?codigoMunicipioIbge={}", c.ibge_code),
+                                detail: String::from(
+                                    "Circuit breaker PNCP acionado após 5 indisponibilidades consecutivas da API Serpro/PNCP.",
+                                ),
+                            },
+                        )
+                    })
+                    .collect()
+            } else if pair.len() == 2 {
                 let (o0, o1) = tokio::join!(
                     fetch_city_pncp_contracts_with_pop(
                         &pair[0].ibge_code,
@@ -1837,13 +1884,14 @@ pub async fn sync_pncp_and_qsa_db(
 
         let now = utc_now_iso();
         db.in_transaction(|tx| {
-            for (city, outcome) in outcomes {
+            for (city, outcome) in &outcomes {
                 report.municipalities_checked += 1;
                 let mut persisted_contracts = 0_usize;
-                match &outcome {
+                match outcome {
                     OfficialFetchOutcome::Ingested {
                         items, source_url, ..
                     } => {
+                        consecutive_unavailable = 0;
                         let (c_up, ct_up) = persist_city_pncp_contracts_db(
                             tx,
                             &city.territory_id,
@@ -1857,22 +1905,31 @@ pub async fn sync_pncp_and_qsa_db(
                         report.municipalities_ingested += 1;
                     }
                     OfficialFetchOutcome::MeasuredZero { .. } => {
+                        consecutive_unavailable = 0;
                         report.municipalities_measured_zero += 1;
                     }
                     OfficialFetchOutcome::Inapplicable { .. } => {
+                        consecutive_unavailable = 0;
                         report.municipalities_inapplicable += 1;
                     }
                     OfficialFetchOutcome::EntityOmissionVerified { .. } => {
+                        consecutive_unavailable = 0;
                         report.municipalities_omission_verified += 1;
                     }
                     OfficialFetchOutcome::SourceUnavailable { .. } => {
+                        if online && !circuit_tripped {
+                            consecutive_unavailable += 1;
+                            if consecutive_unavailable >= 5 {
+                                circuit_tripped = true;
+                            }
+                        }
                         report.municipalities_unavailable += 1;
                     }
                 }
                 record_pncp_provenance_db(
                     tx,
                     &city.territory_id,
-                    &outcome,
+                    outcome,
                     persisted_contracts,
                     &now,
                 )?;

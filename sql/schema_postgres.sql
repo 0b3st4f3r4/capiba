@@ -583,8 +583,11 @@ CREATE TABLE IF NOT EXISTS contractors (
         )
     ),
     source_name TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+
+ALTER TABLE contractors ADD COLUMN IF NOT EXISTS metadata_json TEXT NOT NULL DEFAULT '{}';
 
 CREATE INDEX IF NOT EXISTS idx_contractors_name ON contractors(legal_name);
 

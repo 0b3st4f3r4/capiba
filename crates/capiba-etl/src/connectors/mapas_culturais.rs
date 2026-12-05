@@ -2,12 +2,12 @@
 
 //! Conector Oficial Rede Mapas Culturais / MinC (Eixo B: Espaços Culturais & Esportivos).
 //!
-//! Consulta a API pública oficial (`https://mapas.cultura.gov.br/api/space/find`) ou importa
-//! dumps JSON locais (`--import-mapas-culturais`), classifica deterministicamente em
+//! Consulta a API pública oficial (`https://mapa.cultura.gov.br/api/space/find`) em lote por UF
+//! ou importa dumps JSON locais (`--import-mapas-culturais`), classifica deterministicamente em
 //! `cultural_space` ou `sports_space`, resolve bairros/distritos via `BairroIndex` e registra
 //! proveniência verificável com `payload_sha256` em `territory_data_provenance`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
@@ -22,12 +22,13 @@ use crate::common::bairro_match::{
     resolve_target_municipalities_db,
 };
 use crate::common::hash::{sha256_file, sha256_hex};
-use crate::common::http::{build_http_client, percent_encode_query};
+use crate::common::http::{build_http_client, get_bytes_with_retry, percent_encode_query};
 use crate::common::provenance::AxisBSyncReport;
 
-pub const MAPAS_CULTURAIS_API_URL: &str = "https://mapas.cultura.gov.br/api/space/find";
+pub const MAPAS_CULTURAIS_API_URL: &str = "https://mapa.cultura.gov.br/api/space/find";
 const MAX_SPACES_PER_MUNICIPALITY: usize = 300;
-const PAGE_SIZE: usize = 150;
+const PAGE_SIZE: usize = 200;
+const MAX_UF_PAGES: usize = 30;
 
 #[derive(Debug, Clone)]
 pub struct CulturalSpaceRecord {
@@ -343,12 +344,48 @@ fn persist_municipality_spaces_db(
     })
 }
 
+async fn fetch_uf_mapas_culturais(
+    client: &reqwest::Client,
+    uf: &str,
+) -> Result<(Vec<CulturalSpaceRecord>, String, String), String> {
+    let mut all = Vec::new();
+    let mut hasher_input = Vec::new();
+    let uf_enc = percent_encode_query(uf);
+    let first_url = format!(
+        "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&@limit={PAGE_SIZE}&@page=1"
+    );
+
+    for page in 1..=MAX_UF_PAGES {
+        let url = format!(
+            "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&@limit={PAGE_SIZE}&@page={page}"
+        );
+        let (status, body_bytes) = get_bytes_with_retry(client, &url, &[], 2)
+            .await
+            .map_err(|e| format!("Falha HTTP Mapas Culturais ({uf}): {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("Mapas Culturais ({uf}) retornou status HTTP {status}"));
+        }
+        let body = String::from_utf8_lossy(&body_bytes);
+        hasher_input.extend_from_slice(&body_bytes);
+        let chunk = parse_mapas_culturais_json_items(&body)?;
+        let n = chunk.len();
+        all.extend(chunk);
+        if n < PAGE_SIZE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+
+    let digest = sha256_hex(&hasher_input);
+    Ok((all, digest, first_url))
+}
+
 async fn fetch_municipality_mapas_culturais(
     client: &reqwest::Client,
     mun: &TargetMunicipality,
 ) -> Result<(Vec<CulturalSpaceRecord>, String, String), String> {
     let mut all = Vec::new();
-    let mut hasher_input = String::new();
+    let mut hasher_input = Vec::new();
     let mun_enc = percent_encode_query(&mun.name);
     let uf_enc = percent_encode_query(&mun.uf);
     let first_url = format!(
@@ -359,22 +396,14 @@ async fn fetch_municipality_mapas_culturais(
         let url = format!(
             "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&En_Municipio=ILIKE({mun_enc})&@limit={PAGE_SIZE}&@page={page}"
         );
-        let resp = client
-            .get(&url)
-            .send()
+        let (status, body_bytes) = get_bytes_with_retry(client, &url, &[], 2)
             .await
             .map_err(|e| format!("Falha HTTP Mapas Culturais: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Mapas Culturais retornou status HTTP {}",
-                resp.status()
-            ));
+        if !(200..300).contains(&status) {
+            return Err(format!("Mapas Culturais retornou status HTTP {status}"));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("Erro ao ler corpo Mapas Culturais: {e}"))?;
-        hasher_input.push_str(&body);
+        let body = String::from_utf8_lossy(&body_bytes);
+        hasher_input.extend_from_slice(&body_bytes);
         let chunk = parse_mapas_culturais_json_items(&body)?;
         let n = chunk.len();
         all.extend(chunk);
@@ -383,7 +412,7 @@ async fn fetch_municipality_mapas_culturais(
         }
     }
 
-    let digest = sha256_hex(hasher_input.as_bytes());
+    let digest = sha256_hex(&hasher_input);
     Ok((all, digest, first_url))
 }
 
@@ -558,45 +587,111 @@ pub async fn sync_mapas_culturais_db(
     let client = build_http_client(30)
         .map_err(|e| StoreError::BadRequest(format!("Erro HTTP client Mapas Culturais: {e}")))?;
 
-    for mun in &selected {
-        match fetch_municipality_mapas_culturais(&client, mun).await {
-            Ok((spaces, digest, src_url)) => {
-                rep.records_read += spaces.len();
-                let (ins, b_matches) = persist_municipality_spaces_db(
-                    db,
-                    mun,
-                    &spaces,
-                    &digest,
-                    &src_url,
-                    &now,
-                )?;
-                rep.bairro_matches += b_matches;
-                if spaces.is_empty() {
-                    rep.municipalities_measured_zero += 1;
-                } else {
-                    rep.municipalities_ingested += 1;
-                    rep.facilities_upserted += ins;
+    // Se houver poucos alvos explícitos (--limit <= 5), consulta por município; caso contrário,
+    // pagina em lote por UF (<= 27 UFs) para cobrir centenas de cidades rapidamente.
+    if selected.len() <= 5 {
+        for mun in &selected {
+            match fetch_municipality_mapas_culturais(&client, mun).await {
+                Ok((spaces, digest, src_url)) => {
+                    rep.records_read += spaces.len();
+                    let (ins, b_matches) = persist_municipality_spaces_db(
+                        db,
+                        mun,
+                        &spaces,
+                        &digest,
+                        &src_url,
+                        &now,
+                    )?;
+                    rep.bairro_matches += b_matches;
+                    if spaces.is_empty() {
+                        rep.municipalities_measured_zero += 1;
+                    } else {
+                        rep.municipalities_ingested += 1;
+                        rep.facilities_upserted += ins;
+                    }
+                }
+                Err(err_msg) => {
+                    rep.municipalities_unavailable += 1;
+                    upsert_data_provenance_db(
+                        db,
+                        &mun.id,
+                        "B",
+                        "mapas_culturais",
+                        "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
+                        "source_unavailable",
+                        None,
+                        0,
+                        Some(MAPAS_CULTURAIS_API_URL),
+                        None,
+                        &err_msg,
+                        &now,
+                    )?;
                 }
             }
-            Err(err_msg) => {
-                rep.municipalities_unavailable += 1;
-                upsert_data_provenance_db(
-                    db,
-                    &mun.id,
-                    "B",
-                    "mapas_culturais",
-                    "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
-                    "source_unavailable",
-                    None,
-                    0,
-                    Some(MAPAS_CULTURAIS_API_URL),
-                    None,
-                    &err_msg,
-                    &now,
-                )?;
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    } else {
+        let mut by_uf: BTreeMap<String, Vec<&TargetMunicipality>> = BTreeMap::new();
+        for mun in &selected {
+            by_uf.entry(mun.uf.clone()).or_default().push(mun);
+        }
+
+        for (uf, uf_muns) in by_uf {
+            match fetch_uf_mapas_culturais(&client, &uf).await {
+                Ok((uf_spaces, digest, src_url)) => {
+                    rep.records_read += uf_spaces.len();
+                    let mut by_mun_name: HashMap<String, Vec<CulturalSpaceRecord>> = HashMap::new();
+                    for rec in uf_spaces {
+                        if let Some(ref m_name) = rec.municipality {
+                            by_mun_name
+                                .entry(normalize_pt_ascii(m_name))
+                                .or_default()
+                                .push(rec);
+                        }
+                    }
+                    for mun in uf_muns {
+                        let spaces = by_mun_name
+                            .remove(&normalize_pt_ascii(&mun.name))
+                            .unwrap_or_default();
+                        let (ins, b_matches) = persist_municipality_spaces_db(
+                            db,
+                            mun,
+                            &spaces,
+                            &digest,
+                            &src_url,
+                            &now,
+                        )?;
+                        rep.bairro_matches += b_matches;
+                        if spaces.is_empty() {
+                            rep.municipalities_measured_zero += 1;
+                        } else {
+                            rep.municipalities_ingested += 1;
+                            rep.facilities_upserted += ins;
+                        }
+                    }
+                }
+                Err(err_msg) => {
+                    for mun in uf_muns {
+                        rep.municipalities_unavailable += 1;
+                        upsert_data_provenance_db(
+                            db,
+                            &mun.id,
+                            "B",
+                            "mapas_culturais",
+                            "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
+                            "source_unavailable",
+                            None,
+                            0,
+                            Some(MAPAS_CULTURAIS_API_URL),
+                            None,
+                            &err_msg,
+                            &now,
+                        )?;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     rep.detail = format!(

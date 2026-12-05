@@ -1,0 +1,334 @@
+//! Conector Oficial IBGE Censo 2022 SIDRA Extras em Lote Nacional (`N6[all]`) — Eixo C.
+//!
+//! Coleta em 1 requisição por tabela todos os 5.570 municípios brasileiros:
+//! - Tabela `6803`: Abastecimento de água por rede geral (%)
+//! - Tabela `6805`: Esgotamento sanitário adequado (%)
+//! - Tabela `6892`: Coleta de lixo (%)
+//! - Tabela `9543`: Taxa de alfabetização 15+ (%)
+//! - Tabela `9578`: População quilombola (absoluta e %)
+//! - Tabela `9718`: População indígena (absoluta e %)
+//! - Tabela `9883`: Favelas e Comunidades Urbanas (quantidade de aglomerados)
+
+use std::collections::{BTreeSet, HashMap};
+
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::common::hash::sha256_hex;
+use crate::common::http::{build_http_client, get_bytes_with_retry};
+
+pub const IBGE_AGUA_6803_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/6803/periodos/2022/variaveis/1000381?localidades=N6[all]&classificacao=1821[72144]";
+pub const IBGE_ESGOTO_6805_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/6805/periodos/2022/variaveis/1000381?localidades=N6[all]&classificacao=11558[46290]";
+pub const IBGE_LIXO_6892_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/6892/periodos/2022/variaveis/1000381?localidades=N6[all]&classificacao=67[2520]";
+pub const IBGE_ALFABETIZACAO_9543_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/9543/periodos/2022/variaveis/2513?localidades=N6[all]";
+pub const IBGE_QUILOMBOLA_9578_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/9578/periodos/2022/variaveis/4709|1004709?localidades=N6[all]";
+pub const IBGE_INDIGENA_9718_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/9718/periodos/2022/variaveis/350|1000350?localidades=N6[all]";
+pub const IBGE_FAVELAS_9883_URL: &str =
+    "https://servicodados.ibge.gov.br/api/v3/agregados/9883/periodos/2022/variaveis/9910?localidades=N6[all]";
+
+#[derive(Debug, Clone)]
+pub struct ExtraMetricPoint {
+    pub ibge7: String,
+    pub metric_key: &'static str,
+    pub value: f64,
+    pub unit: &'static str,
+    pub source_name: &'static str,
+    pub source_url: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IbgeExtrasSyncReport {
+    pub tables_succeeded: usize,
+    pub municipalities_touched: usize,
+    pub indicators_upserted: usize,
+    pub payload_sha256: Option<String>,
+}
+
+/// Faz o parsing de resposta JSON do IBGE Agregados v3 (`N6[all]`) mapeando `(var_id -> metric_key, unit)`.
+pub(crate) fn parse_ibge_sidra_vars_payload(
+    raw_bytes: &[u8],
+    var_specs: &[(&str, &'static str, &'static str)],
+    source_name: &'static str,
+    source_url: &'static str,
+) -> Vec<ExtraMetricPoint> {
+    let Ok(Value::Array(vars)) = serde_json::from_slice::<Value>(raw_bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for var_obj in vars {
+        let var_id = match var_obj.get("id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        let Some(&(_, metric_key, unit)) = var_specs.iter().find(|&&(vid, _, _)| vid == var_id) else {
+            continue;
+        };
+        let Some(series) = var_obj
+            .pointer("/resultados/0/series")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for s in series {
+            let Some(ibge7) = s.pointer("/localidade/id").and_then(Value::as_str) else {
+                continue;
+            };
+            if ibge7.len() != 7 {
+                continue;
+            }
+            let Some(val) = s
+                .pointer("/serie/2022")
+                .and_then(Value::as_str)
+                .and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok())
+            else {
+                continue;
+            };
+            if val.is_finite() && val >= 0.0 {
+                out.push(ExtraMetricPoint {
+                    ibge7: ibge7.to_owned(),
+                    metric_key,
+                    value: val,
+                    unit,
+                    source_name,
+                    source_url,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn persist_ibge_extras_points_db(
+    db: &CivicSqlDb,
+    points: &[ExtraMetricPoint],
+    payload_sha256: &str,
+) -> StoreResult<IbgeExtrasSyncReport> {
+    let mun_by_ibge: HashMap<String, String> = db
+        .query_rows(
+            "SELECT ibge_code, id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<HashMap<_, _>>>()?;
+
+    let now = utc_now_iso();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut counts_by_tid: HashMap<String, i64> = HashMap::new();
+    let mut upserted = 0_usize;
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 2022, ?5, ?6, ?7)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            updated_at = excluded.updated_at";
+
+    db.in_transaction(|tx| {
+        for pt in points {
+            let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
+                continue;
+            };
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from(pt.metric_key),
+                    SqlParam::Int(crate::common::scale_metric_x10000(pt.value)),
+                    SqlParam::from(pt.unit),
+                    SqlParam::from(pt.source_name),
+                    SqlParam::from(pt.source_url),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            upserted += 1;
+            touched.insert(tid.clone());
+            *counts_by_tid.entry(tid.clone()).or_insert(0) += 1;
+        }
+
+        for (tid, cnt) in &counts_by_tid {
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "C",
+                "ibge_censo2022_extras",
+                "IBGE Censo 2022 — Água, Lixo, Quilombolas, Indígenas e Favelas (SIDRA Lote)",
+                "ingested",
+                Some(2022),
+                *cnt,
+                Some(IBGE_AGUA_6803_URL),
+                Some(payload_sha256),
+                &format!("{cnt} métricas territoriais extras do Censo 2022 ingeridas em lote N6[all]."),
+                &now,
+            )?;
+        }
+
+        Ok(())
+    })?;
+
+    Ok(IbgeExtrasSyncReport {
+        tables_succeeded: 0,
+        municipalities_touched: touched.len(),
+        indicators_upserted: upserted,
+        payload_sha256: Some(payload_sha256.to_owned()),
+    })
+}
+
+/// Baixa todas as tabelas extras do Censo 2022 SIDRA (`N6[all]`) e grava em `territory_indicators`.
+pub async fn sync_ibge_censo_extras_db(
+    db: &CivicSqlDb,
+    online: bool,
+) -> StoreResult<IbgeExtrasSyncReport> {
+    db.init_schema()?;
+    if !online {
+        return Ok(IbgeExtrasSyncReport {
+            tables_succeeded: 0,
+            municipalities_touched: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+        });
+    }
+
+    let client = build_http_client(45)
+        .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP IBGE Extras: {e}")))?;
+
+    type Spec<'a> = (&'a str, &'a [(&'a str, &'static str, &'static str)], &'static str);
+    let specs: [Spec<'_>; 7] = [
+        (
+            IBGE_AGUA_6803_URL,
+            &[("1000381", "abastecimento_agua_rede_pct", "pct")],
+            "IBGE Censo Demográfico 2022 — Abastecimento de Água (Tabela 6803)",
+        ),
+        (
+            IBGE_ESGOTO_6805_URL,
+            &[("1000381", "saneamento_adequado_pct", "pct")],
+            "IBGE Censo Demográfico 2022 — Saneamento (Tabela 6805)",
+        ),
+        (
+            IBGE_LIXO_6892_URL,
+            &[("1000381", "coleta_lixo_pct", "pct")],
+            "IBGE Censo Demográfico 2022 — Coleta de Lixo (Tabela 6892)",
+        ),
+        (
+            IBGE_ALFABETIZACAO_9543_URL,
+            &[("2513", "taxa_alfabetizacao_pct", "pct")],
+            "IBGE Censo Demográfico 2022 — Alfabetização (Tabela 9543)",
+        ),
+        (
+            IBGE_QUILOMBOLA_9578_URL,
+            &[
+                ("4709", "populacao_quilombola", "hab"),
+                ("1004709", "populacao_quilombola_pct", "pct"),
+            ],
+            "IBGE Censo Demográfico 2022 — População Quilombola (Tabela 9578)",
+        ),
+        (
+            IBGE_INDIGENA_9718_URL,
+            &[
+                ("350", "populacao_indigena", "hab"),
+                ("1000350", "populacao_indigena_pct", "pct"),
+            ],
+            "IBGE Censo Demográfico 2022 — População Indígena (Tabela 9718)",
+        ),
+        (
+            IBGE_FAVELAS_9883_URL,
+            &[("9910", "favelas_comunidades_urbanas_qtd", "unidades")],
+            "IBGE Censo Demográfico 2022 — Favelas e Comunidades Urbanas (Tabela 9883)",
+        ),
+    ];
+
+    let mut all_points = Vec::new();
+    let mut combined_bytes = Vec::new();
+    let mut tables_succeeded = 0_usize;
+
+    for (url, var_specs, src_name) in specs {
+        if let Ok((status, bytes)) = get_bytes_with_retry(&client, url, &[], 2).await
+            && (200..300).contains(&status)
+        {
+            let pts = parse_ibge_sidra_vars_payload(&bytes, var_specs, src_name, url);
+            if !pts.is_empty() {
+                tables_succeeded += 1;
+                combined_bytes.extend_from_slice(&bytes);
+                all_points.extend(pts);
+            }
+        }
+    }
+
+    if all_points.is_empty() {
+        return Err(StoreError::BadRequest(String::from(
+            "Nenhuma tabela extra do IBGE SIDRA respondeu HTTP 200.",
+        )));
+    }
+
+    let hash = sha256_hex(&combined_bytes);
+    let mut rep = persist_ibge_extras_points_db(db, &all_points, &hash)?;
+    rep.tables_succeeded = tables_succeeded;
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parses_sidra_extras_and_persists_indicators_with_provenance() {
+        let fixture = br#"[
+            {
+                "id": "4709",
+                "resultados": [{
+                    "series": [
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "1234"}},
+                        {"localidade": {"id": "3550308"}, "serie": {"2022": "-"}}
+                    ]
+                }]
+            },
+            {
+                "id": "1004709",
+                "resultados": [{
+                    "series": [
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "0.08"}}
+                    ]
+                }]
+            }
+        ]"#;
+        let pts = parse_ibge_sidra_vars_payload(
+            fixture,
+            &[
+                ("4709", "populacao_quilombola", "hab"),
+                ("1004709", "populacao_quilombola_pct", "pct"),
+            ],
+            "IBGE Quilombola 9578",
+            IBGE_QUILOMBOLA_9578_URL,
+        );
+        assert_eq!(pts.len(), 2);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_ibge_extras_points_db(&db, &pts, &sha256_hex(fixture)).expect("persist");
+        assert_eq!(rep.municipalities_touched, 1);
+        assert_eq!(rep.indicators_upserted, 2);
+    }
+}

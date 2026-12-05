@@ -2,21 +2,31 @@
 
 use std::path::{Path, PathBuf};
 
+use capiba_etl::connectors::amendments::sync_transferegov_emendas_batch_db;
+use capiba_etl::connectors::capag::sync_capag_db;
+use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
+use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
+use capiba_etl::connectors::cnes::sync_cnes_batch_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
-use capiba_etl::connectors::ibge::ingest_ibge_official_bairros_db;
+use capiba_etl::connectors::ibge::{
+    ingest_ibge_official_bairros_db, sync_ibge_censo2022_ages_batch_db,
+};
+use capiba_etl::connectors::ibge_extras::sync_ibge_censo_extras_db;
 use capiba_etl::connectors::ibge_malhas_bairros::{
     sync_ibge_bairros_geojson_db, sync_ibge_multilayer_rural_batch_db,
 };
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
+use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
 use capiba_etl::connectors::mapas_culturais::{
     import_mapas_culturais_json_db, sync_mapas_culturais_db,
 };
 use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
-use capiba_etl::connectors::pncp::sync_pncp_and_qsa_db;
+use capiba_etl::connectors::pncp::sync_pncp_and_qsa_with_limit_db;
 use capiba_etl::connectors::qsa::sync_qsa_for_contractors_db;
 use capiba_etl::connectors::senado::ingest_senado_mandates_db;
+use capiba_etl::connectors::siconfi::sync_siconfi_batch_db;
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
 use capiba_etl::connectors::tse::{
@@ -381,6 +391,16 @@ async fn main() {
     let mut sync_oscs = false;
     let mut sync_inep = false;
     let mut sync_sipia = false;
+    let mut sync_ibge_9514 = false;
+    let mut sync_siconfi = false;
+    let mut sync_cnes = false;
+    let mut sync_amendments = false;
+    let mut sync_cgu_sancoes = false;
+    let mut sync_capag = false;
+    let mut sync_ibge_extras = false;
+    let mut sync_cgu_emendas = false;
+    let mut sync_ipea = false;
+    let mut sync_inpe = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
     let mut import_inep: Option<PathBuf> = None;
@@ -428,6 +448,20 @@ async fn main() {
             "--sync-oscs" => sync_oscs = true,
             "--sync-inep" => sync_inep = true,
             "--sync-sipia" => sync_sipia = true,
+            "--sync-ibge-9514" => sync_ibge_9514 = true,
+            "--sync-siconfi" => sync_siconfi = true,
+            "--sync-cnes" => sync_cnes = true,
+            "--sync-amendments" => sync_amendments = true,
+            "--sync-cgu-sancoes" => sync_cgu_sancoes = true,
+            "--sync-capag" => sync_capag = true,
+            "--sync-ibge-extras" => sync_ibge_extras = true,
+            "--sync-cgu-emendas" => sync_cgu_emendas = true,
+            "--sync-ipea" => sync_ipea = true,
+            "--sync-inpe" => sync_inpe = true,
+            "--sync-ipea-inpe" => {
+                sync_ipea = true;
+                sync_inpe = true;
+            }
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
             "--years" => {
@@ -628,8 +662,125 @@ async fn main() {
         }
     }
 
+    if sync_ibge_9514 {
+        match sync_ibge_censo2022_ages_batch_db(&db, opts.online, false).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IBGE Censo 2022 (Tabela 9514): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_siconfi {
+        match sync_siconfi_batch_db(&db, opts.online, city_uf.as_deref(), batch_limit).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar SICONFI LOA: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_cnes {
+        match sync_cnes_batch_db(&db, opts.online, city_uf.as_deref(), batch_limit).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar CNES/DataSUS: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_amendments {
+        match sync_transferegov_emendas_batch_db(&db, opts.online, city_uf.as_deref()).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Emendas TransfereGov: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_cgu_sancoes {
+        match sync_cgu_sancoes_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar CGU Sanções (CEIS/CNEP/CEPIM): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_capag {
+        match sync_capag_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Tesouro CAPAG 2026: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ibge_extras {
+        match sync_ibge_censo_extras_db(&db, opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IBGE Censo 2022 Extras: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_cgu_emendas {
+        match sync_cgu_emendas_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar CGU Emendas Parlamentares: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ipea || sync_inpe {
+        match sync_ipea_inpe_db(&db, std::path::Path::new("data/raw"), opts.online, sync_ipea, sync_inpe).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IPEA Data / INPE BDQueimadas: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if sync_pncp {
-        match sync_pncp_and_qsa_db(&db, opts.online, city_uf.as_deref(), 5).await {
+        match sync_pncp_and_qsa_with_limit_db(&db, opts.online, city_uf.as_deref(), 5, batch_limit).await {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 return;

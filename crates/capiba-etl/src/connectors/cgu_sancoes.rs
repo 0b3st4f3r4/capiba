@@ -1,0 +1,660 @@
+//! Conector Oficial CGU — Sanções Federais (CEIS, CNEP e CEPIM — Eixo A + Antifraude).
+//!
+//! Política estrita Zero-PII / LGPD:
+//! - Em CEIS e CNEP, filtra exclusivamente `TIPO DE PESSOA == "J"` (Pessoa Jurídica / CNPJ 14 dígitos),
+//!   descartando integralmente registros de Pessoa Física (`CPF`).
+//! - Cruza CNPJs sancionados contra `contractors` (contratos PNCP) e `public_facilities` (`osc`),
+//!   enriquecendo `metadata_json` e gravando indicadores/proveniência auditável no Eixo A.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::upsert_data_provenance_db;
+use chrono::{Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::common::csv::{
+    decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
+    parse_delimited_line,
+};
+use crate::common::hash::{hash_multiple_files, sha256_hex};
+use crate::common::http::{
+    build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
+};
+use crate::common::merge_json_objects;
+
+const CGU_PORTAL_BASE: &str = "https://portaldatransparencia.gov.br/download-de-dados";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CguSanctionRecord {
+    pub registry: String, // "CEIS" | "CNEP" | "CEPIM"
+    pub cnpj: String,
+    pub entity_name: String,
+    pub sanction_code: String,
+    pub category: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub sanctioning_organ: Option<String>,
+    pub uf: Option<String>,
+    pub fine_cents: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CguSanctionsSyncReport {
+    pub ceis_pj_records: usize,
+    pub cnep_pj_records: usize,
+    pub cepim_records: usize,
+    pub unique_sanctioned_cnpjs: usize,
+    pub matched_contractors: usize,
+    pub matched_osc_facilities: usize,
+    pub territories_flagged: usize,
+    pub payload_sha256: Option<String>,
+    pub source_url: String,
+}
+
+fn parse_brl_cents_opt(raw: Option<&str>) -> Option<i64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let clean = s.replace('.', "").replace(',', ".");
+    let val = clean.parse::<f64>().ok()?;
+    (val >= 0.0).then(|| (val * 100.0).round() as i64)
+}
+
+/// Extrai datas `YYYYMMDD` anunciadas em `arquivos.push({"ano":"2026","mes":"12","dia":"04",...})`
+/// na página oficial de downloads da CGU.
+pub(crate) fn extract_latest_cgu_date_yyyymmdd(html: &str) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find("\"ano\"") {
+        let start = pos + rel;
+        let window_end = (start + 220).min(html.len());
+        let snippet = &html[start..window_end];
+        let extract_field = |key: &str| -> Option<String> {
+            let kpat = format!("\"{key}\"");
+            let kidx = snippet.find(&kpat)?;
+            let after = &snippet[kidx + kpat.len()..];
+            let q1 = after.find('"')?;
+            let rest = &after[q1 + 1..];
+            let q2 = rest.find('"')?;
+            let val: String = rest[..q2].chars().filter(|c| c.is_ascii_digit()).collect();
+            (!val.is_empty()).then_some(val)
+        };
+        if let (Some(ano), Some(mes), Some(dia)) = (
+            extract_field("ano"),
+            extract_field("mes"),
+            extract_field("dia"),
+        ) && ano.len() == 4
+            && mes.len() <= 2
+            && dia.len() <= 2
+        {
+            candidates.push(format!("{ano}{:0>2}{:0>2}", mes, dia));
+        }
+        pos = start + 5;
+    }
+    candidates.into_iter().max()
+}
+
+/// Faz o parsing de CSV do CEIS/CNEP (filtrando estritamente `TIPO DE PESSOA == "J"`).
+pub(crate) fn parse_cgu_ceis_cnep_csv(raw_bytes: &[u8], registry: &str) -> Vec<CguSanctionRecord> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+    let find_col = |names: &[&str]| names.iter().find_map(|&n| headers.get(n).copied());
+
+    let i_tipo = find_col(&["tipo_de_pessoa", "tipo_pessoa"]);
+    let i_doc = find_col(&["cpf_ou_cnpj_do_sancionado", "cnpj", "cpf_cnpj"]);
+    let i_nome = find_col(&["nome_do_sancionado", "razao_social", "nome"]);
+    let i_cod = find_col(&["codigo_da_sancao", "codigo_sancao"]);
+    let i_cat = find_col(&["categoria_da_sancao", "tipo_de_sancao", "categoria"]);
+    let i_ini = find_col(&["data_inicio_sancao", "data_inicio_da_sancao"]);
+    let i_fim = find_col(&["data_final_sancao", "data_fim_sancao"]);
+    let i_org = find_col(&["orgao_sancionador"]);
+    let i_uf = find_col(&["uf_orgao_sancionador", "uf"]);
+    let i_multa = find_col(&["valor_da_multa", "valor_multa"]);
+
+    let mut out = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let get = |idx: Option<usize>| -> Option<String> {
+            idx.and_then(|i| cols.get(i))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        // Zero-PII: rejeita Pessoa Física (CPF)
+        let tipo = get(i_tipo).unwrap_or_default().to_uppercase();
+        if tipo != "J" && !tipo.starts_with("JUR") {
+            continue;
+        }
+        let cnpj = digits_only(&get(i_doc).unwrap_or_default());
+        if cnpj.len() != 14 {
+            continue;
+        }
+        let entity_name = get(i_nome).unwrap_or_else(|| format!("CNPJ {cnpj}"));
+        let sanction_code = get(i_cod).unwrap_or_else(|| format!("{registry}-{cnpj}"));
+        let category = get(i_cat).unwrap_or_else(|| String::from(registry));
+        out.push(CguSanctionRecord {
+            registry: String::from(registry),
+            cnpj,
+            entity_name,
+            sanction_code,
+            category,
+            start_date: get(i_ini),
+            end_date: get(i_fim),
+            sanctioning_organ: get(i_org),
+            uf: get(i_uf).map(|u| u.to_uppercase()),
+            fine_cents: parse_brl_cents_opt(get(i_multa).as_deref()),
+        });
+    }
+    out
+}
+
+/// Faz o parsing de CSV do CEPIM (entidades privadas sem fins lucrativos impedidas).
+pub(crate) fn parse_cgu_cepim_csv(raw_bytes: &[u8]) -> Vec<CguSanctionRecord> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+    let find_col = |names: &[&str]| names.iter().find_map(|&n| headers.get(n).copied());
+
+    let i_cnpj = find_col(&["cnpj_entidade", "cnpj", "cnpj_da_entidade"]);
+    let i_nome = find_col(&["nome_entidade", "entidade", "nome"]);
+    let i_conv = find_col(&["numero_convenio", "convenio"]);
+    let i_org = find_col(&["orgao_concedente", "orgao"]);
+    let i_mot = find_col(&["motivo_do_impedimento", "motivo"]);
+
+    let mut out = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let get = |idx_opt: Option<usize>| -> Option<String> {
+            idx_opt
+                .and_then(|i| cols.get(i))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let cnpj = digits_only(&get(i_cnpj).unwrap_or_default());
+        if cnpj.len() != 14 {
+            continue;
+        }
+        let entity_name = get(i_nome).unwrap_or_else(|| format!("Entidade {cnpj}"));
+        let conv = get(i_conv).unwrap_or_else(|| format!("CEPIM-{}", idx + 1));
+        out.push(CguSanctionRecord {
+            registry: String::from("CEPIM"),
+            cnpj,
+            entity_name,
+            sanction_code: conv,
+            category: get(i_mot).unwrap_or_else(|| String::from("Impedimento CEPIM")),
+            start_date: None,
+            end_date: None,
+            sanctioning_organ: get(i_org),
+            uf: None,
+            fine_cents: None,
+        });
+    }
+    out
+}
+
+fn read_first_csv_from_zip(zip_path: &Path) -> StoreResult<Vec<u8>> {
+    let f = File::open(zip_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
+    let mut archive = zip::ZipArchive::new(f)
+        .map_err(|e| StoreError::BadRequest(format!("ZIP CGU inválido ({}): {e}", zip_path.display())))?;
+    if archive.is_empty() {
+        return Err(StoreError::BadRequest(format!("ZIP vazio: {}", zip_path.display())));
+    }
+    let mut buf = Vec::new();
+    archive
+        .by_index(0)
+        .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP CGU: {e}")))?
+        .read_to_end(&mut buf)
+        .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV CGU: {e}")))?;
+    Ok(buf)
+}
+
+async fn download_cgu_registry_zip(
+    client: &reqwest::Client,
+    registry_slug: &str,
+    dest_path: &Path,
+) -> StoreResult<(String, String)> {
+    let page_url = format!("{CGU_PORTAL_BASE}/{registry_slug}");
+    let mut candidate_urls = Vec::new();
+    if let Ok((status, html_bytes)) = get_bytes_with_retry(client, &page_url, &[], 1).await
+        && (200..300).contains(&status)
+    {
+        let html = String::from_utf8_lossy(&html_bytes);
+        if let Some(ymd) = extract_latest_cgu_date_yyyymmdd(&html) {
+            candidate_urls.push(format!("{CGU_PORTAL_BASE}/{registry_slug}/{ymd}"));
+        }
+    }
+    let today = Utc::now().date_naive();
+    for back in 0..=4_i64 {
+        let d = (today - ChronoDuration::days(back)).format("%Y%m%d").to_string();
+        let u = format!("{CGU_PORTAL_BASE}/{registry_slug}/{d}");
+        if !candidate_urls.contains(&u) {
+            candidate_urls.push(u);
+        }
+    }
+    let refs: Vec<&str> = candidate_urls.iter().map(String::as_str).collect();
+    stream_download_to_cache(client, &refs, dest_path)
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Falha download CGU {registry_slug}: {e}")))
+}
+
+pub fn persist_cgu_sanctions_db(
+    db: &CivicSqlDb,
+    records: &[CguSanctionRecord],
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<CguSanctionsSyncReport> {
+    let mut ceis_cnt = 0_usize;
+    let mut cnep_cnt = 0_usize;
+    let mut cepim_cnt = 0_usize;
+    let mut by_cnpj: HashMap<String, Vec<&CguSanctionRecord>> = HashMap::new();
+
+    for rec in records {
+        match rec.registry.as_str() {
+            "CEIS" => ceis_cnt += 1,
+            "CNEP" => cnep_cnt += 1,
+            "CEPIM" => cepim_cnt += 1,
+            _ => {}
+        }
+        by_cnpj.entry(rec.cnpj.clone()).or_default().push(rec);
+    }
+
+    let now = utc_now_iso();
+    let contractors: Vec<(String, String, String)> = db
+        .query_rows(
+            "SELECT id, cnpj, COALESCE(metadata_json, '{}') FROM contractors",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let osc_facilities: Vec<(String, String, String, String)> = db
+        .query_rows(
+            "SELECT id, territory_id, COALESCE(external_id, ''), COALESCE(metadata_json, '{}')
+             FROM public_facilities WHERE facility_type = 'osc'",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| {
+            Ok((
+                r.get_string(0)?,
+                r.get_string(1)?,
+                r.get_string(2)?,
+                r.get_string(3)?,
+            ))
+        })
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let contract_terrs: Vec<(String, String)> = db
+        .query_rows(
+            "SELECT DISTINCT pc.contractor_id, pc.territory_id
+             FROM public_contracts pc",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let mut terrs_by_contractor: HashMap<String, Vec<String>> = HashMap::new();
+    let mut active_contract_terrs: BTreeSet<String> = BTreeSet::new();
+    for (cid, tid) in contract_terrs {
+        active_contract_terrs.insert(tid.clone());
+        terrs_by_contractor.entry(cid).or_default().push(tid);
+    }
+
+    let mut matched_contractors = 0_usize;
+    let mut matched_osc_facilities = 0_usize;
+    let mut sanctioned_count_by_terr: HashMap<String, HashSet<String>> = HashMap::new();
+
+    db.in_transaction(|tx| {
+        for (cid, cnpj_raw, existing_meta) in &contractors {
+            let cnpj_14 = digits_only(cnpj_raw);
+            if let Some(hits) = by_cnpj.get(&cnpj_14) {
+                matched_contractors += 1;
+                let sanctions_json: Vec<Value> = hits
+                    .iter()
+                    .take(15)
+                    .map(|h| {
+                        json!({
+                            "registry": h.registry,
+                            "code": h.sanction_code,
+                            "category": h.category,
+                            "start_date": h.start_date,
+                            "end_date": h.end_date,
+                            "organ": h.sanctioning_organ,
+                            "uf": h.uf,
+                            "fine_cents": h.fine_cents,
+                        })
+                    })
+                    .collect();
+                let overlay = json!({
+                    "cgu_sanctioned": true,
+                    "cgu_sanctions_count": hits.len(),
+                    "cgu_sanctions": sanctions_json,
+                    "cgu_payload_sha256": payload_sha256,
+                    "cgu_checked_at": now,
+                })
+                .to_string();
+                let merged = merge_json_objects(existing_meta, &overlay);
+                tx.execute(
+                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(merged), SqlParam::from(cid)],
+                )?;
+                if let Some(tids) = terrs_by_contractor.get(cid) {
+                    for tid in tids {
+                        sanctioned_count_by_terr
+                            .entry(tid.clone())
+                            .or_default()
+                            .insert(cid.clone());
+                    }
+                }
+            }
+        }
+
+        for (fid, tid, ext_id, existing_meta) in &osc_facilities {
+            let cnpj_14 = digits_only(ext_id);
+            if cnpj_14.len() == 14
+                && let Some(hits) = by_cnpj.get(&cnpj_14)
+            {
+                matched_osc_facilities += 1;
+                let sanctions_json: Vec<Value> = hits
+                    .iter()
+                    .take(10)
+                    .map(|h| {
+                        json!({
+                            "registry": h.registry,
+                            "code": h.sanction_code,
+                            "category": h.category,
+                            "organ": h.sanctioning_organ,
+                        })
+                    })
+                    .collect();
+                let overlay = json!({
+                    "cgu_sanctioned": true,
+                    "cgu_sanctions_count": hits.len(),
+                    "cgu_sanctions": sanctions_json,
+                    "cgu_checked_at": now,
+                })
+                .to_string();
+                let merged = merge_json_objects(existing_meta, &overlay);
+                tx.execute(
+                    "UPDATE public_facilities SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    &[SqlParam::from(merged), SqlParam::from(&now), SqlParam::from(fid)],
+                )?;
+                sanctioned_count_by_terr
+                    .entry(tid.clone())
+                    .or_default()
+                    .insert(fid.clone());
+            }
+        }
+
+        let ind_sql = "INSERT INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                source_name, source_url, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 2026, 'CGU / Portal da Transparência — CEIS/CNEP/CEPIM', ?5, ?6)
+             ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                metric_value_x10000 = excluded.metric_value_x10000,
+                updated_at = excluded.updated_at";
+
+        for (key, val) in [
+            ("cgu_ceis_pj_total", ceis_cnt as f64),
+            ("cgu_cnep_pj_total", cnep_cnt as f64),
+            ("cgu_cepim_total", cepim_cnt as f64),
+        ] {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from("br"),
+                    SqlParam::from(key),
+                    SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                    SqlParam::from("entidades"),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&now),
+                ],
+            )?;
+        }
+
+        upsert_data_provenance_db(
+            tx,
+            "br",
+            "A",
+            "cgu_ceis_cnep_cepim",
+            "CGU / Portal da Transparência — CEIS, CNEP e CEPIM (PJ Antifraude)",
+            "ingested",
+            Some(2026),
+            records.len() as i64,
+            Some(source_url),
+            Some(payload_sha256),
+            &format!(
+                "CEIS PJ={ceis_cnt}, CNEP PJ={cnep_cnt}, CEPIM={cepim_cnt}; contratadas cruzadas={matched_contractors}, OSCs cruzadas={matched_osc_facilities}."
+            ),
+            &now,
+        )?;
+
+        let mut all_checked_terrs: BTreeSet<String> = active_contract_terrs;
+        for tid in sanctioned_count_by_terr.keys() {
+            all_checked_terrs.insert(tid.clone());
+        }
+        for tid in &all_checked_terrs {
+            let hits = sanctioned_count_by_terr.get(tid).map_or(0, HashSet::len);
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("contratadas_sancionadas_cgu_count"),
+                    SqlParam::Int(crate::common::scale_metric_x10000(hits as f64)),
+                    SqlParam::from("entidades"),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            let status = if hits > 0 { "ingested" } else { "measured_zero" };
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "A",
+                "cgu_ceis_cnep_cepim",
+                "CGU / Portal da Transparência — CEIS, CNEP e CEPIM (PJ Antifraude)",
+                status,
+                Some(2026),
+                hits as i64,
+                Some(source_url),
+                Some(payload_sha256),
+                &format!("{hits} entidades contratadas/OSCs com registro ativo no CEIS/CNEP/CEPIM."),
+                &now,
+            )?;
+        }
+
+        Ok(())
+    })?;
+
+    Ok(CguSanctionsSyncReport {
+        ceis_pj_records: ceis_cnt,
+        cnep_pj_records: cnep_cnt,
+        cepim_records: cepim_cnt,
+        unique_sanctioned_cnpjs: by_cnpj.len(),
+        matched_contractors,
+        matched_osc_facilities,
+        territories_flagged: sanctioned_count_by_terr.len(),
+        payload_sha256: Some(payload_sha256.to_owned()),
+        source_url: source_url.to_owned(),
+    })
+}
+
+/// Sincroniza CEIS, CNEP e CEPIM (CGU Portal da Transparência) com cache em `data/raw/cgu_sancoes/`.
+pub async fn sync_cgu_sancoes_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    online: bool,
+) -> StoreResult<CguSanctionsSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_cache_dir, "cgu_sancoes");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache CGU Sanções: {e}")))?;
+
+    let specs = [
+        ("ceis", "ceis.zip"),
+        ("cnep", "cnep.zip"),
+        ("cepim", "cepim.zip"),
+    ];
+    let client = if online {
+        Some(
+            build_http_client(60)
+                .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP CGU: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut zip_paths: Vec<PathBuf> = Vec::new();
+    for (slug, fname) in specs {
+        let dest = cache_dir.join(fname);
+        let has_valid = dest.is_file() && dest.metadata().map(|m| m.len() > 22).unwrap_or(false);
+        if !has_valid {
+            let Some(ref cli) = client else {
+                return Err(StoreError::BadRequest(format!(
+                    "Modo offline sem dump CGU em {}",
+                    dest.display()
+                )));
+            };
+            let _ = download_cgu_registry_zip(cli, slug, &dest).await?;
+        }
+        zip_paths.push(dest);
+    }
+
+    let combined_hash = hash_multiple_files(&zip_paths)
+        .unwrap_or_else(|_| sha256_hex(b"cgu_sancoes"));
+
+    let mut records = Vec::new();
+    let ceis_bytes = read_first_csv_from_zip(&zip_paths[0])?;
+    records.extend(parse_cgu_ceis_cnep_csv(&ceis_bytes, "CEIS"));
+    let cnep_bytes = read_first_csv_from_zip(&zip_paths[1])?;
+    records.extend(parse_cgu_ceis_cnep_csv(&cnep_bytes, "CNEP"));
+    let cepim_bytes = read_first_csv_from_zip(&zip_paths[2])?;
+    records.extend(parse_cgu_cepim_csv(&cepim_bytes));
+
+    persist_cgu_sanctions_db(db, &records, &combined_hash, &format!("{CGU_PORTAL_BASE}/ceis"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_out_cpf_and_parses_pj_ceis_cnep_cepim_and_crosses_contractors() {
+        let ceis_csv = "\
+\"CADASTRO\";\"CÓDIGO DA SANÇÃO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME DO SANCIONADO\";\"CATEGORIA DA SANÇÃO\";\"DATA INÍCIO SANÇÃO\";\"DATA FINAL SANÇÃO\";\"ÓRGÃO SANCIONADOR\";\"UF ÓRGÃO SANCIONADOR\"
+\"CEIS\";\"1001\";\"F\";\"***.123.456-**\";\"PESSOA FISICA OMITIDA\";\"INIDONEIDADE\";\"01/01/2025\";\"01/01/2027\";\"CGU\";\"DF\"
+\"CEIS\";\"1002\";\"J\";\"12.345.678/0001-99\";\"CONSTRUTORA TESTE LTDA\";\"IMPEDIMENTO\";\"10/02/2025\";\"10/02/2027\";\"MGI\";\"PE\"
+";
+        let cnep_csv = "\
+\"CADASTRO\";\"CÓDIGO DA SANÇÃO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME DO SANCIONADO\";\"CATEGORIA DA SANÇÃO\";\"VALOR DA MULTA\";\"DATA INÍCIO SANÇÃO\";\"DATA FINAL SANÇÃO\";\"ÓRGÃO SANCIONADOR\";\"UF ÓRGÃO SANCIONADOR\"
+\"CNEP\";\"2001\";\"J\";\"12.345.678/0001-99\";\"CONSTRUTORA TESTE LTDA\";\"MULTA LEI ANTICORRUPCAO\";\"50.000,00\";\"01/03/2025\";\"\";\"CGU\";\"DF\"
+";
+        let cepim_csv = "\
+\"CNPJ ENTIDADE\";\"NOME ENTIDADE\";\"NÚMERO CONVÊNIO\";\"ÓRGÃO CONCEDENTE\";\"MOTIVO DO IMPEDIMENTO\"
+\"98.765.432/0001-10\";\"INSTITUTO EXEMPLO\";\"CONV-99\";\"MCID\";\"PRESTACAO DE CONTAS REJEITADA\"
+";
+        let mut all = parse_cgu_ceis_cnep_csv(ceis_csv.as_bytes(), "CEIS");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].cnpj, "12345678000199");
+        let cnep = parse_cgu_ceis_cnep_csv(cnep_csv.as_bytes(), "CNEP");
+        assert_eq!(cnep.len(), 1);
+        assert_eq!(cnep[0].fine_cents, Some(5_000_000));
+        all.extend(cnep);
+        let cepim = parse_cgu_cepim_csv(cepim_csv.as_bytes());
+        assert_eq!(cepim.len(), 1);
+        all.extend(cepim);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br', 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educacao', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-recife', 'Prefeitura', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-1', '12.345.678/0001-99', 'Construtora Teste LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-1', 'CT-1', 'ctr-1', 'pref-recife', 'br-pe-recife', 'educacao', 'Obra', 10000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let sha = sha256_hex(b"fixture");
+        let rep = persist_cgu_sanctions_db(&db, &all, &sha, "https://portaldatransparencia.gov.br/download-de-dados/ceis")
+            .expect("persist");
+        assert_eq!(rep.ceis_pj_records, 1);
+        assert_eq!(rep.cnep_pj_records, 1);
+        assert_eq!(rep.cepim_records, 1);
+        assert_eq!(rep.matched_contractors, 1);
+        assert_eq!(rep.territories_flagged, 1);
+
+        let meta: String = db
+            .query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-1'", &[])
+            .expect("q")
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert!(meta.contains("\"cgu_sanctioned\":true"));
+        assert!(meta.contains("\"cgu_sanctions_count\":2"));
+    }
+
+    #[test]
+    fn extracts_latest_cgu_date_from_html() {
+        let html = r#"
+            arquivos.push({"ano":"2026","mes":"12","dia":"03"});
+            arquivos.push({"ano":"2026","mes":"12","dia":"04"});
+        "#;
+        assert_eq!(extract_latest_cgu_date_yyyymmdd(html).as_deref(), Some("20261204"));
+    }
+}
