@@ -23,11 +23,13 @@ use tokio_postgres::NoTls;
 
 use crate::db::DEFAULT_POLICY_DOMAINS;
 use crate::error::{StoreError, StoreResult};
+use crate::federation_sync_repo::{FederationOutboxEvent, NewOutboxEvent};
 use crate::ledger_repo::{LedgerCheckpointOut, LedgerEntryOut, utc_now_iso};
 use crate::ports::{
     BoxFuture, CivicOltpStore, OltpBackendKind, OltpHealthOut, PublicCdcBatch, RehabGovernancePort,
 };
 use crate::pqc::HybridKeypair;
+use crate::sql_db::CivicSqlDb;
 use crate::territory_repo::{
     OscRehabStateOut, StoredRehabLogEntry, decode_hex32, default_osc_rehab_policy, phase_to_str,
 };
@@ -56,6 +58,25 @@ pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
         .map_err(|e| pg_err("create_pool", e))
 }
 
+pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreResult<()> {
+    client
+        .batch_execute(POSTGRES_SCHEMA_SQL)
+        .await
+        .map_err(|e| pg_err("init_schema", e))?;
+    for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
+        client
+            .execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT(code) DO NOTHING",
+                &[&code, &label, &loa, &sub, &(prio as i32), &desc],
+            )
+            .await
+            .map_err(|e| pg_err("seed_domains", e))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_json_obj(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
@@ -72,6 +93,26 @@ impl PostgresCivicStore {
     pub fn connect(database_url: &str, read_only: bool) -> StoreResult<Self> {
         let pool = build_pg_pool(database_url)?;
         Ok(Self { pool, read_only })
+    }
+
+    #[must_use]
+    pub fn from_pool(pool: Pool, read_only: bool) -> Self {
+        Self { pool, read_only }
+    }
+
+    #[must_use]
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[must_use]
+    pub fn sql_db(&self) -> CivicSqlDb {
+        CivicSqlDb::from_pg_pool(self.pool.clone(), self.read_only)
     }
 
     pub(crate) async fn client(&self) -> StoreResult<deadpool_postgres::Object> {
@@ -94,22 +135,22 @@ impl PostgresCivicStore {
     pub async fn init_schema(&self) -> StoreResult<()> {
         self.ensure_writable()?;
         let client = self.client().await?;
-        client
-            .batch_execute(POSTGRES_SCHEMA_SQL)
-            .await
-            .map_err(|e| pg_err("init_schema", e))?;
-        for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
-            client
-                .execute(
-                    "INSERT INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description)
-                     VALUES ($1, $2, $3, $4, $5, $6)
-                     ON CONFLICT(code) DO NOTHING",
-                    &[&code, &label, &loa, &sub, &(prio as i32), &desc],
-                )
-                .await
-                .map_err(|e| pg_err("seed_domains", e))?;
-        }
-        Ok(())
+        init_pg_civic_schema(&client).await
+    }
+
+    pub async fn enqueue_outbox_event(
+        &self,
+        input: &NewOutboxEvent,
+        node_signing_key: Option<&ed25519_dalek::SigningKey>,
+    ) -> StoreResult<FederationOutboxEvent> {
+        self.ensure_writable()?;
+        let client = self.client().await?;
+        vault_notif_fed::pg_enqueue_outbox_event(&client, input, node_signing_key).await
+    }
+
+    pub async fn build_signal_sync_payload(&self, signal_id: &str) -> StoreResult<Value> {
+        let client = self.client().await?;
+        vault_notif_fed::pg_build_signal_sync_payload(&client, signal_id).await
     }
 
     pub async fn append_ledger_event(

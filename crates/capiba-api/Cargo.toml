@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = []
-postgres = ["capiba-store/postgres"]
+postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres", "capiba-etl/postgres"]
 
 [dependencies]
 axum.workspace = true

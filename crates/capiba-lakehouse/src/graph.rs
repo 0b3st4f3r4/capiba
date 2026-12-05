@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256_hex;
+use capiba_store::sql_db::{CivicSqlDb, SqlRow};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,7 @@ pub trait CivicGraphPort: Send + Sync {
         nodes: &[GraphNode],
         edges: &[GraphEdgeInput],
     ) -> LakehouseResult<GraphBuildStats>;
+    fn rebuild_from_sql(&self, db: &CivicSqlDb) -> LakehouseResult<GraphBuildStats>;
     fn rebuild_from_sqlite(&self, conn: &Connection) -> LakehouseResult<GraphBuildStats>;
     fn analyze_entity_neighborhood(
         &self,
@@ -126,6 +128,164 @@ impl CsrCivicGraph {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn rebuild_with_query<F>(&self, mut query: F) -> LakehouseResult<GraphBuildStats>
+    where
+        F: FnMut(&str) -> LakehouseResult<Vec<SqlRow>>,
+    {
+        let mut nodes: Vec<GraphNode> = Vec::new();
+        let mut edges: Vec<GraphEdgeInput> = Vec::new();
+
+        // 1. Contratadas
+        let c_rows = query(
+            "SELECT id, cnpj, legal_name, COALESCE(trade_name, legal_name) FROM contractors",
+        )?;
+        for r in &c_rows {
+            let id = r.get_string(0)?;
+            let cnpj = r.get_string(1)?;
+            let _legal = r.get_string(2)?;
+            let display = r.get_string(3)?;
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id,
+                label: format!("{display} ({cnpj})"),
+            });
+        }
+
+        // 2. Mandatos TSE (para verificação de homonímia + emendas)
+        let m_rows = query("SELECT id, holder_name, role_title FROM mandates")?;
+        let mut mandate_by_norm_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for r in &m_rows {
+            let mid = r.get_string(0)?;
+            let holder = r.get_string(1)?;
+            let role = r.get_string(2)?;
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Mandate,
+                id: mid.clone(),
+                label: format!("{holder} ({role})"),
+            });
+            mandate_by_norm_name
+                .entry(normalize_pt_ascii(&holder))
+                .or_default()
+                .push((mid, holder));
+        }
+
+        // 3. Sócios QSA
+        let q_rows = query(
+            "SELECT contractor_id, partner_name, partner_doc_hash FROM contractor_partners_qsa",
+        )?;
+        for r in &q_rows {
+            let cid = r.get_string(0)?;
+            let pname = r.get_string(1)?;
+            let pdoc_hash = r.get_string(2)?;
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Partner,
+                id: pdoc_hash.clone(),
+                label: pname.clone(),
+            });
+            edges.push(GraphEdgeInput {
+                from_kind: GraphEntityKind::Partner,
+                from_id: pdoc_hash.clone(),
+                to_kind: GraphEntityKind::Contractor,
+                to_id: cid,
+                edge_kind: GraphEdgeKind::PartnerOf,
+                weight_cents: 0,
+            });
+            let norm = normalize_pt_ascii(&pname);
+            if let Some(matches) = mandate_by_norm_name.get(&norm) {
+                for (mid, _mholder) in matches {
+                    edges.push(GraphEdgeInput {
+                        from_kind: GraphEntityKind::Partner,
+                        from_id: pdoc_hash.clone(),
+                        to_kind: GraphEntityKind::Mandate,
+                        to_id: mid.clone(),
+                        edge_kind: GraphEdgeKind::NominalMatchHomonymyCheck,
+                        weight_cents: 0,
+                    });
+                }
+            }
+        }
+
+        // 4. Contratos PNCP
+        let pc_rows = query(
+            "SELECT id, contract_number, contractor_id, territory_id,
+                    initial_value_cents + amendments_value_cents AS total_cents
+             FROM public_contracts",
+        )?;
+        for r in &pc_rows {
+            let ctrid = r.get_string(0)?;
+            let cnum = r.get_string(1)?;
+            let cid = r.get_string(2)?;
+            let tid = r.get_string(3)?;
+            let tot_cents = r.get_i64(4)?;
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Contract,
+                id: ctrid.clone(),
+                label: cnum,
+            });
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Territory,
+                id: tid.clone(),
+                label: tid.clone(),
+            });
+            edges.push(GraphEdgeInput {
+                from_kind: GraphEntityKind::Contractor,
+                from_id: cid,
+                to_kind: GraphEntityKind::Contract,
+                to_id: ctrid.clone(),
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: tot_cents,
+            });
+            edges.push(GraphEdgeInput {
+                from_kind: GraphEntityKind::Contract,
+                from_id: ctrid,
+                to_kind: GraphEntityKind::Territory,
+                to_id: tid,
+                edge_kind: GraphEdgeKind::ContractedBy,
+                weight_cents: tot_cents,
+            });
+        }
+
+        // 5. Emendas Parlamentares
+        let am_rows = query(
+            "SELECT id, mandate_id, territory_id, allocated_cents
+             FROM parliamentary_amendments",
+        )?;
+        for r in &am_rows {
+            let amid = r.get_string(0)?;
+            let mid = r.get_string(1)?;
+            let tid = r.get_string(2)?;
+            let alloc_cents = r.get_i64(3)?;
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Amendment,
+                id: amid.clone(),
+                label: amid.clone(),
+            });
+            nodes.push(GraphNode {
+                kind: GraphEntityKind::Territory,
+                id: tid.clone(),
+                label: tid.clone(),
+            });
+            edges.push(GraphEdgeInput {
+                from_kind: GraphEntityKind::Mandate,
+                from_id: mid,
+                to_kind: GraphEntityKind::Amendment,
+                to_id: amid.clone(),
+                edge_kind: GraphEdgeKind::FundedByAmendment,
+                weight_cents: alloc_cents,
+            });
+            edges.push(GraphEdgeInput {
+                from_kind: GraphEntityKind::Amendment,
+                from_id: amid,
+                to_kind: GraphEntityKind::Territory,
+                to_id: tid,
+                edge_kind: GraphEdgeKind::MandateInTerritory,
+                weight_cents: alloc_cents,
+            });
+        }
+
+        self.rebuild_from_edges(&nodes, &edges)
     }
 }
 
@@ -232,173 +392,14 @@ impl CivicGraphPort for CsrCivicGraph {
         Ok(stats)
     }
 
+    fn rebuild_from_sql(&self, db: &CivicSqlDb) -> LakehouseResult<GraphBuildStats> {
+        self.rebuild_with_query(|sql| db.query_rows(sql, &[]).map_err(LakehouseError::from))
+    }
+
     fn rebuild_from_sqlite(&self, conn: &Connection) -> LakehouseResult<GraphBuildStats> {
-        let mut nodes: Vec<GraphNode> = Vec::new();
-        let mut edges: Vec<GraphEdgeInput> = Vec::new();
-
-        // 1. Contratadas
-        let mut c_stmt = conn
-            .prepare("SELECT id, cnpj, legal_name, COALESCE(trade_name, legal_name) FROM contractors")
-            .map_err(capiba_store::error::StoreError::from)?;
-        let c_rows: Vec<(String, String, String, String)> = c_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(capiba_store::error::StoreError::from)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(capiba_store::error::StoreError::from)?;
-        for (id, cnpj, _legal, display) in &c_rows {
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Contractor,
-                id: id.clone(),
-                label: format!("{display} ({cnpj})"),
-            });
-        }
-
-        // 2. Mandatos TSE (para verificação de homonímia + emendas)
-        let mut m_stmt = conn
-            .prepare("SELECT id, holder_name, role_title FROM mandates")
-            .map_err(capiba_store::error::StoreError::from)?;
-        let m_rows: Vec<(String, String, String)> = m_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(capiba_store::error::StoreError::from)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(capiba_store::error::StoreError::from)?;
-        let mut mandate_by_norm_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for (mid, holder, role) in &m_rows {
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Mandate,
-                id: mid.clone(),
-                label: format!("{holder} ({role})"),
-            });
-            mandate_by_norm_name
-                .entry(normalize_pt_ascii(holder))
-                .or_default()
-                .push((mid.clone(), holder.clone()));
-        }
-
-        // 3. Sócios QSA
-        let mut q_stmt = conn
-            .prepare(
-                "SELECT contractor_id, partner_name, partner_doc_hash FROM contractor_partners_qsa",
-            )
-            .map_err(capiba_store::error::StoreError::from)?;
-        let q_rows: Vec<(String, String, String)> = q_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(capiba_store::error::StoreError::from)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(capiba_store::error::StoreError::from)?;
-        for (cid, pname, pdoc_hash) in &q_rows {
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Partner,
-                id: pdoc_hash.clone(),
-                label: pname.clone(),
-            });
-            edges.push(GraphEdgeInput {
-                from_kind: GraphEntityKind::Partner,
-                from_id: pdoc_hash.clone(),
-                to_kind: GraphEntityKind::Contractor,
-                to_id: cid.clone(),
-                edge_kind: GraphEdgeKind::PartnerOf,
-                weight_cents: 0,
-            });
-            let norm = normalize_pt_ascii(pname);
-            if let Some(matches) = mandate_by_norm_name.get(&norm) {
-                for (mid, _mholder) in matches {
-                    edges.push(GraphEdgeInput {
-                        from_kind: GraphEntityKind::Partner,
-                        from_id: pdoc_hash.clone(),
-                        to_kind: GraphEntityKind::Mandate,
-                        to_id: mid.clone(),
-                        edge_kind: GraphEdgeKind::NominalMatchHomonymyCheck,
-                        weight_cents: 0,
-                    });
-                }
-            }
-        }
-
-        // 4. Contratos PNCP
-        let mut pc_stmt = conn
-            .prepare(
-                "SELECT id, contract_number, contractor_id, territory_id,
-                        initial_value_cents + amendments_value_cents AS total_cents
-                 FROM public_contracts",
-            )
-            .map_err(capiba_store::error::StoreError::from)?;
-        let pc_rows: Vec<(String, String, String, String, i64)> = pc_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .map_err(capiba_store::error::StoreError::from)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(capiba_store::error::StoreError::from)?;
-        for (ctrid, cnum, cid, tid, tot_cents) in &pc_rows {
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Contract,
-                id: ctrid.clone(),
-                label: cnum.clone(),
-            });
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Territory,
-                id: tid.clone(),
-                label: tid.clone(),
-            });
-            edges.push(GraphEdgeInput {
-                from_kind: GraphEntityKind::Contractor,
-                from_id: cid.clone(),
-                to_kind: GraphEntityKind::Contract,
-                to_id: ctrid.clone(),
-                edge_kind: GraphEdgeKind::ContractedBy,
-                weight_cents: *tot_cents,
-            });
-            edges.push(GraphEdgeInput {
-                from_kind: GraphEntityKind::Contract,
-                from_id: ctrid.clone(),
-                to_kind: GraphEntityKind::Territory,
-                to_id: tid.clone(),
-                edge_kind: GraphEdgeKind::ContractedBy,
-                weight_cents: *tot_cents,
-            });
-        }
-
-        // 5. Emendas Parlamentares
-        let mut am_stmt = conn
-            .prepare(
-                "SELECT id, mandate_id, territory_id, allocated_cents
-                 FROM parliamentary_amendments",
-            )
-            .map_err(capiba_store::error::StoreError::from)?;
-        let am_rows: Vec<(String, String, String, i64)> = am_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(capiba_store::error::StoreError::from)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(capiba_store::error::StoreError::from)?;
-        for (amid, mid, tid, alloc_cents) in &am_rows {
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Amendment,
-                id: amid.clone(),
-                label: amid.clone(),
-            });
-            nodes.push(GraphNode {
-                kind: GraphEntityKind::Territory,
-                id: tid.clone(),
-                label: tid.clone(),
-            });
-            edges.push(GraphEdgeInput {
-                from_kind: GraphEntityKind::Mandate,
-                from_id: mid.clone(),
-                to_kind: GraphEntityKind::Amendment,
-                to_id: amid.clone(),
-                edge_kind: GraphEdgeKind::FundedByAmendment,
-                weight_cents: *alloc_cents,
-            });
-            edges.push(GraphEdgeInput {
-                from_kind: GraphEntityKind::Amendment,
-                from_id: amid.clone(),
-                to_kind: GraphEntityKind::Territory,
-                to_id: tid.clone(),
-                edge_kind: GraphEdgeKind::MandateInTerritory,
-                weight_cents: *alloc_cents,
-            });
-        }
-
-        self.rebuild_from_edges(&nodes, &edges)
+        self.rebuild_with_query(|sql| {
+            CivicSqlDb::query_rows_on_sqlite(conn, sql, &[]).map_err(LakehouseError::from)
+        })
     }
 
     fn analyze_entity_neighborhood(
@@ -581,5 +582,118 @@ mod tests {
         assert_eq!(report.shared_partner_rings.len(), 1);
         assert!(report.homonymy_verification_required);
         assert_eq!(report.nominal_mandate_matches.len(), 1);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_csr_graph_rebuild_from_sql_works() {
+        let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
+        let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ if require_pg => {
+                panic!("CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_POSTGRES_URL definida");
+            }
+            _ => return,
+        };
+
+        use capiba_store::sql_db::SqlParam;
+
+        let db = CivicSqlDb::connect_postgres(&pg_url).expect("connect pg");
+        db.init_schema().expect("init pg schema");
+
+        let suffix = "pg_csr_test";
+        let terr_id = format!("terr-{suffix}");
+        let auth_id = format!("auth-{suffix}");
+        let c1_id = format!("ctr-1-{suffix}");
+        let c2_id = format!("ctr-2-{suffix}");
+        let m_id = format!("mand-{suffix}");
+        let pc_id = format!("pubctr-{suffix}");
+        let am_id = format!("amend-{suffix}");
+        let doc_hash = format!("doc-hash-{suffix}");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES (?1, NULL, 'municipality', 'Recife PG Graph', '2026-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[SqlParam::from(terr_id.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at)
+                 VALUES (?1, 'Prefeitura Teste PG', 'executive', 'executive_head', 'municipal', 1, 15, 1, '2026-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[SqlParam::from(auth_id.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at)
+                 VALUES (?1, '11.111.111/0001-11', 'Empresa PG Alfa LTDA', 'PG Alfa', 'empresa_privada', 'Teste', '2026-01-01T00:00:00Z'),
+                        (?2, '22.222.222/0001-22', 'Empresa PG Beta LTDA', 'PG Beta', 'empresa_privada', 'Teste', '2026-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[SqlParam::from(c1_id.as_str()), SqlParam::from(c2_id.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, status, created_at)
+                 VALUES (?1, ?2, 'Maria Teste Silva', 'Vereadora', '2025-01-01', 'active', '2025-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[SqlParam::from(m_id.as_str()), SqlParam::from(auth_id.as_str())],
+            )?;
+            tx.execute(
+                "INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name)
+                 VALUES (?1, 'Maria Teste Silva', ?3, 'Sócio-Administrador', 2025, 'RFB'),
+                        (?2, 'Maria Teste Silva', ?3, 'Sócio-Administrador', 2025, 'RFB')
+                 ON CONFLICT(contractor_id, partner_doc_hash, reference_year) DO NOTHING",
+                &[
+                    SqlParam::from(c1_id.as_str()),
+                    SqlParam::from(c2_id.as_str()),
+                    SqlParam::from(doc_hash.as_str()),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES (?1, 'CT-PG-001', ?2, ?3, ?4, 'educacao', 'Obra escola PG', 500000, 100000, 200000, '2026-02-01', 'active', 'PNCP', '2026-02-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[
+                    SqlParam::from(pc_id.as_str()),
+                    SqlParam::from(c1_id.as_str()),
+                    SqlParam::from(auth_id.as_str()),
+                    SqlParam::from(terr_id.as_str()),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO parliamentary_amendments (id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at)
+                 VALUES (?1, ?2, ?3, 'educacao', 2026, 300000, 0, 'Emenda PG teste', 'Transparencia', '2026-02-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING",
+                &[
+                    SqlParam::from(am_id.as_str()),
+                    SqlParam::from(m_id.as_str()),
+                    SqlParam::from(terr_id.as_str()),
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed pg graph");
+
+        let graph = CsrCivicGraph::new();
+        let stats = graph.rebuild_from_sql(&db).expect("rebuild_from_sql pg");
+        assert!(stats.node_count >= 6);
+        assert!(stats.directed_edge_count >= 10);
+
+        let report = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Contractor, &c1_id, 4)
+            .expect("analyze pg contractor");
+        assert!(report.homonymy_verification_required);
+        assert!(!report.shared_partner_rings.is_empty());
+        assert!(report.total_linked_cents >= 600_000);
+
+        let _ = db.in_transaction(|tx| {
+            tx.execute("DELETE FROM parliamentary_amendments WHERE id = ?1", &[SqlParam::from(am_id.as_str())])?;
+            tx.execute("DELETE FROM public_contracts WHERE id = ?1", &[SqlParam::from(pc_id.as_str())])?;
+            tx.execute("DELETE FROM contractor_partners_qsa WHERE partner_doc_hash = ?1", &[SqlParam::from(doc_hash.as_str())])?;
+            tx.execute("DELETE FROM mandates WHERE id = ?1", &[SqlParam::from(m_id.as_str())])?;
+            tx.execute("DELETE FROM contractors WHERE id IN (?1, ?2)", &[SqlParam::from(c1_id.as_str()), SqlParam::from(c2_id.as_str())])?;
+            tx.execute("DELETE FROM authority_units WHERE id = ?1", &[SqlParam::from(auth_id.as_str())])?;
+            tx.execute("DELETE FROM territories WHERE id = ?1", &[SqlParam::from(terr_id.as_str())])?;
+            Ok(())
+        });
     }
 }

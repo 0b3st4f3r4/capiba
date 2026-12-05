@@ -16,7 +16,7 @@ use capiba_store::error::StoreError;
 use serde::Deserialize;
 
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 fn map_lakehouse_err(err: LakehouseError) -> ApiError {
     match err {
@@ -53,16 +53,16 @@ pub async fn lakehouse_graph_handler(
 ) -> ApiResult<Json<GraphRiskReport>> {
     let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
     if state.lakehouse.graph.stats().node_count == 0 {
-        // Exceção não-OLTP (grafo CSR local): o índice CSR em memória reconstrói a partir
-        // do snapshot SQLite local sob demanda quando ainda não foi inicializado.
+        let db = state.civic_sql_db().map_err(ApiError)?;
         let graph = state.lakehouse.graph.clone();
-        run_db(&state, move |conn| {
+        tokio::task::spawn_blocking(move || {
             graph
-                .rebuild_from_sqlite(conn)
-                .map_err(|e| StoreError::BadRequest(e.to_string()))?;
-            Ok(())
+                .rebuild_from_sql(&db)
+                .map_err(|e| StoreError::BadRequest(e.to_string()))
         })
-        .await?;
+        .await
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+        .map_err(ApiError)?;
     }
     let hops = q.max_hops.unwrap_or(3);
     let report = state

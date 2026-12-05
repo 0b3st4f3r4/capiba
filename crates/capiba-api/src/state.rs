@@ -29,6 +29,7 @@ use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContex
 #[cfg(feature = "postgres")]
 use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
 use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
+use capiba_store::sql_db::CivicSqlDb;
 use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
 
 use crate::email::EmailConfig;
@@ -1010,6 +1011,18 @@ impl AppState {
         OutboxSignerContext {
             origin_node_id: self.node_id.clone(),
             ed_signing_seed_bytes: self.ed_signing_seed_bytes,
+        }
+    }
+
+    pub fn civic_sql_db(&self) -> StoreResult<CivicSqlDb> {
+        #[cfg(feature = "postgres")]
+        if let Some(ref pg) = self.pg_civic {
+            return Ok(pg.sql_db());
+        }
+        if self.role.is_read_replica() {
+            CivicSqlDb::open_sqlite_readonly(&self.db_path)
+        } else {
+            CivicSqlDb::open_sqlite(&self.db_path)
         }
     }
 

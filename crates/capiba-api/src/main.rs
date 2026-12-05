@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use capiba_api::scheduler::{
     FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
-    checkpoint_wal_on_shutdown, spawn_background_jobs_with_federation,
+    checkpoint_wal_on_shutdown, checkpoint_wal_on_shutdown_db, spawn_background_jobs_with_store,
 };
 use capiba_api::security::validate_startup_secrets;
 use capiba_api::{AppState, create_router};
@@ -204,7 +204,17 @@ async fn run_server(
         local_base_url: Some(local_base_url),
         metrics: Arc::clone(&state.metrics),
     });
-    let bg_handles = spawn_background_jobs_with_federation(
+    let civic_db = match state.civic_sql_db() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Falha ao abrir camada SQL cívica do Capiba: {e}");
+            std::process::exit(1);
+        }
+    };
+    let civic_db_for_shutdown = civic_db.clone();
+    let bg_handles = spawn_background_jobs_with_store(
+        civic_db,
+        Arc::clone(&state.oltp),
         state.db_path.clone(),
         Arc::clone(&state.keypair),
         state.scheduler.clone(),
@@ -236,9 +246,10 @@ async fn run_server(
         h.abort();
     }
     if !role_for_shutdown.is_read_replica() {
-        checkpoint_wal_on_shutdown(&db_path_for_shutdown);
+        checkpoint_wal_on_shutdown_db(&civic_db_for_shutdown, Some(&db_path_for_shutdown));
     }
-    if role_for_shutdown.has_identity_db()
+    if !civic_db_for_shutdown.is_postgres()
+        && role_for_shutdown.has_identity_db()
         && identity_db_path_for_shutdown != db_path_for_shutdown
         && identity_db_path_for_shutdown.exists()
     {

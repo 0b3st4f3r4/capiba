@@ -22,6 +22,7 @@ pub mod postgres_adapter;
 pub mod pqc;
 pub mod reputation_repo;
 pub mod routing_repo;
+pub mod sql_db;
 pub mod sqlite_adapter;
 pub mod territory_repo;
 pub mod vault_repo;

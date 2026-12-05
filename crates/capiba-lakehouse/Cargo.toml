@@ -17,6 +17,7 @@ vector = []
 iceberg-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
 s3-object-store = ["dep:object_store", "dep:bytes"]
 mvt-pmtiles = ["dep:flate2"]
+postgres = ["capiba-store/postgres"]
 
 [dependencies]
 arrow-array = { version = "54", optional = true }

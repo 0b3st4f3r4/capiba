@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Camada de sincronização S2 entre nós Capiba: emissão assinada no outbox SQLite,
+//! Camada de sincronização S2 entre nós Capiba: emissão assinada no outbox dual-SQL (SQLite/Postgres),
 //! pull periódico (`GET /api/federation/events`) e push urgente via `StoreCarryQueue` (DTN).
 
 use std::path::Path;
@@ -10,13 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use capiba_core::sha256::sha256_hex;
 use capiba_federation::LockFreeMetrics;
 use capiba_stoch::crdt::{StoreCarryBundle, StoreCarryQueue};
-use capiba_store::db::{Connection, open_connection};
+use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::{
-    FederationOutboxEvent, NewOutboxEvent, TrustedPeerKey, advance_peer_cursor,
-    apply_federated_event, build_signal_sync_payload, enqueue_outbox_event, fetch_outbox_since,
-    get_peer_cursor, list_federation_peers, trusted_peer_keys_from_db,
+    FederationOutboxEvent, FederationPeerRow, NewOutboxEvent, TrustedPeerKey,
+    advance_peer_cursor, apply_federated_event, build_signal_sync_payload, enqueue_outbox_event,
+    trusted_peer_keys_from_db,
 };
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::ports::CivicOltpStore;
+#[cfg(feature = "postgres")]
+use capiba_store::ports::FederationStorePort;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +64,55 @@ pub fn emit_outbox_event(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn emit_outbox_event_db(
+    db: &CivicSqlDb,
+    origin_node_id: &str,
+    ed_seed: &[u8; 32],
+    event_type: &str,
+    entity_id: &str,
+    natural_key: &str,
+    payload: &Value,
+    urgent: bool,
+) -> StoreResult<FederationOutboxEvent> {
+    if !db.is_postgres() {
+        return db.with_sqlite_conn(|conn| {
+            emit_outbox_event(
+                conn,
+                origin_node_id,
+                ed_seed,
+                event_type,
+                entity_id,
+                natural_key,
+                payload,
+                urgent,
+            )
+        });
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let input = NewOutboxEvent {
+            origin_node_id: origin_node_id.to_owned(),
+            event_id: None,
+            event_type: event_type.to_owned(),
+            entity_id: entity_id.to_owned(),
+            natural_key: natural_key.to_owned(),
+            payload_json: payload.to_string(),
+            actor_proof_json: None,
+            urgent,
+            created_at: None,
+        };
+        let sk = SigningKey::from_bytes(ed_seed);
+        db.run_pg_blocking(move |store| {
+            Box::pin(async move { store.enqueue_outbox_event(&input, Some(&sk)).await })
+        })
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+    }
+}
+
 pub fn emit_signal_outbox_event(
     conn: &Connection,
     origin_node_id: &str,
@@ -79,6 +133,47 @@ pub fn emit_signal_outbox_event(
     )
 }
 
+pub fn emit_signal_outbox_event_db(
+    db: &CivicSqlDb,
+    origin_node_id: &str,
+    ed_seed: &[u8; 32],
+    signal_id: &str,
+    urgent: bool,
+) -> StoreResult<FederationOutboxEvent> {
+    if !db.is_postgres() {
+        return db.with_sqlite_conn(|conn| {
+            emit_signal_outbox_event(conn, origin_node_id, ed_seed, signal_id, urgent)
+        });
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let sid = signal_id.to_owned();
+        let node_id = origin_node_id.to_owned();
+        let sk = SigningKey::from_bytes(ed_seed);
+        db.run_pg_blocking(move |store| {
+            Box::pin(async move {
+                let payload = store.build_signal_sync_payload(&sid).await?;
+                let input = NewOutboxEvent {
+                    origin_node_id: node_id,
+                    event_id: None,
+                    event_type: String::from("algedonic_signals"),
+                    entity_id: sid.clone(),
+                    natural_key: sid,
+                    payload_json: payload.to_string(),
+                    actor_proof_json: None,
+                    urgent,
+                    created_at: None,
+                };
+                store.enqueue_outbox_event(&input, Some(&sk)).await
+            })
+        })
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+    }
+}
+
 pub fn emit_consumed_capability_outbox_event(
     conn: &Connection,
     origin_node_id: &str,
@@ -88,6 +183,28 @@ pub fn emit_consumed_capability_outbox_event(
 ) -> StoreResult<FederationOutboxEvent> {
     emit_outbox_event(
         conn,
+        origin_node_id,
+        ed_seed,
+        "consumed_capabilities",
+        capability_id_hex,
+        capability_id_hex,
+        &json!({
+            "capability_id": capability_id_hex,
+            "expires_at": expires_at,
+        }),
+        false,
+    )
+}
+
+pub fn emit_consumed_capability_outbox_event_db(
+    db: &CivicSqlDb,
+    origin_node_id: &str,
+    ed_seed: &[u8; 32],
+    capability_id_hex: &str,
+    expires_at: &str,
+) -> StoreResult<FederationOutboxEvent> {
+    emit_outbox_event_db(
+        db,
         origin_node_id,
         ed_seed,
         "consumed_capabilities",
@@ -121,6 +238,26 @@ pub fn emit_capability_pair_for_pass(
     Ok(())
 }
 
+pub fn emit_capability_pair_for_pass_db(
+    db: &CivicSqlDb,
+    origin_node_id: &str,
+    ed_seed: &[u8; 32],
+    scope: &str,
+    ephem_pk: &str,
+    nonce_val: &str,
+    expires_at: &str,
+) -> StoreResult<()> {
+    let cap_id = sha256_hex(format!("{scope}|{ephem_pk}|{nonce_val}").as_bytes());
+    let _ = emit_consumed_capability_outbox_event_db(
+        db,
+        origin_node_id,
+        ed_seed,
+        &cap_id,
+        expires_at,
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct RemoteEventsPullResp {
     #[serde(default)]
@@ -139,25 +276,127 @@ pub struct S2SyncCycleStats {
     pub equivocations_detected: usize,
 }
 
-/// Executa um ciclo completo de pull S2 de pares configurados e push urgente via `StoreCarryQueue`.
-pub async fn run_s2_sync_cycle(
-    db_path: &Path,
+async fn load_peers_and_outbox(
+    db: &CivicSqlDb,
+) -> StoreResult<(
+    Vec<FederationPeerRow>,
+    Vec<TrustedPeerKey>,
+    Vec<FederationOutboxEvent>,
+)> {
+    let peer_rows = db
+        .query_rows_async(
+            "SELECT node_id, base_url, role, ed25519_pubkey_hex, mtls_fingerprint, status, last_seen_at
+             FROM federation_peers
+             ORDER BY node_id ASC",
+            &[],
+        )
+        .await?;
+    let mut peers = Vec::with_capacity(peer_rows.len());
+    let mut trusted = Vec::new();
+    for r in &peer_rows {
+        let node_id = r.get_string(0)?;
+        let ed25519_pubkey_hex = r.get_string(3)?;
+        let status = r.get_string(5)?;
+        if status != "revoked" {
+            trusted.push(TrustedPeerKey {
+                node_id: node_id.clone(),
+                ed25519_pubkey_hex: ed25519_pubkey_hex.clone(),
+            });
+        }
+        peers.push(FederationPeerRow {
+            node_id,
+            base_url: r.get_string(1)?,
+            role: r.get_string(2)?,
+            ed25519_pubkey_hex,
+            mtls_fingerprint: r.get_opt_string(4)?,
+            status,
+            last_seen_at: r.get_string(6)?,
+        });
+    }
+
+    let outbox_rows = db
+        .query_rows_async(
+            "SELECT seq, origin_node_id, origin_seq, event_id, event_type, entity_id,
+                    natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
+             FROM federation_outbox_events
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+            &[SqlParam::Int(0), SqlParam::Int(128)],
+        )
+        .await?;
+    let mut outbox = Vec::with_capacity(outbox_rows.len());
+    for r in &outbox_rows {
+        outbox.push(FederationOutboxEvent {
+            seq: r.get_i64(0)?,
+            origin_node_id: r.get_string(1)?,
+            origin_seq: r.get_i64(2)?,
+            event_id: r.get_string(3)?,
+            event_type: r.get_string(4)?,
+            entity_id: r.get_string(5)?,
+            natural_key: r.get_string(6)?,
+            payload_json: r.get_string(7)?,
+            actor_proof_json: r.get_string(8)?,
+            urgent: r.get_bool(9)?,
+            created_at: r.get_string(10)?,
+            node_sig_hex: r.get_string(11)?,
+        });
+    }
+    Ok((peers, trusted, outbox))
+}
+
+async fn get_peer_cursor_db(db: &CivicSqlDb, peer_node_id: &str) -> StoreResult<i64> {
+    let row = db
+        .query_opt_async(
+            "SELECT last_applied_seq FROM federation_peer_cursors WHERE peer_node_id = ?1",
+            &[SqlParam::Text(peer_node_id.trim().to_owned())],
+        )
+        .await?;
+    row.map(|r| r.get_i64(0)).transpose().map(|o| o.unwrap_or(0))
+}
+
+async fn advance_peer_cursor_db(
+    db: &CivicSqlDb,
+    peer_node_id: &str,
+    applied_seq: i64,
+) -> StoreResult<()> {
+    let peer = peer_node_id.trim();
+    if peer.is_empty() {
+        return Ok(());
+    }
+    let now_str = utc_now_iso();
+    db.execute_async(
+        "INSERT INTO federation_peer_cursors (peer_node_id, last_applied_seq, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(peer_node_id) DO UPDATE SET
+            last_applied_seq = CASE
+                WHEN federation_peer_cursors.last_applied_seq >= excluded.last_applied_seq
+                THEN federation_peer_cursors.last_applied_seq
+                ELSE excluded.last_applied_seq
+            END,
+            updated_at = excluded.updated_at",
+        &[
+            SqlParam::Text(peer.to_owned()),
+            SqlParam::Int(applied_seq.max(0)),
+            SqlParam::Text(now_str),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Executa um ciclo completo de pull S2 de pares configurados e push urgente via `StoreCarryQueue`
+/// sobre [`CivicSqlDb`] e (opcionalmente) [`CivicOltpStore`].
+pub async fn run_s2_sync_cycle_with_store(
+    db: &CivicSqlDb,
+    oltp: Option<&dyn CivicOltpStore>,
     node_id: &str,
     ed_seed: [u8; 32],
     mtls_cfg: &MtlsConfig,
     metrics: &Arc<LockFreeMetrics>,
     dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
 ) -> StoreResult<S2SyncCycleStats> {
-    let db_path_pull = db_path.to_path_buf();
-    let (peers, trusted_keys, outbox_events) = tokio::task::spawn_blocking(move || {
-        let conn = open_connection(&db_path_pull)?;
-        let peers = list_federation_peers(&conn)?;
-        let trusted = trusted_peer_keys_from_db(&conn)?;
-        let outbox = fetch_outbox_since(&conn, 0, 128)?;
-        Ok::<_, StoreError>((peers, trusted, outbox))
-    })
-    .await
-    .map_err(|e| StoreError::BadRequest(format!("Erro de tarefa S2 sync: {e}")))??;
+    let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db).await?;
 
     let _ = ed_seed; // reservado para assinaturas de handshake futuro
     let active_peers: Vec<_> = peers
@@ -199,14 +438,7 @@ pub async fn run_s2_sync_cycle(
 
     // 1. Pull incremental de cada par ativo
     for peer in &active_peers {
-        let db_clone = db_path.to_path_buf();
-        let peer_id = peer.node_id.clone();
-        let since_seq = tokio::task::spawn_blocking(move || {
-            let conn = open_connection(&db_clone)?;
-            get_peer_cursor(&conn, &peer_id)
-        })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro cursor S2: {e}")))??;
+        let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
 
         let url = format!(
             "{}/api/federation/events?since_seq={}&limit=200",
@@ -227,27 +459,60 @@ pub async fn run_s2_sync_cycle(
             continue;
         }
 
-        let db_apply = db_path.to_path_buf();
-        let trusted_clone: Vec<TrustedPeerKey> = trusted_keys.clone();
-        let peer_id_apply = peer.node_id.clone();
-        let (applied, eqs) = tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
-            let conn = open_connection(&db_apply)?;
-            let mut applied_cnt = 0usize;
-            let mut eq_cnt = 0usize;
-            for ev in &body.events {
-                let outcome = apply_federated_event(&conn, ev, &trusted_clone)?;
-                if outcome.applied {
-                    applied_cnt += 1;
-                }
-                if outcome.equivocation_detected {
-                    eq_cnt += 1;
-                }
-                let _ = advance_peer_cursor(&conn, &peer_id_apply, ev.seq)?;
+        let max_pulled_seq = body.events.iter().map(|e| e.seq).max().unwrap_or(0);
+        let (applied, eqs) = if let Some(store) = oltp {
+            let batch = store.apply_federated_events_batch(&body.events).await?;
+            advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
+            (batch.applied_count, batch.equivocations_detected)
+        } else if db.is_postgres() {
+            #[cfg(feature = "postgres")]
+            {
+                let pool = db.pg_pool().ok_or_else(|| {
+                    StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
+                })?;
+                let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
+                    pool.clone(),
+                    db.is_read_only(),
+                );
+                let batch = pg_store.apply_federated_events_batch(&body.events).await?;
+                advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
+                (batch.applied_count, batch.equivocations_detected)
             }
-            Ok((applied_cnt, eq_cnt))
-        })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??;
+            #[cfg(not(feature = "postgres"))]
+            {
+                unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+            }
+        } else {
+            let db_apply = db.clone();
+            let trusted_clone = trusted_keys.clone();
+            let peer_id_apply = peer.node_id.clone();
+            let events = body.events;
+            tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
+                db_apply.with_sqlite_conn(|conn| {
+                    let trusted_fresh = if trusted_clone.is_empty() {
+                        trusted_peer_keys_from_db(conn)?
+                    } else {
+                        trusted_clone
+                    };
+                    let mut applied_cnt = 0usize;
+                    let mut eq_cnt = 0usize;
+                    for ev in &events {
+                        let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
+                        if outcome.applied {
+                            applied_cnt += 1;
+                        }
+                        if outcome.equivocation_detected {
+                            eq_cnt += 1;
+                        }
+                        let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
+                    }
+                    Ok((applied_cnt, eq_cnt))
+                })
+            })
+            .await
+            .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
+        };
+
         stats.pulled_events += applied;
         stats.equivocations_detected += eqs;
     }
@@ -282,4 +547,29 @@ pub async fn run_s2_sync_cycle(
     }
 
     Ok(stats)
+}
+
+/// Executa um ciclo S2 usando apenas [`CivicSqlDb`] (SQLite ou PostgreSQL).
+pub async fn run_s2_sync_cycle_db(
+    db: &CivicSqlDb,
+    node_id: &str,
+    ed_seed: [u8; 32],
+    mtls_cfg: &MtlsConfig,
+    metrics: &Arc<LockFreeMetrics>,
+    dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
+) -> StoreResult<S2SyncCycleStats> {
+    run_s2_sync_cycle_with_store(db, None, node_id, ed_seed, mtls_cfg, metrics, dtn_queue).await
+}
+
+/// Wrapper de compatibilidade SQLite por caminho de arquivo (`run_s2_sync_cycle`).
+pub async fn run_s2_sync_cycle(
+    db_path: &Path,
+    node_id: &str,
+    ed_seed: [u8; 32],
+    mtls_cfg: &MtlsConfig,
+    metrics: &Arc<LockFreeMetrics>,
+    dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
+) -> StoreResult<S2SyncCycleStats> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    run_s2_sync_cycle_with_store(&db, None, node_id, ed_seed, mtls_cfg, metrics, dtn_queue).await
 }

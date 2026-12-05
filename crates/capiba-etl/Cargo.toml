@@ -8,6 +8,10 @@ description = "Recife open-data ETL (IBGE 2022, Dados Abertos Recife, LOA, Contr
 [lints]
 workspace = true
 
+[features]
+default = []
+postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres"]
+
 [dependencies]
 capiba-core = { path = "../capiba-core" }
 capiba-lakehouse = { path = "../capiba-lakehouse", features = ["iceberg-arrow", "mvt-pmtiles"] }

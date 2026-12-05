@@ -13,7 +13,8 @@ pub mod national;
 pub mod offline_fixture;
 
 pub use crate::lakehouse_sync::{
-    LakehouseSyncReport, default_lakehouse_dir, sync_lakehouse, sync_lakehouse_with_embedder,
+    LakehouseSyncReport, default_lakehouse_dir, sync_lakehouse, sync_lakehouse_from_db,
+    sync_lakehouse_from_db_with_embedder, sync_lakehouse_with_embedder,
 };
 
 pub use crate::national::city_detail::{

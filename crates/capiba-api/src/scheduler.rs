@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Agendador interno leve (ETL incremental sobre SQLite WAL + âncora periódica Merkle PQC)
-//! e utilitário de `PRAGMA wal_checkpoint(TRUNCATE)` no graceful shutdown.
+//! Agendador interno leve (ETL incremental sobre SQLite/PostgreSQL + âncora periódica Merkle PQC)
+//! e utilitário de `PRAGMA wal_checkpoint(TRUNCATE)` no graceful shutdown (somente SQLite).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,15 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use capiba_core::sha256::sha256_hex;
+use capiba_etl::lakehouse_sync::{default_lakehouse_dir, sync_lakehouse_from_db};
 use capiba_federation::LockFreeMetrics;
 use capiba_stoch::crdt::StoreCarryQueue;
-use capiba_store::capital_repo::evaluate_qsa_risk_alerts;
-use capiba_store::db::open_connection;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::FederationOutboxEvent;
-use capiba_store::ledger_repo::{create_signed_checkpoint, latest_checkpoint, utc_now_iso, verify_chain};
+use capiba_store::ledger_repo::{
+    LedgerCheckpointOut, create_signed_checkpoint, latest_checkpoint, utc_now_iso, verify_chain,
+};
+use capiba_store::ports::CivicOltpStore;
 use capiba_store::pqc::{HybridKeypair, HybridSignatureEnvelope};
+use capiba_store::sql_db::CivicSqlDb;
+use capiba_store::sqlite_adapter::SqliteCivicStore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::federation_err_to_store;
@@ -28,7 +32,7 @@ use crate::federation_client::{
 };
 use crate::mtls::MtlsConfig;
 use crate::state::FederationRuntime;
-use crate::sync::run_s2_sync_cycle;
+use crate::sync::run_s2_sync_cycle_with_store;
 
 pub const DEFAULT_MERKLE_ANCHOR_PATH: &str = "data/merkle_anchors.jsonl";
 
@@ -98,21 +102,11 @@ pub struct MerkleAnchorRecord {
     pub external_anchor_ref: Option<String>,
 }
 
-/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) caso existam novas entradas no `audit_ledger`
-/// e anexa uma linha JSONL auditável em `anchor_path`.
-pub fn run_merkle_anchor_once(
-    db_path: &Path,
+fn write_merkle_anchor_record(
     anchor_path: &Path,
     keypair: &HybridKeypair,
-) -> StoreResult<Option<MerkleAnchorRecord>> {
-    let conn = open_connection(db_path)?;
-    let anchor_ref = format!("jsonl:{}", anchor_path.display());
-    let cp = match create_signed_checkpoint(&conn, Some(&anchor_ref), Some(keypair), None) {
-        Ok(cp) => cp,
-        Err(StoreError::BadRequest(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-
+    cp: LedgerCheckpointOut,
+) -> StoreResult<MerkleAnchorRecord> {
     let signed_message = format!(
         "capiba:merkle_anchor:v1|cp={}|seq={}..{}|root={}|last={}",
         cp.id, cp.seq_start, cp.seq_end, cp.merkle_root, cp.last_entry_hash
@@ -166,7 +160,74 @@ pub fn run_merkle_anchor_once(
         ))
     })?;
 
-    Ok(Some(record))
+    Ok(record)
+}
+
+/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) via [`CivicOltpStore`] caso existam
+/// novas entradas no `audit_ledger` e anexa uma linha JSONL auditável em `anchor_path`.
+pub async fn run_merkle_anchor_once_store(
+    oltp: &dyn CivicOltpStore,
+    anchor_path: &Path,
+    keypair: Arc<HybridKeypair>,
+) -> StoreResult<Option<MerkleAnchorRecord>> {
+    let anchor_ref = format!("jsonl:{}", anchor_path.display());
+    let cp = match oltp
+        .create_signed_checkpoint(Some(&anchor_ref), Some(Arc::clone(&keypair)), None)
+        .await
+    {
+        Ok(cp) => cp,
+        Err(StoreError::BadRequest(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    write_merkle_anchor_record(anchor_path, &keypair, cp).map(Some)
+}
+
+/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) sobre [`CivicSqlDb`] (SQLite ou PostgreSQL)
+/// caso existam novas entradas no `audit_ledger` e anexa uma linha JSONL auditável em `anchor_path`.
+pub fn run_merkle_anchor_once_db(
+    db: &CivicSqlDb,
+    anchor_path: &Path,
+    keypair: &HybridKeypair,
+) -> StoreResult<Option<MerkleAnchorRecord>> {
+    let anchor_ref = format!("jsonl:{}", anchor_path.display());
+    let cp_res = if !db.is_postgres() {
+        db.with_sqlite_conn(|conn| {
+            create_signed_checkpoint(conn, Some(&anchor_ref), Some(keypair), None)
+        })
+    } else {
+        #[cfg(feature = "postgres")]
+        {
+            db.run_pg_blocking(|store| {
+                let anchor_ref_owned = anchor_ref.clone();
+                Box::pin(async move {
+                    store
+                        .create_signed_checkpoint(Some(&anchor_ref_owned), Some(keypair), None)
+                        .await
+                })
+            })
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+        }
+    };
+    let cp = match cp_res {
+        Ok(cp) => cp,
+        Err(StoreError::BadRequest(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    write_merkle_anchor_record(anchor_path, keypair, cp).map(Some)
+}
+
+/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) caso existam novas entradas no `audit_ledger`
+/// e anexa uma linha JSONL auditável em `anchor_path` (wrapper SQLite por caminho).
+pub fn run_merkle_anchor_once(
+    db_path: &Path,
+    anchor_path: &Path,
+    keypair: &HybridKeypair,
+) -> StoreResult<Option<MerkleAnchorRecord>> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    run_merkle_anchor_once_db(&db, anchor_path, keypair)
 }
 
 /// Lê as últimas `max_entries` âncoras válidas do arquivo JSONL público (se existir).
@@ -216,29 +277,59 @@ pub struct FederationJobContext {
     pub metrics: Arc<LockFreeMetrics>,
 }
 
-/// Lê a cabeça atual do ledger SQLite (`latest_checkpoint` / `verify_chain`) e dispara uma
-/// cerimônia distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
-pub async fn run_distributed_frost_ceremony_once(
+async fn read_ledger_head_from_store(oltp: &dyn CivicOltpStore) -> StoreResult<(String, u64)> {
+    if let Some(cp) = oltp.latest_checkpoint().await? {
+        let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
+        return Ok((cp.merkle_root, seq));
+    }
+    let ver = oltp.verify_full_chain().await?;
+    let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
+    Ok((ver.last_entry_hash, seq))
+}
+
+async fn read_ledger_head_from_db(db: &CivicSqlDb) -> StoreResult<(String, u64)> {
+    if !db.is_postgres() {
+        let db_clone = db.clone();
+        return tokio::task::spawn_blocking(move || {
+            db_clone.with_sqlite_conn(|conn| {
+                if let Some(cp) = latest_checkpoint(conn)? {
+                    let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
+                    return Ok((cp.merkle_root, seq));
+                }
+                let ver = verify_chain(conn)?;
+                let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
+                Ok((ver.last_entry_hash, seq))
+            })
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ledger para FROST: {e}")))?;
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let pool = db.pg_pool().ok_or_else(|| {
+            StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
+        })?;
+        let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
+            pool.clone(),
+            db.is_read_only(),
+        );
+        return read_ledger_head_from_store(&pg_store).await;
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+    }
+}
+
+/// Lê a cabeça atual do ledger via [`CivicOltpStore`] e dispara uma cerimônia distribuída FROST.
+pub async fn run_distributed_frost_ceremony_once_store(
     client: &FederationHttpClient,
-    db_path: &Path,
+    oltp: &dyn CivicOltpStore,
     coordinator_url: &str,
     client_cfg: &FederationClientConfig,
     threshold: u16,
 ) -> StoreResult<DistributedFrostCeremonyOutcome> {
-    let db_clone = db_path.to_path_buf();
-    let (merkle_root_hex, ledger_seq) = tokio::task::spawn_blocking(move || {
-        let conn = open_connection(&db_clone)?;
-        if let Some(cp) = latest_checkpoint(&conn)? {
-            let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
-            return Ok::<_, StoreError>((cp.merkle_root, seq));
-        }
-        let ver = verify_chain(&conn)?;
-        let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
-        Ok::<_, StoreError>((ver.last_entry_hash, seq))
-    })
-    .await
-    .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ledger para FROST: {e}")))??;
-
+    let (merkle_root_hex, ledger_seq) = read_ledger_head_from_store(oltp).await?;
     client
         .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
             coordinator_url: coordinator_url.to_owned(),
@@ -260,6 +351,51 @@ pub async fn run_distributed_frost_ceremony_once(
         .await
 }
 
+/// Lê a cabeça atual do ledger via [`CivicSqlDb`] (SQLite ou PostgreSQL) e dispara uma cerimônia
+/// distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
+pub async fn run_distributed_frost_ceremony_once_db(
+    client: &FederationHttpClient,
+    db: &CivicSqlDb,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let (merkle_root_hex, ledger_seq) = read_ledger_head_from_db(db).await?;
+    client
+        .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
+            coordinator_url: coordinator_url.to_owned(),
+            peers: client_cfg.peers.clone(),
+            epoch: client_cfg.frost_epoch,
+            threshold,
+            checkpoint_id: None,
+            territory_scope: client_cfg.territory_scope.clone(),
+            merkle_root_hex,
+            ledger_seq,
+            valid_ts: None,
+            tx_ts: None,
+            ceremony_id_hex: None,
+            assembly_id_hex: None,
+            ucan_cid_hex: None,
+            attempt: None,
+            verify_on_peers: true,
+        })
+        .await
+}
+
+/// Lê a cabeça atual do ledger SQLite (`latest_checkpoint` / `verify_chain`) e dispara uma
+/// cerimônia distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
+pub async fn run_distributed_frost_ceremony_once(
+    client: &FederationHttpClient,
+    db_path: &Path,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    run_distributed_frost_ceremony_once_db(client, &db, coordinator_url, client_cfg, threshold)
+        .await
+}
+
 /// Inicia os jobs periódicos internos em background + sincronizador S2 (pull periódico +
 /// push urgente via `StoreCarryQueue`) quando `s2_sync_interval_secs > 0`.
 pub fn spawn_background_jobs_with_sync(
@@ -272,9 +408,11 @@ pub fn spawn_background_jobs_with_sync(
 }
 
 /// Inicia os jobs periódicos internos + sincronizador S2 + orquestrador ativo FROST e poller
-/// solar/alostático quando configurados via variáveis de ambiente.
-pub fn spawn_background_jobs_with_federation(
-    db_path: PathBuf,
+/// solar/alostático sobre [`CivicSqlDb`] e [`CivicOltpStore`] (SQLite ou PostgreSQL).
+pub fn spawn_background_jobs_with_store(
+    db: CivicSqlDb,
+    oltp: Arc<dyn CivicOltpStore>,
+    db_path_hint: PathBuf,
     keypair: Arc<HybridKeypair>,
     cfg: SchedulerConfig,
     s2_ctx: Option<S2SyncJobContext>,
@@ -283,11 +421,13 @@ pub fn spawn_background_jobs_with_federation(
     let mut handles = Vec::new();
 
     if cfg.etl_cron_hours > 0 {
-        let db = db_path.clone();
+        let db_etl = db.clone();
+        let oltp_etl = Arc::clone(&oltp);
+        let db_hint = db_path_hint.clone();
         let hours = cfg.etl_cron_hours;
         tracing::info!(
             interval_hours = hours,
-            db = %db.display(),
+            backend = oltp_etl.backend_kind().as_str(),
             "Agendador interno de ETL incremental habilitado"
         );
         handles.push(tokio::spawn(async move {
@@ -295,27 +435,23 @@ pub fn spawn_background_jobs_with_federation(
             ticker.tick().await; // pula tick imediato no startup
             loop {
                 ticker.tick().await;
-                let db_clone = db.clone();
-                match tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
-                    let conn = open_connection(&db_clone)?;
-                    let alerts = evaluate_qsa_risk_alerts(&conn, None)?;
-                    let notifs = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None)?;
-                    Ok((alerts.len(), notifs))
-                })
-                .await
-                {
-                    Ok(Ok((alerts_cnt, notifs_cnt))) => {
+                let qsa_res = oltp_etl.evaluate_qsa_risk_alerts(None).await;
+                let notif_res = oltp_etl.sync_notifications_for_territory(None).await;
+                match (qsa_res, notif_res) {
+                    (Ok(alerts), Ok(notifs_cnt)) => {
+                        let alerts_cnt = alerts.len();
                         let static_dir = capiba_store::env_file::get_env_var("CAPIBA_STATIC_DATA_DIR")
                             .map(PathBuf::from)
                             .unwrap_or_else(|| PathBuf::from("data/static"));
-                        match capiba_etl::lakehouse_sync::sync_lakehouse(&db, &static_dir, None).await {
+                        let lk_dir = default_lakehouse_dir(&db_hint);
+                        match sync_lakehouse_from_db(&db_etl, &static_dir, Some(&lk_dir)).await {
                             Ok(lk) => {
                                 tracing::info!(
                                     qsa_alerts = alerts_cnt,
                                     algedonic_notifications_added = notifs_cnt,
                                     lakehouse_silver = lk.silver_rows_written,
                                     lakehouse_vector = lk.vector_chunks_upserted,
-                                    "Ciclo agendado de reavaliação QSA/WAL e Lakehouse concluído"
+                                    "Ciclo agendado de reavaliação QSA/notificações e Lakehouse concluído"
                                 );
                             }
                             Err(e) => {
@@ -323,16 +459,13 @@ pub fn spawn_background_jobs_with_federation(
                                     qsa_alerts = alerts_cnt,
                                     algedonic_notifications_added = notifs_cnt,
                                     error = %e,
-                                    "QSA/WAL concluído, mas falhou sincronização Lakehouse agendada"
+                                    "QSA/notificações concluídos, mas falhou sincronização Lakehouse agendada"
                                 );
                             }
                         }
                     }
-                    Ok(Err(e)) => {
+                    (Err(e), _) | (_, Err(e)) => {
                         tracing::warn!(error = %e, "Erro no ciclo agendado de ETL incremental");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Falha de task no agendador de ETL");
                     }
                 }
             }
@@ -340,12 +473,13 @@ pub fn spawn_background_jobs_with_federation(
     }
 
     if cfg.merkle_anchor_hours > 0 {
-        let db = db_path.clone();
+        let oltp_anchor = Arc::clone(&oltp);
         let anchor_path = cfg.merkle_anchor_path;
         let hours = cfg.merkle_anchor_hours;
         tracing::info!(
             interval_hours = hours,
             anchor_path = %anchor_path.display(),
+            backend = oltp_anchor.backend_kind().as_str(),
             "Agendador de âncora pública Merkle PQC habilitado"
         );
         handles.push(tokio::spawn(async move {
@@ -353,15 +487,10 @@ pub fn spawn_background_jobs_with_federation(
             ticker.tick().await; // pula tick imediato no startup
             loop {
                 ticker.tick().await;
-                let db_clone = db.clone();
                 let path_clone = anchor_path.clone();
                 let kp_clone = Arc::clone(&keypair);
-                match tokio::task::spawn_blocking(move || {
-                    run_merkle_anchor_once(&db_clone, &path_clone, &kp_clone)
-                })
-                .await
-                {
-                    Ok(Ok(Some(rec))) => {
+                match run_merkle_anchor_once_store(oltp_anchor.as_ref(), &path_clone, kp_clone).await {
+                    Ok(Some(rec)) => {
                         tracing::info!(
                             checkpoint_id = rec.checkpoint_id,
                             seq_end = rec.seq_end,
@@ -369,14 +498,11 @@ pub fn spawn_background_jobs_with_federation(
                             "Âncora pública Merkle PQC gravada em JSONL"
                         );
                     }
-                    Ok(Ok(None)) => {
+                    Ok(None) => {
                         tracing::info!("Âncora Merkle PQC: nenhuma nova entrada desde o último checkpoint");
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "Erro ao gerar âncora Merkle PQC");
-                    }
                     Err(e) => {
-                        tracing::warn!(error = %e, "Falha de task no agendador de âncora Merkle");
+                        tracing::warn!(error = %e, "Erro ao gerar âncora Merkle PQC");
                     }
                 }
             }
@@ -387,10 +513,12 @@ pub fn spawn_background_jobs_with_federation(
         && let Some(ctx) = s2_ctx
     {
         let interval_secs = cfg.s2_sync_interval_secs;
-        let db = db_path.clone();
+        let db_s2 = db.clone();
+        let oltp_s2 = Arc::clone(&oltp);
         tracing::info!(
             interval_secs,
             node_id = %ctx.node_id,
+            backend = oltp_s2.backend_kind().as_str(),
             "Sincronizador periódico S2 (pull + StoreCarryQueue push) habilitado"
         );
         handles.push(tokio::spawn(async move {
@@ -400,8 +528,9 @@ pub fn spawn_background_jobs_with_federation(
                 StoreCarryQueue::new(256, 192).expect("valid StoreCarryQueue bounds");
             loop {
                 ticker.tick().await;
-                match run_s2_sync_cycle(
-                    &db,
+                match run_s2_sync_cycle_with_store(
+                    &db_s2,
+                    Some(oltp_s2.as_ref()),
                     &ctx.node_id,
                     ctx.ed_seed,
                     &ctx.mtls,
@@ -429,10 +558,30 @@ pub fn spawn_background_jobs_with_federation(
 
     if let Some(ctx) = fed_ctx {
         spawn_solar_poll_job(&ctx, &mut handles);
-        spawn_frost_orchestrator_job(&db_path, &ctx, &mut handles);
+        spawn_frost_orchestrator_job_with_store(oltp, &ctx, &mut handles);
     }
 
     handles
+}
+
+/// Inicia os jobs periódicos internos + sincronizador S2 + orquestrador ativo FROST e poller
+/// solar/alostático quando configurados via variáveis de ambiente (wrapper SQLite por caminho).
+pub fn spawn_background_jobs_with_federation(
+    db_path: PathBuf,
+    keypair: Arc<HybridKeypair>,
+    cfg: SchedulerConfig,
+    s2_ctx: Option<S2SyncJobContext>,
+    fed_ctx: Option<FederationJobContext>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let db = match CivicSqlDb::open_sqlite(&db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(db = %db_path.display(), error = %e, "Falha ao abrir SQLite para agendador");
+            return Vec::new();
+        }
+    };
+    let oltp: Arc<dyn CivicOltpStore> = Arc::new(SqliteCivicStore::new(db_path.clone(), false));
+    spawn_background_jobs_with_store(db, oltp, db_path, keypair, cfg, s2_ctx, fed_ctx)
 }
 
 fn spawn_solar_poll_job(
@@ -497,8 +646,8 @@ fn spawn_solar_poll_job(
     }));
 }
 
-fn spawn_frost_orchestrator_job(
-    db_path: &Path,
+fn spawn_frost_orchestrator_job_with_store(
+    oltp: Arc<dyn CivicOltpStore>,
     ctx: &FederationJobContext,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
@@ -532,13 +681,13 @@ fn spawn_frost_orchestrator_job(
     };
     let interval_secs = ctx.client_cfg.ceremony_interval_secs;
     let client_cfg = ctx.client_cfg.clone();
-    let db = db_path.to_path_buf();
     tracing::info!(
         interval_secs,
         epoch = client_cfg.frost_epoch,
         threshold,
         peers = client_cfg.peers.len(),
         coordinator = %coord_url,
+        backend = oltp.backend_kind().as_str(),
         "Orquestrador HTTP periódico de cerimônias FROST habilitado"
     );
     handles.push(tokio::spawn(async move {
@@ -546,9 +695,9 @@ fn spawn_frost_orchestrator_job(
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            match run_distributed_frost_ceremony_once(
+            match run_distributed_frost_ceremony_once_store(
                 &client,
-                &db,
+                oltp.as_ref(),
                 &coord_url,
                 &client_cfg,
                 threshold,
@@ -678,22 +827,29 @@ pub fn backup_custody_and_anchors_once(
     })
 }
 
+/// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do
+/// servidor apenas quando `!db.is_postgres()` (no-op seguro em PostgreSQL).
+pub fn checkpoint_wal_on_shutdown_db(db: &CivicSqlDb, label: Option<&Path>) {
+    if db.is_postgres() {
+        return;
+    }
+    match db.checkpoint_wal() {
+        Ok(()) => tracing::info!(
+            db = %label.map(|p| p.display().to_string()).unwrap_or_else(|| String::from("sqlite")),
+            "PRAGMA optimize + wal_checkpoint(TRUNCATE) concluído com sucesso no shutdown"
+        ),
+        Err(e) => tracing::warn!(
+            db = %label.map(|p| p.display().to_string()).unwrap_or_else(|| String::from("sqlite")),
+            error = %e,
+            "Falha ao executar PRAGMA optimize + wal_checkpoint(TRUNCATE) no shutdown"
+        ),
+    }
+}
+
 /// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do servidor.
 pub fn checkpoint_wal_on_shutdown(db_path: &Path) {
-    match open_connection(db_path) {
-        Ok(conn) => {
-            match conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);") {
-                Ok(()) => tracing::info!(
-                    db = %db_path.display(),
-                    "PRAGMA optimize + wal_checkpoint(TRUNCATE) concluído com sucesso no shutdown"
-                ),
-                Err(e) => tracing::warn!(
-                    db = %db_path.display(),
-                    error = %e,
-                    "Falha ao executar PRAGMA optimize + wal_checkpoint(TRUNCATE) no shutdown"
-                ),
-            }
-        }
+    match CivicSqlDb::open_sqlite(db_path) {
+        Ok(db) => checkpoint_wal_on_shutdown_db(&db, Some(db_path)),
         Err(e) => tracing::warn!(
             db = %db_path.display(),
             error = %e,

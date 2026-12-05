@@ -2,7 +2,7 @@
 
 //! Sincronizador real do Lakehouse Público Estocológico (DEC-002 Parte 1).
 //!
-//! Materializa a partir do SQLite e das malhas GeoJSON locais:
+//! Materializa a partir do banco OLTP (SQLite ou PostgreSQL via [`CivicSqlDb`]) e das malhas GeoJSON locais:
 //! 1. **Bronze CAS** (`bronze.rs`): snapshots imutáveis de proveniência e metadados por eixo/fonte;
 //! 2. **Silver & Gold Iceberg/Parquet** (`iceberg.rs`, `iceberg_parquet.rs`): tabelas
 //!    particionadas zero-float (`OfficialIndicators`, `BudgetLoaSiconfi`, `ContractsPncp`,
@@ -28,12 +28,16 @@ use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, EvidenceProvenanceClass, HttpEmbeddingAdapter,
     HttpEmbeddingDialect, HybridVectorLakehousePort, SanitizedVectorChunk, VectorCollection,
 };
-use capiba_store::db::{Connection, open_connection};
+#[cfg(feature = "postgres")]
+use capiba_store::ports::TerritoryStorePort;
+#[cfg(feature = "postgres")]
+use capiba_store::postgres_adapter::PostgresCivicStore;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::reputation_repo::{
     refresh_all_territory_stoch_snapshots, refresh_territory_stoch_snapshot,
 };
+use capiba_store::sql_db::CivicSqlDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -384,46 +388,108 @@ fn scan_geojson_dir(
     }
 }
 
-fn ensure_snapshots_populated(conn: &Connection) -> StoreResult<()> {
-    let snap_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM territory_stoch_snapshots", [], |r| {
-            r.get(0)
-        })
+async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
+    let snap_count: i64 = db
+        .query_opt_async("SELECT COUNT(*) FROM territory_stoch_snapshots", &[])
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_i64(0).ok())
         .unwrap_or(0);
     if snap_count > 0 {
         return Ok(());
     }
 
-    let mun_count: i64 = conn
-        .query_row(
+    let mun_count: i64 = db
+        .query_opt_async(
             "SELECT COUNT(*) FROM territories WHERE level = 'municipality'",
-            [],
-            |r| r.get(0),
+            &[],
         )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_i64(0).ok())
         .unwrap_or(0);
     if mun_count <= 250 {
-        let _ = refresh_all_territory_stoch_snapshots(conn, None)?;
+        if db.is_postgres() {
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = db.pg_pool()
+                && !db.is_read_only()
+            {
+                let pg_store = PostgresCivicStore::from_pool(pool.clone(), false);
+                let _ = pg_store.refresh_all_snapshots(None).await?;
+            }
+        } else {
+            let db_clone = db.clone();
+            tokio::task::spawn_blocking(move || -> StoreResult<()> {
+                db_clone.with_sqlite_conn(|conn| {
+                    let _ = refresh_all_territory_stoch_snapshots(conn, None)?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
+        }
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id
-             FROM territories t
-             WHERE t.level = 'municipality'
-               AND (
-                   EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
-                   OR EXISTS (SELECT 1 FROM public_contracts pc WHERE pc.territory_id = t.id)
-                   OR EXISTS (SELECT 1 FROM algedonic_signals s WHERE s.territory_id = t.id)
-               )
-             ORDER BY t.id ASC
-             LIMIT 300",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for tid in ids {
-            refresh_territory_stoch_snapshot(conn, &tid)?;
+        let rows = db
+            .query_rows_async(
+                "SELECT DISTINCT t.id
+                 FROM territories t
+                 WHERE t.level = 'municipality'
+                   AND (
+                       EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
+                       OR EXISTS (SELECT 1 FROM public_contracts pc WHERE pc.territory_id = t.id)
+                       OR EXISTS (SELECT 1 FROM algedonic_signals s WHERE s.territory_id = t.id)
+                   )
+                 ORDER BY t.id ASC
+                 LIMIT 300",
+                &[],
+            )
+            .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for r in &rows {
+            ids.push(r.get_string(0)?);
+        }
+        if db.is_postgres() {
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = db.pg_pool()
+                && !db.is_read_only()
+            {
+                let pg_store = PostgresCivicStore::from_pool(pool.clone(), false);
+                for tid in &ids {
+                    pg_store.refresh_territory_snapshot(tid).await?;
+                }
+            }
+        } else {
+            let db_clone = db.clone();
+            tokio::task::spawn_blocking(move || -> StoreResult<()> {
+                db_clone.with_sqlite_conn(|conn| {
+                    for tid in &ids {
+                        refresh_territory_stoch_snapshot(conn, tid)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
         }
     }
     Ok(())
+}
+
+/// Sincroniza integralmente o Lakehouse local (Bronze CAS, Silver/Gold Iceberg + Parquet,
+/// PMTiles v3 e Índice Vetorial Híbrido sanitizado) a partir de [`CivicSqlDb`] (SQLite ou PostgreSQL).
+pub async fn sync_lakehouse_from_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    lakehouse_dir: Option<&Path>,
+) -> StoreResult<LakehouseSyncReport> {
+    let target_dir = lakehouse_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_lakehouse_dir(Path::new("data/capiba_brasil.db")));
+    let embedder = build_embedder_from_env();
+    sync_lakehouse_from_db_with_embedder(db, static_dir, &target_dir, None, embedder.as_ref())
+        .await
 }
 
 /// Sincroniza integralmente o Lakehouse local (Bronze CAS, Silver/Gold Iceberg + Parquet,
@@ -448,8 +514,31 @@ pub async fn sync_lakehouse_with_embedder(
     lakehouse_dir: &Path,
     embedder: &dyn EmbeddingPort,
 ) -> StoreResult<LakehouseSyncReport> {
-    let conn = open_connection(db_path)?;
-    ensure_snapshots_populated(&conn)?;
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    let geojson_cache = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("geojson-cache"));
+    sync_lakehouse_from_db_with_embedder(
+        &db,
+        static_dir,
+        lakehouse_dir,
+        geojson_cache.as_deref(),
+        embedder,
+    )
+    .await
+}
+
+/// Sincroniza integralmente o Lakehouse local a partir de [`CivicSqlDb`] utilizando um
+/// [`EmbeddingPort`] explícito.
+pub async fn sync_lakehouse_from_db_with_embedder(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    lakehouse_dir: &Path,
+    geojson_cache_dir: Option<&Path>,
+    embedder: &dyn EmbeddingPort,
+) -> StoreResult<LakehouseSyncReport> {
+    ensure_snapshots_populated(db).await?;
 
     let lakehouse = CapibaLakehouse::open_local(lakehouse_dir.to_path_buf());
     let now = utc_now_iso();
@@ -472,27 +561,29 @@ pub async fn sync_lakehouse_with_embedder(
             psha: String,
             chk: String,
         }
-        let mut stmt = conn.prepare(
-            "SELECT territory_id, axis_code, source_code, source_label, status,
-                    reference_year, records_count, COALESCE(payload_sha256, ''), checked_at
-             FROM territory_data_provenance
-             ORDER BY axis_code ASC, source_code ASC, territory_id ASC",
-        )?;
-        let rows: Vec<ProvRow> = stmt
-            .query_map([], |r| {
-                Ok(ProvRow {
-                    tid: r.get(0)?,
-                    axis: r.get(1)?,
-                    src: r.get(2)?,
-                    label: r.get(3)?,
-                    status: r.get(4)?,
-                    yr: r.get(5)?,
-                    cnt: r.get(6)?,
-                    psha: r.get(7)?,
-                    chk: r.get(8)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT territory_id, axis_code, source_code, source_label, status,
+                        reference_year, records_count, COALESCE(payload_sha256, ''), checked_at
+                 FROM territory_data_provenance
+                 ORDER BY axis_code ASC, source_code ASC, territory_id ASC",
+                &[],
+            )
+            .await?;
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            rows.push(ProvRow {
+                tid: r.get_string(0)?,
+                axis: r.get_string(1)?,
+                src: r.get_string(2)?,
+                label: r.get_string(3)?,
+                status: r.get_string(4)?,
+                yr: r.get_opt_i32(5)?,
+                cnt: r.get_i64(6)?,
+                psha: r.get_string(7)?,
+                chk: r.get_string(8)?,
+            });
+        }
 
         let mut grouped: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
         for row in rows {
@@ -524,30 +615,32 @@ pub async fn sync_lakehouse_with_embedder(
 
     // Snapshot Bronze consolidado de territórios + snapshots estocológicos
     let snap_bronze_sha = {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.name, t.level, s.level1_packed_byte, s.reputation_verdict,
-                    s.leontief_floor_ppm, s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm
-             FROM territories t
-             LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
-             WHERE s.territory_id IS NOT NULL
-                OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
-             ORDER BY t.id ASC",
-        )?;
-        let rows: Vec<Value> = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "territory_id": r.get::<_, String>(0)?,
-                    "name": r.get::<_, String>(1)?,
-                    "level": r.get::<_, String>(2)?,
-                    "level1_packed_byte": r.get::<_, Option<i64>>(3)?,
-                    "verdict": r.get::<_, Option<String>>(4)?,
-                    "leontief_floor_ppm": r.get::<_, Option<i64>>(5)?,
-                    "s_epi_ppm": r.get::<_, Option<i64>>(6)?,
-                    "s_vital_ppm": r.get::<_, Option<i64>>(7)?,
-                    "s_gov_ppm": r.get::<_, Option<i64>>(8)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT t.id, t.name, t.level, s.level1_packed_byte, s.reputation_verdict,
+                        s.leontief_floor_ppm, s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm
+                 FROM territories t
+                 LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
+                 WHERE s.territory_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
+                 ORDER BY t.id ASC",
+                &[],
+            )
+            .await?;
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            rows.push(json!({
+                "territory_id": r.get_string(0)?,
+                "name": r.get_string(1)?,
+                "level": r.get_string(2)?,
+                "level1_packed_byte": r.get_opt_i64(3)?,
+                "verdict": r.get_opt_string(4)?,
+                "leontief_floor_ppm": r.get_opt_i64(5)?,
+                "s_epi_ppm": r.get_opt_i64(6)?,
+                "s_vital_ppm": r.get_opt_i64(7)?,
+                "s_gov_ppm": r.get_opt_i64(8)?,
+            }));
+        }
         let payload = serde_json::to_vec(&json!({
             "kind": "territories_stoch_snapshots",
             "rows": rows,
@@ -569,37 +662,41 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 2a. Silver: OfficialIndicators
     let official_rows: Vec<SilverRow> = {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.parent_id, t.metadata_json, s.uf_code,
-                    s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm, s.leontief_floor_ppm,
-                    s.v_struct_ppm, s.v_op_ppm, COALESCE(s.critical_vital_alert, 0),
-                    COALESCE(s.computed_at, t.created_at),
-                    COALESCE(
-                        (SELECT MAX(ti.reference_year) FROM territory_indicators ti WHERE ti.territory_id = t.id),
-                        (SELECT MAX(p.reference_year) FROM territory_data_provenance p WHERE p.territory_id = t.id),
-                        2025
-                    ) AS ref_year
-             FROM territories t
-             LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
-             WHERE s.territory_id IS NOT NULL
-                OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
-                OR EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
-             ORDER BY t.id ASC",
-        )?;
-        stmt.query_map([], |r| {
-            let tid: String = r.get(0)?;
-            let parent_id: Option<String> = r.get(1)?;
-            let meta_json: Option<String> = r.get(2)?;
-            let uf_opt: Option<String> = r.get(3)?;
-            let s_epi: Option<i64> = r.get(4)?;
-            let s_vital: Option<i64> = r.get(5)?;
-            let s_gov: Option<i64> = r.get(6)?;
-            let theta: Option<i64> = r.get(7)?;
-            let v_struct: Option<i64> = r.get(8)?;
-            let v_op: Option<i64> = r.get(9)?;
-            let critical: i64 = r.get(10)?;
-            let recorded_at: String = r.get(11)?;
-            let valid_year: i32 = r.get(12)?;
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT t.id, t.parent_id, t.metadata_json, s.uf_code,
+                        s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm, s.leontief_floor_ppm,
+                        s.v_struct_ppm, s.v_op_ppm, COALESCE(s.critical_vital_alert, 0),
+                        COALESCE(s.computed_at, t.created_at),
+                        COALESCE(
+                            (SELECT MAX(ti.reference_year) FROM territory_indicators ti WHERE ti.territory_id = t.id),
+                            (SELECT MAX(p.reference_year) FROM territory_data_provenance p WHERE p.territory_id = t.id),
+                            2025
+                        ) AS ref_year
+                 FROM territories t
+                 LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
+                 WHERE s.territory_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
+                    OR EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
+                 ORDER BY t.id ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let parent_id = r.get_opt_string(1)?;
+            let meta_json = r.get_opt_string(2)?;
+            let uf_opt = r.get_opt_string(3)?;
+            let s_epi = r.get_opt_i64(4)?;
+            let s_vital = r.get_opt_i64(5)?;
+            let s_gov = r.get_opt_i64(6)?;
+            let theta = r.get_opt_i64(7)?;
+            let v_struct = r.get_opt_i64(8)?;
+            let v_op = r.get_opt_i64(9)?;
+            let critical = r.get_i64(10)?;
+            let recorded_at = r.get_string(11)?;
+            let valid_year = r.get_i32(12)?;
 
             let to_cell = |v: Option<i64>| CoddMetricCell {
                 value_i64: v,
@@ -611,7 +708,7 @@ pub async fn sync_lakehouse_with_embedder(
                 uf_opt.as_deref(),
                 meta_json.as_deref(),
             );
-            Ok(SilverRow::OfficialIndicator {
+            out.push(SilverRow::OfficialIndicator {
                 territory_id: tid,
                 uf,
                 valid_year,
@@ -623,9 +720,9 @@ pub async fn sync_lakehouse_with_embedder(
                 reserve_i64: v_struct.or(v_op).unwrap_or(0).max(0),
                 absorbed: critical != 0,
                 source_payload_sha256: snap_bronze_sha.clone(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+            });
+        }
+        out
     };
 
     silver_rows_written += append_partitioned_silver(
@@ -644,24 +741,28 @@ pub async fn sync_lakehouse_with_embedder(
             .get("B")
             .cloned()
             .unwrap_or_else(|| snap_bronze_sha.clone());
-        let mut stmt = conn.prepare(
-            "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
-                    b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents
-             FROM budget_execution_loa b
-             JOIN territories t ON t.id = b.territory_id
-             ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
-        )?;
-        stmt.query_map([], |r| {
-            let tid: String = r.get(0)?;
-            let pid: Option<String> = r.get(1)?;
-            let meta: Option<String> = r.get(2)?;
-            let yr: i32 = r.get(3)?;
-            let updated_at: String = r.get(4)?;
-            let auth: i64 = r.get(5)?;
-            let comm: i64 = r.get(6)?;
-            let liq: i64 = r.get(7)?;
-            let paid: i64 = r.get(8)?;
-            Ok(SilverRow::BudgetLoa {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
+                        b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents
+                 FROM budget_execution_loa b
+                 JOIN territories t ON t.id = b.territory_id
+                 ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let pid = r.get_opt_string(1)?;
+            let meta = r.get_opt_string(2)?;
+            let yr = r.get_i32(3)?;
+            let updated_at = r.get_string(4)?;
+            let auth = r.get_i64(5)?;
+            let comm = r.get_i64(6)?;
+            let liq = r.get_i64(7)?;
+            let paid = r.get_i64(8)?;
+            out.push(SilverRow::BudgetLoa {
                 uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
                 territory_id: tid,
                 fiscal_year: yr,
@@ -672,9 +773,9 @@ pub async fn sync_lakehouse_with_embedder(
                 paid_cents: paid,
                 codd_tag: 0,
                 source_payload_sha256: bronze_loa_sha.clone(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+            });
+        }
+        out
     };
 
     if !loa_rows.is_empty() {
@@ -704,28 +805,32 @@ pub async fn sync_lakehouse_with_embedder(
             .get("C")
             .cloned()
             .unwrap_or_else(|| snap_bronze_sha.clone());
-        let mut stmt = conn.prepare(
-            "SELECT pc.id, pc.territory_id, t.parent_id, t.metadata_json, pc.start_date,
-                    pc.updated_at, c.cnpj, pc.policy_domain_code,
-                    pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents
-             FROM public_contracts pc
-             JOIN contractors c ON c.id = pc.contractor_id
-             JOIN territories t ON t.id = pc.territory_id
-             ORDER BY pc.id ASC",
-        )?;
-        stmt.query_map([], |r| {
-            let cid: String = r.get(0)?;
-            let tid: String = r.get(1)?;
-            let pid: Option<String> = r.get(2)?;
-            let meta: Option<String> = r.get(3)?;
-            let start_date: String = r.get(4)?;
-            let updated_at: String = r.get(5)?;
-            let cnpj: String = r.get(6)?;
-            let dom: String = r.get(7)?;
-            let init_c: i64 = r.get(8)?;
-            let amend_c: i64 = r.get(9)?;
-            let paid_c: i64 = r.get(10)?;
-            Ok(SilverRow::ContractPncp {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT pc.id, pc.territory_id, t.parent_id, t.metadata_json, pc.start_date,
+                        pc.updated_at, c.cnpj, pc.policy_domain_code,
+                        pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents
+                 FROM public_contracts pc
+                 JOIN contractors c ON c.id = pc.contractor_id
+                 JOIN territories t ON t.id = pc.territory_id
+                 ORDER BY pc.id ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            let cid = r.get_string(0)?;
+            let tid = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let start_date = r.get_string(4)?;
+            let updated_at = r.get_string(5)?;
+            let cnpj = r.get_string(6)?;
+            let dom = r.get_string(7)?;
+            let init_c = r.get_i64(8)?;
+            let amend_c = r.get_i64(9)?;
+            let paid_c = r.get_i64(10)?;
+            out.push(SilverRow::ContractPncp {
                 contract_id: cid,
                 uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
                 territory_id: tid,
@@ -737,9 +842,9 @@ pub async fn sync_lakehouse_with_embedder(
                 amendments_cents: amend_c,
                 paid_cents: paid_c,
                 source_payload_sha256: bronze_c_sha.clone(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+            });
+        }
+        out
     };
 
     if !contract_rows.is_empty() {
@@ -769,23 +874,27 @@ pub async fn sync_lakehouse_with_embedder(
             .get("C")
             .cloned()
             .unwrap_or_else(|| snap_bronze_sha.clone());
-        let mut stmt = conn.prepare(
-            "SELECT c.cnpj, q.partner_doc_hash, q.role_description, q.reference_year
-             FROM contractor_partners_qsa q
-             JOIN contractors c ON c.id = q.contractor_id
-             ORDER BY c.cnpj ASC, q.partner_doc_hash ASC, q.reference_year ASC",
-        )?;
-        stmt.query_map([], |r| {
-            Ok(SilverRow::QsaRelation {
-                contractor_cnpj: r.get(0)?,
-                partner_key: r.get(1)?,
-                role_code: r.get(2)?,
-                ref_year: r.get(3)?,
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT c.cnpj, q.partner_doc_hash, q.role_description, q.reference_year
+                 FROM contractor_partners_qsa q
+                 JOIN contractors c ON c.id = q.contractor_id
+                 ORDER BY c.cnpj ASC, q.partner_doc_hash ASC, q.reference_year ASC",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for r in &raw_rows {
+            out.push(SilverRow::QsaRelation {
+                contractor_cnpj: r.get_string(0)?,
+                partner_key: r.get_string(1)?,
+                role_code: r.get_string(2)?,
+                ref_year: r.get_i32(3)?,
                 recorded_at: now.clone(),
                 source_payload_sha256: bronze_c_sha.clone(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+            });
+        }
+        out
     };
 
     if !qsa_rows.is_empty() {
@@ -807,79 +916,79 @@ pub async fn sync_lakehouse_with_embedder(
             .get("D")
             .cloned()
             .unwrap_or_else(|| snap_bronze_sha.clone());
-        let mut sig_stmt = conn.prepare(
-            "SELECT s.id, s.territory_id, t.parent_id, t.metadata_json, s.created_at,
-                    s.trust_tier, s.severity
-             FROM algedonic_signals s
-             JOIN territories t ON t.id = s.territory_id
-             WHERE s.trust_tier != 'flagged_anomaly'
-             ORDER BY s.id ASC",
-        )?;
-        let sigs = sig_stmt
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let tid: String = r.get(1)?;
-                let pid: Option<String> = r.get(2)?;
-                let meta: Option<String> = r.get(3)?;
-                let created_at: String = r.get(4)?;
-                let tier: String = r.get(5)?;
-                let sev: i64 = r.get(6)?;
-                let (fav, unfav) = match tier.as_str() {
-                    "resolved_confirmed" => (850_000, 100_000),
-                    "corroborated" | "alert_ready" | "dispatched" => {
-                        (750_000, (sev * 100_000).clamp(100_000, 500_000))
-                    }
-                    "escalated" => (300_000, 750_000),
-                    _ => (500_000, 200_000),
-                };
-                Ok(SilverRow::CivicEventPublic {
-                    event_id: format!("sig:{id}"),
-                    uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
-                    territory_id: tid,
-                    valid_year: parse_year_prefix(&created_at),
-                    recorded_at: created_at,
-                    favorable_ppm: fav,
-                    unfavorable_ppm: unfav,
-                    field_delivery_ppm: (tier == "resolved_confirmed").then_some(850_000),
-                    source_payload_sha256: bronze_d_sha.clone(),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        civic_rows.extend(sigs);
+        let sig_rows = db
+            .query_rows_async(
+                "SELECT s.id, s.territory_id, t.parent_id, t.metadata_json, s.created_at,
+                        s.trust_tier, s.severity
+                 FROM algedonic_signals s
+                 JOIN territories t ON t.id = s.territory_id
+                 WHERE s.trust_tier != 'flagged_anomaly'
+                 ORDER BY s.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &sig_rows {
+            let id = r.get_string(0)?;
+            let tid = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let created_at = r.get_string(4)?;
+            let tier = r.get_string(5)?;
+            let sev = r.get_i64(6)?;
+            let (fav, unfav) = match tier.as_str() {
+                "resolved_confirmed" => (850_000, 100_000),
+                "corroborated" | "alert_ready" | "dispatched" => {
+                    (750_000, (sev * 100_000).clamp(100_000, 500_000))
+                }
+                "escalated" => (300_000, 750_000),
+                _ => (500_000, 200_000),
+            };
+            civic_rows.push(SilverRow::CivicEventPublic {
+                event_id: format!("sig:{id}"),
+                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
+                territory_id: tid,
+                valid_year: parse_year_prefix(&created_at),
+                recorded_at: created_at,
+                favorable_ppm: fav,
+                unfavorable_ppm: unfav,
+                field_delivery_ppm: (tier == "resolved_confirmed").then_some(850_000),
+                source_payload_sha256: bronze_d_sha.clone(),
+            });
+        }
 
-        let mut s3_stmt = conn.prepare(
-            "SELECT f.id, f.territory_id, t.parent_id, t.metadata_json, f.created_at, f.finding_status
-             FROM field_audits_s3star f
-             JOIN territories t ON t.id = f.territory_id
-             ORDER BY f.id ASC",
-        )?;
-        let s3s = s3_stmt
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let tid: String = r.get(1)?;
-                let pid: Option<String> = r.get(2)?;
-                let meta: Option<String> = r.get(3)?;
-                let created_at: String = r.get(4)?;
-                let status: String = r.get(5)?;
-                let (fav, unfav, field_ppm) = match status.as_str() {
-                    "regular_verified" => (900_000, 100_000, 900_000),
-                    "irregularity_found" => (100_000, 850_000, 150_000),
-                    _ => (100_000, 900_000, 0),
-                };
-                Ok(SilverRow::CivicEventPublic {
-                    event_id: format!("s3:{id}"),
-                    uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
-                    territory_id: tid,
-                    valid_year: parse_year_prefix(&created_at),
-                    recorded_at: created_at,
-                    favorable_ppm: fav,
-                    unfavorable_ppm: unfav,
-                    field_delivery_ppm: Some(field_ppm),
-                    source_payload_sha256: bronze_d_sha.clone(),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        civic_rows.extend(s3s);
+        let s3_rows = db
+            .query_rows_async(
+                "SELECT f.id, f.territory_id, t.parent_id, t.metadata_json, f.created_at, f.finding_status
+                 FROM field_audits_s3star f
+                 JOIN territories t ON t.id = f.territory_id
+                 ORDER BY f.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &s3_rows {
+            let id = r.get_string(0)?;
+            let tid = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let created_at = r.get_string(4)?;
+            let status = r.get_string(5)?;
+            let (fav, unfav, field_ppm) = match status.as_str() {
+                "regular_verified" => (900_000, 100_000, 900_000),
+                "irregularity_found" => (100_000, 850_000, 150_000),
+                _ => (100_000, 900_000, 0),
+            };
+            civic_rows.push(SilverRow::CivicEventPublic {
+                event_id: format!("s3:{id}"),
+                uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
+                territory_id: tid,
+                valid_year: parse_year_prefix(&created_at),
+                recorded_at: created_at,
+                favorable_ppm: fav,
+                unfavorable_ppm: unfav,
+                field_delivery_ppm: Some(field_ppm),
+                source_payload_sha256: bronze_d_sha.clone(),
+            });
+        }
     }
 
     if !civic_rows.is_empty() {
@@ -927,27 +1036,24 @@ pub async fn sync_lakehouse_with_embedder(
     let mut terr_meta: HashMap<String, (String, String, u8)> = HashMap::new();
     let mut centroid_candidates: Vec<(String, String, String, f64, f64, u8)> = Vec::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.name, t.level, t.centroid_lat, t.centroid_lon,
-                    COALESCE(s.level1_packed_byte, 0)
-             FROM territories t
-             LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
-             WHERE t.level IN ('state', 'municipality', 'rpa_or_district')
-             ORDER BY t.id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<f64>>(3)?,
-                    r.get::<_, Option<f64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tid, name, level, lat_opt, lon_opt, l1_i64) in rows {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT t.id, t.name, t.level, t.centroid_lat, t.centroid_lon,
+                        COALESCE(s.level1_packed_byte, 0)
+                 FROM territories t
+                 LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
+                 WHERE t.level IN ('state', 'municipality', 'rpa_or_district')
+                 ORDER BY t.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let name = r.get_string(1)?;
+            let level = r.get_string(2)?;
+            let lat_opt = r.get_opt_f64(3)?;
+            let lon_opt = r.get_opt_f64(4)?;
+            let l1_i64 = r.get_i64(5)?;
             let l1 = u8::try_from(l1_i64.clamp(0, 255)).unwrap_or(0);
             terr_meta.insert(tid.clone(), (name.clone(), level.clone(), l1));
             if let (Some(lat), Some(lon)) = (lat_opt, lon_opt)
@@ -962,9 +1068,17 @@ pub async fn sync_lakehouse_with_embedder(
     let mut geo_features: Vec<GeoTerritoryFeature> = Vec::new();
     let mut seen_geo_ids: HashSet<String> = HashSet::new();
 
-    if let Some(db_dir) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(cache_dir) = geojson_cache_dir {
         scan_geojson_dir(
-            &db_dir.join("geojson-cache"),
+            cache_dir,
+            true,
+            &terr_meta,
+            &mut geo_features,
+            &mut seen_geo_ids,
+        );
+    } else if let Some(parent_dir) = lakehouse_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        scan_geojson_dir(
+            &parent_dir.join("geojson-cache"),
             true,
             &terr_meta,
             &mut geo_features,
@@ -1028,33 +1142,30 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 4a. PublicDocuments: territórios + proveniência oficial ingerida
     {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.name, t.level, t.parent_id, t.metadata_json,
-                    COALESCE(s.reputation_verdict, 'pending_quorum'),
-                    (SELECT COUNT(*) FROM territory_indicators ti WHERE ti.territory_id = t.id),
-                    (SELECT COUNT(*) FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
-             FROM territories t
-             LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
-             WHERE s.territory_id IS NOT NULL
-                OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
-                OR EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
-             ORDER BY t.id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tid, name, level, pid, meta, verdict, ind_cnt, prov_cnt) in rows {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT t.id, t.name, t.level, t.parent_id, t.metadata_json,
+                        COALESCE(s.reputation_verdict, 'pending_quorum'),
+                        (SELECT COUNT(*) FROM territory_indicators ti WHERE ti.territory_id = t.id),
+                        (SELECT COUNT(*) FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
+                 FROM territories t
+                 LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
+                 WHERE s.territory_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM territory_indicators ti WHERE ti.territory_id = t.id)
+                    OR EXISTS (SELECT 1 FROM territory_data_provenance p WHERE p.territory_id = t.id AND p.status = 'ingested')
+                 ORDER BY t.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let name = r.get_string(1)?;
+            let level = r.get_string(2)?;
+            let pid = r.get_opt_string(3)?;
+            let meta = r.get_opt_string(4)?;
+            let verdict = r.get_string(5)?;
+            let ind_cnt = r.get_i64(6)?;
+            let prov_cnt = r.get_i64(7)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let raw = format!(
                 "Territorio {name} ({uf}, nivel {level}): regime {verdict}, com {ind_cnt} indicadores oficiais e {prov_cnt} fontes de proveniencia ingeridas."
@@ -1078,33 +1189,30 @@ pub async fn sync_lakehouse_with_embedder(
             }
         }
 
-        let mut p_stmt = conn.prepare(
-            "SELECT p.territory_id, t.name, t.parent_id, t.metadata_json,
-                    p.axis_code, p.source_code, p.source_label, p.status,
-                    p.reference_year, p.records_count, COALESCE(p.payload_sha256, '')
-             FROM territory_data_provenance p
-             JOIN territories t ON t.id = p.territory_id
-             WHERE p.status IN ('ingested', 'measured_zero', 'entity_omission_verified')
-             ORDER BY p.territory_id ASC, p.axis_code ASC, p.source_code ASC",
-        )?;
-        let provs = p_stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<i32>>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, String>(10)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tid, tname, pid, meta, axis, src, label, status, yr, cnt, psha) in provs {
+        let provs = db
+            .query_rows_async(
+                "SELECT p.territory_id, t.name, t.parent_id, t.metadata_json,
+                        p.axis_code, p.source_code, p.source_label, p.status,
+                        p.reference_year, p.records_count, COALESCE(p.payload_sha256, '')
+                 FROM territory_data_provenance p
+                 JOIN territories t ON t.id = p.territory_id
+                 WHERE p.status IN ('ingested', 'measured_zero', 'entity_omission_verified')
+                 ORDER BY p.territory_id ASC, p.axis_code ASC, p.source_code ASC",
+                &[],
+            )
+            .await?;
+        for r in &provs {
+            let tid = r.get_string(0)?;
+            let tname = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let axis = r.get_string(4)?;
+            let src = r.get_string(5)?;
+            let label = r.get_string(6)?;
+            let status = r.get_string(7)?;
+            let yr = r.get_opt_i32(8)?;
+            let cnt = r.get_i64(9)?;
+            let psha = r.get_string(10)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let yr_txt = yr.map(|y| y.to_string()).unwrap_or_else(|| String::from("atual"));
             let raw = format!(
@@ -1136,39 +1244,34 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 4b. PncpContracts: contratos públicos com objeto e empresa sanitizados
     {
-        let mut stmt = conn.prepare(
-            "SELECT pc.id, pc.contract_number, pc.territory_id, t.name, t.parent_id, t.metadata_json,
-                    pc.policy_domain_code, pc.object_summary, pc.initial_value_cents,
-                    pc.amendments_value_cents, pc.paid_value_cents, pc.start_date, pc.status,
-                    c.legal_name
-             FROM public_contracts pc
-             JOIN contractors c ON c.id = pc.contractor_id
-             JOIN territories t ON t.id = pc.territory_id
-             ORDER BY pc.id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, String>(13)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (cid, num, tid, tname, pid, meta, dom, obj, init_c, amend_c, paid_c, start, status, legal) in
-            rows
-        {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT pc.id, pc.contract_number, pc.territory_id, t.name, t.parent_id, t.metadata_json,
+                        pc.policy_domain_code, pc.object_summary, pc.initial_value_cents,
+                        pc.amendments_value_cents, pc.paid_value_cents, pc.start_date, pc.status,
+                        c.legal_name
+                 FROM public_contracts pc
+                 JOIN contractors c ON c.id = pc.contractor_id
+                 JOIN territories t ON t.id = pc.territory_id
+                 ORDER BY pc.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let cid = r.get_string(0)?;
+            let num = r.get_string(1)?;
+            let tid = r.get_string(2)?;
+            let tname = r.get_string(3)?;
+            let pid = r.get_opt_string(4)?;
+            let meta = r.get_opt_string(5)?;
+            let dom = r.get_string(6)?;
+            let obj = r.get_string(7)?;
+            let init_c = r.get_i64(8)?;
+            let amend_c = r.get_i64(9)?;
+            let paid_c = r.get_i64(10)?;
+            let start = r.get_string(11)?;
+            let status = r.get_string(12)?;
+            let legal = r.get_string(13)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let yr = parse_year_prefix(&start);
             let total_txt = format_brl_human(init_c.saturating_add(amend_c));
@@ -1198,32 +1301,29 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 4c. SanitizedSignals: sinais públicos coletivos já validados por ECA/LGPD
     {
-        let mut stmt = conn.prepare(
-            "SELECT s.id, s.protocol_code, s.territory_id, t.name, t.parent_id, t.metadata_json,
-                    s.policy_domain_code, s.summary, s.trust_tier, s.severity, s.created_at
-             FROM algedonic_signals s
-             JOIN territories t ON t.id = s.territory_id
-             WHERE s.trust_tier != 'flagged_anomaly'
-             ORDER BY s.id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, String>(10)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (sid, proto, tid, tname, pid, meta, dom, summary, tier, sev, created_at) in rows {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT s.id, s.protocol_code, s.territory_id, t.name, t.parent_id, t.metadata_json,
+                        s.policy_domain_code, s.summary, s.trust_tier, s.severity, s.created_at
+                 FROM algedonic_signals s
+                 JOIN territories t ON t.id = s.territory_id
+                 WHERE s.trust_tier != 'flagged_anomaly'
+                 ORDER BY s.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let sid = r.get_string(0)?;
+            let proto = r.get_string(1)?;
+            let tid = r.get_string(2)?;
+            let tname = r.get_string(3)?;
+            let pid = r.get_opt_string(4)?;
+            let meta = r.get_opt_string(5)?;
+            let dom = r.get_string(6)?;
+            let summary = r.get_string(7)?;
+            let tier = r.get_string(8)?;
+            let sev = r.get_i64(9)?;
+            let created_at = r.get_string(10)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let yr = parse_year_prefix(&created_at);
             let prov = match tier.as_str() {
@@ -1256,31 +1356,28 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 4d. LegalLoaCorpus: execução orçamentária da LOA
     {
-        let mut stmt = conn.prepare(
-            "SELECT b.territory_id, t.name, t.parent_id, t.metadata_json,
-                    b.policy_domain_code, b.fiscal_year, b.loa_function_code,
-                    b.authorized_cents, b.paid_cents, b.source_name
-             FROM budget_execution_loa b
-             JOIN territories t ON t.id = b.territory_id
-             ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i32>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, String>(9)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tid, tname, pid, meta, dom, yr, func_code, auth_c, paid_c, src_name) in rows {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT b.territory_id, t.name, t.parent_id, t.metadata_json,
+                        b.policy_domain_code, b.fiscal_year, b.loa_function_code,
+                        b.authorized_cents, b.paid_cents, b.source_name
+                 FROM budget_execution_loa b
+                 JOIN territories t ON t.id = b.territory_id
+                 ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let tid = r.get_string(0)?;
+            let tname = r.get_string(1)?;
+            let pid = r.get_opt_string(2)?;
+            let meta = r.get_opt_string(3)?;
+            let dom = r.get_string(4)?;
+            let yr = r.get_i32(5)?;
+            let func_code = r.get_string(6)?;
+            let auth_c = r.get_i64(7)?;
+            let paid_c = r.get_i64(8)?;
+            let src_name = r.get_string(9)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let raw = format!(
                 "Execucao orcamentaria LOA em {tname} ({uf}, funcao {func_code}, dominio {dom}, exercicio {yr}, fonte {src_name}): autorizado {}, pago {}.",
@@ -1309,29 +1406,26 @@ pub async fn sync_lakehouse_with_embedder(
 
     // 4e. ResponsesAndS3Star: vistorias comunitárias S3*
     {
-        let mut stmt = conn.prepare(
-            "SELECT f.id, f.territory_id, t.name, t.parent_id, t.metadata_json,
-                    f.finding_status, f.summary, f.created_at, COALESCE(f.evidence_hash, '')
-             FROM field_audits_s3star f
-             JOIN territories t ON t.id = f.territory_id
-             ORDER BY f.id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (fid, tid, tname, pid, meta, status, summary, created_at, ev_hash) in rows {
+        let raw_rows = db
+            .query_rows_async(
+                "SELECT f.id, f.territory_id, t.name, t.parent_id, t.metadata_json,
+                        f.finding_status, f.summary, f.created_at, COALESCE(f.evidence_hash, '')
+                 FROM field_audits_s3star f
+                 JOIN territories t ON t.id = f.territory_id
+                 ORDER BY f.id ASC",
+                &[],
+            )
+            .await?;
+        for r in &raw_rows {
+            let fid = r.get_string(0)?;
+            let tid = r.get_string(1)?;
+            let tname = r.get_string(2)?;
+            let pid = r.get_opt_string(3)?;
+            let meta = r.get_opt_string(4)?;
+            let status = r.get_string(5)?;
+            let summary = r.get_string(6)?;
+            let created_at = r.get_string(7)?;
+            let ev_hash = r.get_string(8)?;
             let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
             let yr = parse_year_prefix(&created_at);
             let raw = format!(
@@ -1386,9 +1480,11 @@ pub async fn sync_lakehouse_with_embedder(
     // -------------------------------------------------------------------------
     // 5. Grafo CSR & Manifesto completo do Fork Pacífico
     // -------------------------------------------------------------------------
-    let graph_stats = lakehouse
-        .graph
-        .rebuild_from_sqlite(&conn)
+    let db_graph = db.clone();
+    let lk_graph = lakehouse.graph.clone();
+    let graph_stats = tokio::task::spawn_blocking(move || lk_graph.rebuild_from_sql(&db_graph))
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao reconstruir grafo CSR: {e}")))?
         .map_err(map_lk_err)?;
     let manifest = lakehouse
         .build_full_fork_manifest()
@@ -1466,6 +1562,124 @@ mod tests {
         assert!(PathBuf::from(&rep.pmtiles_path).exists());
         assert!(PathBuf::from(&rep.pmtiles_tiles_alias_path).exists());
         assert!(rep.vector_chunks_upserted > 0);
+        assert_eq!(rep.manifest_sha256_hex.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_sync_lakehouse_from_db_works() {
+        let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
+        let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ if require_pg => {
+                panic!("CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_POSTGRES_URL definida");
+            }
+            _ => return,
+        };
+
+        use capiba_store::sql_db::SqlParam;
+
+        let db = CivicSqlDb::connect_postgres(&pg_url).expect("connect pg");
+        db.init_schema_async().await.expect("init pg schema");
+
+        let pool = db.pg_pool().expect("pg pool");
+        let client = pool.get().await.expect("pg client");
+        client
+            .batch_execute(
+                "TRUNCATE TABLE federation_applied_events, federation_peer_cursors, federation_outbox_events,
+                 federation_peers, algedonic_notifications, temporal_vault_seals,
+                 s3star_witness_attestations, field_audits_s3star, contract_facilities,
+                 public_contracts, contractor_partners_qsa, contractors, parliamentary_amendments,
+                 mandates, community_org_rehab_states, equivocation_certificates, signal_community_attestations,
+                 consumed_capabilities, authority_events, signal_corroborations,
+                 signal_authority_targets, algedonic_signals, community_orgs,
+                 territory_stoch_snapshots, territory_data_provenance, territory_indicators,
+                 budget_execution_loa, authority_territories, authority_units, public_facilities,
+                 competence_routing_rules, ledger_checkpoints, audit_ledger, territories
+                 RESTART IDENTITY CASCADE;",
+            )
+            .await
+            .expect("truncate pg lakehouse test");
+        drop(client);
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, centroid_lat, centroid_lon, metadata_json, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', -8.0476, -34.8770, '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'populacao_total', 14889200000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, reference_year, records_count, checked_at)
+                 VALUES ('br-pe-recife', 'A', 'ibge_censo', 'IBGE Censo 2022', 'ingested', 2022, 1, '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at)
+                 VALUES ('sec-recife-lk', 'Secretaria Municipal Recife', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, 1, '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES ('sec-recife-lk', 'br-pe-recife', 'primary')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at)
+                 VALUES ('ctr-lk-1', '12.345.678/0001-99', 'Construtora Capiba LTDA', 'Capiba Obras', 'empresa_privada', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name)
+                 VALUES ('ctr-lk-1', 'Ana Cidadã', 'hash-ana-1', 'Sócia', 2025, 'RFB')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES ('pc-lk-1', 'CT-LK-01', 'ctr-lk-1', 'sec-recife-lk', 'br-pe-recife', 'educacao', 'Reforma de creches municipais', 20000000, 0, 5000000, '2026-01-10', 'active', 'PNCP', '2026-01-10T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'educacao', 2026, '12', 100000000, 50000000, 40000000, 30000000, 'SICONFI', '2026-01-10T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, current_escalation_stage, severity, summary, reporter_pseudonym_hash, trust_tier, algedonic_score_x100, created_at, updated_at)
+                 VALUES ('sig-lk-1', 'CAP-LK-1', 'br-pe-recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-recife-lk', 1, 3, 'Creche sem abastecimento de agua', 'rep-hash-1', 'corroborated', 300, '2026-01-15T00:00:00Z', '2026-01-15T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at, evidence_hash)
+                 VALUES ('s3-lk-1', 'br-pe-recife', 'pc-lk-1', 'regular_verified', 'Obra em andamento regular', '2026-01-20T00:00:00Z', ?1)",
+                &[SqlParam::from("a".repeat(64))],
+            )?;
+            Ok(())
+        })
+        .expect("seed pg lakehouse");
+
+        let tmp = std::env::temp_dir().join(format!("capiba_pg_lk_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let static_dir = tmp.join("static");
+        let lk_dir = tmp.join("lakehouse");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+
+        let rep = sync_lakehouse_from_db(&db, &static_dir, Some(&lk_dir))
+            .await
+            .expect("sync_lakehouse_from_db pg");
+        assert!(rep.bronze_objects_total > 0);
+        assert!(rep.silver_rows_written > 0);
+        assert!(rep.gold_snapshots_count > 0);
+        assert!(rep.parquet_files_written >= 2);
+        assert!(rep.pmtiles_features_count > 0);
+        assert!(rep.vector_chunks_upserted > 0);
+        assert!(rep.graph_nodes_count >= 4);
         assert_eq!(rep.manifest_sha256_hex.len(), 64);
 
         let _ = std::fs::remove_dir_all(&tmp);
