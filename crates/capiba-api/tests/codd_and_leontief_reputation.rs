@@ -467,5 +467,81 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     let cue = capiba_stoch::disclosure::Level1Cue::unpack(packed).expect("valid Level1Cue byte");
     assert_eq!(cue.binding_axis, capiba_stoch::disclosure::BindingAxisTag::Vital);
 
+    // 8. DEC-003: Ordenação diagnóstica não-comparativa em /api/reputation/rankings
+    //    e preservação da comparação par-a-par em /api/municipalities/compare
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("db");
+        capiba_store::reputation_repo::refresh_territory_stoch_snapshot(&conn, "br-pe-recife")
+            .expect("refresh recife snapshot");
+    }
+    let (st, terr_diag) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/rankings?entity_type=territory&limit=20",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let terr_arr = terr_diag.as_array().expect("terr diag array");
+    let rec_pos = terr_arr
+        .iter()
+        .position(|x| x["entity_id"] == "br-pe-recife")
+        .expect("recife present");
+    let ssa_pos = terr_arr
+        .iter()
+        .position(|x| x["entity_id"] == "br-ba-salvador")
+        .expect("salvador present");
+    // Recife (vital + opacidade) e Salvador (vital + ponto cego) devem preceder territórios sem alertas
+    assert!(
+        rec_pos < ssa_pos,
+        "Recife (vital+opacity) should precede Salvador (vital+blind_spot) in diagnostic priority"
+    );
+    if let Some(other_pos) = terr_arr.iter().position(|x| {
+        x["entity_id"] != "br-pe-recife"
+            && x["entity_id"] != "br-ba-salvador"
+            && x["official_outcome_index"]["critical_vital_alert"] != true
+    }) {
+        assert!(ssa_pos < other_pos, "vital alert territories must precede non-alert territories");
+    }
+
+    let (st, auth_diag) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/rankings?entity_type=authority&limit=100",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth_arr = auth_diag.as_array().expect("auth diag array");
+    let educ_pos = auth_arr
+        .iter()
+        .position(|x| x["entity_id"] == "sec-educ-recife")
+        .expect("sec-educ-recife present");
+    let co_pos = auth_arr
+        .iter()
+        .position(|x| x["entity_id"] == co_target_id)
+        .expect("co_target present");
+    // sec-educ-recife e co_target (Boundary / Decisão 2-A A-mark) devem preceder entidades sem sinais
+    if let Some(zero_pos) = auth_arr
+        .iter()
+        .position(|x| x["reputation"]["total_signals"] == 0)
+    {
+        assert!(educ_pos < zero_pos, "educ_pos={educ_pos}, zero_pos={zero_pos}");
+        assert!(co_pos < zero_pos, "co_pos={co_pos}, zero_pos={zero_pos}");
+    }
+
+    let (st, cmp) = send(
+        &app,
+        Method::GET,
+        "/api/municipalities/compare?ids=br-pe-recife,br-ba-salvador",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "compare failed: {cmp}");
+    assert_eq!(cmp.as_array().unwrap().len(), 2);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

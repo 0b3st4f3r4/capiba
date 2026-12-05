@@ -564,10 +564,10 @@
       </section>
     </section>
 
-    <!-- TAB 0: REPUTAÇÃO & RANKING ("RECLAME AQUI DO SERVIÇO PÚBLICO") -->
+    <!-- TAB 0: DIAGNÓSTICO TERRITORIAL & DE ENTIDADES (ANTI-GOODHART · NÃO-COMPARATIVO) -->
     <section id="panel-reputacao" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputacao" hidden>
-      <div class="section-subtabs" role="tablist" aria-label="Visões de reputação e dinheiro público">
-        <button type="button" role="tab" id="subtab-rep-vitrine" class="chip active js-rep-subtab" data-rep-subtab="vitrine" aria-selected="true" aria-controls="rep-subpanel-vitrine" tabindex="0">Vitrine 4D</button>
+      <div class="section-subtabs" role="tablist" aria-label="Visões de diagnóstico e dinheiro público">
+        <button type="button" role="tab" id="subtab-rep-vitrine" class="chip active js-rep-subtab" data-rep-subtab="vitrine" aria-selected="true" aria-controls="rep-subpanel-vitrine" tabindex="0">Diagnóstico 4D</button>
         <button type="button" role="tab" id="subtab-rep-auditoria3" class="chip js-rep-subtab" data-rep-subtab="auditoria3" aria-selected="false" aria-controls="rep-subpanel-auditoria3" tabindex="-1">Sistema 3*</button>
         <button type="button" role="tab" id="subtab-rep-capital" class="chip js-rep-subtab" data-rep-subtab="capital" aria-selected="false" aria-controls="rep-subpanel-capital" tabindex="-1">Dinheiro Público</button>
         <button type="button" role="tab" id="subtab-rep-brasil" class="chip js-rep-subtab" data-rep-subtab="brasil" aria-selected="false" aria-controls="rep-subpanel-brasil" tabindex="-1">Brasil 27 UFs &amp; Comparador</button>
@@ -575,9 +575,9 @@
 
       <div id="rep-subpanel-vitrine" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-vitrine">
         <article class="card u-mb-lg">
-          <h2 class="card-title">Vitrine Pública de Reputação (Piso de Leontief · Anti-Maquiagem)</h2>
+          <h2 class="card-title">Diagnóstico Territorial &amp; de Entidades (Não-Comparativo · Anti-Goodhart)</h2>
           <p class="card-subtitle">
-            Compare a resolutividade real confirmada em campo de órgãos, equipamentos públicos, regiões e mandatos. O selo é definido pelo <strong>pior dos 3 eixos</strong> e exibido ao lado da carga estrutural para separar omissão de subfinanciamento.
+            Leitura protetiva da resolutividade em campo sem placar percentual competitivo. Cada registro destaca o regime pelo <strong>pior dos 3 eixos</strong>, Selo de Carga Estrutural, alertas vitais/opacidade e cobertura Codd / Decisão 2-A. Comparação par-a-par fica restrita ao Comparador em Brasil 27 UFs.
           </p>
           <div class="filter-bar">
             <div class="field">
@@ -590,12 +590,19 @@
                 <option value="mandate">Mandatos Parlamentares (Base TSE)</option>
               </select>
             </div>
+            <div class="field">
+              <label for="rep-territory-scope">Filtro territorial</label>
+              <select id="rep-territory-scope">
+                <option value="active">Território / cidade ativa</option>
+                <option value="all">Todo o catálogo nacional</option>
+              </select>
+            </div>
             <div class="field field-span-2">
-              <label for="rep-search">Buscar por nome ou bairro</label>
+              <label for="rep-search">Buscar por nome, território ou bairro</label>
               <input type="text" id="rep-search" placeholder="Ex.: Educação, Conselho Tutelar, Centro, UBS…">
             </div>
             <div class="field u-justify-end">
-              <button type="button" id="btn-rep-search" class="btn btn-primary">Buscar</button>
+              <button type="button" id="btn-rep-search" class="btn btn-primary">Filtrar</button>
             </div>
           </div>
         </article>
@@ -603,20 +610,20 @@
         <div class="split-grid curadoria-grid reputation-split">
           <div class="reputation-ranking-slot">
             <article class="card reputation-ranking-card">
-              <h2 class="card-title">Ranking &amp; Perfis</h2>
-              <p class="card-subtitle">Selecione um item para abrir a leitura rápida e a auditoria forense.</p>
+              <h2 class="card-title">Diagnóstico Territorial &amp; de Entidades</h2>
+              <p class="card-subtitle">Ordenação diagnóstica por alertas, opacidade e quórum (sem placar competitivo). Selecione um item para abrir a leitura rápida e a auditoria forense.</p>
               <ul id="reputation-list" class="item-list reputation-scroll-list" aria-live="polite">
-                <li class="empty-state">Carregando vitrine de reputação…</li>
+                <li class="empty-state">Carregando diagnóstico territorial e de entidades…</li>
               </ul>
             </article>
           </div>
 
           <div>
             <button type="button" id="btn-rep-back-to-list" class="btn btn-secondary btn-sm mobile-back-btn" hidden>
-              ← Voltar ao ranking
+              ← Voltar ao diagnóstico
             </button>
             <article class="card" id="reputation-profile-card" aria-live="polite">
-              <h2 class="card-title">Perfil de Reputação</h2>
+              <h2 class="card-title">Diagnóstico Forense do Perfil</h2>
               <p class="empty-state">Selecione um órgão, equipamento, contratada, território ou mandato para ver detalhes.</p>
             </article>
           </div>

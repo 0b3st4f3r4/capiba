@@ -1013,6 +1013,44 @@ pub fn refresh_all_territory_stoch_snapshots(
     Ok(updated)
 }
 
+/// Ordenação diagnóstica não-comparativa (DEC-003): prioriza alertas vitais, opacidade
+/// verificada, ponto cego epistêmico, severidade de regime/quórum e ordem alfabética,
+/// evitando qualquer placar competitivo por nota percentual.
+fn diagnostic_priority_key(
+    item: &ReputationRankingItemOut,
+) -> (u8, u8, u8, u8, u8, u8, String, String) {
+    let oi = item.official_outcome_index.as_ref();
+    let critical_vital = u8::from(!oi.is_some_and(|o| o.critical_vital_alert));
+    let opacity = u8::from(!oi.is_some_and(|o| o.opacity_alert));
+    let blind_spot = u8::from(
+        !oi.and_then(|o| o.epistemic_blind_spot.as_ref())
+            .is_some_and(|b| b.warning),
+    );
+    let shadow_or_drop = u8::from(
+        !(item.reputation.shadow_masking_risk || item.reputation.rapid_degradation_alert),
+    );
+    let regime_bucket = match item.reputation.verdict.as_str() {
+        "collapse" => 0,
+        "boundary" => 1,
+        "insufficient_data" if item.reputation.total_signals > 0 => 2,
+        "interior" => 3,
+        _ => 4,
+    };
+    let codd_amark = u8::from(
+        !(item.reputation.responses_total == 0 && item.reputation.eligible_signals > 0),
+    );
+    (
+        critical_vital,
+        opacity,
+        blind_spot,
+        shadow_or_drop,
+        regime_bucket,
+        codd_amark,
+        item.name.to_lowercase(),
+        item.entity_id.clone(),
+    )
+}
+
 pub fn get_reputation_rankings(
     conn: &Connection,
     entity_type: &str,
@@ -1224,9 +1262,14 @@ pub fn get_reputation_rankings_scoped(
                 snap_bind.push(ql.clone());
             }
             snap_sql.push_str(
-                " ORDER BY critical_vital_alert DESC, opacity_alert DESC,
-                           CASE WHEN official_score_ppm IS NULL THEN 1 ELSE 0 END ASC,
-                           official_score_ppm ASC, territory_name ASC
+                " ORDER BY critical_vital_alert DESC, opacity_alert DESC, blind_spot_warning DESC,
+                           CASE reputation_verdict
+                               WHEN 'collapse' THEN 0
+                               WHEN 'boundary' THEN 1
+                               WHEN 'insufficient_data' THEN 2
+                               ELSE 3
+                           END ASC,
+                           territory_name ASC
                   LIMIT ?",
             );
             let mut snap_stmt = conn.prepare(&snap_sql)?;
@@ -1429,17 +1472,7 @@ pub fn get_reputation_rankings_scoped(
         _ => unreachable!(),
     }
 
-    items.sort_by(|a, b| {
-        let a_has = if a.reputation.total_signals > 0 { 0 } else { 1 };
-        let b_has = if b.reputation.total_signals > 0 { 0 } else { 1 };
-        let a_floor = a.reputation.leontief_floor_ppm.unwrap_or(SCALE + 1);
-        let b_floor = b.reputation.leontief_floor_ppm.unwrap_or(SCALE + 1);
-        a_has
-            .cmp(&b_has)
-            .then_with(|| b.reputation.eligible_signals.cmp(&a.reputation.eligible_signals))
-            .then_with(|| a_floor.cmp(&b_floor))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    items.sort_by_cached_key(diagnostic_priority_key);
     items.truncate(limit);
     Ok(items)
 }
@@ -2080,4 +2113,95 @@ pub fn render_formal_letter_text(dossier: &Value) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_item(
+        id: &str,
+        name: &str,
+        verdict: &str,
+        floor_ppm: Option<i64>,
+        total_signals: i64,
+        eligible_signals: i64,
+        responses_total: i64,
+    ) -> ReputationRankingItemOut {
+        ReputationRankingItemOut {
+            entity_type: String::from("authority"),
+            entity_id: String::from(id),
+            name: String::from(name),
+            subtitle: String::from("sub"),
+            territory_id: Some(String::from("br-pe-recife")),
+            reputation: ReputationMetricsOut {
+                total_signals,
+                eligible_signals,
+                open_signals: 0,
+                confirmed_resolutions: 0,
+                responses_total,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                resolution_confirmed_ppm: floor_ppm,
+                sla_compliance_ppm: floor_ppm,
+                response_integrity_ppm: if responses_total > 0 { floor_ppm } else { None },
+                leontief_floor_ppm: floor_ppm,
+                resolution_confirmed_pct: ppm_to_pct_opt(floor_ppm),
+                sla_compliance_pct: ppm_to_pct_opt(floor_ppm),
+                response_integrity_pct: if responses_total > 0 {
+                    ppm_to_pct_opt(floor_ppm)
+                } else {
+                    None
+                },
+                leontief_floor_pct: ppm_to_pct_opt(floor_ppm),
+                binding_axis: None,
+                binding_axis_label: None,
+                verdict: String::from(verdict),
+                verdict_label: String::from(verdict),
+                min_quorum: 3,
+                axis_verdicts: BTreeMap::new(),
+                spread_ppm: None,
+                spread_pct: None,
+                degraded_non_binding_axes: Vec::new(),
+                shadow_masking_risk: false,
+                recent_delta_ppm: BTreeMap::new(),
+                rapid_degradation_alert: false,
+            },
+            structural_load: StructuralLoadOut {
+                level: String::from("normal"),
+                label: String::from("Normal"),
+                explanation: String::new(),
+                framing: String::from("balanced"),
+                v_struct_ppm: Some(200_000),
+                v_op_ppm: Some(200_000),
+                indicators: BTreeMap::new(),
+            },
+            official_outcome_index: None,
+            disclosure_level1_packed_byte: 0,
+        }
+    }
+
+    #[test]
+    fn diagnostic_sort_does_not_rank_by_score_and_prioritizes_alerts_and_alphabetical() {
+        let mut items = [
+            // Same interior regime, Z has higher score (95%) than A (78%), must sort alphabetically (A before Z)
+            dummy_item("auth-z", "Zelo Público", "interior", Some(950_000), 5, 5, 5),
+            dummy_item("auth-a", "Assistência Social", "interior", Some(780_000), 5, 5, 5),
+            // Dormant 0-signal entity goes after active quorum-forming and interior
+            dummy_item("auth-0", "Abastecimento Zero", "insufficient_data", None, 0, 0, 0),
+            // Quorum forming (total_signals > 0) precedes interior
+            dummy_item("auth-q", "Quórum em Formação", "insufficient_data", None, 2, 2, 1),
+            // Boundary A-mark precedes quorum forming
+            dummy_item("auth-b", "Bairro Boundary", "boundary", Some(800_000), 4, 4, 0),
+            // Collapse precedes boundary
+            dummy_item("auth-c", "Colapso Local", "collapse", Some(200_000), 4, 4, 4),
+        ];
+
+        items.sort_by_cached_key(diagnostic_priority_key);
+        let ids: Vec<&str> = items.iter().map(|i| i.entity_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["auth-c", "auth-b", "auth-q", "auth-a", "auth-z", "auth-0"]
+        );
+    }
 }

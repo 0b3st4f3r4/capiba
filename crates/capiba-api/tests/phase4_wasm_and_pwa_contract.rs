@@ -658,5 +658,40 @@ console.log("PHASE4_NODE_OK");
         );
     }
 
+    // DEC-003 Anti-Goodhart: listagem em reputation.js não exibe Piso % competitivo
+    let rep_js = std::fs::read_to_string(web_dir.join("js/reputation.js")).expect("read reputation.js");
+    assert!(
+        !rep_js.contains("Piso ${rep.leontief_floor_pct}%"),
+        "DEC-003: listagem não deve exibir Piso % competitivo"
+    );
+    for marker in [
+        "structural_load",
+        "framing",
+        "critical_vital_alert",
+        "opacity_alert",
+        "epistemic_blind_spot",
+        "A-mark",
+        "rep-territory-scope",
+    ] {
+        assert!(
+            rep_js.contains(marker),
+            "DEC-003: reputation.js deveria exibir marcador diagnóstico {marker}"
+        );
+    }
+
+    let index_html = std::fs::read_to_string(web_dir.join("index.html")).expect("read index.html");
+    assert!(
+        index_html.contains("Diagnóstico Territorial &amp; de Entidades"),
+        "DEC-003: index.html deveria usar título de Diagnóstico Territorial & de Entidades"
+    );
+    assert!(
+        index_html.contains("id=\"rep-territory-scope\""),
+        "DEC-003: index.html deveria incluir filtro territorial #rep-territory-scope"
+    );
+    assert!(
+        !index_html.contains("Ranking &amp; Perfis"),
+        "DEC-003: index.html não deve manter título competitivo Ranking & Perfis"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

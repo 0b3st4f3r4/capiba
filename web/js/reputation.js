@@ -1,4 +1,4 @@
-/* Capiba PWA — Reputação & Ranking (2 Índices Transparentes + Observabilidade 4D Anti-Sombra) */
+/* Capiba PWA — Diagnóstico Territorial & de Entidades (Não-Comparativo · Anti-Goodhart) */
 
 import { TIER_LABELS, $, nav, renderErrorState, renderSkeletonRows, state } from "./state.js";
 import {
@@ -14,14 +14,113 @@ import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 
+function structuralFramingLabel(framing) {
+  switch (framing) {
+    case "structural_scarcity":
+      return "Escassez estrutural dominante (v_struct ≥ v_op)";
+    case "operational_gap":
+      return "Lacuna operacional / execução LOA (v_op dominante)";
+    case "balanced":
+      return "Carga estrutural e operacional equilibradas";
+    default:
+      return framing ? String(framing) : "Carga estrutural em apuração";
+  }
+}
+
+function structuralLoadSealBadge(load) {
+  const framing = load?.framing || "unknown";
+  const label = load?.label || structuralFramingLabel(framing);
+  const framingShort = (() => {
+    switch (framing) {
+      case "structural_scarcity":
+        return "Escassez estrutural (v_struct ≥ v_op)";
+      case "operational_gap":
+        return "Lacuna operacional (v_op)";
+      case "balanced":
+        return "Carga equilibrada";
+      case "unknown":
+        return "Sem enquadramento estrutural";
+      default:
+        return String(framing);
+    }
+  })();
+  const title = `${label}: ${structuralFramingLabel(framing)}`;
+  return `<span class="badge ${loadBadgeClass(load?.level)}" data-framing="${escapeHtml(framing)}" title="${escapeHtml(title)}">Selo Carga: ${escapeHtml(framingShort)}</span>`;
+}
+
+function buildDiagnosticAlertBadges(rep, oi) {
+  const badges = [];
+  if (oi?.critical_vital_alert) {
+    badges.push(`<span class="badge badge-danger">Alerta Vital Crítico</span>`);
+  }
+  if (oi?.opacity_alert) {
+    badges.push(`<span class="badge badge-danger">Opacidade Verificada</span>`);
+  }
+  if (oi?.epistemic_blind_spot?.warning) {
+    badges.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
+  }
+  if (rep?.shadow_masking_risk) {
+    badges.push(`<span class="badge badge-gold">Zona de Sombra</span>`);
+  }
+  if (rep?.rapid_degradation_alert) {
+    badges.push(`<span class="badge badge-danger">Queda Rápida</span>`);
+  }
+  return badges;
+}
+
+function buildDiagnosticCoddBadges(rep, oi) {
+  const badges = [];
+  const responsesTotal = Number(rep?.responses_total || 0);
+  const eligibleSignals = Number(rep?.eligible_signals || 0);
+  const minQuorum = Number(rep?.min_quorum || 3);
+
+  if (responsesTotal === 0 && eligibleSignals > 0) {
+    badges.push(
+      `<span class="badge badge-gold" title="Decisão 2-A: sem resposta oficial auditável (A-mark — nunca imputa 100%)">Codd A-mark · Sem resposta oficial (teto Boundary)</span>`
+    );
+  } else if (rep?.verdict === "insufficient_data" || eligibleSignals < minQuorum) {
+    badges.push(
+      `<span class="badge badge-muted">Codd A-mark · Quórum em formação (${escapeHtml(eligibleSignals)}/${escapeHtml(minQuorum)})</span>`
+    );
+  } else if (!oi) {
+    badges.push(
+      `<span class="badge badge-primary">Cobertura Codd · ${escapeHtml(responsesTotal)} resposta(s)</span>`
+    );
+  }
+
+  if (oi) {
+    const omissions = Number(oi.entity_omissions_verified || 0);
+    const audited = Number(oi.audited_metrics_count || 0);
+    const pending = Number(oi.not_audited_sources_count || 0);
+    const measuredZero = Number(oi.measured_zero_sources || 0);
+    if (omissions > 0) {
+      badges.push(
+        `<span class="badge badge-danger">Codd: ${escapeHtml(audited)} auditada(s) · ${escapeHtml(omissions)} omissão(ões)</span>`
+      );
+    } else if (pending > 0) {
+      badges.push(
+        `<span class="badge badge-muted">Codd: ${escapeHtml(audited)} auditada(s) · ${escapeHtml(pending)} pendente(s)</span>`
+      );
+    } else {
+      badges.push(
+        `<span class="badge badge-primary">Codd: ${escapeHtml(audited)} auditada(s) · ${escapeHtml(measuredZero)} zero medido</span>`
+      );
+    }
+  }
+  return badges;
+}
+
 export async function loadReputationRankings() {
   const listEl = $("#reputation-list");
   if (!listEl) return;
   const entityType = $("#rep-entity-type")?.value || "authority";
+  const territoryScope = $("#rep-territory-scope")?.value || "active";
   const q = $("#rep-search")?.value.trim() || "";
   const params = new URLSearchParams({ entity_type: entityType, limit: "40" });
   if (q) params.set("q", q);
-  if (state.activeMunicipality?.id) params.set("territory_id", state.activeMunicipality.id);
+  if (territoryScope !== "all" && state.activeMunicipality?.id) {
+    params.set("territory_id", state.activeMunicipality.id);
+  }
 
   renderSkeletonRows(listEl, 4, true);
   try {
@@ -30,22 +129,18 @@ export async function loadReputationRankings() {
     });
     state.reputationItems = items;
     if (!items.length) {
-      listEl.innerHTML = `<li class="empty-state empty-state--epistemic">Nenhum perfil encontrado para o filtro atual.</li>`;
+      listEl.innerHTML = `<li class="empty-state empty-state--epistemic">Nenhum perfil encontrado para o filtro territorial atual.</li>`;
       return;
     }
     listEl.innerHTML = items
       .map((item) => {
         const rep = item.reputation;
+        const load = item.structural_load;
         const oi = item.official_outcome_index;
         const key = `${item.entity_type}:${item.entity_id}`;
-        const floorText = rep.leontief_floor_pct !== null ? `Piso ${rep.leontief_floor_pct}%` : "Sem quórum";
-        const criticalBadge = oi?.critical_vital_alert
-          ? `<span class="badge badge-danger">Alerta Vital Crítico</span>`
-          : oi?.opacity_alert
-            ? `<span class="badge badge-danger">Opacidade Verificada</span>`
-            : oi?.epistemic_blind_spot?.warning
-              ? `<span class="badge badge-gold">Ponto Cego Epistêmico</span>`
-              : `<span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))}</span>`;
+        const sealBadge = structuralLoadSealBadge(load);
+        const alertBadges = buildDiagnosticAlertBadges(rep, oi);
+        const coddBadges = buildDiagnosticCoddBadges(rep, oi);
         return `
           <li class="item-row item-row--interactive ${state.selectedReputationKey === key ? "selected" : ""}">
             <button
@@ -57,12 +152,14 @@ export async function loadReputationRankings() {
             >
               <div class="item-head">
                 <strong>${escapeHtml(item.name)}</strong>
-                <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)} · ${escapeHtml(floorText)}</span>
+                <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)}</span>
               </div>
-              <div class="item-meta">${escapeHtml(item.subtitle)}</div>
+              <div class="item-meta">${escapeHtml(item.subtitle)}${rep.binding_axis_label ? ` · Gargalo: ${escapeHtml(rep.binding_axis_label)}` : ""}</div>
               <div class="chip-list u-mt-xs">
-                ${criticalBadge}
-                <span class="badge badge-muted">${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
+                ${sealBadge}
+                ${alertBadges.join("")}
+                ${coddBadges.join("")}
+                <span class="badge badge-muted">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s)</span>
               </div>
             </button>
           </li>
@@ -87,7 +184,7 @@ export async function loadReputationRankings() {
   } catch (err) {
     if (err?.kind === "aborted") return;
     renderErrorState(listEl, {
-      title: "Erro ao carregar reputação",
+      title: "Erro ao carregar diagnóstico",
       message: err.message,
       kind: err?.kind || "",
       asListItem: true,
@@ -129,19 +226,6 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
 
     const ppmToPctText = (ppm) =>
       ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
-
-    const structuralFramingLabel = (framing) => {
-      switch (framing) {
-        case "structural_scarcity":
-          return "Escassez estrutural dominante (v_struct ≥ v_op)";
-        case "operational_gap":
-          return "Lacuna operacional / execução LOA (v_op dominante)";
-        case "balanced":
-          return "Carga estrutural e operacional equilibradas";
-        default:
-          return framing ? String(framing) : "Carga estrutural em apuração";
-      }
-    };
 
     const bindingAxisLabel = (axis) => {
       switch (axis) {
@@ -517,6 +601,10 @@ export function bindReputationEvents() {
     loadReputationRankings();
   });
   $("#rep-entity-type")?.addEventListener("change", () => {
+    state.selectedReputationKey = null;
+    loadReputationRankings();
+  });
+  $("#rep-territory-scope")?.addEventListener("change", () => {
     state.selectedReputationKey = null;
     loadReputationRankings();
   });
