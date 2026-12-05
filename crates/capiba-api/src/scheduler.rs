@@ -17,11 +17,15 @@ use capiba_store::db::open_connection;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::FederationOutboxEvent;
-use capiba_store::ledger_repo::{create_signed_checkpoint, utc_now_iso};
+use capiba_store::ledger_repo::{create_signed_checkpoint, latest_checkpoint, utc_now_iso, verify_chain};
 use capiba_store::pqc::{HybridKeypair, HybridSignatureEnvelope};
 use serde::{Deserialize, Serialize};
 
 use crate::error::federation_err_to_store;
+use crate::federation_client::{
+    DistributedFrostCeremonyInput, DistributedFrostCeremonyOutcome, FederationClientConfig,
+    FederationHttpClient,
+};
 use crate::mtls::MtlsConfig;
 use crate::state::FederationRuntime;
 use crate::sync::run_s2_sync_cycle;
@@ -204,6 +208,58 @@ pub struct S2SyncJobContext {
     pub metrics: Arc<LockFreeMetrics>,
 }
 
+#[derive(Clone)]
+pub struct FederationJobContext {
+    pub mtls: MtlsConfig,
+    pub client_cfg: FederationClientConfig,
+    pub local_base_url: Option<String>,
+    pub metrics: Arc<LockFreeMetrics>,
+}
+
+/// Lê a cabeça atual do ledger SQLite (`latest_checkpoint` / `verify_chain`) e dispara uma
+/// cerimônia distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
+pub async fn run_distributed_frost_ceremony_once(
+    client: &FederationHttpClient,
+    db_path: &Path,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let db_clone = db_path.to_path_buf();
+    let (merkle_root_hex, ledger_seq) = tokio::task::spawn_blocking(move || {
+        let conn = open_connection(&db_clone)?;
+        if let Some(cp) = latest_checkpoint(&conn)? {
+            let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
+            return Ok::<_, StoreError>((cp.merkle_root, seq));
+        }
+        let ver = verify_chain(&conn)?;
+        let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
+        Ok::<_, StoreError>((ver.last_entry_hash, seq))
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ledger para FROST: {e}")))??;
+
+    client
+        .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
+            coordinator_url: coordinator_url.to_owned(),
+            peers: client_cfg.peers.clone(),
+            epoch: client_cfg.frost_epoch,
+            threshold,
+            checkpoint_id: None,
+            territory_scope: client_cfg.territory_scope.clone(),
+            merkle_root_hex,
+            ledger_seq,
+            valid_ts: None,
+            tx_ts: None,
+            ceremony_id_hex: None,
+            assembly_id_hex: None,
+            ucan_cid_hex: None,
+            attempt: None,
+            verify_on_peers: true,
+        })
+        .await
+}
+
 /// Inicia os jobs periódicos internos em background + sincronizador S2 (pull periódico +
 /// push urgente via `StoreCarryQueue`) quando `s2_sync_interval_secs > 0`.
 pub fn spawn_background_jobs_with_sync(
@@ -211,6 +267,18 @@ pub fn spawn_background_jobs_with_sync(
     keypair: Arc<HybridKeypair>,
     cfg: SchedulerConfig,
     s2_ctx: Option<S2SyncJobContext>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    spawn_background_jobs_with_federation(db_path, keypair, cfg, s2_ctx, None)
+}
+
+/// Inicia os jobs periódicos internos + sincronizador S2 + orquestrador ativo FROST e poller
+/// solar/alostático quando configurados via variáveis de ambiente.
+pub fn spawn_background_jobs_with_federation(
+    db_path: PathBuf,
+    keypair: Arc<HybridKeypair>,
+    cfg: SchedulerConfig,
+    s2_ctx: Option<S2SyncJobContext>,
+    fed_ctx: Option<FederationJobContext>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
 
@@ -302,7 +370,7 @@ pub fn spawn_background_jobs_with_sync(
         && let Some(ctx) = s2_ctx
     {
         let interval_secs = cfg.s2_sync_interval_secs;
-        let db = db_path;
+        let db = db_path.clone();
         tracing::info!(
             interval_secs,
             node_id = %ctx.node_id,
@@ -342,7 +410,152 @@ pub fn spawn_background_jobs_with_sync(
         }));
     }
 
+    if let Some(ctx) = fed_ctx {
+        spawn_solar_poll_job(&ctx, &mut handles);
+        spawn_frost_orchestrator_job(&db_path, &ctx, &mut handles);
+    }
+
     handles
+}
+
+fn spawn_solar_poll_job(
+    ctx: &FederationJobContext,
+    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if ctx.client_cfg.solar_poll_interval_secs == 0 {
+        return;
+    }
+    let Some(source) = ctx.client_cfg.solar_telemetry_source.clone() else {
+        return;
+    };
+    let target_urls = ctx
+        .client_cfg
+        .resolved_solar_targets(ctx.local_base_url.as_deref());
+    if target_urls.is_empty() {
+        tracing::warn!(
+            "CAPIBA_SOLAR_POLL_INTERVAL_SECS ativo, mas nenhum par alvo solar foi configurado"
+        );
+        return;
+    }
+    let client = match FederationHttpClient::new(&ctx.mtls) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "Falha ao inicializar cliente mTLS para poller solar");
+            return;
+        }
+    };
+    let interval_secs = ctx.client_cfg.solar_poll_interval_secs;
+    let metrics = Arc::clone(&ctx.metrics);
+    tracing::info!(
+        interval_secs,
+        targets = target_urls.len(),
+        "Poller periódico do watchdog solar/alostático habilitado"
+    );
+    handles.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match client
+                .run_solar_poll_cycle(&source, &target_urls, &metrics)
+                .await
+            {
+                Ok(outcome) => {
+                    tracing::info!(
+                        submitted_peers = outcome.submitted_peers.len(),
+                        voltage_scaled = outcome.sample.voltage_scaled,
+                        soc_scaled = outcome.sample.soc_scaled,
+                        bus_powered = outcome.sample.bus_powered,
+                        "Ciclo de telemetria solar/alostática submetido"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Falha ao ler/submeter telemetria solar real"
+                    );
+                }
+            }
+        }
+    }));
+}
+
+fn spawn_frost_orchestrator_job(
+    db_path: &Path,
+    ctx: &FederationJobContext,
+    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if ctx.client_cfg.ceremony_interval_secs == 0 || ctx.client_cfg.peers.is_empty() {
+        return;
+    }
+    let threshold = ctx.client_cfg.frost_threshold.unwrap_or(3);
+    if threshold < 2 || ctx.client_cfg.peers.len() < usize::from(threshold) {
+        tracing::warn!(
+            threshold,
+            peers = ctx.client_cfg.peers.len(),
+            "Orquestrador FROST periódico desabilitado: quórum inválido para peers configurados"
+        );
+        return;
+    }
+    let Some(coord_url) = ctx
+        .client_cfg
+        .coordinator_url
+        .clone()
+        .or_else(|| ctx.local_base_url.clone())
+        .or_else(|| ctx.client_cfg.peers.first().map(|p| p.base_url.clone()))
+    else {
+        return;
+    };
+    let client = match FederationHttpClient::new(&ctx.mtls) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "Falha ao inicializar cliente mTLS para orquestrador FROST");
+            return;
+        }
+    };
+    let interval_secs = ctx.client_cfg.ceremony_interval_secs;
+    let client_cfg = ctx.client_cfg.clone();
+    let db = db_path.to_path_buf();
+    tracing::info!(
+        interval_secs,
+        epoch = client_cfg.frost_epoch,
+        threshold,
+        peers = client_cfg.peers.len(),
+        coordinator = %coord_url,
+        "Orquestrador HTTP periódico de cerimônias FROST habilitado"
+    );
+    handles.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match run_distributed_frost_ceremony_once(
+                &client,
+                &db,
+                &coord_url,
+                &client_cfg,
+                threshold,
+            )
+            .await
+            {
+                Ok(res) => {
+                    tracing::info!(
+                        checkpoint_id = %res.finalized_envelope.checkpoint_id,
+                        epoch = res.finalized_envelope.epoch,
+                        attempt = res.finalized_envelope.attempt,
+                        signers = ?res.finalized_envelope.participating_signers,
+                        "Cerimônia FROST distribuída + SuperCheckpoint concluída"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Falha no ciclo agendado de cerimônia FROST distribuída"
+                    );
+                }
+            }
+        }
+    }));
 }
 
 /// Recibo de backup atômico in-process de `capiba_custody.redb` e `merkle_anchors.jsonl`.

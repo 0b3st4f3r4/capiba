@@ -221,12 +221,6 @@ pub struct MetricsSnapshot {
     pub anchors_configured: u64,
     /// Current conductance / capacity scale in millionths.
     pub solar_kappa_scale_millionths: u64,
-    /// Total `R0` rollbacks.
-    pub r0_rollbacks_total: u64,
-    /// Total post-signature faults caught.
-    pub hsm_fault_injections_total: u64,
-    /// Total object-capability firewall violations rejected.
-    pub ocap_violations_total: u64,
     /// Fleet brownout ratio in millionths.
     pub fleet_brownout_ratio_millionths: u64,
     /// Local autonomous survival halt triggers.

@@ -16,12 +16,6 @@ pub struct LockFreeMetrics {
     pub anchors_configured: AtomicU64,
     /// Current solar conductance scale emitted by the watchdog (`0..=1_000_000`).
     pub solar_kappa_scale_millionths: AtomicU64,
-    /// Total `R0` storage rollbacks executed.
-    pub r0_rollbacks_total: AtomicU64,
-    /// Total post-signature verification mismatches detected across the HSM FFI seam.
-    pub hsm_fault_injections_total: AtomicU64,
-    /// Total rejected capability-firewall invocations.
-    pub ocap_violations_total: AtomicU64,
     /// Observed fleet brownout fraction scaled in millionths (`0..=1_000_000`).
     pub fleet_brownout_ratio_millionths: AtomicU64,
     /// Total local autonomous `Regime III-B` halts executed.
@@ -39,12 +33,6 @@ pub struct MetricsSnapshot {
     pub anchors_configured: u64,
     /// Current solar conductance scale in millionths.
     pub solar_kappa_scale_millionths: u64,
-    /// Total `R0` rollbacks.
-    pub r0_rollbacks_total: u64,
-    /// Total post-signature HSM faults caught.
-    pub hsm_fault_injections_total: u64,
-    /// Total object-capability firewall violations rejected.
-    pub ocap_violations_total: u64,
     /// Fleet brownout ratio in millionths.
     pub fleet_brownout_ratio_millionths: u64,
     /// Local autonomous survival halt triggers.
@@ -58,9 +46,6 @@ impl From<MetricsSnapshot> for capiba_stoch::disclosure::MetricsSnapshot {
             anchors_active: s.anchors_active,
             anchors_configured: s.anchors_configured,
             solar_kappa_scale_millionths: s.solar_kappa_scale_millionths,
-            r0_rollbacks_total: s.r0_rollbacks_total,
-            hsm_fault_injections_total: s.hsm_fault_injections_total,
-            ocap_violations_total: s.ocap_violations_total,
             fleet_brownout_ratio_millionths: s.fleet_brownout_ratio_millionths,
             local_halt_triggers_total: s.local_halt_triggers_total,
         }
@@ -76,9 +61,6 @@ impl LockFreeMetrics {
             anchors_active: AtomicU64::new(0),
             anchors_configured: AtomicU64::new(0),
             solar_kappa_scale_millionths: AtomicU64::new(1_000_000),
-            r0_rollbacks_total: AtomicU64::new(0),
-            hsm_fault_injections_total: AtomicU64::new(0),
-            ocap_violations_total: AtomicU64::new(0),
             fleet_brownout_ratio_millionths: AtomicU64::new(0),
             local_halt_triggers_total: AtomicU64::new(0),
         }
@@ -94,9 +76,6 @@ impl LockFreeMetrics {
             solar_kappa_scale_millionths: self
                 .solar_kappa_scale_millionths
                 .load(Ordering::Relaxed),
-            r0_rollbacks_total: self.r0_rollbacks_total.load(Ordering::Relaxed),
-            hsm_fault_injections_total: self.hsm_fault_injections_total.load(Ordering::Relaxed),
-            ocap_violations_total: self.ocap_violations_total.load(Ordering::Relaxed),
             fleet_brownout_ratio_millionths: self
                 .fleet_brownout_ratio_millionths
                 .load(Ordering::Relaxed),
@@ -118,12 +97,6 @@ impl LockFreeMetrics {
                 "stoch_anchors_configured {}\n",
                 "# TYPE stoch_solar_kappa_scale_millionths gauge\n",
                 "stoch_solar_kappa_scale_millionths {}\n",
-                "# TYPE stoch_r0_rollbacks_total counter\n",
-                "stoch_r0_rollbacks_total {}\n",
-                "# TYPE stoch_hsm_fault_injections_total counter\n",
-                "stoch_hsm_fault_injections_total {}\n",
-                "# TYPE stoch_ocap_violations_total counter\n",
-                "stoch_ocap_violations_total {}\n",
                 "# TYPE stoch_fleet_brownout_ratio_millionths gauge\n",
                 "stoch_fleet_brownout_ratio_millionths {}\n",
                 "# TYPE stoch_local_halt_triggers_total counter\n",
@@ -134,9 +107,6 @@ impl LockFreeMetrics {
             s.anchors_active,
             s.anchors_configured,
             s.solar_kappa_scale_millionths,
-            s.r0_rollbacks_total,
-            s.hsm_fault_injections_total,
-            s.ocap_violations_total,
             s.fleet_brownout_ratio_millionths,
             s.local_halt_triggers_total,
         )

@@ -20,12 +20,6 @@ pub enum FederationError {
     PqcVerification(&'static str),
     /// HyParView two-phase rewiring conflict or invalid proposal identifier.
     HyParViewConflict(&'static str),
-    /// Object-capability firewall rejected a sandbox intent, TTL, PoP, or sequence number.
-    OcapDenied(&'static str),
-    /// Isolated C-ABI HSM boundary error.
-    HsmFfi(&'static str),
-    /// Post-signature `verify_strict` detected corrupted output across the HSM seam.
-    HsmFaultInjectionDetected,
     /// Invalid host or federation configuration bounds.
     InvalidConfiguration(&'static str),
     /// Malformed packed Level-1 cue bits.
@@ -66,11 +60,6 @@ impl core::fmt::Display for FederationError {
             Self::MalformedSignature => write!(f, "malformed or non-strict signature rejected"),
             Self::PqcVerification(msg) => write!(f, "PQC ML-DSA-65 verification failed: {msg}"),
             Self::HyParViewConflict(msg) => write!(f, "HyParView conflict: {msg}"),
-            Self::OcapDenied(msg) => write!(f, "OCap firewall denied: {msg}"),
-            Self::HsmFfi(msg) => write!(f, "HSM FFI error: {msg}"),
-            Self::HsmFaultInjectionDetected => {
-                write!(f, "HSM post-sign verify_strict caught fault glitch")
-            }
             Self::InvalidConfiguration(msg) => write!(f, "invalid federation config: {msg}"),
             Self::InvalidCueEncoding(msg) => write!(f, "invalid Level-1 cue byte: {msg}"),
             Self::LeaseViolation(msg) => write!(f, "lease or contestation failure: {msg}"),

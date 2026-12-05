@@ -678,9 +678,6 @@ fn metrics_snapshot_json(s: capiba_federation::MetricsSnapshot) -> Value {
         "anchors_active": s.anchors_active,
         "anchors_configured": s.anchors_configured,
         "solar_kappa_scale_millionths": s.solar_kappa_scale_millionths,
-        "r0_rollbacks_total": s.r0_rollbacks_total,
-        "hsm_fault_injections_total": s.hsm_fault_injections_total,
-        "ocap_violations_total": s.ocap_violations_total,
         "fleet_brownout_ratio_millionths": s.fleet_brownout_ratio_millionths,
         "local_halt_triggers_total": s.local_halt_triggers_total,
     })

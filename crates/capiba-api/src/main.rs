@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use capiba_api::scheduler::{
-    S2SyncJobContext, backup_custody_and_anchors_once, checkpoint_wal_on_shutdown,
-    spawn_background_jobs_with_sync,
+    FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
+    checkpoint_wal_on_shutdown, spawn_background_jobs_with_federation,
 };
 use capiba_api::security::validate_startup_secrets;
 use capiba_api::{AppState, create_router};
@@ -193,11 +193,23 @@ async fn run_server(
         mtls: state.mtls.clone(),
         metrics: Arc::clone(&state.metrics),
     });
-    let bg_handles = spawn_background_jobs_with_sync(
+    let local_base_url = if let Some(port) = bind_addr.strip_prefix("0.0.0.0:") {
+        format!("http://127.0.0.1:{port}")
+    } else {
+        format!("http://{bind_addr}")
+    };
+    let fed_ctx = (!state.role.is_read_replica()).then(|| FederationJobContext {
+        mtls: state.mtls.clone(),
+        client_cfg: state.federation_client.clone(),
+        local_base_url: Some(local_base_url),
+        metrics: Arc::clone(&state.metrics),
+    });
+    let bg_handles = spawn_background_jobs_with_federation(
         state.db_path.clone(),
         Arc::clone(&state.keypair),
         state.scheduler.clone(),
         s2_ctx,
+        fed_ctx,
     );
 
     let app = create_router(state);

@@ -6,6 +6,7 @@
 pub mod dto;
 pub mod email;
 pub mod error;
+pub mod federation_client;
 pub mod govbr;
 pub mod harness;
 pub mod llm;

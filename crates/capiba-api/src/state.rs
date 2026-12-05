@@ -33,6 +33,7 @@ use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
 
 use crate::email::EmailConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::federation_client::FederationClientConfig;
 use crate::govbr::GovBrConfig;
 use crate::llm::LlmProvider;
 use crate::mtls::MtlsConfig;
@@ -520,6 +521,7 @@ pub struct AppState {
     pub lakehouse: Arc<CapibaLakehouse>,
     pub embedder: Arc<dyn EmbeddingPort>,
     pub mtls: MtlsConfig,
+    pub federation_client: FederationClientConfig,
     pub security: SecurityConfig,
     pub scheduler: SchedulerConfig,
     pub search: SearchConfig,
@@ -592,6 +594,7 @@ impl AppState {
             .transpose()?
             .unwrap_or_default();
         let mtls = MtlsConfig::from_env_source(env);
+        let federation_client = FederationClientConfig::from_env_source(env)?;
 
         let mut state = Self::new_with_paths_and_role(
             db_path,
@@ -695,6 +698,7 @@ impl AppState {
         state.operator_public_keys_hex = operator_public_keys_hex;
         state.trusted_idp_pubkeys = trusted_idp_pubkeys;
         state.mtls = mtls;
+        state.federation_client = federation_client;
         state.security = SecurityConfig::from_env_source(env);
         state.scheduler = SchedulerConfig::from_env_source(env);
         state.search = SearchConfig::from_env_source(env);
@@ -852,6 +856,7 @@ impl AppState {
             lakehouse,
             embedder,
             mtls: MtlsConfig::default(),
+            federation_client: FederationClientConfig::default(),
             security: SecurityConfig::default(),
             scheduler: SchedulerConfig::default(),
             search: SearchConfig::default(),
