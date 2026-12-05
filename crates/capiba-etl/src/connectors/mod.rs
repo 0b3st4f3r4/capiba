@@ -11,6 +11,7 @@ pub mod channels;
 pub mod ckan_federated;
 pub mod cnes;
 pub mod compras_pgfn_tcu;
+pub mod contract_links;
 pub mod eixo_f_ouvidorias;
 pub mod facility_geo;
 pub mod hero_bank;

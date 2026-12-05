@@ -25,7 +25,7 @@ use crate::common::csv::{
 };
 use crate::common::hash::{hash_multiple_files, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::common::scale_metric_x10000;
+use crate::common::checked_scale_metric_x10000;
 
 pub const ANATEL_BANDA_LARGA_URL: &str =
     "https://www.anatel.gov.br/dadosabertos/paineis_de_dados/acessos/acessos_banda_larga_fixa.zip";
@@ -535,35 +535,24 @@ pub async fn sync_anatel_db(
             let pop_opt = pop_by_tid.get(tid).copied().filter(|&p| p > 0.0);
             let mut local_cnt = 0_usize;
 
+            let mut fixa_per_100: Option<f64> = None;
+            let mut movel_per_100: Option<f64> = None;
+            let mut sombra_yr = ref_year;
+            let mut sombra_per = ref_period.as_str();
+
             if let Some(&fixa) = fixa_stats.accesses_by_ibge.get(ibge) {
                 let yr = if fixa_stats.year > 0 { fixa_stats.year } else { ref_year };
                 let per = if fixa_stats.period.is_empty() { &ref_period } else { &fixa_stats.period };
-                tx.execute(
-                    ind_sql,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from("anatel_banda_larga_fixa_acessos"),
-                        SqlParam::Int(scale_metric_x10000(fixa as f64)),
-                        SqlParam::from("acessos"),
-                        SqlParam::Int(yr),
-                        SqlParam::from(src_name),
-                        SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                        SqlParam::Int(if is_prov { 1 } else { 0 }),
-                        SqlParam::from(per),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                local_cnt += 1;
-
-                if let Some(pop) = pop_opt {
-                    let per_100 = (fixa as f64 / pop) * 100.0;
+                sombra_yr = yr;
+                sombra_per = per;
+                if let Some(scaled) = checked_scale_metric_x10000(fixa as f64) {
                     tx.execute(
                         ind_sql,
                         &[
                             SqlParam::from(tid),
-                            SqlParam::from("anatel_banda_larga_por_100hab"),
-                            SqlParam::Int(scale_metric_x10000(per_100)),
-                            SqlParam::from("acessos_por_100hab"),
+                            SqlParam::from("anatel_banda_larga_fixa_acessos"),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("acessos"),
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_BANDA_LARGA_URL),
@@ -574,35 +563,64 @@ pub async fn sync_anatel_db(
                     )?;
                     local_cnt += 1;
                 }
+
+                if let Some(pop) = pop_opt {
+                    let per_100 = (fixa as f64 / pop) * 100.0;
+                    if let Some(scaled) = checked_scale_metric_x10000(per_100) {
+                        fixa_per_100 = Some(per_100);
+                        tx.execute(
+                            ind_sql,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from("anatel_banda_larga_por_100hab"),
+                                SqlParam::Int(scaled),
+                                SqlParam::from("acessos_por_100hab"),
+                                SqlParam::Int(yr),
+                                SqlParam::from(src_name),
+                                SqlParam::from(ANATEL_BANDA_LARGA_URL),
+                                SqlParam::Int(if is_prov { 1 } else { 0 }),
+                                SqlParam::from(per),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        local_cnt += 1;
+                    }
+                }
             }
 
             if let Some(&movel) = movel_stats.total_by_ibge.get(ibge) {
                 let yr = if movel_stats.year > 0 { movel_stats.year } else { ref_year };
                 let per = if movel_stats.period.is_empty() { &ref_period } else { &movel_stats.period };
-                tx.execute(
-                    ind_sql,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from("anatel_telefonia_movel_acessos"),
-                        SqlParam::Int(scale_metric_x10000(movel as f64)),
-                        SqlParam::from("acessos"),
-                        SqlParam::Int(yr),
-                        SqlParam::from(src_name),
-                        SqlParam::from(ANATEL_MOVEL_URL),
-                        SqlParam::Int(if is_prov { 1 } else { 0 }),
-                        SqlParam::from(per),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                local_cnt += 1;
+                sombra_yr = yr;
+                sombra_per = per;
+                if let Some(scaled) = checked_scale_metric_x10000(movel as f64) {
+                    tx.execute(
+                        ind_sql,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from("anatel_telefonia_movel_acessos"),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("acessos"),
+                            SqlParam::Int(yr),
+                            SqlParam::from(src_name),
+                            SqlParam::from(ANATEL_MOVEL_URL),
+                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::from(per),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    local_cnt += 1;
+                }
 
-                if let Some(&g45) = movel_stats.lte_5g_by_ibge.get(ibge) {
+                if let Some(&g45) = movel_stats.lte_5g_by_ibge.get(ibge)
+                    && let Some(scaled) = checked_scale_metric_x10000(g45 as f64)
+                {
                     tx.execute(
                         ind_sql,
                         &[
                             SqlParam::from(tid),
                             SqlParam::from("anatel_acessos_4g_5g"),
-                            SqlParam::Int(scale_metric_x10000(g45 as f64)),
+                            SqlParam::Int(scaled),
                             SqlParam::from("acessos"),
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
@@ -617,18 +635,43 @@ pub async fn sync_anatel_db(
 
                 if let Some(pop) = pop_opt {
                     let per_100 = (movel as f64 / pop) * 100.0;
+                    if let Some(scaled) = checked_scale_metric_x10000(per_100) {
+                        movel_per_100 = Some(per_100);
+                        tx.execute(
+                            ind_sql,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from("anatel_movel_por_100hab"),
+                                SqlParam::Int(scaled),
+                                SqlParam::from("acessos_por_100hab"),
+                                SqlParam::Int(yr),
+                                SqlParam::from(src_name),
+                                SqlParam::from(ANATEL_MOVEL_URL),
+                                SqlParam::Int(if is_prov { 1 } else { 0 }),
+                                SqlParam::from(per),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        local_cnt += 1;
+                    }
+                }
+            }
+
+            if let (Some(bl_100), Some(mv_100)) = (fixa_per_100, movel_per_100) {
+                let sombra_flag = if bl_100 < 10.0 && mv_100 < 70.0 { 1.0 } else { 0.0 };
+                if let Some(scaled) = checked_scale_metric_x10000(sombra_flag) {
                     tx.execute(
                         ind_sql,
                         &[
                             SqlParam::from(tid),
-                            SqlParam::from("anatel_movel_por_100hab"),
-                            SqlParam::Int(scale_metric_x10000(per_100)),
-                            SqlParam::from("acessos_por_100hab"),
-                            SqlParam::Int(yr),
+                            SqlParam::from("anatel_sombra_digital_flag"),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("flag_0_1"),
+                            SqlParam::Int(sombra_yr),
                             SqlParam::from(src_name),
-                            SqlParam::from(ANATEL_MOVEL_URL),
+                            SqlParam::from(ANATEL_BANDA_LARGA_URL),
                             SqlParam::Int(if is_prov { 1 } else { 0 }),
-                            SqlParam::from(per),
+                            SqlParam::from(sombra_per),
                             SqlParam::from(&now),
                         ],
                     )?;
@@ -772,6 +815,82 @@ mod tests {
         assert_eq!(get_metric("anatel_banda_larga_por_100hab"), 300_000);
         assert_eq!(get_metric("anatel_telefonia_movel_acessos"), 10_000_000_000); // 1M * 10k
         assert_eq!(get_metric("anatel_acessos_4g_5g"), 9_000_000_000); // 900k * 10k
+        // Recife tem 30.0 banda larga / 100hab e 66.6 movel / 100hab -> não é sombra digital (flag=0)
+        assert_eq!(get_metric("anatel_sombra_digital_flag"), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sombra_digital_flag_marks_low_connectivity_and_omits_incomplete() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("capiba-anatel-sombra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache = tmp.join("anatel");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+
+        let make_zip = |path: &std::path::Path, entry: &str, content: &str| {
+            let f = std::fs::File::create(path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(content.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+        make_zip(
+            &cache.join("acessos_banda_larga_fixa.zip"),
+            "Acessos_Banda_Larga_Fixa_2026_Colunas.csv",
+            "Ano;Código IBGE Município;2026-10\n2026;2600054;50\n2026;2611606;50\n",
+        );
+        // 2600054 tem movel (500 / 10000 * 100 = 5.0 < 70) e fixa (50 / 10000 * 100 = 0.5 < 10) -> flag=1
+        // 2611606 não tem dado móvel -> omite anatel_sombra_digital_flag
+        make_zip(
+            &cache.join("acessos_telefonia_movel.zip"),
+            "Acessos_Telefonia_Movel_2026_2S_Colunas.csv",
+            "Ano;Código IBGE Município;Tecnologia Geração;2026-10\n2026;2600054;5G;500\n",
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-abreuelima', 'br-pe', 'municipality', 'Abreu e Lima', '2600054', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-abreuelima', 'populacao_total', 100000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'populacao_total', 100000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(sync_anatel_db(&db, &tmp, false, false)).expect("sync");
+
+        let sombra = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-abreuelima' AND metric_key = 'anatel_sombra_digital_flag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(sombra, 10_000);
+
+        let omitted = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'anatel_sombra_digital_flag'",
+                &[],
+            )
+            .unwrap();
+        assert!(omitted.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

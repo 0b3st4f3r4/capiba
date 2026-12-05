@@ -27,7 +27,10 @@ use crate::common::http::{
 use crate::common::provenance::{
     OfficialFetchOutcome, record_outcome_provenance_db, record_outcome_provenance_with_meta_db,
 };
-use crate::common::scale_metric_x10000;
+use crate::common::{
+    checked_cents_to_x10000, checked_scale_metric_x10000, normalize_iso_date,
+    parse_decimal_to_cents,
+};
 
 const SICONFI_DCA_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/dca";
 pub const SICONFI_RREO_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo";
@@ -819,6 +822,90 @@ pub struct SiconfiExtratoSummary {
     pub has_dca: bool,
     pub latest_rreo_period: Option<i64>,
     pub latest_rgf_period: Option<(String, i64)>,
+    pub latest_published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiconfiDcaAbMetrics {
+    pub fiscal_year: i64,
+    pub caixa_equivalentes_cents: Option<i128>,
+    pub ativo_circulante_cents: Option<i128>,
+    pub passivo_circulante_cents: Option<i128>,
+}
+
+fn json_value_to_cents(val: Option<&Value>) -> Option<i128> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        return parse_decimal_to_cents(s);
+    }
+    if let Some(n) = v.as_i64() {
+        return i128::from(n).checked_mul(100);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+    {
+        return parse_decimal_to_cents(&format!("{f:.2}"));
+    }
+    None
+}
+
+/// Faz parsing do `DCA-Anexo I-AB` (Balanço Patrimonial) do SICONFI em centavos `i128` exatos.
+pub(crate) fn parse_siconfi_dca_ab_metrics(
+    raw_bytes: &[u8],
+    year: i64,
+) -> Result<Option<SiconfiDcaAbMetrics>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI DCA-Anexo I-AB: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut caixa_eq: Option<i128> = None;
+    let mut ativo_circ: Option<i128> = None;
+    let mut passivo_circ: Option<i128> = None;
+
+    for it in items {
+        let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("").trim();
+        let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
+        let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        if !col_norm.is_empty() && !col_norm.contains("saldo") && !col_norm.contains("exercicio") && col_norm != "valor" {
+            continue;
+        }
+        let Some(cents) = json_value_to_cents(it.get("valor")) else {
+            continue;
+        };
+
+        if cod == "CaixaEEquivalentesDeCaixa"
+            || cod == "1.1.1.0.00.00.00"
+            || conta_norm == "caixa e equivalentes de caixa"
+        {
+            caixa_eq = Some(cents);
+        } else if cod == "AtivoCirculante"
+            || cod == "1.1.0.0.00.00.00"
+            || conta_norm == "ativo circulante"
+        {
+            ativo_circ = Some(cents);
+        } else if cod == "PassivoCirculante"
+            || cod == "2.1.0.0.00.00.00"
+            || conta_norm == "passivo circulante"
+        {
+            passivo_circ = Some(cents);
+        }
+    }
+
+    if caixa_eq.is_none() && ativo_circ.is_none() && passivo_circ.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(SiconfiDcaAbMetrics {
+        fiscal_year: year,
+        caixa_equivalentes_cents: caixa_eq,
+        ativo_circulante_cents: ativo_circ,
+        passivo_circulante_cents: passivo_circ,
+    }))
 }
 
 fn is_executive_siconfi_institution(instituicao: &str) -> bool {
@@ -862,6 +949,17 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
             .unwrap_or("");
         if !is_executive_siconfi_institution(inst) {
             continue;
+        }
+        if let Some(iso_dt) = it
+            .get("data_status")
+            .and_then(Value::as_str)
+            .and_then(normalize_iso_date)
+            && summary
+                .latest_published_at
+                .as_deref()
+                .is_none_or(|cur| iso_dt.as_str() > cur)
+        {
+            summary.latest_published_at = Some(iso_dt);
         }
         let ent = normalize_pt_ascii(it.get("entregavel").and_then(Value::as_str).unwrap_or(""));
         let per_str = it
@@ -924,6 +1022,8 @@ pub struct RreoYearBundle {
     pub reference_period: String,
     pub is_provisional: bool,
 }
+
+type RreoWithDcaAbPayload = (Vec<RreoYearBundle>, Vec<(SiconfiDcaAbMetrics, String)>);
 
 async fn fetch_siconfi_rreo_year_with_client(
     client: &reqwest::Client,
@@ -1247,12 +1347,15 @@ fn upsert_indicator_with_meta_db(
     reference_period: &str,
     now: &str,
 ) -> StoreResult<()> {
+    let Some(scaled) = checked_scale_metric_x10000(value) else {
+        return Ok(());
+    };
     tx.execute(
         INDICATOR_WITH_META_UPSERT_SQL,
         &[
             SqlParam::from(territory_id),
             SqlParam::from(metric_key),
-            SqlParam::Int(scale_metric_x10000(value)),
+            SqlParam::Int(scaled),
             SqlParam::from(unit),
             SqlParam::Int(reference_year),
             SqlParam::from(source_name),
@@ -1334,6 +1437,59 @@ pub fn persist_siconfi_rgf_indicators_db(
         }
     }
     Ok(cnt)
+}
+
+pub fn persist_siconfi_dca_ab_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    m: &SiconfiDcaAbMetrics,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let src = "Tesouro Nacional — SICONFI (DCA-Anexo I-AB Oficial)";
+    let yr_str = m.fiscal_year.to_string();
+    let mut cnt = 0_usize;
+    for (key, cents_opt) in [
+        ("siconfi_dca_caixa_equivalentes_brl", m.caixa_equivalentes_cents),
+        ("siconfi_dca_ativo_circulante_brl", m.ativo_circulante_cents),
+        ("siconfi_dca_passivo_circulante_brl", m.passivo_circulante_cents),
+    ] {
+        if let Some(scaled) = cents_opt.and_then(checked_cents_to_x10000) {
+            tx.execute(
+                INDICATOR_WITH_META_UPSERT_SQL,
+                &[
+                    SqlParam::from(mun_tid),
+                    SqlParam::from(key),
+                    SqlParam::Int(scaled),
+                    SqlParam::from("BRL"),
+                    SqlParam::Int(m.fiscal_year),
+                    SqlParam::from(src),
+                    SqlParam::from(source_url),
+                    SqlParam::Int(0),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(now),
+                ],
+            )?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
+}
+
+async fn fetch_siconfi_dca_ab_year_with_client(
+    client: &reqwest::Client,
+    ibge_code: &str,
+    year: i64,
+) -> Option<(SiconfiDcaAbMetrics, String)> {
+    let url = format!(
+        "{SICONFI_DCA_BASE}?an_exercicio={year}&no_anexo=DCA-Anexo%20I-AB&id_ente={ibge_code}"
+    );
+    let (status, bytes) = get_bytes_with_retry(client, &url, &[], 1).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let parsed = parse_siconfi_dca_ab_metrics(&bytes, year).ok()??;
+    Some((parsed, url))
 }
 
 // --- Tesouro Transparente CKAN Transferências (`tabmun.csv` + FUNDEB/FPM/Mensal) ---
@@ -2025,7 +2181,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
             let client_c = client.clone();
             results.push(async move {
                 if is_distrito_federal_ibge(&ibge_c) {
-                    let df_rreo: OfficialFetchOutcome<Vec<RreoYearBundle>> =
+                    let df_rreo: OfficialFetchOutcome<RreoWithDcaAbPayload> =
                         OfficialFetchOutcome::Inapplicable {
                             reference_year: None,
                             source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge_c}"),
@@ -2061,9 +2217,23 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                 let mut rreo_empty: Option<(i64, String, String)> = None;
                 let mut rgf_list = Vec::new();
                 let mut rgf_empty: Option<(i64, String, String)> = None;
+                let mut dca_ab_list: Vec<(SiconfiDcaAbMetrics, String)> = Vec::new();
+                let mut latest_pub_at: Option<String> = None;
 
                 for yr in years_c {
                     let extrato = fetch_siconfi_extrato_entregas(c, &ibge_c, yr).await;
+                    if let Some((ref ext, _, _)) = extrato {
+                        if let Some(ref pub_dt) = ext.latest_published_at
+                            && latest_pub_at.as_deref().is_none_or(|cur| pub_dt.as_str() > cur)
+                        {
+                            latest_pub_at = Some(pub_dt.clone());
+                        }
+                        if ext.has_dca
+                            && let Some(ab) = fetch_siconfi_dca_ab_year_with_client(c, &ibge_c, yr).await
+                        {
+                            dca_ab_list.push(ab);
+                        }
+                    }
                     match fetch_siconfi_rreo_year_with_client(
                         c,
                         &ibge_c,
@@ -2102,6 +2272,11 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                     }
                 }
 
+                let pub_suffix = latest_pub_at
+                    .as_deref()
+                    .map(|dt| format!("; source_published_at={dt}"))
+                    .unwrap_or_default();
+
                 let rreo_out = if !rreo_bundles.is_empty() {
                     let latest = rreo_bundles.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
                     let latest_yr = latest.rows[0].fiscal_year;
@@ -2111,11 +2286,11 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         source_url: latest.source_url.clone(),
                         payload_sha256: latest.payload_sha256.clone(),
                         detail: format!(
-                            "SICONFI RREO Anexos 01/02 ({} anos, última safra {}): {total_rows} funções LOA reais (budget_basis=loa_authorized).",
+                            "SICONFI RREO Anexos 01/02 ({} anos, última safra {}): {total_rows} funções LOA reais (budget_basis=loa_authorized){pub_suffix}.",
                             rreo_bundles.len(),
                             latest.reference_period
                         ),
-                        items: rreo_bundles,
+                        items: (rreo_bundles, dca_ab_list),
                     }
                 } else if let Some((yr, url, hash)) = rreo_empty {
                     OfficialFetchOutcome::EntityOmissionVerified {
@@ -2142,7 +2317,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         ),
                         payload_sha256: sha256_hex(latest.reference_period.as_bytes()),
                         detail: format!(
-                            "SICONFI RGF Poder Executivo ({cnt} anos, última safra {}).",
+                            "SICONFI RGF Poder Executivo ({cnt} anos, última safra {}){pub_suffix}.",
                             latest.reference_period
                         ),
                         items: rgf_list,
@@ -2195,7 +2370,10 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
         db.in_transaction(|tx| {
             for (tid, rreo_out, rgf_out) in &batch_outcomes {
                 let (rreo_ref_p, rreo_prov) = match rreo_out {
-                    OfficialFetchOutcome::Ingested { items, .. } => {
+                    OfficialFetchOutcome::Ingested {
+                        items: (items, dca_ab_items),
+                        ..
+                    } => {
                         for b in items {
                             report.loa_rows_upserted +=
                                 persist_siconfi_rreo_rows_db(tx, tid, &b.rows, &b.source_url, &now)?;
@@ -2209,6 +2387,10 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                                         &now,
                                     )?;
                             }
+                        }
+                        for (ab, ab_url) in dca_ab_items {
+                            report.rreo_01_indicators_upserted +=
+                                persist_siconfi_dca_ab_indicators_db(tx, tid, ab, ab_url, &now)?;
                         }
                         report.rreo_municipalities_ingested += 1;
                         let latest = items.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
@@ -2242,7 +2424,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                     "siconfi_rreo",
                     "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
                     rreo_out,
-                    |bundles| bundles.iter().map(|b| b.rows.len() as i64).sum(),
+                    |(bundles, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
                     &now,
                     &rreo_meta,
                 )?;
@@ -2505,16 +2687,31 @@ mod tests {
     fn parses_extrato_entregas_and_selects_all_municipalities() {
         let payload = r#"{
             "items": [
-                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Câmara de Vereadores de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":3,"periodicidade":"Q"},
-                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":2,"periodicidade":"Q"},
-                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório Resumido de Execução Orçamentária","periodo":5,"periodicidade":"B"},
-                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Balanço Anual (DCA)","periodo":1,"periodicidade":"A"}
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Câmara de Vereadores de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":3,"periodicidade":"Q","data_status":"2026-01-10T00:00:00Z"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório de Gestão Fiscal","periodo":2,"periodicidade":"Q","data_status":"2025-09-30T12:00:00Z"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Relatório Resumido de Execução Orçamentária","periodo":5,"periodicidade":"B","data_status":"2025-11-28T10:15:00Z"},
+                {"exercicio":2024,"cod_ibge":2611606,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"Balanço Anual (DCA)","periodo":1,"periodicidade":"A","data_status":"2025-04-30"}
             ]
         }"#.as_bytes();
         let sum = parse_siconfi_extrato_entregas(payload).expect("extrato");
         assert!(sum.has_dca);
         assert_eq!(sum.latest_rreo_period, Some(5));
         assert_eq!(sum.latest_rgf_period, Some((String::from("Q"), 2)));
+        assert_eq!(sum.latest_published_at.as_deref(), Some("2025-11-28"));
+
+        let dca_ab_json = r#"{
+            "items": [
+                {"cod_conta":"1.1.1.0.00.00.00","conta":"Caixa e Equivalentes de Caixa","coluna":"Saldo do Exercício","valor":512345678.90},
+                {"cod_conta":"1.1.0.0.00.00.00","conta":"Ativo Circulante","coluna":"Saldo do Exercício","valor":"900000000.25"},
+                {"cod_conta":"2.1.0.0.00.00.00","conta":"Passivo Circulante","coluna":"Saldo do Exercício","valor":310000000.10}
+            ]
+        }"#.as_bytes();
+        let ab = parse_siconfi_dca_ab_metrics(dca_ab_json, 2024)
+            .expect("ab ok")
+            .expect("ab some");
+        assert_eq!(ab.caixa_equivalentes_cents, Some(51_234_567_890));
+        assert_eq!(ab.ativo_circulante_cents, Some(90_000_000_025));
+        assert_eq!(ab.passivo_circulante_cents, Some(31_000_000_010));
 
         let camara_only = r#"{
             "items": [

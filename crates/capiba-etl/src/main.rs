@@ -14,6 +14,7 @@ use capiba_etl::connectors::compras_pgfn_tcu::{
     sync_compras_gov_14133_db, sync_pgfn_divida_ativa_db, sync_tcu_certidoes_db,
     sync_transferegov_extra_db,
 };
+use capiba_etl::connectors::contract_links::sync_contract_facility_links_db;
 use capiba_etl::connectors::eixo_f_ouvidorias::{
     sync_falabr_ouvidorias_db, sync_querido_diario_db,
 };
@@ -502,6 +503,7 @@ async fn main() {
     let mut sync_salic = false;
     let mut sync_isp_rj = false;
     let mut sync_ckan_catalog = false;
+    let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
     let mut import_tse_accounts: Option<PathBuf> = None;
@@ -593,6 +595,7 @@ async fn main() {
             "--sync-salic" => sync_salic = true,
             "--sync-isp-rj" => sync_isp_rj = true,
             "--sync-ckan-catalog" => sync_ckan_catalog = true,
+            "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
             "--years" => {
@@ -1325,6 +1328,19 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar Catálogo Federado CKAN: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if link_contract_facilities {
+        match sync_contract_facility_links_db(&db) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao vincular contract_facilities / cnpj_root_8: {err}");
                 std::process::exit(1);
             }
         }

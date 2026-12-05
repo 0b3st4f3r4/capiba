@@ -31,7 +31,10 @@ use crate::common::http::{
     build_http_client, get_bytes_with_retry, percent_encode_query, source_cache_dir,
     stream_download_to_cache,
 };
-use crate::common::scale_metric_x10000;
+use crate::common::{
+    checked_cents_to_x10000, checked_scale_metric_x10000, normalize_iso_date,
+    parse_decimal_to_cents,
+};
 
 pub const TCE_PE_MUNICIPIOS_URL: &str =
     "https://sistemas.tce.pe.gov.br/DadosAbertos/Municipios!json";
@@ -390,21 +393,23 @@ pub async fn sync_tce_pe_db(
                 ("tce_pe_contratos_qtd", agg.count as f64, "contratos"),
                 ("tce_pe_contratos_valor_brl", agg.total_brl, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(val)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(url),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(val) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(url),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let status = if agg.count > 0 { "ingested" } else { "measured_zero" };
             let meta = ProvenanceMeta {
@@ -586,21 +591,23 @@ pub async fn sync_tce_sp_db(
                 ("tce_sp_despesas_qtd", total_cnt as f64, "empenhos"),
                 ("tce_sp_despesas_valor_brl", total_brl, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(val)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(&last_url),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(val) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(&last_url),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let status = if total_cnt > 0 { "ingested" } else { "measured_zero" };
             let meta = ProvenanceMeta {
@@ -700,7 +707,24 @@ pub(crate) fn extract_rs_municipality_key_from_orgao(nm_orgao: &str) -> String {
     norm.trim().to_owned()
 }
 
-type TceRsMunYearAggMap = BTreeMap<(String, i64), MunAggregate>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TceRsMunAggregate {
+    pub count: usize,
+    pub total_cents: i128,
+    pub valid_iso_dates: usize,
+}
+
+type TceRsMunYearAggMap = BTreeMap<(String, i64), TceRsMunAggregate>;
+
+pub(crate) fn parse_tce_rs_contract_dates(
+    start_raw: Option<&str>,
+    end_raw: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    (
+        start_raw.and_then(normalize_iso_date),
+        end_raw.and_then(normalize_iso_date),
+    )
+}
 
 pub(crate) fn stream_tce_rs_contrato_zip(
     zip_path: &Path,
@@ -712,7 +736,7 @@ pub(crate) fn stream_tce_rs_contrato_zip(
     let mut archive = zip::ZipArchive::new(f)
         .map_err(|e| StoreError::BadRequest(format!("ZIP TCE-RS inválido ({}): {e}", zip_path.display())))?;
 
-    let mut out: BTreeMap<(String, i64), MunAggregate> = BTreeMap::new();
+    let mut out: TceRsMunYearAggMap = BTreeMap::new();
     let mut total_read = 0_usize;
     let mut buf = Vec::with_capacity(2048);
 
@@ -746,6 +770,8 @@ pub(crate) fn stream_tce_rs_contrato_zip(
         let i_orgao = headers.get("nm_orgao").copied();
         let i_ano = headers.get("ano_contrato").copied();
         let i_valor = headers.get("vl_contrato").copied();
+        let i_dt_ini = headers.get("dt_inicio_vigencia").copied();
+        let i_dt_fim = headers.get("dt_final_vigencia").copied();
         let Some(i_orgao) = i_orgao else {
             continue;
         };
@@ -773,18 +799,141 @@ pub(crate) fn stream_tce_rs_contrato_zip(
                 .and_then(|i| cols.get(i))
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(fallback_year);
-            let val = i_valor
+            let val_cents = i_valor
                 .and_then(|i| cols.get(i))
-                .and_then(|s| parse_flex_brl(Some(&Value::String(s.clone()))))
-                .unwrap_or(0.0)
-                .max(0.0);
+                .and_then(|s| parse_decimal_to_cents(s))
+                .unwrap_or(0)
+                .max(0);
+            let (dt_ini, dt_fim) = parse_tce_rs_contract_dates(
+                i_dt_ini.and_then(|i| cols.get(i)).map(String::as_str),
+                i_dt_fim.and_then(|i| cols.get(i)).map(String::as_str),
+            );
             let agg = out.entry((tid.clone(), year)).or_default();
             agg.count += 1;
-            agg.total_brl += val;
+            agg.total_cents = agg.total_cents.saturating_add(val_cents);
+            if dt_ini.is_some() || dt_fim.is_some() {
+                agg.valid_iso_dates += 1;
+            }
         }
     }
 
     Ok((out, total_read))
+}
+
+pub(crate) fn persist_tce_rs_aggregates_db(
+    db: &CivicSqlDb,
+    combined_aggs: &TceRsMunYearAggMap,
+    payload_sha: &str,
+    zip_count: usize,
+    current_year: i64,
+    src_url: &str,
+) -> StoreResult<(usize, usize)> {
+    let now = utc_now_iso();
+    let src_name = "TCE-RS LicitaCon — Contratos Municipais (Captura-Recaptura)";
+    let mut touched_muns: HashSet<String> = HashSet::new();
+    let mut mun_years: HashMap<String, BTreeMap<i64, (usize, i128)>> = HashMap::new();
+    let mut indicators_upserted = 0_usize;
+
+    let indicator_prov_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            source_url = EXCLUDED.source_url,
+            is_provisional = EXCLUDED.is_provisional,
+            reference_period = EXCLUDED.reference_period,
+            updated_at = EXCLUDED.updated_at";
+
+    db.in_transaction(|tx| {
+        for ((tid, yr), agg) in combined_aggs {
+            let yr_str = yr.to_string();
+            let is_prov = if *yr >= current_year { 1 } else { 0 };
+            if let Some(cnt_scaled) = checked_scale_metric_x10000(agg.count as f64) {
+                tx.execute(
+                    indicator_prov_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tce_rs_contratos_qtd"),
+                        SqlParam::Int(cnt_scaled),
+                        SqlParam::from("contratos"),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(src_name),
+                        SqlParam::from(src_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            if let Some(brl_scaled) = checked_cents_to_x10000(agg.total_cents) {
+                tx.execute(
+                    indicator_prov_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tce_rs_contratos_valor_brl"),
+                        SqlParam::Int(brl_scaled),
+                        SqlParam::from("BRL"),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(src_name),
+                        SqlParam::from(src_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            touched_muns.insert(tid.clone());
+            let yr_entry = mun_years.entry(tid.clone()).or_default().entry(*yr).or_insert((0, 0));
+            yr_entry.0 += agg.count;
+            yr_entry.1 = yr_entry.1.saturating_add(agg.total_cents);
+        }
+
+        for (tid, by_yr) in &mun_years {
+            let min_yr = *by_yr.keys().next().unwrap_or(&current_year);
+            let max_yr = *by_yr.keys().next_back().unwrap_or(&current_year);
+            let tot_cnt: usize = by_yr.values().map(|(c, _)| *c).sum();
+            let period_str = if min_yr == max_yr {
+                format!("{max_yr}")
+            } else {
+                format!("{min_yr}..{max_yr}")
+            };
+            let breakdown: Vec<String> = by_yr
+                .iter()
+                .map(|(y, (c, cents))| format!("{y}={c} (R$ {}.{:02})", cents / 100, (cents % 100).abs()))
+                .collect();
+            let meta = ProvenanceMeta {
+                source_total_records: Some(tot_cnt as i64),
+                is_truncated: false,
+                reference_period: Some(&period_str),
+                is_provisional: max_yr >= current_year,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tce_rs_contratos",
+                src_name,
+                if tot_cnt > 0 { "ingested" } else { "measured_zero" },
+                Some(max_yr),
+                tot_cnt as i64,
+                Some(src_url),
+                Some(payload_sha),
+                &format!(
+                    "TCE-RS LicitaCon ({period_str}, {zip_count} ZIPs): {}",
+                    breakdown.join(", ")
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((touched_muns.len(), indicators_upserted))
 }
 
 /// Sincroniza contratos municipais do TCE-RS (LicitaCon `contrato/ano/{2024,2025,2026}.csv.zip`),
@@ -835,7 +984,7 @@ pub async fn sync_tce_rs_db(
         None
     };
 
-    let mut combined_aggs: BTreeMap<(String, i64), MunAggregate> = BTreeMap::new();
+    let mut combined_aggs: TceRsMunYearAggMap = BTreeMap::new();
     let mut zip_paths: Vec<PathBuf> = Vec::new();
     let mut total_records_read = 0_usize;
 
@@ -861,7 +1010,8 @@ pub async fn sync_tce_rs_db(
             for ((tid, rec_yr), agg) in yr_map {
                 let e = combined_aggs.entry((tid, rec_yr)).or_default();
                 e.count += agg.count;
-                e.total_brl += agg.total_brl;
+                e.total_cents = e.total_cents.saturating_add(agg.total_cents);
+                e.valid_iso_dates += agg.valid_iso_dates;
             }
         }
     }
@@ -881,102 +1031,27 @@ pub async fn sync_tce_rs_db(
 
     let payload_sha = hash_multiple_files(&zip_paths)
         .unwrap_or_else(|_| sha256_hex(b"tce_rs_licitacon"));
-    let now = utc_now_iso();
     let current_year = i64::from(Utc::now().year());
-    let src_name = "TCE-RS LicitaCon — Contratos Municipais (Captura-Recaptura)";
     let src_url = format!("{TCE_RS_CONTRATO_YEAR_BASE}/2024.csv.zip");
-
-    let mut touched_muns: HashSet<String> = HashSet::new();
-    let mut mun_best: HashMap<String, (i64, usize, f64)> = HashMap::new();
-    let mut indicators_upserted = 0_usize;
-
-    let indicator_prov_sql = "INSERT INTO territory_indicators (
-            territory_id, metric_key, metric_value_x10000, unit, reference_year,
-            source_name, source_url, is_provisional, reference_period, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-            metric_value_x10000 = EXCLUDED.metric_value_x10000,
-            source_url = EXCLUDED.source_url,
-            is_provisional = EXCLUDED.is_provisional,
-            reference_period = EXCLUDED.reference_period,
-            updated_at = EXCLUDED.updated_at";
-
-    db.in_transaction(|tx| {
-        for ((tid, yr), agg) in &combined_aggs {
-            let yr_str = yr.to_string();
-            let is_prov = if *yr >= current_year { 1 } else { 0 };
-            for (k, val, unit) in [
-                ("tce_rs_contratos_qtd", agg.count as f64, "contratos"),
-                ("tce_rs_contratos_valor_brl", agg.total_brl, "BRL"),
-            ] {
-                tx.execute(
-                    indicator_prov_sql,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(val)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(*yr),
-                        SqlParam::from(src_name),
-                        SqlParam::from(&src_url),
-                        SqlParam::Int(is_prov),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
-            }
-            touched_muns.insert(tid.clone());
-            let entry = mun_best.entry(tid.clone()).or_insert((*yr, 0, 0.0));
-            if *yr >= entry.0 {
-                entry.0 = *yr;
-            }
-            entry.1 += agg.count;
-            entry.2 += agg.total_brl;
-        }
-
-        for (tid, (max_yr, tot_cnt, tot_brl)) in &mun_best {
-            let yr_str = max_yr.to_string();
-            let meta = ProvenanceMeta {
-                source_total_records: Some(*tot_cnt as i64),
-                is_truncated: false,
-                reference_period: Some(&yr_str),
-                is_provisional: *max_yr >= current_year,
-                budget_basis: None,
-            };
-            upsert_data_provenance_with_meta_db(
-                tx,
-                tid,
-                "A",
-                "tce_rs_contratos",
-                src_name,
-                if *tot_cnt > 0 { "ingested" } else { "measured_zero" },
-                Some(*max_yr),
-                *tot_cnt as i64,
-                Some(&src_url),
-                Some(&payload_sha),
-                &format!(
-                    "TCE-RS LicitaCon: {tot_cnt} contratos municipais (R$ {tot_brl:.2}) em {} arquivos anuais.",
-                    zip_paths.len()
-                ),
-                &now,
-                &meta,
-            )?;
-        }
-        Ok(())
-    })?;
+    let (muns_ingested, indicators_upserted) = persist_tce_rs_aggregates_db(
+        db,
+        &combined_aggs,
+        &payload_sha,
+        zip_paths.len(),
+        current_year,
+        &src_url,
+    )?;
 
     Ok(TceCapturaBatchReport {
         tribunal: String::from("TCE-RS"),
         year: *target_years.last().unwrap_or(&2026),
         status: String::from("ingested"),
         municipalities_checked: rs_tid_by_norm.len(),
-        municipalities_ingested: touched_muns.len(),
+        municipalities_ingested: muns_ingested,
         indicators_upserted,
         total_records_read,
         detail: format!(
-            "TCE-RS LicitaCon: {} municípios RS ingeridos ({total_records_read} contratos lidos em {} ZIPs).",
-            touched_muns.len(),
+            "TCE-RS LicitaCon: {muns_ingested} municípios RS ingeridos ({total_records_read} contratos lidos em {} ZIPs).",
             zip_paths.len()
         ),
     })
@@ -1176,21 +1251,23 @@ pub async fn sync_tce_ce_db(
                 ("tce_ce_licitacoes_qtd", total_cnt as f64, "licitacoes"),
                 ("tce_ce_licitacoes_valor_brl", total_brl, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(val)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(&first_url),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(val) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(&first_url),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let meta = ProvenanceMeta {
                 source_total_records: Some(total_cnt as i64),
@@ -1495,21 +1572,23 @@ pub async fn sync_tcm_ba_db(
                 ("tcm_ba_empenhos_qtd", emp_cnt as f64, "empenhos"),
                 ("tcm_ba_empenhos_valor_brl", emp_brl, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(val)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(&ref_url),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(val) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(&ref_url),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let meta = ProvenanceMeta {
                 source_total_records: Some(mun_total_recs as i64),
@@ -1628,13 +1707,62 @@ CD_ORGAO,NM_ORGAO,NR_LICITACAO,ANO_LICITACAO,CD_TIPO_MODALIDADE,NR_CONTRATO,ANO_
         let (rs_agg, rs_read) = stream_tce_rs_contrato_zip(&zip_path, &rs_map, 2024).expect("rs");
         assert_eq!(rs_read, 2);
         assert_eq!(
-            rs_agg.get(&(String::from("br-rs-porto-alegre"), 2024)).map(|a| a.count),
-            Some(1)
+            rs_agg.get(&(String::from("br-rs-porto-alegre"), 2024)).map(|a| (a.count, a.total_cents, a.valid_iso_dates)),
+            Some((1, 1_250_050, 1))
         );
-        assert!(
-            (rs_agg.get(&(String::from("br-rs-parai"), 2024)).unwrap().total_brl - 3500.0).abs()
-                < 0.01
+        assert_eq!(
+            rs_agg.get(&(String::from("br-rs-parai"), 2024)).map(|a| (a.count, a.total_cents)),
+            Some((1, 350_000))
         );
+        assert_eq!(
+            parse_tce_rs_contract_dates(Some("01/03/2024"), Some("2024-12-31T00:00:00Z")),
+            (Some(String::from("2024-03-01")), Some(String::from("2024-12-31")))
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-rs', 'br', 'state', 'Rio Grande do Sul', '43', '2026-01-01T00:00:00Z'),
+                        ('br-rs-parai', 'br-rs', 'municipality', 'Paraí', '4314001', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        let mut multi_aggs = TceRsMunYearAggMap::new();
+        multi_aggs.insert(
+            (String::from("br-rs-parai"), 2024),
+            TceRsMunAggregate { count: 2, total_cents: 100_050, valid_iso_dates: 2 },
+        );
+        multi_aggs.insert(
+            (String::from("br-rs-parai"), 2026),
+            TceRsMunAggregate { count: 3, total_cents: 250_025, valid_iso_dates: 3 },
+        );
+        persist_tce_rs_aggregates_db(
+            &db,
+            &multi_aggs,
+            &sha256_hex(b"rs-multi"),
+            2,
+            2026,
+            TCE_RS_CONTRATO_YEAR_BASE,
+        )
+        .expect("persist rs");
+        let prov = db
+            .query_rows(
+                "SELECT reference_year, reference_period, records_count, detail FROM territory_data_provenance WHERE territory_id = 'br-rs-parai' AND source_code = 'tce_rs_contratos'",
+                &[],
+            )
+            .expect("prov");
+        assert_eq!(prov[0].get_i64(0).unwrap(), 2026);
+        assert_eq!(prov[0].get_string(1).unwrap(), "2024..2026");
+        assert_eq!(prov[0].get_i64(2).unwrap(), 5);
+        let notes = prov[0].get_string(3).unwrap();
+        assert!(notes.contains("2024=2 (R$ 1000.50)"));
+        assert!(notes.contains("2026=3 (R$ 2500.25)"));
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // 2. TCE-CE SIM

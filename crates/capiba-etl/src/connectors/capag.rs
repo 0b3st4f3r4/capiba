@@ -6,13 +6,17 @@
 //! `capag_rcl_brl`, indicadores 1/2/3 e `capag_ranking_cconf` em `territory_indicators`.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,6 +29,9 @@ use crate::common::http::{
     build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
 };
 use crate::common::xlsx::read_xlsx_rows_from_path;
+use crate::common::{
+    checked_cents_to_x10000, checked_scale_metric_x10000, parse_decimal_to_cents,
+};
 use crate::national::orchestrator::BRAZIL_STATES;
 
 pub const CAPAG_CKAN_SEARCH_URL: &str =
@@ -38,13 +45,22 @@ pub const CAPAG_ESTADOS_FALLBACK_URL: &str =
 pub struct CapagRecord {
     pub ibge_or_uf: String, // 7-digit IBGE or 2-letter UF
     pub capag_grade: String,
-    pub capag_score: Option<f64>, // A=4, B=3, C=2, D=1
-    pub divida_consolidada_brl: Option<f64>,
-    pub rcl_brl: Option<f64>,
+    /// Nota ordinal CAPAG (A=4, B=3, C=2, D=1) — estritamente `ScaleKind::Ordinal` (nunca agregar por média aritmética).
+    pub capag_score: Option<f64>,
+    pub divida_consolidada_cents: Option<i128>,
+    pub rcl_cents: Option<i128>,
     pub ind1_endividamento: Option<f64>,
     pub ind2_poupanca: Option<f64>,
     pub ind3_liquidez: Option<f64>,
     pub ranking_cconf: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapagDatalakeMetric {
+    pub ibge7: String,
+    pub reference_year: i64,
+    pub metric_key: &'static str,
+    pub value_cents: i128,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,8 +152,8 @@ pub(crate) fn parse_capag_municipios_rows(rows: &[Vec<String>]) -> Vec<CapagReco
             ibge_or_uf: ibge,
             capag_score: capag_grade_to_score(&grade),
             capag_grade: grade,
-            divida_consolidada_brl: parse_pt_number(get(i_dc)),
-            rcl_brl: parse_pt_number(get(i_rcl)),
+            divida_consolidada_cents: get(i_dc).and_then(parse_decimal_to_cents),
+            rcl_cents: get(i_rcl).and_then(parse_decimal_to_cents),
             ind1_endividamento: parse_pt_number(get(i_i1)),
             ind2_poupanca: parse_pt_number(get(i_i2)),
             ind3_liquidez: parse_pt_number(get(i_i3)),
@@ -195,8 +211,8 @@ pub(crate) fn parse_capag_estados_csv(raw_bytes: &[u8]) -> Vec<CapagRecord> {
             ibge_or_uf: uf,
             capag_score: capag_grade_to_score(&grade),
             capag_grade: grade,
-            divida_consolidada_brl: None,
-            rcl_brl: None,
+            divida_consolidada_cents: None,
+            rcl_cents: None,
             ind1_endividamento: parse_pt_number(get(i_i1)),
             ind2_poupanca: parse_pt_number(get(i_i2)),
             ind3_liquidez: parse_pt_number(get(i_i3)),
@@ -293,10 +309,443 @@ async fn discover_capag_urls(client: &reqwest::Client) -> (Option<String>, Optio
     select_latest_capag_urls_from_ckan(&bytes)
 }
 
+fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(pos) = tag.find(&pat) {
+            let rest = &tag[pos + pat.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(&rest[..end]);
+            }
+        }
+    }
+    None
+}
+
+fn unescape_xml_text(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn col_ref_to_idx(cell_ref: &str) -> Option<usize> {
+    let mut col = 0_usize;
+    let mut any = false;
+    for b in cell_ref.bytes() {
+        if b.is_ascii_alphabetic() {
+            any = true;
+            col = col * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1;
+        } else {
+            break;
+        }
+    }
+    any.then(|| col.saturating_sub(1))
+}
+
+fn extract_t_segments(slice: &str) -> String {
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(rel) = slice[pos..].find("<t") {
+        let s = pos + rel;
+        let next = slice[s + 2..].chars().next();
+        if !next.is_some_and(|c| c == '>' || c.is_ascii_whitespace()) {
+            pos = s + 2;
+            continue;
+        }
+        let Some(gt) = slice[s..].find('>') else {
+            break;
+        };
+        if slice[s..s + gt + 1].ends_with("/>") {
+            pos = s + gt + 1;
+            continue;
+        }
+        let t_start = s + gt + 1;
+        let Some(close) = slice[t_start..].find("</t>") else {
+            break;
+        };
+        out.push_str(&unescape_xml_text(&slice[t_start..t_start + close]));
+        pos = t_start + close + 4;
+    }
+    out
+}
+
+fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<si") {
+        let s = pos + rel;
+        let next = xml[s + 3..].chars().next();
+        if !next.is_some_and(|c| c == '>' || c.is_ascii_whitespace()) {
+            pos = s + 3;
+            continue;
+        }
+        let Some(gt) = xml[s..].find('>') else {
+            break;
+        };
+        let b_start = s + gt + 1;
+        let Some(end) = xml[b_start..].find("</si>") else {
+            break;
+        };
+        out.push(extract_t_segments(&xml[b_start..b_start + end]));
+        pos = b_start + end + 5;
+    }
+    out
+}
+
+fn parse_xlsx_sheet_rows(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut rpos = 0;
+    while let Some(r_rel) = xml[rpos..].find("<row") {
+        let rs = rpos + r_rel;
+        if !xml[rs + 4..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+        {
+            rpos = rs + 4;
+            continue;
+        }
+        let Some(gt) = xml[rs..].find('>') else {
+            break;
+        };
+        if xml[rs..rs + gt + 1].ends_with("/>") {
+            rpos = rs + gt + 1;
+            continue;
+        }
+        let b_start = rs + gt + 1;
+        let Some(end) = xml[b_start..].find("</row>") else {
+            break;
+        };
+        let row_body = &xml[b_start..b_start + end];
+        rpos = b_start + end + 6;
+
+        let mut row = Vec::new();
+        let mut cpos = 0;
+        let mut fallback_col = 0_usize;
+        while let Some(c_rel) = row_body[cpos..].find("<c") {
+            let cs = cpos + c_rel;
+            if !row_body[cs + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+            {
+                cpos = cs + 2;
+                continue;
+            }
+            let Some(c_gt) = row_body[cs..].find('>') else {
+                break;
+            };
+            let open = &row_body[cs..cs + c_gt + 1];
+            let c_type = extract_xml_attr(open, "t").unwrap_or("");
+            let col_idx = extract_xml_attr(open, "r")
+                .and_then(col_ref_to_idx)
+                .unwrap_or(fallback_col);
+            fallback_col = col_idx + 1;
+            if open.ends_with("/>") {
+                cpos = cs + c_gt + 1;
+                continue;
+            }
+            let cb_start = cs + c_gt + 1;
+            let Some(cb_end) = row_body[cb_start..].find("</c>") else {
+                break;
+            };
+            let cell_body = &row_body[cb_start..cb_start + cb_end];
+            cpos = cb_start + cb_end + 4;
+
+            let val = match c_type {
+                "s" => cell_body
+                    .find("<v>")
+                    .and_then(|vs| {
+                        let s = vs + 3;
+                        cell_body[s..].find("</v>").map(|ve| &cell_body[s..s + ve])
+                    })
+                    .and_then(|idx| idx.trim().parse::<usize>().ok())
+                    .and_then(|idx| shared_strings.get(idx).cloned())
+                    .unwrap_or_default(),
+                "inlineStr" => extract_t_segments(cell_body),
+                _ => cell_body
+                    .find("<v>")
+                    .and_then(|vs| {
+                        let s = vs + 3;
+                        cell_body[s..]
+                            .find("</v>")
+                            .map(|ve| unescape_xml_text(&cell_body[s..s + ve]))
+                    })
+                    .unwrap_or_default(),
+            };
+            if row.len() <= col_idx {
+                row.resize(col_idx + 1, String::new());
+            }
+            row[col_idx] = val.trim().to_owned();
+        }
+        if row.iter().any(|c| !c.is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn find_sheet_path_by_name<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    target_sheet_name: &str,
+) -> Option<String> {
+    let mut wb_xml = String::new();
+    archive.by_name("xl/workbook.xml").ok()?.read_to_string(&mut wb_xml).ok()?;
+
+    let target_norm = normalize_pt_ascii(target_sheet_name);
+    let mut wanted_rid: Option<String> = None;
+    let mut pos = 0;
+    while let Some(rel) = wb_xml[pos..].find("<sheet ") {
+        let s = pos + rel;
+        let Some(gt) = wb_xml[s..].find('>') else {
+            break;
+        };
+        let tag = &wb_xml[s..s + gt + 1];
+        pos = s + gt + 1;
+        if let Some(name) = extract_xml_attr(tag, "name")
+            && normalize_pt_ascii(name) == target_norm
+        {
+            wanted_rid = extract_xml_attr(tag, "r:id").map(ToOwned::to_owned);
+            break;
+        }
+    }
+    let rid = wanted_rid?;
+
+    let mut rels_xml = String::new();
+    archive
+        .by_name("xl/_rels/workbook.xml.rels")
+        .ok()?
+        .read_to_string(&mut rels_xml)
+        .ok()?;
+    let mut rpos = 0;
+    while let Some(rel) = rels_xml[rpos..].find("<Relationship ") {
+        let s = rpos + rel;
+        let Some(gt) = rels_xml[s..].find('>') else {
+            break;
+        };
+        let tag = &rels_xml[s..s + gt + 1];
+        rpos = s + gt + 1;
+        if extract_xml_attr(tag, "Id") == Some(rid.as_str())
+            && let Some(t) = extract_xml_attr(tag, "Target")
+        {
+            let clean = t.trim_start_matches('/');
+            return Some(if clean.starts_with("xl/") {
+                clean.to_owned()
+            } else {
+                format!("xl/{clean}")
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn read_capag_datalake_rows_from_path(path: &Path) -> StoreResult<Vec<Vec<String>>> {
+    let file = File::open(path).map_err(|e| {
+        StoreError::BadRequest(format!("Falha ao abrir XLSX CAPAG '{}': {e}", path.display()))
+    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| StoreError::BadRequest(format!("XLSX CAPAG inválido: {e}")))?;
+
+    let Some(sheet_path) = find_sheet_path_by_name(&mut archive, "Datalake") else {
+        return Ok(Vec::new());
+    };
+
+    let mut shared_strings = Vec::new();
+    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
+        let mut buf = String::new();
+        ss_file
+            .read_to_string(&mut buf)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler sharedStrings.xml: {e}")))?;
+        shared_strings = parse_xlsx_shared_strings(&buf);
+    }
+
+    let mut sheet_xml = String::new();
+    archive
+        .by_name(&sheet_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir '{sheet_path}': {e}")))?
+        .read_to_string(&mut sheet_xml)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler '{sheet_path}': {e}")))?;
+
+    Ok(parse_xlsx_sheet_rows(&sheet_xml, &shared_strings))
+}
+
+#[derive(Default)]
+struct DatalakeYearCols {
+    divida_consolidada: Option<usize>,
+    rcl: Option<usize>,
+    caixa_bruta_nv: Option<usize>,
+    caixa_liquida_total: Option<usize>,
+    rap_proc_ant: Option<usize>,
+    rap_proc_ex: Option<usize>,
+    rap_nao_proc: Option<usize>,
+    demais_obrig_nv: Option<usize>,
+    despesas_correntes: Option<usize>,
+    receitas_correntes: Option<usize>,
+}
+
+/// Faz parsing da aba `Datalake` do XLSX CAPAG (`5.570` municípios, séries fiscais 2021–2025) em centavos `i128`.
+pub(crate) fn parse_capag_datalake_rows(rows: &[Vec<String>]) -> Vec<CapagDatalakeMetric> {
+    let Some(hdr) = rows.first() else {
+        return Vec::new();
+    };
+    let mut id_ente_col: Option<usize> = None;
+    let mut cols_by_year: HashMap<i64, DatalakeYearCols> = HashMap::new();
+
+    for (idx, raw_col) in hdr.iter().enumerate() {
+        let norm = normalize_pt_ascii(raw_col);
+        let low = raw_col.to_ascii_lowercase();
+        if norm == "id ente"
+            || norm == "codigo municipio"
+            || norm.contains("codigo municipio")
+            || raw_col.eq_ignore_ascii_case("ID_ENTE")
+        {
+            id_ente_col = Some(idx);
+            continue;
+        }
+        if raw_col.len() < 4 || !raw_col.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(yr) = raw_col[..4].parse::<i64>() else {
+            continue;
+        };
+        if !(2021..=2026).contains(&yr) {
+            continue;
+        }
+        let yc = cols_by_year.entry(yr).or_default();
+        if (2024..=2025).contains(&yr)
+            && norm.contains("dividaconsolidada")
+            && norm.contains("divida consolidada")
+            && norm.contains("dc")
+        {
+            yc.divida_consolidada = Some(idx);
+        } else if (2024..=2025).contains(&yr)
+            && norm.contains("rgf2receitacorrenteliquida")
+            && norm.contains("receita corrente liquida")
+            && norm.contains("rcl")
+        {
+            yc.rcl = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("disponibilidadedecaixabruta")
+            && norm.contains("total dos recursos nao vinculados")
+        {
+            yc.caixa_bruta_nv = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("disponibilidadedecaixaliquida")
+            && norm.contains("total")
+            && norm.contains("i ii iii")
+        {
+            yc.caixa_liquida_total = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("restosapagarliquidadosenaopagosdeexerciciosanteriores")
+            && norm.contains("total dos recursos nao vinculados")
+        {
+            yc.rap_proc_ant = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("restosapagarliquidadosenaopagosdoexercicio")
+            && norm.contains("total dos recursos nao vinculados")
+        {
+            yc.rap_proc_ex = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("restosapagarempenhadosenaoliquidadosdeexerciciosanteriores")
+            && norm.contains("total dos recursos nao vinculados")
+        {
+            yc.rap_nao_proc = Some(idx);
+        } else if (2023..=2025).contains(&yr)
+            && norm.contains("demaisobrigacoesfinanceiras")
+            && norm.contains("total dos recursos nao vinculados")
+        {
+            yc.demais_obrig_nv = Some(idx);
+        } else if low.contains("do3.0.00.00.00.00") && norm.contains("despesas empenhadas") {
+            yc.despesas_correntes = Some(idx);
+        } else if low.contains("ro1.0.0.0.00.0.0") && norm.contains("receitas brutas realizadas") {
+            yc.receitas_correntes = Some(idx);
+        }
+    }
+
+    let Some(i_ente) = id_ente_col else {
+        return Vec::new();
+    };
+    let mut years: Vec<i64> = cols_by_year.keys().copied().collect();
+    years.sort_unstable();
+
+    let mut out = Vec::new();
+    for row in rows.iter().skip(1) {
+        let raw_ibge = row.get(i_ente).map(String::as_str).unwrap_or("").trim();
+        let ibge_base = raw_ibge.split('.').next().unwrap_or(raw_ibge);
+        let ibge7 = digits_only(ibge_base);
+        if ibge7.len() != 7 {
+            continue;
+        }
+        let get_cents = |col: Option<usize>| -> Option<i128> {
+            col.and_then(|c| row.get(c)).and_then(|v| parse_decimal_to_cents(v))
+        };
+
+        for &yr in &years {
+            let yc = &cols_by_year[&yr];
+            for (key, val_opt) in [
+                ("capag_divida_consolidada_brl", get_cents(yc.divida_consolidada)),
+                ("capag_rcl_brl", get_cents(yc.rcl)),
+                ("capag_caixa_bruta_nao_vinculada_brl", get_cents(yc.caixa_bruta_nv)),
+                ("capag_caixa_liquida_total_brl", get_cents(yc.caixa_liquida_total)),
+                ("capag_restos_a_pagar_nao_proc_brl", get_cents(yc.rap_nao_proc)),
+                ("capag_demais_obrigacoes_fin_brl", get_cents(yc.demais_obrig_nv)),
+                ("capag_despesas_correntes_brl", get_cents(yc.despesas_correntes)),
+                ("capag_receitas_correntes_brl", get_cents(yc.receitas_correntes)),
+            ] {
+                if let Some(cents) = val_opt {
+                    out.push(CapagDatalakeMetric {
+                        ibge7: ibge7.clone(),
+                        reference_year: yr,
+                        metric_key: key,
+                        value_cents: cents,
+                    });
+                }
+            }
+
+            let proc_ant = get_cents(yc.rap_proc_ant);
+            let proc_ex = get_cents(yc.rap_proc_ex);
+            if (proc_ant.is_some() || proc_ex.is_some())
+                && let Some(sum_cents) = proc_ant.unwrap_or(0).checked_add(proc_ex.unwrap_or(0))
+            {
+                out.push(CapagDatalakeMetric {
+                    ibge7: ibge7.clone(),
+                    reference_year: yr,
+                    metric_key: "capag_restos_a_pagar_proc_brl",
+                    value_cents: sum_cents,
+                });
+            }
+        }
+    }
+    out
+}
+
 pub fn persist_capag_records_db(
     db: &CivicSqlDb,
     mun_records: &[CapagRecord],
     state_records: &[CapagRecord],
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<CapagSyncReport> {
+    persist_capag_records_with_datalake_db(
+        db,
+        mun_records,
+        state_records,
+        &[],
+        payload_sha256,
+        source_url,
+    )
+}
+
+pub fn persist_capag_records_with_datalake_db(
+    db: &CivicSqlDb,
+    mun_records: &[CapagRecord],
+    state_records: &[CapagRecord],
+    datalake_metrics: &[CapagDatalakeMetric],
     payload_sha256: &str,
     source_url: &str,
 ) -> StoreResult<CapagSyncReport> {
@@ -328,28 +777,57 @@ pub fn persist_capag_records_db(
             metric_value_x10000 = excluded.metric_value_x10000,
             updated_at = excluded.updated_at";
 
+    let datalake_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, 'BRL', ?4, 'Tesouro Transparente — CAPAG Datalake (Oficial)', ?5, ?6, ?7, ?8)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            source_url = excluded.source_url,
+            is_provisional = excluded.is_provisional,
+            reference_period = excluded.reference_period,
+            updated_at = excluded.updated_at";
+
     db.in_transaction(|tx| {
         for (ibge7, tid) in &mun_by_ibge {
             let Some(rec) = capag_by_ibge.get(ibge7.as_str()) else {
                 continue;
             };
             let mut cnt = 0_usize;
-            for (key, val_opt, unit) in [
-                ("capag_nota_score", rec.capag_score, "nota_1_4"),
-                ("capag_divida_consolidada_brl", rec.divida_consolidada_brl, "BRL"),
-                ("capag_rcl_brl", rec.rcl_brl, "BRL"),
-                ("capag_indicador_1_endividamento", rec.ind1_endividamento, "ratio"),
-                ("capag_indicador_2_poupanca", rec.ind2_poupanca, "ratio"),
-                ("capag_indicador_3_liquidez", rec.ind3_liquidez, "ratio"),
-                ("capag_ranking_cconf", rec.ranking_cconf, "nota"),
+            for (key, cents_opt) in [
+                ("capag_divida_consolidada_brl", rec.divida_consolidada_cents),
+                ("capag_rcl_brl", rec.rcl_cents),
             ] {
-                if let Some(v) = val_opt {
+                if let Some(scaled) = cents_opt.and_then(checked_cents_to_x10000) {
                     tx.execute(
                         ind_sql,
                         &[
                             SqlParam::from(tid),
                             SqlParam::from(key),
-                            SqlParam::Int(crate::common::scale_metric_x10000(v)),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("BRL"),
+                            SqlParam::from(source_url),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    cnt += 1;
+                    indicators_upserted += 1;
+                }
+            }
+            for (key, val_opt, unit) in [
+                ("capag_nota_score", rec.capag_score, "nota_1_4"),
+                ("capag_indicador_1_endividamento", rec.ind1_endividamento, "ratio"),
+                ("capag_indicador_2_poupanca", rec.ind2_poupanca, "ratio"),
+                ("capag_indicador_3_liquidez", rec.ind3_liquidez, "ratio"),
+                ("capag_ranking_cconf", rec.ranking_cconf, "nota"),
+            ] {
+                if let Some(scaled) = val_opt.and_then(checked_scale_metric_x10000) {
+                    tx.execute(
+                        ind_sql,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(scaled),
                             SqlParam::from(unit),
                             SqlParam::from(source_url),
                             SqlParam::from(&now),
@@ -394,6 +872,57 @@ pub fn persist_capag_records_db(
             }
         }
 
+        let mut datalake_cnt_by_tid: HashMap<String, i64> = HashMap::new();
+        for dm in datalake_metrics {
+            let Some(tid) = mun_by_ibge.get(&dm.ibge7) else {
+                continue;
+            };
+            let Some(scaled) = checked_cents_to_x10000(dm.value_cents) else {
+                continue;
+            };
+            let yr_str = dm.reference_year.to_string();
+            let is_prov = if dm.reference_year >= 2025 { 1 } else { 0 };
+            tx.execute(
+                datalake_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from(dm.metric_key),
+                    SqlParam::Int(scaled),
+                    SqlParam::Int(dm.reference_year),
+                    SqlParam::from(source_url),
+                    SqlParam::Int(is_prov),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            indicators_upserted += 1;
+            *datalake_cnt_by_tid.entry(tid.clone()).or_insert(0) += 1;
+        }
+        for (tid, cnt) in &datalake_cnt_by_tid {
+            let meta = ProvenanceMeta {
+                source_total_records: Some(*cnt),
+                is_truncated: false,
+                reference_period: Some("2021..2025"),
+                is_provisional: true,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tesouro_capag_datalake",
+                "Tesouro Transparente — CAPAG Datalake (Oficial)",
+                "ingested",
+                Some(2025),
+                *cnt,
+                Some(source_url),
+                Some(payload_sha256),
+                &format!("CAPAG Datalake 2021..2025: {cnt} estoques e fluxos fiscais em centavos exatos."),
+                &now,
+                &meta,
+            )?;
+        }
+
         for st in state_records {
             let st_tid = format!("br-{}", st.ibge_or_uf.to_lowercase());
             let mut cnt = 0_usize;
@@ -403,13 +932,13 @@ pub fn persist_capag_records_db(
                 ("capag_indicador_2_poupanca", st.ind2_poupanca, "ratio"),
                 ("capag_indicador_3_liquidez", st.ind3_liquidez, "ratio"),
             ] {
-                if let Some(v) = val_opt {
+                if let Some(scaled) = val_opt.and_then(checked_scale_metric_x10000) {
                     tx.execute(
                         ind_sql,
                         &[
                             SqlParam::from(&st_tid),
                             SqlParam::from(key),
-                            SqlParam::Int(crate::common::scale_metric_x10000(v)),
+                            SqlParam::Int(scaled),
                             SqlParam::from(unit),
                             SqlParam::from(CAPAG_ESTADOS_FALLBACK_URL),
                             SqlParam::from(&now),
@@ -516,6 +1045,8 @@ pub async fn sync_capag_db(
 
     let xlsx_rows = read_xlsx_rows_from_path(&mun_path)?;
     let mun_records = parse_capag_municipios_rows(&xlsx_rows);
+    let datalake_rows = read_capag_datalake_rows_from_path(&mun_path)?;
+    let datalake_metrics = parse_capag_datalake_rows(&datalake_rows);
     let state_records = if est_path.is_file() {
         let bytes = std::fs::read(&est_path).unwrap_or_default();
         parse_capag_estados_csv(&bytes)
@@ -523,7 +1054,14 @@ pub async fn sync_capag_db(
         Vec::new()
     };
 
-    persist_capag_records_db(db, &mun_records, &state_records, &payload_sha, &used_mun_url)
+    persist_capag_records_with_datalake_db(
+        db,
+        &mun_records,
+        &state_records,
+        &datalake_metrics,
+        &payload_sha,
+        &used_mun_url,
+    )
 }
 
 #[cfg(test)]
@@ -621,5 +1159,57 @@ mod tests {
             mun.as_deref(),
             Some("https://www.tesourotransparente.gov.br/ckan/dataset/x/capag-municipios-posicao-2026-set-1.xlsx")
         );
+    }
+
+    #[test]
+    fn parses_datalake_fiscal_stocks_in_exact_cents_including_large_and_negative() {
+        let rows = vec![
+            vec![
+                String::from("ID_ENTE"),
+                String::from("2021DO3.0.00.00.00.00Despesas Empenhadas3.0.00.00.00 - Despesas Correntes"),
+                String::from("2021RO1.0.0.0.00.0.0Receitas Brutas Realizadas1.0.0.0.00.0.0 - Receitas Correntes"),
+                String::from("2024DividaConsolidadaÚltimo PeríodoDÍVIDA CONSOLIDADA - DC (I)"),
+                String::from("2024RGF2ReceitaCorrenteLiquidaÚltimo PeríodoRECEITA CORRENTE LÍQUIDA - RCL (IV)"),
+                String::from("2024DisponibilidadeDeCaixaBrutaDISPONIBILIDADE DE CAIXA BRUTA (a)TOTAL DOS RECURSOS NÃO VINCULADOS (I)"),
+                String::from("2024DisponibilidadeDeCaixaLiquidaDISPONIBILIDADE DE CAIXA LÍQUIDA (ANTES DA INSCRIÇÃO EM RESTOS A PAGAR NÃO PROCESSADOS DO EXERCÍCIO) (g)=(a-(b+c+d+e)-f)TOTAL (IV) = (I + II + III)"),
+                String::from("2024RestosAPagarLiquidadosENaoPagosDeExerciciosAnterioresDe Exercícios Anteriores (b)TOTAL DOS RECURSOS NÃO VINCULADOS (I)"),
+                String::from("2024RestosAPagarLiquidadosENaoPagosDoExercicioDo Exercício (c)TOTAL DOS RECURSOS NÃO VINCULADOS (I)"),
+                String::from("2024RestosAPagarEmpenhadosENaoLiquidadosDeExerciciosAnterioresRestos a Pagar Empenhados e Não Liquidados de Exercícios Anteriores (d)TOTAL DOS RECURSOS NÃO VINCULADOS (I)"),
+                String::from("2024DemaisObrigacoesFinanceirasDemais Obrigações Financeiras (e)TOTAL DOS RECURSOS NÃO VINCULADOS (I)"),
+                String::from("2025DividaConsolidadaÚltimo PeríodoDÍVIDA CONSOLIDADA - DC (I)"),
+            ],
+            vec![
+                String::from("3550308"),
+                String::from("1000000000.25"),
+                String::from("1200000000.50"),
+                String::from("1.500.000.000.000,51"),
+                String::from("95000000000.00"),
+                String::from("2500000000.00"),
+                String::from("-1250000.75"),
+                String::from("100.10"),
+                String::from("200.25"),
+                String::from("300.00"),
+                String::from("n.d."),
+                String::from("NaN"),
+            ],
+        ];
+        let parsed = parse_capag_datalake_rows(&rows);
+        let find = |yr: i64, key: &str| {
+            parsed
+                .iter()
+                .find(|m| m.reference_year == yr && m.metric_key == key)
+                .map(|m| m.value_cents)
+        };
+        assert_eq!(find(2021, "capag_despesas_correntes_brl"), Some(100_000_000_025));
+        assert_eq!(find(2021, "capag_receitas_correntes_brl"), Some(120_000_000_050));
+        assert_eq!(
+            find(2024, "capag_divida_consolidada_brl"),
+            Some(150_000_000_000_051)
+        );
+        assert_eq!(find(2024, "capag_caixa_liquida_total_brl"), Some(-125_000_075));
+        assert_eq!(find(2024, "capag_restos_a_pagar_proc_brl"), Some(30_035));
+        assert_eq!(find(2024, "capag_restos_a_pagar_nao_proc_brl"), Some(30_000));
+        assert_eq!(find(2024, "capag_demais_obrigacoes_fin_brl"), None);
+        assert_eq!(find(2025, "capag_divida_consolidada_brl"), None);
     }
 }

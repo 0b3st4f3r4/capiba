@@ -35,7 +35,10 @@ use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{
     build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
 };
-use crate::common::{merge_json_objects, scale_metric_x10000};
+use crate::common::{
+    checked_cents_to_x10000, checked_scale_metric_x10000, cnpj_root_8, merge_json_objects,
+    normalize_iso_date, parse_decimal_to_cents,
+};
 
 pub const COMPRAS_GOV_PNCP_14133_URL: &str =
     "https://dadosabertos.compras.gov.br/modulo-contratacoes/1_consultarContratacoes_PNCP_14133";
@@ -465,22 +468,24 @@ pub async fn sync_compras_gov_14133_db(
                 ("compras_gov_14133_valor_estimado_brl", sum_est, "BRL"),
                 ("compras_gov_14133_valor_homologado_brl", sum_hom, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(&first_url),
-                        SqlParam::Int(if is_prov { 1 } else { 0 }),
-                        SqlParam::from(&yr_str),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(v) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(&first_url),
+                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
 
             // Só grava em `public_contracts` quando houver `supplier_cnpj` (14 dígitos) real e
@@ -530,6 +535,7 @@ pub async fn sync_compras_gov_14133_db(
                         "valor_homologado_brl": item.valor_homologado_brl,
                     })
                     .to_string();
+                    let start_iso = normalize_iso_date(&item.data_publicacao);
                     tx.execute(
                         "INSERT INTO public_contracts (
                             id, contract_number, contractor_id, authority_unit_id, territory_id,
@@ -539,6 +545,7 @@ pub async fn sync_compras_gov_14133_db(
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, NULL, 'active', ?10, ?11, ?12, ?13)
                          ON CONFLICT(id) DO UPDATE SET
                             initial_value_cents = excluded.initial_value_cents,
+                            start_date = COALESCE(excluded.start_date, public_contracts.start_date),
                             metadata_json = excluded.metadata_json,
                             updated_at = excluded.updated_at",
                         &[
@@ -550,7 +557,7 @@ pub async fn sync_compras_gov_14133_db(
                             SqlParam::from(domain),
                             SqlParam::from(&item.objeto_compra),
                             SqlParam::Int(init_cents),
-                            SqlParam::from(&item.data_publicacao),
+                            SqlParam::from(start_iso),
                             SqlParam::from(src_name),
                             SqlParam::from(&first_url),
                             SqlParam::from(&meta),
@@ -625,7 +632,7 @@ pub async fn sync_compras_gov_14133_db(
 #[derive(Debug, Clone, Default)]
 pub struct PgfnContractorAgg {
     pub inscricoes_count: usize,
-    pub total_consolidado_brl: f64,
+    pub total_consolidado_cents: i128,
     pub situacoes: BTreeSet<String>,
     pub sample_inscricoes: Vec<String>,
 }
@@ -633,7 +640,7 @@ pub struct PgfnContractorAgg {
 #[derive(Debug, Clone, Default)]
 pub struct PgfnMunAgg {
     pub inscricoes_count: usize,
-    pub total_consolidado_brl: f64,
+    pub total_consolidado_cents: i128,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -641,8 +648,9 @@ pub struct PgfnStreamStats {
     pub total_rows_scanned: usize,
     pub pf_rows_discarded: usize,
     pub pj_rows_accepted: usize,
-    pub pj_total_consolidado_brl: f64,
+    pub pj_total_consolidado_cents: i128,
     pub by_contractor_cnpj: HashMap<String, PgfnContractorAgg>,
+    pub by_contractor_root8: HashMap<String, PgfnContractorAgg>,
     pub by_uf_mun: HashMap<(String, String), PgfnMunAgg>,
 }
 
@@ -705,12 +713,42 @@ fn build_pgfn_col_map(header_line: &str) -> Option<PgfnColMap> {
     })
 }
 
+fn accumulate_pgfn_contractor_hit(
+    entry: &mut PgfnContractorAgg,
+    cols: &[String],
+    cmap: PgfnColMap,
+    valor_cents: i128,
+) {
+    entry.inscricoes_count += 1;
+    entry.total_consolidado_cents = entry.total_consolidado_cents.saturating_add(valor_cents);
+    if let Some(sit) = cmap
+        .i_situacao
+        .and_then(|i| cols.get(i))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && entry.situacoes.len() < 10
+    {
+        entry.situacoes.insert(sit.to_owned());
+    }
+    if let Some(insc) = cmap
+        .i_inscricao
+        .and_then(|i| cols.get(i))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && entry.sample_inscricoes.len() < 10
+        && !entry.sample_inscricoes.iter().any(|x| x == insc)
+    {
+        entry.sample_inscricoes.push(insc.to_owned());
+    }
+}
+
 /// Processa uma linha PGFN em streaming mantendo ESTRITAMENTE PJ (CNPJ 14 dígitos).
 /// Descarta qualquer registro PF/CPF/mascarado imediatamente sem reter nome ou documento pessoal.
-pub(crate) fn process_pgfn_csv_line(
+pub(crate) fn process_pgfn_csv_line_with_roots(
     line: &str,
     cmap: PgfnColMap,
     known_cnpjs: &HashSet<String>,
+    known_roots: &HashSet<String>,
     stats: &mut PgfnStreamStats,
 ) {
     if line.trim().is_empty() {
@@ -746,12 +784,12 @@ pub(crate) fn process_pgfn_csv_line(
         return;
     }
 
-    let valor = cmap
+    let valor_cents = cmap
         .i_valor
         .and_then(|i| cols.get(i))
-        .and_then(|s| parse_flex_number(Some(s)))
-        .unwrap_or(0.0)
-        .max(0.0);
+        .and_then(|s| parse_decimal_to_cents(s))
+        .unwrap_or(0)
+        .max(0);
 
     let is_principal = cmap.i_tipo_devedor.is_none_or(|i| {
         let td = cols
@@ -763,32 +801,20 @@ pub(crate) fn process_pgfn_csv_line(
 
     stats.pj_rows_accepted += 1;
     if is_principal {
-        stats.pj_total_consolidado_brl += valor;
+        stats.pj_total_consolidado_cents = stats
+            .pj_total_consolidado_cents
+            .saturating_add(valor_cents);
     }
 
     if known_cnpjs.contains(&cnpj14) {
-        let entry = stats.by_contractor_cnpj.entry(cnpj14).or_default();
-        entry.inscricoes_count += 1;
-        entry.total_consolidado_brl += valor;
-        if let Some(sit) = cmap
-            .i_situacao
-            .and_then(|i| cols.get(i))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            && entry.situacoes.len() < 10
-        {
-            entry.situacoes.insert(sit.to_owned());
-        }
-        if let Some(insc) = cmap
-            .i_inscricao
-            .and_then(|i| cols.get(i))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            && entry.sample_inscricoes.len() < 10
-            && !entry.sample_inscricoes.iter().any(|x| x == insc)
-        {
-            entry.sample_inscricoes.push(insc.to_owned());
-        }
+        let entry = stats.by_contractor_cnpj.entry(cnpj14.clone()).or_default();
+        accumulate_pgfn_contractor_hit(entry, &cols, cmap, valor_cents);
+    }
+    if let Some(root8) = cnpj_root_8(&cnpj14)
+        && known_roots.contains(&root8)
+    {
+        let entry = stats.by_contractor_root8.entry(root8).or_default();
+        accumulate_pgfn_contractor_hit(entry, &cols, cmap, valor_cents);
     }
 
     if is_principal
@@ -799,7 +825,7 @@ pub(crate) fn process_pgfn_csv_line(
         if uf.len() == 2 && !mun.is_empty() {
             let agg = stats.by_uf_mun.entry((uf, mun)).or_default();
             agg.inscricoes_count += 1;
-            agg.total_consolidado_brl += valor;
+            agg.total_consolidado_cents = agg.total_consolidado_cents.saturating_add(valor_cents);
         }
     }
 }
@@ -814,6 +840,10 @@ pub(crate) fn stream_pgfn_zip_into_stats(
     let mut archive = zip::ZipArchive::new(f)
         .map_err(|e| StoreError::BadRequest(format!("ZIP PGFN inválido ({}): {e}", zip_path.display())))?;
 
+    let known_roots: HashSet<String> = known_cnpjs
+        .iter()
+        .filter_map(|c| cnpj_root_8(c))
+        .collect();
     let mut stats = PgfnStreamStats::default();
     let mut buf = Vec::with_capacity(2048);
 
@@ -851,7 +881,7 @@ pub(crate) fn stream_pgfn_zip_into_stats(
                 break;
             }
             let line = decode_cp1252_line(&buf);
-            process_pgfn_csv_line(&line, cmap, known_cnpjs, &mut stats);
+            process_pgfn_csv_line_with_roots(&line, cmap, known_cnpjs, &known_roots, &mut stats);
         }
     }
 
@@ -935,29 +965,46 @@ pub fn persist_pgfn_stats_db(
         if let Some(tid) = mun_by_uf_name.get(&(uf.clone(), mun_norm.clone())) {
             let entry = mun_totals.entry(tid.clone()).or_default();
             entry.inscricoes_count += agg.inscricoes_count;
-            entry.total_consolidado_brl += agg.total_consolidado_brl;
+            entry.total_consolidado_cents = entry
+                .total_consolidado_cents
+                .saturating_add(agg.total_consolidado_cents);
         }
     }
 
     db.in_transaction(|tx| {
         for (cid, cnpj_raw, existing_meta) in &contractors {
             let cnpj14 = digits_only(cnpj_raw);
-            let Some(hit) = stats.by_contractor_cnpj.get(&cnpj14) else {
+            let root8_opt = cnpj_root_8(&cnpj14);
+            let matched = if let Some(hit) = stats.by_contractor_cnpj.get(&cnpj14) {
+                Some((hit, "cnpj_exact"))
+            } else if let Some(ref r8) = root8_opt {
+                stats
+                    .by_contractor_root8
+                    .get(r8)
+                    .map(|hit| (hit, "cnpj_root_8"))
+            } else {
+                None
+            };
+            let Some((hit, match_scope)) = matched else {
                 continue;
             };
             matched_contractors += 1;
-            let debt_cents = (hit.total_consolidado_brl * 100.0).round() as i64;
+            let debt_cents = i64::try_from(hit.total_consolidado_cents).unwrap_or(i64::MAX);
             let sit_vec: Vec<&str> = hit.situacoes.iter().map(String::as_str).collect();
             let first_code = hit
                 .sample_inscricoes
                 .first()
                 .map(String::as_str)
                 .unwrap_or("SIDA-PJ");
+            let total_brl_approx = (debt_cents as f64) / 100.0;
             let overlay = json!({
+                "cnpj_root_8": root8_opt,
                 "pgfn_divida_ativa": {
                     "inscricoes_count": hit.inscricoes_count,
-                    "total_consolidado_brl": hit.total_consolidado_brl,
+                    "total_consolidado_brl": total_brl_approx,
                     "total_consolidado_cents": debt_cents,
+                    "cnpj_root_8": root8_opt,
+                    "match_scope": match_scope,
                     "situacoes": sit_vec,
                     "sample_inscricoes": hit.sample_inscricoes,
                     "checked_at": now,
@@ -967,8 +1014,10 @@ pub fn persist_pgfn_stats_db(
                     "issuer": "PGFN",
                     "registry": "SIDA",
                     "code": first_code,
-                    "category": format!("Dívida Ativa SIDA ({} inscrições PJ)", hit.inscricoes_count),
+                    "category": format!("Dívida Ativa SIDA ({} inscrições PJ, {match_scope})", hit.inscricoes_count),
                     "fine_cents": debt_cents,
+                    "cnpj_root_8": root8_opt,
+                    "match_scope": match_scope,
                 }],
             })
             .to_string();
@@ -996,10 +1045,14 @@ pub fn persist_pgfn_stats_db(
                 continue;
             };
             matched_osc += 1;
+            let debt_cents = i64::try_from(hit.total_consolidado_cents).unwrap_or(i64::MAX);
             let overlay = json!({
                 "pgfn_divida_ativa": {
                     "inscricoes_count": hit.inscricoes_count,
-                    "total_consolidado_brl": hit.total_consolidado_brl,
+                    "total_consolidado_cents": debt_cents,
+                    "total_consolidado_brl": (debt_cents as f64) / 100.0,
+                    "cnpj_root_8": cnpj_root_8(&cnpj14),
+                    "match_scope": "cnpj_exact",
                     "checked_at": now,
                 }
             })
@@ -1012,17 +1065,32 @@ pub fn persist_pgfn_stats_db(
         }
 
         if has_br {
-            for (k, v, unit) in [
-                ("pgfn_pj_inscricoes_total", stats.pj_rows_accepted as f64, "inscricoes"),
-                ("pgfn_pj_divida_consolidada_total_brl", stats.pj_total_consolidado_brl, "BRL"),
-            ] {
+            if let Some(cnt_scaled) = checked_scale_metric_x10000(stats.pj_rows_accepted as f64) {
                 tx.execute(
                     INDICATOR_UPSERT_SQL,
                     &[
                         SqlParam::from("br"),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from(unit),
+                        SqlParam::from("pgfn_pj_inscricoes_total"),
+                        SqlParam::Int(cnt_scaled),
+                        SqlParam::from("inscricoes"),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(src_name),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(0),
+                        SqlParam::from(&ref_period),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            if let Some(total_scaled) = checked_cents_to_x10000(stats.pj_total_consolidado_cents) {
+                tx.execute(
+                    INDICATOR_UPSERT_SQL,
+                    &[
+                        SqlParam::from("br"),
+                        SqlParam::from("pgfn_pj_divida_consolidada_total_brl"),
+                        SqlParam::Int(total_scaled),
+                        SqlParam::from("BRL"),
                         SqlParam::Int(ref_year),
                         SqlParam::from(src_name),
                         SqlParam::from(source_url),
@@ -1052,10 +1120,11 @@ pub fn persist_pgfn_stats_db(
                 Some(source_url),
                 Some(payload_sha256),
                 &format!(
-                    "PGFN SIDA PJ-only: {} inscrições PJ (PF descartadas={}); R$ {:.2} consolidados; {} contratadas cruzadas.",
+                    "PGFN SIDA PJ-only: {} inscrições PJ (PF descartadas={}); R$ {}.{:02} consolidados; {} contratadas cruzadas.",
                     stats.pj_rows_accepted,
                     stats.pf_rows_discarded,
-                    stats.pj_total_consolidado_brl,
+                    stats.pj_total_consolidado_cents / 100,
+                    (stats.pj_total_consolidado_cents % 100).abs(),
                     matched_contractors
                 ),
                 &now,
@@ -1072,27 +1141,41 @@ pub fn persist_pgfn_stats_db(
         for tid in &all_terrs {
             let agg = mun_totals.get(tid).cloned().unwrap_or_default();
             let flagged_ctrs = flagged_by_terr.get(tid).map_or(0, HashSet::len);
-            for (k, v, unit) in [
-                ("pgfn_pj_inscricoes_qtd", agg.inscricoes_count as f64, "inscricoes"),
-                ("pgfn_pj_divida_consolidada_brl", agg.total_consolidado_brl, "BRL"),
-                ("contratadas_divida_ativa_pgfn_count", flagged_ctrs as f64, "entidades"),
+            for (k, val_opt, unit) in [
+                (
+                    "pgfn_pj_inscricoes_qtd",
+                    checked_scale_metric_x10000(agg.inscricoes_count as f64),
+                    "inscricoes",
+                ),
+                (
+                    "pgfn_pj_divida_consolidada_brl",
+                    checked_cents_to_x10000(agg.total_consolidado_cents),
+                    "BRL",
+                ),
+                (
+                    "contratadas_divida_ativa_pgfn_count",
+                    checked_scale_metric_x10000(flagged_ctrs as f64),
+                    "entidades",
+                ),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(ref_year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(source_url),
-                        SqlParam::Int(0),
-                        SqlParam::from(&ref_period),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = val_opt {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(source_url),
+                            SqlParam::Int(0),
+                            SqlParam::from(&ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let meta = ProvenanceMeta {
                 source_total_records: Some(agg.inscricoes_count as i64),
@@ -1117,8 +1200,11 @@ pub fn persist_pgfn_stats_db(
                 Some(source_url),
                 Some(payload_sha256),
                 &format!(
-                    "PGFN SIDA PJ-only: {} inscrições (R$ {:.2}), {} contratadas locais inscritas.",
-                    agg.inscricoes_count, agg.total_consolidado_brl, flagged_ctrs
+                    "PGFN SIDA PJ-only: {} inscrições (R$ {}.{:02}), {} contratadas locais inscritas.",
+                    agg.inscricoes_count,
+                    agg.total_consolidado_cents / 100,
+                    (agg.total_consolidado_cents % 100).abs(),
+                    flagged_ctrs
                 ),
                 &now,
                 &meta,
@@ -1487,6 +1573,8 @@ pub async fn sync_tcu_certidoes_db(
                     .map(String::as_str)
                     .unwrap_or("{}");
                 let overlay = json!({
+                    "cnpj_root_8": cnpj_root_8(cnpj),
+                    "tcu_match_scope": "cnpj_exact",
                     "tcu_consta": !consta_list.is_empty(),
                     "tcu_certidoes": certidoes_json,
                     "multi_issuer_sanctions": multi_issuer_sanctions,
@@ -1527,22 +1615,24 @@ pub async fn sync_tcu_certidoes_db(
                 ("tcu_certidoes_consultadas_qtd", checked_cnt as f64),
                 ("tcu_certidoes_consta_qtd", consta_cnt as f64),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from("entidades"),
-                        SqlParam::Int(ref_year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(TCU_CERTIDOES_BASE_URL),
-                        SqlParam::Int(0),
-                        SqlParam::from(&ref_period),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(v) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("entidades"),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(TCU_CERTIDOES_BASE_URL),
+                            SqlParam::Int(0),
+                            SqlParam::from(&ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let meta = ProvenanceMeta {
                 source_total_records: Some(checked_cnt as i64),
@@ -1763,43 +1853,47 @@ pub async fn sync_transferegov_extra_db(
         db.in_transaction(|tx| {
             for (&yr, &cnt) in &agg.fundoafundo_by_year {
                 let yr_s = yr.to_string();
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from("br"),
-                        SqlParam::from("transferegov_fundoafundo_programas_qtd"),
-                        SqlParam::Int(scale_metric_x10000(cnt as f64)),
-                        SqlParam::from("programas"),
-                        SqlParam::Int(yr),
-                        SqlParam::from(src_name),
-                        SqlParam::from(TRANSFEREGOV_FUNDOAFUNDO_PROGRAMA_URL),
-                        SqlParam::Int(0),
-                        SqlParam::from(&yr_s),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(cnt as f64) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from("br"),
+                            SqlParam::from("transferegov_fundoafundo_programas_qtd"),
+                            SqlParam::Int(scaled),
+                            SqlParam::from("programas"),
+                            SqlParam::Int(yr),
+                            SqlParam::from(src_name),
+                            SqlParam::from(TRANSFEREGOV_FUNDOAFUNDO_PROGRAMA_URL),
+                            SqlParam::Int(0),
+                            SqlParam::from(&yr_s),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             for (k, v, unit) in [
                 ("transferegov_ted_beneficiarios_qtd", agg.ted_beneficiarios_count as f64, "beneficiarios"),
                 ("transferegov_ted_valor_brl", agg.ted_valor_total_brl, "BRL"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from("br"),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from(unit),
-                        SqlParam::Int(ref_year),
-                        SqlParam::from(src_name),
-                        SqlParam::from(TRANSFEREGOV_TED_BENEFICIARIO_URL),
-                        SqlParam::Int(0),
-                        SqlParam::from(&ref_period),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(v) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from("br"),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(unit),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(src_name),
+                            SqlParam::from(TRANSFEREGOV_TED_BENEFICIARIO_URL),
+                            SqlParam::Int(0),
+                            SqlParam::from(&ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let total_recs = (agg.fundoafundo_total + agg.ted_beneficiarios_count) as i64;
             let meta = ProvenanceMeta {
@@ -1928,7 +2022,7 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert_eq!(stats.total_rows_scanned, 5);
         assert_eq!(stats.pf_rows_discarded, 2);
         assert_eq!(stats.pj_rows_accepted, 3);
-        assert!((stats.pj_total_consolidado_brl - 20_000.50).abs() < 0.01);
+        assert_eq!(stats.pj_total_consolidado_cents, 2_000_050);
 
         let ctr_hit = stats.by_contractor_cnpj.get("12345678000199").expect("semi-join");
         assert_eq!(ctr_hit.inscricoes_count, 2);
@@ -1939,7 +2033,7 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
             .get(&(String::from("PE"), String::from("recife")))
             .expect("recife agg");
         assert_eq!(mun_agg.inscricoes_count, 2);
-        assert!((mun_agg.total_consolidado_brl - 20_000.50).abs() < 0.01);
+        assert_eq!(mun_agg.total_consolidado_cents, 2_000_050);
 
         // Valida persistência no SQLite em memória
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
@@ -2011,5 +2105,86 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert_eq!(agg.fundoafundo_total, 2);
         assert_eq!(agg.ted_beneficiarios_count, 2);
         assert!((agg.ted_valor_total_brl - 2_000_000.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn pgfn_exact_trillion_cents_no_fp64_drift_and_cnpj_root8_match() {
+        let cmap = build_pgfn_col_map(
+            "CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUMERO_INSCRICAO;SITUACAO_INSCRICAO;VALOR_CONSOLIDADO",
+        )
+        .expect("cmap");
+        let known_cnpjs: HashSet<String> = [String::from("12345678000199")].into_iter().collect();
+        let known_roots: HashSet<String> = known_cnpjs
+            .iter()
+            .filter_map(|c| cnpj_root_8(c))
+            .collect();
+        let mut stats = PgfnStreamStats::default();
+        // Filial 0002-80 (mesma raiz 12345678) com valor acima de 2^53 / 10_000 (R$ 2,839 trilhões)
+        process_pgfn_csv_line_with_roots(
+            "12.345.678/0002-80;J;Principal;PE;RECIFE;9988;ATIVA;2839942197752,51",
+            cmap,
+            &known_cnpjs,
+            &known_roots,
+            &mut stats,
+        );
+        assert_eq!(stats.pj_total_consolidado_cents, 283_994_219_775_251);
+        assert_eq!(
+            checked_cents_to_x10000(stats.pj_total_consolidado_cents),
+            Some(28_399_421_977_525_100)
+        );
+        assert!(!stats.by_contractor_cnpj.contains_key("12345678000199"));
+        assert!(stats.by_contractor_root8.contains_key("12345678"));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-matriz', '12.345.678/0001-99', 'Empresa Matriz LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_pgfn_stats_db(
+            &db,
+            &stats,
+            "sha_root8",
+            PGFN_SIDA_ZIP_URL,
+            Path::new("/tmp/fake.zip"),
+        )
+        .expect("persist");
+        assert_eq!(rep.matched_contractors, 1);
+
+        let val_x10000: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br' AND metric_key = 'pgfn_pj_divida_consolidada_total_brl'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(val_x10000, 28_399_421_977_525_100);
+
+        let meta: String = db
+            .query_opt(
+                "SELECT metadata_json FROM contractors WHERE id = 'ctr-matriz'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert!(meta.contains("\"cnpj_root_8\":\"12345678\""));
+        assert!(meta.contains("\"match_scope\":\"cnpj_root_8\""));
     }
 }
