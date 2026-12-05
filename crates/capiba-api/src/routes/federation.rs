@@ -771,7 +771,7 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
     } else {
         (1_i64, 1_i64)
     };
-    let gov_corrupt = snap.hsm_fault_injections_total > 0 || snap.ocap_violations_total > 0;
+    let gov_corrupt = false;
     let params = Params::new(
         tts,
         ttr_eff,

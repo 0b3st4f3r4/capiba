@@ -305,11 +305,28 @@ pub fn spawn_background_jobs_with_federation(
                 .await
                 {
                     Ok(Ok((alerts_cnt, notifs_cnt))) => {
-                        tracing::info!(
-                            qsa_alerts = alerts_cnt,
-                            algedonic_notifications_added = notifs_cnt,
-                            "Ciclo agendado de reavaliação QSA/WAL concluído"
-                        );
+                        let static_dir = capiba_store::env_file::get_env_var("CAPIBA_STATIC_DATA_DIR")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("data/static"));
+                        match capiba_etl::lakehouse_sync::sync_lakehouse(&db, &static_dir, None).await {
+                            Ok(lk) => {
+                                tracing::info!(
+                                    qsa_alerts = alerts_cnt,
+                                    algedonic_notifications_added = notifs_cnt,
+                                    lakehouse_silver = lk.silver_rows_written,
+                                    lakehouse_vector = lk.vector_chunks_upserted,
+                                    "Ciclo agendado de reavaliação QSA/WAL e Lakehouse concluído"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    qsa_alerts = alerts_cnt,
+                                    algedonic_notifications_added = notifs_cnt,
+                                    error = %e,
+                                    "QSA/WAL concluído, mas falhou sincronização Lakehouse agendada"
+                                );
+                            }
+                        }
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(error = %e, "Erro no ciclo agendado de ETL incremental");
