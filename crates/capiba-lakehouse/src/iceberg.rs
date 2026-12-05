@@ -1047,6 +1047,11 @@ impl FileIcebergCatalog {
         })
     }
 
+    pub fn latest_provenance_sha256(&self, table: SilverTable) -> LakehouseResult<Option<String>> {
+        let meta = self.load_table_metadata(table)?;
+        Ok(meta.snapshots.last().map(|s| s.provenance_sha256.clone()))
+    }
+
     pub fn build_iceberg_refs_sync(&self) -> LakehouseResult<Vec<IcebergTableManifestRef>> {
         let mut refs = Vec::new();
         for table in SilverTable::ALL {

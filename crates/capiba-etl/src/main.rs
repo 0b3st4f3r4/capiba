@@ -23,6 +23,7 @@ use capiba_etl::connectors::tse::{
     TseDumpSyncInput, import_tse_candidates_csv, sync_tse_cycles, sync_tse_dump,
 };
 use capiba_etl::corpus_bundle::{apply_corpus_bundle, export_corpus_bundle};
+use capiba_etl::lakehouse_sync::sync_lakehouse;
 use capiba_etl::maintenance::{
     migrate_identity, purge_synthetic, re_enrich_offline,
 };
@@ -255,6 +256,8 @@ async fn main() {
     let mut export_corpus_dir: Option<PathBuf> = None;
     let mut apply_corpus_dir: Option<PathBuf> = None;
     let mut signing_seed_arg: Option<String> = None;
+    let mut sync_lakehouse_flag = false;
+    let mut lakehouse_dir_arg: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -294,6 +297,8 @@ async fn main() {
             "--sync-oscs" => sync_oscs = true,
             "--sync-inep" => sync_inep = true,
             "--sync-sipia" => sync_sipia = true,
+            "--sync-lakehouse" => sync_lakehouse_flag = true,
+            "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
             "--years" => {
                 if let Some(v) = args.next() {
                     tse_years = v
@@ -327,6 +332,19 @@ async fn main() {
 
     if !explicit_db_path && PathBuf::from("data/capiba_brasil.db").exists() {
         opts.db_path = PathBuf::from("data/capiba_brasil.db");
+    }
+
+    if sync_lakehouse_flag {
+        match sync_lakehouse(&opts.db_path, &opts.static_dir, lakehouse_dir_arg.as_deref()).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Lakehouse: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if let Some(out_dir) = export_corpus_dir {

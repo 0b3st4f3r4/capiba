@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 capiba-core = { path = "../capiba-core" }
+capiba-lakehouse = { path = "../capiba-lakehouse", features = ["iceberg-arrow", "mvt-pmtiles"] }
 capiba-store = { path = "../capiba-store" }
 chrono.workspace = true
 hex.workspace = true

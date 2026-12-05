@@ -15,7 +15,6 @@ geo = []
 graph = []
 vector = []
 iceberg-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
-lance-native = ["iceberg-arrow"]
 s3-object-store = ["dep:object_store", "dep:bytes"]
 mvt-pmtiles = ["dep:flate2"]
 

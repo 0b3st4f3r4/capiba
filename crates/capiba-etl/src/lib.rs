@@ -7,9 +7,14 @@
 pub mod common;
 pub mod connectors;
 pub mod corpus_bundle;
+pub mod lakehouse_sync;
 pub mod maintenance;
 pub mod national;
 pub mod offline_fixture;
+
+pub use crate::lakehouse_sync::{
+    LakehouseSyncReport, default_lakehouse_dir, sync_lakehouse, sync_lakehouse_with_embedder,
+};
 
 pub use crate::national::city_detail::{
     EnrichCityParams, EnrichCityResult, enrich_municipality_full_detail,

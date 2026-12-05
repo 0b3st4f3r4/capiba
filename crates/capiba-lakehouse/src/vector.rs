@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Camada Vetorial + BM25 Híbrida do Lakehouse (compatível com formato Lance / Arrow)
+//! Camada Vetorial + BM25 Híbrida do Lakehouse (JSONL + adaptador colunar Arrow/Parquet)
 //! com as 4 travas estocológicas para LLM conectada:
 //! 1. Zero PII (`SanitizedVectorChunk` exige `SanitizedSummary` ou passagem por guardrail);
 //! 2. Sem Top-K forçado (`NoGroundedEvidence` alimenta `FdeState::Neither`);

@@ -389,6 +389,7 @@ name = "capiba-etl"
 version = "0.1.0"
 dependencies = [
  "capiba-core",
+ "capiba-lakehouse",
  "capiba-store",
  "chrono",
  "hex",

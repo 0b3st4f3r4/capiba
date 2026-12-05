@@ -237,3 +237,138 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
+    let tmp = std::env::temp_dir().join(format!("capiba_sync_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("capiba_e2e.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    // Injeta sinal coletivo sanitizado para exercitar também SanitizedSignals + CivicEventsPublic
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("db");
+        let auth_id: String = conn
+            .query_row("SELECT id FROM authority_units LIMIT 1", [], |r| r.get(0))
+            .expect("authority");
+        conn.execute(
+            "INSERT INTO algedonic_signals (
+                id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                federative_sphere, primary_authority_unit_id, severity, summary,
+                reporter_pseudonym_hash, trust_tier, created_at, updated_at
+             ) VALUES (
+                'sig-e2e-1', 'CAP-E2E-001', 'br-pe-recife', 'educacao',
+                'service_or_infrastructure_gap', 'municipal', ?1, 4,
+                'Atraso recorrente no fornecimento de merenda escolar em creches municipais.',
+                'pseudo-hash-e2e', 'corroborated', '2026-02-01T10:00:00Z', '2026-02-01T10:00:00Z'
+             )",
+            [&auth_id],
+        )
+        .expect("insert signal");
+    }
+
+    let lakehouse_dir = tmp.join("lakehouse");
+    let sync_rep = capiba_etl::sync_lakehouse(&db_path, &static_dir, Some(&lakehouse_dir))
+        .await
+        .expect("sync_lakehouse");
+
+    assert!(sync_rep.bronze_objects_written > 0);
+    assert!(sync_rep.bronze_objects_total > 0);
+    assert!(sync_rep.silver_rows_written > 0);
+    assert!(sync_rep.gold_snapshots_count > 0);
+    assert!(sync_rep.parquet_files_written >= 2);
+    assert!(sync_rep.pmtiles_features_count > 0);
+    assert!(sync_rep.pmtiles_byte_len >= 127);
+    assert!(PathBuf::from(&sync_rep.pmtiles_tiles_alias_path).exists());
+    assert!(sync_rep.vector_chunks_upserted > 0);
+    assert!(!sync_rep.vector_collections_updated.is_empty());
+
+    // Verifica que os Parquets Silver e Gold gravados em disco obedecem zero-float e Codd 4-estados
+    let silver_pq = lakehouse_dir.join("warehouse/capiba/silver_official_indicators/latest.parquet");
+    let gold_pq = lakehouse_dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.parquet");
+    assert!(silver_pq.exists());
+    assert!(gold_pq.exists());
+    assert!(
+        !capiba_lakehouse::iceberg_parquet::read_silver_indicators_parquet(&silver_pq)
+            .expect("read silver parquet")
+            .is_empty()
+    );
+    assert!(
+        !capiba_lakehouse::iceberg_parquet::read_gold_snapshots_parquet(&gold_pq)
+            .expect("read gold parquet")
+            .is_empty()
+    );
+
+    // Re-execução idempotente não deve duplicar snapshots Silver quando o SQLite não mudou
+    let sync_rep_2 = capiba_etl::sync_lakehouse(&db_path, &static_dir, Some(&lakehouse_dir))
+        .await
+        .expect("sync_lakehouse idempotent");
+    assert_eq!(sync_rep_2.silver_rows_written, 0);
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("lk-e2e-salt"),
+        "lk-e2e-seed",
+    )
+    .expect("state");
+
+    // 1. Busca vetorial híbrida via harness encontra evidências reais do sync_lakehouse
+    let mut bundle = {
+        let conn = capiba_store::db::open_connection(&db_path).expect("db");
+        build_territory_evidence_bundle(&conn, Some("br-pe-recife"), None, None, None)
+            .expect("bundle")
+    };
+    enrich_bundle_with_vector_lakehouse(
+        &mut bundle,
+        "merenda escolar creches contrato municipio recife",
+        &state.lakehouse.vector,
+        state.embedder.as_ref(),
+    )
+    .await;
+    assert!(
+        bundle.valid_ref_ids.iter().any(|r| r.starts_with("VEC:")),
+        "esperava hit vetorial VEC:* após sync_lakehouse; refs={:?}",
+        bundle.valid_ref_ids
+    );
+    assert!(
+        bundle.evidence_hashes.iter().any(|h| h.starts_with("vec:v")),
+        "esperava hash vetorial no bundle"
+    );
+
+    let app = create_router(state);
+
+    // 2. GET /api/lakehouse/manifest populado
+    let (st, m_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/manifest", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let manifest: Value = serde_json::from_slice(&m_bytes).unwrap();
+    assert_eq!(manifest["zero_float_policy"], true);
+    assert_eq!(manifest["codd_4state_policy"], true);
+    assert!(manifest["bronze_objects_count"].as_u64().unwrap() > 0);
+    assert!(manifest["pmtiles_sha256_hex"].as_str().is_some());
+    assert!(
+        manifest["iceberg_tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["current_snapshot_id"].as_i64().unwrap_or(-1) >= 1)
+    );
+    assert!(!manifest["vector_collections"].as_object().unwrap().is_empty());
+
+    // 3. GET /api/tiles/br.pmtiles retorna 200 OK completo com cabeçalho PMTiles v3 gzip válido
+    let (st, full_pmtiles) = send_raw(&app, Method::GET, "/api/tiles/br.pmtiles", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let hdr = capiba_lakehouse::geo::parse_pmtiles_v3_header(&full_pmtiles).expect("pmtiles v3");
+    assert_eq!(hdr.spec_version, 3);
+    assert_eq!(
+        hdr.tile_compression,
+        capiba_lakehouse::geo::PMTILES_V3_COMPRESSION_GZIP
+    );
+    assert!(hdr.tile_data_bytes > 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

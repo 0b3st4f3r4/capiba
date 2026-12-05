@@ -2,7 +2,7 @@
 
 //! Serialização colunar Arrow + Apache Parquet para as camadas Prata/Ouro
 //! (`feature = "iceberg-arrow"`, política zero-float estrita) e camada Vetorial
-//! colunar (`feature = "lance-native"` via [`ParquetVectorStore`]).
+//! colunar (`ParquetVectorStore`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -447,7 +447,6 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
     Ok(out)
 }
 
-#[cfg(feature = "lance-native")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ParquetVectorManifest {
     collection: String,
@@ -457,16 +456,14 @@ struct ParquetVectorManifest {
     parquet_file: String,
 }
 
-#[cfg(feature = "lance-native")]
 #[derive(Clone, Debug)]
 struct ParquetVectorEntry {
     chunk: SanitizedVectorChunk,
     vector: Vec<f32>,
 }
 
-/// Armazenamento vetorial colunar nativo em Arrow/Parquet (`feature = "lance-native"`),
+/// Armazenamento vetorial colunar nativo em Arrow/Parquet (`feature = "iceberg-arrow"`),
 /// preservando as 4 travas estocológicas de [`HybridVectorLakehousePort`].
-#[cfg(feature = "lance-native")]
 #[derive(Clone, Debug)]
 pub struct ParquetVectorStore {
     root_dir: PathBuf,
@@ -474,7 +471,6 @@ pub struct ParquetVectorStore {
     write_lock: Arc<Mutex<()>>,
 }
 
-#[cfg(feature = "lance-native")]
 impl ParquetVectorStore {
     #[must_use]
     pub fn new(root_dir: PathBuf) -> Self {
@@ -911,7 +907,6 @@ impl ParquetVectorStore {
     }
 }
 
-#[cfg(feature = "lance-native")]
 impl HybridVectorLakehousePort for ParquetVectorStore {
     fn collection_version(&self, collection: VectorCollection) -> LakehouseResult<u64> {
         Ok(self
@@ -1062,7 +1057,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(feature = "lance-native")]
     #[tokio::test]
     async fn parquet_vector_store_persists_and_enforces_4_stoch_locks() {
         use crate::vector::{DeterministicHashEmbedder, EmbeddingPort};

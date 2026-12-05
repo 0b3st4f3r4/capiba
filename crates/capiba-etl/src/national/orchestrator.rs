@@ -1335,6 +1335,7 @@ pub struct NationalEtlReport {
     pub ledger_valid: bool,
     pub ledger_entries: usize,
     pub checkpoint_signature_scheme: Option<String>,
+    pub lakehouse_sync: Option<crate::lakehouse_sync::LakehouseSyncReport>,
 }
 
 /// Ativa por padrão todos os municípios brasileiros cujo total populacional (IBGE Censo 2022)
@@ -1922,6 +1923,10 @@ pub async fn run_national_brazil_etl(
 
     let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
     let ver = verify_chain(&conn)?;
+    drop(conn);
+
+    let lakehouse_report = crate::lakehouse_sync::sync_lakehouse(db_path, static_dir, None).await?;
+
     Ok(NationalEtlReport {
         db_path: db_path.display().to_string(),
         static_dir: static_dir.display().to_string(),
@@ -1944,5 +1949,6 @@ pub async fn run_national_brazil_etl(
         ledger_valid: ver.valid,
         ledger_entries: ver.checked_entries,
         checkpoint_signature_scheme: cp.signature_scheme,
+        lakehouse_sync: Some(lakehouse_report),
     })
 }
