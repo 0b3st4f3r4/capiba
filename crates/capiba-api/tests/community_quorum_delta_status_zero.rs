@@ -9,7 +9,7 @@ use capiba_api::{AppState, create_router};
 use capiba_core::sha256::sha256_hex;
 use capiba_etl::run_offline_fixture;
 use capiba_store::algedonia_repo::community_attestation_message;
-use capiba_store::capital_repo::s3star_audit_message;
+use capiba_store::capital_repo::{s3star_action_scope, s3star_audit_message};
 use capiba_store::db::open_connection;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
@@ -43,22 +43,84 @@ async fn send(
     (st, val)
 }
 
+fn valid_cpf(seed: u32) -> String {
+    let base = 100_000_000 + (seed % 800_000_000);
+    let s = format!("{base:09}");
+    let digits: Vec<u32> = s.chars().map(|c| c.to_digit(10).unwrap()).collect();
+    let s1: u32 = digits
+        .iter()
+        .enumerate()
+        .map(|(i, d)| d * (10 - i as u32))
+        .sum();
+    let r1 = s1 % 11;
+    let d9 = if r1 < 2 { 0 } else { 11 - r1 };
+    let s2: u32 = digits
+        .iter()
+        .enumerate()
+        .map(|(i, d)| d * (11 - i as u32))
+        .sum::<u32>()
+        + d9 * 2;
+    let r2 = s2 % 11;
+    let d10 = if r2 < 2 { 0 } else { 11 - r2 };
+    format!("{s}{d9}{d10}")
+}
+
+async fn register_ibura_citizen(app: &Router, seed: u32, name: &str) -> String {
+    let cpf = valid_cpf(seed);
+    let (st, reg) = send(
+        app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": cpf,
+            "password": "senha-quorum-123",
+            "display_name": name,
+            "housing_status": "fixed_residence",
+            "cep": "51220-000",
+            "address_street": format!("Rua Ibura, {seed}"),
+            "address_neighborhood": "Ibura",
+            "territory_id": "br-pe-recife-ibura"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "register failed for {name}: {reg}");
+    reg["access_token"].as_str().unwrap().to_owned()
+}
+
 async fn mint_pass(
     app: &Router,
     token: &str,
     territory_id: &str,
     sk: &SigningKey,
 ) -> (String, Value) {
+    mint_scoped_pass(app, token, territory_id, sk, None).await
+}
+
+async fn mint_scoped_pass(
+    app: &Router,
+    token: &str,
+    territory_id: &str,
+    sk: &SigningKey,
+    action_scope: Option<&str>,
+) -> (String, Value) {
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let mut payload = json!({
+        "territory_id": territory_id,
+        "ephemeral_pubkey_hex": pk_hex
+    });
+    if let Some(scope) = action_scope {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert(String::from("action_scope"), json!(scope));
+    }
     let (st, res) = send(
         app,
         Method::POST,
         "/api/auth/eligibility-pass",
         Some(token),
-        Some(json!({
-            "territory_id": territory_id,
-            "ephemeral_pubkey_hex": pk_hex
-        })),
+        Some(payload),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "mint pass failed: {res}");
@@ -75,7 +137,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         db_path.clone(),
         static_dir,
         web_dir,
@@ -83,48 +145,38 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         "quorum-seed",
     )
     .expect("state");
+    state.security.rate_limit_write_per_min = 300;
     let app = create_router(state);
 
-    // 1. Register citizen in Ibura and mint 5 independent ephemeral witness keys
-    let (st, reg) = send(
-        &app,
-        Method::POST,
-        "/api/auth/register",
-        None,
-        Some(json!({
-            "cpf": "52998224725",
-            "password": "senha-quorum-123",
-            "display_name": "Moradora Ibura",
-            "housing_status": "fixed_residence",
-            "cep": "51220-000",
-            "address_street": "Rua Ibura, 99",
-            "address_neighborhood": "Ibura",
-            "territory_id": "br-pe-recife-ibura"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let tok = reg["access_token"].as_str().unwrap().to_owned();
+    // 1. Register DISTINCT citizens in Ibura (1 CPF = 1 vote via action_nullifier, DEC-035)
+    let tok_author = register_ibura_citizen(&app, 101, "Autora Ibura").await;
+    let tok_w1 = register_ibura_citizen(&app, 102, "Testemunha W1").await;
+    let tok_w2 = register_ibura_citizen(&app, 103, "Testemunha W2").await;
+    let tok_w3 = register_ibura_citizen(&app, 104, "Testemunha W3").await;
+    let tok_eq = register_ibura_citizen(&app, 105, "Equivocador").await;
+    let tok_c1 = register_ibura_citizen(&app, 106, "Confirmadora C1").await;
+    let tok_c2 = register_ibura_citizen(&app, 107, "Confirmadora C2").await;
+    let tok_c3 = register_ibura_citizen(&app, 108, "Confirmadora C3").await;
+    let tok_s3_1 = register_ibura_citizen(&app, 109, "Auditora S3 1").await;
+    let tok_s3_2 = register_ibura_citizen(&app, 110, "Auditor S3 2").await;
 
     let author_sk = SigningKey::from_bytes(&[10u8; 32]);
     let w1_sk = SigningKey::from_bytes(&[11u8; 32]);
+    let w1_sybil_sk = SigningKey::from_bytes(&[111u8; 32]);
     let w2_sk = SigningKey::from_bytes(&[12u8; 32]);
     let w3_sk = SigningKey::from_bytes(&[13u8; 32]);
     let equiv_sk = SigningKey::from_bytes(&[14u8; 32]);
     let c1_sk = SigningKey::from_bytes(&[15u8; 32]);
     let c2_sk = SigningKey::from_bytes(&[16u8; 32]);
     let c3_sk = SigningKey::from_bytes(&[17u8; 32]);
+    let s3_w1_sk = SigningKey::from_bytes(&[18u8; 32]);
+    let s3_w1_sybil_sk = SigningKey::from_bytes(&[118u8; 32]);
+    let s3_w2_sk = SigningKey::from_bytes(&[19u8; 32]);
+    let s3_w3_sk = SigningKey::from_bytes(&[20u8; 32]);
 
-    let (_, author_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &author_sk).await;
-    let (w1_pk, w1_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w1_sk).await;
-    let (w2_pk, w2_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w2_sk).await;
-    let (w3_pk, w3_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w3_sk).await;
-    let (eq_pk, eq_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &equiv_sk).await;
-    let (c1_pk, c1_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &c1_sk).await;
-    let (c2_pk, c2_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &c2_sk).await;
-    let (c3_pk, c3_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &c3_sk).await;
+    let (_, author_pass) = mint_pass(&app, &tok_author, "br-pe-recife-ibura", &author_sk).await;
 
-    // 2. Author submits signal with ephemeral pass, then 3 witnesses corroborate with me-too
+    // 2. Author submits signal with ephemeral pass, then 3 distinct witnesses corroborate with scoped me-too
     //    (achieving citizen corroboration quorum >= 3 -> alert_ready WITHOUT any OSC!)
     let sig_summary = "Telhado da cozinha do CMEI Ibura com goteiras graves.";
     let sig_nonce = "sig-q-1";
@@ -133,6 +185,73 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         sha256_hex(sig_summary.as_bytes())
     );
     let sig_sig = hex::encode(author_sk.sign(sig_msg.as_bytes()).to_bytes());
+
+    // Stripping or corrupting author_handle_sealed MUST fail 401 before accepting the signal
+    let mut stripped_pass = author_pass.clone();
+    stripped_pass["author_handle_sealed"] = Value::Null;
+    let (st_strip, _) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-cmei-ibura",
+            "severity": 4,
+            "summary": sig_summary,
+            "eligibility_pass": stripped_pass,
+            "nonce": "sig-q-strip",
+            "signature_hex": hex::encode(
+                author_sk
+                    .sign(
+                        format!(
+                            "capiba:signal:v1|br-pe-recife-ibura|sig-q-strip|{}",
+                            sha256_hex(sig_summary.as_bytes())
+                        )
+                        .as_bytes(),
+                    )
+                    .to_bytes()
+            )
+        })),
+    )
+    .await;
+    assert_eq!(st_strip, StatusCode::UNAUTHORIZED);
+
+    let mut tampered_pass = author_pass.clone();
+    let orig_sealed = tampered_pass["author_handle_sealed"].as_str().unwrap().to_owned();
+    let flipped = if orig_sealed.ends_with('a') {
+        format!("{}b", &orig_sealed[..orig_sealed.len() - 1])
+    } else {
+        format!("{}a", &orig_sealed[..orig_sealed.len() - 1])
+    };
+    tampered_pass["author_handle_sealed"] = Value::String(flipped);
+    let (st_tamp, _) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-cmei-ibura",
+            "severity": 4,
+            "summary": sig_summary,
+            "eligibility_pass": tampered_pass,
+            "nonce": "sig-q-tamp",
+            "signature_hex": hex::encode(
+                author_sk
+                    .sign(
+                        format!(
+                            "capiba:signal:v1|br-pe-recife-ibura|sig-q-tamp|{}",
+                            sha256_hex(sig_summary.as_bytes())
+                        )
+                        .as_bytes(),
+                    )
+                    .to_bytes()
+            )
+        })),
+    )
+    .await;
+    assert_eq!(st_tamp, StatusCode::UNAUTHORIZED);
 
     let (st, created) = send(
         &app,
@@ -153,9 +272,97 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     assert_eq!(st, StatusCode::CREATED);
     let sig_id = created["signal_id"].as_str().unwrap().to_owned();
 
-    for (idx, (sk, pass)) in [(&w1_sk, &w1_pass), (&w2_sk, &w2_pass), (&w3_sk, &w3_pass)]
-        .into_iter()
-        .enumerate()
+    let corr_scope = format!("corroborate:{sig_id}");
+    // Pass->Pass rotated-key author self-corroboration & Pass->Session cross-mode self-corroboration MUST fail 409
+    let author_rot_sk = SigningKey::from_bytes(&[110u8; 32]);
+    let (_, author_rot_corr_pass) = mint_scoped_pass(
+        &app,
+        &tok_author,
+        "br-pe-recife-ibura",
+        &author_rot_sk,
+        Some(&corr_scope),
+    )
+    .await;
+    let n_rot_corr = "mt-author-rot";
+    let s_rot_corr = hex::encode(
+        author_rot_sk
+            .sign(format!("capiba:corroborate:v1|{sig_id}|{n_rot_corr}").as_bytes())
+            .to_bytes(),
+    );
+    let (st_rot_self_c, res_rot_self_c) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/me-too"),
+        None,
+        Some(json!({
+            "eligibility_pass": author_rot_corr_pass,
+            "nonce": n_rot_corr,
+            "signature_hex": s_rot_corr
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_rot_self_c,
+        StatusCode::CONFLICT,
+        "pass->pass rotated-key author self-corroboration must fail 409: {res_rot_self_c}"
+    );
+    let (st_xmode_auth_c, res_xmode_auth_c) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/me-too"),
+        Some(&tok_author),
+        Some(json!({ "note": "Autor tentando me-too cross-mode via sessão" })),
+    )
+    .await;
+    assert_eq!(
+        st_xmode_auth_c,
+        StatusCode::CONFLICT,
+        "pass->session author cross-mode self-corroboration must fail 409: {res_xmode_auth_c}"
+    );
+    let (_, w1_corr_pass) =
+        mint_scoped_pass(&app, &tok_w1, "br-pe-recife-ibura", &w1_sk, Some(&corr_scope)).await;
+    let (_, w1_sybil_corr_pass) = mint_scoped_pass(
+        &app,
+        &tok_w1,
+        "br-pe-recife-ibura",
+        &w1_sybil_sk,
+        Some(&corr_scope),
+    )
+    .await;
+    let (_, w2_corr_pass) =
+        mint_scoped_pass(&app, &tok_w2, "br-pe-recife-ibura", &w2_sk, Some(&corr_scope)).await;
+    let (_, w3_corr_pass) =
+        mint_scoped_pass(&app, &tok_w3, "br-pe-recife-ibura", &w3_sk, Some(&corr_scope)).await;
+
+    // Unscoped pass for corroboration MUST be rejected (401)
+    let (_, w2_unscoped) = mint_pass(&app, &tok_w2, "br-pe-recife-ibura", &w2_sk).await;
+    let n_unsc = "mt-unscoped";
+    let s_unsc = hex::encode(
+        w2_sk
+            .sign(format!("capiba:corroborate:v1|{sig_id}|{n_unsc}").as_bytes())
+            .to_bytes(),
+    );
+    let (st_unsc, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/me-too"),
+        None,
+        Some(json!({
+            "eligibility_pass": w2_unscoped,
+            "nonce": n_unsc,
+            "signature_hex": s_unsc
+        })),
+    )
+    .await;
+    assert_eq!(st_unsc, StatusCode::UNAUTHORIZED);
+
+    for (idx, (sk, pass)) in [
+        (&w1_sk, &w1_corr_pass),
+        (&w2_sk, &w2_corr_pass),
+        (&w3_sk, &w3_corr_pass),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let n = format!("mt-{idx}");
         let m = format!("capiba:corroborate:v1|{sig_id}|{n}");
@@ -173,17 +380,114 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         )
         .await;
         assert_eq!(st, StatusCode::OK, "me-too {idx} failed: {mt_res}");
+        if idx == 0 {
+            // Sybil #1 (DEC-035): same CPF minting a 2nd ephemeral pass MUST be blocked (409)
+            let n_syb = "mt-sybil-1";
+            let s_syb = hex::encode(
+                w1_sybil_sk
+                    .sign(format!("capiba:corroborate:v1|{sig_id}|{n_syb}").as_bytes())
+                    .to_bytes(),
+            );
+            let (st_syb, syb_res) = send(
+                &app,
+                Method::POST,
+                &format!("/api/signals/{sig_id}/me-too"),
+                None,
+                Some(json!({
+                    "eligibility_pass": w1_sybil_corr_pass,
+                    "nonce": n_syb,
+                    "signature_hex": s_syb
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_syb,
+                StatusCode::CONFLICT,
+                "same-CPF 2nd ephemeral me-too pass must fail 409: {syb_res}"
+            );
+
+            // Cross-mode Sybil (DEC-035): same CPF trying session me-too MUST also be blocked (409)
+            let (st_xmode, xmode_res) = send(
+                &app,
+                Method::POST,
+                &format!("/api/signals/{sig_id}/me-too"),
+                Some(&tok_w1),
+                Some(json!({ "note": "Tentativa dupla sessão + passe" })),
+            )
+            .await;
+            assert_eq!(
+                st_xmode,
+                StatusCode::CONFLICT,
+                "cross-mode session + pass me-too must fail 409: {xmode_res}"
+            );
+        }
         if idx == 2 {
             assert_eq!(mt_res["trust_tier"], "alert_ready");
         }
     }
 
-    // 3. Authority responds (via citizen transcription with verified .gov.br protocol)
+    // 3a. DEC-036 Anti-boilerplate: response_kind = "protocol_only" does NOT advance trust_tier
+    let (st, ack_res) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        Some(&tok_author),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "response_kind": "protocol_only",
+            "summary": "Protocolo apenas registrado para triagem interna.",
+            "official_protocol_ref": "FALABR-2026-ACK-1",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "protocol_only ack failed: {ack_res}");
+    assert_eq!(ack_res["event_type"], "authority_protocol_ack_recorded");
+    let (st, sig_after_ack) =
+        send(&app, Method::GET, &format!("/api/signals/{sig_id}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sig_after_ack["trust_tier"], "alert_ready");
+
+    // Explicit response_kind mismatch MUST fail 400
+    let (st_bad_sub, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        Some(&tok_author),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "response_kind": "substantive_response",
+            "summary": "Tentativa substantiva sem evidência nem protocolo."
+        })),
+    )
+    .await;
+    assert!(
+        matches!(st_bad_sub, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+        "substantive_response without evidence rejected: {st_bad_sub}"
+    );
+    let (st_bad_proto, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/respond"),
+        Some(&tok_author),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "response_kind": "protocol_only",
+            "evidence_hash": "sha256-incompativel",
+            "summary": "protocol_only com evidence_hash é contraditório.",
+            "official_protocol_ref": "FALABR-2026-ACK-BAD",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_proto, StatusCode::BAD_REQUEST);
+
+    // 3b. Authority responds substantively (via citizen transcription with verified .gov.br protocol)
     let (st, _) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/respond"),
-        Some(&tok),
+        Some(&tok_author),
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Manutenção programada para esta semana.",
@@ -194,9 +498,57 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 4. Author self-attestation on contest MUST be excluded (409)
+    // 4a. Author self-attestation via scoped pass MUST be excluded (409)
+    let attest_scope = format!("attest:{sig_id}");
+    let (_, author_att_pass) = mint_scoped_pass(
+        &app,
+        &tok_author,
+        "br-pe-recife-ibura",
+        &author_sk,
+        Some(&attest_scope),
+    )
+    .await;
     let contest_sum = "Equipe não apareceu e goteiras continuam.";
     let contest_sha = sha256_hex(contest_sum.as_bytes());
+    let contest_msg = community_attestation_message(
+        &sig_id,
+        "contest",
+        Some("sec-educ-recife"),
+        &contest_sha,
+        Some("ev-sha-001"),
+    );
+
+    // Pass->Pass rotated-key author self-attestation MUST fail 409 via author_attest_nullifier
+    let author_rot_att_sk = SigningKey::from_bytes(&[112u8; 32]);
+    let (author_rot_att_pk, author_rot_att_pass) = mint_scoped_pass(
+        &app,
+        &tok_author,
+        "br-pe-recife-ibura",
+        &author_rot_att_sk,
+        Some(&attest_scope),
+    )
+    .await;
+    let (st_rot_self_a, res_rot_self_a) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/contest"),
+        None,
+        Some(json!({
+            "contested_authority_id": "sec-educ-recife",
+            "summary": contest_sum,
+            "evidence_hash": "ev-sha-001",
+            "actor_pubkey_hex": author_rot_att_pk,
+            "actor_signature_hex": hex::encode(author_rot_att_sk.sign(contest_msg.as_bytes()).to_bytes()),
+            "eligibility_pass": author_rot_att_pass,
+            "nonce": "auth-rot-att-1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_rot_self_a,
+        StatusCode::CONFLICT,
+        "pass->pass rotated-key author self-attestation must fail 409: {res_rot_self_a}"
+    );
     let contest_msg = community_attestation_message(
         &sig_id,
         "contest",
@@ -216,12 +568,116 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
             "evidence_hash": "ev-sha-001",
             "actor_pubkey_hex": hex::encode(author_sk.verifying_key().to_bytes()),
             "actor_signature_hex": author_contest_sig,
-            "eligibility_pass": author_pass,
+            "eligibility_pass": author_att_pass,
             "nonce": "self-contest-1"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "self-attestation must fail: {self_err}");
+
+    // 4b. DEC-035: Session-submitted signal CANNOT be self-attested via session + fresh Ed25519 key (409)
+    let (st_ss, sess_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok_author),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-cmei-ibura",
+            "severity": 3,
+            "summary": "Sinal autenticado via sessão para validar anti-auto-testemunho."
+        })),
+    )
+    .await;
+    assert_eq!(st_ss, StatusCode::CREATED, "session signal failed: {sess_sig}");
+    let sig_sess_id = sess_sig["signal_id"].as_str().unwrap().to_owned();
+    let (st_sc, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_sess_id}/corroborate"),
+        Some(&tok_w1),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede",
+            "note": "Confirmado em visita."
+        })),
+    )
+    .await;
+    assert_eq!(st_sc, StatusCode::OK);
+    let (st_sr, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_sess_id}/respond"),
+        Some(&tok_w1),
+        Some(json!({
+            "authority_unit_id": "sec-educ-recife",
+            "summary": "Protocolo de atendimento em andamento.",
+            "official_protocol_ref": "FALABR-2026-SESS-1",
+            "official_protocol_url": "https://falabr.cgu.gov.br/"
+        })),
+    )
+    .await;
+    assert_eq!(st_sr, StatusCode::OK);
+
+    let sess_contest_msg = community_attestation_message(
+        &sig_sess_id,
+        "contest",
+        Some("sec-educ-recife"),
+        &contest_sha,
+        Some("ev-sha-001"),
+    );
+    let author_fresh_sk = SigningKey::from_bytes(&[99u8; 32]);
+    let author_fresh_pk = hex::encode(author_fresh_sk.verifying_key().to_bytes());
+    let author_fresh_sig =
+        hex::encode(author_fresh_sk.sign(sess_contest_msg.as_bytes()).to_bytes());
+    let (st, sess_self_err) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{sig_sess_id}/contest"),
+        Some(&tok_author),
+        Some(json!({
+            "contested_authority_id": "sec-educ-recife",
+            "summary": contest_sum,
+            "evidence_hash": "ev-sha-001",
+            "actor_pubkey_hex": author_fresh_pk,
+            "actor_signature_hex": author_fresh_sig
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "session self-attestation with fresh key must fail 409: {sess_self_err}"
+    );
+
+    let (w1_pk, w1_att_pass) =
+        mint_scoped_pass(&app, &tok_w1, "br-pe-recife-ibura", &w1_sk, Some(&attest_scope)).await;
+    let (w1_syb_pk, w1_syb_att_pass) = mint_scoped_pass(
+        &app,
+        &tok_w1,
+        "br-pe-recife-ibura",
+        &w1_sybil_sk,
+        Some(&attest_scope),
+    )
+    .await;
+    let (w2_pk, w2_att_pass) =
+        mint_scoped_pass(&app, &tok_w2, "br-pe-recife-ibura", &w2_sk, Some(&attest_scope)).await;
+    let (w3_pk, w3_att_pass) =
+        mint_scoped_pass(&app, &tok_w3, "br-pe-recife-ibura", &w3_sk, Some(&attest_scope)).await;
+    let (eq_pk, eq_att_pass) = mint_scoped_pass(
+        &app,
+        &tok_eq,
+        "br-pe-recife-ibura",
+        &equiv_sk,
+        Some(&attest_scope),
+    )
+    .await;
+    let (c1_pk, c1_att_pass) =
+        mint_scoped_pass(&app, &tok_c1, "br-pe-recife-ibura", &c1_sk, Some(&attest_scope)).await;
+    let (c2_pk, c2_att_pass) =
+        mint_scoped_pass(&app, &tok_c2, "br-pe-recife-ibura", &c2_sk, Some(&attest_scope)).await;
+    let (c3_pk, c3_att_pass) =
+        mint_scoped_pass(&app, &tok_c3, "br-pe-recife-ibura", &c3_sk, Some(&attest_scope)).await;
 
     // 5. Equivocating witness (confirms AND contests) gets excluded + generates EquivocationCertificate
     let conf_sum = "Tudo resolvido sim.";
@@ -242,7 +698,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
             "summary": conf_sum,
             "actor_pubkey_hex": eq_pk,
             "actor_signature_hex": eq_sig_1,
-            "eligibility_pass": eq_pass,
+            "eligibility_pass": eq_att_pass,
             "nonce": "eq-nonce-1"
         })),
     )
@@ -250,7 +706,16 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     assert_eq!(st, StatusCode::OK, "eq1 failed: {eq_r1}");
     assert_eq!(eq_r1["transitioned"], false);
 
-    let eq_sig_2 = hex::encode(equiv_sk.sign(contest_msg.as_bytes()).to_bytes());
+    let equiv_rot_sk = SigningKey::from_bytes(&[114u8; 32]);
+    let (eq_rot_pk, eq_rot_att_pass) = mint_scoped_pass(
+        &app,
+        &tok_eq,
+        "br-pe-recife-ibura",
+        &equiv_rot_sk,
+        Some(&attest_scope),
+    )
+    .await;
+    let eq_sig_2 = hex::encode(equiv_rot_sk.sign(contest_msg.as_bytes()).to_bytes());
     let (st, eq_r2) = send(
         &app,
         Method::POST,
@@ -260,9 +725,9 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
             "contested_authority_id": "sec-educ-recife",
             "summary": contest_sum,
             "evidence_hash": "ev-sha-001",
-            "actor_pubkey_hex": eq_pk,
+            "actor_pubkey_hex": eq_rot_pk,
             "actor_signature_hex": eq_sig_2,
-            "eligibility_pass": eq_pass,
+            "eligibility_pass": eq_rot_att_pass,
             "nonce": "eq-nonce-2"
         })),
     )
@@ -274,9 +739,9 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
 
     // 6. 3 independent citizen witnesses contest -> 1st & 2nd wait, 3rd transitions with delta_status_zero=true
     for (idx, ((sk, pk), pass)) in [
-        ((&w1_sk, &w1_pk), &w1_pass),
-        ((&w2_sk, &w2_pk), &w2_pass),
-        ((&w3_sk, &w3_pk), &w3_pass),
+        ((&w1_sk, &w1_pk), &w1_att_pass),
+        ((&w2_sk, &w2_pk), &w2_att_pass),
+        ((&w3_sk, &w3_pk), &w3_att_pass),
     ]
     .into_iter()
     .enumerate()
@@ -300,6 +765,27 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         .await;
         assert_eq!(st, StatusCode::OK, "contest {idx} failed: {res}");
         assert_eq!(res["quorum_count"], (idx + 1) as i64);
+        if idx == 0 {
+            // Sybil #2 (DEC-035): same CPF w1 trying 2nd attestation pass on contest -> 409 Conflict
+            let s_syb = hex::encode(w1_sybil_sk.sign(contest_msg.as_bytes()).to_bytes());
+            let (st_syb, _) = send(
+                &app,
+                Method::POST,
+                &format!("/api/signals/{sig_id}/contest"),
+                None,
+                Some(json!({
+                    "contested_authority_id": "sec-educ-recife",
+                    "summary": contest_sum,
+                    "evidence_hash": "ev-sha-001",
+                    "actor_pubkey_hex": w1_syb_pk,
+                    "actor_signature_hex": s_syb,
+                    "eligibility_pass": w1_syb_att_pass,
+                    "nonce": "c-quorum-sybil"
+                })),
+            )
+            .await;
+            assert_eq!(st_syb, StatusCode::CONFLICT);
+        }
         if idx < 2 {
             assert_eq!(res["transitioned"], false);
         } else {
@@ -315,7 +801,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/respond"),
-        Some(&tok),
+        Some(&tok_author),
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Telhado efetivamente reparado após contestação.",
@@ -335,9 +821,9 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         Some("ev-sha-ok"),
     );
     for (idx, ((sk, pk), pass)) in [
-        ((&c1_sk, &c1_pk), &c1_pass),
-        ((&c2_sk, &c2_pk), &c2_pass),
-        ((&c3_sk, &c3_pk), &c3_pass),
+        ((&c1_sk, &c1_pk), &c1_att_pass),
+        ((&c2_sk, &c2_pk), &c2_att_pass),
+        ((&c3_sk, &c3_pk), &c3_att_pass),
     ]
     .into_iter()
     .enumerate()
@@ -367,8 +853,10 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         }
     }
 
-    // 8. Citizen-quorum S3* field audit (community_org_id: null) with 3 signed witnesses
-    //    on >=80%-paid contract creates EquivocationCertificate exposed in /api/capital/equivocations
+    // 8. Citizen-quorum S3* field audit:
+    //    - Batch quorum_witnesses is blocked (400 BadRequest, DEC-035)
+    //    - Same CPF cannot seal S3* with two ephemeral keys (409 Conflict)
+    //    - 2 distinct citizens authenticate individually to reach quorum 2/2 -> sealed + EquivocationCertificate
     let s3_sum = "Vistoria presencial no CMEI Ibura constatou dispensa vazia apesar de 82% pago.";
     let s3_ev = "sha256-campo-merenda-01";
     let s3_msg = s3star_audit_message(
@@ -379,15 +867,109 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         s3_ev,
         &sha256_hex(s3_sum.as_bytes()),
     );
-    let witnesses: Vec<Value> = [&w1_sk, &w2_sk, &w3_sk]
-        .iter()
-        .map(|sk| {
-            json!({
-                "actor_pubkey_hex": hex::encode(sk.verifying_key().to_bytes()),
-                "actor_signature_hex": hex::encode(sk.sign(s3_msg.as_bytes()).to_bytes())
-            })
-        })
-        .collect();
+    let s3_scope = s3star_action_scope(Some("ct-rec-edu-merenda-2025"), Some("fac-cmei-ibura"));
+    let (s3_w1_pk, s3_w1_pass) = mint_scoped_pass(
+        &app,
+        &tok_s3_1,
+        "br-pe-recife-ibura",
+        &s3_w1_sk,
+        Some(&s3_scope),
+    )
+    .await;
+    let (s3_w1_syb_pk, s3_w1_syb_pass) = mint_scoped_pass(
+        &app,
+        &tok_s3_1,
+        "br-pe-recife-ibura",
+        &s3_w1_sybil_sk,
+        Some(&s3_scope),
+    )
+    .await;
+    let (s3_w2_pk, s3_w2_pass) = mint_scoped_pass(
+        &app,
+        &tok_s3_2,
+        "br-pe-recife-ibura",
+        &s3_w2_sk,
+        Some(&s3_scope),
+    )
+    .await;
+    let _unused_w3 = &s3_w3_sk;
+
+    let forged_batch = vec![
+        json!({
+            "actor_pubkey_hex": s3_w1_pk,
+            "actor_signature_hex": hex::encode(s3_w1_sk.sign(s3_msg.as_bytes()).to_bytes())
+        }),
+        json!({
+            "actor_pubkey_hex": s3_w2_pk,
+            "actor_signature_hex": hex::encode(s3_w2_sk.sign(s3_msg.as_bytes()).to_bytes())
+        }),
+    ];
+    let (st_batch, batch_err) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "community_org_id": null,
+            "territory_id": "br-pe-recife-ibura",
+            "contract_id": "ct-rec-edu-merenda-2025",
+            "facility_id": "fac-cmei-ibura",
+            "finding_status": "irregularity_found",
+            "summary": s3_sum,
+            "evidence_hash": s3_ev,
+            "actor_pubkey_hex": s3_w1_pk,
+            "actor_signature_hex": forged_batch[0]["actor_signature_hex"],
+            "quorum_witnesses": forged_batch,
+            "eligibility_pass": s3_w1_pass,
+            "nonce": "s3star-batch-blocked"
+        })),
+    )
+    .await;
+    assert_eq!(st_batch, StatusCode::BAD_REQUEST, "batch quorum_witnesses must fail: {batch_err}");
+
+    let (st_s3_1, res_s3_1) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "community_org_id": null,
+            "territory_id": "br-pe-recife-ibura",
+            "contract_id": "ct-rec-edu-merenda-2025",
+            "facility_id": "fac-cmei-ibura",
+            "finding_status": "irregularity_found",
+            "summary": s3_sum,
+            "evidence_hash": s3_ev,
+            "actor_pubkey_hex": s3_w1_pk,
+            "actor_signature_hex": hex::encode(s3_w1_sk.sign(s3_msg.as_bytes()).to_bytes()),
+            "eligibility_pass": s3_w1_pass,
+            "nonce": "s3star-indiv-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_s3_1, StatusCode::ACCEPTED, "s3 1/2 failed: {res_s3_1}");
+
+    let (st_s3_syb, _) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "community_org_id": null,
+            "territory_id": "br-pe-recife-ibura",
+            "contract_id": "ct-rec-edu-merenda-2025",
+            "facility_id": "fac-cmei-ibura",
+            "finding_status": "irregularity_found",
+            "summary": s3_sum,
+            "evidence_hash": s3_ev,
+            "actor_pubkey_hex": s3_w1_syb_pk,
+            "actor_signature_hex": hex::encode(s3_w1_sybil_sk.sign(s3_msg.as_bytes()).to_bytes()),
+            "eligibility_pass": s3_w1_syb_pass,
+            "nonce": "s3star-indiv-sybil"
+        })),
+    )
+    .await;
+    assert_eq!(st_s3_syb, StatusCode::CONFLICT, "same-CPF S3* Sybil must fail 409");
 
     let (st, s3_res) = send(
         &app,
@@ -402,16 +984,92 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
             "finding_status": "irregularity_found",
             "summary": s3_sum,
             "evidence_hash": s3_ev,
-            "actor_pubkey_hex": w1_pk,
-            "actor_signature_hex": witnesses[0]["actor_signature_hex"],
-            "quorum_witnesses": witnesses,
-            "eligibility_pass": w1_pass,
-            "nonce": "s3star-quorum-1"
+            "actor_pubkey_hex": s3_w2_pk,
+            "actor_signature_hex": hex::encode(s3_w2_sk.sign(s3_msg.as_bytes()).to_bytes()),
+            "eligibility_pass": s3_w2_pass,
+            "nonce": "s3star-indiv-2"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "citizen s3* failed: {s3_res}");
-    assert_eq!(s3_res["payload"]["quorum_count"], 3);
+    assert_eq!(s3_res["payload"]["quorum_count"], 2);
+
+    // 9. DEC-036 OSC Quarantine & Rehab HTTP routes:
+    //    anonymous rejected (401), self-vote 400, same CPF impersonating 2nd OSC blocked (409), distinct citizens succeed
+    let fraud_digest = hex::encode([0xabu8; 32]);
+    let (st_q_anon, _) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        None,
+        Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_q_anon, StatusCode::UNAUTHORIZED);
+
+    let (st_q_self, _) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        Some(&tok_author),
+        Some(json!({ "voter_org_id": "org-rpa5-afogados-ativo", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_q_self, StatusCode::BAD_REQUEST);
+
+    let (st_qv1, qv1_res) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        Some(&tok_author),
+        Some(json!({ "voter_org_id": "org-rpa1-coque-cidadao", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_qv1, StatusCode::OK, "quarantine vote 1 failed: {qv1_res}");
+
+    let (st_imp, imp_res) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        Some(&tok_author),
+        Some(json!({ "voter_org_id": "org-rpa2-norte-vivo", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(
+        st_imp,
+        StatusCode::CONFLICT,
+        "same citizen impersonating 2nd OSC must fail 409: {imp_res}"
+    );
+
+    let (st_qv2, qv2_res) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/quarantine-vote",
+        Some(&tok_w2),
+        Some(json!({ "voter_org_id": "org-rpa2-norte-vivo", "fraud_digest_hex": fraud_digest })),
+    )
+    .await;
+    assert_eq!(st_qv2, StatusCode::OK, "quarantine vote 2 failed: {qv2_res}");
+    let (st_st, osc_st) = send(
+        &app,
+        Method::GET,
+        "/api/community-orgs/org-rpa5-afogados-ativo/rehab",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_st, StatusCode::OK);
+    assert_eq!(osc_st["phase"], "quarantined");
+
+    let (st_rv, rv_res) = send(
+        &app,
+        Method::POST,
+        "/api/community-orgs/org-rpa5-afogados-ativo/rehab-vote",
+        Some(&tok_w3),
+        Some(json!({ "voter_org_id": "org-rpa3-morros-unidos", "vigil_ticks": 1 })),
+    )
+    .await;
+    assert_eq!(st_rv, StatusCode::OK, "rehab vote failed: {rv_res}");
 
     let (st, equivs) = send(
         &app,
@@ -462,35 +1120,21 @@ async fn incremental_citizen_s3star_quorum_seals_at_two_witnesses() {
     .expect("state");
     let app = create_router(state);
 
-    let (st, reg) = send(
-        &app,
-        Method::POST,
-        "/api/auth/register",
-        None,
-        Some(json!({
-            "cpf": "52998224725",
-            "password": "senha-s3star-123",
-            "display_name": "Fiscalizadora Ibura",
-            "housing_status": "fixed_residence",
-            "cep": "51220-000",
-            "address_street": "Rua Ibura, 101",
-            "address_neighborhood": "Ibura",
-            "territory_id": "br-pe-recife-ibura"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "register failed: {reg}");
-    let tok = reg["access_token"].as_str().unwrap().to_owned();
+    let tok1 = register_ibura_citizen(&app, 201, "Fiscalizadora Ibura 1").await;
+    let tok2 = register_ibura_citizen(&app, 202, "Fiscalizadora Ibura 2").await;
 
     let w1_sk = SigningKey::from_bytes(&[21u8; 32]);
     let w2_sk = SigningKey::from_bytes(&[22u8; 32]);
 
-    let (w1_pk, w1_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w1_sk).await;
-    let (w2_pk, w2_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w2_sk).await;
-
     let territory_id = "br-pe-recife-ibura";
     let contract_id = "ct-rec-edu-merenda-2025";
     let finding_status = "irregularity_found";
+    let s3_scope = s3star_action_scope(Some(contract_id), None);
+
+    let (w1_pk, w1_pass) =
+        mint_scoped_pass(&app, &tok1, "br-pe-recife-ibura", &w1_sk, Some(&s3_scope)).await;
+    let (w2_pk, w2_pass) =
+        mint_scoped_pass(&app, &tok2, "br-pe-recife-ibura", &w2_sk, Some(&s3_scope)).await;
 
     // Witness 1 (1/2) -> 202 Accepted, NOT sealed yet; NO duplicate signature_hex field
     let sum1 = "Primeira testemunha: geladeira e despensa da creche sem merenda.";
@@ -650,6 +1294,98 @@ async fn incremental_citizen_s3star_quorum_seals_at_two_witnesses() {
             .iter()
             .any(|e| e["entity_id"] == contract_id),
         "expected EquivocationCertificate for contract: {equivs}"
+    );
+
+    // Rotated-key opposite-side equivocation on S3* facility target (same CPF, two ephemeral keys, regular_verified + irregularity_found)
+    let rot_scope = s3star_action_scope(None, Some("fac-cmei-ibura"));
+    let rot_sk_a = SigningKey::from_bytes(&[121u8; 32]);
+    let rot_sk_b = SigningKey::from_bytes(&[122u8; 32]);
+    let (rot_pk_a, rot_pass_a) =
+        mint_scoped_pass(&app, &tok1, "br-pe-recife-ibura", &rot_sk_a, Some(&rot_scope)).await;
+    let (rot_pk_b, rot_pass_b) =
+        mint_scoped_pass(&app, &tok1, "br-pe-recife-ibura", &rot_sk_b, Some(&rot_scope)).await;
+    let rot_sum_a = "Creche vistoriada sem falhas.";
+    let rot_ev_a = "ev-rot-s3-a";
+    let rot_msg_a = s3star_audit_message(
+        "br-pe-recife-ibura",
+        None,
+        Some("fac-cmei-ibura"),
+        "regular_verified",
+        rot_ev_a,
+        &sha256_hex(rot_sum_a.as_bytes()),
+    );
+    let (st_ra, res_ra) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "community_org_id": null,
+            "territory_id": "br-pe-recife-ibura",
+            "contract_id": null,
+            "facility_id": "fac-cmei-ibura",
+            "finding_status": "regular_verified",
+            "summary": rot_sum_a,
+            "evidence_hash": rot_ev_a,
+            "actor_pubkey_hex": rot_pk_a,
+            "actor_signature_hex": hex::encode(rot_sk_a.sign(rot_msg_a.as_bytes()).to_bytes()),
+            "eligibility_pass": rot_pass_a,
+            "nonce": "rot-s3-a"
+        })),
+    )
+    .await;
+    assert_eq!(st_ra, StatusCode::ACCEPTED, "rot s3 a: {res_ra}");
+
+    let rot_sum_b = "Creche na verdade irregular.";
+    let rot_ev_b = "ev-rot-s3-b";
+    let rot_msg_b = s3star_audit_message(
+        "br-pe-recife-ibura",
+        None,
+        Some("fac-cmei-ibura"),
+        "irregularity_found",
+        rot_ev_b,
+        &sha256_hex(rot_sum_b.as_bytes()),
+    );
+    let (st_rb, res_rb) = send(
+        &app,
+        Method::POST,
+        "/api/audit/field-audits",
+        None,
+        Some(json!({
+            "community_org_id": null,
+            "territory_id": "br-pe-recife-ibura",
+            "contract_id": null,
+            "facility_id": "fac-cmei-ibura",
+            "finding_status": "irregularity_found",
+            "summary": rot_sum_b,
+            "evidence_hash": rot_ev_b,
+            "actor_pubkey_hex": rot_pk_b,
+            "actor_signature_hex": hex::encode(rot_sk_b.sign(rot_msg_b.as_bytes()).to_bytes()),
+            "eligibility_pass": rot_pass_b,
+            "nonce": "rot-s3-b"
+        })),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::ACCEPTED, "rot s3 b: {res_rb}");
+    assert_eq!(res_rb["sealed"], false);
+    assert_eq!(res_rb["quorum_count"], 0);
+
+    let (st_eq2, equivs2) = send(
+        &app,
+        Method::GET,
+        "/api/capital/equivocations?territory_id=br-pe-recife-ibura",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_eq2, StatusCode::OK);
+    assert!(
+        equivs2
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["entity_id"] == "contract:|facility:fac-cmei-ibura"),
+        "expected rotated-key EquivocationCertificate for facility S3*: {equivs2}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

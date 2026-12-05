@@ -395,6 +395,7 @@ pub trait SignalStorePort: Send + Sync {
         corroborator_ref_hash: &'a str,
         community_org_id: Option<&'a str>,
         note: Option<&'a str>,
+        action_nullifier: Option<&'a str>,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>>;
 
@@ -574,6 +575,15 @@ pub trait RehabGovernancePort: Send + Sync {
         org_id: &'a str,
         voter_org_id: &'a str,
         fraud_digest_hex: &'a str,
+        action_nullifier: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>>;
+
+    fn vote_osc_rehab_advance<'a>(
+        &'a self,
+        org_id: &'a str,
+        voter_org_id: &'a str,
+        vigil_ticks: u64,
+        action_nullifier: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>>;
 }
 
@@ -752,6 +762,8 @@ pub trait IdentityVaultStore: Send + Sync {
         territory_id: &'a str,
         ephemeral_pubkey_hex: &'a str,
         epoch_day: i64,
+        action_scope: Option<&'a str>,
+        nullifier_pepper: Option<&'a [u8]>,
     ) -> BoxFuture<'a, StoreResult<TerritorialEligibilityPass>>;
 
     fn create_temporary_stay<'a>(

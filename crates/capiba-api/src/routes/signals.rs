@@ -18,6 +18,7 @@ use capiba_store::algedonia_repo::{
 use capiba_store::auth_repo::{
     TerritorialEligibilityPass, current_epoch_day,
     verify_territorial_eligibility_pass_against_trusted,
+    verify_territorial_eligibility_pass_with_public_key,
 };
 use capiba_store::error::StoreError;
 use capiba_store::geo_repo::parse_device_coords;
@@ -27,6 +28,7 @@ use capiba_store::reputation_repo::{SimilarSignalOut, StructuralLoadOut};
 use capiba_store::territory_repo::TopMandateOut;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::dto::{
     AddAuthorityReq, AuthorityResponseReq, ConfirmResolutionReq, ContestResponseReq,
@@ -36,7 +38,8 @@ use crate::dto::{
 use crate::error::ApiResult;
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
-    verify_and_consume_ephemeral_pass_async, verify_operator_headers_async,
+    require_scoped_pass_nullifier, verify_and_consume_ephemeral_pass_async,
+    verify_operator_headers_async,
 };
 use crate::state::{AppState, extract_session_token, require_citizen_async};
 
@@ -89,7 +92,7 @@ pub async fn create_signal_handler(
         .verify_device_in_territory(&body.territory_id, coords, body.facility_id.as_deref())
         .await?;
 
-    let pseudonym = if let Some(ref pass) = body.eligibility_pass {
+    let (pseudonym, author_account_id) = if let Some(ref pass) = body.eligibility_pass {
         let nonce_str = nonce.as_deref().unwrap_or("");
         let msg = format!(
             "capiba:signal:v1|{}|{}|{}",
@@ -107,7 +110,36 @@ pub async fn create_signal_handler(
             msg.as_bytes(),
         )
         .await?;
-        sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes())
+        let sealed = pass
+            .author_handle_sealed
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StoreError::Auth {
+                status: 401,
+                message: String::from("Passe territorial sem selo criptográfico de autoria."),
+            })?;
+        let acc_id = state.keypair.unseal_account_handle_with_pepper(
+            state.nullifier_pepper(),
+            sealed,
+            &body.territory_id,
+            &ephem_pk,
+        );
+        let must_unseal = verify_territorial_eligibility_pass_with_public_key(
+            &state.keypair.public_key_info(),
+            pass,
+        ) || state.nullifier_pepper().is_some();
+        if must_unseal && acc_id.is_none() {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Selo criptográfico de autoria do passe territorial inválido."),
+            }
+            .into());
+        }
+        (
+            sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes()),
+            acc_id,
+        )
     } else {
         let citizen = require_citizen_async(&state, token.as_deref()).await?;
         let id_store = state.require_identity_store()?;
@@ -128,8 +160,27 @@ pub async fn create_signal_handler(
             }
             .into());
         }
-        pseudonymize_actor(&format!("acct:{}", citizen.id), &body.territory_id, &state.salt)
+        (
+            pseudonymize_actor(&format!("acct:{}", citizen.id), &body.territory_id, &state.salt),
+            Some(citizen.id),
+        )
     };
+
+    let signal_id = Uuid::new_v4().to_string();
+    let author_corroborate_nullifier = author_account_id.as_deref().map(|acc_id| {
+        state.keypair.derive_action_nullifier_with_pepper(
+            state.nullifier_pepper(),
+            acc_id,
+            &format!("corroborate:{signal_id}"),
+        )
+    });
+    let author_attest_nullifier = author_account_id.as_deref().map(|acc_id| {
+        state.keypair.derive_action_nullifier_with_pepper(
+            state.nullifier_pepper(),
+            acc_id,
+            &format!("attest:{signal_id}"),
+        )
+    });
 
     let outbox_ctx = state.outbox_ctx();
     let receipt = state
@@ -147,6 +198,9 @@ pub async fn create_signal_handler(
                 external_protocol_channel: body.external_protocol_channel,
                 external_protocol_code: body.external_protocol_code,
                 location_verification_status: String::from(loc_ver.status.as_code()),
+                preassigned_signal_id: Some(signal_id),
+                author_corroborate_nullifier,
+                author_attest_nullifier,
             },
             Some(&outbox_ctx),
         )
@@ -197,6 +251,80 @@ pub async fn get_signal_detail_handler(
     Ok(Json(detail))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_citizen_corroborate_actor(
+    state: &AppState,
+    eligibility_pass: Option<&TerritorialEligibilityPass>,
+    token: Option<&str>,
+    nonce: Option<&str>,
+    sig_hex: Option<&str>,
+    signal_id: &str,
+    sig_territory: &str,
+    reporter_hash: &str,
+) -> ApiResult<(String, Option<String>)> {
+    let corr_scope = format!("corroborate:{signal_id}");
+    if let Some(pass) = eligibility_pass {
+        let local_pk = state.keypair.public_key_info();
+        if !verify_territorial_eligibility_pass_against_trusted(
+            &local_pk,
+            &state.trusted_idp_pubkeys,
+            pass,
+        ) {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Passe territorial efêmero com assinatura PQC inválida."),
+            }
+            .into());
+        }
+        let clean_ephem = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+        let ah = sha256_hex(format!("{clean_ephem}:{sig_territory}").as_bytes());
+        if ah == reporter_hash {
+            return Err(StoreError::Conflict(String::from(
+                "Auto-corroboração do autor original não é permitida.",
+            ))
+            .into());
+        }
+        let nullifier = require_scoped_pass_nullifier(pass, &corr_scope)?;
+        let nonce_str = nonce.unwrap_or("");
+        let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
+        let _ephem_pk = verify_and_consume_ephemeral_pass_async(
+            state,
+            pass,
+            sig_territory,
+            nonce,
+            sig_hex,
+            "corroborate",
+            msg.as_bytes(),
+        )
+        .await?;
+        Ok((ah, Some(nullifier)))
+    } else {
+        let citizen = require_citizen_async(state, token).await?;
+        let id_store = state.require_identity_store()?;
+        let elig = id_store
+            .check_territory_eligibility(&citizen, sig_territory)
+            .await?;
+        if !elig.allowed {
+            return Err(StoreError::TerritoryNotEligible {
+                detail: elig.reason,
+                home_territory_id: citizen.home_territory_id,
+                home_rpa_id: citizen.home_rpa_id,
+                target_territory_id: sig_territory.to_owned(),
+            }
+            .into());
+        }
+        let nullifier = state.keypair.derive_action_nullifier_with_pepper(
+            state.nullifier_pepper(),
+            &citizen.id,
+            &corr_scope,
+        );
+        Ok((
+            pseudonymize_actor(&format!("acct:{}", citizen.id), sig_territory, &state.salt),
+            Some(nullifier),
+        ))
+    }
+}
+
 pub async fn corroborate_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -219,43 +347,24 @@ pub async fn corroborate_handler(
 
     let sig_ctx = state.oltp.get_signal_routing_context(&signal_id).await?;
     let sig_territory = sig_ctx.territory_id;
+    let reporter_hash = sig_ctx.reporter_pseudonym_hash;
 
-    let actor_hash = if body.corroborator_type == "citizen" {
+    let (actor_hash, action_nullifier) = if body.corroborator_type == "citizen" {
         let _ = state
             .oltp
             .verify_device_in_territory(&sig_territory, coords, None)
             .await?;
-        if let Some(ref pass) = body.eligibility_pass {
-            let nonce_str = nonce.as_deref().unwrap_or("");
-            let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
-            let ephem_pk = verify_and_consume_ephemeral_pass_async(
-                &state,
-                pass,
-                &sig_territory,
-                nonce.as_deref(),
-                sig_hex.as_deref(),
-                "corroborate",
-                msg.as_bytes(),
-            )
-            .await?;
-            sha256_hex(format!("{}:{}", ephem_pk, sig_territory).as_bytes())
-        } else {
-            let citizen = require_citizen_async(&state, token.as_deref()).await?;
-            let id_store = state.require_identity_store()?;
-            let elig = id_store
-                .check_territory_eligibility(&citizen, &sig_territory)
-                .await?;
-            if !elig.allowed {
-                return Err(StoreError::TerritoryNotEligible {
-                    detail: elig.reason,
-                    home_territory_id: citizen.home_territory_id,
-                    home_rpa_id: citizen.home_rpa_id,
-                    target_territory_id: sig_territory,
-                }
-                .into());
-            }
-            pseudonymize_actor(&format!("acct:{}", citizen.id), &sig_territory, &state.salt)
-        }
+        resolve_citizen_corroborate_actor(
+            &state,
+            body.eligibility_pass.as_ref(),
+            token.as_deref(),
+            nonce.as_deref(),
+            sig_hex.as_deref(),
+            &signal_id,
+            &sig_territory,
+            &reporter_hash,
+        )
+        .await?
     } else {
         let org_id = body
             .community_org_id
@@ -298,7 +407,10 @@ pub async fn corroborate_handler(
             }
             .into());
         }
-        pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt)
+        (
+            pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt),
+            None,
+        )
     };
 
     let outbox_ctx = state.outbox_ctx();
@@ -310,6 +422,7 @@ pub async fn corroborate_handler(
             &actor_hash,
             body.community_org_id.as_deref(),
             body.note.as_deref(),
+            action_nullifier.as_deref(),
             Some(&outbox_ctx),
         )
         .await?;
@@ -340,42 +453,23 @@ pub async fn me_too_handler(
 
     let sig_ctx = state.oltp.get_signal_routing_context(&signal_id).await?;
     let sig_territory = sig_ctx.territory_id;
+    let reporter_hash = sig_ctx.reporter_pseudonym_hash;
     let _ = state
         .oltp
         .verify_device_in_territory(&sig_territory, coords, None)
         .await?;
 
-    let actor_hash = if let Some(ref pass) = body.eligibility_pass {
-        let nonce_str = nonce.as_deref().unwrap_or("");
-        let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
-        let ephem_pk = verify_and_consume_ephemeral_pass_async(
-            &state,
-            pass,
-            &sig_territory,
-            nonce.as_deref(),
-            sig_hex.as_deref(),
-            "corroborate",
-            msg.as_bytes(),
-        )
-        .await?;
-        sha256_hex(format!("{}:{}", ephem_pk, sig_territory).as_bytes())
-    } else {
-        let citizen = require_citizen_async(&state, token.as_deref()).await?;
-        let id_store = state.require_identity_store()?;
-        let elig = id_store
-            .check_territory_eligibility(&citizen, &sig_territory)
-            .await?;
-        if !elig.allowed {
-            return Err(StoreError::TerritoryNotEligible {
-                detail: elig.reason,
-                home_territory_id: citizen.home_territory_id,
-                home_rpa_id: citizen.home_rpa_id,
-                target_territory_id: sig_territory,
-            }
-            .into());
-        }
-        pseudonymize_actor(&format!("acct:{}", citizen.id), &sig_territory, &state.salt)
-    };
+    let (actor_hash, action_nullifier) = resolve_citizen_corroborate_actor(
+        &state,
+        body.eligibility_pass.as_ref(),
+        token.as_deref(),
+        nonce.as_deref(),
+        sig_hex.as_deref(),
+        &signal_id,
+        &sig_territory,
+        &reporter_hash,
+    )
+    .await?;
 
     let outbox_ctx = state.outbox_ctx();
     let receipt = state
@@ -386,6 +480,7 @@ pub async fn me_too_handler(
             &actor_hash,
             None,
             body.note.as_deref(),
+            action_nullifier.as_deref(),
             Some(&outbox_ctx),
         )
         .await?;
@@ -853,7 +948,21 @@ pub async fn respond_signal_handler(
     let auth_pk_hdr = header_str(&headers, "x-capiba-pubkey");
     let auth_sig_hdr = header_str(&headers, "x-capiba-signature").or_else(|| body_sig.clone());
 
-    let verified_by_authority = if let Some(pk_raw) = auth_pk_hdr {
+    let req_response_kind = body
+        .response_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rk) = req_response_kind
+        && !matches!(rk, "protocol_only" | "substantive_response")
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "response_kind deve ser 'protocol_only' ou 'substantive_response'.",
+        ))
+        .into());
+    }
+
+    let (verified_by_authority, protocol_evidence_fallback) = if let Some(pk_raw) = auth_pk_hdr {
         let pk_norm = pk_raw.to_ascii_lowercase();
         let registered = extract_authority_pubkeys(&channels);
         if !registered.iter().any(|k| k == &pk_norm) {
@@ -902,7 +1011,7 @@ pub async fn respond_signal_handler(
             }
             .into());
         }
-        true
+        (true, None)
     } else if verify_operator_headers_async(
         &state,
         &headers,
@@ -914,7 +1023,7 @@ pub async fn respond_signal_handler(
     .await?
     .is_some()
     {
-        body.verified_by_authority
+        (body.verified_by_authority, None)
     } else {
         let _citizen = require_citizen_async(&state, token.as_deref()).await?;
         let proto_url = body
@@ -968,8 +1077,40 @@ pub async fn respond_signal_handler(
             }
             .into());
         }
-        false
+        let derived_ev = sha256_hex(
+            format!(
+                "official-protocol|{}|{}",
+                proto_ref.unwrap_or(""),
+                proto_url.unwrap_or("")
+            )
+            .as_bytes(),
+        );
+        (false, Some(derived_ev))
     };
+
+    let explicit_ev = body
+        .evidence_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if req_response_kind == Some("protocol_only") && explicit_ev.is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "response_kind='protocol_only' não aceita evidence_hash; use 'substantive_response'.",
+        ))
+        .into());
+    }
+    let effective_evidence_hash: Option<String> = if req_response_kind == Some("protocol_only") {
+        None
+    } else {
+        explicit_ev.or(protocol_evidence_fallback)
+    };
+    if req_response_kind == Some("substantive_response") && effective_evidence_hash.is_none() {
+        return Err(StoreError::BadRequest(String::from(
+            "response_kind='substantive_response' exige evidence_hash ou referência de protocolo oficial verificada.",
+        ))
+        .into());
+    }
 
     let entry = state
         .oltp
@@ -977,7 +1118,7 @@ pub async fn respond_signal_handler(
             &signal_id,
             &body.authority_unit_id,
             &body.summary,
-            body.evidence_hash.as_deref(),
+            effective_evidence_hash.as_deref(),
             verified_by_authority,
             Some(&outbox_ctx),
         )
@@ -1017,8 +1158,9 @@ async fn run_community_contest_or_confirm(
         let sig_ctx = state.oltp.get_signal_routing_context(signal_id).await?;
         let sig_territory = sig_ctx.territory_id;
         let reporter_hash = sig_ctx.reporter_pseudonym_hash;
+        let attest_scope = format!("attest:{signal_id}");
 
-        let resolved_pk = if let Some(pass) = eligibility_pass {
+        let (resolved_pk, action_nullifier) = if let Some(pass) = eligibility_pass {
             let local_pk = state.keypair.public_key_info();
             if !verify_territorial_eligibility_pass_against_trusted(
                 &local_pk,
@@ -1058,6 +1200,13 @@ async fn run_community_contest_or_confirm(
                     ),
                 });
             }
+            let ephem_territory_hash = sha256_hex(format!("{ephem}:{sig_territory}").as_bytes());
+            if ephem_territory_hash == reporter_hash {
+                return Err(StoreError::Conflict(String::from(
+                    "Auto-testemunho do autor original é proibido.",
+                )));
+            }
+            let nullifier = require_scoped_pass_nullifier(pass, &attest_scope)?;
             let nonce_val = nonce
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1082,7 +1231,7 @@ async fn run_community_contest_or_confirm(
                     message: String::from("Nonce de atestação já utilizado (replay bloqueado)."),
                 });
             }
-            ephem
+            (ephem, Some(nullifier))
         } else {
             let token = extract_session_token(headers);
             let citizen = require_citizen_async(state, token.as_deref()).await?;
@@ -1098,11 +1247,24 @@ async fn run_community_contest_or_confirm(
                     target_territory_id: sig_territory,
                 });
             }
-            pk_opt.ok_or_else(|| {
+            let session_author_hash =
+                pseudonymize_actor(&format!("acct:{}", citizen.id), &sig_territory, &state.salt);
+            if session_author_hash == reporter_hash {
+                return Err(StoreError::Conflict(String::from(
+                    "Auto-testemunho do autor original é proibido.",
+                )));
+            }
+            let nullifier = state.keypair.derive_action_nullifier_with_pepper(
+                state.nullifier_pepper(),
+                &citizen.id,
+                &attest_scope,
+            );
+            let pk = pk_opt.ok_or_else(|| {
                 StoreError::BadRequest(String::from(
                     "Informe actor_pubkey_hex e actor_signature_hex (ou community_org_id).",
                 ))
-            })?
+            })?;
+            (pk, Some(nullifier))
         };
 
         let actor_sig = sig_opt.ok_or_else(|| {
@@ -1128,6 +1290,7 @@ async fn run_community_contest_or_confirm(
                     actor_signature_hex: actor_sig,
                     summary: summary.to_owned(),
                     evidence_hash: evidence_hash.map(str::to_owned),
+                    action_nullifier,
                 },
                 Some(&outbox_ctx),
             )

@@ -179,6 +179,8 @@ pub struct IssueEligibilityPassReq {
     pub territory_id: String,
     pub ephemeral_pubkey_hex: String,
     pub epoch_day: Option<i64>,
+    #[serde(default)]
+    pub action_scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +189,8 @@ pub struct PassBrokerIssueReq {
     pub ephemeral_pubkey_hex: String,
     pub epoch_day: Option<i64>,
     pub return_origin: Option<String>,
+    #[serde(default)]
+    pub action_scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -368,6 +372,8 @@ pub struct AuthorityResponseReq {
     pub authority_unit_id: String,
     pub summary: String,
     pub evidence_hash: Option<String>,
+    #[serde(default)]
+    pub response_kind: Option<String>,
     #[serde(default = "default_true")]
     pub verified_by_authority: bool,
     pub official_protocol_ref: Option<String>,
@@ -497,6 +503,23 @@ pub struct OfficialChannelReq {
     pub channel_value: String,
     #[serde(default = "default_empty")]
     pub justification: String,
+}
+
+#[derive(Deserialize)]
+pub struct VoteOscQuarantineReq {
+    pub voter_org_id: String,
+    pub fraud_digest_hex: String,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct VoteOscRehabReq {
+    pub voter_org_id: String,
+    #[serde(default)]
+    pub vigil_ticks: u64,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

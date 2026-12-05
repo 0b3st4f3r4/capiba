@@ -293,6 +293,8 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         location_verification_status IN ('not_provided', 'gps_matched', 'gps_outside_target')
     ),
     reporter_pseudonym_hash TEXT NOT NULL,
+    author_corroborate_nullifier TEXT,
+    author_attest_nullifier TEXT,
     trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
         trust_tier IN (
             'logged',
@@ -390,11 +392,15 @@ CREATE TABLE IF NOT EXISTS signal_corroborations (
     corroborator_ref_hash TEXT NOT NULL,
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     note TEXT,
+    action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (signal_id, corroborator_ref_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_corroborations_signal ON signal_corroborations(signal_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_corroborations_signal_nullifier
+    ON signal_corroborations(signal_id, action_nullifier)
+    WHERE action_nullifier IS NOT NULL;
 
 -- 14. Eventos Institucionais e de Campo (Dossiê, envio, resposta oficial, contestação, confirmação, escalonamento)
 CREATE TABLE IF NOT EXISTS authority_events (
@@ -416,6 +422,9 @@ CREATE TABLE IF NOT EXISTS authority_events (
     summary TEXT NOT NULL,
     evidence_hash TEXT,
     verified_by_authority INTEGER NOT NULL DEFAULT 0 CHECK (verified_by_authority IN (0, 1)),
+    response_kind TEXT NOT NULL DEFAULT 'substantive_response' CHECK (
+        response_kind IN ('protocol_only', 'substantive_response')
+    ),
     created_at TEXT NOT NULL
 );
 
@@ -498,12 +507,16 @@ CREATE TABLE IF NOT EXISTS signal_community_attestations (
     actor_signature_hex TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_hash TEXT,
+    action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (signal_id, action_kind, actor_pubkey_hex)
 );
 
 CREATE INDEX IF NOT EXISTS idx_signal_attestations_signal
     ON signal_community_attestations(signal_id, action_kind);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attestations_signal_action_nullifier
+    ON signal_community_attestations(signal_id, action_kind, action_nullifier)
+    WHERE action_nullifier IS NOT NULL;
 
 -- 19. Certificados de Equivocação (provas paraconsistentes de contradição entre alegação e campo)
 CREATE TABLE IF NOT EXISTS equivocation_certificates (
@@ -548,6 +561,15 @@ CREATE TABLE IF NOT EXISTS community_org_rehab_states (
     rehab_votes_json TEXT NOT NULL DEFAULT '[]',
     vigil_ticks INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS osc_rehab_vote_nullifiers (
+    org_id TEXT NOT NULL REFERENCES community_orgs(id) ON DELETE CASCADE,
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('quarantine', 'rehab_advance')),
+    action_nullifier TEXT NOT NULL,
+    voter_org_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, action_kind, action_nullifier)
 );
 
 -- 20. Fornecedores / Contratadas / OSs / Concessionárias (5º Perfil Público Factual — CNPJ)
@@ -700,12 +722,16 @@ CREATE TABLE IF NOT EXISTS s3star_witness_attestations (
     actor_signature_hex TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_hash TEXT NOT NULL,
+    action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (subject_key, finding_status, actor_pubkey_hex)
 );
 
 CREATE INDEX IF NOT EXISTS idx_s3star_witness_subject
     ON s3star_witness_attestations(subject_key, finding_status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_s3star_subject_finding_nullifier
+    ON s3star_witness_attestations(subject_key, finding_status, action_nullifier)
+    WHERE action_nullifier IS NOT NULL;
 
 -- 27. Catálogo Nacional IBGE (5.570 municípios brasileiros para busca e ativação instantânea)
 CREATE TABLE IF NOT EXISTS municipalities_catalog (

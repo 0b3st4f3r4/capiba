@@ -1401,14 +1401,52 @@ pub struct TerritorialEligibilityPass {
     pub signature: HybridSignatureEnvelope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_key_fingerprint_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_nullifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_handle_sealed: Option<String>,
 }
 
 pub fn current_epoch_day() -> i64 {
     Utc::now().timestamp().div_euclid(86_400)
 }
 
-pub(crate) fn eligibility_pass_message(territory_id: &str, ephemeral_pubkey_hex: &str, epoch_day: i64) -> String {
-    format!("capiba:elig-pass:v1|{territory_id}|{ephemeral_pubkey_hex}|{epoch_day}")
+pub(crate) fn eligibility_pass_message(
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+    epoch_day: i64,
+    author_handle_sealed: &str,
+) -> String {
+    format!(
+        "capiba:elig-pass:v1|{territory_id}|{ephemeral_pubkey_hex}|{epoch_day}|{author_handle_sealed}"
+    )
+}
+
+pub(crate) fn scoped_eligibility_pass_message(
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+    epoch_day: i64,
+    action_scope: &str,
+    action_nullifier: &str,
+    author_handle_sealed: &str,
+) -> String {
+    format!(
+        "capiba:elig-pass:v2|{territory_id}|{ephemeral_pubkey_hex}|{epoch_day}|{action_scope}|{action_nullifier}|{author_handle_sealed}"
+    )
+}
+
+pub fn normalize_action_scope(raw: Option<&str>) -> StoreResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 160 || s.contains('|') || s.chars().any(|c| c.is_control()) {
+        return Err(StoreError::BadRequest(String::from(
+            "action_scope inválido (máx. 160 chars, sem '|' ou caracteres de controle).",
+        )));
+    }
+    Ok(Some(String::from(s)))
 }
 
 /// Emite um passe efêmero assinado PQC atestando elegibilidade territorial sem vincular
@@ -1422,7 +1460,56 @@ pub fn issue_territorial_eligibility_pass(
     ephemeral_pubkey_hex: &str,
     epoch_day: i64,
 ) -> StoreResult<TerritorialEligibilityPass> {
+    issue_territorial_eligibility_pass_scoped(
+        id_conn,
+        pub_conn,
+        kp,
+        account,
+        territory_id,
+        ephemeral_pubkey_hex,
+        epoch_day,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_territorial_eligibility_pass_scoped(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    kp: &HybridKeypair,
+    account: &CitizenAccount,
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+    epoch_day: i64,
+    action_scope: Option<&str>,
+) -> StoreResult<TerritorialEligibilityPass> {
+    issue_territorial_eligibility_pass_scoped_with_pepper(
+        id_conn,
+        pub_conn,
+        kp,
+        None,
+        account,
+        territory_id,
+        ephemeral_pubkey_hex,
+        epoch_day,
+        action_scope,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    kp: &HybridKeypair,
+    nullifier_pepper: Option<&[u8]>,
+    account: &CitizenAccount,
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+    epoch_day: i64,
+    action_scope: Option<&str>,
+) -> StoreResult<TerritorialEligibilityPass> {
     let clean_ephem = ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    let scope_opt = normalize_action_scope(action_scope)?;
     let pk_vec = hex::decode(&clean_ephem).map_err(|_| {
         StoreError::BadRequest(String::from("ephemeral_pubkey_hex inválido."))
     })?;
@@ -1464,7 +1551,36 @@ pub fn issue_territorial_eligibility_pass(
         });
     }
 
-    let msg = eligibility_pass_message(territory_id, &clean_ephem, epoch_day);
+    let author_handle_sealed = kp.seal_account_handle_with_pepper(
+        nullifier_pepper,
+        &account.id,
+        territory_id,
+        &clean_ephem,
+    );
+    let (action_scope, action_nullifier, msg) = match scope_opt {
+        Some(scope) => {
+            let nullifier = kp.derive_action_nullifier_with_pepper(nullifier_pepper, &account.id, &scope);
+            let m = scoped_eligibility_pass_message(
+                territory_id,
+                &clean_ephem,
+                epoch_day,
+                &scope,
+                &nullifier,
+                &author_handle_sealed,
+            );
+            (Some(scope), Some(nullifier), m)
+        }
+        None => (
+            None,
+            None,
+            eligibility_pass_message(
+                territory_id,
+                &clean_ephem,
+                epoch_day,
+                &author_handle_sealed,
+            ),
+        ),
+    };
     let signature = kp.sign(msg.as_bytes())?;
     let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -1474,6 +1590,9 @@ pub fn issue_territorial_eligibility_pass(
         epoch_day,
         signature,
         issuer_key_fingerprint_sha256,
+        action_scope,
+        action_nullifier,
+        author_handle_sealed: Some(author_handle_sealed),
     })
 }
 
@@ -1507,7 +1626,31 @@ pub fn verify_territorial_eligibility_pass_with_public_key(
     if EdVerifyingKey::from_bytes(&pk_arr).is_err() {
         return false;
     }
-    let msg = eligibility_pass_message(&pass.territory_id, &clean_ephem, pass.epoch_day);
+    let Some(sealed) = pass
+        .author_handle_sealed
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let msg = match (
+        pass.action_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        pass.action_nullifier.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(scope), Some(nullifier)) => scoped_eligibility_pass_message(
+            &pass.territory_id,
+            &clean_ephem,
+            pass.epoch_day,
+            scope,
+            nullifier,
+            sealed,
+        ),
+        (None, None) => {
+            eligibility_pass_message(&pass.territory_id, &clean_ephem, pass.epoch_day, sealed)
+        }
+        _ => return false,
+    };
     verify_with_public_key(pub_info, msg.as_bytes(), &pass.signature)
 }
 

@@ -28,13 +28,14 @@ use serde_json::{Value, json};
 use crate::dto::{
     ActivateMunicipalityReq, AuthorityQuery, CommunityOrgQuery, CompareMunicipalitiesQuery,
     FacilityQuery, MunicipalitySearchQuery, OfficialChannelReq, TerritoryQuery,
+    VoteOscQuarantineReq, VoteOscRehabReq,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
     verify_operator_headers_async,
 };
-use crate::state::AppState;
+use crate::state::{AppState, extract_session_token, require_citizen_async};
 
 pub async fn list_states_handler() -> Json<Vec<Value>> {
     let states: Vec<Value> = BRAZIL_STATES
@@ -580,5 +581,124 @@ pub async fn community_org_rehab_handler(
     AxumPath(org_id): AxumPath<String>,
 ) -> ApiResult<Json<OscRehabStateOut>> {
     let rehab = state.oltp.get_osc_rehab_state(&org_id).await?;
+    Ok(Json(rehab))
+}
+
+async fn authorize_osc_governance_vote(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_id: &str,
+    voter_org_id: &str,
+    nonce: Option<&str>,
+    sig_hex: Option<&str>,
+    action: &str,
+) -> ApiResult<Option<String>> {
+    if voter_org_id.is_empty() {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "voter_org_id é obrigatório.",
+        ))));
+    }
+    if voter_org_id == org_id {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "Auto-votação na mesma OSC é proibida.",
+        ))));
+    }
+    let eff_nonce = nonce
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-nonce"));
+    let msg = format!(
+        "capiba:{action}:v1|{org_id}|{voter_org_id}|{}",
+        eff_nonce.as_deref().unwrap_or("")
+    );
+    if verify_operator_headers_async(
+        state,
+        headers,
+        eff_nonce.as_deref(),
+        sig_hex,
+        action,
+        msg.as_bytes(),
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(None);
+    }
+    if !state.role.has_identity_db() {
+        return Err(ApiError(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+        }));
+    }
+    let token = extract_session_token(headers);
+    let citizen = require_citizen_async(state, token.as_deref()).await?;
+    if !state.operator_public_keys_hex.is_empty() {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Operação restrita a operador autorizado (assinatura x-capiba-operator-sig obrigatória).",
+            ),
+        }));
+    }
+    let scope = format!("{action}:{org_id}");
+    Ok(Some(state.keypair.derive_action_nullifier_with_pepper(
+        state.nullifier_pepper(),
+        &citizen.id,
+        &scope,
+    )))
+}
+
+pub async fn community_org_quarantine_vote_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(org_id): AxumPath<String>,
+    Json(body): Json<VoteOscQuarantineReq>,
+) -> ApiResult<Json<OscRehabStateOut>> {
+    let oid = org_id.trim().to_owned();
+    let vid = body.voter_org_id.trim().to_owned();
+    let digest = body.fraud_digest_hex.trim().to_ascii_lowercase();
+    if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "fraud_digest_hex deve conter 64 caracteres hexadecimais (SHA-256).",
+        ))));
+    }
+    let action_nullifier = authorize_osc_governance_vote(
+        &state,
+        &headers,
+        &oid,
+        &vid,
+        body.nonce.as_deref(),
+        body.signature_hex.as_deref(),
+        "osc-quarantine",
+    )
+    .await?;
+    let rehab = state
+        .oltp
+        .vote_osc_quarantine(&oid, &vid, &digest, action_nullifier.as_deref())
+        .await?;
+    Ok(Json(rehab))
+}
+
+pub async fn community_org_rehab_vote_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(org_id): AxumPath<String>,
+    Json(body): Json<VoteOscRehabReq>,
+) -> ApiResult<Json<OscRehabStateOut>> {
+    let oid = org_id.trim().to_owned();
+    let vid = body.voter_org_id.trim().to_owned();
+    let action_nullifier = authorize_osc_governance_vote(
+        &state,
+        &headers,
+        &oid,
+        &vid,
+        body.nonce.as_deref(),
+        body.signature_hex.as_deref(),
+        "osc-rehab",
+    )
+    .await?;
+    let rehab = state
+        .oltp
+        .vote_osc_rehab_advance(&oid, &vid, body.vigil_ticks, action_nullifier.as_deref())
+        .await?;
     Ok(Json(rehab))
 }

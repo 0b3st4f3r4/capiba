@@ -1433,6 +1433,17 @@ pub fn vote_osc_quarantine(
     fraud_digest_hex: &str,
     policy: Option<RehabPolicy>,
 ) -> StoreResult<OscRehabStateOut> {
+    vote_osc_quarantine_with_nullifier(conn, org_id, voter_org_id, fraud_digest_hex, policy, None)
+}
+
+pub fn vote_osc_quarantine_with_nullifier(
+    conn: &mut Connection,
+    org_id: &str,
+    voter_org_id: &str,
+    fraud_digest_hex: &str,
+    policy: Option<RehabPolicy>,
+    action_nullifier: Option<&str>,
+) -> StoreResult<OscRehabStateOut> {
     if org_id == voter_org_id {
         return Err(StoreError::Conflict(String::from(
             "Auto-atestação proibida no RehabLattice.",
@@ -1443,6 +1454,25 @@ pub fn vote_osc_quarantine(
 
     let tx = conn.transaction()?;
     ensure_verified_active_osc(&tx, voter_org_id)?;
+    let now_str = utc_now_iso();
+    if let Some(nullif) = action_nullifier.map(str::trim).filter(|s| !s.is_empty()) {
+        tx.execute(
+            "INSERT INTO osc_rehab_vote_nullifiers (
+                org_id, action_kind, action_nullifier, voter_org_id, created_at
+             ) VALUES (?1, 'quarantine', ?2, ?3, ?4)",
+            params![org_id, nullif, voter_org_id, now_str],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(err, _)
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                StoreError::Conflict(String::from(
+                    "Este cidadão já votou nesta ação de governança desta OSC (anti-Sybil).",
+                ))
+            }
+            other => StoreError::Db(other),
+        })?;
+    }
     let (mut lattice, mut logs, vigil_ticks, _) =
         load_and_replay_rehab_lattice(&tx, org_id, pol)?;
 
@@ -1458,7 +1488,6 @@ pub fn vote_osc_quarantine(
         vigil_ticks,
     });
 
-    let now_str = utc_now_iso();
     persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
     append_event(
         &tx,
@@ -1485,6 +1514,17 @@ pub fn vote_osc_rehab_advance(
     vigil_ticks: u64,
     policy: Option<RehabPolicy>,
 ) -> StoreResult<OscRehabStateOut> {
+    vote_osc_rehab_advance_with_nullifier(conn, org_id, voter_org_id, vigil_ticks, policy, None)
+}
+
+pub fn vote_osc_rehab_advance_with_nullifier(
+    conn: &mut Connection,
+    org_id: &str,
+    voter_org_id: &str,
+    vigil_ticks: u64,
+    policy: Option<RehabPolicy>,
+    action_nullifier: Option<&str>,
+) -> StoreResult<OscRehabStateOut> {
     if org_id == voter_org_id {
         return Err(StoreError::Conflict(String::from(
             "Auto-atestação proibida no RehabLattice.",
@@ -1494,6 +1534,25 @@ pub fn vote_osc_rehab_advance(
 
     let tx = conn.transaction()?;
     ensure_verified_active_osc(&tx, voter_org_id)?;
+    let now_str = utc_now_iso();
+    if let Some(nullif) = action_nullifier.map(str::trim).filter(|s| !s.is_empty()) {
+        tx.execute(
+            "INSERT INTO osc_rehab_vote_nullifiers (
+                org_id, action_kind, action_nullifier, voter_org_id, created_at
+             ) VALUES (?1, 'rehab_advance', ?2, ?3, ?4)",
+            params![org_id, nullif, voter_org_id, now_str],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(err, _)
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                StoreError::Conflict(String::from(
+                    "Este cidadão já votou nesta ação de governança desta OSC (anti-Sybil).",
+                ))
+            }
+            other => StoreError::Db(other),
+        })?;
+    }
     let (mut lattice, mut logs, _, _) = load_and_replay_rehab_lattice(&tx, org_id, pol)?;
 
     let voter_id = sha256(voter_org_id.as_bytes());
@@ -1508,7 +1567,6 @@ pub fn vote_osc_rehab_advance(
         vigil_ticks,
     });
 
-    let now_str = utc_now_iso();
     persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
     append_event(
         &tx,

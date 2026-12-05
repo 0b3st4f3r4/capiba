@@ -24,7 +24,8 @@ use crate::auth_repo::{
     TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
     base64url_encode_no_pad, build_profile_json_from_parts,
     compute_otp_hash, compute_profile_update_quota_from_timestamps, eligibility_pass_message,
-    generate_random_b64url, generate_session_token, generate_six_digit_otp, sanitize_return_to,
+    generate_random_b64url, generate_session_token, generate_six_digit_otp,
+    normalize_action_scope, sanitize_return_to, scoped_eligibility_pass_message,
     stay_reason_label,
 };
 use crate::error::{StoreError, StoreResult};
@@ -1551,9 +1552,12 @@ impl IdentityVaultStore for PostgresIdentityStore {
         territory_id: &'a str,
         ephemeral_pubkey_hex: &'a str,
         epoch_day: i64,
+        action_scope: Option<&'a str>,
+        nullifier_pepper: Option<&'a [u8]>,
     ) -> BoxFuture<'a, StoreResult<TerritorialEligibilityPass>> {
         Box::pin(async move {
             let clean_ephem = ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+            let scope_opt = normalize_action_scope(action_scope)?;
             let pk_vec = hex::decode(&clean_ephem).map_err(|_| {
                 StoreError::BadRequest(String::from("ephemeral_pubkey_hex inválido."))
             })?;
@@ -1602,7 +1606,40 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             }
 
-            let msg = eligibility_pass_message(territory_id, &clean_ephem, epoch_day);
+            let author_handle_sealed = kp.seal_account_handle_with_pepper(
+                nullifier_pepper,
+                &account.id,
+                territory_id,
+                &clean_ephem,
+            );
+            let (action_scope, action_nullifier, msg) = match scope_opt {
+                Some(scope) => {
+                    let nullifier = kp.derive_action_nullifier_with_pepper(
+                        nullifier_pepper,
+                        &account.id,
+                        &scope,
+                    );
+                    let m = scoped_eligibility_pass_message(
+                        territory_id,
+                        &clean_ephem,
+                        epoch_day,
+                        &scope,
+                        &nullifier,
+                        &author_handle_sealed,
+                    );
+                    (Some(scope), Some(nullifier), m)
+                }
+                None => (
+                    None,
+                    None,
+                    eligibility_pass_message(
+                        territory_id,
+                        &clean_ephem,
+                        epoch_day,
+                        &author_handle_sealed,
+                    ),
+                ),
+            };
             let signature = kp.sign(msg.as_bytes())?;
             let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -1612,6 +1649,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 epoch_day,
                 signature,
                 issuer_key_fingerprint_sha256,
+                action_scope,
+                action_nullifier,
+                author_handle_sealed: Some(author_handle_sealed),
             })
         })
     }

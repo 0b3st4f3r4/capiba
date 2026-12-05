@@ -12,7 +12,7 @@ use capiba_store::auth_repo::{
 };
 use capiba_store::capital_repo::{
     ContractAuditOut, EquivocationCertificateOut, LoaExecutionOut, ParliamentaryAmendmentOut,
-    QsaRiskAlertOut, RecordFieldAuditInput,
+    QsaRiskAlertOut, RecordFieldAuditInput, s3star_action_scope,
 };
 use capiba_store::error::StoreError;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -24,7 +24,7 @@ use crate::dto::{
 use crate::error::ApiResult;
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
-    verify_operator_headers_async,
+    require_scoped_pass_nullifier, verify_operator_headers_async,
 };
 use crate::state::{AppState, extract_session_token, require_citizen_async};
 
@@ -161,7 +161,15 @@ pub async fn create_field_audit_handler(
         .map(str::to_owned)
         .or_else(|| header_str(&headers, "x-capiba-signature"));
 
-    if org_opt.is_none() {
+    let action_nullifier = if org_opt.is_none() {
+        if !body.quorum_witnesses.is_empty() {
+            return Err(StoreError::BadRequest(String::from(
+                "Testemunhas S3* cidadãs devem ser autenticadas e enviadas individualmente (lote quorum_witnesses desabilitado).",
+            ))
+            .into());
+        }
+        let expected_scope =
+            s3star_action_scope(body.contract_id.as_deref(), body.facility_id.as_deref());
         if let Some(ref pass) = body.eligibility_pass {
             let local_pk = state.keypair.public_key_info();
             if !verify_territorial_eligibility_pass_against_trusted(
@@ -204,6 +212,7 @@ pub async fn create_field_audit_handler(
                 }
                 .into());
             }
+            let expected_scope_nullifier = require_scoped_pass_nullifier(pass, &expected_scope)?;
             let nonce_val = nonce
                 .as_deref()
                 .map(str::trim)
@@ -234,6 +243,7 @@ pub async fn create_field_audit_handler(
             if actor_pk.is_none() {
                 actor_pk = Some(ephem);
             }
+            Some(expected_scope_nullifier)
         } else {
             let citizen = require_citizen_async(&state, token.as_deref()).await?;
             let id_store = state.require_identity_store()?;
@@ -249,6 +259,11 @@ pub async fn create_field_audit_handler(
                 }
                 .into());
             }
+            Some(state.keypair.derive_action_nullifier_with_pepper(
+                state.nullifier_pepper(),
+                &citizen.id,
+                &expected_scope,
+            ))
         }
     } else {
         let op_msg = format!(
@@ -286,7 +301,8 @@ pub async fn create_field_audit_handler(
             }
             .into());
         }
-    }
+        None
+    };
 
     let out = state
         .oltp
@@ -301,6 +317,7 @@ pub async fn create_field_audit_handler(
             contract_id: body.contract_id,
             facility_id: body.facility_id,
             evidence_hash: body.evidence_hash,
+            action_nullifier,
         })
         .await?;
 

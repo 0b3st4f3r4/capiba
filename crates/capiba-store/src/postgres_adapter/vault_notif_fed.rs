@@ -18,15 +18,17 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
-use crate::algedonia_repo::{COMMUNITY_QUORUM_THRESHOLD, community_attestation_message};
+use crate::algedonia_repo::{
+    COMMUNITY_QUORUM_THRESHOLD, community_attestation_message, witness_issuer_bytes,
+};
 use crate::error::{StoreError, StoreResult};
 use crate::federation_sync_repo::{
     ApplyFederatedEventOutcome, FederatedAuthorityEventRecord, FederatedCommunityAttestationRecord,
     FederatedCorroborationRecord, FederatedSignalPayload, FederatedSignalRecord,
     FederatedSignalTargetRecord, FederationOutboxEvent, FederationPeerRow, NewOutboxEvent,
     TrustedPeerKey, decode_hex32_store, federation_event_signing_message, merge_json_key_union,
-    normalize_ed25519_pubkey_hex, normalize_mtls_fingerprint, tier_rank,
-    verify_federated_event_signature,
+    normalize_ed25519_pubkey_hex, normalize_mtls_fingerprint, resolve_federated_response_kind,
+    tier_rank, verify_federated_event_signature,
 };
 use crate::ledger_repo::{LedgerCheckpointOut, canonical_json, utc_now_iso};
 use crate::notifications_repo::{
@@ -1164,6 +1166,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
                     current_escalation_stage::BIGINT, severity::BIGINT, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash,
+                    author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = $1",
             &[&signal_id],
@@ -1191,11 +1194,13 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
         external_protocol_code: sr.get(12),
         location_verification_status: sr.get(13),
         reporter_pseudonym_hash: sr.get(14),
-        trust_tier: sr.get(15),
-        algedonic_score_x100: sr.get(16),
-        created_at: sr.get(17),
-        updated_at: sr.get(18),
-        sla_due_at: sr.get(19),
+        author_corroborate_nullifier: sr.get(15),
+        author_attest_nullifier: sr.get(16),
+        trust_tier: sr.get(17),
+        algedonic_score_x100: sr.get(18),
+        created_at: sr.get(19),
+        updated_at: sr.get(20),
+        sla_due_at: sr.get(21),
     };
 
     let targets: Vec<FederatedSignalTargetRecord> = client
@@ -1227,7 +1232,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
 
     let corroborations: Vec<FederatedCorroborationRecord> = client
         .query(
-            "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, created_at
+            "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, action_nullifier, created_at
              FROM signal_corroborations
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1241,14 +1246,15 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
             corroborator_ref_hash: r.get(1),
             community_org_id: r.get(2),
             note: r.get(3),
-            created_at: r.get(4),
+            action_nullifier: r.get(4),
+            created_at: r.get(5),
         })
         .collect();
 
     let authority_events: Vec<FederatedAuthorityEventRecord> = client
         .query(
             "SELECT id, authority_unit_id, community_org_id, event_kind, stage::BIGINT,
-                    summary, evidence_hash, verified_by_authority, created_at
+                    summary, evidence_hash, verified_by_authority, response_kind, created_at
              FROM authority_events
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1266,14 +1272,15 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
             summary: r.get(5),
             evidence_hash: r.get(6),
             verified_by_authority: r.get::<_, i32>(7) != 0,
-            created_at: r.get(8),
+            response_kind: r.get(8),
+            created_at: r.get(9),
         })
         .collect();
 
     let community_attestations: Vec<FederatedCommunityAttestationRecord> = client
         .query(
             "SELECT id, action_kind, contested_authority_id, actor_pubkey_hex,
-                    actor_signature_hex, summary, evidence_hash, created_at
+                    actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
              FROM signal_community_attestations
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1290,7 +1297,8 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
             actor_signature_hex: r.get(4),
             summary: r.get(5),
             evidence_hash: r.get(6),
-            created_at: r.get(7),
+            action_nullifier: r.get(7),
+            created_at: r.get(8),
         })
         .collect();
 
@@ -1710,6 +1718,16 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
     if let Some(ref sig_in) = parsed.signal {
         let stage_i32 = i32::try_from(sig_in.current_escalation_stage.clamp(1, 4)).unwrap_or(1);
         let sev_i32 = i32::try_from(sig_in.severity.clamp(1, 5)).unwrap_or(3);
+        let auth_corr_n = sig_in
+            .author_corroborate_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let auth_att_n = sig_in
+            .author_attest_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         client
             .execute(
                 "INSERT INTO algedonic_signals (
@@ -1718,8 +1736,9 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash,
+                    author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                  ON CONFLICT(id) DO NOTHING",
                 &[
                     &sig_in.id,
@@ -1737,6 +1756,8 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &sig_in.external_protocol_code,
                     &sig_in.location_verification_status,
                     &sig_in.reporter_pseudonym_hash,
+                    &auth_corr_n,
+                    &auth_att_n,
                     &sig_in.trust_tier,
                     &sig_in.algedonic_score_x100,
                     &sig_in.created_at,
@@ -1746,13 +1767,25 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             )
             .await
             .map_err(|e| pg_err("apply_sig_insert", e))?;
+        if auth_corr_n.is_some() || auth_att_n.is_some() {
+            client
+                .execute(
+                    "UPDATE algedonic_signals
+                     SET author_corroborate_nullifier = COALESCE(author_corroborate_nullifier, $1),
+                         author_attest_nullifier = COALESCE(author_attest_nullifier, $2)
+                     WHERE id = $3",
+                    &[&auth_corr_n, &auth_att_n, &sig_in.id],
+                )
+                .await
+                .map_err(|e| pg_err("apply_sig_author_nullifs", e))?;
+        }
     }
 
     let local_row = client
         .query_opt(
             "SELECT current_escalation_stage::BIGINT, trust_tier, severity::BIGINT,
                     territory_id, primary_authority_unit_id, reporter_pseudonym_hash,
-                    algedonic_score_x100
+                    algedonic_score_x100, author_corroborate_nullifier, author_attest_nullifier
              FROM algedonic_signals WHERE id = $1",
             &[&signal_id],
         )
@@ -1769,6 +1802,8 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
     let territory_id: String = lr.get(3);
     let reporter_hash: String = lr.get(5);
     let local_score_x100: i64 = lr.get(6);
+    let author_corroborate_nullifier: Option<String> = lr.get(7);
+    let author_attest_nullifier: Option<String> = lr.get(8);
 
     for tgt in &parsed.targets {
         let act_i32 = i32::try_from(tgt.activation_stage).unwrap_or(1);
@@ -1800,7 +1835,14 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
     }
 
     for corr in &parsed.corroborations {
-        if corr.corroborator_ref_hash == reporter_hash {
+        let corr_nullif = corr
+            .action_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if corr.corroborator_ref_hash == reporter_hash
+            || (corr_nullif.is_some() && corr_nullif == author_corroborate_nullifier.as_deref())
+        {
             continue;
         }
         if !matches!(corr.corroborator_type.as_str(), "citizen" | "community_org") {
@@ -1810,8 +1852,8 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             .execute(
                 "INSERT INTO signal_corroborations (
                     signal_id, corroborator_type, corroborator_ref_hash,
-                    community_org_id, note, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6)
+                    community_org_id, note, action_nullifier, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT DO NOTHING",
                 &[
                     &signal_id,
@@ -1819,6 +1861,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &corr.corroborator_ref_hash,
                     &corr.community_org_id,
                     &corr.note,
+                    &corr_nullif,
                     &corr.created_at,
                 ],
             )
@@ -1829,12 +1872,17 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
     for ev in &parsed.authority_events {
         let st_i32 = i32::try_from(ev.stage).unwrap_or(1);
         let ver_i32 = i32::from(ev.verified_by_authority);
+        let eff_response_kind = resolve_federated_response_kind(
+            ev.response_kind.as_deref(),
+            &ev.event_kind,
+            ev.evidence_hash.as_deref(),
+        );
         client
             .execute(
                 "INSERT INTO authority_events (
                     id, signal_id, authority_unit_id, community_org_id,
-                    event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    event_kind, stage, summary, evidence_hash, verified_by_authority, response_kind, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT(id) DO NOTHING",
                 &[
                     &ev.id,
@@ -1846,6 +1894,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &ev.summary,
                     &ev.evidence_hash,
                     &ver_i32,
+                    &eff_response_kind,
                     &ev.created_at,
                 ],
             )
@@ -1879,15 +1928,23 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                 ),
             });
         }
-        if norm_pk == reporter_hash || sha256_hex(norm_pk.as_bytes()) == reporter_hash {
+        let att_nullif = att
+            .action_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if norm_pk == reporter_hash
+            || sha256_hex(norm_pk.as_bytes()) == reporter_hash
+            || (att_nullif.is_some() && att_nullif == author_attest_nullifier.as_deref())
+        {
             continue;
         }
         client
             .execute(
                 "INSERT INTO signal_community_attestations (
                     id, signal_id, action_kind, contested_authority_id,
-                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                  ON CONFLICT DO NOTHING",
                 &[
                     &att.id,
@@ -1898,6 +1955,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &norm_sig,
                     &att.summary,
                     &att.evidence_hash,
+                    &att_nullif,
                     &att.created_at,
                 ],
             )
@@ -1922,9 +1980,10 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
 
     let _ = pg_activate_escalation_stage(client, &signal_id, max_stage, now_str).await?;
 
-    let all_atts: Vec<(String, String, String, Option<String>)> = client
+    type FedAttestRow = (String, String, String, Option<String>, Option<String>);
+    let all_atts: Vec<FedAttestRow> = client
         .query(
-            "SELECT action_kind, actor_pubkey_hex, summary, evidence_hash
+            "SELECT action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
              FROM signal_community_attestations
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1933,17 +1992,14 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("apply_sig_all_atts", e))?
         .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
         .collect();
 
     let subject = sha256(signal_id.as_bytes());
     let epoch = max_stage as u64;
     let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(all_atts.len());
-    for (kind, pk_hex, sum, ev_h) in &all_atts {
-        let Some(issuer_bytes) = hex::decode(pk_hex)
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        else {
+    for (kind, pk_hex, sum, ev_h, row_nullif) in &all_atts {
+        let Some(issuer_bytes) = witness_issuer_bytes(row_nullif.as_deref(), pk_hex) else {
             continue;
         };
         let cond = if kind == "confirm_resolution" {
@@ -1991,33 +2047,29 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
 
     let valid_contest_quorum = all_atts
         .iter()
-        .filter(|(kind, _, _, _)| kind == "contest")
-        .filter_map(|(_, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(kind, _, _, _, _)| kind == "contest")
+        .filter_map(|(_, pk_hex, _, _, row_nullif)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect::<BTreeSet<_>>()
         .len()
         >= COMMUNITY_QUORUM_THRESHOLD;
 
     let valid_confirm_quorum = all_atts
         .iter()
-        .filter(|(kind, _, _, _)| kind == "confirm_resolution")
-        .filter_map(|(_, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(kind, _, _, _, _)| kind == "confirm_resolution")
+        .filter_map(|(_, pk_hex, _, _, row_nullif)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect::<BTreeSet<_>>()
         .len()
         >= COMMUNITY_QUORUM_THRESHOLD;
 
-    let events_rows: Vec<(String, i64, String)> = client
+    let events_rows: Vec<(String, i64, String, String)> = client
         .query(
-            "SELECT event_kind, stage::BIGINT, created_at
+            "SELECT event_kind, stage::BIGINT, response_kind, created_at
              FROM authority_events
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -2026,14 +2078,16 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("apply_sig_events", e))?
         .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect();
 
     let last_auth_resp_at_max_idx = events_rows
         .iter()
-        .rposition(|(kind, st, _)| kind == "authority_response" && *st == max_stage);
+        .rposition(|(kind, st, resp_kind, _)| {
+            kind == "authority_response" && *st == max_stage && resp_kind == "substantive_response"
+        });
 
-    let has_contest_at_max = events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+    let has_contest_at_max = events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
         matches!(
             kind.as_str(),
             "response_contested_by_community" | "escalated"
@@ -2048,7 +2102,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             && last_auth_resp_at_max_idx.is_none());
 
     let prev_stage = (max_stage - 1).max(1);
-    let has_confirm_concurrent = events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+    let has_confirm_concurrent = events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
         kind == "community_resolution_confirmed"
             && (*st == max_stage || *st == prev_stage)
             && last_auth_resp_at_max_idx.is_none_or(|resp_idx| idx > resp_idx)
@@ -2061,7 +2115,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             && last_auth_resp_at_max_idx.is_none());
 
     let has_confirm_after_max_resp = last_auth_resp_at_max_idx.is_some_and(|resp_idx| {
-        events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+        events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
             idx > resp_idx && kind == "community_resolution_confirmed" && *st == max_stage
         })
     });

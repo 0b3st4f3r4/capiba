@@ -227,7 +227,7 @@ pub struct SignalDetailOut {
     pub events: Vec<AuthorityEventOut>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SubmitSignalInput {
     pub territory_id: String,
     pub summary: String,
@@ -240,6 +240,27 @@ pub struct SubmitSignalInput {
     pub external_protocol_channel: Option<String>,
     pub external_protocol_code: Option<String>,
     pub location_verification_status: String,
+    pub preassigned_signal_id: Option<String>,
+    pub author_corroborate_nullifier: Option<String>,
+    pub author_attest_nullifier: Option<String>,
+}
+
+pub(crate) fn witness_issuer_bytes(
+    action_nullifier: Option<&str>,
+    actor_pubkey_hex: &str,
+) -> Option<[u8; 32]> {
+    if let Some(raw) = action_nullifier.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bytes) = hex::decode(raw)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        {
+            return Some(bytes);
+        }
+        return Some(sha256(raw.as_bytes()));
+    }
+    hex::decode(actor_pubkey_hex)
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
 }
 
 const SIGNAL_SUMMARY_SELECT: &str = "
@@ -324,22 +345,33 @@ fn is_burst_anomaly(
     conn: &Connection,
     territory_id: &str,
     policy_domain_code: &str,
+    reporter_pseudonym_hash: &str,
     now: DateTime<Utc>,
     cfg: AlgedoniaConfig,
 ) -> StoreResult<bool> {
     let window_start = (now - Duration::minutes(cfg.burst_window_minutes))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let cnt: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM algedonic_signals
+    let (cnt, distinct_reporters, same_reporter_cnt): (i64, i64, i64) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COUNT(DISTINCT reporter_pseudonym_hash),
+            COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = ?4 THEN 1 ELSE 0 END), 0)
+         FROM algedonic_signals
          WHERE territory_id = ?1
            AND policy_domain_code = ?2
            AND trust_tier IN ('logged', 'flagged_anomaly')
            AND created_at >= ?3",
-        params![territory_id, policy_domain_code, window_start],
-        |r| r.get(0),
+        params![
+            territory_id,
+            policy_domain_code,
+            window_start,
+            reporter_pseudonym_hash
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok(cnt >= cfg.burst_max_unverified_signals)
+    Ok((cnt >= cfg.burst_max_unverified_signals && distinct_reporters >= 3)
+        || same_reporter_cnt >= cfg.burst_max_unverified_signals)
 }
 
 pub fn submit_signal(
@@ -398,12 +430,37 @@ pub fn submit_signal(
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
 
-    let burst = is_burst_anomaly(&tx, &input.territory_id, &domain_code, now, cfg)?;
+    let burst = is_burst_anomaly(
+        &tx,
+        &input.territory_id,
+        &domain_code,
+        &input.reporter_pseudonym_hash,
+        now,
+        cfg,
+    )?;
     let trust_tier = if burst { "flagged_anomaly" } else { "logged" };
     let score_x100 = compute_algedonic_score_x100(input.severity, 0, 0, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
 
-    let signal_id = Uuid::new_v4().to_string();
+    let signal_id = input
+        .preassigned_signal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let author_corr_nullifier = input
+        .author_corroborate_nullifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let author_att_nullifier = input
+        .author_attest_nullifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let protocol_code = generate_protocol_code(now);
 
     let ext_code = input
@@ -428,9 +485,10 @@ pub fn submit_signal(
             policy_domain_code, demand_nature, federative_sphere,
             primary_authority_unit_id, current_escalation_stage,
             severity, summary, external_protocol_channel, external_protocol_code,
-            location_verification_status, reporter_pseudonym_hash, trust_tier,
+            location_verification_status, reporter_pseudonym_hash,
+            author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             signal_id,
             protocol_code,
@@ -446,6 +504,8 @@ pub fn submit_signal(
             ext_code,
             input.location_verification_status,
             input.reporter_pseudonym_hash,
+            author_corr_nullifier,
+            author_att_nullifier,
             trust_tier,
             score_x100,
             now_str,
@@ -541,6 +601,29 @@ pub fn corroborate_signal(
     note: Option<&str>,
     cfg: Option<AlgedoniaConfig>,
 ) -> StoreResult<SignalReceiptOut> {
+    corroborate_signal_with_nullifier(
+        conn,
+        signal_id,
+        corroborator_type,
+        corroborator_ref_hash,
+        community_org_id,
+        note,
+        None,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn corroborate_signal_with_nullifier(
+    conn: &mut Connection,
+    signal_id: &str,
+    corroborator_type: &str,
+    corroborator_ref_hash: &str,
+    community_org_id: Option<&str>,
+    note: Option<&str>,
+    action_nullifier: Option<&str>,
+    cfg: Option<AlgedoniaConfig>,
+) -> StoreResult<SignalReceiptOut> {
     let cfg = cfg.unwrap_or_default();
     if !matches!(corroborator_type, "citizen" | "community_org") {
         return Err(StoreError::BadRequest(String::from(
@@ -565,11 +648,13 @@ pub fn corroborate_signal(
         reporter_hash: String,
         signal_territory_id: String,
         signal_summary: String,
+        author_corroborate_nullifier: Option<String>,
     }
     let sig: Option<CorroborateSignalRow> = tx
         .query_row(
             "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
-                    current_escalation_stage, reporter_pseudonym_hash, territory_id, summary
+                    current_escalation_stage, reporter_pseudonym_hash, territory_id, summary,
+                    author_corroborate_nullifier
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
             |r| {
@@ -582,6 +667,7 @@ pub fn corroborate_signal(
                     reporter_hash: r.get(5)?,
                     signal_territory_id: r.get(6)?,
                     signal_summary: r.get(7)?,
+                    author_corroborate_nullifier: r.get(8)?,
                 })
             },
         )
@@ -595,6 +681,7 @@ pub fn corroborate_signal(
         reporter_hash,
         signal_territory_id,
         signal_summary,
+        author_corroborate_nullifier,
     }) = sig
     else {
         return Err(StoreError::NotFound(format!(
@@ -602,7 +689,13 @@ pub fn corroborate_signal(
         )));
     };
 
-    if corroborator_ref_hash == reporter_hash {
+    let norm_nullifier = action_nullifier
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if corroborator_ref_hash == reporter_hash
+        || (norm_nullifier.is_some()
+            && norm_nullifier == author_corroborate_nullifier.as_deref())
+    {
         return Err(StoreError::Conflict(String::from(
             "Auto-corroboração do autor original não é permitida.",
         )));
@@ -621,14 +714,15 @@ pub fn corroborate_signal(
     tx.execute(
         "INSERT INTO signal_corroborations (
             signal_id, corroborator_type, corroborator_ref_hash,
-            community_org_id, note, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            community_org_id, note, action_nullifier, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             signal_id,
             corroborator_type,
             corroborator_ref_hash,
             community_org_id,
             clean_note,
+            norm_nullifier,
             now_str
         ],
     )
@@ -636,7 +730,9 @@ pub fn corroborate_signal(
         rusqlite::Error::SqliteFailure(err, _)
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
-            StoreError::Conflict(String::from("Este ator já corroborou este sinal."))
+            StoreError::Conflict(String::from(
+                "Este cidadão ou ator já corroborou este sinal.",
+            ))
         }
         other => StoreError::Db(other),
     })?;
@@ -1082,50 +1178,64 @@ pub fn record_authority_response(
         false,
     )?;
 
+    let norm_ev = evidence_hash.map(str::trim).filter(|s| !s.is_empty());
+    let response_kind = if norm_ev.is_some() {
+        "substantive_response"
+    } else {
+        "protocol_only"
+    };
+
     let now_str = utc_now_iso();
     let event_id = Uuid::new_v4().to_string();
 
     tx.execute(
         "INSERT INTO authority_events (
             id, signal_id, authority_unit_id, community_org_id,
-            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
-        ) VALUES (?1, ?2, ?3, NULL, 'authority_response', ?4, ?5, ?6, ?7, ?8)",
+            event_kind, stage, summary, evidence_hash, verified_by_authority, response_kind, created_at
+        ) VALUES (?1, ?2, ?3, NULL, 'authority_response', ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             event_id,
             signal_id,
             authority_unit_id,
             stage,
             clean_summary.as_str(),
-            evidence_hash,
+            norm_ev,
             if verified_by_authority { 1 } else { 0 },
+            response_kind,
             now_str
         ],
     )?;
 
-    tx.execute(
-        "UPDATE signal_authority_targets
-         SET status = 'responded', updated_at = ?1
-         WHERE signal_id = ?2 AND authority_unit_id = ?3 AND status IN ('active', 'notified')",
-        params![now_str, signal_id, authority_unit_id],
-    )?;
+    let (ledger_event_type, resulting_tier) = if response_kind == "substantive_response" {
+        tx.execute(
+            "UPDATE signal_authority_targets
+             SET status = 'responded', updated_at = ?1
+             WHERE signal_id = ?2 AND authority_unit_id = ?3 AND status IN ('active', 'notified')",
+            params![now_str, signal_id, authority_unit_id],
+        )?;
 
-    tx.execute(
-        "UPDATE algedonic_signals SET trust_tier = 'response_under_review', updated_at = ?1 WHERE id = ?2",
-        params![now_str, signal_id],
-    )?;
+        tx.execute(
+            "UPDATE algedonic_signals SET trust_tier = 'response_under_review', updated_at = ?1 WHERE id = ?2",
+            params![now_str, signal_id],
+        )?;
+        ("authority_response_recorded", "response_under_review")
+    } else {
+        ("authority_protocol_ack_recorded", current_tier.as_str())
+    };
 
     let entry = append_event(
         &tx,
-        "authority_response_recorded",
+        ledger_event_type,
         signal_id,
         &json!({
             "authority_event_id": event_id,
             "authority_unit_id": authority_unit_id,
             "stage": stage,
-            "evidence_hash": evidence_hash,
+            "response_kind": response_kind,
+            "evidence_hash": norm_ev,
             "verified_by_authority": verified_by_authority,
             "previous_tier": current_tier,
-            "trust_tier": "response_under_review",
+            "trust_tier": resulting_tier,
         }),
         Some(&now_str),
     )?;
@@ -1577,6 +1687,7 @@ pub struct CommunityAttestationInput {
     pub actor_signature_hex: String,
     pub summary: String,
     pub evidence_hash: Option<String>,
+    pub action_nullifier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1649,16 +1760,23 @@ pub fn submit_community_attestation(
 
     let tx = conn.transaction()?;
 
-    let sig: Option<(i64, String, String, String, String)> = tx
+    let sig: Option<(i64, String, String, String, String, Option<String>)> = tx
         .query_row(
             "SELECT current_escalation_stage, trust_tier, primary_authority_unit_id,
-                    territory_id, reporter_pseudonym_hash
+                    territory_id, reporter_pseudonym_hash, author_attest_nullifier
              FROM algedonic_signals WHERE id = ?1",
             [&input.signal_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((current_stage, current_tier, primary_auth_id, territory_id, reporter_hash)) = sig
+    let Some((
+        current_stage,
+        current_tier,
+        primary_auth_id,
+        territory_id,
+        reporter_hash,
+        author_attest_nullifier,
+    )) = sig
     else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {}",
@@ -1666,7 +1784,15 @@ pub fn submit_community_attestation(
         )));
     };
 
-    if norm_pk == reporter_hash || sha256_hex(norm_pk.as_bytes()) == reporter_hash {
+    let norm_nullifier = input
+        .action_nullifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if norm_pk == reporter_hash
+        || sha256_hex(norm_pk.as_bytes()) == reporter_hash
+        || (norm_nullifier.is_some() && norm_nullifier == author_attest_nullifier.as_deref())
+    {
         return Err(StoreError::Conflict(String::from(
             "Auto-testemunho do autor original é proibido.",
         )));
@@ -1684,8 +1810,8 @@ pub fn submit_community_attestation(
     tx.execute(
         "INSERT INTO signal_community_attestations (
             id, signal_id, action_kind, contested_authority_id,
-            actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             att_id,
             input.signal_id,
@@ -1695,6 +1821,7 @@ pub fn submit_community_attestation(
             norm_sig,
             clean_summary.as_str(),
             input.evidence_hash,
+            norm_nullifier,
             now_str
         ],
     )
@@ -1703,22 +1830,23 @@ pub fn submit_community_attestation(
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             StoreError::Conflict(String::from(
-                "Esta chave testemunha já atestou esta ação neste sinal.",
+                "Este cidadão ou chave testemunha já atestou esta ação neste sinal.",
             ))
         }
         other => StoreError::Db(other),
     })?;
 
-    // Carrega todas as atestações para reconciliação CRDT paraconsistente (detecta equivocação!)
+    // Carrega todas as atestações para reconciliação CRDT paraconsistente (detecta equivocação inclusive por action_nullifier!)
+    type AttestReconcileRow = (String, String, String, String, Option<String>, Option<String>);
     let mut stmt = tx.prepare(
-        "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash
+        "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
          FROM signal_community_attestations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
-    let all_rows: Vec<(String, String, String, String, Option<String>)> = stmt
+    let all_rows: Vec<AttestReconcileRow> = stmt
         .query_map([&input.signal_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
@@ -1726,11 +1854,8 @@ pub fn submit_community_attestation(
     let subject = sha256(input.signal_id.as_bytes());
     let epoch = current_stage.max(1) as u64;
     let mut witnesses: Vec<(String, SignedWitness)> = Vec::with_capacity(all_rows.len());
-    for (row_id, kind, pk_hex, sum, ev_h) in &all_rows {
-        let Some(issuer_bytes) = hex::decode(pk_hex)
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        else {
+    for (row_id, kind, pk_hex, sum, ev_h, row_nullif) in &all_rows {
+        let Some(issuer_bytes) = witness_issuer_bytes(row_nullif.as_deref(), pk_hex) else {
             continue;
         };
         let cond = if kind == "confirm_resolution" {
@@ -1783,13 +1908,11 @@ pub fn submit_community_attestation(
 
     let valid_for_action: BTreeSet<[u8; 32]> = all_rows
         .iter()
-        .filter(|(_, kind, _, _, _)| kind == &input.action_kind)
-        .filter_map(|(_, _, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(_, kind, _, _, _, _)| kind == &input.action_kind)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect();
 
     let quorum_count = valid_for_action.len();
@@ -1797,7 +1920,10 @@ pub fn submit_community_attestation(
     let mut new_tier = current_tier;
     let mut ledger_entry = None;
 
-    if !equivocating_issuers.contains(&pk_arr) && quorum_count >= COMMUNITY_QUORUM_THRESHOLD {
+    let current_issuer_bytes = witness_issuer_bytes(norm_nullifier, &norm_pk).unwrap_or(pk_arr);
+    if !equivocating_issuers.contains(&current_issuer_bytes)
+        && quorum_count >= COMMUNITY_QUORUM_THRESHOLD
+    {
         transitioned = true;
         if input.action_kind == "contest" {
             let contested_auth = input

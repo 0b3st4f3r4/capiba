@@ -238,9 +238,27 @@ fn deduplicate_qsa_partners_if_needed(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
+    for tbl in [
+        "signal_corroborations",
+        "signal_community_attestations",
+        "s3star_witness_attestations",
+    ] {
+        let cols = table_column_names(conn, tbl)?;
+        if !cols.is_empty() && !cols.iter().any(|c| c == "action_nullifier") {
+            conn.execute(
+                &format!("ALTER TABLE {tbl} ADD COLUMN action_nullifier TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn init_schema(conn: &Connection) -> StoreResult<()> {
     deduplicate_qsa_partners_if_needed(conn)?;
     migrate_table_rebuilds(conn)?;
+    ensure_pre_schema_nullifier_columns(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS temporal_vault_seals (
@@ -606,6 +624,18 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
             [],
         )?;
     }
+    if !sig_cols.iter().any(|c| c == "author_corroborate_nullifier") {
+        conn.execute(
+            "ALTER TABLE algedonic_signals ADD COLUMN author_corroborate_nullifier TEXT",
+            [],
+        )?;
+    }
+    if !sig_cols.iter().any(|c| c == "author_attest_nullifier") {
+        conn.execute(
+            "ALTER TABLE algedonic_signals ADD COLUMN author_attest_nullifier TEXT",
+            [],
+        )?;
+    }
 
     let mut cp_stmt = conn.prepare("PRAGMA table_info(ledger_checkpoints)")?;
     let cp_cols: Vec<String> = cp_stmt
@@ -729,9 +759,38 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "metadata_json",
         "ALTER TABLE public_contracts ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
     )?;
+    ensure_col(
+        "signal_corroborations",
+        "action_nullifier",
+        "ALTER TABLE signal_corroborations ADD COLUMN action_nullifier TEXT",
+    )?;
+    ensure_col(
+        "signal_community_attestations",
+        "action_nullifier",
+        "ALTER TABLE signal_community_attestations ADD COLUMN action_nullifier TEXT",
+    )?;
+    ensure_col(
+        "s3star_witness_attestations",
+        "action_nullifier",
+        "ALTER TABLE s3star_witness_attestations ADD COLUMN action_nullifier TEXT",
+    )?;
+    ensure_col(
+        "authority_events",
+        "response_kind",
+        "ALTER TABLE authority_events ADD COLUMN response_kind TEXT NOT NULL DEFAULT 'substantive_response' CHECK (response_kind IN ('protocol_only', 'substantive_response'))",
+    )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
             ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_corroborations_signal_nullifier
+            ON signal_corroborations(signal_id, action_nullifier)
+            WHERE action_nullifier IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_attestations_signal_action_nullifier
+            ON signal_community_attestations(signal_id, action_kind, action_nullifier)
+            WHERE action_nullifier IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_s3star_subject_finding_nullifier
+            ON s3star_witness_attestations(subject_key, finding_status, action_nullifier)
+            WHERE action_nullifier IS NOT NULL;
         CREATE TABLE IF NOT EXISTS territory_stoch_snapshots (
             territory_id TEXT PRIMARY KEY REFERENCES territories(id) ON DELETE CASCADE,
             territory_name TEXT NOT NULL,

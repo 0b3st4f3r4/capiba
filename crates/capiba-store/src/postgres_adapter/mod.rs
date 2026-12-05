@@ -341,10 +341,12 @@ impl RehabGovernancePort for PostgresCivicStore {
         org_id: &'a str,
         voter_org_id: &'a str,
         fraud_digest_hex: &'a str,
+        action_nullifier: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>> {
         let oid = org_id.to_owned();
         let vid = voter_org_id.to_owned();
         let digest_hex = fraud_digest_hex.to_owned();
+        let nullif = action_nullifier.map(str::to_owned);
         Box::pin(async move {
             self.ensure_writable()?;
             if oid == vid {
@@ -361,6 +363,27 @@ impl RehabGovernancePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("rehab_tx", e))?;
             territory::pg_ensure_verified_active_osc(&tx, &vid).await?;
+            let now_str = utc_now_iso();
+            if let Some(n) = nullif.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tx.execute(
+                    "INSERT INTO osc_rehab_vote_nullifiers (
+                        org_id, action_kind, action_nullifier, voter_org_id, created_at
+                     ) VALUES ($1, 'quarantine', $2, $3, $4)",
+                    &[&oid, &n, &vid, &now_str],
+                )
+                .await
+                .map_err(|e| {
+                    if e.as_db_error()
+                        .is_some_and(|d| *d.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+                    {
+                        StoreError::Conflict(String::from(
+                            "Este cidadão já votou nesta ação de governança desta OSC (anti-Sybil).",
+                        ))
+                    } else {
+                        pg_err("rehab_quarantine_nullif", e)
+                    }
+                })?;
+            }
             let (mut lattice, mut logs, vigil_ticks, _) =
                 pg_load_and_replay_rehab(&tx, &oid).await?;
 
@@ -376,7 +399,6 @@ impl RehabGovernancePort for PostgresCivicStore {
                 vigil_ticks,
             });
 
-            let now_str = utc_now_iso();
             pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, vigil_ticks, &now_str).await?;
             let phase_str = phase_to_str(lattice.phase());
             ledger::pg_append_ledger_event(
@@ -403,6 +425,99 @@ impl RehabGovernancePort for PostgresCivicStore {
                 phase: String::from(phase_to_str(phase)),
                 has_witness_power: phase.has_witness_power(),
                 conductance_cap_millionths: phase.conductance_cap_millionths(),
+                attested_fraud_count: lattice.attested_fraud_count(),
+                vigil_ticks,
+                updated_at: now_str,
+            })
+        })
+    }
+
+    fn vote_osc_rehab_advance<'a>(
+        &'a self,
+        org_id: &'a str,
+        voter_org_id: &'a str,
+        vigil_ticks: u64,
+        action_nullifier: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>> {
+        let oid = org_id.to_owned();
+        let vid = voter_org_id.to_owned();
+        let nullif = action_nullifier.map(str::to_owned);
+        Box::pin(async move {
+            self.ensure_writable()?;
+            if oid == vid {
+                return Err(StoreError::Conflict(String::from(
+                    "Auto-atestação proibida no RehabLattice.",
+                )));
+            }
+            let policy = default_osc_rehab_policy();
+
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("rehab_adv_tx", e))?;
+            territory::pg_ensure_verified_active_osc(&tx, &vid).await?;
+            let now_str = utc_now_iso();
+            if let Some(n) = nullif.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tx.execute(
+                    "INSERT INTO osc_rehab_vote_nullifiers (
+                        org_id, action_kind, action_nullifier, voter_org_id, created_at
+                     ) VALUES ($1, 'rehab_advance', $2, $3, $4)",
+                    &[&oid, &n, &vid, &now_str],
+                )
+                .await
+                .map_err(|e| {
+                    if e.as_db_error()
+                        .is_some_and(|d| *d.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+                    {
+                        StoreError::Conflict(String::from(
+                            "Este cidadão já votou nesta ação de governança desta OSC (anti-Sybil).",
+                        ))
+                    } else {
+                        pg_err("rehab_adv_nullif", e)
+                    }
+                })?;
+            }
+            let (mut lattice, mut logs, _, _) = pg_load_and_replay_rehab(&tx, &oid).await?;
+
+            let voter_id = sha256(vid.as_bytes());
+            let next_phase = lattice
+                .vote_advance_verified(&policy, voter_id, ExilePhase::Active, vigil_ticks)
+                .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
+
+            logs.push(StoredRehabLogEntry {
+                kind: String::from("advance"),
+                voter_id_hex: hex::encode(voter_id),
+                fraud_digest_hex: None,
+                vigil_ticks,
+            });
+
+            pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, vigil_ticks, &now_str).await?;
+            let phase_str = phase_to_str(next_phase);
+            ledger::pg_append_ledger_event(
+                &tx,
+                "osc_rehab_advance_voted",
+                &oid,
+                &json!({
+                    "org_id": oid,
+                    "voter_org_id": vid,
+                    "vigil_ticks": vigil_ticks,
+                    "generation": lattice.generation(),
+                    "phase": phase_str,
+                }),
+                Some(&now_str),
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("rehab_adv_commit", e))?;
+
+            Ok(OscRehabStateOut {
+                org_id: oid,
+                generation: lattice.generation(),
+                phase: String::from(phase_str),
+                has_witness_power: next_phase.has_witness_power(),
+                conductance_cap_millionths: next_phase.conductance_cap_millionths(),
                 attested_fraud_count: lattice.attested_fraud_count(),
                 vigil_ticks,
                 updated_at: now_str,

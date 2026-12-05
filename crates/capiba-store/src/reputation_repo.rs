@@ -679,7 +679,7 @@ pub(crate) fn compute_metrics_for_signals(
     if !eligible_ids.is_empty() {
         let mut ev_sql = format!(
             "SELECT
-                COALESCE(SUM(CASE WHEN event_kind = 'authority_response' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)
              FROM authority_events
              WHERE signal_id IN ({JSON_ARRAY_SUBQUERY_SQL})"

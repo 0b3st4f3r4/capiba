@@ -475,7 +475,8 @@ async fn p1_role_aware_boot_read_replica_and_cross_node_pass_broker_on_regional_
         Some(json!({
             "territory_id": "br-pe-recife-rpa1",
             "ephemeral_pubkey_hex": ephem_wit_pk,
-            "epoch_day": epoch_day
+            "epoch_day": epoch_day,
+            "action_scope": format!("corroborate:{signal_id}")
         })),
     )
     .await;
@@ -499,7 +500,25 @@ async fn p1_role_aware_boot_read_replica_and_cross_node_pass_broker_on_regional_
     .await;
     assert_eq!(st, StatusCode::OK, "me-too on RegionalS1 failed: {mt_res}");
 
-    // S3* field audit on RegionalS1 using cross-node pass
+    // S3* field audit on RegionalS1 using cross-node scoped pass (zero identity DB on S1)
+    let ephem_sk_s3 = SigningKey::from_bytes(&[72u8; 32]);
+    let ephem_s3_pk = hex::encode(ephem_sk_s3.verifying_key().to_bytes());
+    let (st, _, s3_pass_res) = send(
+        &idp_app,
+        Method::POST,
+        "/api/auth/pass-broker/issue",
+        &[("cookie", session_cookie)],
+        Some(json!({
+            "territory_id": "br-pe-recife-rpa1",
+            "ephemeral_pubkey_hex": ephem_s3_pk,
+            "epoch_day": epoch_day,
+            "action_scope": "s3star:contract:;facility:fac-cras-rpa1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let s3_pass = s3_pass_res["pass"].clone();
+
     let s3_nonce = "s1-s3star-1";
     let s3_summary = "Vistoria comunitária confirmou falta de insumos na unidade.";
     let s3_evidence = sha256_hex(b"foto-vistoria-cras-rpa1");
@@ -511,7 +530,7 @@ async fn p1_role_aware_boot_read_replica_and_cross_node_pass_broker_on_regional_
         &s3_evidence,
         &sha256_hex(s3_summary.as_bytes()),
     );
-    let s3_sig = hex::encode(ephem_sk_wit.sign(s3_msg.as_bytes()).to_bytes());
+    let s3_sig = hex::encode(ephem_sk_s3.sign(s3_msg.as_bytes()).to_bytes());
     let (st, _, s3_res) = send(
         &s1_app,
         Method::POST,
@@ -523,9 +542,9 @@ async fn p1_role_aware_boot_read_replica_and_cross_node_pass_broker_on_regional_
             "finding_status": "irregularity_found",
             "evidence_hash": s3_evidence,
             "summary": s3_summary,
-            "eligibility_pass": wit_pass,
+            "eligibility_pass": s3_pass,
             "nonce": s3_nonce,
-            "actor_pubkey_hex": ephem_wit_pk,
+            "actor_pubkey_hex": ephem_s3_pk,
             "actor_signature_hex": s3_sig
         })),
     )
@@ -816,6 +835,7 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
         .json(&json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Caminhão-pipa programado.",
+            "evidence_hash": "sha256-s2-oficio-1",
             "verified_by_authority": true
         }))
         .send()

@@ -9,12 +9,12 @@ use capiba_core::capital::{
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
 };
-use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::reputation::SCALE;
 use capiba_core::sha256::{sha256, sha256_hex};
 use deadpool_postgres::GenericClient;
 use serde_json::json;
 use tokio_postgres::Row;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
@@ -22,8 +22,8 @@ use crate::capital_repo::{
     CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef, EquivocationCertificateOut,
     FieldAuditQuorumOut, LoaExecutionOut, OversightUnitRef, ParliamentaryAmendmentOut,
     QsaRiskAlertOut, RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, SignalCapitalContext,
-    cents_to_brl, collect_and_verify_s3star_witnesses, normalize_opt_str, ppm_to_pct,
-    reconcile_batch_s3star_witnesses, validate_s3star_input,
+    build_qsa_risk_alerts, cents_to_brl, collect_and_verify_s3star_witnesses, normalize_opt_str,
+    ppm_to_pct, reconcile_batch_s3star_witnesses, s3star_subject_key, validate_s3star_input,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -606,7 +606,7 @@ pub(crate) async fn pg_evaluate_qsa_risk_alerts<C: GenericClient + Sync>(
     let rows = if let Some(tid) = territory_id {
         client
             .query(
-                "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+                "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash, q.cpf_cnpj_socio
                  FROM contractor_partners_qsa q
                  JOIN contractors c ON c.id = q.contractor_id
                  JOIN public_contracts pc ON pc.contractor_id = c.id
@@ -618,7 +618,7 @@ pub(crate) async fn pg_evaluate_qsa_risk_alerts<C: GenericClient + Sync>(
     } else {
         client
             .query(
-                "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+                "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash, q.cpf_cnpj_socio
                  FROM contractor_partners_qsa q
                  JOIN contractors c ON c.id = q.contractor_id",
                 &[],
@@ -627,39 +627,12 @@ pub(crate) async fn pg_evaluate_qsa_risk_alerts<C: GenericClient + Sync>(
             .map_err(|e| pg_err("qsa_risk_all", e))?
     };
 
-    let mut by_partner: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
-    for r in rows {
-        let cid: String = r.get(0);
-        let pname: String = r.get(2);
-        let pdoc: String = r.get(3);
-        let norm = normalize_pt_ascii(&pname);
-        if norm.len() < 4 {
-            continue;
-        }
-        let e = by_partner
-            .entry(norm)
-            .or_insert_with(|| (pname, pdoc, BTreeSet::new()));
-        e.2.insert(cid);
-    }
+    let qsa_rows: Vec<(String, String, String, String, Option<String>)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
 
-    let mut alerts = Vec::new();
-    for (pname, pdoc, cids) in by_partner.values() {
-        if cids.len() >= 2 {
-            alerts.push(QsaRiskAlertOut {
-                alert_kind: String::from("shared_partner_across_contractors"),
-                severity: String::from("high"),
-                contractor_ids: cids.iter().cloned().collect(),
-                partner_name: pname.clone(),
-                partner_doc_hash: pdoc.clone(),
-                detail: format!(
-                    "Sócio '{pname}' aparece simultaneamente no QSA de {} contratadas públicas distintas — requer verificação de concentração/conluio.",
-                    cids.len()
-                ),
-            });
-        }
-    }
-
-    let mandates = client
+    let mandates_raw = client
         .query(
             "SELECT id, holder_name, role_title, election_year::BIGINT, term_status
              FROM mandates
@@ -670,34 +643,12 @@ pub(crate) async fn pg_evaluate_qsa_risk_alerts<C: GenericClient + Sync>(
         )
         .await
         .map_err(|e| pg_err("qsa_risk_mandates", e))?;
-    for mr in mandates {
-        let mid: String = mr.get(0);
-        let mname: String = mr.get(1);
-        let mrole: String = mr.get(2);
-        let melection_year: Option<i64> = mr.get(3);
-        let mterm_status: String = mr.get(4);
-        let mnorm = normalize_pt_ascii(&mname);
-        if mnorm.split_whitespace().count() < 2 {
-            continue;
-        }
-        if let Some((pname, pdoc, cids)) = by_partner.get(&mnorm) {
-            let cycle_info = match melection_year {
-                Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
-                None => mterm_status,
-            };
-            alerts.push(QsaRiskAlertOut {
-                alert_kind: String::from("potential_mandate_homonymy_review"),
-                severity: String::from("medium"),
-                contractor_ids: cids.iter().cloned().collect(),
-                partner_name: pname.clone(),
-                partner_doc_hash: pdoc.clone(),
-                detail: format!(
-                    "Coincidência nominal entre sócio QSA '{pname}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente."
-                ),
-            });
-        }
-    }
-    Ok(alerts)
+    let mandates: Vec<(String, String, String, Option<i64>, String)> = mandates_raw
+        .into_iter()
+        .map(|mr| (mr.get(0), mr.get(1), mr.get(2), mr.get(3), mr.get(4)))
+        .collect();
+
+    Ok(build_qsa_risk_alerts(&qsa_rows, &mandates))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,7 +822,7 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
                      FROM algedonic_signals s
                      JOIN authority_events ae ON ae.signal_id = s.id
                      WHERE s.facility_id = $1
-                       AND (s.trust_tier = 'resolved_confirmed' OR ae.event_kind = 'authority_response')
+                       AND (s.trust_tier = 'resolved_confirmed' OR (ae.event_kind = 'authority_response' AND ae.response_kind = 'substantive_response'))
                      ORDER BY ae.created_at DESC
                      LIMIT 1",
                     &[&fid],
@@ -886,7 +837,7 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
                      JOIN algedonic_signals s ON s.facility_id = cf.facility_id
                      JOIN authority_events ae ON ae.signal_id = s.id
                      WHERE cf.contract_id = $1
-                       AND (s.trust_tier = 'resolved_confirmed' OR ae.event_kind = 'authority_response')
+                       AND (s.trust_tier = 'resolved_confirmed' OR (ae.event_kind = 'authority_response' AND ae.response_kind = 'substantive_response'))
                      ORDER BY ae.created_at DESC
                      LIMIT 1",
                     &[&cid],
@@ -1281,23 +1232,39 @@ impl CapitalStorePort for PostgresCivicStore {
                 });
             }
 
-            let subject_key = format!(
-                "contract:{}|facility:{}",
-                contract_id.unwrap_or(""),
-                facility_id.unwrap_or("")
-            );
+            let subject_key = s3star_subject_key(contract_id, facility_id);
+            let norm_nullifier = normalize_opt_str(input.action_nullifier.as_deref());
             for w in &collected {
+                let existing_row = tx
+                    .query_opt(
+                        "SELECT action_nullifier FROM s3star_witness_attestations
+                         WHERE subject_key = $1 AND finding_status = $2 AND actor_pubkey_hex = $3",
+                        &[&subject_key, &input.finding_status, &w.actor_pubkey_hex],
+                    )
+                    .await
+                    .map_err(|e| pg_err("record_s3star_att_check", e))?;
+                if let Some(row) = existing_row {
+                    let existing_nullifier: Option<String> = row.get(0);
+                    if let Some(existing_n) = existing_nullifier
+                        && norm_nullifier != Some(existing_n.as_str())
+                    {
+                        return Err(StoreError::Conflict(String::from(
+                            "Conflito de nulificador anti-Sybil ao atualizar testemunho S3*.",
+                        )));
+                    }
+                }
                 let att_id = Uuid::new_v4().to_string();
                 tx.execute(
                     "INSERT INTO s3star_witness_attestations (
                         id, subject_key, territory_id, contract_id, facility_id,
                         finding_status, actor_pubkey_hex, actor_signature_hex,
-                        summary, evidence_hash, created_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        summary, evidence_hash, action_nullifier, created_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                      ON CONFLICT(subject_key, finding_status, actor_pubkey_hex) DO UPDATE SET
                         actor_signature_hex = EXCLUDED.actor_signature_hex,
                         summary = EXCLUDED.summary,
                         evidence_hash = EXCLUDED.evidence_hash,
+                        action_nullifier = COALESCE(s3star_witness_attestations.action_nullifier, EXCLUDED.action_nullifier),
                         created_at = EXCLUDED.created_at",
                     &[
                         &att_id,
@@ -1310,16 +1277,27 @@ impl CapitalStorePort for PostgresCivicStore {
                         &w.actor_signature_hex,
                         &clean_summary,
                         &ev_hash,
+                        &norm_nullifier,
                         &now_str,
                     ],
                 )
                 .await
-                .map_err(|e| pg_err("record_s3star_att_insert", e))?;
+                .map_err(|e| {
+                    if e.as_db_error()
+                        .is_some_and(|d| *d.code() == SqlState::UNIQUE_VIOLATION)
+                    {
+                        StoreError::Conflict(String::from(
+                            "Este cidadão já registrou testemunho S3* neste alvo (anti-Sybil).",
+                        ))
+                    } else {
+                        pg_err("record_s3star_att_insert", e)
+                    }
+                })?;
             }
 
             let att_rows = tx
                 .query(
-                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash
+                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier
                      FROM s3star_witness_attestations
                      WHERE subject_key = $1
                      ORDER BY created_at ASC, id ASC",
@@ -1328,17 +1306,16 @@ impl CapitalStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("record_s3star_att_load", e))?;
 
-            let rows: Vec<(String, String, String, String, String)> = att_rows
+            let rows: Vec<(String, String, String, String, String, Option<String>)> = att_rows
                 .into_iter()
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
                 .collect();
 
             let subject = sha256(subject_key.as_bytes());
             let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
-            for (_id, row_status, pk_hex, row_sum, row_ev) in &rows {
-                let Some(issuer_bytes) = hex::decode(pk_hex)
-                    .ok()
-                    .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif) in &rows {
+                let Some(issuer_bytes) =
+                    crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 else {
                     continue;
                 };
@@ -1385,20 +1362,16 @@ impl CapitalStorePort for PostgresCivicStore {
 
             let valid_for_status: BTreeSet<[u8; 32]> = rows
                 .iter()
-                .filter(|(_, row_status, _, _, _)| row_status == &input.finding_status)
-                .filter_map(|(_, _, pk_hex, _, _)| {
-                    hex::decode(pk_hex)
-                        .ok()
-                        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                .filter(|(_, row_status, _, _, _, _)| row_status == &input.finding_status)
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+                    crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 })
-                .filter(|pk| !equivocating_issuers.contains(pk))
+                .filter(|issuer| !equivocating_issuers.contains(issuer))
                 .collect();
 
             let submitted_equivocated = collected.iter().any(|w| {
-                hex::decode(&w.actor_pubkey_hex)
-                    .ok()
-                    .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                    .is_some_and(|pk| equivocating_issuers.contains(&pk))
+                crate::algedonia_repo::witness_issuer_bytes(norm_nullifier, &w.actor_pubkey_hex)
+                    .is_some_and(|issuer| equivocating_issuers.contains(&issuer))
             });
 
             let quorum_count = valid_for_status.len();

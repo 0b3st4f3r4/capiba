@@ -413,7 +413,7 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
             client
                 .query_one(
                     "SELECT
-                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' THEN 1 ELSE 0 END), 0)::BIGINT,
+                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0)::BIGINT,
                         COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)::BIGINT
                      FROM authority_events
                      WHERE signal_id = ANY($1) AND authority_unit_id = $2",
@@ -425,7 +425,7 @@ pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
             client
                 .query_one(
                     "SELECT
-                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' THEN 1 ELSE 0 END), 0)::BIGINT,
+                        COALESCE(SUM(CASE WHEN event_kind = 'authority_response' AND response_kind = 'substantive_response' THEN 1 ELSE 0 END), 0)::BIGINT,
                         COALESCE(SUM(CASE WHEN event_kind = 'response_contested_by_community' THEN 1 ELSE 0 END), 0)::BIGINT
                      FROM authority_events
                      WHERE signal_id = ANY($1)",

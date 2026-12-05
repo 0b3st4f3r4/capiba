@@ -328,6 +328,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
                 location_verification_status: String::from("not_provided"),
                 external_protocol_channel: None,
                 external_protocol_code: None,
+                ..Default::default()
             },
             Some(&peer_outbox_ctx),
         )

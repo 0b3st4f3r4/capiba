@@ -395,6 +395,8 @@ pub async fn auth_issue_eligibility_pass_handler(
             body.territory_id.trim(),
             &body.ephemeral_pubkey_hex,
             epoch_day,
+            body.action_scope.as_deref(),
+            state.nullifier_pepper(),
         )
         .await?;
     Ok(Json(json!({ "pass": pass })))
@@ -487,6 +489,8 @@ pub async fn auth_pass_broker_issue_handler(
             body.territory_id.trim(),
             &body.ephemeral_pubkey_hex,
             epoch_day,
+            body.action_scope.as_deref(),
+            state.nullifier_pepper(),
         )
         .await?;
 

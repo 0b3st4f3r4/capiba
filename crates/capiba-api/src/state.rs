@@ -516,6 +516,7 @@ pub struct AppState {
     pub web_dir: PathBuf,
     pub salt: String,
     pub identity_pepper: String,
+    pub nullifier_secret: Option<String>,
     pub operator_public_keys_hex: Vec<String>,
     pub trusted_idp_pubkeys: Vec<HybridPublicKeyInfo>,
     pub keypair: Arc<HybridKeypair>,
@@ -603,6 +604,10 @@ impl AppState {
             .map(|raw| parse_trusted_idp_pubkeys(&raw))
             .transpose()?
             .unwrap_or_default();
+        let nullifier_secret = env
+            .get("CAPIBA_NULLIFIER_SECRET")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let mtls = MtlsConfig::from_env_source(env);
         let federation_client = FederationClientConfig::from_env_source(env)?;
 
@@ -710,6 +715,7 @@ impl AppState {
         }
         state.operator_public_keys_hex = operator_public_keys_hex;
         state.trusted_idp_pubkeys = trusted_idp_pubkeys;
+        state.nullifier_secret = nullifier_secret;
         state.mtls = mtls;
         state.federation_client = federation_client;
         state.security = SecurityConfig::from_env_source(env);
@@ -883,6 +889,7 @@ impl AppState {
             web_dir,
             salt,
             identity_pepper,
+            nullifier_secret: None,
             operator_public_keys_hex: Vec::new(),
             trusted_idp_pubkeys: Vec::new(),
             keypair,
@@ -906,6 +913,14 @@ impl AppState {
             email: EmailConfig::default(),
             govbr: GovBrConfig::default(),
         })
+    }
+
+    pub fn nullifier_pepper(&self) -> Option<&[u8]> {
+        self.nullifier_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::as_bytes)
     }
 
     /// Inicializa schemas OLTP adicionais quando um backend PostgreSQL está configurado.

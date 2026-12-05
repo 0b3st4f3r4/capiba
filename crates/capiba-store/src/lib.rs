@@ -216,6 +216,7 @@ mod tests {
                 external_protocol_channel: Some(String::from("conecta_recife_156")),
                 external_protocol_code: Some(String::from("156-2026-999")),
                 location_verification_status: String::from(loc.status.as_code()),
+                ..Default::default()
             },
             None,
         )
@@ -256,6 +257,7 @@ mod tests {
                 contract_id: Some(String::from("ctr-silencio")),
                 facility_id: Some(String::from("creche-ibura-1")),
                 evidence_hash: None,
+                action_nullifier: None,
             },
         )
         .expect("s3star");
@@ -290,7 +292,7 @@ mod tests {
             &receipt.signal_id,
             "sec-educ-recife",
             "Equipe enviada para vistoria.",
-            None,
+            Some("sha256-oficio-educ-1"),
             true,
         )
         .expect("respond");
@@ -308,7 +310,7 @@ mod tests {
             &receipt.signal_id,
             "sec-educ-recife",
             "Reparo definitivo concluído no telhado e refeitório.",
-            None,
+            Some("sha256-oficio-educ-2"),
             true,
         )
         .expect("respond after escalation");
@@ -341,6 +343,7 @@ mod tests {
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -694,6 +697,7 @@ mod tests {
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -737,6 +741,7 @@ mod tests {
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -764,7 +769,7 @@ mod tests {
             &sig_edu.signal_id,
             "sec-educ-recife",
             "Ventiladores serão instalados na próxima semana.",
-            None,
+            Some("sha256:ev-resp-1"),
             true,
         )
         .expect("authority response");
@@ -795,6 +800,7 @@ mod tests {
                 actor_signature_hex: hex::encode(w1.sign(msg_c.as_bytes()).to_bytes()),
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
+                action_nullifier: None,
             },
         )
         .expect("w1");
@@ -820,6 +826,7 @@ mod tests {
                 actor_signature_hex: hex::encode(w_equiv.sign(msg_conf.as_bytes()).to_bytes()),
                 summary: String::from(sum_conf),
                 evidence_hash: None,
+                action_nullifier: None,
             },
         )
         .expect("equiv first");
@@ -833,6 +840,7 @@ mod tests {
                 actor_signature_hex: hex::encode(w_equiv.sign(msg_c.as_bytes()).to_bytes()),
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
+                action_nullifier: None,
             },
         )
         .expect("equiv second");
@@ -850,6 +858,7 @@ mod tests {
                 actor_signature_hex: hex::encode(w2.sign(msg_c.as_bytes()).to_bytes()),
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
+                action_nullifier: None,
             },
         )
         .expect("w2");
@@ -866,6 +875,7 @@ mod tests {
                 actor_signature_hex: hex::encode(w3.sign(msg_c.as_bytes()).to_bytes()),
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
+                action_nullifier: None,
             },
         )
         .expect("w3 triggers quorum");
@@ -909,6 +919,7 @@ mod tests {
                     contract_id: Some(String::from("ctr-silencio")),
                     facility_id: Some(String::from("creche-ibura-1")),
                     evidence_hash: Some(String::from(s3_ev)),
+                    action_nullifier: None,
                 },
             )
             .is_err()
@@ -927,6 +938,7 @@ mod tests {
                 contract_id: Some(String::from("ctr-silencio")),
                 facility_id: Some(String::from("creche-ibura-1")),
                 evidence_hash: Some(String::from(s3_ev)),
+                action_nullifier: None,
             },
         )
         .expect("citizen-quorum s3star audit");
@@ -1087,6 +1099,7 @@ mod tests {
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -1117,7 +1130,7 @@ mod tests {
             &s1.signal_id,
             "sec-saude-recife",
             "Atendimento médico e insumos normalizados na unidade.",
-            None,
+            Some("sha256-oficio-saude-b"),
             true,
         )
         .expect("resp B");
@@ -1126,7 +1139,7 @@ mod tests {
             &s1.signal_id,
             "sec-educ-recife",
             "Equipe técnica afirmou que o telhado já foi reparado.",
-            None,
+            Some("sha256-oficio-educ-a"),
             true,
         )
         .expect("resp A");
@@ -2057,5 +2070,148 @@ mod tests {
             q_pop[0].threshold_basis.as_deref(),
             Some("ibge_population_band")
         );
+    }
+
+    #[test]
+    fn wave1b2a_multi_reporter_burst_qsa_confidence_and_protocol_only_work() {
+        let mut conn = setup_mini_recife();
+
+        // 1. DEC-028 Burst: 1 remetente barulhento com 5 relatos não pode rebaixar 2º cidadão distinto;
+        //    mas >= 3 remetentes distintos somando >= 5 sinais aciona flagged_anomaly.
+        for i in 0..5 {
+            let s = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("recife-bairro-ibura"),
+                    summary: format!("Relato sequencial #{i} de buraco na via principal."),
+                    severity: 3,
+                    reporter_pseudonym_hash: String::from("noisy-reporter-1"),
+                    policy_domain_code: Some(String::from("educacao")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    facility_id: None,
+                    external_protocol_channel: None,
+                    external_protocol_code: None,
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("noisy submit");
+            assert_eq!(s.trust_tier, "logged");
+        }
+        // 6º sinal do mesmo remetente isolado é limitado como flagged_anomaly
+        let same_6 = submit_signal(
+            &mut conn,
+            &SubmitSignalInput {
+                territory_id: String::from("recife-bairro-ibura"),
+                summary: String::from("Sexto envio do mesmo remetente barulhento."),
+                severity: 3,
+                reporter_pseudonym_hash: String::from("noisy-reporter-1"),
+                policy_domain_code: Some(String::from("educacao")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                facility_id: None,
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("same 6th");
+        assert_eq!(same_6.trust_tier, "flagged_anomaly");
+
+        // Cidadão #2 distinto não é punido se ainda < 3 remetentes distintos
+        let other_citizen = submit_signal(
+            &mut conn,
+            &SubmitSignalInput {
+                territory_id: String::from("recife-bairro-ibura"),
+                summary: String::from("Outro cidadão relatando problema distinto na escola."),
+                severity: 4,
+                reporter_pseudonym_hash: String::from("distinct-reporter-2"),
+                policy_domain_code: Some(String::from("educacao")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                facility_id: Some(String::from("creche-ibura-1")),
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("distinct 2");
+        assert_eq!(other_citizen.trust_tier, "logged");
+
+        // 2. DEC-036 Anti-boilerplate: protocol_only (evidence_hash = None) NÃO avança trust_tier
+        //    nem infla responses_total em reputação.
+        corroborate_signal(
+            &mut conn,
+            &other_citizen.signal_id,
+            "community_org",
+            "org-hash-boil-1",
+            Some("org-ibura"),
+            Some("Confirmado em campo"),
+            None,
+        )
+        .expect("corroborate");
+
+        let ack_entry = record_authority_response(
+            &mut conn,
+            &other_citizen.signal_id,
+            "sec-educ-recife",
+            "Protocolo recebido no sistema de protocolo geral.",
+            None,
+            true,
+        )
+        .expect("protocol_only ack");
+        assert_eq!(ack_entry.event_type, "authority_protocol_ack_recorded");
+        let tier_after_ack: String = conn
+            .query_row(
+                "SELECT trust_tier FROM algedonic_signals WHERE id = ?1",
+                [&other_citizen.signal_id],
+                |r| r.get(0),
+            )
+            .expect("tier");
+        assert_eq!(tier_after_ack, "alert_ready");
+        let prof_ack =
+            get_entity_reputation_profile(&conn, "authority", "sec-educ-recife", Some(1))
+                .expect("prof ack");
+        assert_eq!(prof_ack.reputation.responses_total, 0);
+
+        // 3. DEC-028 QSA match_confidence: name_only -> medium (nunca high);
+        //    partner_doc_hash distinto sob mesmo nome não se funde; doc igual -> high.
+        conn.execute_batch(
+            "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at) VALUES
+                ('ctr-q1', '11111111000101', 'Alpha Serviços LTDA', 'RFB', '2026-01-01T00:00:00+00:00'),
+                ('ctr-q2', '22222222000102', 'Beta Obras LTDA', 'RFB', '2026-01-01T00:00:00+00:00'),
+                ('ctr-q3', '33333333000103', 'Gamma Saúde LTDA', 'RFB', '2026-01-01T00:00:00+00:00');
+             INSERT INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, cpf_cnpj_socio, role_description, reference_year, source_name) VALUES
+                ('ctr-q1', 'JOSE SILVA', 'name:jose silva', NULL, 'Sócio', 2025, 'RFB'),
+                ('ctr-q2', 'JOSE SILVA', 'name:jose silva', NULL, 'Sócio', 2025, 'RFB'),
+                ('ctr-q3', 'JOSE SILVA', 'deadbeef000011112222333344445555', '***123456**', 'Sócio', 2025, 'RFB'),
+                ('ctr-q1', 'MARIA SOUZA', 'cafebabe000011112222333344445555', '12345678909', 'Sócia', 2025, 'RFB'),
+                ('ctr-q2', 'MARIA SOUZA', 'cafebabe000011112222333344445555', '12345678909', 'Sócia', 2025, 'RFB');",
+        )
+        .expect("seed qsa conf");
+
+        let qsa_alerts =
+            crate::capital_repo::evaluate_qsa_risk_alerts(&conn, None).expect("qsa alerts");
+        let jose_alert = qsa_alerts
+            .iter()
+            .find(|a| a.partner_name == "JOSE SILVA" && a.alert_kind == "shared_partner_across_contractors")
+            .expect("jose name_only alert");
+        assert_eq!(jose_alert.match_confidence, "name_only");
+        assert_eq!(jose_alert.severity, "medium");
+        assert_eq!(jose_alert.contractor_ids.len(), 2);
+
+        let maria_alert = qsa_alerts
+            .iter()
+            .find(|a| a.partner_name == "MARIA SOUZA")
+            .expect("maria full_doc alert");
+        assert_eq!(maria_alert.match_confidence, "full_doc");
+        assert_eq!(maria_alert.severity, "high");
+        assert_eq!(maria_alert.contractor_ids.len(), 2);
     }
 }

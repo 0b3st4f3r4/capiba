@@ -703,6 +703,29 @@ pub async fn authorize_operator_or_citizen_async(
     Ok(())
 }
 
+/// Exige que um `TerritorialEligibilityPass` usado em ações de quórum/atestação esteja vinculado
+/// ao `expected_scope` e carregue `action_nullifier` não vazio emitido pelo IdP (`DEC-035`).
+pub fn require_scoped_pass_nullifier(
+    pass: &TerritorialEligibilityPass,
+    expected_scope: &str,
+) -> StoreResult<String> {
+    let scope_ok = pass.action_scope.as_deref().map(str::trim) == Some(expected_scope);
+    let nullifier = pass
+        .action_nullifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (scope_ok, nullifier) {
+        (true, Some(n)) => Ok(String::from(n)),
+        _ => Err(StoreError::Auth {
+            status: 401,
+            message: format!(
+                "Passe territorial deve incluir action_scope '{expected_scope}' e nulificador válido (anti-Sybil)."
+            ),
+        }),
+    }
+}
+
 pub fn is_forbidden_llm_ip(ip: IpAddr, allow_local_llm: bool) -> bool {
     if ip.is_unspecified() || ip.is_multicast() {
         return true;

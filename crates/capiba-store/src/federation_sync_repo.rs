@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::algedonia_repo::{
     COMMUNITY_QUORUM_THRESHOLD, activate_escalation_stage, community_attestation_message,
+    witness_issuer_bytes,
 };
 use crate::capital_repo::persist_equivocation_certificate;
 use crate::error::{StoreError, StoreResult};
@@ -112,6 +113,10 @@ pub struct FederatedSignalRecord {
     #[serde(default = "default_location_verification_status")]
     pub location_verification_status: String,
     pub reporter_pseudonym_hash: String,
+    #[serde(default)]
+    pub author_corroborate_nullifier: Option<String>,
+    #[serde(default)]
+    pub author_attest_nullifier: Option<String>,
     pub trust_tier: String,
     pub algedonic_score_x100: i64,
     pub created_at: String,
@@ -183,6 +188,8 @@ pub struct FederatedCorroborationRecord {
     pub community_org_id: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub action_nullifier: Option<String>,
     pub created_at: String,
 }
 
@@ -199,6 +206,8 @@ pub struct FederatedAuthorityEventRecord {
     pub evidence_hash: Option<String>,
     #[serde(default)]
     pub verified_by_authority: bool,
+    #[serde(default)]
+    pub response_kind: Option<String>,
     pub created_at: String,
 }
 
@@ -213,7 +222,29 @@ pub struct FederatedCommunityAttestationRecord {
     pub summary: String,
     #[serde(default)]
     pub evidence_hash: Option<String>,
+    #[serde(default)]
+    pub action_nullifier: Option<String>,
     pub created_at: String,
+}
+
+pub(crate) fn resolve_federated_response_kind(
+    raw: Option<&str>,
+    event_kind: &str,
+    evidence_hash: Option<&str>,
+) -> &'static str {
+    match raw.map(str::trim) {
+        Some("protocol_only") => "protocol_only",
+        Some("substantive_response") => "substantive_response",
+        _ if event_kind == "authority_response"
+            && evidence_hash
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none() =>
+        {
+            "protocol_only"
+        }
+        _ => "substantive_response",
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -611,6 +642,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash,
+                    author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
@@ -631,11 +663,13 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     external_protocol_code: r.get(12)?,
                     location_verification_status: r.get(13)?,
                     reporter_pseudonym_hash: r.get(14)?,
-                    trust_tier: r.get(15)?,
-                    algedonic_score_x100: r.get(16)?,
-                    created_at: r.get(17)?,
-                    updated_at: r.get(18)?,
-                    sla_due_at: r.get(19)?,
+                    author_corroborate_nullifier: r.get(15)?,
+                    author_attest_nullifier: r.get(16)?,
+                    trust_tier: r.get(17)?,
+                    algedonic_score_x100: r.get(18)?,
+                    created_at: r.get(19)?,
+                    updated_at: r.get(20)?,
+                    sla_due_at: r.get(21)?,
                 })
             },
         )
@@ -673,7 +707,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut c_stmt = conn.prepare(
-        "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, created_at
+        "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, action_nullifier, created_at
          FROM signal_corroborations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -685,14 +719,15 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                 corroborator_ref_hash: r.get(1)?,
                 community_org_id: r.get(2)?,
                 note: r.get(3)?,
-                created_at: r.get(4)?,
+                action_nullifier: r.get(4)?,
+                created_at: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut e_stmt = conn.prepare(
         "SELECT id, authority_unit_id, community_org_id, event_kind, stage,
-                summary, evidence_hash, verified_by_authority, created_at
+                summary, evidence_hash, verified_by_authority, response_kind, created_at
          FROM authority_events
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -708,14 +743,15 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                 summary: r.get(5)?,
                 evidence_hash: r.get(6)?,
                 verified_by_authority: r.get::<_, i64>(7)? != 0,
-                created_at: r.get(8)?,
+                response_kind: r.get(8)?,
+                created_at: r.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut a_stmt = conn.prepare(
         "SELECT id, action_kind, contested_authority_id, actor_pubkey_hex,
-                actor_signature_hex, summary, evidence_hash, created_at
+                actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
          FROM signal_community_attestations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -730,7 +766,8 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                 actor_signature_hex: r.get(4)?,
                 summary: r.get(5)?,
                 evidence_hash: r.get(6)?,
-                created_at: r.get(7)?,
+                action_nullifier: r.get(7)?,
+                created_at: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1260,6 +1297,16 @@ fn apply_algedonic_signal_event(
     }
 
     if let Some(ref sig_in) = parsed.signal {
+        let auth_corr_n = sig_in
+            .author_corroborate_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let auth_att_n = sig_in
+            .author_attest_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
             "INSERT OR IGNORE INTO algedonic_signals (
                 id, protocol_code, territory_id, facility_id, policy_domain_code,
@@ -1267,8 +1314,9 @@ fn apply_algedonic_signal_event(
                 current_escalation_stage, severity, summary,
                 external_protocol_channel, external_protocol_code,
                 location_verification_status, reporter_pseudonym_hash,
+                author_corroborate_nullifier, author_attest_nullifier,
                 trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 sig_in.id,
                 sig_in.protocol_code,
@@ -1285,6 +1333,8 @@ fn apply_algedonic_signal_event(
                 sig_in.external_protocol_code,
                 sig_in.location_verification_status,
                 sig_in.reporter_pseudonym_hash,
+                auth_corr_n,
+                auth_att_n,
                 sig_in.trust_tier,
                 sig_in.algedonic_score_x100,
                 sig_in.created_at,
@@ -1292,37 +1342,58 @@ fn apply_algedonic_signal_event(
                 sig_in.sla_due_at
             ],
         )?;
+        if auth_corr_n.is_some() || auth_att_n.is_some() {
+            conn.execute(
+                "UPDATE algedonic_signals
+                 SET author_corroborate_nullifier = COALESCE(author_corroborate_nullifier, ?1),
+                     author_attest_nullifier = COALESCE(author_attest_nullifier, ?2)
+                 WHERE id = ?3",
+                params![auth_corr_n, auth_att_n, sig_in.id],
+            )?;
+        }
     }
 
-    let local_row: Option<(i64, String, i64, String, String, String, i64)> = conn
+    struct LocalSignalMergeRow {
+        local_stage: i64,
+        local_tier: String,
+        severity: i64,
+        territory_id: String,
+        reporter_hash: String,
+        local_score_x100: i64,
+        author_corroborate_nullifier: Option<String>,
+        author_attest_nullifier: Option<String>,
+    }
+    let local_row: Option<LocalSignalMergeRow> = conn
         .query_row(
             "SELECT current_escalation_stage, trust_tier, severity,
-                    territory_id, primary_authority_unit_id, reporter_pseudonym_hash,
-                    algedonic_score_x100
+                    territory_id, reporter_pseudonym_hash,
+                    algedonic_score_x100, author_corroborate_nullifier, author_attest_nullifier
              FROM algedonic_signals WHERE id = ?1",
             [&signal_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
+                Ok(LocalSignalMergeRow {
+                    local_stage: r.get(0)?,
+                    local_tier: r.get(1)?,
+                    severity: r.get(2)?,
+                    territory_id: r.get(3)?,
+                    reporter_hash: r.get(4)?,
+                    local_score_x100: r.get(5)?,
+                    author_corroborate_nullifier: r.get(6)?,
+                    author_attest_nullifier: r.get(7)?,
+                })
             },
         )
         .optional()?;
-    let Some((
+    let Some(LocalSignalMergeRow {
         local_stage,
         local_tier,
         severity,
         territory_id,
-        _primary_auth_id,
         reporter_hash,
         local_score_x100,
-    )) = local_row
+        author_corroborate_nullifier,
+        author_attest_nullifier,
+    }) = local_row
     else {
         return Err(StoreError::NotFound(format!(
             "Sinal algedônico inexistente para merge federado: {signal_id}"
@@ -1354,7 +1425,14 @@ fn apply_algedonic_signal_event(
     }
 
     for corr in &parsed.corroborations {
-        if corr.corroborator_ref_hash == reporter_hash {
+        let corr_nullif = corr
+            .action_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if corr.corroborator_ref_hash == reporter_hash
+            || (corr_nullif.is_some() && corr_nullif == author_corroborate_nullifier.as_deref())
+        {
             continue;
         }
         if !matches!(corr.corroborator_type.as_str(), "citizen" | "community_org") {
@@ -1363,25 +1441,31 @@ fn apply_algedonic_signal_event(
         conn.execute(
             "INSERT OR IGNORE INTO signal_corroborations (
                 signal_id, corroborator_type, corroborator_ref_hash,
-                community_org_id, note, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                community_org_id, note, action_nullifier, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 signal_id,
                 corr.corroborator_type,
                 corr.corroborator_ref_hash,
                 corr.community_org_id,
                 corr.note,
+                corr_nullif,
                 corr.created_at
             ],
         )?;
     }
 
     for ev in &parsed.authority_events {
+        let eff_response_kind = resolve_federated_response_kind(
+            ev.response_kind.as_deref(),
+            &ev.event_kind,
+            ev.evidence_hash.as_deref(),
+        );
         conn.execute(
             "INSERT OR IGNORE INTO authority_events (
                 id, signal_id, authority_unit_id, community_org_id,
-                event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                event_kind, stage, summary, evidence_hash, verified_by_authority, response_kind, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 ev.id,
                 signal_id,
@@ -1392,6 +1476,7 @@ fn apply_algedonic_signal_event(
                 ev.summary,
                 ev.evidence_hash,
                 if ev.verified_by_authority { 1 } else { 0 },
+                eff_response_kind,
                 ev.created_at
             ],
         )?;
@@ -1423,14 +1508,22 @@ fn apply_algedonic_signal_event(
                 ),
             });
         }
-        if norm_pk == reporter_hash || sha256_hex(norm_pk.as_bytes()) == reporter_hash {
+        let att_nullif = att
+            .action_nullifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if norm_pk == reporter_hash
+            || sha256_hex(norm_pk.as_bytes()) == reporter_hash
+            || (att_nullif.is_some() && att_nullif == author_attest_nullifier.as_deref())
+        {
             continue;
         }
         conn.execute(
             "INSERT OR IGNORE INTO signal_community_attestations (
                 id, signal_id, action_kind, contested_authority_id,
-                actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 att.id,
                 signal_id,
@@ -1440,6 +1533,7 @@ fn apply_algedonic_signal_event(
                 norm_sig,
                 att.summary,
                 att.evidence_hash,
+                att_nullif,
                 att.created_at
             ],
         )?;
@@ -1460,27 +1554,25 @@ fn apply_algedonic_signal_event(
 
     let _ = activate_escalation_stage(conn, &signal_id, max_stage, now_str)?;
 
-    // Carrega todas as atestações cidadãs para detectar equivocação por emissor
+    // Carrega todas as atestações cidadãs para detectar equivocação por emissor (ou action_nullifier)
+    type FedAttestRow = (String, String, String, Option<String>, Option<String>);
     let mut att_stmt = conn.prepare(
-        "SELECT action_kind, actor_pubkey_hex, summary, evidence_hash
+        "SELECT action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
          FROM signal_community_attestations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
-    let all_atts: Vec<(String, String, String, Option<String>)> = att_stmt
+    let all_atts: Vec<FedAttestRow> = att_stmt
         .query_map([&signal_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let subject = sha256(signal_id.as_bytes());
     let epoch = max_stage as u64;
     let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(all_atts.len());
-    for (kind, pk_hex, sum, ev_h) in &all_atts {
-        let Some(issuer_bytes) = hex::decode(pk_hex)
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        else {
+    for (kind, pk_hex, sum, ev_h, row_nullif) in &all_atts {
+        let Some(issuer_bytes) = witness_issuer_bytes(row_nullif.as_deref(), pk_hex) else {
             continue;
         };
         let cond = if kind == "confirm_resolution" {
@@ -1527,46 +1619,44 @@ fn apply_algedonic_signal_event(
 
     let valid_contest_quorum = all_atts
         .iter()
-        .filter(|(kind, _, _, _)| kind == "contest")
-        .filter_map(|(_, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(kind, _, _, _, _)| kind == "contest")
+        .filter_map(|(_, pk_hex, _, _, row_nullif)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect::<BTreeSet<_>>()
         .len()
         >= COMMUNITY_QUORUM_THRESHOLD;
 
     let valid_confirm_quorum = all_atts
         .iter()
-        .filter(|(kind, _, _, _)| kind == "confirm_resolution")
-        .filter_map(|(_, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(kind, _, _, _, _)| kind == "confirm_resolution")
+        .filter_map(|(_, pk_hex, _, _, row_nullif)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect::<BTreeSet<_>>()
         .len()
         >= COMMUNITY_QUORUM_THRESHOLD;
 
     // Examina authority_events para detectar contestação vs confirmação concorrentes
     let mut ev_stmt = conn.prepare(
-        "SELECT event_kind, stage, created_at
+        "SELECT event_kind, stage, response_kind, created_at
          FROM authority_events
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
-    let events_rows: Vec<(String, i64, String)> = ev_stmt
-        .query_map([&signal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let events_rows: Vec<(String, i64, String, String)> = ev_stmt
+        .query_map([&signal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
     let last_auth_resp_at_max_idx = events_rows
         .iter()
-        .rposition(|(kind, st, _)| kind == "authority_response" && *st == max_stage);
+        .rposition(|(kind, st, resp_kind, _)| {
+            kind == "authority_response" && *st == max_stage && resp_kind == "substantive_response"
+        });
 
-    let has_contest_at_max = events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+    let has_contest_at_max = events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
         matches!(
             kind.as_str(),
             "response_contested_by_community" | "escalated"
@@ -1581,7 +1671,7 @@ fn apply_algedonic_signal_event(
             && last_auth_resp_at_max_idx.is_none());
 
     let prev_stage = (max_stage - 1).max(1);
-    let has_confirm_concurrent = events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+    let has_confirm_concurrent = events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
         kind == "community_resolution_confirmed"
             && (*st == max_stage || *st == prev_stage)
             && last_auth_resp_at_max_idx.is_none_or(|resp_idx| idx > resp_idx)
@@ -1594,7 +1684,7 @@ fn apply_algedonic_signal_event(
             && last_auth_resp_at_max_idx.is_none());
 
     let has_confirm_after_max_resp = last_auth_resp_at_max_idx.is_some_and(|resp_idx| {
-        events_rows.iter().enumerate().any(|(idx, (kind, st, _))| {
+        events_rows.iter().enumerate().any(|(idx, (kind, st, _, _))| {
             idx > resp_idx && kind == "community_resolution_confirmed" && *st == max_stage
         })
     });
@@ -1993,6 +2083,7 @@ mod tests {
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -2012,7 +2103,7 @@ mod tests {
             &sig.signal_id,
             "sec-educ",
             "Equipe enviada.",
-            None,
+            Some("sha256-oficio-sync-1"),
             true,
         )
         .expect("authority response");
@@ -2060,6 +2151,7 @@ mod tests {
                 actor_signature_hex: att_sig,
                 summary: String::from(att_summary),
                 evidence_hash: None,
+                action_nullifier: None,
             },
         )
         .expect("witness contest");
@@ -2192,5 +2284,255 @@ mod tests {
             .expect("eq count b");
         assert!(eq_count_a >= 1);
         assert!(eq_count_b >= 1);
+    }
+
+    #[test]
+    fn apply_federated_events_preserves_protocol_only_and_nullifier_equivocation() {
+        use crate::algedonia_repo::{
+            SubmitSignalInput, community_attestation_message, record_authority_response,
+            submit_community_attestation, submit_signal,
+        };
+        use crate::reputation_repo::get_entity_reputation_profile;
+
+        let mut node_a = setup_node_db();
+        let node_b = setup_node_db();
+
+        let sk_a = SigningKey::from_bytes(&[31u8; 32]);
+        let pk_a = hex::encode(sk_a.verifying_key().to_bytes());
+        let trusted = vec![TrustedPeerKey {
+            node_id: String::from("node-a"),
+            ed25519_pubkey_hex: pk_a,
+        }];
+
+        let auth_corr_n = "01".repeat(32);
+        let auth_att_n = "02".repeat(32);
+        let sig = submit_signal(
+            &mut node_a,
+            &SubmitSignalInput {
+                territory_id: String::from("recife"),
+                summary: String::from("Escola sem ventilação adequada."),
+                severity: 4,
+                reporter_pseudonym_hash: String::from("pseudo-s2-autor"),
+                policy_domain_code: Some(String::from("educacao")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                facility_id: None,
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                author_corroborate_nullifier: Some(auth_corr_n.clone()),
+                author_attest_nullifier: Some(auth_att_n.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("submit");
+        let corr_nullif = "aa".repeat(32);
+        crate::algedonia_repo::corroborate_signal_with_nullifier(
+            &mut node_a,
+            &sig.signal_id,
+            "citizen",
+            "hash-cit-1",
+            None,
+            None,
+            Some(corr_nullif.as_str()),
+            None,
+        )
+        .expect("corr citizen");
+        crate::algedonia_repo::corroborate_signal(
+            &mut node_a,
+            &sig.signal_id,
+            "community_org",
+            "hash-org-1",
+            Some("org-1"),
+            None,
+            None,
+        )
+        .expect("corr org");
+
+        // 1) Substantive response advances to response_under_review; protocol_only must stay protocol_only across S2 sync
+        record_authority_response(
+            &mut node_a,
+            &sig.signal_id,
+            "sec-educ",
+            "Triagem protocolada sem evidência.",
+            None,
+            true,
+        )
+        .expect("protocol_only on a");
+
+        let snap_proto = build_signal_sync_payload(&node_a, &sig.signal_id).expect("snap proto");
+        let ev_proto = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-proto-sync")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: snap_proto.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq proto");
+        apply_federated_event(&node_b, &ev_proto, &trusted).expect("apply proto");
+
+        let tier_b: String = node_b
+            .query_row(
+                "SELECT trust_tier FROM algedonic_signals WHERE id = ?1",
+                [&sig.signal_id],
+                |r| r.get(0),
+            )
+            .expect("tier_b");
+        assert_eq!(tier_b, "alert_ready");
+        let synced_nullif: Option<String> = node_b
+            .query_row(
+                "SELECT action_nullifier FROM signal_corroborations
+                 WHERE signal_id = ?1 AND corroborator_ref_hash = 'hash-cit-1'",
+                [&sig.signal_id],
+                |r| r.get(0),
+            )
+            .expect("synced_nullif");
+        assert_eq!(synced_nullif.as_deref(), Some(corr_nullif.as_str()));
+
+        let (rep_auth_c, rep_auth_a): (Option<String>, Option<String>) = node_b
+            .query_row(
+                "SELECT author_corroborate_nullifier, author_attest_nullifier
+                 FROM algedonic_signals WHERE id = ?1",
+                [&sig.signal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("replicated author nullifiers");
+        assert_eq!(rep_auth_c.as_deref(), Some(auth_corr_n.as_str()));
+        assert_eq!(rep_auth_a.as_deref(), Some(auth_att_n.as_str()));
+
+        // Federated corroboration carrying the author's own author_corroborate_nullifier MUST be skipped
+        let mut self_corr_payload = build_signal_sync_payload(&node_a, &sig.signal_id).expect("snap self");
+        self_corr_payload["corroborations"] = json!([{
+            "corroborator_type": "citizen",
+            "corroborator_ref_hash": "hash-rotated-author-ephem",
+            "action_nullifier": auth_corr_n,
+            "created_at": "2099-01-01T00:00:00+00:00"
+        }]);
+        let ev_self_corr = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-self-corr-skip")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: self_corr_payload.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq self corr");
+        apply_federated_event(&node_b, &ev_self_corr, &trusted).expect("apply self corr");
+        let skipped_cnt: i64 = node_b
+            .query_row(
+                "SELECT COUNT(*) FROM signal_corroborations
+                 WHERE signal_id = ?1 AND corroborator_ref_hash = 'hash-rotated-author-ephem'",
+                [&sig.signal_id],
+                |r| r.get(0),
+            )
+            .expect("skipped cnt");
+        assert_eq!(skipped_cnt, 0);
+        let prof_b = get_entity_reputation_profile(&node_b, "authority", "sec-educ", Some(1))
+            .expect("rep b");
+        assert_eq!(prof_b.reputation.responses_total, 0);
+
+        // 2) Substantive response + rotated-key opposite-side attestations sharing action_nullifier replicate equivocation on peer
+        record_authority_response(
+            &mut node_a,
+            &sig.signal_id,
+            "sec-educ",
+            "Reparo executado com evidência.",
+            Some("ev-substantive-s2"),
+            true,
+        )
+        .expect("substantive");
+
+        let shared_nullif = "cc".repeat(32);
+        let w_sk_a = SigningKey::from_bytes(&[41u8; 32]);
+        let w_sk_b = SigningKey::from_bytes(&[42u8; 32]);
+        let sum_conf = "Tudo resolvido.";
+        let msg_conf = community_attestation_message(
+            &sig.signal_id,
+            "confirm_resolution",
+            None,
+            &sha256_hex(sum_conf.as_bytes()),
+            None,
+        );
+        submit_community_attestation(
+            &mut node_a,
+            &crate::algedonia_repo::CommunityAttestationInput {
+                signal_id: sig.signal_id.clone(),
+                action_kind: String::from("confirm_resolution"),
+                contested_authority_id: None,
+                actor_pubkey_hex: hex::encode(w_sk_a.verifying_key().to_bytes()),
+                actor_signature_hex: hex::encode(w_sk_a.sign(msg_conf.as_bytes()).to_bytes()),
+                summary: String::from(sum_conf),
+                evidence_hash: None,
+                action_nullifier: Some(shared_nullif.clone()),
+            },
+        )
+        .expect("att conf a");
+
+        let sum_cont = "Na verdade continua quebrado.";
+        let msg_cont = community_attestation_message(
+            &sig.signal_id,
+            "contest",
+            Some("sec-educ"),
+            &sha256_hex(sum_cont.as_bytes()),
+            Some("ev-cont-1"),
+        );
+        submit_community_attestation(
+            &mut node_a,
+            &crate::algedonia_repo::CommunityAttestationInput {
+                signal_id: sig.signal_id.clone(),
+                action_kind: String::from("contest"),
+                contested_authority_id: Some(String::from("sec-educ")),
+                actor_pubkey_hex: hex::encode(w_sk_b.verifying_key().to_bytes()),
+                actor_signature_hex: hex::encode(w_sk_b.sign(msg_cont.as_bytes()).to_bytes()),
+                summary: String::from(sum_cont),
+                evidence_hash: Some(String::from("ev-cont-1")),
+                action_nullifier: Some(shared_nullif),
+            },
+        )
+        .expect("att cont b");
+
+        let snap_eq = build_signal_sync_payload(&node_a, &sig.signal_id).expect("snap eq");
+        let ev_eq = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-eq-nullif-sync")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: snap_eq.to_string(),
+                actor_proof_json: None,
+                urgent: true,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq eq");
+        let res_b = apply_federated_event(&node_b, &ev_eq, &trusted).expect("apply eq");
+        assert!(res_b.equivocation_detected);
+        let eq_cnt_b: i64 = node_b
+            .query_row(
+                "SELECT COUNT(*) FROM equivocation_certificates WHERE entity_id = ?1",
+                [&sig.signal_id],
+                |r| r.get(0),
+            )
+            .expect("eq cnt b");
+        assert!(eq_cnt_b >= 1);
     }
 }

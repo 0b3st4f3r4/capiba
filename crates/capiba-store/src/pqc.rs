@@ -7,7 +7,7 @@
 //! A verificação exige que **ambas** as assinaturas sejam válidas, protegendo tanto contra
 //! computadores quânticos (algoritmo de Shor) quanto contra eventual quebra futura de reticulados.
 
-use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
+use argon2::password_hash::rand_core::{OsRng as ArgonOsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use capiba_core::civic_stoch::SpentCapabilities;
@@ -106,6 +106,152 @@ impl HybridKeypair {
     pub fn verify(&self, message: &[u8], envelope: &HybridSignatureEnvelope) -> bool {
         verify_with_public_key(&self.public_key_info(), message, envelope)
     }
+
+    /// Deriva um nulificador criptográfico determinístico e sem PII escopado a `(account_id, action_scope)`,
+    /// impedindo múltiplos votos/corroborações/atestações S3* por um mesmo CPF via passes efêmeros distintos.
+    pub fn derive_action_nullifier(&self, account_id: &str, action_scope: &str) -> String {
+        derive_action_nullifier_with_secret(&self.ed_sk.to_bytes(), account_id, action_scope)
+    }
+
+    pub fn derive_action_nullifier_with_pepper(
+        &self,
+        pepper: Option<&[u8]>,
+        account_id: &str,
+        action_scope: &str,
+    ) -> String {
+        let ed_bytes = self.ed_sk.to_bytes();
+        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
+        derive_action_nullifier_with_secret(secret, account_id, action_scope)
+    }
+
+    pub fn seal_account_handle_with_pepper(
+        &self,
+        pepper: Option<&[u8]>,
+        account_id: &str,
+        territory_id: &str,
+        ephemeral_pubkey_hex: &str,
+    ) -> String {
+        let ed_bytes = self.ed_sk.to_bytes();
+        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
+        seal_account_handle_with_secret(secret, account_id, territory_id, ephemeral_pubkey_hex)
+    }
+
+    pub fn unseal_account_handle_with_pepper(
+        &self,
+        pepper: Option<&[u8]>,
+        sealed: &str,
+        territory_id: &str,
+        ephemeral_pubkey_hex: &str,
+    ) -> Option<String> {
+        let ed_bytes = self.ed_sk.to_bytes();
+        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
+        unseal_account_handle_with_secret(secret, sealed, territory_id, ephemeral_pubkey_hex)
+    }
+}
+
+pub fn derive_action_nullifier_with_secret(
+    secret: &[u8],
+    account_id: &str,
+    action_scope: &str,
+) -> String {
+    let key = hmac_sha256(secret, b"capiba:action-nullifier-key:v1");
+    hex::encode(hmac_sha256(
+        &key,
+        format!("capiba:nullifier:v1|{account_id}|{action_scope}").as_bytes(),
+    ))
+}
+
+fn account_handle_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut block_in = Vec::with_capacity(32 + 16 + 4);
+        block_in.extend_from_slice(enc_key);
+        block_in.extend_from_slice(nonce);
+        block_in.extend_from_slice(&counter.to_be_bytes());
+        let block = sha256(&block_in);
+        let take = (len - out.len()).min(block.len());
+        out.extend_from_slice(&block[..take]);
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+pub fn seal_account_handle_with_secret(
+    secret: &[u8],
+    account_id: &str,
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+) -> String {
+    let mut nonce = [0u8; 16];
+    ArgonOsRng.fill_bytes(&mut nonce);
+    let enc_key = hmac_sha256(secret, b"capiba:author-handle-enc:v1");
+    let mac_key = hmac_sha256(secret, b"capiba:author-handle-mac:v1");
+    let pt = account_id.as_bytes();
+    let ks = account_handle_keystream(&enc_key, &nonce, pt.len());
+    let ct: Vec<u8> = pt.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
+
+    let clean_ephem = ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    let mut mac_in =
+        Vec::with_capacity(4 + territory_id.len() + 1 + clean_ephem.len() + 1 + 16 + ct.len());
+    mac_in.extend_from_slice(b"v1|");
+    mac_in.extend_from_slice(territory_id.as_bytes());
+    mac_in.push(b'|');
+    mac_in.extend_from_slice(clean_ephem.as_bytes());
+    mac_in.push(b'|');
+    mac_in.extend_from_slice(&nonce);
+    mac_in.extend_from_slice(&ct);
+    let tag = hmac_sha256(&mac_key, &mac_in);
+
+    format!("v1:{}:{}:{}", hex::encode(nonce), hex::encode(ct), hex::encode(tag))
+}
+
+pub fn unseal_account_handle_with_secret(
+    secret: &[u8],
+    sealed: &str,
+    territory_id: &str,
+    ephemeral_pubkey_hex: &str,
+) -> Option<String> {
+    let mut parts = sealed.trim().split(':');
+    let ver = parts.next()?;
+    let nonce_hex = parts.next()?;
+    let ct_hex = parts.next()?;
+    let tag_hex = parts.next()?;
+    if ver != "v1" || parts.next().is_some() {
+        return None;
+    }
+    let nonce: [u8; 16] = hex::decode(nonce_hex).ok()?.try_into().ok()?;
+    let ct = hex::decode(ct_hex).ok()?;
+    if ct.is_empty() || ct.len() > 256 {
+        return None;
+    }
+    let actual_tag: [u8; 32] = hex::decode(tag_hex).ok()?.try_into().ok()?;
+
+    let mac_key = hmac_sha256(secret, b"capiba:author-handle-mac:v1");
+    let clean_ephem = ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    let mut mac_in =
+        Vec::with_capacity(4 + territory_id.len() + 1 + clean_ephem.len() + 1 + 16 + ct.len());
+    mac_in.extend_from_slice(b"v1|");
+    mac_in.extend_from_slice(territory_id.as_bytes());
+    mac_in.push(b'|');
+    mac_in.extend_from_slice(clean_ephem.as_bytes());
+    mac_in.push(b'|');
+    mac_in.extend_from_slice(&nonce);
+    mac_in.extend_from_slice(&ct);
+    let expected_tag = hmac_sha256(&mac_key, &mac_in);
+
+    let diff = expected_tag
+        .iter()
+        .zip(actual_tag.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
+        return None;
+    }
+
+    let enc_key = hmac_sha256(secret, b"capiba:author-handle-enc:v1");
+    let ks = account_handle_keystream(&enc_key, &nonce, ct.len());
+    let pt: Vec<u8> = ct.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
+    String::from_utf8(pt).ok()
 }
 
 /// Verificação pública independente (pode ser usada por qualquer auditor externo com a chave pública).
@@ -330,5 +476,23 @@ mod tests {
         let exp_err = consume_capability(&conn, &hex::encode([0x43u8; 32]), "2020-01-01T00:00:00+00:00")
             .unwrap_err();
         assert!(matches!(exp_err, StoreError::Auth { status: 401, .. }));
+    }
+
+    #[test]
+    fn sealed_account_handle_roundtrip_unlinkability_and_mac_binding() {
+        let kp = HybridKeypair::from_seed_material("seed-handle-test").expect("kp");
+        let ephem_a = "11".repeat(32);
+        let ephem_b = "22".repeat(32);
+        let s1 = kp.seal_account_handle_with_pepper(Some(b"shared-pepper"), "acct-42", "2611606", &ephem_a);
+        let s2 = kp.seal_account_handle_with_pepper(Some(b"shared-pepper"), "acct-42", "2611606", &ephem_a);
+        assert_ne!(s1, s2, "nonces aleatórios garantem desenlaçabilidade");
+        assert_eq!(
+            kp.unseal_account_handle_with_pepper(Some(b"shared-pepper"), &s1, "2611606", &ephem_a)
+                .as_deref(),
+            Some("acct-42")
+        );
+        assert!(kp.unseal_account_handle_with_pepper(Some(b"shared-pepper"), &s1, "3550308", &ephem_a).is_none());
+        assert!(kp.unseal_account_handle_with_pepper(Some(b"shared-pepper"), &s1, "2611606", &ephem_b).is_none());
+        assert!(kp.unseal_account_handle_with_pepper(Some(b"wrong-pepper"), &s1, "2611606", &ephem_a).is_none());
     }
 }

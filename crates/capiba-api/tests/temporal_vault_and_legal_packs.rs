@@ -128,6 +128,7 @@ fn seed_territory_and_mandates(db_path: &Path) -> (String, String) {
             external_protocol_channel: None,
             external_protocol_code: None,
             location_verification_status: String::from("not_provided"),
+            ..Default::default()
         },
         None,
     )
@@ -157,6 +158,7 @@ fn seed_territory_and_mandates(db_path: &Path) -> (String, String) {
             external_protocol_channel: None,
             external_protocol_code: None,
             location_verification_status: String::from("not_provided"),
+            ..Default::default()
         },
         None,
     )

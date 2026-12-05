@@ -155,6 +155,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/community-orgs/{org_id}/rehab",
             get(territories::community_org_rehab_handler),
         )
+        .route(
+            "/api/community-orgs/{org_id}/quarantine-vote",
+            post(territories::community_org_quarantine_vote_handler),
+        )
+        .route(
+            "/api/community-orgs/{org_id}/rehab-vote",
+            post(territories::community_org_rehab_vote_handler),
+        )
         // Motor Algedônico + Matriz 3D + Anti-Maquiagem
         .route(
             "/api/signals/preview-routing",

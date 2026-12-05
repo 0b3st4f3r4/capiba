@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
     SignalSummaryOut, SubmitSignalInput, confirm_community_resolution, contest_authority_response,
-    corroborate_signal, escalate_overdue_signal, generate_verifiable_dossier, get_signal_detail,
-    list_signals, record_authority_response, submit_community_attestation, submit_signal,
+    corroborate_signal_with_nullifier, escalate_overdue_signal, generate_verifiable_dossier,
+    get_signal_detail, list_signals, record_authority_response, submit_community_attestation,
+    submit_signal,
 };
 use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
@@ -25,10 +26,11 @@ use crate::auth_repo::{
     build_citizen_profile_json_with_policy, cancel_temporary_stay, check_territory_eligibility,
     complete_govbr_registration, consume_govbr_oauth_state, create_email_2fa_challenge,
     create_govbr_oauth_state, create_session_for_account, create_temporary_stay,
-    get_citizen_by_token, get_govbr_pending_signup_preview, issue_territorial_eligibility_pass,
-    register_citizen, register_citizen_account_only, resend_email_2fa_challenge,
-    resolve_or_prepare_govbr_login, revoke_session, update_citizen_profile,
-    verify_citizen_credentials, verify_email_2fa_challenge,
+    get_citizen_by_token, get_govbr_pending_signup_preview,
+    issue_territorial_eligibility_pass_scoped_with_pepper, register_citizen,
+    register_citizen_account_only,
+    resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
+    update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
 };
 use crate::capital_repo::{
     ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
@@ -89,7 +91,8 @@ use crate::territory_repo::{
     get_territory_dossier, get_territory_provenance, list_active_municipalities, list_authorities,
     list_community_orgs, list_domains, list_facilities, list_territories,
     list_territories_in_subtree, list_top_territory_mandates, search_municipalities_catalog,
-    upsert_data_provenance, vote_osc_quarantine,
+    upsert_data_provenance, vote_osc_quarantine_with_nullifier,
+    vote_osc_rehab_advance_with_nullifier,
 };
 use crate::vault_repo::{
     SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, seal_temporal_vault_evidence,
@@ -1001,6 +1004,7 @@ impl SignalStorePort for SqliteCivicStore {
         corroborator_ref_hash: &'a str,
         community_org_id: Option<&'a str>,
         note: Option<&'a str>,
+        action_nullifier: Option<&'a str>,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
         let sid = signal_id.to_owned();
@@ -1008,15 +1012,17 @@ impl SignalStorePort for SqliteCivicStore {
         let chash = corroborator_ref_hash.to_owned();
         let oid = community_org_id.map(str::to_owned);
         let n = note.map(str::to_owned);
+        let nullifier = action_nullifier.map(str::to_owned);
         let ctx_opt = outbox_ctx.cloned();
         Box::pin(self.run_write(move |conn| {
-            let receipt = corroborate_signal(
+            let receipt = corroborate_signal_with_nullifier(
                 conn,
                 &sid,
                 &ctype,
                 &chash,
                 oid.as_deref(),
                 n.as_deref(),
+                nullifier.as_deref(),
                 None,
             )?;
             if let Some(ref ctx) = ctx_opt {
@@ -1275,6 +1281,7 @@ impl SignalStorePort for SqliteCivicStore {
                      JOIN algedonic_signals s ON s.id = ae.signal_id
                      WHERE s.territory_id IN ({TERRITORY_SUBTREE_SQL})
                        AND ae.event_kind = 'authority_response'
+                       AND ae.response_kind = 'substantive_response'
                        AND s.created_at >= ?2
                        AND s.trust_tier NOT IN ('escalated', 'flagged_anomaly')
                        AND NOT EXISTS (
@@ -1363,6 +1370,7 @@ impl SignalStorePort for SqliteCivicStore {
                                           SELECT 1 FROM authority_events a
                                           WHERE a.signal_id = s.id
                                             AND a.event_kind = 'authority_response'
+                                            AND a.response_kind = 'substantive_response'
                                       )
                                   )
                                 THEN 1 ELSE 0 END), 0),
@@ -1392,6 +1400,7 @@ impl SignalStorePort for SqliteCivicStore {
                                           SELECT 1 FROM authority_events a
                                           WHERE a.signal_id = s.id
                                             AND a.event_kind = 'authority_response'
+                                            AND a.response_kind = 'substantive_response'
                                       )
                                   )
                                 THEN 1 ELSE 0 END), 0),
@@ -1663,11 +1672,37 @@ impl RehabGovernancePort for SqliteCivicStore {
         org_id: &'a str,
         voter_org_id: &'a str,
         fraud_digest_hex: &'a str,
+        action_nullifier: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>> {
         let oid = org_id.to_owned();
         let vid = voter_org_id.to_owned();
         let digest = fraud_digest_hex.to_owned();
-        Box::pin(self.run_write(move |conn| vote_osc_quarantine(conn, &oid, &vid, &digest, None)))
+        let nullif = action_nullifier.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| {
+            vote_osc_quarantine_with_nullifier(conn, &oid, &vid, &digest, None, nullif.as_deref())
+        }))
+    }
+
+    fn vote_osc_rehab_advance<'a>(
+        &'a self,
+        org_id: &'a str,
+        voter_org_id: &'a str,
+        vigil_ticks: u64,
+        action_nullifier: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<OscRehabStateOut>> {
+        let oid = org_id.to_owned();
+        let vid = voter_org_id.to_owned();
+        let nullif = action_nullifier.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| {
+            vote_osc_rehab_advance_with_nullifier(
+                conn,
+                &oid,
+                &vid,
+                vigil_ticks,
+                None,
+                nullif.as_deref(),
+            )
+        }))
     }
 }
 
@@ -2113,19 +2148,25 @@ impl IdentityVaultStore for SqliteIdentityStore {
         territory_id: &'a str,
         ephemeral_pubkey_hex: &'a str,
         epoch_day: i64,
+        action_scope: Option<&'a str>,
+        nullifier_pepper: Option<&'a [u8]>,
     ) -> BoxFuture<'a, StoreResult<TerritorialEligibilityPass>> {
         let acc = account.clone();
         let tid = territory_id.to_owned();
         let epk = ephemeral_pubkey_hex.to_owned();
+        let scope = action_scope.map(str::to_owned);
+        let pepper = nullifier_pepper.map(|p| p.to_vec());
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            issue_territorial_eligibility_pass(
+            issue_territorial_eligibility_pass_scoped_with_pepper(
                 id_conn,
                 pub_conn,
                 kp.as_ref(),
+                pepper.as_deref(),
                 &acc,
                 &tid,
                 &epk,
                 epoch_day,
+                scope.as_deref(),
             )
         }))
     }

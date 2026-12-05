@@ -488,6 +488,25 @@ pub struct RecordFieldAuditInput {
     pub contract_id: Option<String>,
     pub facility_id: Option<String>,
     pub evidence_hash: Option<String>,
+    pub action_nullifier: Option<String>,
+}
+
+#[must_use]
+pub fn s3star_subject_key(contract_id: Option<&str>, facility_id: Option<&str>) -> String {
+    format!(
+        "contract:{}|facility:{}",
+        normalize_opt_str(contract_id).unwrap_or(""),
+        normalize_opt_str(facility_id).unwrap_or("")
+    )
+}
+
+#[must_use]
+pub fn s3star_action_scope(contract_id: Option<&str>, facility_id: Option<&str>) -> String {
+    format!(
+        "s3star:contract:{};facility:{}",
+        normalize_opt_str(contract_id).unwrap_or(""),
+        normalize_opt_str(facility_id).unwrap_or("")
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -935,7 +954,7 @@ fn seal_s3star_field_audit_tx(
                  FROM algedonic_signals s
                  JOIN authority_events ae ON ae.signal_id = s.id
                  WHERE s.facility_id = ?1
-                   AND (s.trust_tier = 'resolved_confirmed' OR ae.event_kind = 'authority_response')
+                   AND (s.trust_tier = 'resolved_confirmed' OR (ae.event_kind = 'authority_response' AND ae.response_kind = 'substantive_response'))
                  ORDER BY ae.created_at DESC
                  LIMIT 1",
                 [fid],
@@ -949,7 +968,7 @@ fn seal_s3star_field_audit_tx(
                  JOIN algedonic_signals s ON s.facility_id = cf.facility_id
                  JOIN authority_events ae ON ae.signal_id = s.id
                  WHERE cf.contract_id = ?1
-                   AND (s.trust_tier = 'resolved_confirmed' OR ae.event_kind = 'authority_response')
+                   AND (s.trust_tier = 'resolved_confirmed' OR (ae.event_kind = 'authority_response' AND ae.response_kind = 'substantive_response'))
                  ORDER BY ae.created_at DESC
                  LIMIT 1",
                 [cid],
@@ -1198,24 +1217,37 @@ pub fn record_s3star_field_audit_or_quorum(
         });
     }
 
-    // Fluxo incremental (< 3 testemunhas neste envio): acumula em s3star_witness_attestations
-    let subject_key = format!(
-        "contract:{}|facility:{}",
-        contract_id.unwrap_or(""),
-        facility_id.unwrap_or("")
-    );
+    // Fluxo incremental (< quorum neste envio): acumula em s3star_witness_attestations
+    let subject_key = s3star_subject_key(contract_id, facility_id);
+    let norm_nullifier = normalize_opt_str(input.action_nullifier.as_deref());
     for w in &collected {
+        let existing_nullifier: Option<Option<String>> = tx
+            .query_row(
+                "SELECT action_nullifier FROM s3star_witness_attestations
+                 WHERE subject_key = ?1 AND finding_status = ?2 AND actor_pubkey_hex = ?3",
+                params![subject_key, input.finding_status, w.actor_pubkey_hex],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(Some(existing_n)) = existing_nullifier
+            && norm_nullifier != Some(existing_n.as_str())
+        {
+            return Err(StoreError::Conflict(String::from(
+                "Conflito de nulificador anti-Sybil ao atualizar testemunho S3*.",
+            )));
+        }
         let att_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO s3star_witness_attestations (
                 id, subject_key, territory_id, contract_id, facility_id,
                 finding_status, actor_pubkey_hex, actor_signature_hex,
-                summary, evidence_hash, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                summary, evidence_hash, action_nullifier, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(subject_key, finding_status, actor_pubkey_hex) DO UPDATE SET
                 actor_signature_hex = excluded.actor_signature_hex,
                 summary = excluded.summary,
                 evidence_hash = excluded.evidence_hash,
+                action_nullifier = COALESCE(s3star_witness_attestations.action_nullifier, excluded.action_nullifier),
                 created_at = excluded.created_at",
             params![
                 att_id,
@@ -1228,30 +1260,40 @@ pub fn record_s3star_field_audit_or_quorum(
                 w.actor_signature_hex,
                 clean_summary,
                 ev_hash,
+                norm_nullifier,
                 now_str
             ],
-        )?;
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(err, _)
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                StoreError::Conflict(String::from(
+                    "Este cidadão já registrou testemunho S3* neste alvo (anti-Sybil).",
+                ))
+            }
+            other => StoreError::Db(other),
+        })?;
     }
 
     let mut stmt = tx.prepare(
-        "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash
+        "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier
          FROM s3star_witness_attestations
          WHERE subject_key = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
-    let rows: Vec<(String, String, String, String, String)> = stmt
+    let rows: Vec<(String, String, String, String, String, Option<String>)> = stmt
         .query_map([&subject_key], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
     let subject = sha256(subject_key.as_bytes());
     let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
-    for (_id, row_status, pk_hex, row_sum, row_ev) in &rows {
-        let Some(issuer_bytes) = hex::decode(pk_hex)
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+    for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif) in &rows {
+        let Some(issuer_bytes) =
+            crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         else {
             continue;
         };
@@ -1296,20 +1338,16 @@ pub fn record_s3star_field_audit_or_quorum(
 
     let valid_for_status: BTreeSet<[u8; 32]> = rows
         .iter()
-        .filter(|(_, row_status, _, _, _)| row_status == &input.finding_status)
-        .filter_map(|(_, _, pk_hex, _, _)| {
-            hex::decode(pk_hex)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .filter(|(_, row_status, _, _, _, _)| row_status == &input.finding_status)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+            crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
-        .filter(|pk| !equivocating_issuers.contains(pk))
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect();
 
     let submitted_equivocated = collected.iter().any(|w| {
-        hex::decode(&w.actor_pubkey_hex)
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-            .is_some_and(|pk| equivocating_issuers.contains(&pk))
+        crate::algedonia_repo::witness_issuer_bytes(norm_nullifier, &w.actor_pubkey_hex)
+            .is_some_and(|issuer| equivocating_issuers.contains(&issuer))
     });
 
     let quorum_count = valid_for_status.len();
@@ -1587,10 +1625,155 @@ pub fn list_parliamentary_amendments(
 pub struct QsaRiskAlertOut {
     pub alert_kind: String,
     pub severity: String,
+    #[serde(default)]
+    pub match_confidence: String,
     pub contractor_ids: Vec<String>,
     pub partner_name: String,
     pub partner_doc_hash: String,
     pub detail: String,
+}
+
+/// Classifica confiança documental do sócio no QSA (`DEC-028`):
+/// - `full_doc`: CPF/CNPJ sem máscara (`11` ou `14` dígitos);
+/// - `masked_doc`: CPF mascarado RFB (`***123456**`) ou `partner_doc_hash` real distinto de hash nominal;
+/// - `name_only`: apenas nome ou hash derivado de nome/vazio.
+pub(crate) fn classify_partner_doc_confidence(
+    cpf_cnpj_socio: Option<&str>,
+    partner_doc_hash: &str,
+    partner_name: &str,
+) -> &'static str {
+    if let Some(doc) = cpf_cnpj_socio.map(str::trim).filter(|s| !s.is_empty()) {
+        let digits: String = doc.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !doc.contains('*') && (digits.len() == 11 || digits.len() == 14) {
+            return "full_doc";
+        }
+        if doc.contains('*') || digits.len() >= 4 {
+            return "masked_doc";
+        }
+    }
+    let clean_hash = partner_doc_hash.trim();
+    if clean_hash.is_empty() || clean_hash.starts_with("name:") || clean_hash.starts_with("nome:")
+    {
+        return "name_only";
+    }
+    let norm_name = capiba_core::cpf::normalize_pt_ascii(partner_name);
+    if clean_hash.eq_ignore_ascii_case(&norm_name)
+        || clean_hash == sha256_hex(norm_name.as_bytes())
+        || clean_hash == sha256_hex(partner_name.trim().as_bytes())
+    {
+        return "name_only";
+    }
+    if clean_hash.len() >= 16 && clean_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return "masked_doc";
+    }
+    "name_only"
+}
+
+fn confidence_rank(conf: &str) -> u8 {
+    match conf {
+        "full_doc" => 3,
+        "masked_doc" => 2,
+        _ => 1,
+    }
+}
+
+/// Constrói alertas determinísticos de QSA compartilhando exatamente a mesma lógica entre SQLite e Postgres (`DEC-028`).
+pub(crate) fn build_qsa_risk_alerts(
+    qsa_rows: &[(String, String, String, String, Option<String>)],
+    mandates: &[(String, String, String, Option<i64>, String)],
+) -> Vec<QsaRiskAlertOut> {
+    use capiba_core::cpf::normalize_pt_ascii;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct PartnerDocGroup {
+        partner_name: String,
+        partner_doc_hash: String,
+        max_confidence: &'static str,
+        contractor_ids: BTreeSet<String>,
+    }
+
+    // Chave por (nome normalizado, partner_doc_hash) para nunca fundir sócios distintos com homonímia.
+    let mut by_partner_doc: BTreeMap<(String, String), PartnerDocGroup> = BTreeMap::new();
+
+    for (cid, _cname, pname, pdoc, cpf_cnpj) in qsa_rows {
+        let norm = normalize_pt_ascii(pname);
+        if norm.len() < 4 {
+            continue;
+        }
+        let conf = classify_partner_doc_confidence(cpf_cnpj.as_deref(), pdoc, pname);
+        let entry = by_partner_doc
+            .entry((norm, pdoc.clone()))
+            .or_insert_with(|| PartnerDocGroup {
+                partner_name: pname.clone(),
+                partner_doc_hash: pdoc.clone(),
+                max_confidence: conf,
+                contractor_ids: BTreeSet::new(),
+            });
+        if confidence_rank(conf) > confidence_rank(entry.max_confidence) {
+            entry.max_confidence = conf;
+        }
+        entry.contractor_ids.insert(cid.clone());
+    }
+
+    let mut alerts = Vec::new();
+    for g in by_partner_doc.values() {
+        if g.contractor_ids.len() >= 2 {
+            // Regra estocológica (`DEC-028`): `name_only` NUNCA sobe para severidade `high`.
+            let severity = if g.max_confidence == "name_only" {
+                "medium"
+            } else {
+                "high"
+            };
+            let note = if g.max_confidence == "name_only" {
+                "coincidência apenas nominal (possível homonímia — conferir CPF/CNPJ)"
+            } else {
+                "requer verificação de concentração/conluio"
+            };
+            alerts.push(QsaRiskAlertOut {
+                alert_kind: String::from("shared_partner_across_contractors"),
+                severity: String::from(severity),
+                match_confidence: String::from(g.max_confidence),
+                contractor_ids: g.contractor_ids.iter().cloned().collect(),
+                partner_name: g.partner_name.clone(),
+                partner_doc_hash: g.partner_doc_hash.clone(),
+                detail: format!(
+                    "Sócio '{}' aparece simultaneamente no QSA de {} contratadas públicas distintas ({note}).",
+                    g.partner_name,
+                    g.contractor_ids.len()
+                ),
+            });
+        }
+    }
+
+    for (mid, mname, mrole, melection_year, mterm_status) in mandates {
+        let mnorm = normalize_pt_ascii(mname);
+        if mnorm.split_whitespace().count() < 2 {
+            continue;
+        }
+        for ((norm_k, _), g) in &by_partner_doc {
+            if norm_k != &mnorm {
+                continue;
+            }
+            let cycle_info = match melection_year {
+                Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
+                None => mterm_status.clone(),
+            };
+            alerts.push(QsaRiskAlertOut {
+                alert_kind: String::from("potential_mandate_homonymy_review"),
+                severity: String::from("medium"),
+                match_confidence: String::from("name_only"),
+                contractor_ids: g.contractor_ids.iter().cloned().collect(),
+                partner_name: g.partner_name.clone(),
+                partner_doc_hash: g.partner_doc_hash.clone(),
+                detail: format!(
+                    "Coincidência nominal entre sócio QSA '{}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente.",
+                    g.partner_name
+                ),
+            });
+        }
+    }
+
+    alerts
 }
 
 /// Motor determinístico de alertas QSA (Receita Federal):
@@ -1601,61 +1784,27 @@ pub fn evaluate_qsa_risk_alerts(
     conn: &Connection,
     territory_id: Option<&str>,
 ) -> StoreResult<Vec<QsaRiskAlertOut>> {
-    use capiba_core::cpf::normalize_pt_ascii;
-    use std::collections::{BTreeMap, BTreeSet};
-
     let sql = if territory_id.is_some() {
-        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash, q.cpf_cnpj_socio
          FROM contractor_partners_qsa q
          JOIN contractors c ON c.id = q.contractor_id
          JOIN public_contracts pc ON pc.contractor_id = c.id
          WHERE pc.territory_id = ?1"
     } else {
-        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash
+        "SELECT DISTINCT q.contractor_id, c.legal_name, q.partner_name, q.partner_doc_hash, q.cpf_cnpj_socio
          FROM contractor_partners_qsa q
          JOIN contractors c ON c.id = q.contractor_id"
     };
 
     let mut stmt = conn.prepare(sql)?;
-    let rows: Vec<(String, String, String, String)> = if let Some(tid) = territory_id {
-        stmt.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let rows: Vec<(String, String, String, String, Option<String>)> = if let Some(tid) = territory_id {
+        stmt.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<Vec<_>, _>>()?
     } else {
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut by_partner: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
-    for (cid, _cname, pname, pdoc) in &rows {
-        let norm = normalize_pt_ascii(pname);
-        if norm.len() < 4 {
-            continue;
-        }
-        let e = by_partner
-            .entry(norm)
-            .or_insert_with(|| (pname.clone(), pdoc.clone(), BTreeSet::new()));
-        e.2.insert(cid.clone());
-    }
-
-    let mut alerts = Vec::new();
-    for (pname, pdoc, cids) in by_partner.values() {
-        if cids.len() >= 2 {
-            alerts.push(QsaRiskAlertOut {
-                alert_kind: String::from("shared_partner_across_contractors"),
-                severity: String::from("high"),
-                contractor_ids: cids.iter().cloned().collect(),
-                partner_name: pname.clone(),
-                partner_doc_hash: pdoc.clone(),
-                detail: format!(
-                    "Sócio '{pname}' aparece simultaneamente no QSA de {} contratadas públicas distintas — requer verificação de concentração/conluio.",
-                    cids.len()
-                ),
-            });
-        }
-    }
-
-    // Cruzamento nominal normalizado com `mandates` nos 3 ciclos TSE (2022/2024/2026) + ativos
-    // (sempre rotulado para verificação documental de homonímia/conflito de interesse)
     let mut mstmt = conn.prepare(
         "SELECT id, holder_name, role_title, election_year, term_status
          FROM mandates
@@ -1666,28 +1815,6 @@ pub fn evaluate_qsa_risk_alerts(
     let mandates: Vec<(String, String, String, Option<i64>, String)> = mstmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    for (mid, mname, mrole, melection_year, mterm_status) in mandates {
-        let mnorm = normalize_pt_ascii(&mname);
-        if mnorm.split_whitespace().count() < 2 {
-            continue;
-        }
-        if let Some((pname, pdoc, cids)) = by_partner.get(&mnorm) {
-            let cycle_info = match melection_year {
-                Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
-                None => mterm_status.clone(),
-            };
-            alerts.push(QsaRiskAlertOut {
-                alert_kind: String::from("potential_mandate_homonymy_review"),
-                severity: String::from("medium"),
-                contractor_ids: cids.iter().cloned().collect(),
-                partner_name: pname.clone(),
-                partner_doc_hash: pdoc.clone(),
-                detail: format!(
-                    "Coincidência nominal entre sócio QSA '{pname}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente."
-                ),
-            });
-        }
-    }
 
-    Ok(alerts)
+    Ok(build_qsa_risk_alerts(&rows, &mandates))
 }

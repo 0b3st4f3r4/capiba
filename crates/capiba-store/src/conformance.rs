@@ -121,6 +121,7 @@ pub async fn run_oltp_conformance_suite(
             &fixture.osc_org_id,
             &fixture.osc_org_id,
             &"ab".repeat(32),
+            None,
         )
         .await;
     if !matches!(self_vote, Err(StoreError::Conflict(_))) {
@@ -132,6 +133,7 @@ pub async fn run_oltp_conformance_suite(
             &fixture.osc_org_id,
             &fixture.voter_org_id,
             &"cd".repeat(32),
+            None,
         )
         .await
         .map_err(|e| format!("vote_osc_quarantine falhou: {e}"))?;
@@ -283,6 +285,7 @@ pub async fn run_oltp_conformance_suite(
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             Some(&outbox_ctx),
         )
@@ -320,6 +323,7 @@ pub async fn run_oltp_conformance_suite(
             "conf-corr-hash-1",
             None,
             Some("Corroborado via conformance"),
+            None,
             Some(&outbox_ctx),
         )
         .await
@@ -609,6 +613,8 @@ pub async fn run_identity_conformance_suite(
             home_territory_id,
             &ephem_hex,
             current_epoch_day(),
+            None,
+            None,
         )
         .await
         .map_err(|e| format!("issue_territorial_eligibility_pass falhou: {e}"))?;

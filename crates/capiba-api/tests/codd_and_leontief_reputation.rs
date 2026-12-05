@@ -181,6 +181,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                 external_protocol_channel: None,
                 external_protocol_code: None,
                 location_verification_status: String::from("not_provided"),
+                ..Default::default()
             },
             None,
         )
@@ -200,7 +201,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
             &sig.signal_id,
             "sec-educ-recife",
             "Resposta apenas da educação.",
-            None,
+            Some("sha256-oficio-codd-1"),
             true,
         )
         .expect("resp");
@@ -384,6 +385,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                     external_protocol_channel: None,
                     external_protocol_code: None,
                     location_verification_status: String::from("not_provided"),
+                    ..Default::default()
                 },
                 None,
             )
@@ -410,7 +412,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                 &s.signal_id,
                 &s.primary_authority_unit_id,
                 "Abastecimento regularizado na unidade.",
-                None,
+                Some("sha256-oficio-codd-2"),
                 true,
             )
             .expect("resp saude");
