@@ -25,7 +25,7 @@ use capiba_store::db::{
 };
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::ports::{CivicOltpStore, IdentityVaultStore};
+use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContext};
 #[cfg(feature = "postgres")]
 use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
 use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
@@ -997,6 +997,47 @@ pub fn require_citizen_sync(conn: &Connection, token: Option<&str>) -> StoreResu
         });
     };
     let Some(acc) = get_citizen_by_token(conn, tok)? else {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Sessão inválida ou expirada. Faça login novamente."),
+        });
+    };
+    Ok(acc)
+}
+
+impl AppState {
+    pub fn outbox_ctx(&self) -> OutboxSignerContext {
+        OutboxSignerContext {
+            origin_node_id: self.node_id.clone(),
+            ed_signing_seed_bytes: self.ed_signing_seed_bytes,
+        }
+    }
+
+    pub fn require_identity_store(&self) -> StoreResult<&Arc<dyn IdentityVaultStore>> {
+        self.identity_store.as_ref().ok_or_else(|| StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Sessão cidadã direta indisponível no papel '{}'; utilize passe territorial ou chave de operador.",
+                self.role.as_str()
+            ),
+        })
+    }
+}
+
+pub async fn require_citizen_async(
+    state: &AppState,
+    token: Option<&str>,
+) -> StoreResult<CitizenAccount> {
+    let Some(tok) = token else {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from(
+                "Autenticação obrigatória: faça login com CPF único para executar esta ação.",
+            ),
+        });
+    };
+    let id_store = state.require_identity_store()?;
+    let Some(acc) = id_store.authenticate_token(tok).await? else {
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("Sessão inválida ou expirada. Faça login novamente."),

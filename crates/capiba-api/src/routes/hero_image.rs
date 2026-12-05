@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ApiResult;
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 const MAX_HERO_IMAGE_BYTES: usize = 2_621_440; // 2.5 MiB
 const HERO_CACHE_OK_TTL_SECS: u64 = 30 * 24 * 3600;
@@ -269,142 +269,27 @@ async fn resolve_territory_for_hero(
     state: &AppState,
     territory_id: &str,
 ) -> ApiResult<ResolvedHeroMunicipality> {
-    let tid = territory_id.trim().to_owned();
+    let tid = territory_id.trim();
     if tid.is_empty() {
         return Err(StoreError::BadRequest(String::from("territory_id vazio.")).into());
     }
-    let res = run_db(state, move |conn| {
-        #[derive(Clone)]
-        struct RowData {
-            id: String,
-            parent_id: Option<String>,
-            level: String,
-            name: String,
-            ibge_code: Option<String>,
-            metadata_json: String,
-        }
-
-        let fetch_row = |id_lookup: &str| -> Result<Option<RowData>, rusqlite::Error> {
-            match conn.query_row(
-                "SELECT id, parent_id, level, name, ibge_code, metadata_json
-                 FROM territories WHERE id = ?1",
-                [id_lookup],
-                |r| {
-                    Ok(RowData {
-                        id: r.get(0)?,
-                        parent_id: r.get(1)?,
-                        level: r.get(2)?,
-                        name: r.get(3)?,
-                        ibge_code: r.get(4)?,
-                        metadata_json: r.get(5)?,
-                    })
-                },
-            ) {
-                Ok(row) => Ok(Some(row)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e),
-            }
-        };
-
-        if let Some(mut cur) = fetch_row(&tid)? {
-            for _ in 0..4 {
-                if cur.level == "municipality" || cur.level == "state" || cur.level == "country" {
-                    break;
-                }
-                let Some(parent) = cur.parent_id.as_deref() else {
-                    break;
-                };
-                if let Some(parent_row) = fetch_row(parent)? {
-                    cur = parent_row;
-                } else {
-                    break;
-                }
-            }
-
-            let meta_val = serde_json::from_str::<Value>(&cur.metadata_json).ok();
-            let mut uf = meta_val
-                .as_ref()
-                .and_then(|v| v.get("uf").and_then(Value::as_str))
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| s.len() == 2)
-                .or_else(|| {
-                    cur.parent_id
-                        .as_deref()
-                        .and_then(|p| p.strip_prefix("br-"))
-                        .filter(|s| s.len() == 2)
-                        .map(str::to_ascii_uppercase)
-                });
-
-            if uf.is_none() && cur.level == "state" {
-                uf = cur
-                    .id
-                    .strip_prefix("br-")
-                    .filter(|s| s.len() == 2)
-                    .map(str::to_ascii_uppercase);
-            }
-
-            let mut state_name = uf
-                .as_deref()
-                .and_then(state_name_for_uf)
-                .map(str::to_owned);
-
-            if let Some(ref ibge) = cur.ibge_code
-                && let Ok((cat_uf, cat_state)) = conn.query_row(
-                    "SELECT uf, state_name FROM municipalities_catalog WHERE ibge_code = ?1",
-                    [ibge],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-            {
-                if uf.is_none() {
-                    uf = Some(cat_uf);
-                }
-                state_name = Some(cat_state);
-            }
-
-            return Ok(ResolvedHeroMunicipality {
-                municipality_id: cur.id,
-                city_name: cur.name,
-                uf,
-                state_name,
-                ibge_code: cur.ibge_code,
-            });
-        }
-
-        // Fallback caso o caller passe o código IBGE (7 dígitos) diretamente
-        if tid.len() == 7
-            && tid.chars().all(|c| c.is_ascii_digit())
-            && let Ok((name, uf, state_name)) = conn.query_row(
-                "SELECT name, uf, state_name FROM municipalities_catalog WHERE ibge_code = ?1",
-                [&tid],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-        {
-            let mun_id = format!(
-                "br-{}-{}",
-                uf.to_ascii_lowercase(),
-                tid
-            );
-            return Ok(ResolvedHeroMunicipality {
-                municipality_id: mun_id,
-                city_name: name,
-                uf: Some(uf),
-                state_name: Some(state_name),
-                ibge_code: Some(tid),
-            });
-        }
-
-        Err(StoreError::NotFound(format!(
-            "Território não encontrado para imagem hero: {tid}"
-        )))
+    let info = state
+        .oltp
+        .resolve_municipality_info(tid)
+        .await?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!("Território não encontrado para imagem hero: {tid}"))
+        })?;
+    let state_name = info
+        .state_name
+        .or_else(|| info.uf.as_deref().and_then(state_name_for_uf).map(str::to_owned));
+    Ok(ResolvedHeroMunicipality {
+        municipality_id: info.municipality_id,
+        city_name: info.city_name,
+        uf: info.uf,
+        state_name,
+        ibge_code: info.ibge_code,
     })
-    .await?;
-    Ok(res)
 }
 
 fn find_local_curated_hero(

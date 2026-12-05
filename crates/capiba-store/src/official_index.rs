@@ -13,7 +13,7 @@ use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
 use crate::routing_repo::get_territory_ancestry;
 
-fn cents_to_brl(cents: i64) -> f64 {
+pub(crate) fn cents_to_brl(cents: i64) -> f64 {
     ((cents as f64) / 100.0 * 100.0).round() / 100.0
 }
 
@@ -88,13 +88,13 @@ pub(crate) struct OfficialOutcomeBundle {
 }
 
 #[derive(Default)]
-struct ProvenanceCounts {
-    ingested_sources: u32,
-    measured_zero_sources: u32,
-    inapplicable_sources: u32,
-    entity_omissions_verified: u32,
-    pending_connectors: u32,
-    unavailable_sources: u32,
+pub(crate) struct ProvenanceCounts {
+    pub(crate) ingested_sources: u32,
+    pub(crate) measured_zero_sources: u32,
+    pub(crate) inapplicable_sources: u32,
+    pub(crate) entity_omissions_verified: u32,
+    pub(crate) pending_connectors: u32,
+    pub(crate) unavailable_sources: u32,
 }
 
 /// Descobre a cadeia de herança de indicadores limitada ao nível municipal e o território de
@@ -229,43 +229,14 @@ fn load_territory_provenance_counts(
     Ok(counts)
 }
 
-fn compute_epistemic_blind_spot(
-    conn: &Connection,
-    territory_id: &str,
-    indicator_chain: &[String],
+pub(crate) fn build_epistemic_blind_spot_from_counts(
+    signals_count: i64,
+    facilities_count: i64,
+    pop_total_x10000: Option<i64>,
+    axis_b_ingested: i64,
     score: &OfficialOutcomeScore,
     prov: &ProvenanceCounts,
-) -> StoreResult<Option<EpistemicBlindSpotOut>> {
-    let (signals_count, facilities_count): (i64, i64) = conn.query_row(
-        "WITH RECURSIVE territory_subtree(id) AS (
-            SELECT id FROM territories WHERE id = ?1
-            UNION ALL
-            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
-         )
-         SELECT
-            (SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN (SELECT id FROM territory_subtree)),
-            (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
-        [territory_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-
-    let mut pop_total_x10000: Option<i64> = None;
-    for tid in indicator_chain {
-        let p: Option<i64> = conn
-            .query_row(
-                "SELECT metric_value_x10000 FROM territory_indicators
-                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
-                 ORDER BY reference_year DESC LIMIT 1",
-                [tid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if p.is_some() {
-            pop_total_x10000 = p;
-            break;
-        }
-    }
-
+) -> Option<EpistemicBlindSpotOut> {
     let mut vuln_markers: u64 = 0;
     if score.critical_vital_alert {
         vuln_markers += 2;
@@ -285,12 +256,6 @@ fn compute_epistemic_blind_spot(
     if prov.entity_omissions_verified > 0 {
         vuln_markers += u64::from(prov.entity_omissions_verified);
     }
-    let axis_b_ingested: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM territory_data_provenance
-         WHERE territory_id = ?1 AND axis_code = 'B' AND status IN ('ingested', 'measured_zero')",
-        [territory_id],
-        |r| r.get(0),
-    )?;
     if let Some(pop_x10000) = pop_total_x10000
         && (facilities_count > 0 || axis_b_ingested > 0)
     {
@@ -306,7 +271,7 @@ fn compute_epistemic_blind_spot(
     if signals_count == 0 && vuln_markers > 0 {
         let vuln_i64 = i64::try_from(vuln_markers).unwrap_or(i64::MAX);
 
-        return Ok(Some(EpistemicBlindSpotOut {
+        return Some(EpistemicBlindSpotOut {
             warning: true,
             reason_code: String::from("high_vulnerability_zero_signals_blind_spot"),
             label: String::from("Alerta de Ponto Cego Estrutural (Zero Sinais Cívicos)"),
@@ -319,10 +284,10 @@ fn compute_epistemic_blind_spot(
             unobserved_lower_bound: vuln_i64.max(1),
             meng_abs_bias_ppm: 0,
             debiased_level_ppm: score.final_score_ppm,
-        }));
+        });
     }
 
-    Ok(Some(EpistemicBlindSpotOut {
+    Some(EpistemicBlindSpotOut {
         warning: false,
         reason_code: String::from("none"),
         label: String::from("Sem alerta de silêncio epistêmico"),
@@ -333,7 +298,7 @@ fn compute_epistemic_blind_spot(
         unobserved_lower_bound: 0,
         meng_abs_bias_ppm: 0,
         debiased_level_ppm: score.final_score_ppm,
-    }))
+    })
 }
 
 fn load_territory_provenance_by_source(
@@ -378,25 +343,22 @@ fn load_facility_counts_by_surface(
     .map_err(Into::into)
 }
 
-pub(crate) fn compute_official_outcome_bundle(
-    conn: &Connection,
-    territory_id: &str,
-) -> StoreResult<OfficialOutcomeBundle> {
-    let (indicator_chain, prov_and_loa_tid) =
-        resolve_territory_indicator_chain(conn, territory_id)?;
-
-    let raw_indicators = load_territory_official_indicators(conn, &indicator_chain)?;
-
-    // Execução LOA do exercício mais recente disponível no município
-    let (loa_authorized_brl, loa_paid_brl, loa_execution_ppm) =
-        load_latest_loa_execution(conn, &prov_and_loa_tid)?;
-
-    // Contadores e detalhe por fonte de proveniência oficial (Política Zero Dado Sintético)
-    let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
-    let prov_by_source = load_territory_provenance_by_source(conn, &prov_and_loa_tid)?;
-    let (cnes_count, school_count, cultural_count) =
-        load_facility_counts_by_surface(conn, territory_id)?;
-
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_official_outcome_bundle(
+    raw_indicators: &BTreeMap<String, i64>,
+    loa_authorized_brl: Option<f64>,
+    loa_paid_brl: Option<f64>,
+    loa_execution_ppm: Option<i64>,
+    prov: &ProvenanceCounts,
+    prov_by_source: &BTreeMap<String, String>,
+    cnes_count: i64,
+    school_count: i64,
+    cultural_count: i64,
+    blind_spot_signals_count: i64,
+    blind_spot_facilities_count: i64,
+    blind_spot_pop_total_x10000: Option<i64>,
+    blind_spot_axis_b_ingested: i64,
+) -> OfficialOutcomeBundle {
     let ideb_ai_x10000 = raw_indicators.get("ideb_anos_iniciais").copied();
     let ideb_af_x10000 = raw_indicators.get("ideb_anos_finais").copied();
     let mort_inf_x10000 = raw_indicators.get("taxa_mortalidade_infantil").copied();
@@ -448,8 +410,6 @@ pub(crate) fn compute_official_outcome_bundle(
         None
     };
 
-    // Transparência PNCP: SCALE quando ingerido ou measured_zero; None se pendente/indisponível
-    // ou entity_omission_verified (para evitar dupla penalidade além de `opacity_penalty_ppm`).
     let pncp_transparency_ppm = match prov_by_source.get("pncp_contracts").map(String::as_str) {
         Some("ingested" | "measured_zero") => Some(SCALE),
         _ => None,
@@ -489,8 +449,14 @@ pub(crate) fn compute_official_outcome_bundle(
     };
 
     let score = compute_official_outcome_index(&core_input);
-    let epistemic_blind_spot =
-        compute_epistemic_blind_spot(conn, &prov_and_loa_tid, &indicator_chain, &score, &prov)?;
+    let epistemic_blind_spot = build_epistemic_blind_spot_from_counts(
+        blind_spot_signals_count,
+        blind_spot_facilities_count,
+        blind_spot_pop_total_x10000,
+        blind_spot_axis_b_ingested,
+        &score,
+        prov,
+    );
     let x10000_to_f64 = |opt: Option<i64>| opt.map(|v| (v as f64) / 10_000.0);
     let index = OfficialOutcomeIndexOut {
         base_outcome_ppm: score.base_outcome_ppm,
@@ -538,11 +504,83 @@ pub(crate) fn compute_official_outcome_bundle(
         },
     };
 
-    Ok(OfficialOutcomeBundle {
+    OfficialOutcomeBundle {
         index,
         loa_authorized_brl,
         loa_paid_brl,
-    })
+    }
+}
+
+pub(crate) fn compute_official_outcome_bundle(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<OfficialOutcomeBundle> {
+    let (indicator_chain, prov_and_loa_tid) =
+        resolve_territory_indicator_chain(conn, territory_id)?;
+
+    let raw_indicators = load_territory_official_indicators(conn, &indicator_chain)?;
+
+    // Execução LOA do exercício mais recente disponível no município
+    let (loa_authorized_brl, loa_paid_brl, loa_execution_ppm) =
+        load_latest_loa_execution(conn, &prov_and_loa_tid)?;
+
+    // Contadores e detalhe por fonte de proveniência oficial (Política Zero Dado Sintético)
+    let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
+    let prov_by_source = load_territory_provenance_by_source(conn, &prov_and_loa_tid)?;
+    let (cnes_count, school_count, cultural_count) =
+        load_facility_counts_by_surface(conn, territory_id)?;
+
+    let (signals_count, facilities_count): (i64, i64) = conn.query_row(
+        "WITH RECURSIVE territory_subtree(id) AS (
+            SELECT id FROM territories WHERE id = ?1
+            UNION ALL
+            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+         )
+         SELECT
+            (SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN (SELECT id FROM territory_subtree)),
+            (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
+        [&prov_and_loa_tid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let mut pop_total_x10000: Option<i64> = None;
+    for tid in &indicator_chain {
+        let p: Option<i64> = conn
+            .query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+                 ORDER BY reference_year DESC LIMIT 1",
+                [tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if p.is_some() {
+            pop_total_x10000 = p;
+            break;
+        }
+    }
+    let axis_b_ingested: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM territory_data_provenance
+         WHERE territory_id = ?1 AND axis_code = 'B' AND status IN ('ingested', 'measured_zero')",
+        [&prov_and_loa_tid],
+        |r| r.get(0),
+    )?;
+
+    Ok(assemble_official_outcome_bundle(
+        &raw_indicators,
+        loa_authorized_brl,
+        loa_paid_brl,
+        loa_execution_ppm,
+        &prov,
+        &prov_by_source,
+        cnes_count,
+        school_count,
+        cultural_count,
+        signals_count,
+        facilities_count,
+        pop_total_x10000,
+        axis_b_ingested,
+    ))
 }
 
 pub fn evaluate_official_outcome_index(

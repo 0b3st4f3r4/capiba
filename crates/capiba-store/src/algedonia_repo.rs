@@ -108,7 +108,7 @@ pub fn ensure_valid_transition(
     }
 }
 
-fn assess_signal_vital_halt(
+pub(crate) fn assess_signal_vital_halt(
     policy_domain_code: &str,
     severity: i64,
     sla_due_at: Option<&str>,
@@ -291,13 +291,13 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
     })
 }
 
-fn generate_protocol_code(now: DateTime<Utc>) -> String {
+pub(crate) fn generate_protocol_code(now: DateTime<Utc>) -> String {
     let mut bytes = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("CAP-{}-{}", now.year(), hex::encode(bytes).to_uppercase())
 }
 
-fn select_primary_authority(targets: &[ResolvedTarget]) -> String {
+pub(crate) fn select_primary_authority(targets: &[ResolvedTarget]) -> String {
     for role_pref in [
         "primary_executor",
         "legislative_oversight",

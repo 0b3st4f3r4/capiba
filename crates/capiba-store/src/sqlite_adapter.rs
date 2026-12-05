@@ -2,37 +2,98 @@
 
 //! Implementação SQLite WAL das portas hexagonais [`CivicOltpStore`] e [`IdentityVaultStore`].
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use capiba_core::ledger::ChainVerification;
+use capiba_core::geo::RawDeviceCoords;
+use capiba_core::ledger::{ChainVerification, GENESIS_HASH};
+use ed25519_dalek::SigningKey;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 
-use crate::auth_repo::{
-    CitizenAccount, EligibilityResult, check_territory_eligibility, get_citizen_by_token,
+use crate::algedonia_repo::{
+    CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
+    SignalSummaryOut, SubmitSignalInput, confirm_community_resolution, contest_authority_response,
+    corroborate_signal, escalate_overdue_signal, generate_verifiable_dossier, get_signal_detail,
+    list_signals, record_authority_response, submit_community_attestation, submit_signal,
 };
-use crate::capital_repo::{EquivocationCertificateOut, list_equivocation_certificates};
+use crate::auth_repo::{
+    CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
+    GovBrClaimsInput, GovBrLoginOutcome, GovBrOAuthState, ProfileUpdatePolicy, ProfileUpdateQuota,
+    RegisterCitizenInput, TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
+    build_citizen_profile_json_with_policy, cancel_temporary_stay, check_territory_eligibility,
+    complete_govbr_registration, consume_govbr_oauth_state, create_email_2fa_challenge,
+    create_govbr_oauth_state, create_session_for_account, create_temporary_stay,
+    get_citizen_by_token, get_govbr_pending_signup_preview, issue_territorial_eligibility_pass,
+    register_citizen, register_citizen_account_only, resend_email_2fa_challenge,
+    resolve_or_prepare_govbr_login, revoke_session, update_citizen_profile,
+    verify_citizen_credentials, verify_email_2fa_challenge,
+};
+use crate::capital_repo::{
+    ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
+    ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput, evaluate_qsa_risk_alerts,
+    get_loa_execution, get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
+    list_equivocation_certificates, list_parliamentary_amendments,
+    record_s3star_field_audit_or_quorum,
+};
+use crate::comparison_repo::{
+    MunicipalityComparisonItem, StateOverviewOut, compare_municipalities, get_states_overview,
+};
 use crate::db::{
     Connection, open_connection, open_identity_connection, open_readonly_connection,
 };
 use crate::error::{StoreError, StoreResult};
+use crate::federation_sync_repo::{
+    ApplyFederatedEventOutcome, FederationOutboxEvent, FederationPeerRow, NewOutboxEvent,
+    advance_peer_cursor, apply_federated_event, build_signal_sync_payload, enqueue_outbox_event,
+    fetch_outbox_since, trusted_peer_keys_from_db, upsert_federation_peer,
+};
+use crate::geo_repo::{
+    CatalogCityMatch, DeviceLocationResolution, LocationVerification,
+    find_nearest_catalog_municipality, resolve_device_location, verify_device_in_territory,
+};
 use crate::ledger_repo::{
-    CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut,
-    export_public_cdc_since, get_checkpoint_proof, latest_checkpoint, verify_chain,
-    verify_chain_incremental,
+    CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut, LedgerEntryOut,
+    append_event, create_signed_checkpoint, export_public_cdc_since, get_checkpoint_proof,
+    latest_checkpoint, utc_now_iso, verify_chain, verify_chain_incremental,
 };
+use crate::notifications_repo::{
+    AlgedonicNotificationsFeedOut, NotificationQuery, list_algedonic_notifications,
+    sync_notifications_from_data,
+};
+use crate::official_index::{OfficialOutcomeIndexOut, evaluate_official_outcome_index};
 use crate::ports::{
-    BoxFuture, CapitalStorePort, CivicOltpStore, IdentityVaultStore, LedgerStorePort,
-    OltpBackendKind, OltpHealthOut, PublicCdcBatch, RehabGovernancePort, TerritoryStorePort,
+    ApplyFederatedBatchOut, BoxFuture, CapitalStorePort, CivicOltpStore, FederationStorePort,
+    IdentityVaultStore, LedgerStorePort, NotificationStorePort, OltpBackendKind, OltpHealthOut,
+    OutboxSignerContext, PreviewRoutingOut, PublicCdcBatch, RegisterOfficialChannelInput,
+    RegisterOfficialChannelOut, RehabGovernancePort, ResolvedMunicipalityOut,
+    SignalDispatchContextOut, SignalRoutingContextOut, SignalStorePort, SurvivalClockInputs,
+    TerritoryFiscalSummaryOut, TerritoryStorePort, VaultStorePort,
 };
+use crate::pqc::{HybridKeypair, consume_capability};
 use crate::reputation_repo::{
-    ReputationProfileOut, ReputationRankingItemOut, get_entity_reputation_profile,
+    ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
+    evaluate_structural_load, find_similar_open_signals, get_entity_reputation_profile,
     get_reputation_rankings_scoped, refresh_all_territory_stoch_snapshots,
     refresh_territory_stoch_snapshot,
 };
+use crate::routing_repo::{
+    TERRITORY_SUBTREE_SQL, add_co_responsible_authority, get_territory_ancestry,
+    infer_dimensions_from_facility, resolve_matrix_targets,
+};
 use crate::territory_repo::{
-    OscRehabStateOut, TerritoryDossierOut, TerritoryProvenanceReportOut,
-    count_municipalities_catalog, get_osc_rehab_state, get_territory_dossier,
-    get_territory_provenance, vote_osc_quarantine,
+    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
+    OscRehabStateOut, PolicyDomainOut, PublicFacilityOut, TerritoryDossierOut, TerritoryOut,
+    TerritoryProvenanceReportOut, TopMandateOut, count_municipalities_catalog, get_osc_rehab_state,
+    get_territory_dossier, get_territory_provenance, list_active_municipalities, list_authorities,
+    list_community_orgs, list_domains, list_facilities, list_territories,
+    list_territories_in_subtree, list_top_territory_mandates, search_municipalities_catalog,
+    upsert_data_provenance, vote_osc_quarantine,
+};
+use crate::vault_repo::{
+    SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, seal_temporal_vault_evidence,
+    verify_temporal_vault_seal,
 };
 
 #[derive(Clone)]
@@ -98,7 +159,376 @@ impl SqliteCivicStore {
     }
 }
 
+fn emit_outbox_with_ctx(
+    conn: &Connection,
+    ctx: &OutboxSignerContext,
+    event_type: &str,
+    entity_id: &str,
+    natural_key: &str,
+    payload: &Value,
+    urgent: bool,
+) -> StoreResult<FederationOutboxEvent> {
+    let sk = SigningKey::from_bytes(&ctx.ed_signing_seed_bytes);
+    enqueue_outbox_event(
+        conn,
+        &NewOutboxEvent {
+            origin_node_id: ctx.origin_node_id.clone(),
+            event_id: None,
+            event_type: event_type.to_owned(),
+            entity_id: entity_id.to_owned(),
+            natural_key: natural_key.to_owned(),
+            payload_json: payload.to_string(),
+            actor_proof_json: None,
+            urgent,
+            created_at: None,
+        },
+        Some(&sk),
+    )
+}
+
+fn emit_signal_outbox_with_ctx(
+    conn: &Connection,
+    ctx: &OutboxSignerContext,
+    signal_id: &str,
+    urgent: bool,
+) -> StoreResult<()> {
+    let payload = build_signal_sync_payload(conn, signal_id)?;
+    let _ = emit_outbox_with_ctx(
+        conn,
+        ctx,
+        "algedonic_signals",
+        signal_id,
+        signal_id,
+        &payload,
+        urgent,
+    )?;
+    Ok(())
+}
+
+fn row_to_sqlite_territory(r: &rusqlite::Row<'_>) -> rusqlite::Result<TerritoryOut> {
+    let meta_raw: Option<String> = r.get("metadata_json")?;
+    let metadata = meta_raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    Ok(TerritoryOut {
+        id: r.get("id")?,
+        parent_id: r.get("parent_id")?,
+        level: r.get("level")?,
+        name: r.get("name")?,
+        ibge_code: r.get("ibge_code")?,
+        geometry_ref: r.get("geometry_ref")?,
+        centroid_lat: r.get("centroid_lat")?,
+        centroid_lon: r.get("centroid_lon")?,
+        metadata,
+    })
+}
+
 impl TerritoryStorePort for SqliteCivicStore {
+    fn list_policy_domains<'a>(&'a self) -> BoxFuture<'a, StoreResult<Vec<PolicyDomainOut>>> {
+        Box::pin(self.run_read(list_domains))
+    }
+
+    fn list_territories<'a>(
+        &'a self,
+        level: Option<&'a str>,
+        parent_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Vec<TerritoryOut>>> {
+        let lvl = level.map(str::to_owned);
+        let pid = parent_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| list_territories(conn, lvl.as_deref(), pid.as_deref())))
+    }
+
+    fn list_territories_in_subtree<'a>(
+        &'a self,
+        root_territory_id: &'a str,
+        level: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Vec<TerritoryOut>>> {
+        let root = root_territory_id.to_owned();
+        let lvl = level.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| list_territories_in_subtree(conn, &root, lvl.as_deref())))
+    }
+
+    fn get_territory_by_id<'a>(
+        &'a self,
+        territory_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<TerritoryOut>>> {
+        let tid = territory_id.to_owned();
+        Box::pin(self.run_read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT * FROM territories WHERE id = ?1",
+                    [&tid],
+                    row_to_sqlite_territory,
+                )
+                .optional()?;
+            Ok(row)
+        }))
+    }
+
+    fn get_territory_ancestry<'a>(
+        &'a self,
+        territory_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        let tid = territory_id.to_owned();
+        Box::pin(self.run_read(move |conn| get_territory_ancestry(conn, &tid)))
+    }
+
+    fn resolve_territory_by_name<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        municipality_id: Option<&'a str>,
+        city_name: Option<&'a str>,
+        uf: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Option<String>>> {
+        let tid_in = territory_id.map(str::to_owned);
+        let mid_in = municipality_id.map(str::to_owned);
+        let city_in = city_name.map(str::to_owned);
+        let uf_in = uf.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            for candidate in [tid_in.as_deref(), mid_in.as_deref()].into_iter().flatten() {
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)",
+                            [trimmed],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if exists {
+                        return Ok(Some(trimmed.to_owned()));
+                    }
+                }
+            }
+            if let Some(city) = city_in.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(uf_str) = uf_in.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let uf_upper = uf_str.to_ascii_uppercase();
+                    let slug_prefix = format!("br-{}-", uf_str.to_ascii_lowercase());
+                    let found: Option<String> = conn
+                        .query_row(
+                            "SELECT id FROM territories
+                             WHERE level = 'municipality'
+                               AND lower(name) = lower(?1)
+                               AND (id LIKE ?2 || '%' OR upper(coalesce(json_extract(metadata_json, '$.uf'), '')) = ?3)
+                             LIMIT 1",
+                            params![city, slug_prefix, uf_upper],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                }
+                let found: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM territories WHERE level = 'municipality' AND lower(name) = lower(?1) LIMIT 1",
+                        [city],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+            Ok(None)
+        }))
+    }
+
+    fn resolve_municipality_info<'a>(
+        &'a self,
+        territory_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<ResolvedMunicipalityOut>>> {
+        let tid = territory_id.trim().to_owned();
+        Box::pin(self.run_read(move |conn| {
+            if tid.is_empty() {
+                return Ok(None);
+            }
+            #[derive(Clone)]
+            struct RowData {
+                id: String,
+                parent_id: Option<String>,
+                level: String,
+                name: String,
+                ibge_code: Option<String>,
+                centroid_lat: Option<f64>,
+                centroid_lon: Option<f64>,
+                metadata_json: String,
+            }
+
+            let fetch_row = |id_lookup: &str| -> StoreResult<Option<RowData>> {
+                Ok(conn
+                    .query_row(
+                        "SELECT id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json
+                         FROM territories WHERE id = ?1",
+                        [id_lookup],
+                        |r| {
+                            Ok(RowData {
+                                id: r.get(0)?,
+                                parent_id: r.get(1)?,
+                                level: r.get(2)?,
+                                name: r.get(3)?,
+                                ibge_code: r.get(4)?,
+                                centroid_lat: r.get(5)?,
+                                centroid_lon: r.get(6)?,
+                                metadata_json: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?)
+            };
+
+            let fetch_by_ibge = |ibge_lookup: &str| -> StoreResult<Option<RowData>> {
+                Ok(conn
+                    .query_row(
+                        "SELECT id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json
+                         FROM territories WHERE ibge_code = ?1 AND level = 'municipality' LIMIT 1",
+                        [ibge_lookup],
+                        |r| {
+                            Ok(RowData {
+                                id: r.get(0)?,
+                                parent_id: r.get(1)?,
+                                level: r.get(2)?,
+                                name: r.get(3)?,
+                                ibge_code: r.get(4)?,
+                                centroid_lat: r.get(5)?,
+                                centroid_lon: r.get(6)?,
+                                metadata_json: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?)
+            };
+
+            let found_row = match fetch_row(&tid)? {
+                Some(row) => Some(row),
+                None if tid.len() == 7 && tid.chars().all(|c| c.is_ascii_digit()) => {
+                    fetch_by_ibge(&tid)?
+                }
+                None => None,
+            };
+
+            if let Some(mut cur) = found_row {
+                let sub_lat = cur.centroid_lat;
+                let sub_lon = cur.centroid_lon;
+                for _ in 0..4 {
+                    if cur.level == "municipality" || cur.level == "state" || cur.level == "country"
+                    {
+                        break;
+                    }
+                    let Some(parent) = cur.parent_id.as_deref() else {
+                        break;
+                    };
+                    if let Some(parent_row) = fetch_row(parent)? {
+                        cur = parent_row;
+                    } else {
+                        break;
+                    }
+                }
+
+                let meta_val = serde_json::from_str::<Value>(&cur.metadata_json).ok();
+                let mut uf = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("uf").and_then(Value::as_str))
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| s.len() == 2)
+                    .or_else(|| {
+                        cur.parent_id
+                            .as_deref()
+                            .and_then(|p| p.strip_prefix("br-"))
+                            .filter(|s| s.len() == 2)
+                            .map(str::to_ascii_uppercase)
+                    });
+
+                if uf.is_none() && cur.level == "state" {
+                    uf = cur
+                        .id
+                        .strip_prefix("br-")
+                        .filter(|s| s.len() == 2)
+                        .map(str::to_ascii_uppercase);
+                }
+
+                let mut state_name: Option<String> = None;
+                let mut region: Option<String> = None;
+                let mut lat = cur.centroid_lat.or(sub_lat);
+                let mut lon = cur.centroid_lon.or(sub_lon);
+
+                if let Some(ref ibge) = cur.ibge_code
+                    && let Ok((c_uf, c_st, c_reg, c_lat, c_lon)) = conn.query_row(
+                        "SELECT uf, state_name, region_name, centroid_lat, centroid_lon
+                         FROM municipalities_catalog WHERE ibge_code = ?1",
+                        [ibge],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<f64>>(3)?,
+                                r.get::<_, Option<f64>>(4)?,
+                            ))
+                        },
+                    )
+                {
+                    uf = Some(c_uf);
+                    state_name = Some(c_st);
+                    region = Some(c_reg);
+                    if lat.is_none() {
+                        lat = c_lat;
+                    }
+                    if lon.is_none() {
+                        lon = c_lon;
+                    }
+                }
+
+                return Ok(Some(ResolvedMunicipalityOut {
+                    requested_territory_id: tid,
+                    municipality_id: cur.id,
+                    city_name: cur.name,
+                    uf,
+                    state_name,
+                    region,
+                    ibge_code: cur.ibge_code,
+                    lat,
+                    lon,
+                }));
+            }
+
+            if tid.len() == 7
+                && tid.chars().all(|c| c.is_ascii_digit())
+                && let Ok((name, uf, state_name, region, c_lat, c_lon)) = conn.query_row(
+                    "SELECT name, uf, state_name, region_name, centroid_lat, centroid_lon
+                     FROM municipalities_catalog WHERE ibge_code = ?1",
+                    [&tid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<f64>>(4)?,
+                            r.get::<_, Option<f64>>(5)?,
+                        ))
+                    },
+                )
+            {
+                let mun_id = format!("br-{}-{tid}", uf.to_ascii_lowercase());
+                return Ok(Some(ResolvedMunicipalityOut {
+                    requested_territory_id: tid.clone(),
+                    municipality_id: mun_id,
+                    city_name: name,
+                    uf: Some(uf),
+                    state_name: Some(state_name),
+                    region: Some(region),
+                    ibge_code: Some(tid),
+                    lat: c_lat,
+                    lon: c_lon,
+                }));
+            }
+
+            Ok(None)
+        }))
+    }
+
     fn get_territory_dossier<'a>(
         &'a self,
         territory_id: &'a str,
@@ -113,6 +543,103 @@ impl TerritoryStorePort for SqliteCivicStore {
     ) -> BoxFuture<'a, StoreResult<TerritoryProvenanceReportOut>> {
         let tid = territory_id.to_owned();
         Box::pin(self.run_read(move |conn| get_territory_provenance(conn, &tid)))
+    }
+
+    fn list_facilities<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        facility_type: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Vec<PublicFacilityOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        let ft = facility_type.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_facilities(conn, tid.as_deref(), ft.as_deref(), dom.as_deref())
+        }))
+    }
+
+    fn list_authorities<'a>(
+        &'a self,
+        branch: Option<&'a str>,
+        scope_level: Option<&'a str>,
+        unit_kind: Option<&'a str>,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Vec<AuthorityUnitOut>>> {
+        let br = branch.map(str::to_owned);
+        let sl = scope_level.map(str::to_owned);
+        let uk = unit_kind.map(str::to_owned);
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_authorities(
+                conn,
+                br.as_deref(),
+                sl.as_deref(),
+                uk.as_deref(),
+                tid.as_deref(),
+            )
+        }))
+    }
+
+    fn get_authority_channels<'a>(
+        &'a self,
+        authority_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<Value>>> {
+        let aid = authority_id.to_owned();
+        Box::pin(self.run_read(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT official_channels_json FROM authority_units WHERE id = ?1",
+                    [&aid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw.map(|s| serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({}))))
+        }))
+    }
+
+    fn list_community_orgs<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        verified_only: bool,
+    ) -> BoxFuture<'a, StoreResult<Vec<CommunityOrgOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| list_community_orgs(conn, tid.as_deref(), verified_only)))
+    }
+
+    fn list_active_municipalities<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, StoreResult<Vec<MunicipalitySummaryOut>>> {
+        Box::pin(self.run_read(list_active_municipalities))
+    }
+
+    fn compare_municipalities<'a>(
+        &'a self,
+        territory_ids: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<Vec<MunicipalityComparisonItem>>> {
+        let ids = territory_ids.to_vec();
+        Box::pin(self.run_read(move |conn| compare_municipalities(conn, &ids)))
+    }
+
+    fn get_states_overview<'a>(&'a self) -> BoxFuture<'a, StoreResult<Vec<StateOverviewOut>>> {
+        Box::pin(self.run_read(get_states_overview))
+    }
+
+    fn count_municipalities_catalog<'a>(&'a self) -> BoxFuture<'a, StoreResult<i64>> {
+        Box::pin(self.run_read(count_municipalities_catalog))
+    }
+
+    fn search_municipalities_catalog<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        uf: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<CatalogMunicipalityOut>>> {
+        let q = query.map(str::to_owned);
+        let u = uf.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            search_municipalities_catalog(conn, q.as_deref(), u.as_deref(), limit)
+        }))
     }
 
     fn refresh_territory_snapshot<'a>(
@@ -156,6 +683,655 @@ impl TerritoryStorePort for SqliteCivicStore {
         let eid = entity_id.to_owned();
         Box::pin(self.run_read(move |conn| get_entity_reputation_profile(conn, &et, &eid, min_quorum)))
     }
+
+    fn evaluate_official_outcome_index<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Option<OfficialOutcomeIndexOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| evaluate_official_outcome_index(conn, tid.as_deref())))
+    }
+
+    fn evaluate_structural_load<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<StructuralLoadOut>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| evaluate_structural_load(conn, tid.as_deref())))
+    }
+
+    fn list_top_territory_mandates<'a>(
+        &'a self,
+        territory_id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<TopMandateOut>>> {
+        let tid = territory_id.to_owned();
+        Box::pin(self.run_read(move |conn| list_top_territory_mandates(conn, &tid, limit)))
+    }
+
+    fn resolve_device_location<'a>(
+        &'a self,
+        coords: RawDeviceCoords,
+    ) -> BoxFuture<'a, StoreResult<DeviceLocationResolution>> {
+        Box::pin(self.run_read(move |conn| resolve_device_location(conn, &coords)))
+    }
+
+    fn find_nearest_catalog_municipality<'a>(
+        &'a self,
+        coords: RawDeviceCoords,
+        max_radius_m: u64,
+    ) -> BoxFuture<'a, StoreResult<Option<CatalogCityMatch>>> {
+        Box::pin(self.run_read(move |conn| {
+            find_nearest_catalog_municipality(conn, &coords, max_radius_m)
+        }))
+    }
+
+    fn verify_device_in_territory<'a>(
+        &'a self,
+        territory_id: &'a str,
+        coords: Option<RawDeviceCoords>,
+        facility_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<LocationVerification>> {
+        let tid = territory_id.to_owned();
+        let fid = facility_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            verify_device_in_territory(conn, &tid, coords.as_ref(), fid.as_deref())
+        }))
+    }
+
+    fn register_official_channel<'a>(
+        &'a self,
+        input: &'a RegisterOfficialChannelInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<RegisterOfficialChannelOut>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let org_status: Option<String> = conn
+                .query_row(
+                    "SELECT verification_status FROM community_orgs WHERE id = ?1",
+                    [&inp.community_org_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if org_status.as_deref() != Some("verified") {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: String::from(
+                        "Apenas organizações comunitárias verificadas podem registrar canais oficiais.",
+                    ),
+                });
+            }
+
+            let current_raw: String = conn
+                .query_row(
+                    "SELECT official_channels_json FROM authority_units WHERE id = ?1",
+                    [&inp.authority_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| {
+                    StoreError::NotFound(format!("Autoridade inexistente: {}", inp.authority_id))
+                })?;
+
+            let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(&current_raw)
+                .unwrap_or_default();
+            let now = utc_now_iso();
+            map.insert(inp.channel_type.clone(), Value::String(inp.channel_value.clone()));
+            map.insert(String::from("dominio_validado"), Value::Bool(true));
+            map.insert(
+                String::from("verified_by_org"),
+                Value::String(inp.community_org_id.clone()),
+            );
+            map.insert(String::from("verified_at"), Value::String(now.clone()));
+            let new_json = Value::Object(map).to_string();
+
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE authority_units SET official_channels_json = ?1 WHERE id = ?2",
+                params![new_json, inp.authority_id],
+            )?;
+
+            let primary_terr: Option<String> = tx
+                .query_row(
+                    "SELECT territory_id FROM authority_territories WHERE authority_unit_id = ?1 LIMIT 1",
+                    [&inp.authority_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(ref tid) = primary_terr {
+                upsert_data_provenance(
+                    &tx,
+                    tid,
+                    "F",
+                    "canais_institucionais_verificados",
+                    "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
+                    "ingested",
+                    Some(2026),
+                    1,
+                    Some(&inp.channel_value),
+                    None,
+                    &format!(
+                        "Canal '{}' validado para {} por {}.",
+                        inp.channel_type, inp.authority_id, inp.community_org_id
+                    ),
+                    &now,
+                )?;
+            }
+
+            let entry = append_event(
+                &tx,
+                "official_channel_verified",
+                &inp.authority_id,
+                &json!({
+                    "authority_unit_id": inp.authority_id,
+                    "channel_type": inp.channel_type,
+                    "channel_value": inp.channel_value,
+                    "verified_by_org": inp.community_org_id,
+                    "justification": inp.justification,
+                }),
+                Some(&now),
+            )?;
+            tx.commit()?;
+
+            if let Some(ref ctx) = ctx_opt {
+                let _ = emit_outbox_with_ctx(
+                    conn,
+                    ctx,
+                    "authority_official_channel_registered",
+                    &inp.authority_id,
+                    &format!("{}:{}", inp.authority_id, inp.channel_type),
+                    &json!({
+                        "authority_unit_id": inp.authority_id,
+                        "channel_type": inp.channel_type,
+                        "channel_value": inp.channel_value,
+                        "community_org_id": inp.community_org_id,
+                        "verified_at": now,
+                    }),
+                    false,
+                )?;
+            }
+
+            Ok(RegisterOfficialChannelOut {
+                authority_unit_id: inp.authority_id,
+                official_channels: serde_json::from_str::<Value>(&new_json)
+                    .unwrap_or_else(|_| json!({})),
+                ledger_seq: entry.seq,
+                entry_hash: entry.entry_hash,
+            })
+        }))
+    }
+
+    fn sync_notifications_for_territory<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<usize>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| sync_notifications_from_data(conn, tid.as_deref())))
+    }
+}
+
+impl SignalStorePort for SqliteCivicStore {
+    fn preview_routing<'a>(
+        &'a self,
+        territory_id: &'a str,
+        facility_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        demand_nature: &'a str,
+        federative_sphere: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<PreviewRoutingOut>> {
+        let tid = territory_id.to_owned();
+        let fid = facility_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        let nat = demand_nature.to_owned();
+        let sph = federative_sphere.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            let (domain_code, sphere, managing_auth_id) = infer_dimensions_from_facility(
+                conn,
+                fid.as_deref(),
+                dom.as_deref(),
+                sph.as_deref(),
+            )?;
+            let targets = resolve_matrix_targets(
+                conn,
+                &tid,
+                &domain_code,
+                &nat,
+                &sphere,
+                managing_auth_id.as_deref(),
+            )?;
+            Ok(PreviewRoutingOut {
+                policy_domain_code: domain_code,
+                federative_sphere: sphere,
+                managing_authority_id: managing_auth_id,
+                targets,
+            })
+        }))
+    }
+
+    fn get_signal_routing_context<'a>(
+        &'a self,
+        signal_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<SignalRoutingContextOut>> {
+        let sid = signal_id.to_owned();
+        Box::pin(self.run_read(move |conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT territory_id, reporter_pseudonym_hash FROM algedonic_signals WHERE id = ?1",
+                    [&sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((territory_id, reporter_pseudonym_hash)) = row else {
+                return Err(StoreError::NotFound(format!("Sinal inexistente: {sid}")));
+            };
+            Ok(SignalRoutingContextOut {
+                territory_id,
+                reporter_pseudonym_hash,
+            })
+        }))
+    }
+
+    fn submit_signal<'a>(
+        &'a self,
+        input: &'a SubmitSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let urgent = inp.severity >= 4;
+            let receipt = submit_signal(conn, &inp, None)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &receipt.signal_id, urgent)?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn list_signals<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        trust_tier: Option<&'a str>,
+        min_stage: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<SignalSummaryOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        let tier = trust_tier.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_signals(
+                conn,
+                tid.as_deref(),
+                dom.as_deref(),
+                tier.as_deref(),
+                min_stage,
+                limit,
+            )
+        }))
+    }
+
+    fn find_similar_open_signals<'a>(
+        &'a self,
+        territory_id: &'a str,
+        policy_domain_code: Option<&'a str>,
+        facility_id: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<SimilarSignalOut>>> {
+        let tid = territory_id.to_owned();
+        let dom = policy_domain_code.map(str::to_owned);
+        let fid = facility_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            find_similar_open_signals(conn, &tid, dom.as_deref(), fid.as_deref(), limit)
+        }))
+    }
+
+    fn get_signal_detail<'a>(
+        &'a self,
+        signal_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<SignalDetailOut>> {
+        let sid = signal_id.to_owned();
+        Box::pin(self.run_read(move |conn| get_signal_detail(conn, &sid)))
+    }
+
+    fn corroborate_signal<'a>(
+        &'a self,
+        signal_id: &'a str,
+        corroborator_type: &'a str,
+        corroborator_ref_hash: &'a str,
+        community_org_id: Option<&'a str>,
+        note: Option<&'a str>,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
+        let sid = signal_id.to_owned();
+        let ctype = corroborator_type.to_owned();
+        let chash = corroborator_ref_hash.to_owned();
+        let oid = community_org_id.map(str::to_owned);
+        let n = note.map(str::to_owned);
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let receipt = corroborate_signal(
+                conn,
+                &sid,
+                &ctype,
+                &chash,
+                oid.as_deref(),
+                n.as_deref(),
+                None,
+            )?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(
+                    conn,
+                    ctx,
+                    &sid,
+                    receipt.current_escalation_stage >= 2,
+                )?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn add_co_responsible_authority<'a>(
+        &'a self,
+        signal_id: &'a str,
+        authority_unit_id: &'a str,
+        raci_role: &'a str,
+        activation_stage: i64,
+        added_by_org_id: &'a str,
+        justification: &'a str,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let sid = signal_id.to_owned();
+        let aid = authority_unit_id.to_owned();
+        let role = raci_role.to_owned();
+        let org = added_by_org_id.to_owned();
+        let just = justification.to_owned();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let entry = add_co_responsible_authority(
+                conn,
+                &sid,
+                &aid,
+                &role,
+                activation_stage,
+                &org,
+                &just,
+            )?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &sid, false)?;
+            }
+            Ok(entry)
+        }))
+    }
+
+    fn generate_verifiable_dossier<'a>(
+        &'a self,
+        signal_id: &'a str,
+        keypair: Option<Arc<HybridKeypair>>,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        let sid = signal_id.to_owned();
+        Box::pin(self.run_write(move |conn| {
+            generate_verifiable_dossier(conn, &sid, keypair.as_deref())
+        }))
+    }
+
+    fn get_signal_dispatch_context<'a>(
+        &'a self,
+        signal_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<SignalDispatchContextOut>> {
+        let sid = signal_id.to_owned();
+        Box::pin(self.run_read(move |conn| {
+            let detail = get_signal_detail(conn, &sid)?;
+            let structural_load =
+                evaluate_structural_load(conn, Some(&detail.signal.territory_id))?;
+            let top_legislators =
+                list_top_territory_mandates(conn, &detail.signal.territory_id, 3)?;
+
+            let (ledger_seq, ledger_hash): (i64, String) = conn
+                .query_row(
+                    "SELECT seq, entry_hash FROM audit_ledger WHERE entity_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    [&sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .unwrap_or_else(|| (0, String::from(GENESIS_HASH)));
+
+            let mut authority_channels = BTreeMap::new();
+            for t in &detail.targets {
+                if authority_channels.contains_key(&t.authority_unit_id) {
+                    continue;
+                }
+                let raw: String = conn
+                    .query_row(
+                        "SELECT official_channels_json FROM authority_units WHERE id = ?1",
+                        [&t.authority_unit_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| String::from("{}"));
+                let val = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+                authority_channels.insert(t.authority_unit_id.clone(), val);
+            }
+
+            Ok(SignalDispatchContextOut {
+                detail,
+                structural_load,
+                top_legislators,
+                ledger_seq,
+                ledger_hash,
+                authority_channels,
+            })
+        }))
+    }
+
+    fn record_authority_response<'a>(
+        &'a self,
+        signal_id: &'a str,
+        authority_unit_id: &'a str,
+        summary: &'a str,
+        evidence_hash: Option<&'a str>,
+        verified_by_authority: bool,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let sid = signal_id.to_owned();
+        let aid = authority_unit_id.to_owned();
+        let sum = summary.to_owned();
+        let ev = evidence_hash.map(str::to_owned);
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let entry = record_authority_response(
+                conn,
+                &sid,
+                &aid,
+                &sum,
+                ev.as_deref(),
+                verified_by_authority,
+            )?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &sid, false)?;
+            }
+            Ok(entry)
+        }))
+    }
+
+    fn contest_authority_response<'a>(
+        &'a self,
+        signal_id: &'a str,
+        community_org_id: &'a str,
+        contested_authority_id: &'a str,
+        summary: &'a str,
+        evidence_hash: Option<&'a str>,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let sid = signal_id.to_owned();
+        let oid = community_org_id.to_owned();
+        let caid = contested_authority_id.to_owned();
+        let sum = summary.to_owned();
+        let ev = evidence_hash.map(str::to_owned);
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let entry = contest_authority_response(
+                conn,
+                &sid,
+                &oid,
+                &caid,
+                &sum,
+                ev.as_deref(),
+            )?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &sid, true)?;
+            }
+            Ok(entry)
+        }))
+    }
+
+    fn escalate_overdue_signal<'a>(
+        &'a self,
+        signal_id: &'a str,
+        summary: &'a str,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let sid = signal_id.to_owned();
+        let sum = summary.to_owned();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let entry = escalate_overdue_signal(conn, &sid, &sum)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &sid, true)?;
+            }
+            Ok(entry)
+        }))
+    }
+
+    fn confirm_community_resolution<'a>(
+        &'a self,
+        signal_id: &'a str,
+        community_org_id: &'a str,
+        summary: &'a str,
+        evidence_hash: Option<&'a str>,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let sid = signal_id.to_owned();
+        let oid = community_org_id.to_owned();
+        let sum = summary.to_owned();
+        let ev = evidence_hash.map(str::to_owned);
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let entry = confirm_community_resolution(conn, &sid, &oid, &sum, ev.as_deref())?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &sid, false)?;
+            }
+            Ok(entry)
+        }))
+    }
+
+    fn submit_community_attestation<'a>(
+        &'a self,
+        input: &'a CommunityAttestationInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<CommunityAttestationReceipt>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let receipt = submit_community_attestation(conn, &inp)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(
+                    conn,
+                    ctx,
+                    &inp.signal_id,
+                    inp.action_kind == "contest",
+                )?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn get_survival_clock_inputs<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<SurvivalClockInputs>> {
+        let scope = territory_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            let scope_tid = scope.as_deref();
+            let response_latencies: Vec<(String, String)> = if let Some(tid) = scope_tid {
+                let sql = format!(
+                    "SELECT s.created_at, ae.created_at
+                     FROM authority_events ae
+                     JOIN algedonic_signals s ON s.id = ae.signal_id
+                     WHERE ae.event_kind = 'authority_response'
+                       AND s.territory_id IN ({TERRITORY_SUBTREE_SQL})
+                     ORDER BY ae.created_at DESC LIMIT 200"
+                );
+                conn.prepare(&sql)?
+                    .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                conn.prepare(
+                    "SELECT s.created_at, ae.created_at
+                     FROM authority_events ae
+                     JOIN algedonic_signals s ON s.id = ae.signal_id
+                     WHERE ae.event_kind = 'authority_response'
+                     ORDER BY ae.created_at DESC LIMIT 200",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let active_sla_days: Vec<i64> = if let Some(tid) = scope_tid {
+                let sql = format!(
+                    "SELECT DISTINCT u.sla_days
+                     FROM authority_units u
+                     JOIN authority_territories at ON at.authority_unit_id = u.id
+                     WHERE u.active = 1 AND at.territory_id IN ({TERRITORY_SUBTREE_SQL})"
+                );
+                conn.prepare(&sql)?
+                    .query_map([tid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                conn.prepare("SELECT sla_days FROM authority_units WHERE active = 1")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let open_signals: Vec<(i64, String, Option<String>)> = if let Some(tid) = scope_tid {
+                let sql = format!(
+                    "SELECT severity, policy_domain_code, sla_due_at
+                     FROM algedonic_signals
+                     WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
+                );
+                conn.prepare(&sql)?
+                    .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                conn.prepare(
+                    "SELECT severity, policy_domain_code, sla_due_at
+                     FROM algedonic_signals
+                     WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+            Ok(SurvivalClockInputs {
+                response_latencies,
+                active_sla_days,
+                open_signals,
+            })
+        }))
+    }
 }
 
 impl LedgerStorePort for SqliteCivicStore {
@@ -173,11 +1349,67 @@ impl LedgerStorePort for SqliteCivicStore {
         Box::pin(self.run_read(latest_checkpoint))
     }
 
+    fn create_signed_checkpoint<'a>(
+        &'a self,
+        external_anchor_ref: Option<&'a str>,
+        keypair: Option<Arc<HybridKeypair>>,
+        created_at: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>> {
+        let anchor = external_anchor_ref.map(str::to_owned);
+        let ts = created_at.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| {
+            create_signed_checkpoint(conn, anchor.as_deref(), keypair.as_deref(), ts.as_deref())
+        }))
+    }
+
     fn get_checkpoint_proof<'a>(
         &'a self,
         checkpoint_id: i64,
     ) -> BoxFuture<'a, StoreResult<CheckpointProofBundle>> {
         Box::pin(self.run_read(move |conn| get_checkpoint_proof(conn, checkpoint_id)))
+    }
+
+    fn append_event<'a>(
+        &'a self,
+        event_type: &'a str,
+        entity_id: &'a str,
+        payload: &'a Value,
+        created_at: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
+        let et = event_type.to_owned();
+        let eid = entity_id.to_owned();
+        let pl = payload.clone();
+        let ts = created_at.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| append_event(conn, &et, &eid, &pl, ts.as_deref())))
+    }
+
+    fn consume_capability<'a>(
+        &'a self,
+        capability_id_hex: &'a str,
+        expires_at: &'a str,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<bool>> {
+        let cap = capability_id_hex.to_owned();
+        let exp = expires_at.to_owned();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let fresh = consume_capability(conn, &cap, &exp)?;
+            if fresh && let Some(ref ctx) = ctx_opt {
+                let _ = emit_outbox_with_ctx(
+                    conn,
+                    ctx,
+                    "consumed_capabilities",
+                    &cap,
+                    &cap,
+                    &json!({
+                        "capability_id": cap,
+                        "expires_at": exp,
+                    }),
+                    false,
+                )?;
+            }
+            Ok(fresh)
+        }))
     }
 }
 
@@ -193,6 +1425,121 @@ impl CapitalStorePort for SqliteCivicStore {
         let tid = territory_id.map(str::to_owned);
         Box::pin(self.run_read(move |conn| {
             list_equivocation_certificates(conn, et.as_deref(), eid.as_deref(), tid.as_deref())
+        }))
+    }
+
+    fn list_contracts_with_audit_scoped<'a>(
+        &'a self,
+        contractor_id: Option<&'a str>,
+        authority_unit_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        territory_id: Option<&'a str>,
+        divergence_only: bool,
+    ) -> BoxFuture<'a, StoreResult<Vec<ContractAuditOut>>> {
+        let cid = contractor_id.map(str::to_owned);
+        let aid = authority_unit_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_contracts_with_audit_scoped(
+                conn,
+                cid.as_deref(),
+                aid.as_deref(),
+                dom.as_deref(),
+                tid.as_deref(),
+                divergence_only,
+            )
+        }))
+    }
+
+    fn get_silent_high_value_audit_queue_scoped<'a>(
+        &'a self,
+        min_value_cents: Option<i64>,
+        territory_id: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<ContractAuditOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            get_silent_high_value_audit_queue_scoped(conn, min_value_cents, tid.as_deref(), limit)
+        }))
+    }
+
+    fn get_loa_execution<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        fiscal_year: Option<i64>,
+    ) -> BoxFuture<'a, StoreResult<Vec<LoaExecutionOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            get_loa_execution(conn, tid.as_deref(), dom.as_deref(), fiscal_year)
+        }))
+    }
+
+    fn list_parliamentary_amendments<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        policy_domain_code: Option<&'a str>,
+        fiscal_year: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<ParliamentaryAmendmentOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        let dom = policy_domain_code.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_parliamentary_amendments(conn, tid.as_deref(), dom.as_deref(), fiscal_year, limit)
+        }))
+    }
+
+    fn evaluate_qsa_risk_alerts<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Vec<QsaRiskAlertOut>>> {
+        let tid = territory_id.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| evaluate_qsa_risk_alerts(conn, tid.as_deref())))
+    }
+
+    fn record_s3star_field_audit_or_quorum<'a>(
+        &'a self,
+        input: &'a RecordFieldAuditInput,
+    ) -> BoxFuture<'a, StoreResult<FieldAuditQuorumOut>> {
+        let inp = input.clone();
+        Box::pin(self.run_write(move |conn| record_s3star_field_audit_or_quorum(conn, &inp)))
+    }
+
+    fn get_territory_fiscal_summary<'a>(
+        &'a self,
+        territory_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<TerritoryFiscalSummaryOut>> {
+        let tid = territory_id.to_owned();
+        Box::pin(self.run_read(move |conn| {
+            let (contracts_count, contracts_brl): (i64, f64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(initial_value_cents + amendments_value_cents), 0) / 100.0
+                     FROM public_contracts WHERE territory_id = ?1",
+                    [&tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0.0));
+
+            let (loa_auth_brl, loa_paid_brl): (f64, f64) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(authorized_cents), 0) / 100.0,
+                            COALESCE(SUM(paid_cents), 0) / 100.0
+                     FROM budget_execution_loa
+                     WHERE territory_id = ?1
+                       AND fiscal_year = (SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1)",
+                    [&tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0.0, 0.0));
+
+            Ok(TerritoryFiscalSummaryOut {
+                contracts_count,
+                contracts_brl,
+                loa_auth_brl,
+                loa_paid_brl,
+            })
         }))
     }
 }
@@ -216,6 +1563,170 @@ impl RehabGovernancePort for SqliteCivicStore {
         let vid = voter_org_id.to_owned();
         let digest = fraud_digest_hex.to_owned();
         Box::pin(self.run_write(move |conn| vote_osc_quarantine(conn, &oid, &vid, &digest, None)))
+    }
+}
+
+impl NotificationStorePort for SqliteCivicStore {
+    fn list_algedonic_notifications<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        polarity: Option<&'a str>,
+        category: Option<&'a str>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<AlgedonicNotificationsFeedOut>> {
+        let tid = territory_id.map(str::to_owned);
+        let pol = polarity.map(str::to_owned);
+        let cat = category.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_algedonic_notifications(
+                conn,
+                &NotificationQuery {
+                    territory_id: tid.as_deref(),
+                    polarity: pol.as_deref(),
+                    category: cat.as_deref(),
+                    before_id,
+                    limit,
+                },
+            )
+        }))
+    }
+}
+
+impl VaultStorePort for SqliteCivicStore {
+    fn seal_temporal_vault_evidence<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        input: &'a SealVaultInput,
+    ) -> BoxFuture<'a, StoreResult<VaultSealReceiptOut>> {
+        let inp = input.clone();
+        Box::pin(self.run_write(move |conn| seal_temporal_vault_evidence(conn, kp.as_ref(), &inp)))
+    }
+
+    fn verify_temporal_vault_seal<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        seal_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<VaultVerificationOut>> {
+        let sid = seal_id.to_owned();
+        Box::pin(self.run_read(move |conn| verify_temporal_vault_seal(conn, kp.as_ref(), &sid)))
+    }
+}
+
+impl FederationStorePort for SqliteCivicStore {
+    fn upsert_federation_peer<'a>(
+        &'a self,
+        peer: &'a FederationPeerRow,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let p = peer.clone();
+        Box::pin(self.run_write(move |conn| upsert_federation_peer(conn, &p)))
+    }
+
+    fn fetch_outbox_since<'a>(
+        &'a self,
+        since_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<FederationOutboxEvent>>> {
+        Box::pin(self.run_read(move |conn| fetch_outbox_since(conn, since_seq, limit)))
+    }
+
+    fn apply_federated_events_batch<'a>(
+        &'a self,
+        events: &'a [FederationOutboxEvent],
+    ) -> BoxFuture<'a, StoreResult<ApplyFederatedBatchOut>> {
+        let evs = events.to_vec();
+        Box::pin(self.run_write(move |conn| {
+            let trusted = trusted_peer_keys_from_db(conn)?;
+            let mut applied_count = 0usize;
+            let mut equivocations_detected = 0usize;
+            let mut outcomes: Vec<ApplyFederatedEventOutcome> = Vec::with_capacity(evs.len());
+            for ev in &evs {
+                let outcome = apply_federated_event(conn, ev, &trusted)?;
+                if outcome.applied {
+                    applied_count += 1;
+                }
+                if outcome.equivocation_detected {
+                    equivocations_detected += 1;
+                }
+                let _ = advance_peer_cursor(conn, &ev.origin_node_id, ev.seq)?;
+                outcomes.push(outcome);
+            }
+            Ok(ApplyFederatedBatchOut {
+                applied_count,
+                equivocations_detected,
+                outcomes,
+            })
+        }))
+    }
+
+    fn emit_outbox_event<'a>(
+        &'a self,
+        outbox_ctx: &'a OutboxSignerContext,
+        event_type: &'a str,
+        entity_id: &'a str,
+        natural_key: &'a str,
+        payload: &'a Value,
+        urgent: bool,
+    ) -> BoxFuture<'a, StoreResult<FederationOutboxEvent>> {
+        let ctx = outbox_ctx.clone();
+        let et = event_type.to_owned();
+        let eid = entity_id.to_owned();
+        let nk = natural_key.to_owned();
+        let pl = payload.clone();
+        Box::pin(self.run_write(move |conn| {
+            emit_outbox_with_ctx(conn, &ctx, &et, &eid, &nk, &pl, urgent)
+        }))
+    }
+
+    fn create_frost_checkpoint<'a>(
+        &'a self,
+        checkpoint_id: &'a str,
+        territory_scope: &'a str,
+        threshold: u16,
+        total_signers: u16,
+        assembly_id_hex: &'a str,
+        ucan_cid_hex: &'a str,
+        attempt: u64,
+        external_anchor_ref: Option<&'a str>,
+        kp: Arc<HybridKeypair>,
+    ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>> {
+        let cpid = checkpoint_id.to_owned();
+        let scope = territory_scope.to_owned();
+        let aid_hex = assembly_id_hex.to_owned();
+        let ucid_hex = ucan_cid_hex.to_owned();
+        let anchor = external_anchor_ref.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| {
+            let tx = conn.transaction()?;
+            let last_end: Option<i64> = tx
+                .query_row("SELECT MAX(seq_end) FROM ledger_checkpoints", [], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let max_seq: Option<i64> = tx
+                .query_row("SELECT MAX(seq) FROM audit_ledger", [], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let has_new_entries = max_seq.is_some_and(|m| m > last_end.unwrap_or(0));
+            if !has_new_entries {
+                append_event(
+                    &tx,
+                    "federated_frost_ceremony",
+                    &cpid,
+                    &json!({
+                        "checkpoint_id": cpid,
+                        "territory_scope": scope,
+                        "threshold": threshold,
+                        "total_signers": total_signers,
+                        "assembly_id_hex": aid_hex,
+                        "ucan_cid_hex": ucid_hex,
+                        "attempt": attempt,
+                    }),
+                    None,
+                )?;
+            }
+            let cp = create_signed_checkpoint(&tx, anchor.as_deref(), Some(kp.as_ref()), None)?;
+            tx.commit()?;
+            Ok(cp)
+        }))
     }
 }
 
@@ -269,6 +1780,7 @@ impl CivicOltpStore for SqliteCivicStore {
 pub struct SqliteIdentityStore {
     identity_db_path: PathBuf,
     civic_db_path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl SqliteIdentityStore {
@@ -277,7 +1789,76 @@ impl SqliteIdentityStore {
         Self {
             identity_db_path,
             civic_db_path,
+            write_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    async fn run_id_read<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    {
+        let id_path = self.identity_db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let id_conn = open_identity_connection(&id_path)?;
+            f(&id_conn)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))?
+    }
+
+    async fn run_id_write<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    {
+        let id_path = self.identity_db_path.clone();
+        let lock = Arc::clone(&self.write_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id_conn = open_identity_connection(&id_path)?;
+            f(&id_conn)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))?
+    }
+
+    async fn run_dual_read<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection, &Connection) -> StoreResult<T> + Send + 'static,
+    {
+        let id_path = self.identity_db_path.clone();
+        let pub_path = self.civic_db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let id_conn = open_identity_connection(&id_path)?;
+            let pub_conn = open_readonly_connection(&pub_path)?;
+            f(&id_conn, &pub_conn)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task dual: {e}")))?
+    }
+
+    async fn run_dual_write<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection, &Connection) -> StoreResult<T> + Send + 'static,
+    {
+        let id_path = self.identity_db_path.clone();
+        let pub_path = self.civic_db_path.clone();
+        let lock = Arc::clone(&self.write_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id_conn = open_identity_connection(&id_path)?;
+            let pub_conn = open_readonly_connection(&pub_path)?;
+            f(&id_conn, &pub_conn)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task dual: {e}")))?
     }
 }
 
@@ -286,16 +1867,8 @@ impl IdentityVaultStore for SqliteIdentityStore {
         &'a self,
         raw_token: &'a str,
     ) -> BoxFuture<'a, StoreResult<Option<CitizenAccount>>> {
-        let id_path = self.identity_db_path.clone();
         let tok = raw_token.to_owned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let id_conn = open_identity_connection(&id_path)?;
-                get_citizen_by_token(&id_conn, &tok)
-            })
-            .await
-            .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))?
-        })
+        Box::pin(self.run_id_read(move |id_conn| get_citizen_by_token(id_conn, &tok)))
     }
 
     fn check_territory_eligibility<'a>(
@@ -303,18 +1876,229 @@ impl IdentityVaultStore for SqliteIdentityStore {
         account: &'a CitizenAccount,
         target_territory_id: &'a str,
     ) -> BoxFuture<'a, StoreResult<EligibilityResult>> {
-        let id_path = self.identity_db_path.clone();
-        let pub_path = self.civic_db_path.clone();
         let acc = account.clone();
         let target = target_territory_id.to_owned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let id_conn = open_identity_connection(&id_path)?;
-                let pub_conn = open_readonly_connection(&pub_path)?;
-                check_territory_eligibility(&id_conn, &pub_conn, &acc, &target)
-            })
-            .await
-            .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de elegibilidade: {e}")))?
-        })
+        Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
+            check_territory_eligibility(id_conn, pub_conn, &acc, &target)
+        }))
+    }
+
+    fn register_citizen_account_only<'a>(
+        &'a self,
+        input: RegisterCitizenInput,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<CitizenAccount>> {
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            register_citizen_account_only(id_conn, pub_conn, input, &salt)
+        }))
+    }
+
+    fn register_citizen<'a>(
+        &'a self,
+        input: RegisterCitizenInput,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String, String)>> {
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            register_citizen(id_conn, pub_conn, input, &salt)
+        }))
+    }
+
+    fn verify_citizen_credentials<'a>(
+        &'a self,
+        identifier_raw: &'a str,
+        password: &'a str,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<CitizenAccount>> {
+        let id_raw = identifier_raw.to_owned();
+        let pw = password.to_owned();
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| {
+            verify_citizen_credentials(id_conn, &id_raw, &pw, &salt)
+        }))
+    }
+
+    fn create_session_for_account<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(String, String)>> {
+        let aid = account_id.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| create_session_for_account(id_conn, &aid)))
+    }
+
+    fn revoke_session<'a>(&'a self, raw_token: &'a str) -> BoxFuture<'a, StoreResult<bool>> {
+        let tok = raw_token.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| revoke_session(id_conn, &tok)))
+    }
+
+    fn create_email_2fa_challenge<'a>(
+        &'a self,
+        account_id: &'a str,
+        purpose: &'a str,
+        target_email: &'a str,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<EmailOtpChallengeCreated>> {
+        let aid = account_id.to_owned();
+        let purp = purpose.to_owned();
+        let em = target_email.to_owned();
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| {
+            create_email_2fa_challenge(id_conn, &aid, &purp, &em, &salt)
+        }))
+    }
+
+    fn resend_email_2fa_challenge<'a>(
+        &'a self,
+        challenge_id: &'a str,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(CitizenAccount, EmailOtpChallengeCreated)>> {
+        let cid = challenge_id.to_owned();
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| resend_email_2fa_challenge(id_conn, &cid, &salt)))
+    }
+
+    fn verify_email_2fa_challenge<'a>(
+        &'a self,
+        challenge_id: &'a str,
+        raw_code: &'a str,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String)>> {
+        let cid = challenge_id.to_owned();
+        let code = raw_code.to_owned();
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| {
+            verify_email_2fa_challenge(id_conn, &cid, &code, &salt)
+        }))
+    }
+
+    fn build_citizen_profile_json<'a>(
+        &'a self,
+        account: &'a CitizenAccount,
+        policy: ProfileUpdatePolicy,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        let acc = account.clone();
+        Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
+            build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)
+        }))
+    }
+
+    fn update_citizen_profile<'a>(
+        &'a self,
+        account_id: &'a str,
+        input: UpdateCitizenProfileInput,
+        secret_salt: &'a str,
+        policy: ProfileUpdatePolicy,
+    ) -> BoxFuture<'a, StoreResult<(CitizenAccount, ProfileUpdateQuota)>> {
+        let aid = account_id.to_owned();
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            update_citizen_profile(id_conn, pub_conn, &aid, input, &salt, policy)
+        }))
+    }
+
+    fn issue_territorial_eligibility_pass<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        account: &'a CitizenAccount,
+        territory_id: &'a str,
+        ephemeral_pubkey_hex: &'a str,
+        epoch_day: i64,
+    ) -> BoxFuture<'a, StoreResult<TerritorialEligibilityPass>> {
+        let acc = account.clone();
+        let tid = territory_id.to_owned();
+        let epk = ephemeral_pubkey_hex.to_owned();
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            issue_territorial_eligibility_pass(
+                id_conn,
+                pub_conn,
+                kp.as_ref(),
+                &acc,
+                &tid,
+                &epk,
+                epoch_day,
+            )
+        }))
+    }
+
+    fn create_temporary_stay<'a>(
+        &'a self,
+        account_id: &'a str,
+        territory_id: &'a str,
+        stay_reason: &'a str,
+        cep: Option<&'a str>,
+        duration_days: i64,
+    ) -> BoxFuture<'a, StoreResult<TemporaryStayOut>> {
+        let aid = account_id.to_owned();
+        let tid = territory_id.to_owned();
+        let reason = stay_reason.to_owned();
+        let cep_opt = cep.map(str::to_owned);
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            create_temporary_stay(
+                id_conn,
+                pub_conn,
+                &aid,
+                &tid,
+                &reason,
+                cep_opt.as_deref(),
+                duration_days,
+            )
+        }))
+    }
+
+    fn cancel_temporary_stay<'a>(
+        &'a self,
+        account_id: &'a str,
+        stay_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<bool>> {
+        let aid = account_id.to_owned();
+        let sid = stay_id.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| cancel_temporary_stay(id_conn, &aid, &sid)))
+    }
+
+    fn create_govbr_oauth_state<'a>(
+        &'a self,
+        return_to: &'a str,
+    ) -> BoxFuture<'a, StoreResult<GovBrOAuthState>> {
+        let rt = return_to.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| create_govbr_oauth_state(id_conn, &rt)))
+    }
+
+    fn consume_govbr_oauth_state<'a>(
+        &'a self,
+        state: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(String, String, String)>> {
+        let st = state.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| consume_govbr_oauth_state(id_conn, &st)))
+    }
+
+    fn resolve_or_prepare_govbr_login<'a>(
+        &'a self,
+        claims: GovBrClaimsInput,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<GovBrLoginOutcome>> {
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| {
+            resolve_or_prepare_govbr_login(id_conn, claims, &salt)
+        }))
+    }
+
+    fn get_govbr_pending_signup_preview<'a>(
+        &'a self,
+        pending_token: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        let tok = pending_token.to_owned();
+        Box::pin(self.run_id_read(move |id_conn| get_govbr_pending_signup_preview(id_conn, &tok)))
+    }
+
+    fn complete_govbr_registration<'a>(
+        &'a self,
+        input: CompleteGovBrRegistrationInput,
+        secret_salt: &'a str,
+    ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String, String)>> {
+        let salt = secret_salt.to_owned();
+        Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
+            complete_govbr_registration(id_conn, pub_conn, input, &salt)
+        }))
     }
 }

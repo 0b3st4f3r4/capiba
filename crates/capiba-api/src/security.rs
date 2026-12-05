@@ -32,8 +32,8 @@ use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::state::{
-    DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, NodeRole,
-    extract_session_token, require_citizen_sync,
+    AppState, DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, NodeRole,
+    extract_session_token, require_citizen_async, require_citizen_sync,
 };
 
 pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
@@ -398,6 +398,90 @@ pub fn verify_and_consume_ephemeral_pass(
     Ok(ephem_pk)
 }
 
+/// Versão assíncrona via `CivicOltpStore` de [`verify_and_consume_ephemeral_pass`].
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_and_consume_ephemeral_pass_async(
+    state: &AppState,
+    pass: &TerritorialEligibilityPass,
+    expected_territory_id: &str,
+    nonce: Option<&str>,
+    signature_hex: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<String> {
+    let local_pk = state.keypair.public_key_info();
+    if !verify_territorial_eligibility_pass_against_trusted(
+        &local_pk,
+        &state.trusted_idp_pubkeys,
+        pass,
+    ) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Passe territorial efêmero com assinatura PQC inválida."),
+        });
+    }
+    let now_epoch = current_epoch_day();
+    if (pass.epoch_day - now_epoch).abs() > 1 {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Passe territorial efêmero expirado."),
+        });
+    }
+    if pass.territory_id != expected_territory_id {
+        return Err(StoreError::TerritoryNotEligible {
+            detail: format!(
+                "Passe territorial emitido para '{}' não autoriza '{}'.",
+                pass.territory_id, expected_territory_id
+            ),
+            home_territory_id: pass.territory_id.clone(),
+            home_rpa_id: None,
+            target_territory_id: expected_territory_id.to_owned(),
+        });
+    }
+
+    let nonce_val = nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório para operação assinada."),
+        })?;
+    let sig_val = signature_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 obrigatória para passe efêmero."),
+        })?;
+
+    let ephem_pk = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+    if !verify_ed25519_strict_hex(&ephem_pk, canonical_message, sig_val) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da chave efêmera inválida."),
+        });
+    }
+
+    let cap_id_hex = sha256_hex(format!("{scope}|{ephem_pk}|{nonce_val}").as_bytes());
+    let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+    let expires_at = DateTime::from_timestamp(exp_ts, 0)
+        .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+        .to_rfc3339();
+    let outbox_ctx = state.outbox_ctx();
+    let fresh = state
+        .oltp
+        .consume_capability(&cap_id_hex, &expires_at, Some(&outbox_ctx))
+        .await?;
+    if !fresh {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce/capacidade já utilizado (replay bloqueado)."),
+        });
+    }
+
+    Ok(ephem_pk)
+}
+
 /// Verifica assinatura Ed25519 de operador (`x-capiba-operator-pubkey` + `x-capiba-operator-sig`)
 /// contra `operator_pubkeys_hex` e consome nonce anti-replay.
 pub fn verify_operator_headers(
@@ -494,6 +578,112 @@ pub fn authorize_operator_or_citizen(
     let token = extract_session_token(headers);
     let _acc = require_citizen_sync(id_conn, token.as_deref())?;
     if require_operator_when_configured && !operator_pubkeys_hex.is_empty() {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Operação restrita a operador autorizado (assinatura x-capiba-operator-sig obrigatória).",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Versão assíncrona via `CivicOltpStore` de [`verify_operator_headers`].
+pub async fn verify_operator_headers_async(
+    state: &AppState,
+    headers: &HeaderMap,
+    body_nonce: Option<&str>,
+    body_sig: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<Option<String>> {
+    let op_pk_opt = header_str(headers, "x-capiba-operator-pubkey");
+    let op_sig_opt = header_str(headers, "x-capiba-operator-sig")
+        .or_else(|| body_sig.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+
+    if op_pk_opt.is_none() && header_str(headers, "x-capiba-operator-sig").is_none() {
+        return Ok(None);
+    }
+
+    let op_pk = op_pk_opt
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Cabeçalho x-capiba-operator-pubkey ausente."),
+        })?
+        .to_ascii_lowercase();
+    let op_sig = op_sig_opt.ok_or_else(|| StoreError::Auth {
+        status: 401,
+        message: String::from("Assinatura x-capiba-operator-sig ausente."),
+    })?;
+
+    if !state.operator_public_keys_hex.iter().any(|k| k == &op_pk) {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from("Chave pública não autorizada na lista de operadores."),
+        });
+    }
+
+    let nonce_val = body_nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-nonce"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório (x-capiba-nonce) para assinatura de operador."),
+        })?;
+
+    if !verify_ed25519_strict_hex(&op_pk, canonical_message, &op_sig) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 de operador inválida."),
+        });
+    }
+
+    let cap_id_hex = sha256_hex(format!("op:{scope}|{op_pk}|{nonce_val}").as_bytes());
+    let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+    let outbox_ctx = state.outbox_ctx();
+    if !state
+        .oltp
+        .consume_capability(&cap_id_hex, &expires_at, Some(&outbox_ctx))
+        .await?
+    {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce de operador já utilizado (replay bloqueado)."),
+        });
+    }
+
+    Ok(Some(op_pk))
+}
+
+/// Versão assíncrona via `CivicOltpStore` + `IdentityVaultStore` de [`authorize_operator_or_citizen`].
+pub async fn authorize_operator_or_citizen_async(
+    state: &AppState,
+    headers: &HeaderMap,
+    require_operator_when_configured: bool,
+    body_nonce: Option<&str>,
+    body_sig: Option<&str>,
+    scope: &str,
+    canonical_message: &[u8],
+) -> StoreResult<()> {
+    if verify_operator_headers_async(
+        state,
+        headers,
+        body_nonce,
+        body_sig,
+        scope,
+        canonical_message,
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
+
+    let token = extract_session_token(headers);
+    let _acc = require_citizen_async(state, token.as_deref()).await?;
+    if require_operator_when_configured && !state.operator_public_keys_hex.is_empty() {
         return Err(StoreError::Auth {
             status: 403,
             message: String::from(

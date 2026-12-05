@@ -6,19 +6,26 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use capiba_api::{AppState, create_router};
+use capiba_core::sha256::sha256_hex;
 use capiba_etl::run_offline_fixture;
 use capiba_store::ledger_repo::{append_event, create_signed_checkpoint};
 use capiba_store::pqc::HybridKeypair;
+use capiba_store::vault_repo::temporal_vault_sealing_message;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn send(
+async fn send_with_auth(
     app: &Router,
     method: Method,
     uri: &str,
+    bearer: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
     let req = if let Some(b) = body {
         builder
             .header("content-type", "application/json")
@@ -34,6 +41,15 @@ async fn send(
         .expect("bytes");
     let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     (st, val)
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_with_auth(app, method, uri, None, body).await
 }
 
 #[tokio::test]
@@ -140,6 +156,240 @@ async fn oltp_ports_incremental_ledger_merkle_proof_and_rehab_route_work() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(rec_prof["disclosure_level1"]["packed_byte"].is_u64());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_oltp_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("oltp_e2e.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("fixture");
+
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("oltp-e2e-salt"),
+        "oltp-e2e-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // 1. Auth via IdentityVaultStore: register -> me -> pass -> stay -> cancel stay -> logout
+    let (st, reg) = send(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "CapibaApiOltp#2026",
+            "display_name": "Cidadao Porta OLTP",
+            "housing_status": "fixed_residence",
+            "cep": "50030-230",
+            "address_street": "Rua do Bom Jesus, 1",
+            "address_neighborhood": "Recife",
+            "address_city": "Recife",
+            "address_state": "PE",
+            "territory_id": "br-pe-recife"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "register failed: {reg}");
+    let tok = reg["access_token"].as_str().expect("access_token").to_owned();
+
+    let (st, me) = send_with_auth(&app, Method::GET, "/api/auth/me", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK, "auth/me failed: {me}");
+    assert_eq!(me["home_territory"]["id"], "br-pe-recife");
+
+    let (st, me_upd) = send_with_auth(
+        &app,
+        Method::PATCH,
+        "/api/auth/me",
+        Some(&tok),
+        Some(json!({ "display_name": "Cidadao Atualizado API" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PATCH /api/auth/me failed: {me_upd}");
+    assert_eq!(me_upd["display_name"], "Cidadao Atualizado API");
+
+    let ephem = SigningKey::from_bytes(&[17u8; 32]);
+    let ephem_hex = hex::encode(ephem.verifying_key().to_bytes());
+    let (st, pass_resp) = send_with_auth(
+        &app,
+        Method::POST,
+        "/api/auth/eligibility-pass",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife",
+            "ephemeral_pubkey_hex": ephem_hex
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "eligibility-pass failed: {pass_resp}");
+    let pass_val = pass_resp["pass"].clone();
+
+    let (st, stay) = send_with_auth(
+        &app,
+        Method::POST,
+        "/api/auth/temporary-stays",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife",
+            "stay_reason": "temporary_residence",
+            "duration_days": 7
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create stay failed: {stay}");
+    let stay_id = stay["id"].as_str().expect("stay id");
+    let (st, _) = send_with_auth(
+        &app,
+        Method::DELETE,
+        &format!("/api/auth/temporary-stays/{stay_id}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Signals via CivicOltpStore: preview-routing, create with ephemeral pass + anti-replay, list, detail, dispatch-pack
+    let (st, preview) = send(
+        &app,
+        Method::POST,
+        "/api/signals/preview-routing",
+        Some(json!({
+            "territory_id": "br-pe-recife",
+            "policy_domain_code": "saude",
+            "demand_nature": "service_or_infrastructure_gap",
+            "federative_sphere": "municipal"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "preview-routing failed: {preview}");
+    assert!(!preview["targets"].as_array().unwrap().is_empty());
+
+    let summary = "Posto de saude do bairro sem medicamentos basicos ha 5 dias seguidos.";
+    let nonce = "api-oltp-signal-nonce-1";
+    let sig_msg = format!(
+        "capiba:signal:v1|br-pe-recife|{nonce}|{}",
+        sha256_hex(summary.as_bytes())
+    );
+    let sig_hex = hex::encode(ephem.sign(sig_msg.as_bytes()).to_bytes());
+    let signal_payload = json!({
+        "territory_id": "br-pe-recife",
+        "summary": summary,
+        "severity": 4,
+        "policy_domain_code": "saude",
+        "demand_nature": "service_or_infrastructure_gap",
+        "federative_sphere": "municipal",
+        "eligibility_pass": pass_val,
+        "nonce": nonce,
+        "signature_hex": sig_hex
+    });
+    let (st, created_sig) =
+        send(&app, Method::POST, "/api/signals", Some(signal_payload.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "create signal failed: {created_sig}");
+    let signal_id = created_sig["signal_id"].as_str().expect("signal_id").to_owned();
+
+    // Replay com mesmo nonce deve retornar 401
+    let (st_replay, _) = send(&app, Method::POST, "/api/signals", Some(signal_payload)).await;
+    assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
+
+    let (st, list) = send(&app, Method::GET, "/api/signals?territory_id=br-pe-recife", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(list.as_array().unwrap().iter().any(|s| s["id"] == signal_id));
+
+    let (st, detail) =
+        send(&app, Method::GET, &format!("/api/signals/{signal_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "signal detail failed: {detail}");
+
+    let (st, dispatch) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{signal_id}/dispatch-pack"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dispatch-pack failed: {dispatch}");
+    assert_eq!(dispatch["signal_id"], signal_id);
+
+    // 3. Territories, Capital, Notifications & Vault via CivicOltpStore
+    let (st, dossier) = send(
+        &app,
+        Method::GET,
+        "/api/territories/br-pe-recife/dossier",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dossier failed: {dossier}");
+    assert_eq!(dossier["territory"]["id"], "br-pe-recife");
+
+    let (st, prov) = send(
+        &app,
+        Method::GET,
+        "/api/territories/br-pe-recife/provenance",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "provenance failed: {prov}");
+
+    let (st, contracts) = send(
+        &app,
+        Method::GET,
+        "/api/capital/contracts?territory_id=br-pe-recife",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "contracts failed: {contracts}");
+
+    let (st, notifs) = send(
+        &app,
+        Method::GET,
+        "/api/notifications/algedonic?territory_id=br-pe-recife",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "notifications failed: {notifs}");
+
+    let ev_sha = sha256_hex(b"evidencia-api-e2e-oltp");
+    let v_msg = temporal_vault_sealing_message(
+        &ev_sha,
+        Some("br-pe-recife"),
+        "saude",
+        "api-vault-nonce-1",
+    );
+    let v_sig = hex::encode(ephem.sign(v_msg.as_bytes()).to_bytes());
+    let (st, seal) = send(
+        &app,
+        Method::POST,
+        "/api/vault/seal",
+        Some(json!({
+            "evidence_sha256": ev_sha,
+            "territory_id": "br-pe-recife",
+            "category": "saude",
+            "sealing_pubkey_hex": ephem_hex,
+            "sealing_signature_hex": v_sig,
+            "nonce": "api-vault-nonce-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "vault seal failed: {seal}");
+    let seal_id = seal["seal_id"].as_str().expect("seal_id");
+    let (st, ver_seal) =
+        send(&app, Method::GET, &format!("/api/vault/verify/{seal_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "vault verify failed: {ver_seal}");
+    assert_eq!(ver_seal["valid"], true);
+
+    // 4. Logout revoga sessão
+    let (st, _) = send_with_auth(&app, Method::POST, "/api/auth/logout", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st_after, _) = send_with_auth(&app, Method::GET, "/api/auth/me", Some(&tok), None).await;
+    assert_eq!(st_after, StatusCode::UNAUTHORIZED);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

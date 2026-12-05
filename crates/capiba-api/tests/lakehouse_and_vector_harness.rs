@@ -167,11 +167,15 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
         .expect("vector upsert");
 
     // 2. Testa enrich_bundle_with_vector_lakehouse (Hit vs NoGroundedEvidence)
-    let mut bundle_hit = {
-        let conn = capiba_store::db::open_connection(&db_path).expect("db");
-        build_territory_evidence_bundle(&conn, Some("br-pe-recife"), None, None, None)
-            .expect("bundle")
-    };
+    let mut bundle_hit = build_territory_evidence_bundle(
+        state.oltp.as_ref(),
+        Some("br-pe-recife"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("bundle");
     enrich_bundle_with_vector_lakehouse(
         &mut bundle_hit,
         "merenda escolar creches recife",
@@ -182,11 +186,15 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
     assert!(bundle_hit.valid_ref_ids.contains("VEC:DO:2026-01"));
     assert!(bundle_hit.evidence_hashes.iter().any(|h| h.starts_with("vec:v1:")));
 
-    let mut bundle_miss = {
-        let conn = capiba_store::db::open_connection(&db_path).expect("db");
-        build_territory_evidence_bundle(&conn, Some("br-pe-recife"), None, None, None)
-            .expect("bundle")
-    };
+    let mut bundle_miss = build_territory_evidence_bundle(
+        state.oltp.as_ref(),
+        Some("br-pe-recife"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("bundle");
     let prev_gaps = bundle_miss.fde_summary.neither_gaps;
     enrich_bundle_with_vector_lakehouse(
         &mut bundle_miss,
@@ -318,11 +326,15 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     .expect("state");
 
     // 1. Busca vetorial híbrida via harness encontra evidências reais do sync_lakehouse
-    let mut bundle = {
-        let conn = capiba_store::db::open_connection(&db_path).expect("db");
-        build_territory_evidence_bundle(&conn, Some("br-pe-recife"), None, None, None)
-            .expect("bundle")
-    };
+    let mut bundle = build_territory_evidence_bundle(
+        state.oltp.as_ref(),
+        Some("br-pe-recife"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("bundle");
     enrich_bundle_with_vector_lakehouse(
         &mut bundle,
         "merenda escolar creches contrato municipio recife",

@@ -20,15 +20,14 @@ use capiba_etl::brazil::BRAZIL_STATES;
 use capiba_etl::common::http::percent_encode_query;
 use capiba_store::env_file::get_env_var;
 use capiba_store::error::StoreError;
-use capiba_store::official_index::evaluate_official_outcome_index;
-use capiba_store::territory_repo::{get_territory_dossier, get_territory_provenance};
+use capiba_store::ports::TerritoryFiscalSummaryOut;
 use chrono::{Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ApiResult;
 use crate::routes::hero_image::sanitize_cache_key;
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 const WIKI_CACHE_TTL_SECS: u64 = 14 * 24 * 3600;
 const PARTIAL_WIKI_CACHE_TTL_SECS: u64 = 30 * 60;
@@ -1191,203 +1190,45 @@ async fn resolve_wiki_territory(
     state: &AppState,
     territory_id: &str,
 ) -> ApiResult<ResolvedWikiTerritory> {
-    let tid = territory_id.trim().to_owned();
+    let tid = territory_id.trim();
     if tid.is_empty() {
         return Err(StoreError::BadRequest(String::from("territory_id vazio.")).into());
     }
 
-    let resolved = run_db(state, move |conn| {
-        #[derive(Clone)]
-        struct RowData {
-            id: String,
-            parent_id: Option<String>,
-            level: String,
-            name: String,
-            ibge_code: Option<String>,
-            centroid_lat: Option<f64>,
-            centroid_lon: Option<f64>,
-            metadata_json: String,
-        }
+    let info = state
+        .oltp
+        .resolve_municipality_info(tid)
+        .await?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "Território não encontrado para enciclopédia: {tid}"
+            ))
+        })?;
 
-        let fetch_row = |id_lookup: &str| -> Result<Option<RowData>, rusqlite::Error> {
-            match conn.query_row(
-                "SELECT id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json
-                 FROM territories WHERE id = ?1",
-                [id_lookup],
-                |r| {
-                    Ok(RowData {
-                        id: r.get(0)?,
-                        parent_id: r.get(1)?,
-                        level: r.get(2)?,
-                        name: r.get(3)?,
-                        ibge_code: r.get(4)?,
-                        centroid_lat: r.get(5)?,
-                        centroid_lon: r.get(6)?,
-                        metadata_json: r.get(7)?,
-                    })
-                },
-            ) {
-                Ok(row) => Ok(Some(row)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e),
-            }
-        };
+    let uf = info.uf.unwrap_or_else(|| String::from("PE"));
+    let state_name = info.state_name.unwrap_or_else(|| {
+        state_def_for_uf(&uf)
+            .map(|s| String::from(s.name))
+            .unwrap_or_else(|| uf.clone())
+    });
+    let region = info.region.unwrap_or_else(|| {
+        state_def_for_uf(&uf)
+            .map(|s| String::from(s.region))
+            .unwrap_or_else(|| String::from("Brasil"))
+    });
+    let (fb_lat, fb_lon) = uf_capital_fallback_coords(&uf);
 
-        let fetch_by_ibge = |ibge_lookup: &str| -> Result<Option<RowData>, rusqlite::Error> {
-            match conn.query_row(
-                "SELECT id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, metadata_json
-                 FROM territories WHERE ibge_code = ?1 AND level = 'municipality' LIMIT 1",
-                [ibge_lookup],
-                |r| {
-                    Ok(RowData {
-                        id: r.get(0)?,
-                        parent_id: r.get(1)?,
-                        level: r.get(2)?,
-                        name: r.get(3)?,
-                        ibge_code: r.get(4)?,
-                        centroid_lat: r.get(5)?,
-                        centroid_lon: r.get(6)?,
-                        metadata_json: r.get(7)?,
-                    })
-                },
-            ) {
-                Ok(row) => Ok(Some(row)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e),
-            }
-        };
-
-        let found_row = match fetch_row(&tid)? {
-            Some(row) => Some(row),
-            None if tid.len() == 7 && tid.chars().all(|c| c.is_ascii_digit()) => {
-                fetch_by_ibge(&tid)?
-            }
-            None => None,
-        };
-
-        if let Some(mut cur) = found_row {
-            let sub_lat = cur.centroid_lat;
-            let sub_lon = cur.centroid_lon;
-            for _ in 0..4 {
-                if cur.level == "municipality" || cur.level == "state" || cur.level == "country" {
-                    break;
-                }
-                let Some(parent) = cur.parent_id.as_deref() else {
-                    break;
-                };
-                if let Some(parent_row) = fetch_row(parent)? {
-                    cur = parent_row;
-                } else {
-                    break;
-                }
-            }
-
-            let meta_val = serde_json::from_str::<Value>(&cur.metadata_json).ok();
-            let mut uf = meta_val
-                .as_ref()
-                .and_then(|v| v.get("uf").and_then(Value::as_str))
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| s.len() == 2)
-                .or_else(|| {
-                    cur.parent_id
-                        .as_deref()
-                        .and_then(|p| p.strip_prefix("br-"))
-                        .filter(|s| s.len() == 2)
-                        .map(str::to_ascii_uppercase)
-                })
-                .unwrap_or_else(|| String::from("PE"));
-
-            let mut state_name = state_def_for_uf(&uf)
-                .map(|s| String::from(s.name))
-                .unwrap_or_else(|| uf.clone());
-            let mut region = state_def_for_uf(&uf)
-                .map(|s| String::from(s.region))
-                .unwrap_or_else(|| String::from("Brasil"));
-            let mut lat = cur.centroid_lat.or(sub_lat);
-            let mut lon = cur.centroid_lon.or(sub_lon);
-
-            if let Some(ref ibge) = cur.ibge_code
-                && let Ok((c_uf, c_st, c_reg, c_lat, c_lon)) = conn.query_row(
-                    "SELECT uf, state_name, region_name, centroid_lat, centroid_lon
-                     FROM municipalities_catalog WHERE ibge_code = ?1",
-                    [ibge],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<f64>>(3)?,
-                            r.get::<_, Option<f64>>(4)?,
-                        ))
-                    },
-                )
-            {
-                uf = c_uf;
-                state_name = c_st;
-                region = c_reg;
-                if lat.is_none() {
-                    lat = c_lat;
-                }
-                if lon.is_none() {
-                    lon = c_lon;
-                }
-            }
-
-            let (fb_lat, fb_lon) = uf_capital_fallback_coords(&uf);
-            return Ok(ResolvedWikiTerritory {
-                requested_territory_id: tid,
-                municipality_id: cur.id,
-                city_name: cur.name,
-                uf,
-                state_name,
-                region,
-                ibge_code: cur.ibge_code,
-                lat: lat.unwrap_or(fb_lat),
-                lon: lon.unwrap_or(fb_lon),
-            });
-        }
-
-        // Fallback direto por código IBGE de 7 dígitos no catálogo nacional
-        if tid.len() == 7
-            && tid.chars().all(|c| c.is_ascii_digit())
-            && let Ok((name, uf, state_name, region, c_lat, c_lon)) = conn.query_row(
-                "SELECT name, uf, state_name, region_name, centroid_lat, centroid_lon
-                 FROM municipalities_catalog WHERE ibge_code = ?1",
-                [&tid],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<f64>>(4)?,
-                        r.get::<_, Option<f64>>(5)?,
-                    ))
-                },
-            )
-        {
-            let (fb_lat, fb_lon) = uf_capital_fallback_coords(&uf);
-            let mun_id = format!("br-{}-{tid}", uf.to_ascii_lowercase());
-            return Ok(ResolvedWikiTerritory {
-                requested_territory_id: tid.clone(),
-                municipality_id: mun_id,
-                city_name: name,
-                uf,
-                state_name,
-                region,
-                ibge_code: Some(tid),
-                lat: c_lat.unwrap_or(fb_lat),
-                lon: c_lon.unwrap_or(fb_lon),
-            });
-        }
-
-        Err(StoreError::NotFound(format!(
-            "Território não encontrado para enciclopédia: {tid}"
-        )))
+    Ok(ResolvedWikiTerritory {
+        requested_territory_id: info.requested_territory_id,
+        municipality_id: info.municipality_id,
+        city_name: info.city_name,
+        uf,
+        state_name,
+        region,
+        ibge_code: info.ibge_code,
+        lat: info.lat.unwrap_or(fb_lat),
+        lon: info.lon.unwrap_or(fb_lon),
     })
-    .await?;
-
-    Ok(resolved)
 }
 
 fn cache_file_path(cache_dir: &Path, key: &str) -> PathBuf {
@@ -2230,50 +2071,43 @@ pub async fn territory_wiki_handler(
 
     let (ext, cache_status) = load_or_fetch_external_wiki(&state, &info).await;
 
-    // Coleta os dados oficiais reais do banco local para interligar às 3 Superfícies
-    let db_tid = info.requested_territory_id.clone();
-    let db_mun_id = info.municipality_id.clone();
-    let db_snapshot = run_db(&state, move |conn| {
-        let dossier = get_territory_dossier(conn, &db_tid)
-            .or_else(|_| get_territory_dossier(conn, &db_mun_id))
-            .ok();
-        let oi = evaluate_official_outcome_index(conn, Some(&db_tid))
+    // Coleta os dados oficiais reais da porta OLTP para interligar às 3 Superfícies
+    let db_tid = info.requested_territory_id.as_str();
+    let db_mun_id = info.municipality_id.as_str();
+    let dossier_opt = match state.oltp.get_territory_dossier(db_tid).await {
+        Ok(d) => Some(d),
+        Err(_) => state.oltp.get_territory_dossier(db_mun_id).await.ok(),
+    };
+    let oi_opt = match state
+        .oltp
+        .evaluate_official_outcome_index(Some(db_tid))
+        .await
+    {
+        Ok(Some(v)) => Some(v),
+        _ => state
+            .oltp
+            .evaluate_official_outcome_index(Some(db_mun_id))
+            .await
             .ok()
-            .flatten()
-            .or_else(|| {
-                evaluate_official_outcome_index(conn, Some(&db_mun_id))
-                    .ok()
-                    .flatten()
-            });
-        let prov = get_territory_provenance(conn, &db_mun_id).ok();
-
-        let (contracts_count, contracts_brl): (i64, f64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(value_cents), 0) / 100.0
-                 FROM public_contracts WHERE territory_id = ?1",
-                [&db_mun_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0.0));
-
-        let (loa_auth_brl, loa_paid_brl): (f64, f64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(authorized_cents), 0) / 100.0,
-                        COALESCE(SUM(paid_cents), 0) / 100.0
-                 FROM budget_execution_loa
-                 WHERE territory_id = ?1
-                   AND fiscal_year = (SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1)",
-                [&db_mun_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0.0, 0.0));
-
-        Ok((dossier, oi, prov, contracts_count, contracts_brl, loa_auth_brl, loa_paid_brl))
-    })
-    .await?;
-
-    let (dossier_opt, oi_opt, prov_opt, contracts_count, contracts_brl, loa_auth_brl, loa_paid_brl) =
-        db_snapshot;
+            .flatten(),
+    };
+    let prov_opt = state.oltp.get_provenance(db_mun_id).await.ok();
+    let fiscal = state
+        .oltp
+        .get_territory_fiscal_summary(db_mun_id)
+        .await
+        .unwrap_or(TerritoryFiscalSummaryOut {
+            contracts_count: 0,
+            contracts_brl: 0.0,
+            loa_auth_brl: 0.0,
+            loa_paid_brl: 0.0,
+        });
+    let (contracts_count, contracts_brl, loa_auth_brl, loa_paid_brl) = (
+        fiscal.contracts_count,
+        fiscal.contracts_brl,
+        fiscal.loa_auth_brl,
+        fiscal.loa_paid_brl,
+    );
 
     let biome_key = classify_brazil_biome(&info.uf, info.lat, info.lon);
     let biome_prof = biome_scientific_profile(biome_key);

@@ -17,17 +17,10 @@ use capiba_core::harness::{
 };
 use capiba_core::privacy::OFFICIAL_REDIRECT_MESSAGE;
 use capiba_core::sha256::sha256_hex;
-use capiba_store::capital_repo::{
-    EquivocationCertificateOut, evaluate_qsa_risk_alerts,
-    get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
-    list_equivocation_certificates,
-};
-use capiba_store::db::Connection;
+use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
-use capiba_store::official_index::{EpistemicBlindSpotOut, evaluate_official_outcome_index};
-use capiba_store::reputation_repo::get_reputation_rankings_scoped;
-use capiba_store::routing_repo::TERRITORY_SUBTREE_SQL;
-use capiba_store::territory_repo::{get_territory_dossier, get_territory_provenance};
+use capiba_store::official_index::EpistemicBlindSpotOut;
+use capiba_store::ports::CivicOltpStore;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,47 +125,21 @@ fn map_domain_for_vital_clock(domain_code: &str) -> &str {
     }
 }
 
-fn compute_territory_survival_clocks(
-    conn: &Connection,
+async fn compute_territory_survival_clocks(
+    store: &dyn CivicOltpStore,
     territory_id: Option<&str>,
 ) -> (i64, i64, bool) {
     let scope_tid = territory_id.map(str::trim).filter(|s| !s.is_empty());
 
     let now = Utc::now();
+    let inputs = store
+        .get_survival_clock_inputs(scope_tid)
+        .await
+        .unwrap_or_default();
 
     // 1. TTR (latência mediana de resposta institucional em segundos)
     let mut response_latencies: Vec<i64> = Vec::new();
-    let lat_rows: Vec<(String, String)> = if let Some(tid) = scope_tid {
-        let sql = format!(
-            "SELECT s.created_at, ae.created_at
-             FROM authority_events ae
-             JOIN algedonic_signals s ON s.id = ae.signal_id
-             WHERE ae.event_kind = 'authority_response'
-               AND s.territory_id IN ({TERRITORY_SUBTREE_SQL})
-             ORDER BY ae.created_at DESC LIMIT 200"
-        );
-        conn.prepare(&sql)
-            .and_then(|mut st| {
-                st.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default()
-    } else {
-        conn.prepare(
-            "SELECT s.created_at, ae.created_at
-             FROM authority_events ae
-             JOIN algedonic_signals s ON s.id = ae.signal_id
-             WHERE ae.event_kind = 'authority_response'
-             ORDER BY ae.created_at DESC LIMIT 200",
-        )
-        .and_then(|mut st| {
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_default()
-    };
-
-    for (sig_at, resp_at) in lat_rows {
+    for (sig_at, resp_at) in inputs.response_latencies {
         if let (Ok(s_dt), Ok(r_dt)) = (
             DateTime::parse_from_rfc3339(&sig_at),
             DateTime::parse_from_rfc3339(&resp_at),
@@ -186,27 +153,7 @@ fn compute_territory_survival_clocks(
         response_latencies.sort_unstable();
         response_latencies[response_latencies.len() / 2]
     } else {
-        let mut sla_days_list: Vec<i64> = if let Some(tid) = scope_tid {
-            let sql = format!(
-                "SELECT DISTINCT u.sla_days
-                 FROM authority_units u
-                 JOIN authority_territories at ON at.authority_unit_id = u.id
-                 WHERE u.active = 1 AND at.territory_id IN ({TERRITORY_SUBTREE_SQL})"
-            );
-            conn.prepare(&sql)
-                .and_then(|mut st| {
-                    st.query_map([tid], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default()
-        } else {
-            conn.prepare("SELECT sla_days FROM authority_units WHERE active = 1")
-                .and_then(|mut st| {
-                    st.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default()
-        };
+        let mut sla_days_list = inputs.active_sla_days;
         if sla_days_list.is_empty() {
             15 * 86_400
         } else {
@@ -216,34 +163,8 @@ fn compute_territory_survival_clocks(
     };
 
     // 2. TTS (janela crítica de sobrevivência dos sinais abertos)
-    let open_signals: Vec<(i64, String, Option<String>)> = if let Some(tid) = scope_tid {
-        let sql = format!(
-            "SELECT severity, policy_domain_code, sla_due_at
-             FROM algedonic_signals
-             WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
-               AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
-        );
-        conn.prepare(&sql)
-            .and_then(|mut st| {
-                st.query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default()
-    } else {
-        conn.prepare(
-            "SELECT severity, policy_domain_code, sla_due_at
-             FROM algedonic_signals
-             WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
-        )
-        .and_then(|mut st| {
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_default()
-    };
-
     let mut worst_tts: Option<(i64, i64, String)> = None;
-    for (sev, domain_code, sla_due_at) in open_signals {
+    for (sev, domain_code, sla_due_at) in inputs.open_signals {
         let mapped = map_domain_for_vital_clock(&domain_code);
         let probe = evaluate_vital_halt(3_600, 7_200, sev, mapped);
         let mut sig_tts = if probe.domain_code_is_vital {
@@ -292,73 +213,18 @@ fn ppm_to_pct(ppm: i64) -> f64 {
     ((ppm as f64) / 10_000.0 * 10.0).round() / 10.0
 }
 
-fn resolve_target_territory(
-    conn: &Connection,
-    territory_id: Option<&str>,
-    municipality_id: Option<&str>,
-    city_name: Option<&str>,
-    uf: Option<&str>,
-) -> Option<String> {
-    for candidate in [territory_id, municipality_id].into_iter().flatten() {
-        let trimmed = candidate.trim();
-        if !trimmed.is_empty() {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)",
-                    [trimmed],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if exists {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-
-    if let Some(city) = city_name.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(uf_str) = uf.map(str::trim).filter(|s| !s.is_empty()) {
-            let uf_upper = uf_str.to_ascii_uppercase();
-            let slug_prefix = format!("br-{}-", uf_str.to_ascii_lowercase());
-            let found: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM territories
-                     WHERE level = 'municipality'
-                       AND lower(name) = lower(?1)
-                       AND (id LIKE ?2 || '%' OR upper(coalesce(json_extract(metadata_json, '$.uf'), '')) = ?3)
-                     LIMIT 1",
-                    rusqlite::params![city, slug_prefix, uf_upper],
-                    |r| r.get(0),
-                )
-                .ok();
-            if found.is_some() {
-                return found;
-            }
-        }
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT id FROM territories WHERE level = 'municipality' AND lower(name) = lower(?1) LIMIT 1",
-                [city],
-                |r| r.get(0),
-            )
-            .ok();
-        if found.is_some() {
-            return found;
-        }
-    }
-
-    None
-}
-
-/// Constrói o pacote de evidências somente-leitura do SQLite (`capiba-store`)
+/// Constrói o pacote de evidências somente-leitura via porta OLTP (`CivicOltpStore`)
 /// aplicando o Filtro I paraconsistente (`FdeState`) e o operador `step`.
-pub fn build_territory_evidence_bundle(
-    conn: &Connection,
+pub async fn build_territory_evidence_bundle(
+    store: &dyn CivicOltpStore,
     territory_id: Option<&str>,
     municipality_id: Option<&str>,
     city_name: Option<&str>,
     uf: Option<&str>,
 ) -> StoreResult<EvidenceBundle> {
-    let resolved_id = resolve_target_territory(conn, territory_id, municipality_id, city_name, uf);
+    let resolved_id = store
+        .resolve_territory_by_name(territory_id, municipality_id, city_name, uf)
+        .await?;
 
     let mut context_lines = Vec::new();
     let mut valid_ref_ids = HashSet::new();
@@ -393,7 +259,7 @@ pub fn build_territory_evidence_bundle(
 
     if let Some(ref tid) = resolved_id {
         // 1. Dossiê territorial (Censo IBGE, equipamentos, autoridades, sinais)
-        if let Ok(dossier) = get_territory_dossier(conn, tid) {
+        if let Ok(dossier) = store.get_territory_dossier(tid).await {
             tools_used = tools_used.saturating_add(1);
             territory_label = dossier.territory.name.clone();
             let ref_id = format!("DOSSIER:{}", dossier.territory.id);
@@ -466,7 +332,7 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 2. Proveniência oficial dos 6 eixos (Filter I: True / False / Neither)
-        if let Ok(prov) = get_territory_provenance(conn, tid) {
+        if let Ok(prov) = store.get_provenance(tid).await {
             tools_used = tools_used.saturating_add(1);
             if prov.total_sources > 0 {
                 let ratio_ppm = ((prov.ingested_sources as i64) * HARNESS_SCALE)
@@ -523,7 +389,9 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 3. Contratos PNCP & Conflito Paraconsistente (Pago x Campo -> FdeState::Both)
-        if let Ok(contracts) = list_contracts_with_audit_scoped(conn, None, None, None, Some(tid), false)
+        if let Ok(contracts) = store
+            .list_contracts_with_audit_scoped(None, None, None, Some(tid), false)
+            .await
         {
             tools_used = tools_used.saturating_add(1);
             for c in contracts.iter().take(6) {
@@ -577,7 +445,9 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 4. Fila proativa Sistema 3* (silêncio de alto valor)
-        if let Ok(silent) = get_silent_high_value_audit_queue_scoped(conn, None, Some(tid), 5)
+        if let Ok(silent) = store
+            .get_silent_high_value_audit_queue_scoped(None, Some(tid), 5)
+            .await
             && !silent.is_empty()
         {
             tools_used = tools_used.saturating_add(1);
@@ -609,7 +479,7 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 5. Alertas QSA (Receita Federal)
-        if let Ok(qsa_alerts) = evaluate_qsa_risk_alerts(conn, Some(tid))
+        if let Ok(qsa_alerts) = store.evaluate_qsa_risk_alerts(Some(tid)).await
             && !qsa_alerts.is_empty()
         {
             tools_used = tools_used.saturating_add(1);
@@ -633,7 +503,9 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 6. Reputação 4D Anti-Sombra do território
-        if let Ok(reps) = get_reputation_rankings_scoped(conn, "territory", None, Some(tid), 10, None)
+        if let Ok(reps) = store
+            .list_reputation_rankings("territory", None, Some(tid), 10, None)
+            .await
             && let Some(item) = reps.iter().find(|r| r.entity_id == *tid).or_else(|| reps.first())
         {
             tools_used = tools_used.saturating_add(1);
@@ -669,7 +541,7 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 7. Ponto Cego Epistêmico (Meng / Chao2)
-        if let Ok(Some(oi)) = evaluate_official_outcome_index(conn, Some(tid))
+        if let Ok(Some(oi)) = store.evaluate_official_outcome_index(Some(tid)).await
             && let Some(bs) = oi.epistemic_blind_spot
         {
             if bs.warning {
@@ -690,7 +562,9 @@ pub fn build_territory_evidence_bundle(
         }
 
         // 8. Certificados de Equivocação (CRDT)
-        if let Ok(certs) = list_equivocation_certificates(conn, None, None, Some(tid))
+        if let Ok(certs) = store
+            .list_equivocation_certificates(None, None, Some(tid))
+            .await
             && !certs.is_empty()
         {
             tools_used = tools_used.saturating_add(1);
@@ -789,7 +663,7 @@ pub fn build_territory_evidence_bundle(
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
     };
     let (tts_seconds, ttr_seconds, vital_halt_triggered) =
-        compute_territory_survival_clocks(conn, resolved_id.as_deref());
+        compute_territory_survival_clocks(store, resolved_id.as_deref()).await;
     let (tts_ms, ttr_eff_ms) = if vital_halt_triggered || tts_seconds < ttr_seconds {
         let tts_c = tts_seconds.clamp(0, 999_999).saturating_mul(1_000);
         let ttr_c = ttr_seconds

@@ -61,11 +61,11 @@ pub fn parse_device_coords(
     Ok(RawDeviceCoords::from_microdegrees(lat_micro, lon_micro, acc_u32)?)
 }
 
-fn f64_to_micro(val: f64) -> i64 {
+pub(crate) fn f64_to_micro(val: f64) -> i64 {
     (val * 1_000_000.0).round() as i64
 }
 
-fn coarse_envelope_deg(coords: &RawDeviceCoords, radius_m: u64) -> (f64, f64, f64, f64) {
+pub(crate) fn coarse_envelope_deg(coords: &RawDeviceCoords, radius_m: u64) -> (f64, f64, f64, f64) {
     let (min_lat, max_lat, min_lon, max_lon) = coords.coarse_search_envelope_micro(radius_m);
     (
         (min_lat as f64) / 1_000_000.0,

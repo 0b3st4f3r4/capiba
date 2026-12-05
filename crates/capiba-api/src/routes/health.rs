@@ -5,11 +5,11 @@
 use axum::Json;
 use axum::extract::State;
 use capiba_store::pqc::HybridPublicKeyInfo;
-use capiba_store::territory_repo::{PolicyDomainOut, list_domains};
+use capiba_store::territory_repo::PolicyDomainOut;
 use serde_json::{Value, json};
 
 use crate::error::ApiResult;
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 pub async fn health_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let db_str = state.db_path.display().to_string();
@@ -39,6 +39,6 @@ pub async fn crypto_public_key_handler(
 pub async fn list_domains_handler(
     State(state): State<AppState>,
 ) -> ApiResult<Json<Vec<PolicyDomainOut>>> {
-    let items = run_db(&state, |conn| list_domains(conn)).await?;
+    let items = state.oltp.list_policy_domains().await?;
     Ok(Json(items))
 }

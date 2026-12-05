@@ -237,7 +237,7 @@ struct UnitRow {
     policy_domain_code: Option<String>,
 }
 
-fn unit_matches_domain(unit_domains: Option<&str>, target_domain: &str) -> bool {
+pub(crate) fn unit_matches_domain(unit_domains: Option<&str>, target_domain: &str) -> bool {
     let Some(raw) = unit_domains.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };

@@ -1129,7 +1129,7 @@ pub(crate) fn phase_to_str(phase: ExilePhase) -> &'static str {
     }
 }
 
-fn decode_hex32(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
+pub(crate) fn decode_hex32(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
     let bytes = hex::decode(hex_str.trim())
         .map_err(|_| StoreError::BadRequest(format!("{label} inválido (esperado hex 32 bytes).")))?;
     bytes
@@ -1508,7 +1508,7 @@ pub fn list_top_territory_mandates(
     Ok(Vec::new())
 }
 
-fn is_summable_indicator(metric_key: &str, unit: &str) -> bool {
+pub(crate) fn is_summable_indicator(metric_key: &str, unit: &str) -> bool {
     let key_low = metric_key.trim().to_ascii_lowercase();
     let unit_low = unit.trim().to_ascii_lowercase();
     let non_summable = [

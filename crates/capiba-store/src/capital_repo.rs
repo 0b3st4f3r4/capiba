@@ -21,7 +21,7 @@ use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_i
 use crate::pqc::verify_ed25519_strict_hex;
 use crate::territory_repo::ensure_verified_active_osc;
 
-const CORROBORATED_TIERS: &[&str] = &[
+pub(crate) const CORROBORATED_TIERS: &[&str] = &[
     "corroborated",
     "alert_ready",
     "dispatched",
@@ -29,11 +29,11 @@ const CORROBORATED_TIERS: &[&str] = &[
     "escalated",
 ];
 
-fn ppm_to_pct(ppm: i64) -> f64 {
+pub(crate) fn ppm_to_pct(ppm: i64) -> f64 {
     ((ppm as f64) / 10_000.0 * 10.0).round() / 10.0
 }
 
-fn cents_to_brl(cents: i64) -> f64 {
+pub(crate) fn cents_to_brl(cents: i64) -> f64 {
     ((cents as f64) / 100.0 * 100.0).round() / 100.0
 }
 
@@ -578,11 +578,11 @@ pub fn list_equivocation_certificates(
     Ok(rows)
 }
 
-fn normalize_opt_str(val: Option<&str>) -> Option<&str> {
+pub(crate) fn normalize_opt_str(val: Option<&str>) -> Option<&str> {
     val.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn collect_and_verify_s3star_witnesses(
+pub(crate) fn collect_and_verify_s3star_witnesses(
     input: &RecordFieldAuditInput,
     contract_id: Option<&str>,
     facility_id: Option<&str>,
@@ -646,7 +646,7 @@ fn collect_and_verify_s3star_witnesses(
     Ok(collected)
 }
 
-fn reconcile_batch_s3star_witnesses(
+pub(crate) fn reconcile_batch_s3star_witnesses(
     collected: &[CitizenAuditWitness],
     territory_id: &str,
     contract_id: Option<&str>,
@@ -908,7 +908,7 @@ fn seal_s3star_field_audit_tx(
     Ok((audit_id, entry))
 }
 
-fn validate_s3star_input(
+pub(crate) fn validate_s3star_input(
     input: &RecordFieldAuditInput,
 ) -> StoreResult<(Option<&str>, Option<&str>, String, String)> {
     if !matches!(

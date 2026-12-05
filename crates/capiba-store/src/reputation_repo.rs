@@ -51,7 +51,7 @@ pub(crate) fn ppm_to_pct_opt(ppm: Option<i64>) -> Option<f64> {
     ppm.map(|v| ((v as f64) / 10_000.0 * 10.0).round() / 10.0)
 }
 
-fn format_brl_value(brl: f64) -> String {
+pub(crate) fn format_brl_value(brl: f64) -> String {
     let neg = brl < 0.0;
     let abs = brl.abs();
     let cents = (abs * 100.0).round() as i64;
@@ -364,6 +364,20 @@ pub fn evaluate_structural_load(
     let facilities_count_opt =
         (raw_facilities_count > 0 || axis_b_ingested > 0).then_some(raw_facilities_count);
 
+    Ok(assemble_structural_load(
+        &metrics_x10000,
+        metrics,
+        facilities_count_opt,
+        loa_totals,
+    ))
+}
+
+pub(crate) fn assemble_structural_load(
+    metrics_x10000: &BTreeMap<String, i64>,
+    mut metrics: BTreeMap<String, f64>,
+    facilities_count_opt: Option<i64>,
+    loa_totals: Option<(i64, i64)>,
+) -> StructuralLoadOut {
     let hab_por_ct_x100 = metrics_x10000
         .get("habitantes_por_ct")
         .copied()
@@ -396,7 +410,7 @@ pub fn evaluate_structural_load(
     }
 
     if core_load.level == "unknown" {
-        return Ok(StructuralLoadOut {
+        return StructuralLoadOut {
             level: String::from("unknown"),
             label: String::from("Carga em apuração"),
             explanation: String::from(
@@ -406,7 +420,7 @@ pub fn evaluate_structural_load(
             v_struct_ppm: None,
             v_op_ppm: None,
             indicators: metrics,
-        });
+        };
     }
     if let Some(rate_x100) = core_load.facilities_per_100k_x100 {
         metrics.insert(
@@ -455,7 +469,7 @@ pub fn evaluate_structural_load(
         ),
     };
 
-    Ok(StructuralLoadOut {
+    StructuralLoadOut {
         level: String::from(core_load.level),
         label: String::from(label),
         explanation: String::from(explanation),
@@ -463,7 +477,7 @@ pub fn evaluate_structural_load(
         v_struct_ppm: core_load.v_struct_ppm,
         v_op_ppm: core_load.v_op_ppm,
         indicators: metrics,
-    })
+    }
 }
 
 pub(crate) fn signal_ids_for_entity(
@@ -1016,7 +1030,7 @@ pub fn refresh_all_territory_stoch_snapshots(
 /// Ordenação diagnóstica não-comparativa (DEC-003): prioriza alertas vitais, opacidade
 /// verificada, ponto cego epistêmico, severidade de regime/quórum e ordem alfabética,
 /// evitando qualquer placar competitivo por nota percentual.
-fn diagnostic_priority_key(
+pub(crate) fn diagnostic_priority_key(
     item: &ReputationRankingItemOut,
 ) -> (u8, u8, u8, u8, u8, u8, String, String) {
     let oi = item.official_outcome_index.as_ref();

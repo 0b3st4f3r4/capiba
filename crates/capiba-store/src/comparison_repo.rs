@@ -17,11 +17,11 @@ use crate::reputation_repo::{
     ReputationMetricsOut, compute_metrics_for_signals, signal_ids_for_entity,
 };
 
-fn round_2dp(v: f64) -> f64 {
+pub(crate) fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&str>) -> String {
+pub(crate) fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&str>) -> String {
     if let Some(raw) = meta_raw
         && let Ok(v) = serde_json::from_str::<Value>(raw)
         && let Some(uf) = v.get("uf").and_then(Value::as_str)

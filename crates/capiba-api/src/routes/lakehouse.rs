@@ -53,6 +53,8 @@ pub async fn lakehouse_graph_handler(
 ) -> ApiResult<Json<GraphRiskReport>> {
     let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
     if state.lakehouse.graph.stats().node_count == 0 {
+        // Exceção não-OLTP (grafo CSR local): o índice CSR em memória reconstrói a partir
+        // do snapshot SQLite local sob demanda quando ainda não foi inicializado.
         let graph = state.lakehouse.graph.clone();
         run_db(&state, move |conn| {
             graph

@@ -11,14 +11,11 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use capiba_store::error::StoreError;
-use capiba_store::vault_repo::{
-    SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, seal_temporal_vault_evidence,
-    verify_temporal_vault_seal,
-};
+use capiba_store::vault_repo::{SealVaultInput, VaultSealReceiptOut, VaultVerificationOut};
 
 use crate::dto::SealVaultReq;
 use crate::error::ApiResult;
-use crate::state::{AppState, run_db};
+use crate::state::AppState;
 
 /// `POST /api/vault/seal`: sela hash SHA-256 de evidência no Cofre Temporal Anti-Retaliação
 /// sem login cidadão e sem PII, espelhando o digest do recibo na fita bitemporal `CustodyLedger`.
@@ -27,7 +24,6 @@ pub async fn seal_vault_handler(
     Json(body): Json<SealVaultReq>,
 ) -> ApiResult<(StatusCode, Json<VaultSealReceiptOut>)> {
     let kp = Arc::clone(&state.keypair);
-    let federation = Arc::clone(&state.federation);
     let input = SealVaultInput {
         evidence_sha256: body.evidence_sha256,
         territory_id: body.territory_id,
@@ -37,17 +33,21 @@ pub async fn seal_vault_handler(
         nonce: body.nonce,
     };
 
-    let receipt = run_db(&state, move |conn| {
-        let receipt = seal_temporal_vault_evidence(conn, kp.as_ref(), &input)?;
-        let now_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let custody_payload = format!(
-            "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
-            receipt.seal_id, receipt.evidence_sha256, receipt.receipt_sha256, receipt.ledger_seq,
-        );
-        let rt = federation
+    let receipt = state
+        .oltp
+        .seal_temporal_vault_evidence(kp, &input)
+        .await?;
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let custody_payload = format!(
+        "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
+        receipt.seal_id, receipt.evidence_sha256, receipt.receipt_sha256, receipt.ledger_seq,
+    );
+    {
+        let rt = state
+            .federation
             .lock()
             .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
         rt.custody_ledger
@@ -57,9 +57,7 @@ pub async fn seal_vault_handler(
                     "Falha ao espelhar recibo do cofre no CustodyLedger: {e}"
                 ))
             })?;
-        Ok(receipt)
-    })
-    .await?;
+    }
 
     Ok((StatusCode::CREATED, Json(receipt)))
 }
@@ -71,7 +69,9 @@ pub async fn verify_vault_handler(
     AxumPath(seal_id): AxumPath<String>,
 ) -> ApiResult<Json<VaultVerificationOut>> {
     let kp = Arc::clone(&state.keypair);
-    let verification =
-        run_db(&state, move |conn| verify_temporal_vault_seal(conn, kp.as_ref(), &seal_id)).await?;
+    let verification = state
+        .oltp
+        .verify_temporal_vault_seal(kp, &seal_id)
+        .await?;
     Ok(Json(verification))
 }

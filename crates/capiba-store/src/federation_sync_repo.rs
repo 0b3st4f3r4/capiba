@@ -232,7 +232,7 @@ pub struct FederatedSignalPayload {
     pub community_attestations: Vec<FederatedCommunityAttestationRecord>,
 }
 
-fn normalize_ed25519_pubkey_hex(raw: &str) -> StoreResult<String> {
+pub(crate) fn normalize_ed25519_pubkey_hex(raw: &str) -> StoreResult<String> {
     let clean = raw.trim().to_ascii_lowercase();
     let bytes = hex::decode(&clean).map_err(|_| {
         StoreError::BadRequest(String::from("ed25519_pubkey_hex inválido (hex esperado)."))
@@ -248,7 +248,7 @@ fn normalize_ed25519_pubkey_hex(raw: &str) -> StoreResult<String> {
     Ok(clean)
 }
 
-fn normalize_mtls_fingerprint(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_mtls_fingerprint(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().replace(':', "").to_ascii_lowercase())
         .filter(|s| !s.is_empty())
 }
@@ -562,7 +562,7 @@ pub fn advance_peer_cursor(
     get_peer_cursor(conn, peer)
 }
 
-fn verify_federated_event_signature(
+pub(crate) fn verify_federated_event_signature(
     event: &FederationOutboxEvent,
     trusted_peer_pks: &[TrustedPeerKey],
 ) -> StoreResult<()> {
@@ -887,7 +887,7 @@ fn apply_federated_event_inner(
     })
 }
 
-fn decode_hex32_store(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
+pub(crate) fn decode_hex32_store(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> {
     let bytes = hex::decode(hex_str.trim())
         .map_err(|_| StoreError::BadRequest(format!("{label} inválido (hex 32 bytes esperado).")))?;
     bytes
@@ -1177,7 +1177,7 @@ fn apply_municipality_activated_event(
     Ok(())
 }
 
-fn tier_rank(tier: &str) -> u8 {
+pub(crate) fn tier_rank(tier: &str) -> u8 {
     match tier {
         "logged" => 0,
         "flagged_anomaly" => 1,

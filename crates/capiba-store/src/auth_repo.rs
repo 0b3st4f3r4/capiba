@@ -310,7 +310,7 @@ pub fn resolve_address_to_territory(
     })
 }
 
-fn generate_session_token() -> String {
+pub(crate) fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("cap_{}", hex::encode(bytes))
@@ -870,6 +870,51 @@ pub fn cancel_temporary_stay(
     Ok(rows > 0)
 }
 
+pub(crate) fn compute_profile_update_quota_from_timestamps(
+    timestamps: &[String],
+    last_updated_at: Option<String>,
+    policy: ProfileUpdatePolicy,
+) -> ProfileUpdateQuota {
+    let window_days = policy.window_days.max(1);
+    let used_in_window = u32::try_from(timestamps.len()).unwrap_or(u32::MAX);
+    if policy.max_updates == 0 {
+        return ProfileUpdateQuota {
+            max_updates: 0,
+            window_days,
+            used_in_window,
+            remaining: None,
+            allowed_now: true,
+            next_available_at: None,
+            last_updated_at,
+        };
+    }
+
+    let remaining = policy.max_updates.saturating_sub(used_in_window);
+    let allowed_now = used_in_window < policy.max_updates;
+    let next_available_at = if allowed_now {
+        None
+    } else {
+        let release_idx = timestamps.len().saturating_sub(policy.max_updates as usize);
+        timestamps.get(release_idx).and_then(|ts| {
+            DateTime::parse_from_rfc3339(ts).ok().map(|dt| {
+                (dt.with_timezone(&Utc) + Duration::days(i64::from(window_days)))
+                    .format("%Y-%m-%dT%H:%M:%S+00:00")
+                    .to_string()
+            })
+        })
+    };
+
+    ProfileUpdateQuota {
+        max_updates: policy.max_updates,
+        window_days,
+        used_in_window,
+        remaining: Some(remaining),
+        allowed_now,
+        next_available_at,
+        last_updated_at,
+    }
+}
+
 pub fn get_profile_update_quota(
     conn: &Connection,
     account_id: &str,
@@ -902,43 +947,11 @@ pub fn get_profile_update_quota(
         )
         .optional()?;
 
-    let used_in_window = u32::try_from(timestamps.len()).unwrap_or(u32::MAX);
-    if policy.max_updates == 0 {
-        return Ok(ProfileUpdateQuota {
-            max_updates: 0,
-            window_days,
-            used_in_window,
-            remaining: None,
-            allowed_now: true,
-            next_available_at: None,
-            last_updated_at,
-        });
-    }
-
-    let remaining = policy.max_updates.saturating_sub(used_in_window);
-    let allowed_now = used_in_window < policy.max_updates;
-    let next_available_at = if allowed_now {
-        None
-    } else {
-        let release_idx = timestamps.len().saturating_sub(policy.max_updates as usize);
-        timestamps.get(release_idx).and_then(|ts| {
-            DateTime::parse_from_rfc3339(ts).ok().map(|dt| {
-                (dt.with_timezone(&Utc) + Duration::days(i64::from(window_days)))
-                    .format("%Y-%m-%dT%H:%M:%S+00:00")
-                    .to_string()
-            })
-        })
-    };
-
-    Ok(ProfileUpdateQuota {
-        max_updates: policy.max_updates,
-        window_days,
-        used_in_window,
-        remaining: Some(remaining),
-        allowed_now,
-        next_available_at,
+    Ok(compute_profile_update_quota_from_timestamps(
+        &timestamps,
         last_updated_at,
-    })
+        policy,
+    ))
 }
 
 fn validate_reference_facility(conn: &Connection, fac_id: &str) -> StoreResult<String> {
@@ -1394,7 +1407,7 @@ pub fn current_epoch_day() -> i64 {
     Utc::now().timestamp().div_euclid(86_400)
 }
 
-fn eligibility_pass_message(territory_id: &str, ephemeral_pubkey_hex: &str, epoch_day: i64) -> String {
+pub(crate) fn eligibility_pass_message(territory_id: &str, ephemeral_pubkey_hex: &str, epoch_day: i64) -> String {
     format!("capiba:elig-pass:v1|{territory_id}|{ephemeral_pubkey_hex}|{epoch_day}")
 }
 
@@ -1531,6 +1544,100 @@ pub fn build_citizen_profile_json(
     )
 }
 
+pub(crate) fn build_profile_json_from_parts(
+    account: &CitizenAccount,
+    home_t: Option<(String, String, String)>,
+    home_rpa: Option<(String, String, String)>,
+    stays: &[TemporaryStayOut],
+    anchor_names: &std::collections::HashMap<String, String>,
+    quota: ProfileUpdateQuota,
+) -> Value {
+    let mut eligible_regions = Vec::new();
+    let mut seen = Vec::new();
+
+    if let Some((ref id, ref name, _)) = home_rpa {
+        seen.push(id.clone());
+        eligible_regions.push(json!({
+            "territory_id": id,
+            "name": name,
+            "relation": "resident",
+            "expires_at": Value::Null,
+        }));
+    } else if let Some((ref id, ref name, _)) = home_t {
+        seen.push(id.clone());
+        eligible_regions.push(json!({
+            "territory_id": id,
+            "name": name,
+            "relation": "resident",
+            "expires_at": Value::Null,
+        }));
+    }
+
+    for st in stays {
+        let anchor_id = st.rpa_id.as_deref().unwrap_or(&st.territory_id);
+        if !seen.iter().any(|s| s == anchor_id) {
+            seen.push(String::from(anchor_id));
+            let anchor_name = anchor_names
+                .get(anchor_id)
+                .cloned()
+                .or_else(|| st.territory_name.clone())
+                .unwrap_or_else(|| String::from(anchor_id));
+            eligible_regions.push(json!({
+                "territory_id": anchor_id,
+                "name": anchor_name,
+                "relation": "temporary_stay",
+                "stay_id": st.id,
+                "stay_reason": st.stay_reason,
+                "expires_at": st.expires_at,
+            }));
+        }
+    }
+
+    let stays_json: Vec<Value> = stays
+        .iter()
+        .map(|st| {
+            json!({
+                "id": st.id,
+                "territory_id": st.territory_id,
+                "territory_name": st.territory_name,
+                "rpa_id": st.rpa_id,
+                "stay_reason": st.stay_reason,
+                "stay_reason_label": stay_reason_label(&st.stay_reason),
+                "cep": st.cep,
+                "starts_at": st.starts_at,
+                "expires_at": st.expires_at,
+            })
+        })
+        .collect();
+
+    json!({
+        "id": account.id,
+        "cpf_masked": account.cpf_masked,
+        "display_name": account.display_name,
+        "email": account.email,
+        "email_masked": account.email_masked,
+        "email_verified": account.email_verified,
+        "two_factor_email_enabled": account.two_factor_email_enabled,
+        "govbr_linked": account.govbr_sub.is_some(),
+        "govbr_level": account.govbr_level,
+        "govbr_linked_at": account.govbr_linked_at,
+        "housing_status": account.housing_status,
+        "housing_status_label": housing_status_label(&account.housing_status),
+        "cep": account.cep,
+        "address_neighborhood": account.address_neighborhood,
+        "address_city": account.address_city,
+        "address_state": account.address_state,
+        "reference_facility_id": account.reference_facility_id,
+        "home_territory": home_t.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
+        "home_rpa": home_rpa.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
+        "eligible_regions": eligible_regions,
+        "active_temporary_stays": stays_json,
+        "profile_update_quota": quota,
+        "created_at": account.created_at,
+        "updated_at": account.updated_at,
+    })
+}
+
 pub fn build_citizen_profile_json_with_policy(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1557,92 +1664,30 @@ pub fn build_citizen_profile_json_with_policy(
 
     let stays = list_active_temporary_stays(id_conn, pub_conn, &account.id)?;
     let quota = get_profile_update_quota(id_conn, &account.id, policy)?;
-    let mut eligible_regions = Vec::new();
-    let mut seen = Vec::new();
-
-    if let Some((ref id, ref name, _)) = home_rpa {
-        seen.push(id.clone());
-        eligible_regions.push(json!({
-            "territory_id": id,
-            "name": name,
-            "relation": "resident",
-            "expires_at": Value::Null,
-        }));
-    } else if let Some((ref id, ref name, _)) = home_t {
-        seen.push(id.clone());
-        eligible_regions.push(json!({
-            "territory_id": id,
-            "name": name,
-            "relation": "resident",
-            "expires_at": Value::Null,
-        }));
-    }
-
+    let mut anchor_names = std::collections::HashMap::new();
     for st in &stays {
         let anchor_id = st.rpa_id.as_deref().unwrap_or(&st.territory_id);
-        if !seen.iter().any(|s| s == anchor_id) {
-            seen.push(String::from(anchor_id));
-            let anchor_name: Option<String> = pub_conn
+        if !anchor_names.contains_key(anchor_id)
+            && let Some(name) = pub_conn
                 .query_row(
                     "SELECT name FROM territories WHERE id = ?1",
                     [anchor_id],
-                    |r| r.get(0),
+                    |r| r.get::<_, String>(0),
                 )
-                .optional()?;
-            eligible_regions.push(json!({
-                "territory_id": anchor_id,
-                "name": anchor_name.or_else(|| st.territory_name.clone()).unwrap_or_else(|| String::from(anchor_id)),
-                "relation": "temporary_stay",
-                "stay_id": st.id,
-                "stay_reason": st.stay_reason,
-                "expires_at": st.expires_at,
-            }));
+                .optional()?
+        {
+            anchor_names.insert(anchor_id.to_owned(), name);
         }
     }
 
-    let stays_json: Vec<Value> = stays
-        .iter()
-        .map(|st| {
-            json!({
-                "id": st.id,
-                "territory_id": st.territory_id,
-                "territory_name": st.territory_name,
-                "rpa_id": st.rpa_id,
-                "stay_reason": st.stay_reason,
-                "stay_reason_label": stay_reason_label(&st.stay_reason),
-                "cep": st.cep,
-                "starts_at": st.starts_at,
-                "expires_at": st.expires_at,
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "id": account.id,
-        "cpf_masked": account.cpf_masked,
-        "display_name": account.display_name,
-        "email": account.email,
-        "email_masked": account.email_masked,
-        "email_verified": account.email_verified,
-        "two_factor_email_enabled": account.two_factor_email_enabled,
-        "govbr_linked": account.govbr_sub.is_some(),
-        "govbr_level": account.govbr_level,
-        "govbr_linked_at": account.govbr_linked_at,
-        "housing_status": account.housing_status,
-        "housing_status_label": housing_status_label(&account.housing_status),
-        "cep": account.cep,
-        "address_neighborhood": account.address_neighborhood,
-        "address_city": account.address_city,
-        "address_state": account.address_state,
-        "reference_facility_id": account.reference_facility_id,
-        "home_territory": home_t.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
-        "home_rpa": home_rpa.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
-        "eligible_regions": eligible_regions,
-        "active_temporary_stays": stays_json,
-        "profile_update_quota": quota,
-        "created_at": account.created_at,
-        "updated_at": account.updated_at,
-    }))
+    Ok(build_profile_json_from_parts(
+        account,
+        home_t,
+        home_rpa,
+        &stays,
+        &anchor_names,
+        quota,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1659,7 +1704,7 @@ pub struct EmailOtpChallengeCreated {
     pub expires_in_seconds: i64,
 }
 
-fn generate_six_digit_otp() -> String {
+pub(crate) fn generate_six_digit_otp() -> String {
     let limit = (u32::MAX / 1_000_000) * 1_000_000;
     let code = loop {
         let candidate = rand::rngs::OsRng.next_u32();
@@ -1670,7 +1715,7 @@ fn generate_six_digit_otp() -> String {
     format!("{code:06}")
 }
 
-fn compute_otp_hash(challenge_id: &str, code: &str, secret_salt: &str) -> String {
+pub(crate) fn compute_otp_hash(challenge_id: &str, code: &str, secret_salt: &str) -> String {
     let msg = format!("otp:{challenge_id}:{code}");
     hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
 }
@@ -1923,7 +1968,7 @@ pub fn verify_email_2fa_challenge(
 // Login Único Gov.br (OAuth2 / OIDC + PKCE S256)
 // ---------------------------------------------------------------------------
 
-fn base64url_encode_no_pad(bytes: &[u8]) -> String {
+pub(crate) fn base64url_encode_no_pad(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
@@ -1944,7 +1989,7 @@ fn base64url_encode_no_pad(bytes: &[u8]) -> String {
     out
 }
 
-fn generate_random_b64url(num_bytes: usize) -> String {
+pub(crate) fn generate_random_b64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
     base64url_encode_no_pad(&buf)
@@ -1959,7 +2004,7 @@ pub struct GovBrOAuthState {
     pub return_to: String,
 }
 
-fn sanitize_return_to(raw: &str) -> String {
+pub(crate) fn sanitize_return_to(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains(['\r', '\n']) {
         String::from(trimmed)

@@ -76,7 +76,7 @@ pub fn temporal_vault_sealing_message(
     )
 }
 
-fn validate_sha256_hex(raw: &str) -> StoreResult<String> {
+pub(crate) fn validate_sha256_hex(raw: &str) -> StoreResult<String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     let decoded = hex::decode(&trimmed).map_err(|_| {
         StoreError::BadRequest(String::from(
@@ -91,7 +91,7 @@ fn validate_sha256_hex(raw: &str) -> StoreResult<String> {
     Ok(hex::encode(bytes))
 }
 
-fn validate_token_field(raw: &str, label: &str, max_len: usize) -> StoreResult<String> {
+pub(crate) fn validate_token_field(raw: &str, label: &str, max_len: usize) -> StoreResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err(StoreError::BadRequest(format!(
@@ -106,7 +106,7 @@ fn validate_token_field(raw: &str, label: &str, max_len: usize) -> StoreResult<S
     Ok(String::from(trimmed))
 }
 
-fn vault_receipt_signing_message(seal_id: &str, receipt_sha256: &str) -> String {
+pub(crate) fn vault_receipt_signing_message(seal_id: &str, receipt_sha256: &str) -> String {
     format!("capiba:vault-receipt:v1|{seal_id}|{receipt_sha256}")
 }
 

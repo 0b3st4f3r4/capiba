@@ -16,19 +16,10 @@ use capiba_etl::brazil::{
 };
 use capiba_store::auth_repo::{
     CompleteGovBrRegistrationInput, GovBrLoginOutcome, GovBrOidcStatus, RegisterCitizenInput,
-    TemporaryStayOut, UpdateCitizenProfileInput, build_citizen_profile_json_with_policy,
-    cancel_temporary_stay, complete_govbr_registration, consume_govbr_oauth_state,
-    create_email_2fa_challenge, create_govbr_oauth_state, create_session_for_account,
-    create_temporary_stay, current_epoch_day, get_govbr_pending_signup_preview,
-    issue_territorial_eligibility_pass, register_citizen, register_citizen_account_only,
-    resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
-    update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
+    TemporaryStayOut, UpdateCitizenProfileInput, current_epoch_day,
 };
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::geo_repo::{
-    DeviceLocationResolution, find_nearest_catalog_municipality, parse_device_coords,
-    resolve_device_location,
-};
+use capiba_store::geo_repo::{DeviceLocationResolution, parse_device_coords};
 use reqwest::Url;
 use serde_json::{Value, json};
 
@@ -40,9 +31,7 @@ use crate::dto::{
 };
 use crate::email::send_two_factor_code_email;
 use crate::error::{ApiError, ApiResult};
-use crate::state::{
-    AppState, extract_session_token, require_citizen_sync, run_db, run_dual_db, run_identity_db,
-};
+use crate::state::{AppState, extract_session_token, require_citizen_async, run_db};
 
 fn build_session_cookie(token: &str, hsts_enabled: bool) -> HeaderValue {
     let secure_attr = if hsts_enabled { "; Secure" } else { "" };
@@ -90,57 +79,50 @@ pub async fn auth_register_handler(
     State(state): State<AppState>,
     Json(body): Json<RegisterReq>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    let pepper = state.identity_pepper.clone();
+    let id_store = state.require_identity_store()?;
+    let pepper = &state.identity_pepper;
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
-    let email_cfg = state.email.clone();
     let has_email = body
         .email
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     let require_2fa = has_email && body.two_factor_email_enabled.unwrap_or(true);
 
+    let input = RegisterCitizenInput {
+        cpf_raw: body.cpf,
+        password: body.password,
+        display_name: body.display_name,
+        email: body.email,
+        two_factor_email_enabled: if require_2fa {
+            Some(true)
+        } else {
+            body.two_factor_email_enabled
+        },
+        housing_status: body.housing_status,
+        cep: body.cep,
+        address_street: body.address_street,
+        address_neighborhood: body.address_neighborhood,
+        address_city: body.address_city,
+        address_state: body.address_state,
+        territory_id: body.territory_id,
+        reference_facility_id: body.reference_facility_id,
+    };
+
     if require_2fa {
-        let (display_name, challenge) = run_dual_db(&state, move |id_conn, pub_conn| {
-            let acc = register_citizen_account_only(
-                id_conn,
-                pub_conn,
-                RegisterCitizenInput {
-                    cpf_raw: body.cpf,
-                    password: body.password,
-                    display_name: body.display_name,
-                    email: body.email,
-                    two_factor_email_enabled: Some(true),
-                    housing_status: body.housing_status,
-                    cep: body.cep,
-                    address_street: body.address_street,
-                    address_neighborhood: body.address_neighborhood,
-                    address_city: body.address_city,
-                    address_state: body.address_state,
-                    territory_id: body.territory_id,
-                    reference_facility_id: body.reference_facility_id,
-                },
-                &pepper,
-            )?;
-            let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
-                status: 422,
-                message: String::from("Informe um e-mail válido para verificação em 2 fatores."),
-            })?;
-            let ch = create_email_2fa_challenge(
-                id_conn,
-                &acc.id,
-                "register_verify",
-                &target_email,
-                &pepper,
-            )?;
-            Ok((acc.display_name, ch))
-        })
-        .await?;
+        let acc = id_store.register_citizen_account_only(input, pepper).await?;
+        let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
+            status: 422,
+            message: String::from("Informe um e-mail válido para verificação em 2 fatores."),
+        })?;
+        let challenge = id_store
+            .create_email_2fa_challenge(&acc.id, "register_verify", &target_email, pepper)
+            .await?;
 
         let delivery = send_two_factor_code_email(
-            &email_cfg,
+            &state.email,
             &challenge.target_email,
-            &display_name,
+            &acc.display_name,
             &challenge.code,
             &challenge.purpose,
         )
@@ -157,37 +139,14 @@ pub async fn auth_register_handler(
         return Ok((StatusCode::CREATED, HeaderMap::new(), Json(payload)));
     }
 
-    let (token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
-        let (acc, token, expires_at) = register_citizen(
-            id_conn,
-            pub_conn,
-            RegisterCitizenInput {
-                cpf_raw: body.cpf,
-                password: body.password,
-                display_name: body.display_name,
-                email: body.email,
-                two_factor_email_enabled: body.two_factor_email_enabled,
-                housing_status: body.housing_status,
-                cep: body.cep,
-                address_street: body.address_street,
-                address_neighborhood: body.address_neighborhood,
-                address_city: body.address_city,
-                address_state: body.address_state,
-                territory_id: body.territory_id,
-                reference_facility_id: body.reference_facility_id,
-            },
-            &pepper,
-        )?;
-        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
-        let payload = json!({
-            "access_token": token,
-            "token_type": "bearer",
-            "expires_at": expires_at,
-            "citizen": citizen,
-        });
-        Ok((token, payload))
-    })
-    .await?;
+    let (acc, token, expires_at) = id_store.register_citizen(input, pepper).await?;
+    let citizen = id_store.build_citizen_profile_json(&acc, policy).await?;
+    let payload = json!({
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "citizen": citizen,
+    });
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
@@ -198,116 +157,89 @@ pub async fn auth_login_handler(
     State(state): State<AppState>,
     Json(body): Json<LoginReq>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
-    let pepper = state.identity_pepper.clone();
+    let id_store = state.require_identity_store()?;
+    let pepper = &state.identity_pepper;
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
-    let email_cfg = state.email.clone();
 
-    enum LoginStep {
-        Session {
-            token: String,
-            payload: Value,
-        },
-        NeedsTwoFactor {
-            display_name: String,
-            challenge: capiba_store::auth_repo::EmailOtpChallengeCreated,
-        },
-    }
-
-    let step = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = verify_citizen_credentials(id_conn, &body.cpf, &body.password, &pepper)?;
-        if acc.two_factor_email_enabled
-            && let Some(ref target_email) = acc.email
-        {
-            let ch =
-                create_email_2fa_challenge(id_conn, &acc.id, "login_2fa", target_email, &pepper)?;
-            return Ok(LoginStep::NeedsTwoFactor {
-                display_name: acc.display_name,
-                challenge: ch,
-            });
-        }
-        let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
-        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
-        let payload = json!({
-            "access_token": token,
-            "token_type": "bearer",
-            "expires_at": expires_at,
-            "citizen": citizen,
-        });
-        Ok(LoginStep::Session { token, payload })
-    })
-    .await?;
-
-    match step {
-        LoginStep::Session { token, payload } => {
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
-            Ok((resp_headers, Json(payload)))
-        }
-        LoginStep::NeedsTwoFactor {
-            display_name,
-            challenge,
-        } => {
-            let delivery = send_two_factor_code_email(
-                &email_cfg,
-                &challenge.target_email,
-                &display_name,
-                &challenge.code,
-                &challenge.purpose,
-            )
+    let acc = id_store
+        .verify_citizen_credentials(&body.cpf, &body.password, pepper)
+        .await?;
+    if acc.two_factor_email_enabled
+        && let Some(ref target_email) = acc.email
+    {
+        let challenge = id_store
+            .create_email_2fa_challenge(&acc.id, "login_2fa", target_email, pepper)
             .await?;
-            let payload = build_two_factor_challenge_payload(
-                &challenge.challenge_id,
-                &challenge.email_masked,
-                &challenge.purpose,
-                challenge.expires_in_seconds,
-                delivery.delivery_mode,
-                delivery.dev_otp_code.as_deref(),
-            );
-            Ok((HeaderMap::new(), Json(payload)))
-        }
+        let delivery = send_two_factor_code_email(
+            &state.email,
+            &challenge.target_email,
+            &acc.display_name,
+            &challenge.code,
+            &challenge.purpose,
+        )
+        .await?;
+        let payload = build_two_factor_challenge_payload(
+            &challenge.challenge_id,
+            &challenge.email_masked,
+            &challenge.purpose,
+            challenge.expires_in_seconds,
+            delivery.delivery_mode,
+            delivery.dev_otp_code.as_deref(),
+        );
+        return Ok((HeaderMap::new(), Json(payload)));
     }
+
+    let (token, expires_at) = id_store.create_session_for_account(&acc.id).await?;
+    let citizen = id_store.build_citizen_profile_json(&acc, policy).await?;
+    let payload = json!({
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "citizen": citizen,
+    });
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
+    Ok((resp_headers, Json(payload)))
 }
 
 pub async fn auth_verify_2fa_handler(
     State(state): State<AppState>,
     Json(body): Json<VerifyTwoFactorReq>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
-    let pepper = state.identity_pepper.clone();
+    let id_store = state.require_identity_store()?;
+    let pepper = &state.identity_pepper;
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
 
-    let (maybe_token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
-        let (acc, purpose) =
-            verify_email_2fa_challenge(id_conn, &body.challenge_id, &body.code, &pepper)?;
-        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
-        if purpose == "verify_email" {
-            return Ok((
-                None,
-                json!({
-                    "verified": true,
-                    "purpose": purpose,
-                    "citizen": citizen,
-                }),
-            ));
-        }
-        let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
-        let payload = json!({
-            "access_token": token,
-            "token_type": "bearer",
-            "expires_at": expires_at,
-            "two_factor_verified": true,
-            "purpose": purpose,
-            "citizen": citizen,
-        });
-        Ok((Some(token), payload))
-    })
-    .await?;
+    let (acc, purpose) = id_store
+        .verify_email_2fa_challenge(&body.challenge_id, &body.code, pepper)
+        .await?;
+    let citizen = id_store.build_citizen_profile_json(&acc, policy).await?;
+    if purpose == "verify_email" {
+        return Ok((
+            HeaderMap::new(),
+            Json(json!({
+                "verified": true,
+                "purpose": purpose,
+                "citizen": citizen,
+            })),
+        ));
+    }
+
+    let (token, expires_at) = id_store.create_session_for_account(&acc.id).await?;
+    let payload = json!({
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "two_factor_verified": true,
+        "purpose": purpose,
+        "citizen": citizen,
+    });
 
     let mut resp_headers = HeaderMap::new();
-    if let Some(tok) = maybe_token {
-        resp_headers.insert(SET_COOKIE, build_session_cookie(&tok, hsts_enabled));
-    }
+    resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
     Ok((resp_headers, Json(payload)))
 }
 
@@ -315,18 +247,15 @@ pub async fn auth_resend_2fa_handler(
     State(state): State<AppState>,
     Json(body): Json<ResendTwoFactorReq>,
 ) -> ApiResult<Json<Value>> {
-    let pepper = state.identity_pepper.clone();
-    let email_cfg = state.email.clone();
-    let (display_name, challenge) = run_identity_db(&state, move |id_conn| {
-        let (acc, ch) = resend_email_2fa_challenge(id_conn, &body.challenge_id, &pepper)?;
-        Ok((acc.display_name, ch))
-    })
-    .await?;
+    let id_store = state.require_identity_store()?;
+    let (acc, challenge) = id_store
+        .resend_email_2fa_challenge(&body.challenge_id, &state.identity_pepper)
+        .await?;
 
     let delivery = send_two_factor_code_email(
-        &email_cfg,
+        &state.email,
         &challenge.target_email,
-        &display_name,
+        &acc.display_name,
         &challenge.code,
         &challenge.purpose,
     )
@@ -347,24 +276,20 @@ pub async fn auth_send_email_verification_handler(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let token = extract_session_token(&headers);
-    let pepper = state.identity_pepper.clone();
-    let email_cfg = state.email.clone();
-    let (display_name, challenge) = run_identity_db(&state, move |id_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
-            status: 422,
-            message: String::from("Cadastre um e-mail na sua conta antes de solicitar confirmação."),
-        })?;
-        let ch =
-            create_email_2fa_challenge(id_conn, &acc.id, "verify_email", &target_email, &pepper)?;
-        Ok((acc.display_name, ch))
-    })
-    .await?;
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let target_email = acc.email.clone().ok_or_else(|| StoreError::Auth {
+        status: 422,
+        message: String::from("Cadastre um e-mail na sua conta antes de solicitar confirmação."),
+    })?;
+    let challenge = id_store
+        .create_email_2fa_challenge(&acc.id, "verify_email", &target_email, &state.identity_pepper)
+        .await?;
 
     let delivery = send_two_factor_code_email(
-        &email_cfg,
+        &state.email,
         &challenge.target_email,
-        &display_name,
+        &acc.display_name,
         &challenge.code,
         &challenge.purpose,
     )
@@ -385,12 +310,11 @@ pub async fn auth_me_handler(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let token = extract_session_token(&headers);
-    let policy = state.profile_update_policy;
-    let profile = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)
-    })
-    .await?;
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let profile = id_store
+        .build_citizen_profile_json(&acc, state.profile_update_policy)
+        .await?;
     Ok(Json(profile))
 }
 
@@ -400,13 +324,10 @@ pub async fn auth_update_profile_handler(
     Json(body): Json<UpdateProfileReq>,
 ) -> ApiResult<Json<Value>> {
     let token = extract_session_token(&headers);
-    let pepper = state.identity_pepper.clone();
-    let policy = state.profile_update_policy;
-    let profile = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        let (updated, _quota) = update_citizen_profile(
-            id_conn,
-            pub_conn,
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let (updated, _quota) = id_store
+        .update_citizen_profile(
             &acc.id,
             UpdateCitizenProfileInput {
                 display_name: body.display_name,
@@ -424,12 +345,13 @@ pub async fn auth_update_profile_handler(
                 current_password: body.current_password,
                 new_password: body.new_password,
             },
-            &pepper,
-            policy,
-        )?;
-        build_citizen_profile_json_with_policy(id_conn, pub_conn, &updated, policy)
-    })
-    .await?;
+            &state.identity_pepper,
+            state.profile_update_policy,
+        )
+        .await?;
+    let profile = id_store
+        .build_citizen_profile_json(&updated, state.profile_update_policy)
+        .await?;
     Ok(Json(profile))
 }
 
@@ -438,14 +360,16 @@ pub async fn auth_logout_handler(
     headers: HeaderMap,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let token = extract_session_token(&headers);
-    let hsts_enabled = state.security.hsts_enabled;
-    let logged_out = run_identity_db(&state, move |id_conn| {
-        let _acc = require_citizen_sync(id_conn, token.as_deref())?;
-        revoke_session(id_conn, token.as_deref().unwrap_or(""))
-    })
-    .await?;
+    let _acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let logged_out = id_store
+        .revoke_session(token.as_deref().unwrap_or(""))
+        .await?;
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(SET_COOKIE, build_clear_session_cookie(hsts_enabled));
+    resp_headers.insert(
+        SET_COOKIE,
+        build_clear_session_cookie(state.security.hsts_enabled),
+    );
     Ok((resp_headers, Json(json!({ "logged_out": logged_out }))))
 }
 
@@ -462,20 +386,17 @@ pub async fn auth_issue_eligibility_pass_handler(
             "epoch_day fora da janela permitida (+/- 1 dia).",
         ))));
     }
-    let kp = Arc::clone(&state.keypair);
-    let pass = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        issue_territorial_eligibility_pass(
-            id_conn,
-            pub_conn,
-            kp.as_ref(),
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let pass = id_store
+        .issue_territorial_eligibility_pass(
+            Arc::clone(&state.keypair),
             &acc,
             body.territory_id.trim(),
             &body.ephemeral_pubkey_hex,
             epoch_day,
         )
-    })
-    .await?;
+        .await?;
     Ok(Json(json!({ "pass": pass })))
 }
 
@@ -557,20 +478,17 @@ pub async fn auth_pass_broker_issue_handler(
         ))));
     }
 
-    let kp = Arc::clone(&state.keypair);
-    let pass = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        issue_territorial_eligibility_pass(
-            id_conn,
-            pub_conn,
-            kp.as_ref(),
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let pass = id_store
+        .issue_territorial_eligibility_pass(
+            Arc::clone(&state.keypair),
             &acc,
             body.territory_id.trim(),
             &body.ephemeral_pubkey_hex,
             epoch_day,
         )
-    })
-    .await?;
+        .await?;
 
     Ok(Json(json!({
         "protocol": "capiba-pass-broker-v1",
@@ -587,19 +505,17 @@ pub async fn auth_create_stay_handler(
     Json(body): Json<CreateStayReq>,
 ) -> ApiResult<(StatusCode, Json<TemporaryStayOut>)> {
     let token = extract_session_token(&headers);
-    let stay = run_dual_db(&state, move |id_conn, pub_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        create_temporary_stay(
-            id_conn,
-            pub_conn,
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let stay = id_store
+        .create_temporary_stay(
             &acc.id,
             &body.territory_id,
             &body.stay_reason,
             body.cep.as_deref(),
             body.duration_days,
         )
-    })
-    .await?;
+        .await?;
     Ok((StatusCode::CREATED, Json(stay)))
 }
 
@@ -609,18 +525,16 @@ pub async fn auth_cancel_stay_handler(
     AxumPath(stay_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let token = extract_session_token(&headers);
-    let cancelled = run_identity_db(&state, move |id_conn| {
-        let acc = require_citizen_sync(id_conn, token.as_deref())?;
-        let ok = cancel_temporary_stay(id_conn, &acc.id, &stay_id)?;
-        if !ok {
-            return Err(StoreError::NotFound(String::from(
-                "Estadia temporária não encontrada ou já encerrada.",
-            )));
-        }
-        Ok(true)
-    })
-    .await?;
-    Ok(Json(json!({ "cancelled": cancelled })))
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let ok = id_store.cancel_temporary_stay(&acc.id, &stay_id).await?;
+    if !ok {
+        return Err(StoreError::NotFound(String::from(
+            "Estadia temporária não encontrada ou já encerrada.",
+        ))
+        .into());
+    }
+    Ok(Json(json!({ "cancelled": true })))
 }
 
 pub async fn auth_govbr_status_handler(State(state): State<AppState>) -> Json<GovBrOidcStatus> {
@@ -689,13 +603,11 @@ pub async fn auth_govbr_start_handler(
         }));
     }
 
+    let id_store = state.require_identity_store()?;
     let return_to = query
         .return_to
         .unwrap_or_else(|| state.govbr.frontend_url.clone());
-    let oauth_state = run_identity_db(&state, move |id_conn| {
-        create_govbr_oauth_state(id_conn, &return_to)
-    })
-    .await?;
+    let oauth_state = id_store.create_govbr_oauth_state(&return_to).await?;
 
     let authorize_url = state.govbr.build_authorize_url(
         &oauth_state.state,
@@ -765,75 +677,25 @@ pub async fn auth_govbr_callback_handler(
         })?
         .to_owned();
 
+    let id_store = state.require_identity_store()?;
     let (expected_nonce, pkce_verifier, return_to) =
-        run_identity_db(&state, move |id_conn| consume_govbr_oauth_state(id_conn, &state_param))
-            .await?;
+        id_store.consume_govbr_oauth_state(&state_param).await?;
 
     let claims = state
         .govbr
         .exchange_code_and_fetch_claims(code, &pkce_verifier, &expected_nonce)
         .await?;
 
-    let pepper = state.identity_pepper.clone();
     let policy = state.profile_update_policy;
     let hsts_enabled = state.security.hsts_enabled;
 
-    enum CallbackResult {
-        LoggedIn {
-            token: String,
-            expires_at: String,
-            citizen: Value,
-        },
-        Pending {
-            pending_token: String,
-            cpf_masked: String,
-            display_name: String,
-            email: Option<String>,
-            email_masked: Option<String>,
-            email_verified: bool,
-            govbr_level: Option<String>,
-        },
-    }
-
-    let outcome = run_dual_db(&state, move |id_conn, pub_conn| {
-        match resolve_or_prepare_govbr_login(id_conn, claims, &pepper)? {
-            GovBrLoginOutcome::Authenticated(acc) => {
-                let (token, expires_at) = create_session_for_account(id_conn, &acc.id)?;
-                let citizen =
-                    build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
-                Ok(CallbackResult::LoggedIn {
-                    token,
-                    expires_at,
-                    citizen,
-                })
-            }
-            GovBrLoginOutcome::PendingRegistration {
-                pending_token,
-                cpf_masked,
-                display_name,
-                email,
-                email_masked,
-                email_verified,
-                govbr_level,
-            } => Ok(CallbackResult::Pending {
-                pending_token,
-                cpf_masked,
-                display_name,
-                email,
-                email_masked,
-                email_verified,
-                govbr_level,
-            }),
-        }
-    })
-    .await?;
-
-    match outcome {
-        CallbackResult::LoggedIn {
-            token,
-            expires_at,
-            citizen,
-        } => {
+    match id_store
+        .resolve_or_prepare_govbr_login(claims, &state.identity_pepper)
+        .await?
+    {
+        GovBrLoginOutcome::Authenticated(acc) => {
+            let (token, expires_at) = id_store.create_session_for_account(&acc.id).await?;
+            let citizen = id_store.build_citizen_profile_json(&acc, policy).await?;
             if want_json {
                 let mut resp = Json(json!({
                     "status": "authenticated",
@@ -858,7 +720,7 @@ pub async fn auth_govbr_callback_handler(
                 .insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
             Ok(resp)
         }
-        CallbackResult::Pending {
+        GovBrLoginOutcome::PendingRegistration {
             pending_token,
             cpf_masked,
             display_name,
@@ -896,10 +758,10 @@ pub async fn auth_govbr_pending_handler(
     State(state): State<AppState>,
     Query(query): Query<GovBrPendingQuery>,
 ) -> ApiResult<Json<Value>> {
-    let preview = run_identity_db(&state, move |id_conn| {
-        get_govbr_pending_signup_preview(id_conn, &query.token)
-    })
-    .await?;
+    let id_store = state.require_identity_store()?;
+    let preview = id_store
+        .get_govbr_pending_signup_preview(&query.token)
+        .await?;
     Ok(Json(preview))
 }
 
@@ -907,14 +769,11 @@ pub async fn auth_govbr_complete_registration_handler(
     State(state): State<AppState>,
     Json(body): Json<CompleteGovBrRegistrationReq>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    let pepper = state.identity_pepper.clone();
-    let policy = state.profile_update_policy;
+    let id_store = state.require_identity_store()?;
     let hsts_enabled = state.security.hsts_enabled;
 
-    let (token, payload) = run_dual_db(&state, move |id_conn, pub_conn| {
-        let (acc, token, expires_at) = complete_govbr_registration(
-            id_conn,
-            pub_conn,
+    let (acc, token, expires_at) = id_store
+        .complete_govbr_registration(
             CompleteGovBrRegistrationInput {
                 pending_token: body.pending_token,
                 display_name: body.display_name,
@@ -928,18 +787,18 @@ pub async fn auth_govbr_complete_registration_handler(
                 territory_id: body.territory_id,
                 reference_facility_id: body.reference_facility_id,
             },
-            &pepper,
-        )?;
-        let citizen = build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)?;
-        let payload = json!({
-            "access_token": token,
-            "token_type": "bearer",
-            "expires_at": expires_at,
-            "citizen": citizen,
-        });
-        Ok((token, payload))
-    })
-    .await?;
+            &state.identity_pepper,
+        )
+        .await?;
+    let citizen = id_store
+        .build_citizen_profile_json(&acc, state.profile_update_policy)
+        .await?;
+    let payload = json!({
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "citizen": citizen,
+    });
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(SET_COOKIE, build_session_cookie(&token, hsts_enabled));
@@ -951,7 +810,7 @@ pub async fn resolve_location_handler(
     Json(body): Json<ResolveLocationReq>,
 ) -> ApiResult<Json<DeviceLocationResolution>> {
     let coords = parse_device_coords(body.lat, body.lon, body.accuracy_m)?;
-    let res = run_db(&state, move |conn| resolve_device_location(conn, &coords)).await?;
+    let res = state.oltp.resolve_device_location(coords).await?;
     Ok(Json(res))
 }
 
@@ -964,30 +823,22 @@ pub async fn auto_city_location_handler(
     let coords_for_active = parse_device_coords(body.lat, body.lon, body.accuracy_m)?;
     let coords_for_catalog = parse_device_coords(body.lat, body.lon, body.accuracy_m)?;
 
-    // 1. Verifica primeiro nos municípios carregados no banco (incluindo os 5.570 da base nacional)
-    let active_res =
-        run_db(&state, move |conn| resolve_device_location(conn, &coords_for_active)).await?;
+    // 1. Verifica primeiro nos municípios carregados na porta OLTP (incluindo os 5.570 da base nacional)
+    let active_res = state.oltp.resolve_device_location(coords_for_active).await?;
     if active_res.within_supported_area
         && let Some(ref mun) = active_res.nearest_municipality
     {
         let mun_id = mun.id.clone();
-        let (has_full_detail, ibge_code_opt, uf_opt): (bool, Option<String>, Option<String>) =
-            run_db(&state, move |conn| {
-                let full = capiba_etl::city_detail::municipality_has_full_detail(conn, &mun_id)?;
-                let row: Option<(Option<String>, Option<String>)> = conn
-                    .query_row(
-                        "SELECT ibge_code, metadata_json FROM territories WHERE id = ?1",
-                        [&mun_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .ok();
-                let (ibge, meta_raw) = row.unwrap_or((None, None));
-                let u = meta_raw
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|v| v.get("uf").and_then(Value::as_str).map(str::to_uppercase));
-                Ok((full, ibge, u))
-            })
-            .await?;
+        let muni_info = state.oltp.resolve_municipality_info(&mun_id).await?;
+        let ibge_code_opt = muni_info.as_ref().and_then(|i| i.ibge_code.clone());
+        let uf_opt = muni_info.and_then(|i| i.uf);
+
+        // Exceção não-OLTP (ETL local): checa readiness local de detalhe completo antes de acionar activate_municipality.
+        let mun_id_for_detail = mun_id.clone();
+        let has_full_detail = run_db(&state, move |conn| {
+            capiba_etl::city_detail::municipality_has_full_detail(conn, &mun_id_for_detail)
+        })
+        .await?;
 
         if !has_full_detail {
             let rep = activate_municipality(
@@ -1040,10 +891,10 @@ pub async fn auto_city_location_handler(
     }
 
     // 2. Procura no catálogo IBGE com centroides conhecidos (raio de 65 km)
-    let catalog_match = run_db(&state, move |conn| {
-        find_nearest_catalog_municipality(conn, &coords_for_catalog, 65_000)
-    })
-    .await?;
+    let catalog_match = state
+        .oltp
+        .find_nearest_catalog_municipality(coords_for_catalog, 65_000)
+        .await?;
 
     if let Some(m) = catalog_match {
         let rep = activate_municipality(

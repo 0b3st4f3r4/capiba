@@ -25,9 +25,7 @@ use crate::llm::{
     validate_llm_model,
 };
 use crate::security::{header_str, validate_llm_base_url};
-use crate::state::{
-    AppState, extract_session_token, require_citizen_sync, run_db, run_identity_db,
-};
+use crate::state::{AppState, extract_session_token, require_citizen_async};
 
 const MAX_WEB_QUERY_CHARS: usize = 300;
 const MAX_AI_PROMPT_CHARS: usize = 2000;
@@ -382,10 +380,7 @@ pub async fn assistant_ask_handler(
         && let Some(srv) = state.search.deepseek_api_key.clone()
     {
         let token = extract_session_token(&headers);
-        run_identity_db(&state, move |id_conn| {
-            require_citizen_sync(id_conn, token.as_deref())
-        })
-        .await?;
+        let _acc = require_citizen_async(&state, token.as_deref()).await?;
         Some(srv)
     } else {
         let label = provider.label();
@@ -412,20 +407,14 @@ pub async fn assistant_ask_handler(
         return Err(ApiError(StoreError::Privacy(violation)));
     }
 
-    // 2. Grounding somente-leitura no SQLite (Filter I FDE + operador `step` -> Regime)
-    let terr_id = body.territory_id.clone();
-    let mun_id = body.municipality_id.clone();
-    let city_name = body.city_name.clone();
-    let uf = body.uf.clone();
-    let mut bundle = run_db(&state, move |conn| {
-        build_territory_evidence_bundle(
-            conn,
-            terr_id.as_deref(),
-            mun_id.as_deref(),
-            city_name.as_deref(),
-            uf.as_deref(),
-        )
-    })
+    // 2. Grounding somente-leitura via porta OLTP (Filter I FDE + operador `step` -> Regime)
+    let mut bundle = build_territory_evidence_bundle(
+        state.oltp.as_ref(),
+        body.territory_id.as_deref(),
+        body.municipality_id.as_deref(),
+        body.city_name.as_deref(),
+        body.uf.as_deref(),
+    )
     .await?;
 
     enrich_bundle_with_vector_lakehouse(
