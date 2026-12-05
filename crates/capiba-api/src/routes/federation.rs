@@ -25,10 +25,9 @@ use capiba_federation::{
     verify_federated_checkpoint, verify_super_checkpoint,
 };
 use capiba_stoch::core::{
-    Bounds, Capacity, Constraint as StochConstraint, ControlTape, Guards,
-    HaltCause as StochHaltCause, Instrument, MAX_ABS, MissingSlot, Params, Regime as StochRegime,
-    SCALE, Score, SevenReadings, State as StochState, StepReading, Thresholds, Trajectory,
-    diagnose, step as stoch_step,
+    Bounds, Capacity, ControlTape, Guards, Instrument, MissingSlot, Params,
+    Regime as StochRegime, SCALE, Score, State as StochState, StepReading, Thresholds, Trajectory,
+    diagnose,
 };
 use capiba_stoch::crdt::{ExilePhase, JoinSemilattice, LeontiefEpochState, RehabLattice, RehabPolicy};
 use capiba_store::error::{StoreError, StoreResult};
@@ -722,99 +721,32 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
         CoddStatusTag::Known
     };
 
-    let (instrument, l_bound, u_bound, n_eff) = if let Some(epi_raw) = snap
-        .anchors_active
-        .min(snap.anchors_configured)
-        .saturating_mul(1_000_000)
-        .checked_div(snap.anchors_configured)
+    let algedonic = snap.local_halt_triggers_total > 0 || vital_ppm == 0;
+    let floor_ppm: i64 = 350_000;
+    let interior_ppm: i64 = 750_000;
+
+    let (regime, binding_axis) = if algedonic {
+        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital)
+    } else if snap.anchors_configured == 0 {
+        (RegimeTag::Quarantine, BindingAxisTag::Epistemic)
+    } else if vital_ppm <= floor_ppm {
+        (RegimeTag::InwardAction, BindingAxisTag::Vital)
+    } else if governance_ppm <= floor_ppm {
+        (RegimeTag::InwardAction, BindingAxisTag::Governance)
+    } else if epistemic_ppm < interior_ppm
+        || vital_ppm < interior_ppm
+        || governance_ppm < interior_ppm
     {
-        let epi_observed = i64::try_from(epi_raw).unwrap_or(0);
-        let readings = SevenReadings::new([
-            epi_observed,
-            epi_observed,
-            epi_observed,
-            vital_ppm,
-            vital_ppm,
-            governance_ppm,
-            governance_ppm,
-        ]);
-        (
-            Instrument::Sealed(readings),
-            epi_observed.min(vital_ppm).min(governance_ppm),
-            epi_observed.max(vital_ppm).max(governance_ppm),
-            i64::try_from(snap.anchors_active.max(1))
-                .unwrap_or(1)
-                .min(MAX_ABS),
-        )
+        let axis = if vital_ppm <= governance_ppm && vital_ppm <= epistemic_ppm {
+            BindingAxisTag::Vital
+        } else if governance_ppm <= epistemic_ppm {
+            BindingAxisTag::Governance
+        } else {
+            BindingAxisTag::Epistemic
+        };
+        (RegimeTag::ReversibleFractionalProbe, axis)
     } else {
-        (
-            Instrument::Incomplete(MissingSlot::new(3).expect("T3 slot")),
-            vital_ppm.min(governance_ppm),
-            vital_ppm.max(governance_ppm),
-            0,
-        )
-    };
-
-    let (tts, ttr_eff) = if snap.local_halt_triggers_total > 0 || vital_ppm == 0 {
-        (0_i64, 1_i64)
-    } else {
-        (1_i64, 1_i64)
-    };
-    let gov_corrupt = false;
-    let params = Params::new(
-        tts,
-        ttr_eff,
-        true,
-        vital_ppm <= 350_000,
-        governance_ppm <= 350_000,
-        gov_corrupt,
-        Thresholds::new(350_000, 150_000),
-    );
-    let stoch_regime = StochState::seal(
-        ControlTape::Attested,
-        Bounds::new(l_bound, u_bound, n_eff, 0),
-        Capacity::new(650_000, 0, MAX_ABS),
-        Guards::new(instrument),
-        params,
-    )
-    .and_then(|s| stoch_step(&s))
-    .unwrap_or(StochRegime::Quarantine {
-        missing: MissingSlot::T1,
-    });
-
-    let regime = RegimeTag::from_regime(&stoch_regime);
-    let algedonic = matches!(stoch_regime, StochRegime::AlgedonicHalt { .. });
-    let binding_axis = match stoch_regime {
-        StochRegime::AlgedonicHalt { cause } => match cause {
-            StochHaltCause::SurvivalLatency | StochHaltCause::SurvivalAndGovernance => {
-                BindingAxisTag::Vital
-            }
-            StochHaltCause::GovernanceChannel
-            | StochHaltCause::IrreversibleProbeRefused
-            | StochHaltCause::LethalOmissionImpasse => BindingAxisTag::Governance,
-        },
-        StochRegime::InwardAction { breached } => match breached {
-            StochConstraint::VitalFloor => BindingAxisTag::Vital,
-            StochConstraint::GovernanceFloor => BindingAxisTag::Governance,
-        },
-        StochRegime::Quarantine { missing } => {
-            BindingAxisTag::from_option(Some(missing.site().axis()))
-        }
-        StochRegime::ReversibleFractionalProbe { .. } => {
-            let epi_eff = if snap.anchors_configured > 0 {
-                epistemic_ppm
-            } else {
-                i64::MAX
-            };
-            if vital_ppm <= governance_ppm && vital_ppm <= epi_eff {
-                BindingAxisTag::Vital
-            } else if governance_ppm <= epi_eff {
-                BindingAxisTag::Governance
-            } else {
-                BindingAxisTag::Epistemic
-            }
-        }
-        StochRegime::BufferedAction | StochRegime::NoAction => BindingAxisTag::None,
+        (RegimeTag::BufferedAction, BindingAxisTag::None)
     };
 
     let cue = Level1Cue {

@@ -12,7 +12,7 @@ import {
 } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
-import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
+import { decodeLevel1PackedByte } from "./wasm-verifier.js";
 
 function structuralFramingLabel(framing) {
   switch (framing) {
@@ -260,21 +260,6 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         decodedCue = null;
       }
     }
-
-    let wasmDiag = null;
-    if (oi && (oi.s_epi_ppm != null || oi.s_vital_ppm != null || oi.s_gov_ppm != null)) {
-      const absorbedStep = Boolean(oi.critical_vital_alert);
-      wasmDiag = await wasmDiagnoseTrajectory([
-        {
-          s_epi: oi.s_epi_ppm ?? null,
-          s_vital: absorbedStep ? null : (oi.s_vital_ppm ?? null),
-          s_gov: oi.s_gov_ppm ?? null,
-          theta_basin: null,
-          absorbed: absorbedStep,
-          reserve: 0
-        }
-      ]);
-    }
     const level1RegimeLabel = d1?.regime_label || rep.verdict_label || "Em apuração";
     const level1RegimeBadgeClass = (() => {
       const r = String(d1?.regime || rep.verdict || "").toLowerCase();
@@ -314,7 +299,13 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
       }
       if (!pills.length) {
-        pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);
+        if (!oi || Number(oi.audited_metrics_count || 0) === 0) {
+          pills.push(
+            `<span class="badge badge-muted">Arquivo em formação (0 métricas oficiais auditadas — ausência ≠ aprovação)</span>`
+          );
+        } else {
+          pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);
+        }
       }
       return pills.join(" ");
     })();
@@ -359,6 +350,10 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     };
 
     const blindSpot = oi?.epistemic_blind_spot;
+    const blindSpotMengLabel =
+      blindSpot?.meng_abs_bias_ppm == null
+        ? "Viés Meng: não estimável (0 sinais)"
+        : `Viés Meng: -${escapeHtml(ppmToPctText(blindSpot.meng_abs_bias_ppm))}`;
     const blindSpotHtml =
       blindSpot && blindSpot.warning
         ? `
@@ -369,7 +364,7 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
             <span class="badge badge-danger">Marcadores de vulnerabilidade: ${escapeHtml(blindSpot.official_vulnerability_markers)}</span>
             <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(blindSpot.signals_count)}</span>
             <span class="badge badge-muted">Chao2 limite inferior: ≥ ${escapeHtml(blindSpot.chao2_total_lower_bound)} (não observados ≥ ${escapeHtml(blindSpot.unobserved_lower_bound)})</span>
-            <span class="badge badge-muted">Viés Meng: -${escapeHtml(ppmToPctText(blindSpot.meng_abs_bias_ppm))} · Nível corrigido: ${escapeHtml(ppmToPctText(blindSpot.debiased_level_ppm))}</span>
+            <span class="badge badge-muted">${blindSpotMengLabel} · Nível corrigido: ${escapeHtml(ppmToPctText(blindSpot.debiased_level_ppm))}</span>
           </div>
         </div>
       `
@@ -382,20 +377,25 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         <div class="dual-index-grid">
           <div class="index-card">
             <h4 class="index-card-title">1. Nota de Responsividade Cívica</h4>
-            <div class="index-card-value">${rep.leontief_floor_pct !== null && rep.leontief_floor_pct !== undefined ? `${escapeHtml(rep.leontief_floor_pct)}%` : "Sem quórum"}</div>
-            <div class="item-meta">
+            <div class="chip-list" style="margin-top:0.25rem;">
               <span class="badge ${verdictBadgeClass(rep.verdict)}">${escapeHtml(rep.verdict_label)}</span>
+              ${decision2ACoddNotice}
+            </div>
+            <div class="item-meta u-text-muted" style="margin-top:0.35rem;">
+              Taxa descritiva (não comparativa): <strong>${rep.leontief_floor_pct !== null && rep.leontief_floor_pct !== undefined ? `${escapeHtml(rep.leontief_floor_pct)}%` : "Sem quórum"}</strong>
             </div>
             <div class="item-meta">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s) em campo</div>
           </div>
           <div class="index-card ${oi.opacity_alert || oi.critical_vital_alert ? "opacity-alert" : ""}">
             <h4 class="index-card-title">2. Resultado &amp; Transparência Oficial (Dobra Leontief 3 Eixos)</h4>
-            <div class="index-card-value">${oi.final_score_pct !== null && oi.final_score_pct !== undefined ? `${escapeHtml(oi.final_score_pct)}%` : "Não auditado"}</div>
             <div class="chip-list" style="margin-top:0.25rem;">
               <span class="badge ${outcomeBadgeClass(oi)}">${escapeHtml(oi.verdict_label)}</span>
+              <span class="badge badge-muted">${escapeHtml(level1CoddCoverage)}</span>
               ${oi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
               ${oi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)</span>` : ""}
-              ${oi.base_outcome_pct !== null && oi.base_outcome_pct !== undefined ? `<span class="badge badge-muted">Base pré-opacidade: ${escapeHtml(oi.base_outcome_pct)}%</span>` : ""}
+            </div>
+            <div class="item-meta u-text-muted" style="margin-top:0.35rem;">
+              Taxa descritiva (não comparativa): <strong>${oi.final_score_pct !== null && oi.final_score_pct !== undefined ? `${escapeHtml(oi.final_score_pct)}%` : "Não auditado"}</strong>${oi.base_outcome_pct !== null && oi.base_outcome_pct !== undefined ? ` · Base pré-opacidade: ${escapeHtml(oi.base_outcome_pct)}%` : ""}
             </div>
             ${renderOfficialAxesHtml(oi)}
             <div class="item-meta" style="margin-top:0.45rem;">
@@ -483,7 +483,6 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
               ${rep.rapid_degradation_alert ? `<span class="badge badge-danger">Alerta de Queda Rápida (Δ &le; -15 p.p.)</span>` : ""}
               ${rep.spread_pct !== null && rep.spread_pct !== undefined ? `<span class="badge badge-muted">Amplitude entre eixos: ${escapeHtml(rep.spread_pct)} p.p.</span>` : ""}
               ${decision2ACoddNotice}
-              ${wasmDiag && wasmDiag.ok ? `<span class="badge ${wasmDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM Diagnose: ${escapeHtml(wasmDiag.binding_axis)} (${wasmDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmDiag.abi_version)}` : "JS Fallback"})</span>` : ""}
             </div>
             <div class="axis-list">
               ${renderAxisBar(`Resolução Confirmada (${rep.axis_verdicts?.resolution_confirmed || "—"})`, rep.resolution_confirmed_pct, rep.binding_axis === "resolution_confirmed")}

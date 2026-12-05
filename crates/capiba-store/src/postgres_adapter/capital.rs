@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
-    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, evaluate_contract_audit,
+    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_threshold,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -78,9 +79,63 @@ fn parse_pg_raw_contract_row(r: &Row) -> PgRawContractRow {
     }
 }
 
+async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+) -> StoreResult<(i64, &'static str)> {
+    let latest_fy: Option<i64> = client
+        .query_opt(
+            "SELECT MAX(fiscal_year)::BIGINT FROM budget_execution_loa WHERE territory_id = $1",
+            &[&territory_id],
+        )
+        .await
+        .map_err(|e| pg_err("silence_threshold_fy", e))?
+        .and_then(|r| r.get(0));
+
+    let loa_authorized_cents: Option<i64> = if let Some(fy) = latest_fy {
+        let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
+        let row = client
+            .query_one(
+                "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT
+                 FROM budget_execution_loa
+                 WHERE territory_id = $1 AND fiscal_year = $2",
+                &[&territory_id, &fy_i32],
+            )
+            .await
+            .map_err(|e| pg_err("silence_threshold_loa", e))?;
+        let sum: i64 = row.get(0);
+        (sum > 0).then_some(sum)
+    } else {
+        None
+    };
+
+    let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
+        client
+            .query_opt(
+                "SELECT metric_value_x10000
+                 FROM territory_indicators
+                 WHERE territory_id = $1 AND metric_key = 'populacao_total'
+                 ORDER BY reference_year DESC, updated_at DESC, id DESC
+                 LIMIT 1",
+                &[&territory_id],
+            )
+            .await
+            .map_err(|e| pg_err("silence_threshold_pop", e))?
+            .map(|r| r.get(0))
+    } else {
+        None
+    };
+    let population = pop_x10000.map(|v| v / 10_000).filter(|&p| p > 0);
+    Ok(effective_high_value_silence_cents(
+        loa_authorized_cents,
+        population,
+    ))
+}
+
 async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     client: &C,
     raw: PgRawContractRow,
+    threshold_override: Option<(i64, &'static str)>,
 ) -> StoreResult<ContractAuditOut> {
     let fac_rows = client
         .query(
@@ -139,16 +194,24 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     let audits_total: i64 = audit_stats.get(0);
     let audits_irreg: i64 = audit_stats.get(1);
 
-    let res = evaluate_contract_audit(ContractAuditInput {
-        initial_value_cents: raw.initial_value_cents,
-        amendments_value_cents: raw.amendments_value_cents,
-        paid_value_cents: raw.paid_value_cents,
-        total_signals,
-        corroborated_signals,
-        affected_facilities,
-        field_audits_count: audits_total,
-        field_audit_irregularities: audits_irreg,
-    });
+    let (silence_threshold_cents, threshold_basis) = match threshold_override {
+        Some(pair) => pair,
+        None => pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?,
+    };
+
+    let res = evaluate_contract_audit_with_threshold(
+        ContractAuditInput {
+            initial_value_cents: raw.initial_value_cents,
+            amendments_value_cents: raw.amendments_value_cents,
+            paid_value_cents: raw.paid_value_cents,
+            total_signals,
+            corroborated_signals,
+            affected_facilities,
+            field_audits_count: audits_total,
+            field_audit_irregularities: audits_irreg,
+        },
+        silence_threshold_cents,
+    );
 
     Ok(ContractAuditOut {
         id: raw.id,
@@ -186,6 +249,8 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         status: raw.status,
         source_name: raw.source_name,
         source_url: raw.source_url,
+        applied_silence_threshold_cents: Some(silence_threshold_cents),
+        threshold_basis: Some(String::from(threshold_basis)),
     })
 }
 
@@ -241,10 +306,18 @@ pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>
         .await
         .map_err(|e| pg_err("list_contracts", e))?;
 
+    let mut threshold_cache: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let raw = parse_pg_raw_contract_row(&r);
-        let ev = pg_evaluate_raw_contract(client, raw).await?;
+        let pair = if let Some(&cached) = threshold_cache.get(&raw.territory_id) {
+            cached
+        } else {
+            let resolved = pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?;
+            threshold_cache.insert(raw.territory_id.clone(), resolved);
+            resolved
+        };
+        let ev = pg_evaluate_raw_contract(client, raw, Some(pair)).await?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -488,7 +561,7 @@ pub(crate) async fn pg_get_signal_capital_context<C: GenericClient + Sync>(
             .map_err(|e| pg_err("signal_capital_ctx_contracts", e))?;
         for r in rows {
             let raw = parse_pg_raw_contract_row(&r);
-            linked_contracts.push(pg_evaluate_raw_contract(client, raw).await?);
+            linked_contracts.push(pg_evaluate_raw_contract(client, raw, None).await?);
         }
     }
 
@@ -956,7 +1029,6 @@ impl CapitalStorePort for PostgresCivicStore {
     ) -> BoxFuture<'a, StoreResult<Vec<ContractAuditOut>>> {
         Box::pin(async move {
             let client = self.client().await?;
-            let threshold = min_value_cents.unwrap_or(HIGH_VALUE_SILENCE_CENTS);
             let mut silent: Vec<ContractAuditOut> = pg_list_contracts_with_audit_scoped(
                 &client,
                 None,
@@ -967,10 +1039,26 @@ impl CapitalStorePort for PostgresCivicStore {
             )
             .await?
             .into_iter()
-            .filter(|c| {
-                c.total_value_cents >= threshold
-                    && c.total_signals == 0
-                    && c.field_audits_count == 0
+            .filter_map(|mut c| {
+                if c.total_signals != 0 || c.field_audits_count != 0 {
+                    return None;
+                }
+                let effective_threshold = if let Some(explicit) = min_value_cents {
+                    c.applied_silence_threshold_cents = Some(explicit);
+                    c.threshold_basis = Some(String::from("explicit_min_value_cents"));
+                    if c.total_value_cents >= explicit && !c.capital_divergence_alert {
+                        c.observability_status =
+                            String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
+                        c.observability_label = String::from(
+                            ObservabilityStatus::UnverifiedHighValueSilence.label_pt(),
+                        );
+                    }
+                    explicit
+                } else {
+                    c.applied_silence_threshold_cents
+                        .unwrap_or(HIGH_VALUE_SILENCE_CENTS)
+                };
+                (c.total_value_cents >= effective_threshold).then_some(c)
             })
             .collect();
             silent.sort_by(|a, b| {

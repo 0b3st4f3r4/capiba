@@ -886,7 +886,7 @@ mod tests {
             s3_ev,
             &sha256_hex(s3_sum.as_bytes()),
         );
-        let witnesses: Vec<CitizenAuditWitness> = [&w1, &w2, &w3]
+        let witnesses: Vec<CitizenAuditWitness> = [&w1, &w2]
             .iter()
             .map(|sk| CitizenAuditWitness {
                 actor_pubkey_hex: hex::encode(sk.verifying_key().to_bytes()),
@@ -894,7 +894,7 @@ mod tests {
             })
             .collect();
 
-        // Menos de 3 testemunhas falha
+        // Menos de 2 testemunhas falha
         assert!(
             record_s3star_field_audit(
                 &mut conn,
@@ -937,7 +937,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("quorum_count");
-        assert_eq!(stored_q, 3);
+        assert_eq!(stored_q, 2);
 
         let certs = list_equivocation_certificates(&conn, Some("contract"), Some("ctr-silencio"), None)
             .expect("certs");
@@ -1244,7 +1244,7 @@ mod tests {
         let blind = idx.epistemic_blind_spot.expect("blind spot");
         assert!(blind.warning);
         assert_eq!(blind.signals_count, 0);
-        assert_eq!(blind.meng_abs_bias_ppm, 0);
+        assert_eq!(blind.meng_abs_bias_ppm, None);
         assert_eq!(blind.debiased_level_ppm, idx.final_score_ppm);
         assert!(blind.unobserved_lower_bound >= 1);
     }
@@ -2005,5 +2005,57 @@ mod tests {
         )
         .expect("list notifs br");
         assert!(feed.total_count >= 1);
+    }
+
+    #[test]
+    fn s3star_threshold_resolves_loa_and_population_without_proxy() {
+        let conn = setup_mini_recife();
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('mun-loa-peq', NULL, 'municipality', 'Município LOA Pequeno', '2600001', '{}', '2026-01-01T00:00:00+00:00'),
+                ('mun-pop-peq', NULL, 'municipality', 'Município Pop Pequeno', '2600002', '{}', '2026-01-01T00:00:00+00:00');
+             INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, updated_at) VALUES
+                ('mun-loa-peq', 'educacao', 2025, '12', 2_000_000_000, 1_000_000_000, 'SICONFI', '2026-01-01T00:00:00+00:00');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('mun-pop-peq', 'populacao_total', 150_000_000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00+00:00');
+             INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at) VALUES
+                ('ctr-loa-120k', 'PNCP-LOA-120', 'cnpj-teste', 'sec-educ-recife', 'mun-loa-peq', 'educacao', 'Transporte escolar', 12_000_000, 0, 8_000_000, '2026-01-01', 'active', 'PNCP', '2026-01-01T00:00:00+00:00'),
+                ('ctr-pop-150k', 'PNCP-POP-150', 'cnpj-teste', 'sec-educ-recife', 'mun-pop-peq', 'educacao', 'Merenda municipal', 15_000_000, 0, 9_000_000, '2026-01-01', 'active', 'PNCP', '2026-01-01T00:00:00+00:00');",
+        )
+        .expect("seed s3 thresholds");
+
+        let q_loa = crate::capital_repo::get_silent_high_value_audit_queue_scoped(
+            &conn,
+            None,
+            Some("mun-loa-peq"),
+            10,
+        )
+        .expect("queue loa");
+        assert_eq!(q_loa.len(), 1);
+        assert_eq!(q_loa[0].id, "ctr-loa-120k");
+        assert_eq!(q_loa[0].applied_silence_threshold_cents, Some(10_000_000));
+        assert_eq!(
+            q_loa[0].threshold_basis.as_deref(),
+            Some("loa_0_5pct_clamped")
+        );
+        assert_eq!(
+            q_loa[0].observability_status,
+            "unverified_high_value_silence"
+        );
+
+        let q_pop = crate::capital_repo::get_silent_high_value_audit_queue_scoped(
+            &conn,
+            None,
+            Some("mun-pop-peq"),
+            10,
+        )
+        .expect("queue pop");
+        assert_eq!(q_pop.len(), 1);
+        assert_eq!(q_pop[0].id, "ctr-pop-150k");
+        assert_eq!(q_pop[0].applied_silence_threshold_cents, Some(10_000_000));
+        assert_eq!(
+            q_pop[0].threshold_basis.as_deref(),
+            Some("ibge_population_band")
+        );
     }
 }

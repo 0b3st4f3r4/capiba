@@ -1,9 +1,10 @@
 //! Repositório de Rastreabilidade do Capital, Execução LOA e Auditoria Proativa Sistema 3*.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
-    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, evaluate_contract_audit,
+    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_threshold,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -82,6 +83,10 @@ pub struct ContractAuditOut {
     pub status: String,
     pub source_name: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub applied_silence_threshold_cents: Option<i64>,
+    #[serde(default)]
+    pub threshold_basis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +172,58 @@ fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
     })
 }
 
-fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
+fn resolve_territory_silence_threshold(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<(i64, &'static str)> {
+    let latest_fy: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1",
+            [territory_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let loa_authorized_cents: Option<i64> = if let Some(fy) = latest_fy {
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(authorized_cents), 0)
+             FROM budget_execution_loa
+             WHERE territory_id = ?1 AND fiscal_year = ?2",
+            params![territory_id, fy],
+            |r| r.get(0),
+        )?;
+        (sum > 0).then_some(sum)
+    } else {
+        None
+    };
+
+    let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
+        conn.query_row(
+            "SELECT metric_value_x10000
+             FROM territory_indicators
+             WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+             ORDER BY reference_year DESC, updated_at DESC, id DESC
+             LIMIT 1",
+            [territory_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let population = pop_x10000.map(|v| v / 10_000).filter(|&p| p > 0);
+    Ok(effective_high_value_silence_cents(
+        loa_authorized_cents,
+        population,
+    ))
+}
+
+fn evaluate_raw_contract_with_threshold(
+    conn: &Connection,
+    raw: RawContractRow,
+    silence_threshold_cents: i64,
+    threshold_basis: &'static str,
+) -> StoreResult<ContractAuditOut> {
     let mut fac_stmt = conn.prepare(
         "SELECT f.id, f.name, f.facility_type, f.territory_id
          FROM contract_facilities cf
@@ -226,16 +282,19 @@ fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let res = evaluate_contract_audit(ContractAuditInput {
-        initial_value_cents: raw.initial_value_cents,
-        amendments_value_cents: raw.amendments_value_cents,
-        paid_value_cents: raw.paid_value_cents,
-        total_signals,
-        corroborated_signals,
-        affected_facilities,
-        field_audits_count: audits_total,
-        field_audit_irregularities: audits_irreg,
-    });
+    let res = evaluate_contract_audit_with_threshold(
+        ContractAuditInput {
+            initial_value_cents: raw.initial_value_cents,
+            amendments_value_cents: raw.amendments_value_cents,
+            paid_value_cents: raw.paid_value_cents,
+            total_signals,
+            corroborated_signals,
+            affected_facilities,
+            field_audits_count: audits_total,
+            field_audit_irregularities: audits_irreg,
+        },
+        silence_threshold_cents,
+    );
 
     Ok(ContractAuditOut {
         id: raw.id,
@@ -273,7 +332,14 @@ fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<
         status: raw.status,
         source_name: raw.source_name,
         source_url: raw.source_url,
+        applied_silence_threshold_cents: Some(silence_threshold_cents),
+        threshold_basis: Some(String::from(threshold_basis)),
     })
+}
+
+fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
+    let (threshold, basis) = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
+    evaluate_raw_contract_with_threshold(conn, raw, threshold, basis)
 }
 
 pub fn list_contracts_with_audit(
@@ -340,9 +406,17 @@ pub fn list_contracts_with_audit_scoped(
         .query_map(params_from_iter(bind.iter()), parse_raw_contract_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut threshold_cache: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
     let mut out = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
-        let ev = evaluate_raw_contract(conn, raw)?;
+        let (threshold, basis) = if let Some(&cached) = threshold_cache.get(&raw.territory_id) {
+            cached
+        } else {
+            let resolved = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
+            threshold_cache.insert(raw.territory_id.clone(), resolved);
+            resolved
+        };
+        let ev = evaluate_raw_contract_with_threshold(conn, raw, threshold, basis)?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -364,14 +438,29 @@ pub fn get_silent_high_value_audit_queue_scoped(
     territory_id: Option<&str>,
     limit: usize,
 ) -> StoreResult<Vec<ContractAuditOut>> {
-    let threshold = min_value_cents.unwrap_or(HIGH_VALUE_SILENCE_CENTS);
     let mut silent: Vec<ContractAuditOut> =
         list_contracts_with_audit_scoped(conn, None, None, None, territory_id, false)?
             .into_iter()
-            .filter(|c| {
-                c.total_value_cents >= threshold
-                    && c.total_signals == 0
-                    && c.field_audits_count == 0
+            .filter_map(|mut c| {
+                if c.total_signals != 0 || c.field_audits_count != 0 {
+                    return None;
+                }
+                let effective_threshold = if let Some(explicit) = min_value_cents {
+                    c.applied_silence_threshold_cents = Some(explicit);
+                    c.threshold_basis = Some(String::from("explicit_min_value_cents"));
+                    if c.total_value_cents >= explicit && !c.capital_divergence_alert {
+                        c.observability_status =
+                            String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
+                        c.observability_label = String::from(
+                            ObservabilityStatus::UnverifiedHighValueSilence.label_pt(),
+                        );
+                    }
+                    explicit
+                } else {
+                    c.applied_silence_threshold_cents
+                        .unwrap_or(HIGH_VALUE_SILENCE_CENTS)
+                };
+                (c.total_value_cents >= effective_threshold).then_some(c)
             })
             .collect();
     silent.sort_by(|a, b| {
@@ -384,7 +473,7 @@ pub fn get_silent_high_value_audit_queue_scoped(
     Ok(silent)
 }
 
-pub const S3STAR_CITIZEN_QUORUM: usize = 3;
+pub const S3STAR_CITIZEN_QUORUM: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CitizenAuditWitness {
@@ -1014,12 +1103,12 @@ pub fn record_s3star_field_audit(
     Ok((audit_id, entry))
 }
 
-/// Registra vistoria Sistema 3* por OSC verificada, quórum cidadão em lote (`>= 3`),
+/// Registra vistoria Sistema 3* por OSC verificada, quórum cidadão em lote (`>= 2`),
 /// ou acumulação incremental de testemunhas cidadãs independentes (`s3star_witness_attestations`).
 ///
-/// Quando uma testemunha cidadã individual (1 ou `< 3`) é enviada sem OSC, a atestação é
+/// Quando uma testemunha cidadã individual (`< 2`) é enviada sem OSC, a atestação é
 /// persistida em `s3star_witness_attestations` e reconciliada via `cross_witness_reconcile`.
-/// Ao atingir `>= S3STAR_CITIZEN_QUORUM` (3) testemunhas distintas válidas, sela em
+/// Ao atingir `>= S3STAR_CITIZEN_QUORUM` (2) testemunhas distintas válidas, sela em
 /// `field_audits_s3star` e registra `delta_status_zero: true` no `audit_ledger`.
 pub fn record_s3star_field_audit_or_quorum(
     conn: &mut Connection,

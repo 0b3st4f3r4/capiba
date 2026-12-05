@@ -45,7 +45,7 @@ pub struct EpistemicBlindSpotOut {
     pub official_vulnerability_markers: u64,
     pub chao2_total_lower_bound: i64,
     pub unobserved_lower_bound: i64,
-    pub meng_abs_bias_ppm: i64,
+    pub meng_abs_bias_ppm: Option<i64>,
     pub debiased_level_ppm: Option<i64>,
 }
 
@@ -276,13 +276,13 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
             reason_code: String::from("high_vulnerability_zero_signals_blind_spot"),
             label: String::from("Alerta de Ponto Cego Estrutural (Zero Sinais Cívicos)"),
             detail: format!(
-                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade oficial e 0 sinais cívicos: sem sinais observados não há estimativa empírica de viés de não-resposta (Meng = 0 sem imputação sintética); o silêncio epistêmico não indica ausência de falhas."
+                "Território apresenta {vuln_markers} marcador(es) de alta vulnerabilidade/opacidade oficial e 0 sinais cívicos: sem sinais observados não há estimativa empírica de viés de não-resposta (viés de Meng não estimável sem imputação sintética); o silêncio epistêmico não indica ausência de falhas."
             ),
             signals_count,
             official_vulnerability_markers: vuln_markers,
             chao2_total_lower_bound: vuln_i64,
             unobserved_lower_bound: vuln_i64.max(1),
-            meng_abs_bias_ppm: 0,
+            meng_abs_bias_ppm: None,
             debiased_level_ppm: score.final_score_ppm,
         });
     }
@@ -296,7 +296,7 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
         official_vulnerability_markers: vuln_markers,
         chao2_total_lower_bound: signals_count.max(vuln_markers as i64),
         unobserved_lower_bound: 0,
-        meng_abs_bias_ppm: 0,
+        meng_abs_bias_ppm: None,
         debiased_level_ppm: score.final_score_ppm,
     })
 }

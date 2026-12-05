@@ -33,7 +33,7 @@ import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme, formatSignalCount, getSignalTerm, UF_THEMES } from "./uf-theme.js";
 import { updateCityHeroVisual } from "./city-hero-bank.js";
 import { loadCityWiki } from "./city-wiki.js";
-import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
+import { decodeLevel1PackedByte } from "./wasm-verifier.js";
 
 export function normalizeTerrName(str) {
   return String(str || "")
@@ -1414,23 +1414,35 @@ export async function loadTerritoryDossier(territoryId) {
       }
     }
 
-    let wasmDiag = null;
-    if (
-      repOi &&
-      (repOi.s_epi_ppm != null || repOi.s_vital_ppm != null || repOi.s_gov_ppm != null)
-    ) {
-      const absorbedStep = Boolean(repOi.critical_vital_alert);
-      wasmDiag = await wasmDiagnoseTrajectory([
-        {
-          s_epi: repOi.s_epi_ppm ?? null,
-          s_vital: absorbedStep ? null : (repOi.s_vital_ppm ?? null),
-          s_gov: repOi.s_gov_ppm ?? null,
-          theta_basin: null,
-          absorbed: absorbedStep,
-          reserve: 0
+    const repAlertsHtml = (() => {
+      const pills = [];
+      if (repD1?.vital_alert) {
+        pills.push(`<span class="badge badge-danger">Alerta Vital Crítico</span>`);
+      }
+      if (repD1?.opacity_alert) {
+        pills.push(
+          `<span class="badge badge-danger">Opacidade Verificada${repOi?.opacity_penalty_pct ? ` (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)` : ""}</span>`
+        );
+      }
+      if (repD1?.blind_spot_warning) {
+        pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
+      }
+      if (!pills.length) {
+        if (!repOi || Number(repOi.audited_metrics_count || 0) === 0) {
+          pills.push(
+            `<span class="badge badge-muted">Arquivo em formação (0 métricas oficiais auditadas — ausência ≠ aprovação)</span>`
+          );
+        } else {
+          pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);
         }
-      ]);
-    }
+      }
+      return pills.join(" ");
+    })();
+
+    const repMengLabel =
+      repBlind?.meng_abs_bias_ppm == null
+        ? "Viés Meng: não estimável (0 sinais)"
+        : `Viés Meng: -${escapeHtml(ppmToPctStr(repBlind.meng_abs_bias_ppm))}`;
 
     const level1DossierHtml = repD1
       ? `
@@ -1458,17 +1470,7 @@ export async function loadTerritoryDossier(territoryId) {
             </div>
             <div class="level1-cue-item">
               <span class="level1-cue-label">Alerta Vital / Opacidade</span>
-              <strong class="level1-cue-value">
-                ${
-                  repD1.vital_alert
-                    ? `<span class="badge badge-danger">Alerta Vital Crítico</span>`
-                    : repD1.opacity_alert
-                      ? `<span class="badge badge-danger">Opacidade Verificada${repOi?.opacity_penalty_pct ? ` (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)` : ""}</span>`
-                      : repD1.blind_spot_warning
-                        ? `<span class="badge badge-gold">Ponto Cego Epistêmico</span>`
-                        : `<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`
-                }
-              </strong>
+              <div class="level1-cue-value">${repAlertsHtml}</div>
             </div>
             <div class="level1-cue-item">
               <span class="level1-cue-label">Cobertura Codd</span>
@@ -1488,7 +1490,7 @@ export async function loadTerritoryDossier(territoryId) {
           <div class="chip-list" style="margin:0;">
             <span class="badge badge-danger">Vulnerabilidade oficial: ${escapeHtml(repBlind.official_vulnerability_markers)}</span>
             <span class="badge badge-gold">Sinais cívicos: ${escapeHtml(repBlind.signals_count)}</span>
-            <span class="badge badge-muted">Chao2 ≥ ${escapeHtml(repBlind.chao2_total_lower_bound)} · Viés Meng: -${escapeHtml(ppmToPctStr(repBlind.meng_abs_bias_ppm))}</span>
+            <span class="badge badge-muted">Chao2 ≥ ${escapeHtml(repBlind.chao2_total_lower_bound)} · ${repMengLabel}</span>
           </div>
         </div>
       `
@@ -1498,18 +1500,15 @@ export async function loadTerritoryDossier(territoryId) {
       ? `
         <div class="section-block">
           <h3>Superfícies Não-Compensáveis (Dobra Leontief) &amp; Carga Estrutural</h3>
-          <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
-            ${
-              repD1
-                ? repOi.final_score_pct !== null && repOi.final_score_pct !== undefined
-                  ? `<span class="badge ${outcomeBadgeClass(repOi)}">Piso Oficial: ${escapeHtml(repOi.final_score_pct)}%</span>`
-                  : ""
-                : `<span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? ` · ${escapeHtml(repOi.final_score_pct)}%` : ""}</span>
-                   ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
-                   ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}`
-            }
+          <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
+            <span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}</span>
+            <span class="badge badge-muted">Codd: ${escapeHtml(repOi.audited_metrics_count ?? 0)} auditada(s) · ${escapeHtml(repOi.not_audited_sources_count ?? 0)} pendente(s)</span>
+            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+            ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
             ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · v_struct ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × v_op ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}</span>` : ""}
-            ${wasmDiag && wasmDiag.ok ? `<span class="badge ${wasmDiag.verified_by === "wasm" ? "badge-success" : "badge-muted"}">WASM Diagnose: ${escapeHtml(wasmDiag.binding_axis)} (${wasmDiag.verified_by === "wasm" ? `ABI v${escapeHtml(wasmDiag.abi_version)}` : "JS Fallback"})</span>` : ""}
+          </div>
+          <div class="item-meta u-text-muted" style="margin-bottom:0.5rem;">
+            Taxa descritiva (não comparativa): <strong>${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? `${escapeHtml(repOi.final_score_pct)}%` : "Não auditado"}</strong>
           </div>
           <div class="axis-list">
             ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}

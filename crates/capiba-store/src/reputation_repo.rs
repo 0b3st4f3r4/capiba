@@ -3,15 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::reputation::{
-    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics, SCALE,
+    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics,
     StructuralLoadInput, TemporalDeltas, compute_anti_shadow_reputation,
     compute_structural_load_metrics,
-};
-use capiba_stoch::core::{
-    self as stoch_core, Bounds as StochBounds, Capacity as StochCapacity,
-    ControlTape as StochControlTape, Guards as StochGuards, Instrument as StochInstrument,
-    MissingSlot as StochMissingSlot, Params as StochParams, SevenReadings as StochSevenReadings,
-    State as StochState, Thresholds as StochThresholds,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -817,8 +811,8 @@ fn cached_official_outcome(
     Ok(val)
 }
 
-/// Calcula o `Level1Cue` (1 byte = 8 bits, <= 10 bits/s) exclusivamente via kernel
-/// [`capiba_stoch::core::step`] e semântica Codd 4-estados, sem sombreamento de `Epistemic`.
+/// Calcula o `Level1Cue` (1 byte = 8 bits, <= 10 bits/s) diretamente dos estados reais
+/// de reputação, índice oficial e semântica Codd 4-estados, sem sombreamento de `Epistemic`.
 #[must_use]
 pub fn compute_level1_cue_from_profile(
     reputation: &ReputationMetricsOut,
@@ -865,58 +859,32 @@ pub fn compute_level1_cue_from_profile(
             BindingAxisTag::None
         };
 
-    let capacity_c = 750_000_i64;
     let is_no_action = reputation.total_signals == 0 && oi.is_none();
     let is_incomplete = (reputation.verdict == "insufficient_data" && blind_spot_warning)
         || (reputation.verdict == "insufficient_data"
             && oi.is_none_or(|o| o.audited_metrics_count == 0));
-
-    let (tts_ms, ttr_eff_ms) = if vital_alert || reputation.verdict == "collapse" {
-        (0_i64, 1_i64)
-    } else {
-        (1_000_i64, 100_i64)
-    };
-
     let gov_floor_breached = opacity_alert || reputation.rapid_degradation_alert;
-    let instrument = if is_incomplete && !is_no_action {
-        StochInstrument::Incomplete(StochMissingSlot::new(3).expect("T3 slot"))
-    } else {
-        StochInstrument::Sealed(StochSevenReadings::new([INTERIOR_THRESHOLD_PPM; 7]))
-    };
 
-    let (bounds_lo, bounds_hi) = if is_no_action {
-        (0_i64, 500_000_i64)
+    let regime_tag = if vital_alert || reputation.verdict == "collapse" {
+        RegimeTag::AlgedonicHalt
+    } else if is_no_action {
+        RegimeTag::NoAction
+    } else if is_incomplete {
+        RegimeTag::Quarantine
+    } else if gov_floor_breached {
+        RegimeTag::InwardAction
     } else if reputation.verdict == "boundary"
         || oi.is_some_and(|o| o.verdict_code == "moderate_outcomes")
         || codd_status == CoddStatusTag::ApplicableUnknown
     {
-        (450_000_i64, 850_000_i64)
+        RegimeTag::ReversibleFractionalProbe
     } else if reputation.verdict == "interior"
         || oi.is_some_and(|o| o.verdict_code == "strong_outcomes")
     {
-        (760_000_i64, SCALE)
+        RegimeTag::BufferedAction
     } else {
-        (450_000_i64, 850_000_i64)
+        RegimeTag::ReversibleFractionalProbe
     };
-
-    let regime_tag = StochState::seal(
-        StochControlTape::Attested,
-        StochBounds::new(bounds_lo, bounds_hi, SCALE, 0),
-        StochCapacity::new(capacity_c, 0, SCALE),
-        StochGuards::new(instrument),
-        StochParams::new(
-            tts_ms,
-            ttr_eff_ms,
-            true,
-            vital_alert,
-            gov_floor_breached,
-            false,
-            StochThresholds::new(450_000, 300_000),
-        ),
-    )
-    .and_then(|s| stoch_core::step(&s))
-    .map(|r| RegimeTag::from_regime(&r))
-    .unwrap_or(RegimeTag::Quarantine);
 
     Level1Cue {
         regime: regime_tag,

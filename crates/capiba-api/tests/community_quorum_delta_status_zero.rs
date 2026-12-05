@@ -443,7 +443,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
 }
 
 #[tokio::test]
-async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
+async fn incremental_citizen_s3star_quorum_seals_at_two_witnesses() {
     let tmp = std::env::temp_dir().join(format!("capiba_api_s3_inc_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let db_path = tmp.join("s3_inc.db");
@@ -484,17 +484,15 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
 
     let w1_sk = SigningKey::from_bytes(&[21u8; 32]);
     let w2_sk = SigningKey::from_bytes(&[22u8; 32]);
-    let w3_sk = SigningKey::from_bytes(&[23u8; 32]);
 
     let (w1_pk, w1_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w1_sk).await;
     let (w2_pk, w2_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w2_sk).await;
-    let (w3_pk, w3_pass) = mint_pass(&app, &tok, "br-pe-recife-ibura", &w3_sk).await;
 
     let territory_id = "br-pe-recife-ibura";
     let contract_id = "ct-rec-edu-merenda-2025";
     let finding_status = "irregularity_found";
 
-    // Witness 1 (1/3) -> 202 Accepted, NOT sealed yet; NO duplicate signature_hex field
+    // Witness 1 (1/2) -> 202 Accepted, NOT sealed yet; NO duplicate signature_hex field
     let sum1 = "Primeira testemunha: geladeira e despensa da creche sem merenda.";
     let ev1 = "sha256-evidencia-w1";
     let msg1 = s3star_audit_message(
@@ -525,13 +523,13 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
         })),
     )
     .await;
-    assert_eq!(st1, StatusCode::ACCEPTED, "1/3 expected 202: {res1}");
+    assert_eq!(st1, StatusCode::ACCEPTED, "1/2 expected 202: {res1}");
     assert_eq!(res1["sealed"], false);
     assert_eq!(res1["quorum_count"], 1);
-    assert_eq!(res1["quorum_required"], 3);
+    assert_eq!(res1["quorum_required"], 2);
     assert!(res1["audit_id"].is_null());
 
-    // Duplicate witness 1 key re-submitting must upsert without inflating quorum (still 1/3)
+    // Duplicate witness 1 key re-submitting must upsert without inflating quorum (still 1/2)
     let (st1_dup, res1_dup) = send(
         &app,
         Method::POST,
@@ -551,11 +549,19 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
         })),
     )
     .await;
-    assert_eq!(st1_dup, StatusCode::ACCEPTED, "1/3 dup expected 202: {res1_dup}");
+    assert_eq!(st1_dup, StatusCode::ACCEPTED, "1/2 dup expected 202: {res1_dup}");
     assert_eq!(res1_dup["sealed"], false);
     assert_eq!(res1_dup["quorum_count"], 1);
 
-    // Witness 2 (2/3) -> 202 Accepted, NOT sealed yet
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let sealed_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM field_audits_s3star", [], |r| r.get(0))
+            .expect("count s3star");
+        assert_eq!(sealed_cnt, 0, "must not seal before 2/2");
+    }
+
+    // Witness 2 (2/2) -> 201 Created, sealed into field_audits_s3star + audit_ledger
     let sum2 = "Segunda testemunha: entrega de alimentos não ocorreu nesta semana.";
     let ev2 = "sha256-evidencia-w2";
     let msg2 = s3star_audit_message(
@@ -586,60 +592,15 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
         })),
     )
     .await;
-    assert_eq!(st2, StatusCode::ACCEPTED, "2/3 expected 202: {res2}");
-    assert_eq!(res2["sealed"], false);
+    assert_eq!(st2, StatusCode::CREATED, "2/2 expected 201: {res2}");
+    assert_eq!(res2["sealed"], true);
     assert_eq!(res2["quorum_count"], 2);
-    assert_eq!(res2["quorum_required"], 3);
-    assert!(res2["audit_id"].is_null());
-
-    {
-        let conn = open_connection(&db_path).expect("open db");
-        let sealed_cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM field_audits_s3star", [], |r| r.get(0))
-            .expect("count s3star");
-        assert_eq!(sealed_cnt, 0, "must not seal before 3/3");
-    }
-
-    // Witness 3 (3/3) -> 201 Created, sealed into field_audits_s3star + audit_ledger
-    let sum3 = "Terceira testemunha: estoque zerado confirmado em inspeção presencial.";
-    let ev3 = "sha256-evidencia-w3";
-    let msg3 = s3star_audit_message(
-        territory_id,
-        Some(contract_id),
-        None,
-        finding_status,
-        ev3,
-        &sha256_hex(sum3.as_bytes()),
-    );
-    let sig3 = hex::encode(w3_sk.sign(msg3.as_bytes()).to_bytes());
-    let (st3, res3) = send(
-        &app,
-        Method::POST,
-        "/api/audit/field-audits",
-        None,
-        Some(json!({
-            "territory_id": territory_id,
-            "contract_id": contract_id,
-            "facility_id": null,
-            "finding_status": finding_status,
-            "summary": sum3,
-            "evidence_hash": ev3,
-            "actor_pubkey_hex": w3_pk,
-            "actor_signature_hex": sig3,
-            "eligibility_pass": w3_pass,
-            "nonce": "inc-s3-3"
-        })),
-    )
-    .await;
-    assert_eq!(st3, StatusCode::CREATED, "3/3 expected 201: {res3}");
-    assert_eq!(res3["sealed"], true);
-    assert_eq!(res3["quorum_count"], 3);
-    assert_eq!(res3["quorum_required"], 3);
-    assert_eq!(res3["event_type"], "s3star_field_audit_recorded");
-    assert_eq!(res3["payload"]["quorum_count"], 3);
-    assert_eq!(res3["payload"]["delta_status_zero"], true);
-    let audit_id = res3["audit_id"].as_str().expect("audit_id").to_owned();
-    let entry_hash = res3["entry_hash"].as_str().expect("entry_hash").to_owned();
+    assert_eq!(res2["quorum_required"], 2);
+    assert_eq!(res2["event_type"], "s3star_field_audit_recorded");
+    assert_eq!(res2["payload"]["quorum_count"], 2);
+    assert_eq!(res2["payload"]["delta_status_zero"], true);
+    let audit_id = res2["audit_id"].as_str().expect("audit_id").to_owned();
+    let entry_hash = res2["entry_hash"].as_str().expect("entry_hash").to_owned();
 
     {
         let conn = open_connection(&db_path).expect("open db");
@@ -650,7 +611,7 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("sealed row");
-        assert_eq!(stored_quorum, 3);
+        assert_eq!(stored_quorum, 2);
         assert_eq!(stored_status, finding_status);
 
         let att_count: i64 = conn
@@ -660,7 +621,7 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
                 |r| r.get(0),
             )
             .expect("attestation count");
-        assert_eq!(att_count, 3);
+        assert_eq!(att_count, 2);
 
         let ledger_payload: String = conn
             .query_row(
@@ -670,7 +631,7 @@ async fn incremental_citizen_s3star_quorum_seals_at_three_witnesses() {
             )
             .expect("ledger row");
         assert!(ledger_payload.contains("\"delta_status_zero\":true"));
-        assert!(ledger_payload.contains("\"quorum_count\":3"));
+        assert!(ledger_payload.contains("\"quorum_count\":2"));
     }
 
     let (st_eq, equivs) = send(

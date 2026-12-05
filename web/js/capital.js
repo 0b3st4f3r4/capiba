@@ -7,8 +7,33 @@ import {
   buildS3StarAuditMessage,
   getOrCreateEligibilityPass,
   hashFileSha256,
+  sha256Hex,
   signMessageHex
 } from "./device-crypto.js";
+
+function formatS3ThresholdBasis(basis) {
+  switch (basis) {
+    case "loa_0_5pct_clamped":
+      return "0,5% LOA";
+    case "ibge_population_band":
+      return "Faixa populacional IBGE";
+    case "national_default_500k":
+      return "Padrão nacional";
+    case "explicit_min_value_cents":
+      return "Filtro explícito";
+    default:
+      return basis || "Padrão nacional";
+  }
+}
+
+async function hashTextSha256(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  if (typeof globalThis !== "undefined" && globalThis.crypto?.subtle?.digest) {
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return sha256Hex(bytes);
+}
 
 export function switchCapitalSubtab(tabName) {
   state.activeCapitalTab = tabName;
@@ -164,15 +189,26 @@ export async function loadSilentHighValueAuditQueue() {
     const munQ = state.activeMunicipality?.id
       ? `&territory_id=${encodeURIComponent(state.activeMunicipality.id)}`
       : "";
-    const items = await apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`);
+    const [items, contracts] = await Promise.all([
+      apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`),
+      apiRequest(`/api/capital/contracts?limit=1${munQ}`)
+    ]);
     if (!items.length) {
-      listEl.innerHTML = `<li class="empty-state">Todos os contratos de alto valor já possuem relatos ou vistorias em campo.</li>`;
+      const hasContracts = Array.isArray(contracts) && contracts.length > 0;
+      listEl.innerHTML = hasContracts
+        ? `<li class="empty-state">Os contratos ingeridos acima do limiar S3* neste escopo já possuem relatos ou vistorias registradas.</li>`
+        : `<li class="empty-state empty-state--epistemic">Nenhum contrato PNCP ingerido para este escopo ainda (ausência de arquivo ≠ conformidade).</li>`;
       return;
     }
 
     listEl.innerHTML = items
-      .map(
-        (c, idx) => `
+      .map((c, idx) => {
+        const thresholdBrl =
+          c.applied_silence_threshold_cents != null
+            ? formatBrl(Number(c.applied_silence_threshold_cents) / 100)
+            : "R$ 500.000,00";
+        const basisLabel = formatS3ThresholdBasis(c.threshold_basis);
+        return `
         <li class="item-row" data-s3-card="${escapeHtml(c.id)}">
           <div class="item-head">
             <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
@@ -180,11 +216,12 @@ export async function loadSilentHighValueAuditQueue() {
           </div>
           <div class="item-meta">
             CNPJ ${escapeHtml(c.contractor_cnpj)} · Órgão: ${escapeHtml(c.authority_name)} ·
-            Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) · 0 relatos / 0 vistorias
+            Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) ·
+            Limiar S3*: <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · 0 relatos / 0 vistorias
           </div>
           <details class="dossier-accordion" style="margin-top:0.5rem;">
             <summary class="dossier-accordion-summary">
-              <span>Assinar Vistoria Cidadã Sistema 3* (Quórum 3 testemunhas · Zero PII)</span>
+              <span>Assinar Vistoria Cidadã Sistema 3* (Quórum 2 testemunhas independentes (1º relato já registra em apuração) · Zero PII)</span>
               <span class="badge badge-primary">Ed25519 Efêmero</span>
             </summary>
             <div class="dossier-accordion-body">
@@ -210,8 +247,12 @@ export async function loadSilentHighValueAuditQueue() {
                   <input type="text" id="s3-summary-${idx}" class="js-s3-summary" placeholder="Ex.: Equipamento visitado na data atual apresenta divergência na entrega prevista em contrato.">
                 </div>
                 <div class="field">
-                  <label for="s3-file-${idx}">Arquivo de evidência local (foto/PDF/ata — apenas SHA-256 local, obrigatório p/ quórum cidadão) *</label>
+                  <label for="s3-file-${idx}">Arquivo de evidência local (foto/PDF/ata — apenas SHA-256 local)</label>
                   <input type="file" id="s3-file-${idx}" class="js-s3-file">
+                  <label class="item-meta" style="display:flex;align-items:center;gap:0.4rem;margin-top:0.4rem;cursor:pointer;">
+                    <input type="checkbox" id="s3-no-file-${idx}" class="js-s3-no-file">
+                    <span>Sem arquivo físico (usar SHA-256 local do relato assinado)</span>
+                  </label>
                   <span class="field-hint mono js-s3-hash-preview">Nenhum arquivo selecionado (arquivo permanece apenas no seu dispositivo).</span>
                 </div>
               </div>
@@ -229,8 +270,8 @@ export async function loadSilentHighValueAuditQueue() {
             </div>
           </details>
         </li>
-      `
-      )
+      `;
+      })
       .join("");
 
     listEl.querySelectorAll(".js-s3-login").forEach((btn) => {
@@ -239,14 +280,39 @@ export async function loadSilentHighValueAuditQueue() {
 
     listEl.querySelectorAll("[data-s3-card]").forEach((cardEl) => {
       const fileInput = cardEl.querySelector(".js-s3-file");
+      const noFileCheckbox = cardEl.querySelector(".js-s3-no-file");
+      const summaryInput = cardEl.querySelector(".js-s3-summary");
+      const findingSelect = cardEl.querySelector(".js-s3-finding");
       const hashPreview = cardEl.querySelector(".js-s3-hash-preview");
+      const submitBtn = cardEl.querySelector(".js-s3-submit");
       let computedHash = "";
+
+      const updateNoFilePreview = async () => {
+        if (!noFileCheckbox?.checked || fileInput?.files?.[0]) return;
+        const summary = (summaryInput?.value || "").trim();
+        if (summary.length < 10) {
+          computedHash = "";
+          if (hashPreview) {
+            hashPreview.textContent = "Digite o relato (mín. 10 caracteres) para gerar SHA-256 local do relato assinado.";
+          }
+          return;
+        }
+        const finding = findingSelect?.value || "regular_verified";
+        const contractId = submitBtn?.dataset.contractId || "";
+        const territoryId = submitBtn?.dataset.territoryId || "";
+        computedHash = await hashTextSha256(`${territoryId}|${contractId}|${finding}|${summary}`);
+        if (hashPreview) {
+          hashPreview.textContent = `SHA-256 local do relato assinado: ${computedHash}`;
+        }
+      };
 
       fileInput?.addEventListener("change", async (ev) => {
         const file = ev.target.files?.[0];
         if (!file) {
           computedHash = "";
-          if (hashPreview) {
+          if (noFileCheckbox?.checked) {
+            await updateNoFilePreview();
+          } else if (hashPreview) {
             hashPreview.textContent = "Nenhum arquivo selecionado (arquivo permanece apenas no seu dispositivo).";
           }
           return;
@@ -262,30 +328,58 @@ export async function loadSilentHighValueAuditQueue() {
         }
       });
 
-      const submitBtn = cardEl.querySelector(".js-s3-submit");
+      noFileCheckbox?.addEventListener("change", async () => {
+        if (noFileCheckbox.checked && !fileInput?.files?.[0]) {
+          await updateNoFilePreview();
+        } else if (!fileInput?.files?.[0]) {
+          computedHash = "";
+          if (hashPreview) {
+            hashPreview.textContent = "Nenhum arquivo selecionado (arquivo permanece apenas no seu dispositivo).";
+          }
+        }
+      });
+      summaryInput?.addEventListener("input", () => {
+        if (noFileCheckbox?.checked && !fileInput?.files?.[0]) {
+          void updateNoFilePreview();
+        }
+      });
+      findingSelect?.addEventListener("change", () => {
+        if (noFileCheckbox?.checked && !fileInput?.files?.[0]) {
+          void updateNoFilePreview();
+        }
+      });
+
       submitBtn?.addEventListener("click", async () => {
         if (!state.citizen) {
           showToast("Entre com seu CPF único para assinar vistoria Sistema 3*.");
           nav.openAuthDrawer("login");
           return;
         }
-        const finding = cardEl.querySelector(".js-s3-finding")?.value || "regular_verified";
-        const summary = (cardEl.querySelector(".js-s3-summary")?.value || "").trim();
+        const finding = findingSelect?.value || "regular_verified";
+        const summary = (summaryInput?.value || "").trim();
         if (summary.length < 10) {
           showToast("Descreva o relato da vistoria com pelo menos 10 caracteres (zero PII).");
           return;
         }
-        const file = fileInput?.files?.[0];
-        if (!computedHash && file) {
-          computedHash = await hashFileSha256(file);
-        }
-        if (!computedHash) {
-          showToast("Selecione um arquivo de evidência local para gerar o hash SHA-256.");
-          return;
-        }
-
         const contractId = submitBtn.dataset.contractId;
         const territoryId = submitBtn.dataset.territoryId;
+        const file = fileInput?.files?.[0];
+        const noFileChecked = Boolean(noFileCheckbox?.checked);
+        let evidenceHash = "";
+        if (file) {
+          evidenceHash = computedHash || (await hashFileSha256(file));
+        } else if (noFileChecked) {
+          evidenceHash = await hashTextSha256(`${territoryId}|${contractId}|${finding}|${summary}`);
+          computedHash = evidenceHash;
+          if (hashPreview) {
+            hashPreview.textContent = `SHA-256 local do relato assinado: ${evidenceHash}`;
+          }
+        }
+        if (!evidenceHash) {
+          showToast("Selecione um arquivo local ou marque 'Sem arquivo físico' para gerar o SHA-256 do relato.");
+          return;
+        }
+        computedHash = evidenceHash;
         submitBtn.disabled = true;
         try {
           const eligibilityPass = await getOrCreateEligibilityPass(territoryId, apiRequest);
@@ -318,7 +412,7 @@ export async function loadSilentHighValueAuditQueue() {
             }
           });
           const quorumCount = Number(res?.quorum_count ?? 1);
-          const quorumRequired = Number(res?.quorum_required ?? 3);
+          const quorumRequired = Number(res?.quorum_required ?? 2);
           const feedbackEl = cardEl.querySelector(".js-s3-feedback");
           if (res?.sealed === false) {
             const statusMsg = `Testemunho S3* registrado (${quorumCount}/${quorumRequired} testemunhas independentes)`;

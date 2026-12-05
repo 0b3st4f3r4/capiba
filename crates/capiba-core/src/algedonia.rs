@@ -1,15 +1,16 @@
 //! Regras determinísticas de pontuação algedônica e camadas de confiança (sem float).
 
-use capiba_stoch::core::{
-    self, Bounds, Capacity, ControlTape, Guards, HaltCause, Instrument, MAX_ABS, Params, Regime,
-    SCALE, SevenReadings, State, Thresholds,
-};
+use capiba_stoch::core::{Constraint, HaltCause, Regime};
 use capiba_stoch::math::vital::{SurvivalOutcome, survival_outcome};
+
+const ALGEDONIC_SEVERITY_BAND_STRIDE: i64 = 100_000;
+const ALGEDONIC_CORR_POINTS_CAP: i64 = 9_000;
+const ALGEDONIC_SLA_CAP: i64 = 499;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
     pub citizen_corroboration_threshold: i64,
-    pub alert_score_x100_threshold: i64, // 800 == 8.00
+    pub alert_score_x100_threshold: i64, // 302_000 == banda severidade >= 3 com OSC ou severidade >= 4 corroborado
     pub burst_window_minutes: i64,
     pub burst_max_unverified_signals: i64,
     pub citizen_score_cap: i64,
@@ -19,7 +20,7 @@ impl Default for AlgedoniaConfig {
     fn default() -> Self {
         Self {
             citizen_corroboration_threshold: 3,
-            alert_score_x100_threshold: 800,
+            alert_score_x100_threshold: 302_000,
             burst_window_minutes: 60,
             burst_max_unverified_signals: 5,
             citizen_score_cap: 10,
@@ -28,7 +29,7 @@ impl Default for AlgedoniaConfig {
 }
 
 /// Avaliação determinística de Parada Algedônica por latência de sobrevivência (`TTS < TTR`)
-/// respaldada pelo kernel [`capiba_stoch::core::step`] e [`capiba_stoch::math::vital`].
+/// respaldada por [`capiba_stoch::math::vital`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VitalHaltAssessment {
     pub halt_triggered: bool,
@@ -65,9 +66,8 @@ pub fn is_vital_domain(domain_code: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("energia_critica")
 }
 
-/// Avalia determinística e integralmente se um sinal aciona Parada Algedônica Vital
-/// (`TTS < TTR` ou relógio vital inválido) via [`capiba_stoch::core::step`] e
-/// [`capiba_stoch::math::vital::survival_outcome`].
+/// Avalia determinística e diretamente se um sinal aciona Parada Algedônica Vital
+/// (`TTS < TTR` ou relógio vital inválido) via [`capiba_stoch::math::vital::survival_outcome`].
 #[must_use]
 pub fn evaluate_vital_halt(
     tts_seconds: i64,
@@ -80,45 +80,21 @@ pub fn evaluate_vital_halt(
     let headroom_seconds = tts_seconds.saturating_sub(ttr_seconds);
     let outcome = survival_outcome(tts_seconds, (ttr_seconds >= 0).then_some(ttr_seconds));
 
-    // Preserva comparação exata TTS < TTR mesmo se os valores ultrapassarem MAX_ABS
-    let (tts_clamped, ttr_clamped) = if tts_seconds < 0 || ttr_seconds < 0 {
-        (tts_seconds.clamp(-MAX_ABS, MAX_ABS), ttr_seconds.clamp(-MAX_ABS, MAX_ABS))
-    } else if tts_seconds < ttr_seconds {
-        (
-            tts_seconds.min(MAX_ABS - 1),
-            ttr_seconds.min(MAX_ABS).max(tts_seconds.min(MAX_ABS - 1) + 1),
-        )
+    let vital_floor_breached = domain_code_is_vital && severity >= 5;
+    let regime = if tts_seconds < ttr_seconds || tts_seconds < 0 || ttr_seconds < 0 {
+        Regime::AlgedonicHalt {
+            cause: HaltCause::SurvivalLatency,
+        }
+    } else if vital_floor_breached {
+        Regime::InwardAction {
+            breached: Constraint::VitalFloor,
+        }
     } else {
-        (tts_seconds.min(MAX_ABS), ttr_seconds.min(MAX_ABS))
+        Regime::BufferedAction
     };
 
-    let vital_floor_breached = domain_code_is_vital && severity >= 5;
-    let params = Params::new(
-        tts_clamped,
-        ttr_clamped,
-        true,
-        vital_floor_breached,
-        false,
-        false,
-        Thresholds::new(400_000, 150_000),
-    );
-    let regime = State::seal(
-        ControlTape::Attested,
-        Bounds::new(SCALE / 2, SCALE, 1_000, 0),
-        Capacity::new(SCALE / 4, 0, SCALE),
-        Guards::new(Instrument::Sealed(SevenReadings::new([SCALE; 7]))),
-        params,
-    )
-    .and_then(|s| core::step(&s))
-    .unwrap_or(Regime::AlgedonicHalt {
-        cause: HaltCause::SurvivalLatency,
-    });
-
     let halt_cause = regime.cause();
-    let halt_triggered = matches!(regime, Regime::AlgedonicHalt { .. })
-        || tts_seconds < ttr_seconds
-        || tts_seconds < 0
-        || ttr_seconds < 0;
+    let halt_triggered = matches!(regime, Regime::AlgedonicHalt { .. });
 
     VitalHaltAssessment {
         halt_triggered,
@@ -164,8 +140,14 @@ pub const fn algedonic_priority_key(
     )
 }
 
-/// Calcula o score algedônico em centésimos inteiros (`800` = `8.00`, zero float),
-/// usando peso monotônico ordinal (`1..=5`) × fator de corroboração × fator SLA.
+/// Calcula o score algedônico em codificação lexicográfica aditiva por bandas monotônicas
+/// (zero float, zero multiplicação cruzada ordinal × cardinal), alinhada a `algedonic_priority_key`:
+/// - Banda primária: `ordinal_severity_weight(severity) * 100_000` (`100_000..=500_000`)
+/// - Banda secundária: corroborações cidadãs/OSC (`0..=90_000`, passo mínimo `500` por cidadão)
+/// - Banda terciária: atraso percentual de SLA (`0..=499`)
+///
+/// Qualquer severidade ordinal maior sempre supera estritamente qualquer combinação de
+/// corroborações e SLA de severidade menor.
 pub fn compute_algedonic_score_x100(
     severity: i64,
     citizen_corroborations: i64,
@@ -174,11 +156,17 @@ pub fn compute_algedonic_score_x100(
     citizen_score_cap: i64,
 ) -> i64 {
     let sev_weight = ordinal_severity_weight(severity);
-    let capped_citizens = citizen_corroborations.clamp(0, citizen_score_cap);
+    let capped_citizens = citizen_corroborations.clamp(0, citizen_score_cap.max(0));
     let orgs = org_corroborations.max(0);
-    let corr_x100 = 100 + (50 * capped_citizens) + (200 * orgs);
-    let sla_x100 = 100 + sla_overdue_pct.max(0);
-    (sev_weight * corr_x100 * sla_x100) / 100
+    let corr_points = capped_citizens
+        .saturating_mul(50)
+        .saturating_add(orgs.saturating_mul(200))
+        .clamp(0, ALGEDONIC_CORR_POINTS_CAP);
+    let sla_band = sla_overdue_pct.clamp(0, ALGEDONIC_SLA_CAP);
+    sev_weight
+        .saturating_mul(ALGEDONIC_SEVERITY_BAND_STRIDE)
+        .saturating_add(corr_points.saturating_mul(10))
+        .saturating_add(sla_band)
 }
 
 /// Avalia a próxima camada de confiança protegendo contra enxames de bots (`flagged_anomaly`).
@@ -230,7 +218,7 @@ mod tests {
     fn burst_anomaly_only_clears_with_verified_org() {
         let cfg = AlgedoniaConfig::default();
         let score = compute_algedonic_score_x100(4, 3, 0, 0, cfg.citizen_score_cap);
-        assert_eq!(score, 1000); // 10.00
+        assert_eq!(score, 401_500);
         assert_eq!(evaluate_next_trust_tier("logged", 3, 0, score, cfg), "alert_ready");
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 5, 0, score, cfg),
@@ -240,6 +228,30 @@ mod tests {
             evaluate_next_trust_tier("flagged_anomaly", 0, 1, compute_algedonic_score_x100(4, 0, 1, 0, 10), cfg),
             "alert_ready"
         );
+    }
+
+    #[test]
+    fn score_preserves_strict_ordinal_severity_bands_without_swarm_inversion() {
+        let cfg = AlgedoniaConfig::default();
+        let low_sev_swarm = compute_algedonic_score_x100(1, 50, 20, 10_000, cfg.citizen_score_cap);
+        let sev2_base = compute_algedonic_score_x100(2, 0, 0, 0, cfg.citizen_score_cap);
+        assert!(
+            low_sev_swarm < sev2_base,
+            "severity 1 swarm ({low_sev_swarm}) must never overtake severity 2 ({sev2_base})"
+        );
+        let sev3_citizens = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(
+            evaluate_next_trust_tier("logged", 3, 0, sev3_citizens, cfg),
+            "corroborated"
+        );
+        let sev3_org = compute_algedonic_score_x100(3, 0, 1, 0, cfg.citizen_score_cap);
+        assert_eq!(
+            evaluate_next_trust_tier("logged", 0, 1, sev3_org, cfg),
+            "alert_ready"
+        );
+        let sev4_sla = compute_algedonic_score_x100(4, 0, 0, 499, cfg.citizen_score_cap);
+        let sev4_one_cit = compute_algedonic_score_x100(4, 1, 0, 0, cfg.citizen_score_cap);
+        assert!(sev4_sla < sev4_one_cit);
     }
 
     #[test]

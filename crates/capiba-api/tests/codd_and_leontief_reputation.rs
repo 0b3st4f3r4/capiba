@@ -349,12 +349,10 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         (2..1_000).contains(&chao2_lb),
         "Chao2 lower bound must be in real unit scale (not 1_000_000x), got {chao2_lb}"
     );
-    let meng_abs = ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"]
-        .as_i64()
-        .unwrap();
-    assert_eq!(
-        meng_abs, 0,
-        "Zero signals must not fabricate synthetic Meng parameters"
+    assert!(
+        ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"].is_null(),
+        "Zero signals must report null (non-estimable) Meng bias instead of synthetic 0 or fabricated params, got {}",
+        ssa_dossier["epistemic_blind_spot"]["meng_abs_bias_ppm"]
     );
     let debiased = ssa_dossier["epistemic_blind_spot"]["debiased_level_ppm"]
         .as_i64()

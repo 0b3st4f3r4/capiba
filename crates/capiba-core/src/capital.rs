@@ -11,6 +11,32 @@ use crate::reputation::{SCALE, ppm_to_tenths_pct};
 pub const HIGH_PAID_RATIO_PPM: i64 = 600_000;        // >= 60% pago
 pub const HIGH_AMENDMENT_RATIO_PPM: i64 = 150_000;   // >= 15% aditivo
 pub const HIGH_VALUE_SILENCE_CENTS: i64 = 50_000_000; // R$ 500.000,00
+pub const MIN_HIGH_VALUE_SILENCE_CENTS: i64 = 5_000_000; // R$ 50.000,00
+
+/// Resolve o limiar efetivo de silêncio de alto valor (Sistema 3*) em centavos a partir da
+/// LOA municipal autorizada (0,5% clamped entre R$ 50 mil e R$ 500 mil), com fallback por
+/// faixa populacional IBGE e piso nacional padrão de R$ 500 mil.
+#[must_use]
+pub fn effective_high_value_silence_cents(
+    municipal_loa_authorized_cents: Option<i64>,
+    population: Option<i64>,
+) -> (i64, &'static str) {
+    if let Some(loa) = municipal_loa_authorized_cents.filter(|&v| v > 0) {
+        let scaled = (loa / 200).clamp(MIN_HIGH_VALUE_SILENCE_CENTS, HIGH_VALUE_SILENCE_CENTS);
+        (scaled, "loa_0_5pct_clamped")
+    } else if let Some(pop) = population.filter(|&v| v > 0) {
+        let band = if pop < 20_000 {
+            10_000_000
+        } else if pop < 100_000 {
+            25_000_000
+        } else {
+            HIGH_VALUE_SILENCE_CENTS
+        };
+        (band, "ibge_population_band")
+    } else {
+        (HIGH_VALUE_SILENCE_CENTS, "national_default_500k")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservabilityStatus {
@@ -68,6 +94,13 @@ fn format_tenths_pct(ppm: i64) -> String {
 }
 
 pub fn evaluate_contract_audit(input: ContractAuditInput) -> ContractAuditResult {
+    evaluate_contract_audit_with_threshold(input, HIGH_VALUE_SILENCE_CENTS)
+}
+
+pub fn evaluate_contract_audit_with_threshold(
+    input: ContractAuditInput,
+    silence_threshold_cents: i64,
+) -> ContractAuditResult {
     let total_cents = input
         .initial_value_cents
         .saturating_add(input.amendments_value_cents);
@@ -109,7 +142,7 @@ pub fn evaluate_contract_audit(input: ContractAuditInput) -> ContractAuditResult
         ObservabilityStatus::DivergenceAlert
     } else if input.total_signals == 0
         && input.field_audits_count == 0
-        && total_cents >= HIGH_VALUE_SILENCE_CENTS
+        && total_cents >= silence_threshold_cents
     {
         ObservabilityStatus::UnverifiedHighValueSilence
     } else if input.field_audits_count > 0
@@ -162,5 +195,55 @@ mod tests {
         });
         assert!(div.capital_divergence_alert);
         assert_eq!(div.observability_status, ObservabilityStatus::DivergenceAlert);
+    }
+
+    #[test]
+    fn effective_silence_threshold_scales_by_loa_and_population_without_proxy() {
+        assert_eq!(
+            effective_high_value_silence_cents(Some(1_000_000_000), Some(500_000)),
+            (MIN_HIGH_VALUE_SILENCE_CENTS, "loa_0_5pct_clamped")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(Some(4_000_000_000), None),
+            (20_000_000, "loa_0_5pct_clamped")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(Some(20_000_000_000), None),
+            (HIGH_VALUE_SILENCE_CENTS, "loa_0_5pct_clamped")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(None, Some(15_000)),
+            (10_000_000, "ibge_population_band")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(None, Some(60_000)),
+            (25_000_000, "ibge_population_band")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(None, Some(250_000)),
+            (HIGH_VALUE_SILENCE_CENTS, "ibge_population_band")
+        );
+        assert_eq!(
+            effective_high_value_silence_cents(None, None),
+            (HIGH_VALUE_SILENCE_CENTS, "national_default_500k")
+        );
+
+        let small_city_contract = evaluate_contract_audit_with_threshold(
+            ContractAuditInput {
+                initial_value_cents: 12_000_000,
+                amendments_value_cents: 0,
+                paid_value_cents: 6_000_000,
+                total_signals: 0,
+                corroborated_signals: 0,
+                affected_facilities: 0,
+                field_audits_count: 0,
+                field_audit_irregularities: 0,
+            },
+            10_000_000,
+        );
+        assert_eq!(
+            small_city_contract.observability_status,
+            ObservabilityStatus::UnverifiedHighValueSilence
+        );
     }
 }

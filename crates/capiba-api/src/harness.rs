@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use capiba_core::algedonia::evaluate_vital_halt;
+use capiba_core::algedonia::{evaluate_vital_halt, is_vital_domain};
 use capiba_core::harness::{
     Bounds, Budget, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause,
     HarnessError, Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript,
@@ -166,8 +166,7 @@ async fn compute_territory_survival_clocks(
     let mut worst_tts: Option<(i64, i64, String)> = None;
     for (sev, domain_code, sla_due_at) in inputs.open_signals {
         let mapped = map_domain_for_vital_clock(&domain_code);
-        let probe = evaluate_vital_halt(3_600, 7_200, sev, mapped);
-        let mut sig_tts = if probe.domain_code_is_vital {
+        let mut sig_tts = if is_vital_domain(mapped) {
             match sev {
                 5.. => 3_600,
                 4 => 86_400,
@@ -592,6 +591,7 @@ pub async fn build_territory_evidence_bundle(
         }
     } else {
         t3_score = 500_000;
+        incomplete_site = Some(GuardSite::T3ArchiveOmission);
         archive_gaps.push(String::from(
             "Nenhum município ativo específico vinculado à pergunta; resposta baseada apenas no marco metodológico.",
         ));
@@ -633,19 +633,27 @@ pub async fn build_territory_evidence_bundle(
         .max(min_site_score);
     let meng_bias_abs = epistemic_blind_spot
         .as_ref()
-        .filter(|b| b.warning && b.meng_abs_bias_ppm > 0)
-        .map(|b| b.meng_abs_bias_ppm)
-        .unwrap_or(0);
-    let widened_bounds = if meng_bias_abs > 0 {
+        .filter(|b| b.warning)
+        .and_then(|b| b.meng_abs_bias_ppm)
+        .filter(|&v| v > 0);
+    if epistemic_blind_spot
+        .as_ref()
+        .is_some_and(|b| b.meng_abs_bias_ppm.is_none())
+    {
+        archive_gaps.push(String::from(
+            "Viés de Meng não estimável (0 sinais cívicos observados; intervalo sem alargamento sintético).",
+        ));
+    }
+    let widened_bounds = if let Some(meng_bias) = meng_bias_abs {
         context_lines.push(format!(
-            "[SYS:epistemic-widen] Viés de Meng ({meng_bias_abs} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
+            "[SYS:epistemic-widen] Viés de Meng ({meng_bias} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
         ));
         archive_gaps.push(String::from(
             "DEFF empírico ausente no cálculo estocológico: aplicado DEFF neutro (SCALE = 1.0) sem imputação.",
         ));
         capiba_stoch::math::Interval::new(min_site_score, max_site_score)
             .and_then(|raw| {
-                capiba_stoch::math::widen_before_seal(raw, meng_bias_abs, HARNESS_SCALE, 0)
+                capiba_stoch::math::widen_before_seal(raw, meng_bias, HARNESS_SCALE, 0)
             })
             .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
             .unwrap_or((min_site_score, max_site_score))
