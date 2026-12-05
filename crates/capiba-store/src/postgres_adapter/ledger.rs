@@ -22,6 +22,8 @@ use crate::pqc::HybridKeypair;
 
 use super::{PostgresCivicStore, pg_err, vault_notif_fed::pg_emit_outbox_event};
 
+pub(crate) const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
+
 pub(crate) async fn pg_append_ledger_event<C: GenericClient + Sync>(
     client: &C,
     event_type: &str,
@@ -29,6 +31,10 @@ pub(crate) async fn pg_append_ledger_event<C: GenericClient + Sync>(
     payload: &Value,
     created_at: Option<&str>,
 ) -> StoreResult<LedgerEntryOut> {
+    client
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&PG_LEDGER_XACT_LOCK_KEY])
+        .await
+        .map_err(|e| pg_err("ledger_lock", e))?;
     let ts = created_at.map(String::from).unwrap_or_else(utc_now_iso);
     let payload_str = canonical_json(payload);
     let payload_hash = sha256_hex(payload_str.as_bytes());
@@ -84,6 +90,10 @@ pub(crate) async fn pg_create_signed_checkpoint<C: GenericClient + Sync>(
     keypair: Option<&HybridKeypair>,
     created_at: Option<&str>,
 ) -> StoreResult<LedgerCheckpointOut> {
+    client
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&PG_LEDGER_XACT_LOCK_KEY])
+        .await
+        .map_err(|e| pg_err("cp_lock", e))?;
     let last_end_opt: Option<i64> = client
         .query_one("SELECT MAX(seq_end) FROM ledger_checkpoints", &[])
         .await

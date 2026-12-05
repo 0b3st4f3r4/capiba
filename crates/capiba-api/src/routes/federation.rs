@@ -415,6 +415,13 @@ pub async fn frost_ceremony_handler(
         ucan_cid,
         attempt,
     };
+    let envelope_slot: Arc<std::sync::Mutex<Option<FederatedCheckpointEnvelope>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let fed_for_hook = Arc::clone(&state.federation);
+    let env_for_hook = Arc::clone(&envelope_slot);
+    let scope_for_hook = scope.clone();
+    let cpid_for_hook = checkpoint_id.clone();
+
     let cp = state
         .oltp
         .create_frost_checkpoint(
@@ -427,38 +434,53 @@ pub async fn frost_ceremony_handler(
             attempt,
             anchor_ref.as_deref(),
             Arc::clone(&state.keypair),
+            Some(Box::new(move |draft_cp| {
+                let rt = fed_for_hook
+                    .lock()
+                    .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
+                let now_ts = unix_now_secs();
+                let envelope = FederatedCheckpointEnvelope::seal_and_sign_local(
+                    &cpid_for_hook,
+                    &scope_for_hook,
+                    &draft_cp.merkle_root,
+                    u64::try_from(draft_cp.seq_end.max(0)).unwrap_or(0),
+                    now_ts,
+                    now_ts,
+                    threshold,
+                    total,
+                    &rt.custody_ledger,
+                    ceremony_key,
+                    &rt.pqc_seed,
+                )
+                .map_err(federation_err_to_store)?;
+                verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
+                let mut slot = env_for_hook
+                    .lock()
+                    .map_err(|_| StoreError::Crypto(String::from("Mutex de envelope FROST corrompido.")))?;
+                *slot = Some(envelope);
+                Ok(())
+            })),
         )
         .await?;
 
-    let (envelope, heads, tip_hash) = {
+    let envelope = envelope_slot
+        .lock()
+        .map_err(|_| StoreError::Crypto(String::from("Mutex de envelope FROST corrompido.")))?
+        .take()
+        .ok_or_else(|| StoreError::Crypto(String::from("Envelope FROST ausente após commit.")))?;
+
+    let (heads, tip_hash) = {
         let mut rt = state
             .federation
             .lock()
             .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-        let now_ts = unix_now_secs();
-        let envelope = FederatedCheckpointEnvelope::seal_and_sign_local(
-            &checkpoint_id,
-            &scope,
-            &cp.merkle_root,
-            u64::try_from(cp.seq_end.max(0)).unwrap_or(0),
-            now_ts,
-            now_ts,
-            threshold,
-            total,
-            &rt.custody_ledger,
-            ceremony_key,
-            &rt.pqc_seed,
-        )
-        .map_err(federation_err_to_store)?;
-        verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
         let _ = rt
             .custody_ledger
             .advance_ceremony_attempt(&attempt_key, attempt)
             .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
         rt.ceremony_attempts.insert(pair, attempt);
         rt.metrics.redb_checkpoints_total.fetch_add(1, Ordering::Relaxed);
-        let (heads, tip_hash) = rt.custody_tip().map_err(federation_err_to_store)?;
-        (envelope, heads, tip_hash)
+        rt.custody_tip().map_err(federation_err_to_store)?
     };
 
     let ver = state.oltp.verify_full_chain().await?;

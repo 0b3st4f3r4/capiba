@@ -138,9 +138,15 @@ impl PostgresCivicStore {
         created_at: Option<&str>,
     ) -> StoreResult<LedgerCheckpointOut> {
         self.ensure_writable()?;
-        let client = self.client().await?;
-        ledger::pg_create_signed_checkpoint(&client, external_anchor_ref, keypair, created_at)
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
             .await
+            .map_err(|e| pg_err("cp_tx", e))?;
+        let cp = ledger::pg_create_signed_checkpoint(&tx, external_anchor_ref, keypair, created_at)
+            .await?;
+        tx.commit().await.map_err(|e| pg_err("cp_commit", e))?;
+        Ok(cp)
     }
 
     pub async fn get_territory_ancestry_pg(
@@ -473,8 +479,13 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_civic_store_and_identity_store_pass_oltp_conformance_suite() {
-        let Ok(pg_url) = std::env::var("CAPIBA_TEST_POSTGRES_URL") else {
-            return;
+        let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
+        let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ if require_pg => {
+                panic!("CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_POSTGRES_URL definida");
+            }
+            _ => return,
         };
         let store = PostgresCivicStore::connect(&pg_url, false).expect("connect pg civic");
         store.init_schema().await.expect("init pg schema");
@@ -552,7 +563,16 @@ mod tests {
         let health = store.health_check().await.expect("health");
         assert_eq!(health.backend, OltpBackendKind::PostgresMvcc);
 
-        if let Ok(id_url) = std::env::var("CAPIBA_TEST_IDENTITY_POSTGRES_URL") {
+        let id_url = match std::env::var("CAPIBA_TEST_IDENTITY_POSTGRES_URL") {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ if require_pg => {
+                panic!(
+                    "CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_IDENTITY_POSTGRES_URL definida"
+                );
+            }
+            _ => None,
+        };
+        if let Some(id_url) = id_url {
             let id_store =
                 PostgresIdentityStore::connect(&id_url, store.clone()).expect("connect id pg");
             id_store.init_identity_schema().await.expect("init id schema");

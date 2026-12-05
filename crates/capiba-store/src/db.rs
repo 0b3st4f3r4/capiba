@@ -617,6 +617,10 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     if !cp_cols.iter().any(|c| c == "signature_hex") {
         conn.execute("ALTER TABLE ledger_checkpoints ADD COLUMN signature_hex TEXT", [])?;
     }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_checkpoints_seq_start ON ledger_checkpoints(seq_start)",
+        [],
+    )?;
 
     let mut au_stmt = conn.prepare("PRAGMA table_info(authority_units)")?;
     let au_cols: Vec<String> = au_stmt

@@ -462,7 +462,7 @@ FOR EACH ROW EXECUTE FUNCTION capiba_audit_ledger_immutable();
 -- 16. Checkpoints Merkle
 CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     id BIGSERIAL PRIMARY KEY,
-    seq_start BIGINT NOT NULL,
+    seq_start BIGINT NOT NULL UNIQUE,
     seq_end BIGINT NOT NULL,
     entry_count BIGINT NOT NULL CHECK (entry_count > 0),
     merkle_root TEXT NOT NULL,
@@ -473,6 +473,9 @@ CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     created_at TEXT NOT NULL,
     CHECK (seq_end >= seq_start)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_checkpoints_seq_start
+    ON ledger_checkpoints(seq_start);
 
 CREATE OR REPLACE FUNCTION capiba_ledger_checkpoints_immutable()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$

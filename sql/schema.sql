@@ -450,7 +450,7 @@ END;
 -- 16. Checkpoints Merkle para ancoragem pública periódica (custo energético mínimo)
 CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    seq_start INTEGER NOT NULL,
+    seq_start INTEGER NOT NULL UNIQUE,
     seq_end INTEGER NOT NULL,
     entry_count INTEGER NOT NULL CHECK (entry_count > 0),
     merkle_root TEXT NOT NULL,
@@ -461,6 +461,9 @@ CREATE TABLE IF NOT EXISTS ledger_checkpoints (
     created_at TEXT NOT NULL,
     CHECK (seq_end >= seq_start)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_checkpoints_seq_start
+    ON ledger_checkpoints(seq_start);
 
 CREATE TRIGGER IF NOT EXISTS trg_ledger_checkpoints_no_update
 BEFORE UPDATE ON ledger_checkpoints

@@ -192,7 +192,7 @@ pub(crate) async fn pg_ensure_verified_active_osc<C: GenericClient + Sync>(
     }
     let exile_row = client
         .query_opt(
-            "SELECT phase FROM osc_rehab_state WHERE org_id = $1",
+            "SELECT phase FROM community_org_rehab_states WHERE org_id = $1",
             &[&org_id],
         )
         .await
@@ -2044,12 +2044,17 @@ impl TerritoryStorePort for PostgresCivicStore {
             }
 
             let auth_sql = format!(
-                "SELECT DISTINCT u.id, u.parent_unit_id, u.name, u.branch, u.unit_kind,
+                "SELECT u.id, u.parent_unit_id, u.name, u.branch, u.unit_kind,
                         u.scope_level, u.can_receive_direct_dispatch, u.escalation_target_id,
                         u.sla_days, u.official_channels_json, u.active
                  FROM authority_units u
-                 JOIN authority_territories at ON at.authority_unit_id = u.id
-                 WHERE at.territory_id IN ({PG_TERRITORY_ANCESTRY_SQL}) AND u.active = 1
+                 WHERE u.active = 1
+                   AND EXISTS (
+                       SELECT 1
+                       FROM authority_territories at
+                       WHERE at.authority_unit_id = u.id
+                         AND at.territory_id IN ({PG_TERRITORY_ANCESTRY_SQL})
+                   )
                  ORDER BY CASE u.scope_level
                      WHEN 'sub_municipal' THEN 1
                      WHEN 'municipal' THEN 2

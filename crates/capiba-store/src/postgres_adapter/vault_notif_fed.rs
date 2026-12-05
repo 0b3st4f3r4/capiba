@@ -34,8 +34,8 @@ use crate::notifications_repo::{
     VALID_CATEGORIES, VALID_POLARITIES,
 };
 use crate::ports::{
-    ApplyFederatedBatchOut, BoxFuture, FederationStorePort, NotificationStorePort,
-    OutboxSignerContext, VaultStorePort,
+    ApplyFederatedBatchOut, BoxFuture, FederationStorePort, FrostBeforeCommitHook,
+    NotificationStorePort, OutboxSignerContext, VaultStorePort,
 };
 use crate::pqc::{HybridKeypair, HybridSignatureEnvelope, verify_ed25519_strict_hex};
 use crate::territory_repo::{StoredRehabLogEntry, default_osc_rehab_policy};
@@ -49,7 +49,8 @@ use super::capital::{
     pg_persist_equivocation_certificate,
 };
 use super::ledger::{
-    pg_append_ledger_event, pg_consume_capability, pg_create_signed_checkpoint,
+    PG_LEDGER_XACT_LOCK_KEY, pg_append_ledger_event, pg_consume_capability,
+    pg_create_signed_checkpoint,
 };
 use super::signals::pg_activate_escalation_stage;
 use super::territory::{PG_TERRITORY_SUBTREE_SQL, pg_get_territory_ancestry};
@@ -2466,6 +2467,7 @@ impl FederationStorePort for PostgresCivicStore {
         attempt: u64,
         external_anchor_ref: Option<&'a str>,
         kp: Arc<HybridKeypair>,
+        before_commit: Option<FrostBeforeCommitHook>,
     ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>> {
         Box::pin(async move {
             self.ensure_writable()?;
@@ -2474,6 +2476,9 @@ impl FederationStorePort for PostgresCivicStore {
                 .transaction()
                 .await
                 .map_err(|e| pg_err("frost_cp_tx", e))?;
+            tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&PG_LEDGER_XACT_LOCK_KEY])
+                .await
+                .map_err(|e| pg_err("frost_cp_lock", e))?;
             let last_end: Option<i64> = tx
                 .query_one("SELECT MAX(seq_end) FROM ledger_checkpoints", &[])
                 .await
@@ -2505,6 +2510,9 @@ impl FederationStorePort for PostgresCivicStore {
             }
             let cp = pg_create_signed_checkpoint(&tx, external_anchor_ref, Some(kp.as_ref()), None)
                 .await?;
+            if let Some(hook) = before_commit {
+                hook(&cp)?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| pg_err("frost_cp_commit", e))?;

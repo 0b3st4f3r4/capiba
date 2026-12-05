@@ -2776,7 +2776,7 @@ impl SignalStorePort for PostgresCivicStore {
 
             let active_sla_days: Vec<i64> = if let Some(tid) = scope_tid {
                 let sql = format!(
-                    "SELECT DISTINCT u.sla_days
+                    "SELECT DISTINCT u.sla_days::BIGINT
                      FROM authority_units u
                      JOIN authority_territories at ON at.authority_unit_id = u.id
                      WHERE u.active = 1 AND at.territory_id IN ({PG_TERRITORY_SUBTREE_SQL})"
@@ -2790,7 +2790,7 @@ impl SignalStorePort for PostgresCivicStore {
                     .collect()
             } else {
                 client
-                    .query("SELECT sla_days FROM authority_units WHERE active = 1", &[])
+                    .query("SELECT sla_days::BIGINT FROM authority_units WHERE active = 1", &[])
                     .await
                     .map_err(|e| pg_err("survival_sla_all", e))?
                     .into_iter()
@@ -2800,7 +2800,7 @@ impl SignalStorePort for PostgresCivicStore {
 
             let open_signals: Vec<(i64, String, Option<String>)> = if let Some(tid) = scope_tid {
                 let sql = format!(
-                    "SELECT severity, policy_domain_code, sla_due_at
+                    "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
                        AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
@@ -2815,7 +2815,7 @@ impl SignalStorePort for PostgresCivicStore {
             } else {
                 client
                     .query(
-                        "SELECT severity, policy_domain_code, sla_due_at
+                        "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                          FROM algedonic_signals
                          WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
                         &[],

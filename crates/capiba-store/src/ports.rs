@@ -596,6 +596,8 @@ pub trait VaultStorePort: Send + Sync {
     ) -> BoxFuture<'a, StoreResult<VaultVerificationOut>>;
 }
 
+pub type FrostBeforeCommitHook = Box<dyn FnOnce(&LedgerCheckpointOut) -> StoreResult<()> + Send>;
+
 pub trait FederationStorePort: Send + Sync {
     fn upsert_federation_peer<'a>(
         &'a self,
@@ -635,6 +637,7 @@ pub trait FederationStorePort: Send + Sync {
         attempt: u64,
         external_anchor_ref: Option<&'a str>,
         kp: Arc<HybridKeypair>,
+        before_commit: Option<FrostBeforeCommitHook>,
     ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>>;
 }
 
