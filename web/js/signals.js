@@ -18,7 +18,7 @@ import {
   showToast,
   state
 } from "./state.js";
-import { escapeHtml, renderTargetsByStage, tierBadgeClass } from "./format.js";
+import { escapeHtml, formatAlgedonicPriority, renderTargetsByStage, tierBadgeClass } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import {
   buildCorroborateMessage,
@@ -248,7 +248,7 @@ export async function handleSubmitSignal(event) {
       <p style="margin:0.25rem 0 0.5rem;">
         Protocolo: <strong class="mono">${escapeHtml(receipt.protocol_code)}</strong> ·
         Camada: <span class="badge ${tierBadgeClass(receipt.trust_tier)}">${escapeHtml(TIER_LABELS[receipt.trust_tier] || receipt.trust_tier)}</span> ·
-        Score: <strong>${escapeHtml(receipt.algedonic_score)}</strong>
+        Prioridade: <strong>${escapeHtml(formatAlgedonicPriority(receipt.algedonic_score))}</strong>
       </p>
       <p class="mono" style="margin:0 0 0.6rem;">
         SHA-256 (seq #${escapeHtml(receipt.ledger_seq)}): ${escapeHtml(receipt.entry_hash)}
@@ -468,7 +468,7 @@ export async function handleMeToo(signalId, territoryId = "") {
       }
     });
     showToast(
-      `Adesão registrada! Novo score algedônico: ${res.algedonic_score} (${TIER_LABELS[res.trust_tier] || res.trust_tier}).`
+      `Adesão registrada! ${formatAlgedonicPriority(res.algedonic_score)} (${TIER_LABELS[res.trust_tier] || res.trust_tier}).`
     );
     await Promise.all([loadSimilarSignals(), nav.refreshLedgerAudit()]);
   } catch (err) {

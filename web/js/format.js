@@ -52,6 +52,15 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+export function formatAlgedonicPriority(score) {
+  const num = Number(score);
+  if (!Number.isFinite(num)) return String(score ?? "—");
+  if (num >= 1000) {
+    return `Prioridade ordinal Sev ${Math.floor(num / 1000)} (faixa ${num})`;
+  }
+  return String(score);
+}
+
 export function formatNumber(val, unit = "") {
   if (typeof val !== "number" || Number.isNaN(val)) return String(val ?? "—");
   if (unit === "brl" || unit === "BRL") {

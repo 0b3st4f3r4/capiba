@@ -83,31 +83,20 @@ async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
     client: &C,
     territory_id: &str,
 ) -> StoreResult<(i64, &'static str)> {
-    let latest_fy: Option<i64> = client
+    let loa_authorized_cents: Option<i64> = client
         .query_opt(
-            "SELECT MAX(fiscal_year)::BIGINT FROM budget_execution_loa WHERE territory_id = $1",
+            "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT
+             FROM budget_execution_loa
+             WHERE territory_id = $1
+             GROUP BY fiscal_year
+             HAVING SUM(authorized_cents) > 0
+             ORDER BY fiscal_year DESC
+             LIMIT 1",
             &[&territory_id],
         )
         .await
-        .map_err(|e| pg_err("silence_threshold_fy", e))?
-        .and_then(|r| r.get(0));
-
-    let loa_authorized_cents: Option<i64> = if let Some(fy) = latest_fy {
-        let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
-        let row = client
-            .query_one(
-                "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT
-                 FROM budget_execution_loa
-                 WHERE territory_id = $1 AND fiscal_year = $2",
-                &[&territory_id, &fy_i32],
-            )
-            .await
-            .map_err(|e| pg_err("silence_threshold_loa", e))?;
-        let sum: i64 = row.get(0);
-        (sum > 0).then_some(sum)
-    } else {
-        None
-    };
+        .map_err(|e| pg_err("silence_threshold_loa", e))?
+        .map(|r| r.get(0));
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
         client
@@ -125,7 +114,9 @@ async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
     } else {
         None
     };
-    let population = pop_x10000.map(|v| v / 10_000).filter(|&p| p > 0);
+    let population = pop_x10000
+        .filter(|&v| v >= 10_000)
+        .map(|v| v / 10_000);
     Ok(effective_high_value_silence_cents(
         loa_authorized_cents,
         population,
@@ -1040,13 +1031,13 @@ impl CapitalStorePort for PostgresCivicStore {
             .await?
             .into_iter()
             .filter_map(|mut c| {
-                if c.total_signals != 0 || c.field_audits_count != 0 {
+                if c.capital_divergence_alert || c.total_signals != 0 || c.field_audits_count != 0 {
                     return None;
                 }
                 let effective_threshold = if let Some(explicit) = min_value_cents {
                     c.applied_silence_threshold_cents = Some(explicit);
                     c.threshold_basis = Some(String::from("explicit_min_value_cents"));
-                    if c.total_value_cents >= explicit && !c.capital_divergence_alert {
+                    if c.total_value_cents >= explicit {
                         c.observability_status =
                             String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
                         c.observability_label = String::from(

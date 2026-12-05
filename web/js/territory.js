@@ -20,6 +20,7 @@ import {
 } from "./state.js";
 import {
   escapeHtml,
+  formatAlgedonicPriority,
   formatIndicatorLabel,
   formatNumber,
   loadBadgeClass,
@@ -1321,7 +1322,7 @@ export async function loadTerritoryDossier(territoryId) {
                   </div>
                   <div class="u-mt-xs">${escapeHtml(sig.summary)}</div>
                   <div class="item-meta">
-                    Score ${escapeHtml(sig.algedonic_score)} · Estágio ${escapeHtml(sig.current_escalation_stage)} · Corroborações: ${escapeHtml(sig.citizen_corroborations)} cidadãos / ${escapeHtml(sig.org_corroborations)} OSCs
+                    ${escapeHtml(formatAlgedonicPriority(sig.algedonic_score))} · Estágio ${escapeHtml(sig.current_escalation_stage)} · Corroborações: ${escapeHtml(sig.citizen_corroborations)} cidadãos / ${escapeHtml(sig.org_corroborations)} OSCs
                   </div>
                 </button>
               </li>

@@ -636,13 +636,19 @@ pub async fn build_territory_evidence_bundle(
         .filter(|b| b.warning)
         .and_then(|b| b.meng_abs_bias_ppm)
         .filter(|&v| v > 0);
-    if epistemic_blind_spot
-        .as_ref()
-        .is_some_and(|b| b.meng_abs_bias_ppm.is_none())
+    if let Some(bs) = epistemic_blind_spot.as_ref()
+        && bs.meng_abs_bias_ppm.is_none()
     {
-        archive_gaps.push(String::from(
-            "Viés de Meng não estimável (0 sinais cívicos observados; intervalo sem alargamento sintético).",
-        ));
+        if bs.signals_count == 0 {
+            archive_gaps.push(String::from(
+                "Viés de Meng não estimável (0 sinais cívicos observados; intervalo sem alargamento sintético).",
+            ));
+        } else {
+            archive_gaps.push(format!(
+                "Há {} sinal(is) cívico(s) observado(s), mas o viés de Meng não é estimável sem estimador empírico de correlação de não-resposta (ρ_R,Y).",
+                bs.signals_count
+            ));
+        }
     }
     let widened_bounds = if let Some(meng_bias) = meng_bias_abs {
         context_lines.push(format!(

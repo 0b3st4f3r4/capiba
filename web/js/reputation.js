@@ -299,9 +299,18 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
       }
       if (!pills.length) {
-        if (!oi || Number(oi.audited_metrics_count || 0) === 0) {
+        const isOfficialIndexEntity = entityType === "territory" || entityType === "authority";
+        if (isOfficialIndexEntity) {
+          if (!oi || Number(oi.audited_metrics_count || 0) === 0) {
+            pills.push(
+              `<span class="badge badge-muted">Arquivo em formação (0 métricas oficiais auditadas — ausência ≠ aprovação)</span>`
+            );
+          } else {
+            pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);
+          }
+        } else if (rep.verdict === "insufficient_data") {
           pills.push(
-            `<span class="badge badge-muted">Arquivo em formação (0 métricas oficiais auditadas — ausência ≠ aprovação)</span>`
+            `<span class="badge badge-muted">Arquivo em formação (dados insuficientes — ausência ≠ aprovação)</span>`
           );
         } else {
           pills.push(`<span class="badge badge-success">Sem Alerta Vital ou Opacidade</span>`);

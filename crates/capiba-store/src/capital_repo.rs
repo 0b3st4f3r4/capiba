@@ -176,26 +176,19 @@ fn resolve_territory_silence_threshold(
     conn: &Connection,
     territory_id: &str,
 ) -> StoreResult<(i64, &'static str)> {
-    let latest_fy: Option<i64> = conn
+    let loa_authorized_cents: Option<i64> = conn
         .query_row(
-            "SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1",
+            "SELECT COALESCE(SUM(authorized_cents), 0)
+             FROM budget_execution_loa
+             WHERE territory_id = ?1
+             GROUP BY fiscal_year
+             HAVING SUM(authorized_cents) > 0
+             ORDER BY fiscal_year DESC
+             LIMIT 1",
             [territory_id],
             |r| r.get(0),
         )
-        .optional()?
-        .flatten();
-    let loa_authorized_cents: Option<i64> = if let Some(fy) = latest_fy {
-        let sum: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(authorized_cents), 0)
-             FROM budget_execution_loa
-             WHERE territory_id = ?1 AND fiscal_year = ?2",
-            params![territory_id, fy],
-            |r| r.get(0),
-        )?;
-        (sum > 0).then_some(sum)
-    } else {
-        None
-    };
+        .optional()?;
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
         conn.query_row(
@@ -211,7 +204,9 @@ fn resolve_territory_silence_threshold(
     } else {
         None
     };
-    let population = pop_x10000.map(|v| v / 10_000).filter(|&p| p > 0);
+    let population = pop_x10000
+        .filter(|&v| v >= 10_000)
+        .map(|v| v / 10_000);
     Ok(effective_high_value_silence_cents(
         loa_authorized_cents,
         population,
@@ -442,13 +437,13 @@ pub fn get_silent_high_value_audit_queue_scoped(
         list_contracts_with_audit_scoped(conn, None, None, None, territory_id, false)?
             .into_iter()
             .filter_map(|mut c| {
-                if c.total_signals != 0 || c.field_audits_count != 0 {
+                if c.capital_divergence_alert || c.total_signals != 0 || c.field_audits_count != 0 {
                     return None;
                 }
                 let effective_threshold = if let Some(explicit) = min_value_cents {
                     c.applied_silence_threshold_cents = Some(explicit);
                     c.threshold_basis = Some(String::from("explicit_min_value_cents"));
-                    if c.total_value_cents >= explicit && !c.capital_divergence_alert {
+                    if c.total_value_cents >= explicit {
                         c.observability_status =
                             String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
                         c.observability_label = String::from(

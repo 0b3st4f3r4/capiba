@@ -14,6 +14,7 @@ import {
 } from "./state.js";
 import {
   escapeHtml,
+  formatAlgedonicPriority,
   formatDateTime,
   isValidOfficialDomain,
   renderTargetsByStage,
@@ -243,7 +244,7 @@ export async function loadSignalsList() {
           </div>
           <div class="u-mt-xs">${escapeHtml(s.summary)}</div>
           <div class="item-meta">
-            ${escapeHtml(s.territory_name || s.territory_id)} · Estágio ${escapeHtml(s.current_escalation_stage)} · Score ${escapeHtml(s.algedonic_score)}
+            ${escapeHtml(s.territory_name || s.territory_id)} · Estágio ${escapeHtml(s.current_escalation_stage)} · ${escapeHtml(formatAlgedonicPriority(s.algedonic_score))}
           </div>
         </button>
       </li>
@@ -350,8 +351,8 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
 
       <div class="metrics-grid">
         <div class="metric-box">
-          <span class="metric-label">Score Algedônico</span>
-          <span class="metric-value">${escapeHtml(detail.algedonic_score)}</span>
+          <span class="metric-label">Prioridade Algedônica</span>
+          <span class="metric-value">${escapeHtml(formatAlgedonicPriority(detail.algedonic_score))}</span>
           <span class="metric-meta">Gravidade ${escapeHtml(detail.severity)}/5</span>
         </div>
         <div class="metric-box">

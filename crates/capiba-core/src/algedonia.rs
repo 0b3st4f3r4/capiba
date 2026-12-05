@@ -252,6 +252,20 @@ mod tests {
         let sev4_sla = compute_algedonic_score_x100(4, 0, 0, 499, cfg.citizen_score_cap);
         let sev4_one_cit = compute_algedonic_score_x100(4, 1, 0, 0, cfg.citizen_score_cap);
         assert!(sev4_sla < sev4_one_cit);
+
+        let sev2_max = compute_algedonic_score_x100(2, 100, 100, 10_000, cfg.citizen_score_cap);
+        let sev3_min = compute_algedonic_score_x100(3, 0, 0, 0, cfg.citizen_score_cap);
+        assert!(
+            sev2_max < sev3_min,
+            "sev2_max ({sev2_max}) must remain strictly below sev3_min ({sev3_min})"
+        );
+
+        let sev3_max = compute_algedonic_score_x100(3, 100, 100, 10_000, cfg.citizen_score_cap);
+        let sev4_min = compute_algedonic_score_x100(4, 0, 0, 0, cfg.citizen_score_cap);
+        assert!(
+            sev3_max < sev4_min,
+            "sev3_max ({sev3_max}) must remain strictly below sev4_min ({sev4_min})"
+        );
     }
 
     #[test]

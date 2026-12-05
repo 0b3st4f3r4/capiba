@@ -189,11 +189,9 @@ export async function loadSilentHighValueAuditQueue() {
     const munQ = state.activeMunicipality?.id
       ? `&territory_id=${encodeURIComponent(state.activeMunicipality.id)}`
       : "";
-    const [items, contracts] = await Promise.all([
-      apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`),
-      apiRequest(`/api/capital/contracts?limit=1${munQ}`)
-    ]);
+    const items = await apiRequest(`/api/audit/silent-high-value?limit=10${munQ}`);
     if (!items.length) {
+      const contracts = await apiRequest(`/api/capital/contracts?limit=1${munQ}`);
       const hasContracts = Array.isArray(contracts) && contracts.length > 0;
       listEl.innerHTML = hasContracts
         ? `<li class="empty-state">Os contratos ingeridos acima do limiar S3* neste escopo já possuem relatos ou vistorias registradas.</li>`

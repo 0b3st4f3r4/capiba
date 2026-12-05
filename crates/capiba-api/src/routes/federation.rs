@@ -683,20 +683,16 @@ pub async fn federation_metrics_handler(State(state): State<AppState>) -> Respon
         .into_response()
 }
 
-fn epistemic_ppm_from_snapshot(snap: &capiba_federation::MetricsSnapshot, governance_ppm: i64) -> i64 {
-    let brownout_ppm = snap.fleet_brownout_ratio_millionths.min(1_000_000);
-    if let Some(ratio) = snap
+fn epistemic_ppm_from_snapshot(snap: &capiba_federation::MetricsSnapshot) -> i64 {
+    if snap.anchors_configured == 0 {
+        return 0;
+    }
+    let ratio = snap
         .anchors_active
         .min(snap.anchors_configured)
         .saturating_mul(1_000_000)
-        .checked_div(snap.anchors_configured)
-    {
-        i64::try_from(ratio).unwrap_or(1_000_000)
-    } else if brownout_ppm == 0 {
-        1_000_000
-    } else {
-        governance_ppm
-    }
+        / snap.anchors_configured;
+    i64::try_from(ratio).unwrap_or(1_000_000)
 }
 
 /// `GET /api/federation/cue`: resumo síncrono `Level1Cue` (<= 10 bits/s) da frota e
@@ -706,7 +702,7 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
     let vital_ppm = i64::try_from(snap.solar_kappa_scale_millionths.min(1_000_000)).unwrap_or(1_000_000);
     let brownout_ppm = snap.fleet_brownout_ratio_millionths.min(1_000_000);
     let governance_ppm = i64::try_from(1_000_000_u64.saturating_sub(brownout_ppm)).unwrap_or(0);
-    let epistemic_ppm = epistemic_ppm_from_snapshot(&snap, governance_ppm);
+    let epistemic_ppm = epistemic_ppm_from_snapshot(&snap);
 
     let epoch_state = LeontiefEpochState::new(
         snap.redb_checkpoints_total,
@@ -721,18 +717,21 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
         CoddStatusTag::Known
     };
 
-    let algedonic = snap.local_halt_triggers_total > 0 || vital_ppm == 0;
     let floor_ppm: i64 = 350_000;
-    let interior_ppm: i64 = 750_000;
+    // Equivalente real ao antigo `Thresholds::new(350_000, 150_000)` (accept + band_width = 500_000).
+    let interior_ppm: i64 = 500_000;
 
-    let (regime, binding_axis) = if algedonic {
-        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital)
+    let (regime, binding_axis, algedonic) = if snap.local_halt_triggers_total > 0 {
+        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital, true)
     } else if snap.anchors_configured == 0 {
-        (RegimeTag::Quarantine, BindingAxisTag::Epistemic)
+        // Avalia ausência total de âncoras antes de `vital_ppm == 0` para não mascarar quarentena epistêmica.
+        (RegimeTag::Quarantine, BindingAxisTag::Epistemic, false)
+    } else if vital_ppm == 0 {
+        (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital, true)
     } else if vital_ppm <= floor_ppm {
-        (RegimeTag::InwardAction, BindingAxisTag::Vital)
+        (RegimeTag::InwardAction, BindingAxisTag::Vital, false)
     } else if governance_ppm <= floor_ppm {
-        (RegimeTag::InwardAction, BindingAxisTag::Governance)
+        (RegimeTag::InwardAction, BindingAxisTag::Governance, false)
     } else if epistemic_ppm < interior_ppm
         || vital_ppm < interior_ppm
         || governance_ppm < interior_ppm
@@ -744,9 +743,9 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
         } else {
             BindingAxisTag::Epistemic
         };
-        (RegimeTag::ReversibleFractionalProbe, axis)
+        (RegimeTag::ReversibleFractionalProbe, axis, false)
     } else {
-        (RegimeTag::BufferedAction, BindingAxisTag::None)
+        (RegimeTag::BufferedAction, BindingAxisTag::None, false)
     };
 
     let cue = Level1Cue {
@@ -800,7 +799,7 @@ pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -
             1_000_000_u64.saturating_sub(snap.fleet_brownout_ratio_millionths.min(1_000_000)),
         )
         .unwrap_or(0);
-        let epi_ppm = epistemic_ppm_from_snapshot(&snap, gov_ppm);
+        let epi_ppm = epistemic_ppm_from_snapshot(&snap);
         let theta_ppm = epi_ppm.min(vital_ppm).min(gov_ppm);
         let step_reading = StepReading::new(
             Score::Present(epi_ppm),
@@ -1769,8 +1768,8 @@ mod tests {
         assert_eq!(cue_nom["cue"]["codd_status"], "Known");
         assert_eq!(cue_nom["cue"]["regime"], "BufferedAction");
 
-        // Com 3/5 âncoras -> ReversibleFractionalProbe via core::step()
-        state.metrics.anchors_active.store(3, Ordering::Relaxed);
+        // Com 2/5 âncoras (400_000 < 500_000) -> ReversibleFractionalProbe
+        state.metrics.anchors_active.store(2, Ordering::Relaxed);
         let Json(cue_probe) = federation_cue_handler(State(state.clone())).await;
         assert_eq!(cue_probe["cue"]["regime"], "ReversibleFractionalProbe");
         assert_eq!(cue_probe["cue"]["binding_axis"], "Epistemic");
