@@ -608,7 +608,7 @@ async fn fetch_ibge_city_snapshot(
         && let Ok(Value::Array(arr)) = resp.json::<Value>().await
         && arr.len() > 1
     {
-        for item in arr.into_iter().take(40) {
+        for item in arr {
             if let (Some(id), Some(nome)) = (
                 item.get("id").map(|v| v.to_string().trim_matches('"').to_owned()),
                 item.get("nome").and_then(Value::as_str),
@@ -626,7 +626,7 @@ async fn fetch_ibge_city_snapshot(
             && let Ok(Value::Array(arr)) = resp.json::<Value>().await
             && arr.len() > 1
         {
-            for item in arr.into_iter().take(32) {
+            for item in arr {
                 if let (Some(id), Some(nome)) = (
                     item.get("id").map(|v| v.to_string().trim_matches('"').to_owned()),
                     item.get("nome").and_then(Value::as_str),
@@ -1184,7 +1184,7 @@ pub async fn activate_municipality_db(
                     territory_id, metric_key, metric_value_x10000, unit, reference_year,
                     source_name, source_url, updated_at
                  ) VALUES (?1, 'populacao_total', ?2, 'hab', 2022,
-                           'IBGE Censo Demográfico 2022 (Tabela 4714)',
+                           'IBGE Censo Demográfico 2022 (API Oficial)',
                            'https://servicodados.ibge.gov.br/api/v3/agregados/4714', ?3)
                  ON CONFLICT DO NOTHING",
                 &[

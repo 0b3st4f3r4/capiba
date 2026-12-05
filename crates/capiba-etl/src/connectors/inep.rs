@@ -108,17 +108,46 @@ fn ingest_inep_csv_stream<R: Read>(
     let i_ddd = headers.get("NU_DDD").copied();
     let i_tel = headers.get("NU_TELEFONE").copied();
     let i_loc = headers.get("TP_LOCALIZACAO").copied();
+    let i_loc_dif = headers.get("TP_LOCALIZACAO_DIFERENCIADA").copied();
     let i_mat = headers.get("QT_MAT_BAS").copied();
+    let i_mat_cre = headers.get("QT_MAT_INF_CRE").copied();
+    let i_agua = headers.get("IN_AGUA_POTAVEL").copied();
+    let i_energia = headers.get("IN_ENERGIA_REDE_PUBLICA").copied();
+    let i_esgoto = headers.get("IN_ESGOTO_REDE_PUBLICA").copied();
+    let i_internet_al = headers.get("IN_INTERNET_ALUNOS").copied();
+    let i_acess_inex = headers.get("IN_ACESSIBILIDADE_INEXISTENTE").copied();
+    let acess_cols: Vec<usize> = headers
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with("IN_ACESSIBILIDADE_") && k.as_str() != "IN_ACESSIBILIDADE_INEXISTENTE"
+        })
+        .map(|(_, &idx)| idx)
+        .collect();
     let i_creche = headers
         .get("IN_INF_CRE")
         .or_else(|| headers.get("IN_COMUM_CRECHE"))
         .copied();
+
+    #[derive(Default)]
+    struct MunInfraAgg {
+        active_schools: usize,
+        paralisadas: usize,
+        extintas: usize,
+        agua_potavel: usize,
+        energia: usize,
+        esgoto: usize,
+        internet_alunos: usize,
+        acessibilidade: usize,
+        diferenciadas: usize,
+        matriculas_creche: i64,
+    }
 
     let mut rows_read = 0_usize;
     let mut upserted = 0_usize;
     let mut bairro_matches = 0_usize;
     let mut ref_year: i64 = 2024;
     let mut count_by_mun: HashMap<String, usize> = HashMap::new();
+    let mut agg_by_mun: HashMap<String, MunInfraAgg> = HashMap::new();
 
     let mut line_bytes = Vec::with_capacity(2048);
     loop {
@@ -145,11 +174,19 @@ fn ingest_inep_csv_stream<R: Read>(
             ref_year = yr;
         }
 
-        if let Some(is) = i_sit
-            && cols.get(is).map(String::as_str).unwrap_or("1").trim() != "1"
-        {
-            continue;
-        }
+        // Anti-Wald (P2): ingere escolas ativas (1), paralisadas (2) e extintas (3)
+        // para não apagar rastros de fechamento/paralisação na análise territorial.
+        let sit_code = i_sit
+            .and_then(|is| cols.get(is))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1");
+        let operational_status = match sit_code {
+            "1" => "ativa",
+            "2" => "paralisada",
+            "3" => "extinta",
+            _ => continue,
+        };
         let dep = cols.get(i_dep).map(String::as_str).unwrap_or("").trim();
         let sphere = match dep {
             "1" => "federal",
@@ -219,6 +256,37 @@ fn ingest_inep_csv_stream<R: Read>(
             Some("2") => "rural",
             _ => "nao_informada",
         };
+        let dif_code = i_loc_dif.and_then(|i| cols.get(i)).map(|s| s.trim()).unwrap_or("");
+        let loc_diferenciada = match dif_code {
+            "1" => "assentamento",
+            "2" => "terra_indigena",
+            "3" => "quilombola",
+            "8" => "povos_tradicionais",
+            "0" | "" => "nao_diferenciada",
+            _ => "outra_diferenciada",
+        };
+        let is_flag_1 = |idx_opt: Option<usize>| {
+            idx_opt
+                .and_then(|i| cols.get(i))
+                .map(|s| s.trim())
+                == Some("1")
+        };
+        let has_agua = is_flag_1(i_agua);
+        let has_energia = is_flag_1(i_energia);
+        let has_esgoto = is_flag_1(i_esgoto);
+        let has_internet_al = is_flag_1(i_internet_al);
+        let has_acess = i_acess_inex
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            == Some("0")
+            || acess_cols.iter().any(|&idx| {
+                cols.get(idx).map(|s| s.trim()) == Some("1")
+            });
+        let mat_creche = i_mat_cre
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+
         let managing_auth = if sphere == "municipal" {
             auth_by_mun.get(&mun.id).and_then(|o| o.as_deref())
         } else {
@@ -230,9 +298,18 @@ fn ingest_inep_csv_stream<R: Read>(
             "inep_code": co_ent,
             "reference_year": ref_year,
             "tp_dependencia": dep,
+            "tp_situacao_funcionamento": sit_code,
+            "operational_status": operational_status,
             "localizacao": location_kind,
+            "localizacao_diferenciada": loc_diferenciada,
             "oferece_creche": has_creche,
             "matriculas_basica": enrollments,
+            "matriculas_creche": mat_creche,
+            "agua_potavel": has_agua,
+            "energia_rede_publica": has_energia,
+            "esgoto_rede_publica": has_esgoto,
+            "internet_alunos": has_internet_al,
+            "acessibilidade": has_acess,
             "bairro_raw": raw_bairro,
             "cep": cep,
             "telefone": phone,
@@ -273,6 +350,109 @@ fn ingest_inep_csv_stream<R: Read>(
         )?;
         upserted += 1;
         *count_by_mun.entry(mun.id.clone()).or_insert(0) += 1;
+        let agg = agg_by_mun.entry(mun.id.clone()).or_default();
+        match sit_code {
+            "1" => {
+                agg.active_schools += 1;
+                if has_agua {
+                    agg.agua_potavel += 1;
+                }
+                if has_energia {
+                    agg.energia += 1;
+                }
+                if has_esgoto {
+                    agg.esgoto += 1;
+                }
+                if has_internet_al {
+                    agg.internet_alunos += 1;
+                }
+                if has_acess {
+                    agg.acessibilidade += 1;
+                }
+                if matches!(dif_code, "1" | "2" | "3" | "8") {
+                    agg.diferenciadas += 1;
+                }
+                agg.matriculas_creche += mat_creche.max(0);
+            }
+            "2" => agg.paralisadas += 1,
+            "3" => agg.extintas += 1,
+            _ => {}
+        }
+    }
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'INEP/MEC — Censo Escolar (Oficial)', ?6, ?7)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            updated_at = excluded.updated_at";
+
+    for (tid, agg) in &agg_by_mun {
+        let mut metrics: Vec<(&'static str, f64, &'static str)> = vec![
+            ("inep_escolas_paralisadas_qtd", agg.paralisadas as f64, "escolas"),
+            ("inep_escolas_extintas_qtd", agg.extintas as f64, "escolas"),
+            ("inep_escolas_diferenciadas_qtd", agg.diferenciadas as f64, "escolas"),
+        ];
+        if agg.active_schools > 0 {
+            let denom = agg.active_schools as f64;
+            if i_agua.is_some() {
+                metrics.push((
+                    "inep_escolas_agua_potavel_pct",
+                    (agg.agua_potavel as f64) * 100.0 / denom,
+                    "%",
+                ));
+            }
+            if i_energia.is_some() {
+                metrics.push((
+                    "inep_escolas_energia_pct",
+                    (agg.energia as f64) * 100.0 / denom,
+                    "%",
+                ));
+            }
+            if i_esgoto.is_some() {
+                metrics.push((
+                    "inep_escolas_esgoto_pct",
+                    (agg.esgoto as f64) * 100.0 / denom,
+                    "%",
+                ));
+            }
+            if i_internet_al.is_some() {
+                metrics.push((
+                    "inep_escolas_internet_alunos_pct",
+                    (agg.internet_alunos as f64) * 100.0 / denom,
+                    "%",
+                ));
+            }
+            if i_acess_inex.is_some() || !acess_cols.is_empty() {
+                metrics.push((
+                    "inep_escolas_acessibilidade_pct",
+                    (agg.acessibilidade as f64) * 100.0 / denom,
+                    "%",
+                ));
+            }
+            if i_mat_cre.is_some() {
+                metrics.push((
+                    "inep_matriculas_creche_0_3",
+                    agg.matriculas_creche as f64,
+                    "matriculas",
+                ));
+            }
+        }
+        for (key, val, unit) in metrics {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid.as_str()),
+                    SqlParam::from(key),
+                    SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                    SqlParam::from(unit),
+                    SqlParam::Int(ref_year),
+                    SqlParam::from(source_url),
+                    SqlParam::from(now),
+                ],
+            )?;
+        }
     }
 
     Ok(InepStreamResult {
@@ -752,7 +932,7 @@ mod tests {
             .expect("sync inep");
         assert_eq!(rep.status, "ingested");
         assert_eq!(rep.records_read, 4);
-        assert_eq!(rep.facilities_upserted, 2);
+        assert_eq!(rep.facilities_upserted, 3);
         assert_eq!(rep.bairro_matches, 2);
         assert_eq!(rep.reference_year, Some(2024));
 
@@ -817,4 +997,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn inep_anti_wald_ingests_paralisadas_extintas_diferenciadas_and_infra_indicators() {
+        let (base, db) = setup_axis_b_test_db("inep_anti_wald");
+        let raw_dir = base.join("raw");
+        let inep_dir = raw_dir.join("inep");
+        std::fs::create_dir_all(&inep_dir).expect("mkdir");
+        let csv_path = inep_dir.join("microdados_ed_basica_2024.csv");
+        std::fs::write(
+            &csv_path,
+            "NU_ANO_CENSO;CO_MUNICIPIO;CO_ENTIDADE;NO_ENTIDADE;TP_DEPENDENCIA;TP_SITUACAO_FUNCIONAMENTO;TP_LOCALIZACAO;TP_LOCALIZACAO_DIFERENCIADA;IN_AGUA_POTAVEL;IN_ENERGIA_REDE_PUBLICA;IN_ESGOTO_REDE_PUBLICA;IN_INTERNET_ALUNOS;IN_ACESSIBILIDADE_INEXISTENTE;IN_INF_CRE;QT_MAT_BAS;QT_MAT_INF_CRE\n\
+             2024;2611606;26001;ESCOLA ATIVA QUILOMBOLA;3;1;2;3;1;1;0;1;0;1;200;45\n\
+             2024;2611606;26002;ESCOLA ATIVA URBANA;3;1;1;0;1;1;1;0;1;0;300;0\n\
+             2024;2611606;26003;ESCOLA PARALISADA;3;2;1;0;0;0;0;0;1;0;0;0\n\
+             2024;2611606;26004;ESCOLA EXTINTA;3;3;2;2;0;0;0;0;1;0;0;0\n",
+        )
+        .expect("write csv");
+
+        let rep = sync_inep_schools(&db, &raw_dir, Some("PE"), false)
+            .await
+            .expect("sync anti-wald");
+        assert_eq!(rep.facilities_upserted, 4);
+
+        let conn = open_connection(&db).expect("open");
+        let meta_ext: String = conn
+            .query_row(
+                "SELECT metadata_json FROM public_facilities WHERE id = 'fac-inep-26004'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("extinta");
+        let ext_v: serde_json::Value = serde_json::from_str(&meta_ext).expect("json");
+        assert_eq!(ext_v["operational_status"], "extinta");
+        assert_eq!(ext_v["localizacao_diferenciada"], "terra_indigena");
+
+        let get_ind = |key: &str| -> i64 {
+            conn.query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = ?1 AND reference_year = 2024",
+                [key],
+                |r| r.get(0),
+            )
+            .expect(key)
+        };
+        assert_eq!(get_ind("inep_escolas_paralisadas_qtd"), 10_000);
+        assert_eq!(get_ind("inep_escolas_extintas_qtd"), 10_000);
+        assert_eq!(get_ind("inep_escolas_diferenciadas_qtd"), 10_000);
+        assert_eq!(get_ind("inep_escolas_agua_potavel_pct"), 1_000_000);
+        assert_eq!(get_ind("inep_escolas_esgoto_pct"), 500_000);
+        assert_eq!(get_ind("inep_escolas_acessibilidade_pct"), 500_000);
+        assert_eq!(get_ind("inep_matriculas_creche_0_3"), 450_000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1,5 +1,5 @@
-//! Conector Oficial Multi-Ciclo do TSE (2022, 2024 e 2026) — Streaming ZIP/CSV,
-//! Classificação Temporal Constitucional e Importador Batch (Eixo D).
+//! Conector Oficial Multi-Ciclo do TSE (2020, 2022, 2024 e 2026) — Streaming ZIP/CSV,
+//! Classificação Temporal Constitucional, Suplentes, Prestação de Contas (Zero-PII) e Importador Batch (Eixo D).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -13,19 +13,21 @@ use capiba_store::env_file::get_env_var;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::{append_event_tx, utc_now_iso};
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::common::bairro_match::slugify;
 use crate::common::csv::{
-    decode_cp1252_line as decode_tse_line, decode_latin1_or_utf8, is_valid_zip_file,
-    parse_csv_line_semicolon as parse_tse_csv_line, parse_csv_line_semicolon,
+    decode_cp1252_line as decode_tse_line, digits_only, is_valid_zip_file,
+    parse_csv_line_semicolon as parse_tse_csv_line,
 };
-use crate::common::hash::{hash_multiple_files, sha256_file as sha256_file_streaming, sha256_hex};
+use crate::common::hash::{hash_multiple_files, sha256_file as sha256_file_streaming};
 use crate::common::http::build_http_client;
-use crate::common::merge_official_channels_upsert_sql;
 use crate::common::provenance::BatchImportReport;
+use crate::common::{merge_json_objects, merge_official_channels_upsert_sql, scale_metric_x10000};
 use crate::connectors::camara::{
     CamaraDeputiesReport, ensure_federal_houses_db, sync_camara_deputies_2022_db,
 };
@@ -35,6 +37,8 @@ pub const TSE_CDN_CAND_BASE: &str =
     "https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand";
 pub const TSE_CDN_VOTES_BASE: &str =
     "https://cdn.tse.jus.br/estatistica/sead/odsele/votacao_candidato_munzona";
+pub const TSE_CDN_ACCOUNTS_BASE: &str =
+    "https://cdn.tse.jus.br/estatistica/sead/odsele/prestacao_contas";
 pub const TSE_MIRROR_ENV_VAR: &str = "CAPIBA_TSE_MIRROR_BASE";
 
 /// Constrói URLs candidatas de mirror para um dataset do TSE (`consulta_cand` ou
@@ -171,8 +175,16 @@ pub fn tse_votes_url(year: i64) -> String {
     format!("{TSE_CDN_VOTES_BASE}/votacao_candidato_munzona_{year}.zip")
 }
 
+pub fn tse_accounts_url(year: i64) -> String {
+    format!("{TSE_CDN_ACCOUNTS_BASE}/prestacao_de_contas_eleitorais_candidatos_{year}.zip")
+}
+
 pub fn provenance_meta_for_year(year: i64) -> (&'static str, &'static str) {
     match year {
+        2020 => (
+            "tse_eleicoes_2020_municipal",
+            "TSE Dados Abertos — Eleições Municipais 2020 (Prefeitos, Vices e Vereadores 2021–2024)",
+        ),
         2022 => (
             "tse_eleicoes_2022_est_fed",
             "TSE Dados Abertos — Eleições Gerais 2022 (Presidente, Governadores, Deputados e Senadores 1/3)",
@@ -204,10 +216,13 @@ pub fn classify_mandate_cycle(
     reference_date_ymd: &str,
 ) -> MandateCycleMeta {
     let is_senator = cargo_normalized_upper.contains("SENADOR")
-        && !cargo_normalized_upper.contains("SUPLENTE");
+        || (cargo_normalized_upper.contains("SUPLENTE")
+            && !cargo_normalized_upper.contains("DEPUTADO")
+            && !cargo_normalized_upper.contains("VEREADOR"));
     let is_deputy = cargo_normalized_upper.contains("DEPUTADO");
 
     let (term_start, term_end) = match election_year {
+        2020 => ("2021-01-01", "2024-12-31"),
         2022 => {
             if is_senator {
                 ("2023-02-01", "2031-01-31")
@@ -313,7 +328,7 @@ async fn resolve_or_download_tse_dataset(
         if uf_csv.is_file() {
             csvs.push(uf_csv);
         }
-        if year != 2024 {
+        if !matches!(year, 2020 | 2024) {
             let br_csv = raw_cache_dir.join(format!("{prefix}_{year}_BR.csv"));
             if br_csv.is_file() {
                 csvs.push(br_csv);
@@ -730,11 +745,37 @@ fn clean_tse_field(raw: Option<&String>) -> &str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateStanding {
+    Elected,
+    Suplente,
+}
+
+#[cfg(test)]
 fn is_elected_status(raw_sit: &str) -> bool {
     let sit = normalize_pt_ascii(raw_sit).to_ascii_uppercase();
     sit.contains("ELEITO")
         && !sit.contains("NAO ELEITO")
         && !sit.contains("SUPLENTE")
+}
+
+fn classify_candidate_standing(raw_sit: &str, cargo_up: &str) -> Option<CandidateStanding> {
+    let sit = normalize_pt_ascii(raw_sit).to_ascii_uppercase();
+    if cargo_up.contains("SUPLENTE") {
+        // 1º / 2º Suplente de Senador: no TSE vêm com DS_CARGO = "1º SUPLENTE" e DS_SIT_TOT_TURNO = "ELEITO".
+        return (sit.contains("ELEITO") && !sit.contains("NAO ELEITO"))
+            .then_some(CandidateStanding::Suplente);
+    }
+    if sit.contains("NAO ELEITO") {
+        return None;
+    }
+    if sit.contains("SUPLENTE") {
+        return Some(CandidateStanding::Suplente);
+    }
+    if sit.contains("ELEITO") {
+        return Some(CandidateStanding::Elected);
+    }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -874,17 +915,18 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
 
         let fields = parse_tse_csv_line(&line);
         let sit_raw = clean_tse_field(fields.get(i_sit));
-        if !is_elected_status(sit_raw) {
+        let cargo_raw = clean_tse_field(fields.get(i_cargo));
+        let cargo_up = normalize_pt_ascii(cargo_raw).to_ascii_uppercase();
+        let Some(standing) = classify_candidate_standing(sit_raw, &cargo_up) else {
             continue;
-        }
+        };
+        let is_suplente = standing == CandidateStanding::Suplente;
 
         let year = i_ano
             .and_then(|i| clean_tse_field(fields.get(i)).parse::<i64>().ok())
             .unwrap_or(default_year);
         let uf_raw = clean_tse_field(fields.get(i_uf)).to_ascii_uppercase();
         let ue_raw = clean_tse_field(fields.get(i_ue));
-        let cargo_raw = clean_tse_field(fields.get(i_cargo));
-        let cargo_up = normalize_pt_ascii(cargo_raw).to_ascii_uppercase();
         let sq = clean_tse_field(fields.get(i_sq));
         let urna = i_urna.map(|i| clean_tse_field(fields.get(i))).unwrap_or("");
         let civil = i_nome_civil
@@ -894,11 +936,6 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
         let partido = clean_tse_field(fields.get(i_partido));
 
         if sq.is_empty() || holder_name.is_empty() || cargo_up.is_empty() {
-            continue;
-        }
-
-        // Ignora suplentes de senador (ex.: "1O SUPLENTE", "2O SUPLENTE")
-        if cargo_up.contains("SUPLENTE") {
             continue;
         }
 
@@ -913,6 +950,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
         }
 
         let cycle = classify_mandate_cycle(year, &cargo_up, reference_date_ymd);
+        let standing_str = if is_suplente { "suplente" } else { "elected" };
 
         let (terr_id, unit_id, house_opt, role_title) = if cargo_up.contains("VICE-PRESIDENTE")
             || cargo_up.contains("VICE PRESIDENTE")
@@ -924,7 +962,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 String::from("br"),
                 String::from("presidencia-br"),
                 None,
-                "Vice-Presidente da República",
+                String::from("Vice-Presidente da República"),
             )
         } else if cargo_up == "PRESIDENTE" {
             if !lookup.known_territories.contains("br") {
@@ -934,7 +972,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 String::from("br"),
                 String::from("presidencia-br"),
                 None,
-                "Presidente da República",
+                String::from("Presidente da República"),
             )
         } else if cargo_up.contains("VICE-GOVERNADOR") || cargo_up.contains("VICE GOVERNADOR") {
             let Some(st) = find_state_by_uf(&uf_raw) else {
@@ -952,7 +990,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "state",
                 now_iso,
             )?;
-            (state_tid, gov_id, None, "Vice-Governador(a) do Estado")
+            (state_tid, gov_id, None, String::from("Vice-Governador(a) do Estado"))
         } else if cargo_up.contains("GOVERNADOR") {
             let Some(st) = find_state_by_uf(&uf_raw) else {
                 continue;
@@ -974,8 +1012,12 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
             } else {
                 "Governador(a) do Estado"
             };
-            (state_tid, gov_id, None, role)
-        } else if cargo_up.contains("SENADOR") {
+            (state_tid, gov_id, None, String::from(role))
+        } else if cargo_up.contains("SENADOR")
+            || (cargo_up.contains("SUPLENTE")
+                && !cargo_up.contains("DEPUTADO")
+                && !cargo_up.contains("VEREADOR"))
+        {
             let Some(st) = find_state_by_uf(&uf_raw) else {
                 continue;
             };
@@ -989,14 +1031,25 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "nome_civil": (!civil.is_empty()).then_some(civil),
                 "ciclo_tse": year,
                 "term_status": cycle.term_status,
+                "candidate_standing": standing_str,
             })
             .to_string();
+            let role = if cargo_up.contains("1O") || cargo_up.contains("1 ") {
+                "1º Suplente de Senador(a)"
+            } else if cargo_up.contains("2O") || cargo_up.contains("2 ") {
+                "2º Suplente de Senador(a)"
+            } else if is_suplente {
+                "Suplente de Senador(a)"
+            } else {
+                "Senador(a) da República"
+            };
+            let office_prefix = if is_suplente { "Suplente Sen." } else { "Sen." };
             tx.execute(
                 &upsert_office_sql,
                 &[
                     SqlParam::from(&gid),
                     SqlParam::from("senado-br"),
-                    SqlParam::from(format!("Gabinete Sen. {holder_name} ({partido}/{})", st.uf)),
+                    SqlParam::from(format!("Gabinete {office_prefix} {holder_name} ({partido}/{})", st.uf)),
                     SqlParam::from("federal"),
                     SqlParam::from(&channels),
                     SqlParam::from(now_iso),
@@ -1010,7 +1063,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 state_tid,
                 gid,
                 Some(String::from("senado-br")),
-                "Senador(a) da República",
+                String::from(role),
             )
         } else if cargo_up.contains("DEPUTADO FEDERAL") {
             let Some(st) = find_state_by_uf(&uf_raw) else {
@@ -1026,8 +1079,14 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "nome_civil": (!civil.is_empty()).then_some(civil),
                 "ciclo_tse": year,
                 "term_status": cycle.term_status,
+                "candidate_standing": standing_str,
             })
             .to_string();
+            let role = if is_suplente {
+                "Suplente de Deputado(a) Federal"
+            } else {
+                "Deputado(a) Federal"
+            };
             tx.execute(
                 &upsert_office_sql,
                 &[
@@ -1050,7 +1109,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 state_tid,
                 gid,
                 Some(String::from("camara-deputados-br")),
-                "Deputado(a) Federal",
+                String::from(role),
             )
         } else if cargo_up.contains("DEPUTADO ESTADUAL") || cargo_up.contains("DEPUTADO DISTRITAL")
         {
@@ -1075,12 +1134,18 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "nome_civil": (!civil.is_empty()).then_some(civil),
                 "ciclo_tse": year,
                 "term_status": cycle.term_status,
+                "candidate_standing": standing_str,
             })
             .to_string();
-            let role = if cargo_up.contains("DISTRITAL") {
+            let base_role = if cargo_up.contains("DISTRITAL") {
                 "Deputado(a) Distrital"
             } else {
                 "Deputado(a) Estadual"
+            };
+            let role = if is_suplente {
+                format!("Suplente de {base_role}")
+            } else {
+                String::from(base_role)
             };
             tx.execute(
                 &upsert_office_sql,
@@ -1115,7 +1180,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "municipal",
                 now_iso,
             )?;
-            (mun_tid, pref_id, None, "Vice-Prefeito(a) Municipal")
+            (mun_tid, pref_id, None, String::from("Vice-Prefeito(a) Municipal"))
         } else if cargo_up.contains("PREFEITO") {
             let Some(mun_tid) = lookup.resolve_municipality(&uf_raw, ue_raw).cloned() else {
                 continue;
@@ -1130,7 +1195,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "municipal",
                 now_iso,
             )?;
-            (mun_tid, pref_id, None, "Prefeito(a) Municipal")
+            (mun_tid, pref_id, None, String::from("Prefeito(a) Municipal"))
         } else if cargo_up.contains("VEREADOR") {
             let Some(mun_tid) = lookup.resolve_municipality(&uf_raw, ue_raw).cloned() else {
                 continue;
@@ -1151,8 +1216,14 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 "nome_civil": (!civil.is_empty()).then_some(civil),
                 "ciclo_tse": year,
                 "term_status": cycle.term_status,
+                "candidate_standing": standing_str,
             })
             .to_string();
+            let role = if is_suplente {
+                "Suplente de Vereador(a) — Câmara Municipal"
+            } else {
+                "Vereador(a) — Câmara Municipal"
+            };
             tx.execute(
                 &upsert_office_sql,
                 &[
@@ -1172,7 +1243,7 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
                 mun_tid,
                 gid,
                 Some(camara_id),
-                "Vereador(a) — Câmara Municipal",
+                String::from(role),
             )
         } else {
             continue;
@@ -1408,7 +1479,7 @@ fn collect_unavailable_provenance_targets_db(
     let mut targets: BTreeSet<String> = BTreeSet::new();
     let uf_low = uf_filter.map(|s| s.trim().to_ascii_lowercase());
 
-    if year != 2024 {
+    if !matches!(year, 2020 | 2024) {
         // Ciclos estaduais/federais: país + estados filtrados
         if uf_low.is_none() {
             let has_br = tx
@@ -1474,7 +1545,7 @@ pub async fn sync_tse_cycles_db(
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| s.len() == 2);
     let requested_years: Vec<i64> = if years.is_empty() {
-        vec![2022, 2024, 2026]
+        vec![2020, 2022, 2024, 2026]
     } else {
         years.to_vec()
     };
@@ -1568,7 +1639,7 @@ pub async fn sync_tse_cycles_db(
                         ))
                     })?;
                     let entries =
-                        select_zip_csv_entries(&mut archive, normalized_uf.as_deref(), year != 2024);
+                        select_zip_csv_entries(&mut archive, normalized_uf.as_deref(), !matches!(year, 2020 | 2024));
                     for entry_name in entries {
                         let entry = archive.by_name(&entry_name).map_err(|e| {
                             StoreError::BadRequest(format!(
@@ -1804,11 +1875,13 @@ pub async fn sync_tse_cycles_db(
 
 #[derive(Debug, Clone)]
 pub struct TseDumpSyncInput<'a> {
-    pub cand_zip: &'a Path,
+    pub cand_zip: Option<&'a Path>,
     pub votes_zip: Option<&'a Path>,
+    pub accounts_zip: Option<&'a Path>,
     pub year: i64,
     pub expected_cand_sha256: Option<&'a str>,
     pub expected_votes_sha256: Option<&'a str>,
+    pub expected_accounts_sha256: Option<&'a str>,
     pub uf_filter: Option<&'a str>,
 }
 
@@ -1816,14 +1889,30 @@ pub struct TseDumpSyncInput<'a> {
 pub struct TseDumpSyncReport {
     pub year: i64,
     pub source_code: String,
-    pub cand_zip_path: String,
+    pub cand_zip_path: Option<String>,
     pub votes_zip_path: Option<String>,
-    pub cand_sha256: String,
+    #[serde(default)]
+    pub accounts_zip_path: Option<String>,
+    pub cand_sha256: Option<String>,
     pub votes_sha256: Option<String>,
+    #[serde(default)]
+    pub accounts_sha256: Option<String>,
     pub candidates_rows_read: usize,
     pub mandates_upserted: usize,
     pub votes_rows_read: usize,
     pub votes_upserted: usize,
+    #[serde(default)]
+    pub accounts_rows_read: usize,
+    #[serde(default)]
+    pub pj_donors_matched: usize,
+    #[serde(default)]
+    pub pj_suppliers_matched: usize,
+    #[serde(default)]
+    pub pf_masked_records: usize,
+    #[serde(default)]
+    pub contractors_crossref_updated: usize,
+    #[serde(default)]
+    pub contracts_crossref_updated: usize,
     pub territories_touched: usize,
     pub ledger_seq: i64,
 }
@@ -1863,10 +1952,11 @@ fn verify_zip_sha256(
     Ok(actual)
 }
 
-/// Ingere dumps locais ou de espelho (`consulta_cand_<year>.zip` + opcionalmente
-/// `votacao_candidato_munzona_<year>.zip`) com verificação estrita de `SHA-256` antes de abrir
-/// qualquer transação, atualizando `mandates`, `mandate_territory_votes` (`vote_share_ppm`),
-/// `territory_data_provenance` e `audit_ledger`.
+/// Ingere dumps locais ou de espelho (`consulta_cand_<year>.zip`,
+/// `votacao_candidato_munzona_<year>.zip` e/ou `prestacao_de_contas_eleitorais_candidatos_<year>.zip`)
+/// com verificação estrita de `SHA-256` antes de abrir qualquer transação, atualizando
+/// `mandates`, `mandate_territory_votes`, cruzamentos Zero-PII em `contractors`/`public_contracts`,
+/// `territory_indicators`, `territory_data_provenance` e `audit_ledger`.
 pub fn sync_tse_dump(
     db_path: &Path,
     input: &TseDumpSyncInput<'_>,
@@ -1880,10 +1970,20 @@ pub fn sync_tse_dump_db(
     db: &CivicSqlDb,
     input: &TseDumpSyncInput<'_>,
 ) -> StoreResult<TseDumpSyncReport> {
-    if !matches!(input.year, 2022 | 2024 | 2026) {
+    if !matches!(input.year, 2020 | 2022 | 2024 | 2026) {
         return Err(StoreError::BadRequest(format!(
-            "Ano eleitoral TSE inválido: {} (esperado 2022, 2024 ou 2026).",
+            "Ano eleitoral TSE inválido: {} (esperado 2020, 2022, 2024 ou 2026).",
             input.year
+        )));
+    }
+    if input.cand_zip.is_none() && input.accounts_zip.is_none() {
+        return Err(StoreError::BadRequest(String::from(
+            "Informe ao menos --cand-zip ou --accounts-zip.",
+        )));
+    }
+    if input.cand_zip.is_none() && input.expected_cand_sha256.is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "--expected-cand-sha256 informado sem --cand-zip.",
         )));
     }
     if input.votes_zip.is_none() && input.expected_votes_sha256.is_some() {
@@ -1891,18 +1991,34 @@ pub fn sync_tse_dump_db(
             "--expected-votes-sha256 informado sem --votes-zip.",
         )));
     }
+    if input.accounts_zip.is_none() && input.expected_accounts_sha256.is_some() {
+        return Err(StoreError::BadRequest(String::from(
+            "--expected-accounts-sha256 informado sem --accounts-zip.",
+        )));
+    }
 
     // 1. Verificação estrita de integridade SHA-256 ANTES de qualquer escrita no banco.
-    let cand_hash = verify_zip_sha256(
-        input.cand_zip,
-        input.expected_cand_sha256,
-        "consulta_cand",
-    )?;
+    let cand_hash = match input.cand_zip {
+        Some(cp) => Some(verify_zip_sha256(
+            cp,
+            input.expected_cand_sha256,
+            "consulta_cand",
+        )?),
+        None => None,
+    };
     let votes_hash = match input.votes_zip {
         Some(vp) => Some(verify_zip_sha256(
             vp,
             input.expected_votes_sha256,
             "votacao_candidato_munzona",
+        )?),
+        None => None,
+    };
+    let accounts_hash = match input.accounts_zip {
+        Some(ap) => Some(verify_zip_sha256(
+            ap,
+            input.expected_accounts_sha256,
+            "prestacao_de_contas_eleitorais",
         )?),
         None => None,
     };
@@ -1913,35 +2029,36 @@ pub fn sync_tse_dump_db(
         .filter(|s| s.len() == 2);
     let (source_code, source_label) = provenance_meta_for_year(input.year);
     let cand_url = tse_cand_url(input.year);
+    let accounts_url = tse_accounts_url(input.year);
     let ref_date = current_reference_date_ymd();
     let now = utc_now_iso();
 
     db.init_schema()?;
-    let (cand_stats, votes_stats, touched_len, ledger_entry) = db.in_transaction(|tx| {
+    let (cand_stats, votes_stats, acc_stats, touched_len, ledger_entry) = db.in_transaction(|tx| {
         let mut cand_stats = CandidatesStreamStats::default();
-        {
-            let zip_file = File::open(input.cand_zip).map_err(|e| {
+        if let Some(cp) = input.cand_zip {
+            let zip_file = File::open(cp).map_err(|e| {
                 StoreError::BadRequest(format!(
                     "Erro ao abrir ZIP TSE {}: {e}",
-                    input.cand_zip.display()
+                    cp.display()
                 ))
             })?;
             let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
                 StoreError::BadRequest(format!(
                     "ZIP TSE inválido {}: {e}",
-                    input.cand_zip.display()
+                    cp.display()
                 ))
             })?;
             let entries = select_zip_csv_entries(
                 &mut archive,
                 normalized_uf.as_deref(),
-                input.year != 2024,
+                !matches!(input.year, 2020 | 2024),
             );
             for entry_name in entries {
                 let entry = archive.by_name(&entry_name).map_err(|e| {
                     StoreError::BadRequest(format!(
                         "Erro ao ler entrada {entry_name} em {}: {e}",
-                        input.cand_zip.display()
+                        cp.display()
                     ))
                 })?;
                 let mut reader = BufReader::with_capacity(64 * 1024, entry);
@@ -1995,6 +2112,49 @@ pub fn sync_tse_dump_db(
             }
         }
 
+        let mut acc_stats = TseAccountsCrossRefReport::default();
+        if let (Some(ap), Some(ah)) = (input.accounts_zip, accounts_hash.as_deref()) {
+            let zip_file = File::open(ap).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "Erro ao abrir ZIP prestação de contas TSE {}: {e}",
+                    ap.display()
+                ))
+            })?;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "ZIP prestação de contas TSE inválido {}: {e}",
+                    ap.display()
+                ))
+            })?;
+            let entries = select_accounts_zip_csv_entries(&mut archive, normalized_uf.as_deref());
+            let lookup = TerritoryAuthorityLookup::load_db(tx)?;
+            let mut acc = TseAccountsAccumulator::default();
+            for entry_name in entries {
+                let entry = archive.by_name(&entry_name).map_err(|e| {
+                    StoreError::BadRequest(format!(
+                        "Erro ao ler entrada {entry_name} em {}: {e}",
+                        ap.display()
+                    ))
+                })?;
+                let mut reader = BufReader::with_capacity(64 * 1024, entry);
+                ingest_tse_accounts_stream_into_acc(
+                    &mut reader,
+                    &lookup,
+                    input.year,
+                    normalized_uf.as_deref(),
+                    &mut acc,
+                )?;
+            }
+            acc_stats = persist_tse_accounts_crossref_db(
+                tx,
+                &acc,
+                input.year,
+                &accounts_url,
+                ah,
+                &now,
+            )?;
+        }
+
         let mut touched_counts = cand_stats.territory_counts.clone();
         for (tid, c) in &votes_stats.territory_counts {
             *touched_counts.entry(tid.clone()).or_insert(0) += *c;
@@ -2008,24 +2168,30 @@ pub fn sync_tse_dump_db(
             None => String::from("Somente mandatos (consulta_cand) ingeridos."),
         };
 
-        for (tid, rec_cnt) in &touched_counts {
-            upsert_data_provenance_db(
-                tx,
-                tid,
-                "D",
-                source_code,
-                source_label,
-                "ingested",
-                Some(input.year),
-                *rec_cnt as i64,
-                Some(&cand_url),
-                Some(&cand_hash),
-                &format!(
-                    "Dump TSE {} verificado via SHA-256: {} mandatos eleitos, {} votos municipais/zona. {votes_note}",
-                    input.year, cand_stats.mandates_upserted, votes_stats.votes_upserted
-                ),
-                &now,
-            )?;
+        if let Some(ref ch) = cand_hash {
+            for (tid, rec_cnt) in &touched_counts {
+                upsert_data_provenance_db(
+                    tx,
+                    tid,
+                    "D",
+                    source_code,
+                    source_label,
+                    "ingested",
+                    Some(input.year),
+                    *rec_cnt as i64,
+                    Some(&cand_url),
+                    Some(ch),
+                    &format!(
+                        "Dump TSE {} verificado via SHA-256: {} mandatos (eleitos + suplentes), {} votos municipais/zona. {votes_note}",
+                        input.year, cand_stats.mandates_upserted, votes_stats.votes_upserted
+                    ),
+                    &now,
+                )?;
+            }
+        }
+
+        for tid in acc_stats.territory_counts.keys() {
+            touched_counts.entry(tid.clone()).or_insert(0);
         }
 
         let ledger_entry = append_event_tx(
@@ -2035,31 +2201,43 @@ pub fn sync_tse_dump_db(
             &json!({
                 "year": input.year,
                 "source_code": source_code,
-                "cand_zip": input.cand_zip.file_name().and_then(|s| s.to_str()).unwrap_or("consulta_cand.zip"),
+                "cand_zip": input.cand_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
                 "cand_sha256": cand_hash,
                 "votes_zip": input.votes_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
                 "votes_sha256": votes_hash,
+                "accounts_zip": input.accounts_zip.and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+                "accounts_sha256": accounts_hash,
                 "mandates_upserted": cand_stats.mandates_upserted,
                 "votes_upserted": votes_stats.votes_upserted,
+                "contractors_crossref_updated": acc_stats.contractors_crossref_updated,
+                "contracts_crossref_updated": acc_stats.contracts_crossref_updated,
                 "territories_touched": touched_counts.len(),
             }),
             Some(&now),
         )?;
 
-        Ok((cand_stats, votes_stats, touched_counts.len(), ledger_entry))
+        Ok((cand_stats, votes_stats, acc_stats, touched_counts.len(), ledger_entry))
     })?;
 
     Ok(TseDumpSyncReport {
         year: input.year,
         source_code: String::from(source_code),
-        cand_zip_path: input.cand_zip.display().to_string(),
+        cand_zip_path: input.cand_zip.map(|p| p.display().to_string()),
         votes_zip_path: input.votes_zip.map(|p| p.display().to_string()),
+        accounts_zip_path: input.accounts_zip.map(|p| p.display().to_string()),
         cand_sha256: cand_hash,
         votes_sha256: votes_hash,
+        accounts_sha256: accounts_hash,
         candidates_rows_read: cand_stats.rows_read,
         mandates_upserted: cand_stats.mandates_upserted,
         votes_rows_read: votes_stats.rows_read,
         votes_upserted: votes_stats.votes_upserted,
+        accounts_rows_read: acc_stats.rows_read,
+        pj_donors_matched: acc_stats.pj_donor_records,
+        pj_suppliers_matched: acc_stats.pj_supplier_records,
+        pf_masked_records: acc_stats.pf_masked_records,
+        contractors_crossref_updated: acc_stats.contractors_crossref_updated,
+        contracts_crossref_updated: acc_stats.contracts_crossref_updated,
         territories_touched: touched_len,
         ledger_seq: ledger_entry.seq,
     })
@@ -2150,209 +2328,714 @@ fn ingest_votes_dataset_db(
     }
 }
 
-/// cobrindo as 3 esferas (Prefeito, Vereador, Governador, Dep. Estadual, Dep. Federal, Senador).
+/// Importa CSV oficial `consulta_cand_{ANO}.csv` (suportando 2020/2022/2024/2026, eleitos + suplentes,
+/// classificação `ended`/`in_office`/`elected_transition_2027` com `term_start`/`term_end` reais).
 pub fn import_tse_candidates_csv(db_path: &Path, csv_path: &Path) -> StoreResult<BatchImportReport> {
     let db = CivicSqlDb::open_sqlite(db_path)?;
     import_tse_candidates_csv_db(&db, csv_path)
 }
 
+fn infer_year_from_path(path: &Path, fallback: i64) -> i64 {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    for yr in [2026_i64, 2024, 2022, 2020] {
+        if name.contains(&yr.to_string()) {
+            return yr;
+        }
+    }
+    fallback
+}
+
 /// Versão dual-SQL de [`import_tse_candidates_csv`] operando sobre [`CivicSqlDb`].
 pub fn import_tse_candidates_csv_db(db: &CivicSqlDb, csv_path: &Path) -> StoreResult<BatchImportReport> {
-    let raw = std::fs::read(csv_path)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV TSE {}: {e}", csv_path.display())))?;
-    let file_hash = sha256_hex(&raw);
-    let text = decode_latin1_or_utf8(&raw);
-    let mut lines = text.lines();
-    let header_line = lines.next().unwrap_or("");
-    let headers: HashMap<String, usize> = parse_csv_line_semicolon(header_line)
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| (h.trim().trim_start_matches('\u{feff}').to_uppercase(), i))
-        .collect();
-
-    let col = |name: &str| -> StoreResult<usize> {
-        headers
-            .get(name)
-            .copied()
-            .ok_or_else(|| StoreError::BadRequest(format!("Coluna TSE ausente: {name}")))
-    };
-    let i_ano = col("ANO_ELEICAO")?;
-    let i_uf = col("SG_UF")?;
-    let i_ue = col("NM_UE")?;
-    let i_cargo = col("DS_CARGO")?;
-    let i_sq = col("SQ_CANDIDATO")?;
-    let i_nome = col("NM_URNA_CANDIDATO")?;
-    let i_partido = col("SG_PARTIDO")?;
-    let i_sit = col("DS_SIT_TOT_TURNO")?;
+    if !csv_path.is_file() {
+        return Err(StoreError::BadRequest(format!(
+            "Arquivo CSV TSE não encontrado: {}",
+            csv_path.display()
+        )));
+    }
+    let file_hash = sha256_file_streaming(csv_path)?;
+    let default_year = infer_year_from_path(csv_path, 2024);
+    let (source_code, source_label) = provenance_meta_for_year(default_year);
+    let cand_url = tse_cand_url(default_year);
+    let ref_date = current_reference_date_ymd();
+    let now = utc_now_iso();
 
     db.init_schema()?;
-    let now = utc_now_iso();
-    let (rows_read, rows_imported, touched_len) = db.in_transaction(|tx| {
-        let mut rows_read = 0_usize;
-        let mut rows_imported = 0_usize;
-        let mut touched: HashSet<String> = HashSet::new();
+    let stats = db.in_transaction(|tx| {
+        let f = File::open(csv_path).map_err(|e| {
+            StoreError::BadRequest(format!("Erro ao abrir CSV TSE {}: {e}", csv_path.display()))
+        })?;
+        let mut reader = BufReader::with_capacity(64 * 1024, f);
+        let stats = ingest_tse_candidates_stream_db(
+            tx,
+            &mut reader,
+            default_year,
+            None,
+            &cand_url,
+            &ref_date,
+            &now,
+        )?;
 
-        for line in lines {
-            if line.trim().is_empty() {
-                continue;
-            }
-            rows_read += 1;
-            let fields = parse_csv_line_semicolon(line);
-            let sit = normalize_pt_ascii(fields.get(i_sit).map(String::as_str).unwrap_or("")).to_uppercase();
-            if !sit.contains("ELEITO") || sit.contains("NAO ELEITO") || sit.contains("SUPLENTE") {
-                continue;
-            }
-
-            let ano = fields.get(i_ano).map(String::as_str).unwrap_or("2024").trim();
-            let uf = fields.get(i_uf).map(String::as_str).unwrap_or("").trim().to_uppercase();
-            let ue = fields.get(i_ue).map(String::as_str).unwrap_or("").trim();
-            let cargo = normalize_pt_ascii(fields.get(i_cargo).map(String::as_str).unwrap_or("")).to_uppercase();
-            let sq = fields.get(i_sq).map(String::as_str).unwrap_or("").trim();
-            let nome = fields.get(i_nome).map(String::as_str).unwrap_or("").trim();
-            let partido = fields.get(i_partido).map(String::as_str).unwrap_or("").trim();
-            if uf.len() != 2 || sq.is_empty() || nome.is_empty() {
-                continue;
-            }
-            let uf_low = uf.to_lowercase();
-            let (terr_id, house_id, scope, role_title, is_exec) = if cargo.contains("PREFEITO") && !cargo.contains("VICE") {
-                let slug = slugify(ue);
-                (format!("br-{uf_low}-{slug}"), format!("prefeitura-{uf_low}-{slug}"), "municipal", "Prefeito(a) Municipal", true)
-            } else if cargo.contains("VEREADOR") {
-                let slug = slugify(ue);
-                (format!("br-{uf_low}-{slug}"), format!("camara-{uf_low}-{slug}"), "municipal", "Vereador(a) — Câmara Municipal", false)
-            } else if cargo.contains("GOVERNADOR") && !cargo.contains("VICE") {
-                (format!("br-{uf_low}"), format!("governo-{uf_low}"), "state", "Governador(a) do Estado", true)
-            } else if cargo.contains("DEPUTADO ESTADUAL") || cargo.contains("DEPUTADO DISTRITAL") {
-                (format!("br-{uf_low}"), format!("legislativo-{uf_low}"), "state", "Deputado(a) Estadual", false)
-            } else if cargo.contains("DEPUTADO FEDERAL") {
-                (format!("br-{uf_low}"), String::from("congresso-br"), "federal", "Deputado(a) Federal", false)
-            } else if cargo.contains("SENADOR") {
-                (format!("br-{uf_low}"), String::from("senado-br"), "federal", "Senador(a) da República", false)
-            } else {
-                continue;
-            };
-
-            // Confirma existência do território na base nacional
-            let terr_exists = tx
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM territories WHERE id = ?1)",
-                    &[SqlParam::from(&terr_id)],
-                )?
-                .and_then(|r| r.get_bool(0).ok())
-                .unwrap_or(false);
-            if !terr_exists {
-                continue;
-            }
-
-            let unit_id = if is_exec {
-                house_id.clone()
-            } else {
-                let gid = format!("gab-tse-{ano}-{sq}");
-                tx.execute(
-                    "INSERT INTO authority_units (
-                        id, parent_unit_id, name, branch, unit_kind, scope_level,
-                        can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
-                     ) VALUES (?1, NULL, ?2, 'legislative', 'parliamentary_office', ?3, 1, 15, '{}', 1, ?4)
-                     ON CONFLICT DO NOTHING",
-                    &[
-                        SqlParam::from(&gid),
-                        SqlParam::from(format!("Gabinete {nome} ({partido}/{uf})")),
-                        SqlParam::from(scope),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-                     VALUES (?1, ?2, 'primary')
-                     ON CONFLICT DO NOTHING",
-                    &[SqlParam::from(&gid), SqlParam::from(&terr_id)],
-                )?;
-                gid
-            };
-
-            let house_opt: Option<String> = if is_exec {
-                None
-            } else {
-                let h_exists = tx
-                    .query_opt(
-                        "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
-                        &[SqlParam::from(&house_id)],
-                    )?
-                    .and_then(|r| r.get_bool(0).ok())
-                    .unwrap_or(false);
-                if h_exists { Some(house_id) } else { None }
-            };
-
-            // Para executivo, confirma existência da unidade
-            let unit_exists = tx
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM authority_units WHERE id = ?1)",
-                    &[SqlParam::from(&unit_id)],
-                )?
-                .and_then(|r| r.get_bool(0).ok())
-                .unwrap_or(false);
-            if !unit_exists {
-                continue;
-            }
-
-            let mid = format!("mand-tse-{ano}-{sq}");
-            let (t_start, t_end) = if ano == "2024" {
-                ("2025-01-01", "2028-12-31")
-            } else {
-                ("2023-01-01", "2026-12-31")
-            };
-            tx.execute(
-                "INSERT INTO mandates (
-                    id, authority_unit_id, legislative_house_id, holder_name,
-                    role_title, tse_candidate_sq, party_acronym, term_start,
-                    term_end, status, public_source_url, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', 'https://dadosabertos.tse.jus.br/', ?10)
-                 ON CONFLICT(id) DO UPDATE SET
-                    holder_name = excluded.holder_name,
-                    party_acronym = excluded.party_acronym,
-                    status = 'active'",
-                &[
-                    SqlParam::from(&mid),
-                    SqlParam::from(&unit_id),
-                    SqlParam::from(house_opt),
-                    SqlParam::from(nome),
-                    SqlParam::from(role_title),
-                    SqlParam::from(sq),
-                    SqlParam::from(partido),
-                    SqlParam::from(t_start),
-                    SqlParam::from(t_end),
-                    SqlParam::from(&now),
-                ],
-            )?;
-            rows_imported += 1;
-            touched.insert(terr_id);
-        }
-
-        for tid in &touched {
+        for (tid, cnt) in &stats.territory_counts {
             upsert_data_provenance_db(
                 tx,
                 tid,
                 "D",
-                "tse_eleicoes_2024_municipal",
-                "TSE Dados Abertos — Mandatos Eleitos Oficiais (Batch CSV)",
+                source_code,
+                source_label,
                 "ingested",
-                Some(2024),
-                rows_imported as i64,
-                Some("https://dadosabertos.tse.jus.br/"),
+                Some(default_year),
+                *cnt as i64,
+                Some(&cand_url),
                 Some(&file_hash),
-                "Mandatos reais importados de dump CSV oficial do TSE.",
+                &format!(
+                    "Mandatos reais ({default_year}, eleitos + suplentes) importados de CSV oficial do TSE."
+                ),
                 &now,
             )?;
         }
-        Ok((rows_read, rows_imported, touched.len()))
+        Ok(stats)
     })?;
 
     Ok(BatchImportReport {
         source_code: String::from("tse_eleicoes_csv"),
-        rows_read,
-        rows_imported,
-        territories_touched: touched_len,
+        rows_read: stats.rows_read,
+        rows_imported: stats.mandates_upserted,
+        territories_touched: stats.territory_counts.len(),
         file_sha256: file_hash,
+    })
+}
+
+// ============================================================================
+// Prestação de Contas Eleitorais (Receitas/Doadores & Despesas/Fornecedores)
+// Política estrita Zero-PII: PJ (14 dígitos) completo + PF estritamente mascarado
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+struct PjCampaignAgg {
+    legal_name: String,
+    donations_cents: i64,
+    donations_count: usize,
+    supplier_cents: i64,
+    supplier_count: usize,
+    cycles: BTreeSet<i64>,
+    /// `(sq_candidato, year, role_kind, amount_cents, territory_id)`
+    linked_candidates: Vec<(String, i64, &'static str, i64, String)>,
+}
+
+#[derive(Debug, Default)]
+pub struct TseAccountsAccumulator {
+    pub rows_read: usize,
+    pub pj_donor_records: usize,
+    pub pj_supplier_records: usize,
+    pub pf_masked_records: usize,
+    by_pj_cnpj: HashMap<String, PjCampaignAgg>,
+    /// `(territory_id, year)` -> `(pj_donors_cents, pj_suppliers_cents, pf_masked_count)`
+    by_terr_year: HashMap<(String, i64), (i64, i64, usize)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TseAccountsCrossRefReport {
+    pub rows_read: usize,
+    pub pj_donor_records: usize,
+    pub pj_supplier_records: usize,
+    pub pf_masked_records: usize,
+    pub unique_pj_cnpjs: usize,
+    pub contractors_crossref_updated: usize,
+    pub contracts_crossref_updated: usize,
+    #[serde(skip_serializing)]
+    pub territory_counts: HashMap<String, usize>,
+}
+
+enum TsePartyDoc {
+    Pj { cnpj: String, name: String },
+    PfMasked,
+}
+
+fn classify_tse_account_doc(raw_doc: &str, raw_name: &str) -> Option<TsePartyDoc> {
+    let trimmed = raw_doc.trim();
+    if trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("#NULO#") {
+        return None;
+    }
+    if trimmed.contains('*') {
+        return Some(TsePartyDoc::PfMasked);
+    }
+    let digits = digits_only(trimmed);
+    if digits.len() == 14 && digits.bytes().any(|b| b != digits.as_bytes()[0]) {
+        let name_clean = raw_name.trim();
+        let name = if name_clean.is_empty() || name_clean.eq_ignore_ascii_case("#NULO#") {
+            format!("CNPJ {digits}")
+        } else {
+            name_clean.to_owned()
+        };
+        return Some(TsePartyDoc::Pj { cnpj: digits, name });
+    }
+    if digits.len() == 11 {
+        // Zero-PII: descarta CPF civil e nome pessoal, contabilizando apenas como PF mascarada.
+        return Some(TsePartyDoc::PfMasked);
+    }
+    None
+}
+
+fn parse_tse_brl_cents(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("#NULO#") || s == "-1" {
+        return None;
+    }
+    let clean = s.replace(' ', "");
+    let val = if clean.contains(',') && clean.contains('.') {
+        clean.replace('.', "").replace(',', ".").parse::<f64>().ok()?
+    } else if clean.contains(',') {
+        clean.replace(',', ".").parse::<f64>().ok()?
+    } else {
+        clean.parse::<f64>().ok()?
+    };
+    (val.is_finite() && val > 0.0).then(|| (val * 100.0).round() as i64)
+}
+
+fn select_accounts_zip_csv_entries(
+    archive: &mut zip::ZipArchive<File>,
+    uf_filter: Option<&str>,
+) -> Vec<String> {
+    let mut all_csv: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(file) = archive.by_index(i) {
+            let name = file.name().to_owned();
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".csv")
+                && !name.contains("__MACOSX")
+                && (low.contains("receitas_candidatos") || low.contains("despesas_"))
+            {
+                all_csv.push(name);
+            }
+        }
+    }
+    if all_csv.is_empty() {
+        for i in 0..archive.len() {
+            if let Ok(file) = archive.by_index(i) {
+                let name = file.name().to_owned();
+                if name.to_ascii_lowercase().ends_with(".csv") && !name.contains("__MACOSX") {
+                    all_csv.push(name);
+                }
+            }
+        }
+    }
+    all_csv.sort();
+
+    if let Some(uf) = uf_filter {
+        let uf_suffix = format!("_{}.CSV", uf.trim().to_ascii_uppercase());
+        let br_suffix = "_BR.CSV";
+        let matched: Vec<String> = all_csv
+            .iter()
+            .filter(|n| {
+                let up = n.to_ascii_uppercase();
+                up.ends_with(&uf_suffix) || up.ends_with(br_suffix) || up.ends_with("_BRASIL.CSV")
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    all_csv
+}
+
+fn resolve_account_territory(
+    lookup: &TerritoryAuthorityLookup,
+    uf_raw: &str,
+    ue_raw: &str,
+    cargo_up: &str,
+) -> Option<String> {
+    if cargo_up.contains("PRESIDENTE") {
+        return lookup.known_territories.contains("br").then(|| String::from("br"));
+    }
+    if (cargo_up.contains("PREFEITO") || cargo_up.contains("VEREADOR"))
+        && let Some(m) = lookup.resolve_municipality(uf_raw, ue_raw)
+    {
+        return Some(m.clone());
+    }
+    if uf_raw.len() == 2 {
+        let state_tid = format!("br-{}", uf_raw.to_ascii_lowercase());
+        if lookup.known_territories.contains(&state_tid) {
+            return Some(state_tid);
+        }
+    }
+    None
+}
+
+/// Faz leitura streaming de CSVs `receitas_candidatos_*.csv` ou `despesas_*_candidatos_*.csv`
+/// do TSE, descartando PII pessoal (nomes/CPFs) e agregando PJ/PF-mascarados.
+fn ingest_tse_accounts_stream_into_acc<R: BufRead>(
+    reader: &mut R,
+    lookup: &TerritoryAuthorityLookup,
+    default_year: i64,
+    uf_filter: Option<&str>,
+    acc: &mut TseAccountsAccumulator,
+) -> StoreResult<()> {
+    let mut raw_buf = Vec::with_capacity(4096);
+    let header_bytes = reader.read_until(b'\n', &mut raw_buf).map_err(|e| {
+        StoreError::BadRequest(format!("Erro ao ler cabeçalho CSV prestação de contas TSE: {e}"))
+    })?;
+    if header_bytes == 0 {
+        return Ok(());
+    }
+    let header_line = decode_tse_line(&raw_buf);
+    let headers: HashMap<String, usize> = parse_tse_csv_line(&header_line)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (h.trim().trim_start_matches('\u{feff}').to_ascii_uppercase(), i))
+        .collect();
+
+    let is_receita = headers.contains_key("NR_CPF_CNPJ_DOADOR") || headers.contains_key("VR_RECEITA");
+    let is_despesa = headers.contains_key("NR_CPF_CNPJ_FORNECEDOR")
+        || headers.contains_key("VR_DESPESA_CONTRATADA")
+        || headers.contains_key("VR_PAGTO_DESPESA");
+    if !is_receita && !is_despesa {
+        return Ok(());
+    }
+
+    let i_ano = headers.get("ANO_ELEICAO").copied();
+    let i_uf = headers.get("SG_UF").copied();
+    let i_ue = headers.get("NM_UE").copied();
+    let i_cargo = headers.get("DS_CARGO").copied();
+    let i_sq = headers.get("SQ_CANDIDATO").copied();
+
+    let (i_doc, i_name, i_val, role_kind) = if is_receita {
+        (
+            headers.get("NR_CPF_CNPJ_DOADOR").copied(),
+            headers
+                .get("NM_DOADOR_RFB")
+                .or_else(|| headers.get("NM_DOADOR"))
+                .copied(),
+            headers.get("VR_RECEITA").copied(),
+            "donor",
+        )
+    } else {
+        (
+            headers.get("NR_CPF_CNPJ_FORNECEDOR").copied(),
+            headers
+                .get("NM_FORNECEDOR_RFB")
+                .or_else(|| headers.get("NM_FORNECEDOR"))
+                .copied(),
+            headers
+                .get("VR_DESPESA_CONTRATADA")
+                .or_else(|| headers.get("VR_PAGTO_DESPESA"))
+                .copied(),
+            "supplier",
+        )
+    };
+
+    let (Some(i_doc), Some(i_val)) = (i_doc, i_val) else {
+        return Ok(());
+    };
+    let uf_filter_up = uf_filter.map(|s| s.trim().to_ascii_uppercase());
+
+    loop {
+        raw_buf.clear();
+        let n = reader.read_until(b'\n', &mut raw_buf).map_err(|e| {
+            StoreError::BadRequest(format!("Erro ao ler linha CSV prestação de contas TSE: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let line = decode_tse_line(&raw_buf);
+        if line.trim().is_empty() {
+            continue;
+        }
+        acc.rows_read += 1;
+
+        let fields = parse_tse_csv_line(&line);
+        let uf_raw = i_uf
+            .map(|i| clean_tse_field(fields.get(i)).to_ascii_uppercase())
+            .unwrap_or_default();
+        if let Some(ref target_uf) = uf_filter_up
+            && !uf_raw.is_empty()
+            && uf_raw != *target_uf
+            && uf_raw != "BR"
+        {
+            continue;
+        }
+        let Some(cents) = parse_tse_brl_cents(clean_tse_field(fields.get(i_val))) else {
+            continue;
+        };
+        let raw_doc = clean_tse_field(fields.get(i_doc));
+        let raw_name = i_name
+            .map(|i| clean_tse_field(fields.get(i)))
+            .unwrap_or("");
+        let Some(party) = classify_tse_account_doc(raw_doc, raw_name) else {
+            continue;
+        };
+
+        let year = i_ano
+            .and_then(|i| clean_tse_field(fields.get(i)).parse::<i64>().ok())
+            .unwrap_or(default_year);
+        let ue_raw = i_ue.map(|i| clean_tse_field(fields.get(i))).unwrap_or("");
+        let cargo_up = i_cargo
+            .map(|i| normalize_pt_ascii(clean_tse_field(fields.get(i))).to_ascii_uppercase())
+            .unwrap_or_default();
+        let sq = i_sq
+            .map(|i| clean_tse_field(fields.get(i)).to_owned())
+            .unwrap_or_default();
+        let terr_id = resolve_account_territory(lookup, &uf_raw, ue_raw, &cargo_up);
+
+        match party {
+            TsePartyDoc::PfMasked => {
+                acc.pf_masked_records += 1;
+                if let Some(tid) = terr_id {
+                    let e = acc.by_terr_year.entry((tid, year)).or_insert((0, 0, 0));
+                    e.2 += 1;
+                }
+            }
+            TsePartyDoc::Pj { cnpj, name } => {
+                if role_kind == "donor" {
+                    acc.pj_donor_records += 1;
+                } else {
+                    acc.pj_supplier_records += 1;
+                }
+                if let Some(ref tid) = terr_id {
+                    let e = acc.by_terr_year.entry((tid.clone(), year)).or_insert((0, 0, 0));
+                    if role_kind == "donor" {
+                        e.0 += cents;
+                    } else {
+                        e.1 += cents;
+                    }
+                }
+                let agg = acc.by_pj_cnpj.entry(cnpj).or_default();
+                if agg.legal_name.is_empty() {
+                    agg.legal_name = name;
+                }
+                agg.cycles.insert(year);
+                if role_kind == "donor" {
+                    agg.donations_cents += cents;
+                    agg.donations_count += 1;
+                } else {
+                    agg.supplier_cents += cents;
+                    agg.supplier_count += 1;
+                }
+                if agg.linked_candidates.len() < 20 && !sq.is_empty() {
+                    agg.linked_candidates.push((
+                        sq,
+                        year,
+                        role_kind,
+                        cents,
+                        terr_id.unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Cruza doadores/fornecedores PJ de `prestacao_de_contas_eleitorais` contra `contractors`
+/// e `public_contracts` (enriquecendo `metadata_json` sem PII) e grava indicadores + proveniência.
+pub fn persist_tse_accounts_crossref_db(
+    tx: &impl SqlExec,
+    acc: &TseAccountsAccumulator,
+    default_year: i64,
+    source_url: &str,
+    payload_sha256: &str,
+    now: &str,
+) -> StoreResult<TseAccountsCrossRefReport> {
+    let contractors: Vec<(String, String, String)> = tx
+        .query_rows(
+            "SELECT id, cnpj, COALESCE(metadata_json, '{}') FROM contractors",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let contracts: Vec<(String, String, String, String)> = tx
+        .query_rows(
+            "SELECT id, contractor_id, territory_id, COALESCE(metadata_json, '{}') FROM public_contracts",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| {
+            Ok((
+                r.get_string(0)?,
+                r.get_string(1)?,
+                r.get_string(2)?,
+                r.get_string(3)?,
+            ))
+        })
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let mut contracts_by_contractor: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    for (pc_id, cid, tid, meta) in contracts {
+        contracts_by_contractor
+            .entry(cid)
+            .or_default()
+            .push((pc_id, tid, meta));
+    }
+
+    let mut known_mandate_ids: HashSet<String> = HashSet::new();
+    for r in tx.query_rows("SELECT id FROM mandates", &[])? {
+        if let Ok(mid) = r.get_string(0) {
+            known_mandate_ids.insert(mid);
+        }
+    }
+
+    let mut contractors_updated = 0_usize;
+    let mut contracts_updated = 0_usize;
+    let mut matched_contracts_by_terr: HashMap<String, usize> = HashMap::new();
+
+    for (cid, cnpj_raw, existing_meta) in &contractors {
+        let cnpj_14 = digits_only(cnpj_raw);
+        let Some(agg) = acc.by_pj_cnpj.get(&cnpj_14) else {
+            continue;
+        };
+        contractors_updated += 1;
+        let cycles: Vec<i64> = agg.cycles.iter().copied().collect();
+        let linked_json: Vec<Value> = agg
+            .linked_candidates
+            .iter()
+            .map(|(sq, yr, kind, cents, tid)| {
+                let cand_mid = format!("mand-tse-{yr}-{sq}");
+                let mid_opt = known_mandate_ids.contains(&cand_mid).then_some(cand_mid);
+                json!({
+                    "mandate_id": mid_opt,
+                    "sq_candidato": sq,
+                    "election_year": yr,
+                    "role_kind": kind,
+                    "amount_cents": cents,
+                    "territory_id": (!tid.is_empty()).then_some(tid.as_str()),
+                })
+            })
+            .collect();
+
+        let overlay = json!({
+            "tse_campaign_crossref": true,
+            "tse_donations_total_cents": agg.donations_cents,
+            "tse_donations_count": agg.donations_count,
+            "tse_supplier_total_cents": agg.supplier_cents,
+            "tse_supplier_count": agg.supplier_count,
+            "tse_cycles": cycles,
+            "tse_linked_mandates": linked_json,
+            "tse_accounts_sha256": payload_sha256,
+            "tse_checked_at": now,
+        })
+        .to_string();
+        let merged = merge_json_objects(existing_meta, &overlay);
+        tx.execute(
+            "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+            &[SqlParam::from(merged), SqlParam::from(cid)],
+        )?;
+
+        if let Some(pc_list) = contracts_by_contractor.get(cid) {
+            let pc_overlay = json!({
+                "tse_contractor_campaign_match": true,
+                "tse_donations_total_cents": agg.donations_cents,
+                "tse_supplier_total_cents": agg.supplier_cents,
+                "tse_cycles": cycles,
+                "tse_accounts_sha256": payload_sha256,
+            })
+            .to_string();
+            for (pc_id, pc_tid, pc_meta) in pc_list {
+                let pc_merged = merge_json_objects(pc_meta, &pc_overlay);
+                tx.execute(
+                    "UPDATE public_contracts SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    &[SqlParam::from(pc_merged), SqlParam::from(now), SqlParam::from(pc_id)],
+                )?;
+                contracts_updated += 1;
+                *matched_contracts_by_terr.entry(pc_tid.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'TSE Dados Abertos — Prestação de Contas (Zero-PII)', ?6, 0, ?7, ?8)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            source_url = EXCLUDED.source_url,
+            updated_at = EXCLUDED.updated_at";
+
+    let mut territory_counts: HashMap<String, usize> = HashMap::new();
+    for ((tid, yr), &(don_cents, sup_cents, pf_cnt)) in &acc.by_terr_year {
+        let yr_str = yr.to_string();
+        let mut upserts = 0_usize;
+        if don_cents > 0 {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("tse_doadores_pj_total_brl"),
+                    SqlParam::Int(scale_metric_x10000((don_cents as f64) / 100.0)),
+                    SqlParam::from("BRL"),
+                    SqlParam::Int(*yr),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(now),
+                ],
+            )?;
+            upserts += 1;
+        }
+        if sup_cents > 0 {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("tse_fornecedores_pj_total_brl"),
+                    SqlParam::Int(scale_metric_x10000((sup_cents as f64) / 100.0)),
+                    SqlParam::from("BRL"),
+                    SqlParam::Int(*yr),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(now),
+                ],
+            )?;
+            upserts += 1;
+        }
+        if pf_cnt > 0 {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("tse_doadores_pf_mascarados_count"),
+                    SqlParam::Int(scale_metric_x10000(pf_cnt as f64)),
+                    SqlParam::from("registros"),
+                    SqlParam::Int(*yr),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(now),
+                ],
+            )?;
+            upserts += 1;
+        }
+        *territory_counts.entry(tid.clone()).or_insert(0) += upserts;
+    }
+
+    let def_yr_str = default_year.to_string();
+    for (tid, &cnt) in &matched_contracts_by_terr {
+        tx.execute(
+            ind_sql,
+            &[
+                SqlParam::from(tid),
+                SqlParam::from("tse_contratos_cruzados_campanha_count"),
+                SqlParam::Int(scale_metric_x10000(cnt as f64)),
+                SqlParam::from("contratos"),
+                SqlParam::Int(default_year),
+                SqlParam::from(source_url),
+                SqlParam::from(&def_yr_str),
+                SqlParam::from(now),
+            ],
+        )?;
+        *territory_counts.entry(tid.clone()).or_insert(0) += cnt;
+    }
+
+    let source_code = format!("tse_prestacao_contas_{default_year}");
+    let prov_meta = ProvenanceMeta {
+        source_total_records: Some(acc.rows_read as i64),
+        is_truncated: false,
+        reference_period: Some(&def_yr_str),
+        is_provisional: false,
+        budget_basis: None,
+    };
+    for (tid, &cnt) in &territory_counts {
+        upsert_data_provenance_with_meta_db(
+            tx,
+            tid,
+            "D",
+            &source_code,
+            "TSE Dados Abertos — Prestação de Contas Eleitorais (Zero-PII)",
+            "ingested",
+            Some(default_year),
+            cnt as i64,
+            Some(source_url),
+            Some(payload_sha256),
+            &format!(
+                "Prestação de contas TSE {default_year} (Zero-PII): {} doadores PJ, {} fornecedores PJ, {} PF mascarados; {} fornecedores e {} contratos públicos cruzados.",
+                acc.pj_donor_records,
+                acc.pj_supplier_records,
+                acc.pf_masked_records,
+                contractors_updated,
+                contracts_updated,
+            ),
+            now,
+            &prov_meta,
+        )?;
+    }
+
+    Ok(TseAccountsCrossRefReport {
+        rows_read: acc.rows_read,
+        pj_donor_records: acc.pj_donor_records,
+        pj_supplier_records: acc.pj_supplier_records,
+        pf_masked_records: acc.pf_masked_records,
+        unique_pj_cnpjs: acc.by_pj_cnpj.len(),
+        contractors_crossref_updated: contractors_updated,
+        contracts_crossref_updated: contracts_updated,
+        territory_counts,
+    })
+}
+
+/// Importa arquivo local `.zip` ou `.csv` de `prestacao_de_contas_eleitorais` (Zero-PII)
+/// realizando cruzamento com `contractors` e `public_contracts`.
+pub fn import_tse_accounts_db(
+    db: &CivicSqlDb,
+    path: &Path,
+    year_opt: Option<i64>,
+    uf_filter: Option<&str>,
+) -> StoreResult<TseAccountsCrossRefReport> {
+    if !path.is_file() {
+        return Err(StoreError::BadRequest(format!(
+            "Arquivo TSE prestação de contas não encontrado: {}",
+            path.display()
+        )));
+    }
+    let year = year_opt.unwrap_or_else(|| infer_year_from_path(path, 2024));
+    let file_hash = sha256_file_streaming(path)?;
+    let accounts_url = tse_accounts_url(year);
+    let normalized_uf = uf_filter
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2);
+    let now = utc_now_iso();
+
+    db.init_schema()?;
+    db.in_transaction(|tx| {
+        let lookup = TerritoryAuthorityLookup::load_db(tx)?;
+        let mut acc = TseAccountsAccumulator::default();
+        if is_valid_zip_file(path) {
+            let zip_file = File::open(path).map_err(|e| {
+                StoreError::BadRequest(format!("Erro ao abrir ZIP {}: {e}", path.display()))
+            })?;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| {
+                StoreError::BadRequest(format!("ZIP inválido {}: {e}", path.display()))
+            })?;
+            let entries = select_accounts_zip_csv_entries(&mut archive, normalized_uf.as_deref());
+            for entry_name in entries {
+                let entry = archive.by_name(&entry_name).map_err(|e| {
+                    StoreError::BadRequest(format!(
+                        "Erro ao ler entrada {entry_name} em {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                let mut reader = BufReader::with_capacity(64 * 1024, entry);
+                ingest_tse_accounts_stream_into_acc(
+                    &mut reader,
+                    &lookup,
+                    year,
+                    normalized_uf.as_deref(),
+                    &mut acc,
+                )?;
+            }
+        } else {
+            let f = File::open(path).map_err(|e| {
+                StoreError::BadRequest(format!("Erro ao abrir CSV {}: {e}", path.display()))
+            })?;
+            let mut reader = BufReader::with_capacity(64 * 1024, f);
+            ingest_tse_accounts_stream_into_acc(
+                &mut reader,
+                &lookup,
+                year,
+                normalized_uf.as_deref(),
+                &mut acc,
+            )?;
+        }
+        persist_tse_accounts_crossref_db(tx, &acc, year, &accounts_url, &file_hash, &now)
     })
 }
 
@@ -2533,7 +3216,7 @@ mod tests {
         assert_eq!(report.cycles.len(), 3);
         assert_eq!(report.cycles[0].year, 2022);
         assert_eq!(report.cycles[0].status, "ingested");
-        assert_eq!(report.cycles[0].mandates_upserted, 3); // Gov + Sen + Dep Fed (suplente e nao eleito ignorados)
+        assert_eq!(report.cycles[0].mandates_upserted, 4); // Gov + Sen + 1º Suplente Sen + Dep Fed (nao eleito ignorado)
         assert_eq!(report.cycles[0].votes_upserted, 2); // Gov (2o turno) + Dep Fed
         assert!(report.cycles[0].cand_sha256.as_ref().is_some_and(|h| h.len() == 64));
 
@@ -2620,7 +3303,7 @@ mod tests {
         let report2 = sync_tse_cycles(&db, &cache_dir, &[2022, 2024, 2026], Some("PE"), false)
             .await
             .expect("second sync idempotent");
-        assert_eq!(report2.cycles[0].mandates_upserted, 3);
+        assert_eq!(report2.cycles[0].mandates_upserted, 4);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2776,11 +3459,13 @@ mod tests {
         let err_cand = sync_tse_dump(
             &db,
             &TseDumpSyncInput {
-                cand_zip: &cand_zip,
+                cand_zip: Some(&cand_zip),
                 votes_zip: Some(&votes_zip),
+                accounts_zip: None,
                 year: 2024,
                 expected_cand_sha256: Some(&bad_sha),
                 expected_votes_sha256: Some(&votes_sha),
+                expected_accounts_sha256: None,
                 uf_filter: None,
             },
         )
@@ -2791,11 +3476,13 @@ mod tests {
         let err_votes = sync_tse_dump(
             &db,
             &TseDumpSyncInput {
-                cand_zip: &cand_zip,
+                cand_zip: Some(&cand_zip),
                 votes_zip: Some(&votes_zip),
+                accounts_zip: None,
                 year: 2024,
                 expected_cand_sha256: Some(&cand_sha),
                 expected_votes_sha256: Some(&bad_sha),
+                expected_accounts_sha256: None,
                 uf_filter: None,
             },
         )
@@ -2816,18 +3503,20 @@ mod tests {
         let rep = sync_tse_dump(
             &db,
             &TseDumpSyncInput {
-                cand_zip: &cand_zip,
+                cand_zip: Some(&cand_zip),
                 votes_zip: Some(&votes_zip),
+                accounts_zip: None,
                 year: 2024,
                 expected_cand_sha256: Some(&cand_sha),
                 expected_votes_sha256: Some(&votes_sha),
+                expected_accounts_sha256: None,
                 uf_filter: None,
             },
         )
         .expect("verified dump ingestion succeeds");
 
         assert_eq!(rep.year, 2024);
-        assert_eq!(rep.cand_sha256, cand_sha);
+        assert_eq!(rep.cand_sha256.as_deref(), Some(cand_sha.as_str()));
         assert_eq!(rep.votes_sha256.as_deref(), Some(votes_sha.as_str()));
         assert_eq!(rep.mandates_upserted, 2);
         assert_eq!(rep.votes_upserted, 2);
@@ -2866,6 +3555,124 @@ mod tests {
             .expect("ledger");
         assert_eq!(ledger_cnt, 1);
         assert!(capiba_store::ledger_repo::verify_chain(&conn).expect("verify chain").valid);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tse_2020_ended_suplentes_and_prestacao_contas_zero_pii_crossref() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba-tse-2020-accounts-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("test.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat).expect("seed fixture");
+
+        let conn = open_connection(&db_path).expect("open db");
+        let cnpj_contr: String = conn
+            .query_row(
+                "SELECT cnpj FROM contractors WHERE id = 'contr-merenda-nordeste'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("contractor cnpj");
+        let cnpj_digits = digits_only(&cnpj_contr);
+
+        let cand_2020_zip = tmp.join("consulta_cand_2020.zip");
+        let cand_2020_csv = encode_latin1_test(
+            "\"ANO_ELEICAO\";\"SG_UF\";\"NM_UE\";\"DS_CARGO\";\"SQ_CANDIDATO\";\"NM_URNA_CANDIDATO\";\"NM_CANDIDATO\";\"SG_PARTIDO\";\"DS_SIT_TOT_TURNO\"\n\
+             \"2020\";\"PE\";\"RECIFE\";\"PREFEITO\";\"170002000001\";\"PREFEITO 2020\";\"PREFEITO 2020\";\"PSB\";\"ELEITO\"\n\
+             \"2020\";\"PE\";\"RECIFE\";\"VEREADOR\";\"170002000002\";\"VEREADOR SUPLENTE 2020\";\"VEREADOR SUPLENTE 2020\";\"PT\";\"SUPLENTE\"\n",
+        );
+        write_test_zip(&cand_2020_zip, &[("consulta_cand_2020_PE.csv", &cand_2020_csv)]);
+
+        let accounts_2020_zip = tmp.join("prestacao_de_contas_eleitorais_candidatos_2020.zip");
+        let rec_csv = encode_latin1_test(&format!(
+            "\"ANO_ELEICAO\";\"SG_UF\";\"NM_UE\";\"DS_CARGO\";\"SQ_CANDIDATO\";\"NR_CPF_CNPJ_DOADOR\";\"NM_DOADOR_RFB\";\"VR_RECEITA\"\n\
+             \"2020\";\"PE\";\"RECIFE\";\"PREFEITO\";\"170002000001\";\"{cnpj_digits}\";\"MERENDA NORDESTE LTDA\";\"50000,00\"\n\
+             \"2020\";\"PE\";\"RECIFE\";\"PREFEITO\";\"170002000001\";\"12345678901\";\"JOAO PESSOA FISICA SIGILOSA\";\"1200,00\"\n"
+        ));
+        let desp_csv = encode_latin1_test(&format!(
+            "\"ANO_ELEICAO\";\"SG_UF\";\"NM_UE\";\"DS_CARGO\";\"SQ_CANDIDATO\";\"NR_CPF_CNPJ_FORNECEDOR\";\"NM_FORNECEDOR_RFB\";\"VR_DESPESA_CONTRATADA\"\n\
+             \"2020\";\"PE\";\"RECIFE\";\"VEREADOR\";\"170002000002\";\"{cnpj_digits}\";\"MERENDA NORDESTE LTDA\";\"25000,50\"\n"
+        ));
+        write_test_zip(
+            &accounts_2020_zip,
+            &[
+                ("receitas_candidatos_2020_PE.csv", &rec_csv),
+                ("despesas_contratadas_candidatos_2020_PE.csv", &desp_csv),
+            ],
+        );
+
+        let rep = sync_tse_dump(
+            &db_path,
+            &TseDumpSyncInput {
+                cand_zip: Some(&cand_2020_zip),
+                votes_zip: None,
+                accounts_zip: Some(&accounts_2020_zip),
+                year: 2020,
+                expected_cand_sha256: None,
+                expected_votes_sha256: None,
+                expected_accounts_sha256: None,
+                uf_filter: Some("PE"),
+            },
+        )
+        .expect("2020 dump + accounts succeeds");
+
+        assert_eq!(rep.mandates_upserted, 2);
+        assert_eq!(rep.pj_donors_matched, 1);
+        assert_eq!(rep.pj_suppliers_matched, 1);
+        assert_eq!(rep.pf_masked_records, 1);
+        assert!(rep.contractors_crossref_updated >= 1);
+        assert!(rep.contracts_crossref_updated >= 1);
+
+        // Confirma mandato 2020 encerrado (`ended`) com term_start/term_end reais e suplente
+        let (st20, ts20, start20, end20): (String, String, String, String) = conn
+            .query_row(
+                "SELECT status, term_status, term_start, term_end FROM mandates WHERE id = 'mand-tse-2020-170002000001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("mand 2020");
+        assert_eq!(st20, "ended");
+        assert_eq!(ts20, "ended");
+        assert_eq!(start20, "2021-01-01");
+        assert_eq!(end20, "2024-12-31");
+
+        let sup_role: String = conn
+            .query_row(
+                "SELECT role_title FROM mandates WHERE id = 'mand-tse-2020-170002000002'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("suplente 2020");
+        assert!(sup_role.contains("Suplente"), "got {sup_role}");
+
+        // Confirma cruzamento Zero-PII em contractors e public_contracts
+        let contr_meta: String = conn
+            .query_row(
+                "SELECT metadata_json FROM contractors WHERE id = 'contr-merenda-nordeste'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("contr meta");
+        assert!(contr_meta.contains("\"tse_campaign_crossref\":true"));
+        assert!(contr_meta.contains("\"tse_donations_total_cents\":5000000"));
+        assert!(contr_meta.contains("\"tse_supplier_total_cents\":2500050"));
+        assert!(!contr_meta.contains("12345678901"), "Zero-PII: raw CPF must never appear");
+        assert!(!contr_meta.contains("JOAO PESSOA FISICA SIGILOSA"), "Zero-PII: PF civil name must never appear");
+
+        let pc_meta: String = conn
+            .query_row(
+                "SELECT metadata_json FROM public_contracts WHERE contractor_id = 'contr-merenda-nordeste' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("pc meta");
+        assert!(pc_meta.contains("\"tse_contractor_campaign_match\":true"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

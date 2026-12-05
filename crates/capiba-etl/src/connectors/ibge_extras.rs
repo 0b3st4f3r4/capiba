@@ -213,8 +213,8 @@ pub async fn sync_ibge_censo_extras_db(
         ),
         (
             IBGE_ESGOTO_6805_URL,
-            &[("1000381", "saneamento_adequado_pct", "pct")],
-            "IBGE Censo Demográfico 2022 — Saneamento (Tabela 6805)",
+            &[("1000381", "saneamento_adequado_pct", "%")],
+            "IBGE Censo Demográfico 2022 (API Oficial)",
         ),
         (
             IBGE_LIXO_6892_URL,
@@ -223,8 +223,8 @@ pub async fn sync_ibge_censo_extras_db(
         ),
         (
             IBGE_ALFABETIZACAO_9543_URL,
-            &[("2513", "taxa_alfabetizacao_pct", "pct")],
-            "IBGE Censo Demográfico 2022 — Alfabetização (Tabela 9543)",
+            &[("2513", "taxa_alfabetizacao_pct", "%")],
+            "IBGE Censo Demográfico 2022 (API Oficial)",
         ),
         (
             IBGE_QUILOMBOLA_9578_URL,

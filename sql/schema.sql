@@ -198,6 +198,8 @@ CREATE TABLE IF NOT EXISTS territory_indicators (
     reference_year INTEGER NOT NULL,
     source_name TEXT NOT NULL,
     source_url TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    reference_period TEXT,
     updated_at TEXT NOT NULL,
     UNIQUE (territory_id, metric_key, reference_year, source_name)
 );
@@ -576,6 +578,7 @@ CREATE TABLE IF NOT EXISTS contractor_partners_qsa (
     contractor_id TEXT NOT NULL REFERENCES contractors(id) ON DELETE CASCADE,
     partner_name TEXT NOT NULL,
     partner_doc_hash TEXT NOT NULL,
+    cpf_cnpj_socio TEXT,
     role_description TEXT NOT NULL DEFAULT 'Sócio-Administrador',
     reference_year INTEGER NOT NULL,
     source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA',
@@ -606,6 +609,7 @@ CREATE TABLE IF NOT EXISTS public_contracts (
     ),
     source_name TEXT NOT NULL,
     source_url TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
 );
 
@@ -636,6 +640,9 @@ CREATE TABLE IF NOT EXISTS budget_execution_loa (
     paid_cents INTEGER NOT NULL DEFAULT 0 CHECK (paid_cents >= 0),
     source_name TEXT NOT NULL,
     source_url TEXT,
+    reference_period TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    budget_basis TEXT NOT NULL DEFAULT 'dca_committed',
     updated_at TEXT NOT NULL,
     UNIQUE (territory_id, policy_domain_code, fiscal_year, source_name)
 );
@@ -734,6 +741,11 @@ CREATE TABLE IF NOT EXISTS territory_data_provenance (
     ),
     reference_year INTEGER,
     records_count INTEGER NOT NULL DEFAULT 0 CHECK (records_count >= 0),
+    source_total_records INTEGER,
+    is_truncated INTEGER NOT NULL DEFAULT 0 CHECK (is_truncated IN (0, 1)),
+    reference_period TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    budget_basis TEXT,
     source_url TEXT,
     payload_sha256 TEXT,
     detail TEXT NOT NULL DEFAULT '',

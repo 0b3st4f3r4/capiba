@@ -193,9 +193,14 @@ CREATE TABLE IF NOT EXISTS territory_indicators (
     reference_year INTEGER NOT NULL,
     source_name TEXT NOT NULL,
     source_url TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    reference_period TEXT,
     updated_at TEXT NOT NULL,
     UNIQUE (territory_id, metric_key, reference_year, source_name)
 );
+
+ALTER TABLE territory_indicators ADD COLUMN IF NOT EXISTS is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1));
+ALTER TABLE territory_indicators ADD COLUMN IF NOT EXISTS reference_period TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_indicators_territory ON territory_indicators(territory_id);
 CREATE INDEX IF NOT EXISTS idx_indicators_metric ON territory_indicators(metric_key, reference_year);
@@ -597,11 +602,14 @@ CREATE TABLE IF NOT EXISTS contractor_partners_qsa (
     contractor_id TEXT NOT NULL REFERENCES contractors(id) ON DELETE CASCADE,
     partner_name TEXT NOT NULL,
     partner_doc_hash TEXT NOT NULL,
+    cpf_cnpj_socio TEXT,
     role_description TEXT NOT NULL DEFAULT 'Sócio-Administrador',
     reference_year INTEGER NOT NULL,
     source_name TEXT NOT NULL DEFAULT 'Receita Federal QSA',
     UNIQUE (contractor_id, partner_doc_hash, reference_year)
 );
+
+ALTER TABLE contractor_partners_qsa ADD COLUMN IF NOT EXISTS cpf_cnpj_socio TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_qsa_contractor ON contractor_partners_qsa(contractor_id);
 CREATE INDEX IF NOT EXISTS idx_qsa_partner_hash ON contractor_partners_qsa(partner_doc_hash);
@@ -627,8 +635,11 @@ CREATE TABLE IF NOT EXISTS public_contracts (
     ),
     source_name TEXT NOT NULL,
     source_url TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
 );
+
+ALTER TABLE public_contracts ADD COLUMN IF NOT EXISTS metadata_json TEXT NOT NULL DEFAULT '{}';
 
 CREATE INDEX IF NOT EXISTS idx_contracts_contractor ON public_contracts(contractor_id);
 CREATE INDEX IF NOT EXISTS idx_contracts_authority ON public_contracts(authority_unit_id);
@@ -657,9 +668,16 @@ CREATE TABLE IF NOT EXISTS budget_execution_loa (
     paid_cents BIGINT NOT NULL DEFAULT 0 CHECK (paid_cents >= 0),
     source_name TEXT NOT NULL,
     source_url TEXT,
+    reference_period TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    budget_basis TEXT NOT NULL DEFAULT 'dca_committed',
     updated_at TEXT NOT NULL,
     UNIQUE (territory_id, policy_domain_code, fiscal_year, source_name)
 );
+
+ALTER TABLE budget_execution_loa ADD COLUMN IF NOT EXISTS reference_period TEXT;
+ALTER TABLE budget_execution_loa ADD COLUMN IF NOT EXISTS is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1));
+ALTER TABLE budget_execution_loa ADD COLUMN IF NOT EXISTS budget_basis TEXT NOT NULL DEFAULT 'dca_committed';
 
 CREATE INDEX IF NOT EXISTS idx_loa_territory_domain ON budget_execution_loa(territory_id, policy_domain_code, fiscal_year);
 
@@ -755,12 +773,23 @@ CREATE TABLE IF NOT EXISTS territory_data_provenance (
     ),
     reference_year INTEGER,
     records_count BIGINT NOT NULL DEFAULT 0 CHECK (records_count >= 0),
+    source_total_records BIGINT,
+    is_truncated INTEGER NOT NULL DEFAULT 0 CHECK (is_truncated IN (0, 1)),
+    reference_period TEXT,
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    budget_basis TEXT,
     source_url TEXT,
     payload_sha256 TEXT,
     detail TEXT NOT NULL DEFAULT '',
     checked_at TEXT NOT NULL,
     PRIMARY KEY (territory_id, source_code)
 );
+
+ALTER TABLE territory_data_provenance ADD COLUMN IF NOT EXISTS source_total_records BIGINT;
+ALTER TABLE territory_data_provenance ADD COLUMN IF NOT EXISTS is_truncated INTEGER NOT NULL DEFAULT 0 CHECK (is_truncated IN (0, 1));
+ALTER TABLE territory_data_provenance ADD COLUMN IF NOT EXISTS reference_period TEXT;
+ALTER TABLE territory_data_provenance ADD COLUMN IF NOT EXISTS is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1));
+ALTER TABLE territory_data_provenance ADD COLUMN IF NOT EXISTS budget_basis TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_provenance_territory_axis
     ON territory_data_provenance(territory_id, axis_code, status);

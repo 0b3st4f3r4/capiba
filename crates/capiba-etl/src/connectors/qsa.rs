@@ -1,20 +1,31 @@
 //! Conector Oficial de QSA da Receita Federal (BrasilAPI / Minha Receita) — Eixo A.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::db::Connection;
-use capiba_store::error::StoreResult;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::territory_repo::upsert_data_provenance_db;
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::common::hash::sha256_hex;
-use crate::common::http::build_http_client;
+use crate::common::csv::{
+    decode_latin1_or_utf8, digits_only, is_valid_zip_file, parse_csv_line_semicolon,
+};
+use crate::common::hash::{hash_multiple_files, sha256_hex};
+use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::merge_json_objects;
 use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
+
+pub const RFB_CNPJ_WEBDAV_ROOT: &str =
+    "https://arquivos.receitafederal.gov.br/public.php/dav/files/YggdBLfdninEJX9/";
+pub const RFB_CNPJ_DEFAULT_MONTH: &str = "2026-11";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QsaPartner {
@@ -321,25 +332,27 @@ pub async fn sync_qsa_for_contractors_db(
                 }
                 let mut ins_cnt = 0_usize;
                 for p in &res.partners {
-                    let doc_sig = format!(
-                        "{}|{}",
-                        normalize_pt_ascii(&p.nome_socio),
-                        p.doc_masked.as_deref().unwrap_or("")
-                    );
-                    let doc_hash = sha256_hex(doc_sig.as_bytes());
+                    let masked_doc = p
+                        .doc_masked
+                        .as_deref()
+                        .map(mask_partner_doc_lgpd)
+                        .filter(|s| !s.is_empty());
+                    let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, masked_doc.as_deref());
                     let role = p
                         .qualificacao
                         .as_deref()
                         .unwrap_or("Sócio-Administrador");
                     let changed = tx.execute(
                         "INSERT INTO contractor_partners_qsa (
-                            contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
-                         ) VALUES (?1, ?2, ?3, ?4, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')
-                         ON CONFLICT DO NOTHING",
+                            contractor_id, partner_name, partner_doc_hash, cpf_cnpj_socio, role_description, reference_year, source_name
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')
+                         ON CONFLICT(contractor_id, partner_doc_hash, reference_year) DO UPDATE SET
+                            cpf_cnpj_socio = COALESCE(excluded.cpf_cnpj_socio, contractor_partners_qsa.cpf_cnpj_socio)",
                         &[
                             SqlParam::from(&cid),
                             SqlParam::from(&p.nome_socio),
                             SqlParam::from(doc_hash),
+                            SqlParam::from(masked_doc),
                             SqlParam::from(role),
                         ],
                     )?;
@@ -425,7 +438,12 @@ pub(crate) fn persist_qsa_company_result_db(
     let mut inserted = 0_usize;
 
     for p in &res.partners {
-        let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, p.doc_masked.as_deref());
+        let masked_doc = p
+            .doc_masked
+            .as_deref()
+            .map(mask_partner_doc_lgpd)
+            .filter(|s| !s.is_empty());
+        let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, masked_doc.as_deref());
         if !existing_hashes.insert(doc_hash.clone()) {
             continue;
         }
@@ -436,13 +454,15 @@ pub(crate) fn persist_qsa_company_result_db(
             .unwrap_or("Sócio-Administrador");
         let changed = tx.execute(
             "INSERT INTO contractor_partners_qsa (
-                contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'Receita Federal — Dados Abertos CNPJ/QSA')
-             ON CONFLICT DO NOTHING",
+                contractor_id, partner_name, partner_doc_hash, cpf_cnpj_socio, role_description, reference_year, source_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Receita Federal — Dados Abertos CNPJ/QSA')
+             ON CONFLICT(contractor_id, partner_doc_hash, reference_year) DO UPDATE SET
+                cpf_cnpj_socio = COALESCE(excluded.cpf_cnpj_socio, contractor_partners_qsa.cpf_cnpj_socio)",
             &[
                 SqlParam::from(contractor_id),
                 SqlParam::from(&p.nome_socio),
                 SqlParam::from(doc_hash),
+                SqlParam::from(masked_doc),
                 SqlParam::from(role),
                 SqlParam::from(ref_year),
             ],
@@ -451,6 +471,583 @@ pub(crate) fn persist_qsa_company_result_db(
     }
 
     Ok(inserted)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QsaBulkSyncReport {
+    pub source_url: String,
+    pub target_cnpjs_count: usize,
+    pub zip_files_processed: usize,
+    pub empresas_matched: usize,
+    pub estabelecimentos_matched: usize,
+    pub socios_matched: usize,
+    pub contractors_updated: usize,
+    pub osc_facilities_updated: usize,
+    pub partners_inserted: usize,
+    pub payload_sha256: Option<String>,
+}
+
+fn mask_partner_doc_lgpd(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digits = digits_only(trimmed);
+    if trimmed.contains('*') {
+        if digits.len() == 6 {
+            return format!("***{digits}**");
+        }
+        return trimmed.to_owned();
+    }
+    if digits.len() == 11 {
+        format!("***{}**", &digits[3..9])
+    } else if digits.len() == 14 {
+        digits
+    } else {
+        String::new()
+    }
+}
+
+fn extract_cnpjs_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let push_run = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() == 14 {
+            out.push(buf.clone());
+        }
+        buf.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+        } else if matches!(ch, '.' | '/' | '-') {
+            // mantém separadores padrão de CNPJ
+        } else {
+            push_run(&mut run, &mut out);
+        }
+    }
+    push_run(&mut run, &mut out);
+    out
+}
+
+fn parse_rfb_decimal_cents(raw: &str) -> Option<i64> {
+    let clean = raw.trim().replace('.', "").replace(',', ".");
+    let val = clean.parse::<f64>().ok()?;
+    (val >= 0.0 && val.is_finite()).then(|| (val * 100.0).round() as i64)
+}
+
+fn extract_webdav_hrefs(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("href>") {
+        let start = pos + rel + 5;
+        let Some(end_rel) = lower[start..].find("</") else {
+            break;
+        };
+        let href = xml[start..start + end_rel].trim();
+        if !href.is_empty() {
+            out.push(href.to_owned());
+        }
+        pos = start + end_rel;
+    }
+    out
+}
+
+async fn discover_rfb_webdav_zip_urls(client: &reqwest::Client) -> Vec<(String, String)> {
+    let propfind = reqwest::Method::from_bytes(b"PROPFIND").unwrap_or(reqwest::Method::GET);
+    let mut month = String::from(RFB_CNPJ_DEFAULT_MONTH);
+    if let Ok(resp) = client
+        .request(propfind.clone(), RFB_CNPJ_WEBDAV_ROOT)
+        .header("Depth", "1")
+        .send()
+        .await
+        && resp.status().as_u16() < 400
+        && let Ok(xml) = resp.text().await
+        && let Some(best_m) = extract_webdav_hrefs(&xml)
+            .into_iter()
+            .filter_map(|h| {
+                let seg = h.trim_end_matches('/').rsplit('/').next()?.trim();
+                (seg.len() == 7
+                    && seg.as_bytes()[4] == b'-'
+                    && seg[..4].bytes().all(|b| b.is_ascii_digit())
+                    && seg[5..].bytes().all(|b| b.is_ascii_digit()))
+                .then(|| seg.to_owned())
+            })
+            .max()
+    {
+        month = best_m;
+    }
+
+    let month_url = format!("{RFB_CNPJ_WEBDAV_ROOT}{month}/");
+    if let Ok(resp) = client
+        .request(propfind, &month_url)
+        .header("Depth", "1")
+        .send()
+        .await
+        && resp.status().as_u16() < 400
+        && let Ok(xml) = resp.text().await
+    {
+        let mut zips: Vec<(String, String)> = Vec::new();
+        for href in extract_webdav_hrefs(&xml) {
+            let fname = href.trim_end_matches('/').rsplit('/').next().unwrap_or("").trim();
+            if (fname.starts_with("Empresas")
+                || fname.starts_with("Estabelecimentos")
+                || fname.starts_with("Socios"))
+                && fname.ends_with(".zip")
+            {
+                zips.push((fname.to_owned(), format!("{month_url}{fname}")));
+            }
+        }
+        zips.sort_by(|a, b| a.0.cmp(&b.0));
+        zips.dedup_by(|a, b| a.0 == b.0);
+        if !zips.is_empty() {
+            return zips;
+        }
+    }
+
+    let mut fallback = Vec::new();
+    for i in 0..=9 {
+        for prefix in ["Empresas", "Estabelecimentos", "Socios"] {
+            let fname = format!("{prefix}{i}.zip");
+            fallback.push((fname.clone(), format!("{month_url}{fname}")));
+        }
+    }
+    fallback
+}
+
+#[derive(Default)]
+struct RfbEmpresaMeta {
+    razao_social: Option<String>,
+    natureza_juridica: Option<String>,
+    capital_social_cents: Option<i64>,
+    porte: Option<String>,
+}
+
+#[derive(Default)]
+struct RfbEstabMeta {
+    nome_fantasia: Option<String>,
+    situacao_cadastral: Option<String>,
+    data_abertura: Option<String>,
+    cnae_principal: Option<String>,
+    endereco: Option<String>,
+}
+
+struct RfbSocioRow {
+    nome_socio: String,
+    doc_masked: String,
+    qualificacao: String,
+    data_entrada: Option<String>,
+}
+
+fn stream_rfb_zip_rows<F: FnMut(&[String])>(zip_path: &Path, mut on_cols: F) -> StoreResult<()> {
+    let f = File::open(zip_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP RFB {}: {e}", zip_path.display())))?;
+    let mut archive = zip::ZipArchive::new(f)
+        .map_err(|e| StoreError::BadRequest(format!("ZIP RFB inválido {}: {e}", zip_path.display())))?;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP RFB: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let mut reader = BufReader::with_capacity(131_072, entry);
+        let mut buf = Vec::with_capacity(1024);
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV RFB: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            let line = decode_latin1_or_utf8(&buf);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cols = parse_csv_line_semicolon(trimmed);
+            on_cols(&cols);
+        }
+    }
+    Ok(())
+}
+
+/// Sincroniza QSA + dados cadastrais RFB em lote via WebDAV oficial (Empresas/Estabelecimentos/Socios ZIP)
+/// aplicando semi-join estrito contra os CNPJs presentes em `contractors` e `public_facilities` (`osc`).
+pub async fn sync_rfb_qsa_bulk_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    online: bool,
+) -> StoreResult<QsaBulkSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_cache_dir, "rfb_cnpj");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache RFB CNPJ: {e}")))?;
+
+    let contractors: Vec<(String, String, String)> = db
+        .query_rows(
+            "SELECT id, cnpj, COALESCE(metadata_json, '{}') FROM contractors",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let osc_facilities: Vec<(String, String, String, String)> = db
+        .query_rows(
+            "SELECT id, territory_id, COALESCE(external_id, ''), COALESCE(metadata_json, '{}')
+             FROM public_facilities WHERE facility_type = 'osc'",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?, r.get_string(3)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let community_orgs: Vec<(String, String, String)> = db
+        .query_rows(
+            "SELECT id, territory_id, COALESCE(contact_public_json, '{}') FROM community_orgs",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_string(2)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let amendment_texts: Vec<String> = db
+        .query_rows(
+            "SELECT COALESCE(id, '') || ' ' || COALESCE(purpose, '') || ' ' || COALESCE(source_name, '')
+             FROM parliamentary_amendments",
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_string(0).ok())
+        .collect();
+
+    let mut target_cnpjs: HashSet<String> = HashSet::new();
+    let mut target_basicos: HashSet<String> = HashSet::new();
+    let mut add_target_cnpj = |d: String| {
+        if d.len() == 14 {
+            target_basicos.insert(d[..8].to_owned());
+            target_cnpjs.insert(d);
+        }
+    };
+    for (_, cnpj, _) in &contractors {
+        add_target_cnpj(digits_only(cnpj));
+    }
+    for (_, _, ext, _) in &osc_facilities {
+        add_target_cnpj(digits_only(ext));
+    }
+    for (oid, _, contact_json) in &community_orgs {
+        for c in extract_cnpjs_from_text(oid)
+            .into_iter()
+            .chain(extract_cnpjs_from_text(contact_json))
+        {
+            add_target_cnpj(c);
+        }
+    }
+    for txt in &amendment_texts {
+        for c in extract_cnpjs_from_text(txt) {
+            add_target_cnpj(c);
+        }
+    }
+
+    let mut zip_files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && is_valid_zip_file(p)
+        })
+        .collect();
+
+    if online {
+        let client = build_http_client(3600)
+            .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP RFB: {e}")))?;
+        let urls = discover_rfb_webdav_zip_urls(&client).await;
+        for (fname, url) in urls {
+            let dest = cache_dir.join(&fname);
+            if dest.is_file() && is_valid_zip_file(&dest) {
+                if !zip_files.contains(&dest) {
+                    zip_files.push(dest);
+                }
+                continue;
+            }
+            if stream_download_to_cache(&client, &[url.as_str()], &dest)
+                .await
+                .is_ok()
+                && is_valid_zip_file(&dest)
+                && !zip_files.contains(&dest)
+            {
+                zip_files.push(dest);
+            } else {
+                let _ = std::fs::remove_file(&dest);
+            }
+        }
+    }
+
+    zip_files.sort();
+    if zip_files.is_empty() {
+        return Err(StoreError::BadRequest(format!(
+            "Nenhum ZIP RFB CNPJ encontrado em {} (execute com --online para baixar do WebDAV oficial).",
+            cache_dir.display()
+        )));
+    }
+
+    let mut empresas: HashMap<String, RfbEmpresaMeta> = HashMap::new();
+    let mut estabs: HashMap<String, RfbEstabMeta> = HashMap::new();
+    let mut socios: HashMap<String, Vec<RfbSocioRow>> = HashMap::new();
+
+    for zpath in &zip_files {
+        let name_low = zpath
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name_low.contains("empresas") {
+            stream_rfb_zip_rows(zpath, |cols| {
+                let basico = digits_only(cols.first().map(String::as_str).unwrap_or(""));
+                if basico.len() == 8 && target_basicos.contains(&basico) {
+                    empresas.insert(
+                        basico,
+                        RfbEmpresaMeta {
+                            razao_social: cols.get(1).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                            natureza_juridica: cols.get(2).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                            capital_social_cents: cols.get(4).and_then(|s| parse_rfb_decimal_cents(s)),
+                            porte: cols.get(5).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                        },
+                    );
+                }
+            })?;
+        } else if name_low.contains("estabelecimentos") {
+            stream_rfb_zip_rows(zpath, |cols| {
+                if cols.len() < 12 {
+                    return;
+                }
+                let b = digits_only(cols.first().map(String::as_str).unwrap_or(""));
+                let o = digits_only(cols.get(1).map(String::as_str).unwrap_or(""));
+                let dv = digits_only(cols.get(2).map(String::as_str).unwrap_or(""));
+                if b.len() != 8 || o.len() != 4 || dv.len() != 2 {
+                    return;
+                }
+                let cnpj14 = format!("{b}{o}{dv}");
+                if !target_cnpjs.contains(&cnpj14) {
+                    return;
+                }
+                let get = |i: usize| cols.get(i).map(|s| s.trim()).filter(|s| !s.is_empty());
+                let addr_parts: Vec<&str> = [get(13), get(14), get(15), get(17), get(19), get(18)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let endereco = (!addr_parts.is_empty()).then(|| addr_parts.join(", "));
+                estabs.insert(
+                    cnpj14,
+                    RfbEstabMeta {
+                        nome_fantasia: get(4).map(str::to_owned),
+                        situacao_cadastral: get(5).map(str::to_owned),
+                        data_abertura: get(10).map(str::to_owned),
+                        cnae_principal: get(11).map(str::to_owned),
+                        endereco,
+                    },
+                );
+            })?;
+        } else if name_low.contains("socios") {
+            stream_rfb_zip_rows(zpath, |cols| {
+                let basico = digits_only(cols.first().map(String::as_str).unwrap_or(""));
+                if basico.len() != 8 || !target_basicos.contains(&basico) {
+                    return;
+                }
+                let nome = cols.get(2).map(|s| s.trim()).unwrap_or("");
+                if nome.is_empty() {
+                    return;
+                }
+                let doc_masked = mask_partner_doc_lgpd(cols.get(3).map(String::as_str).unwrap_or(""));
+                let qual = cols
+                    .get(4)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Sócio-Administrador")
+                    .to_owned();
+                let dt = cols.get(5).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                socios.entry(basico).or_default().push(RfbSocioRow {
+                    nome_socio: nome.to_owned(),
+                    doc_masked,
+                    qualificacao: qual,
+                    data_entrada: dt,
+                });
+            })?;
+        }
+    }
+
+    let combined_sha = hash_multiple_files(&zip_files)
+        .unwrap_or_else(|_| sha256_hex(b"rfb_qsa_bulk"));
+    let ref_year = i64::from(Utc::now().year());
+    let now = utc_now_iso();
+
+    let contract_terrs: Vec<(String, String)> = db
+        .query_rows("SELECT DISTINCT contractor_id, territory_id FROM public_contracts", &[])?
+        .into_iter()
+        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+    let mut terrs_by_contractor: HashMap<String, Vec<String>> = HashMap::new();
+    for (cid, tid) in contract_terrs {
+        terrs_by_contractor.entry(cid).or_default().push(tid);
+    }
+
+    let mut contractors_updated = 0_usize;
+    let mut osc_facilities_updated = 0_usize;
+    let mut partners_inserted = 0_usize;
+    let mut touched_terrs: HashMap<String, i64> = HashMap::new();
+
+    db.in_transaction(|tx| {
+        for (cid, cnpj_raw, existing_meta) in &contractors {
+            let d = digits_only(cnpj_raw);
+            if d.len() != 14 {
+                continue;
+            }
+            let basico = &d[..8];
+            let emp = empresas.get(basico);
+            let est = estabs.get(&d);
+            let socs = socios.get(basico);
+            if emp.is_none() && est.is_none() && socs.is_none() {
+                continue;
+            }
+            contractors_updated += 1;
+            let capital_social_brl = emp
+                .and_then(|e| e.capital_social_cents)
+                .map(|c| (c as f64) / 100.0);
+            let overlay = json!({
+                "rfb_bulk_enriched": true,
+                "razao_social_rfb": emp.and_then(|e| e.razao_social.as_deref()),
+                "natureza_juridica": emp.and_then(|e| e.natureza_juridica.as_deref()),
+                "capital_social": capital_social_brl,
+                "capital_social_cents": emp.and_then(|e| e.capital_social_cents),
+                "porte_empresa": emp.and_then(|e| e.porte.as_deref()),
+                "nome_fantasia": est.and_then(|e| e.nome_fantasia.as_deref()),
+                "situacao_cadastral": est.and_then(|e| e.situacao_cadastral.as_deref()),
+                "data_abertura": est.and_then(|e| e.data_abertura.as_deref()),
+                "cnae_principal": est.and_then(|e| e.cnae_principal.as_deref()),
+                "endereco": est.and_then(|e| e.endereco.as_deref()),
+                "endereco_rfb": est.and_then(|e| e.endereco.as_deref()),
+                "rfb_payload_sha256": combined_sha,
+            })
+            .to_string();
+            let merged = merge_json_objects(existing_meta, &overlay);
+            if let Some(abertura) = est.and_then(|e| e.data_abertura.as_deref()) {
+                tx.execute(
+                    "UPDATE contractors SET source_name = ?1, metadata_json = ?2 WHERE id = ?3",
+                    &[
+                        SqlParam::from(format!("Receita Federal QSA Bulk (Abertura: {abertura})")),
+                        SqlParam::from(&merged),
+                        SqlParam::from(cid),
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(&merged), SqlParam::from(cid)],
+                )?;
+            }
+
+            if let Some(soc_list) = socs {
+                for s in soc_list {
+                    let doc_hash = compute_qsa_partner_doc_hash(&s.nome_socio, Some(&s.doc_masked));
+                    let role = if let Some(ref dt) = s.data_entrada {
+                        format!("{} (Desde {dt})", s.qualificacao)
+                    } else {
+                        s.qualificacao.clone()
+                    };
+                    let masked_opt = (!s.doc_masked.is_empty()).then_some(s.doc_masked.as_str());
+                    let changed = tx.execute(
+                        "INSERT INTO contractor_partners_qsa (
+                            contractor_id, partner_name, partner_doc_hash, cpf_cnpj_socio, role_description, reference_year, source_name
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Receita Federal — Dados Abertos CNPJ/QSA Bulk')
+                         ON CONFLICT(contractor_id, partner_doc_hash, reference_year) DO UPDATE SET
+                            cpf_cnpj_socio = COALESCE(excluded.cpf_cnpj_socio, contractor_partners_qsa.cpf_cnpj_socio)",
+                        &[
+                            SqlParam::from(cid),
+                            SqlParam::from(&s.nome_socio),
+                            SqlParam::from(doc_hash),
+                            SqlParam::from(masked_opt),
+                            SqlParam::from(role),
+                            SqlParam::Int(ref_year),
+                        ],
+                    )?;
+                    partners_inserted += changed as usize;
+                }
+            }
+            if let Some(tids) = terrs_by_contractor.get(cid) {
+                for tid in tids {
+                    *touched_terrs.entry(tid.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        for (fid, tid, ext, existing_meta) in &osc_facilities {
+            let d = digits_only(ext);
+            if d.len() != 14 {
+                continue;
+            }
+            let basico = &d[..8];
+            let emp = empresas.get(basico);
+            let est = estabs.get(&d);
+            if emp.is_none() && est.is_none() {
+                continue;
+            }
+            osc_facilities_updated += 1;
+            let overlay = json!({
+                "rfb_bulk_enriched": true,
+                "situacao_cadastral": est.and_then(|e| e.situacao_cadastral.as_deref()),
+                "data_abertura": est.and_then(|e| e.data_abertura.as_deref()),
+                "cnae_principal": est.and_then(|e| e.cnae_principal.as_deref()),
+                "capital_social_cents": emp.and_then(|e| e.capital_social_cents),
+            })
+            .to_string();
+            let merged = merge_json_objects(existing_meta, &overlay);
+            tx.execute(
+                "UPDATE public_facilities SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
+                &[SqlParam::from(merged), SqlParam::from(&now), SqlParam::from(fid)],
+            )?;
+            *touched_terrs.entry(tid.clone()).or_insert(0) += 1;
+        }
+
+        for (tid, cnt) in &touched_terrs {
+            upsert_data_provenance_db(
+                tx,
+                tid,
+                "A",
+                "rfb_qsa",
+                "Receita Federal — Dados Abertos CNPJ/QSA Bulk",
+                "ingested",
+                Some(ref_year),
+                *cnt,
+                Some(RFB_CNPJ_WEBDAV_ROOT),
+                Some(&combined_sha),
+                &format!("{cnt} CNPJs/OSCs enriquecidos via base bulk oficial RFB CNPJ."),
+                &now,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok(QsaBulkSyncReport {
+        source_url: String::from(RFB_CNPJ_WEBDAV_ROOT),
+        target_cnpjs_count: target_cnpjs.len(),
+        zip_files_processed: zip_files.len(),
+        empresas_matched: empresas.len(),
+        estabelecimentos_matched: estabs.len(),
+        socios_matched: socios.values().map(Vec::len).sum(),
+        contractors_updated,
+        osc_facilities_updated,
+        partners_inserted,
+        payload_sha256: Some(combined_sha),
+    })
 }
 
 #[cfg(test)]
@@ -503,6 +1100,101 @@ mod tests {
             classify_qsa_company_outcome(&ltda_empty),
             OfficialFetchOutcome::MeasuredZero { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn sync_rfb_qsa_bulk_semi_joins_contractors_and_oscs_with_masked_cpf() {
+        use std::io::Write;
+        use capiba_store::db::open_connection;
+
+        let base = std::env::temp_dir().join(format!("capiba-rfb-bulk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let raw_dir = base.join("raw");
+        let rfb_dir = raw_dir.join("rfb_cnpj");
+        std::fs::create_dir_all(&rfb_dir).expect("mkdir");
+        let db_path = base.join("test.db");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educação', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-rec', 'Prefeitura', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-1', '12345678000199', 'Empresa Alvo LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-1', 'CT-1', 'ctr-1', 'pref-rec', 'br-pe-recife', 'educacao', 'Merenda', 10000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let make_zip = |fname: &str, inner: &str, body: &[u8]| {
+            let f = File::create(rfb_dir.join(fname)).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(inner, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(body).unwrap();
+            zw.finish().unwrap();
+        };
+        make_zip(
+            "Empresas0.zip",
+            "Empresas0.csv",
+            b"\"12345678\";\"EMPRESA ALVO LTDA\";\"2062\";\"49\";\"500000,00\";\"03\";\"\"\n\"99999999\";\"IGNORADA\";\"2062\";\"49\";\"100,00\";\"01\";\"\"\n",
+        );
+        make_zip(
+            "Estabelecimentos0.zip",
+            "Estabelecimentos0.csv",
+            b"\"12345678\";\"0001\";\"99\";\"1\";\"ALVO FANTASIA\";\"02\";\"20200101\";\"00\";\"\";\"\";\"20200101\";\"4711302\";\"\";\"RUA\";\"DA AURORA\";\"10\";\"\";\"BOA VISTA\";\"50050000\";\"PE\";\"2531\"\n",
+        );
+        make_zip(
+            "Socios0.zip",
+            "Socios0.csv",
+            b"\"12345678\";\"2\";\"SOCIO EXEMPLO\";\"***456789**\";\"49\";\"20200101\"\n",
+        );
+
+        let rep = sync_rfb_qsa_bulk_db(&db, &raw_dir, false)
+            .await
+            .expect("sync rfb bulk");
+        assert_eq!(rep.empresas_matched, 1);
+        assert_eq!(rep.estabelecimentos_matched, 1);
+        assert_eq!(rep.socios_matched, 1);
+        assert_eq!(rep.contractors_updated, 1);
+        assert_eq!(rep.partners_inserted, 1);
+
+        let conn = open_connection(&db_path).expect("conn");
+        let (meta, partner_doc): (String, Option<String>) = conn
+            .query_row(
+                "SELECT c.metadata_json, q.cpf_cnpj_socio
+                 FROM contractors c
+                 JOIN contractor_partners_qsa q ON q.contractor_id = c.id
+                 WHERE c.id = 'ctr-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("meta");
+        assert!(meta.contains("\"capital_social\":500000.0"));
+        assert!(meta.contains("\"capital_social_cents\":50000000"));
+        assert!(meta.contains("\"cnae_principal\":\"4711302\""));
+        assert!(meta.contains("\"data_abertura\":\"20200101\""));
+        assert_eq!(partner_doc.as_deref(), Some("***456789**"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

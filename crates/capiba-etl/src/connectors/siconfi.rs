@@ -1,25 +1,68 @@
-//! Conector Oficial SICONFI / Tesouro Nacional (Eixo A — Execução LOA DCA Anexo I-E
-//! e catálogo oficial `/tt/entes` de CNPJs municipais com cache em memória).
+//! Conector Oficial SICONFI / Tesouro Nacional (Eixo A — Execução LOA DCA Anexo I-E,
+//! RREO Anexos 01/02 multi-ano 2019–2025 com `budget_basis='loa_authorized'`, RGF,
+//! Transferências Constitucionais/FUNDEB via CKAN + `tabmun.csv`, e catálogo `/tt/entes`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::bairro_match::find_managing_authority_for_domain_db;
-use crate::common::csv::digits_only;
-use crate::common::hash::sha256_hex;
-use crate::common::http::{build_http_client, get_bytes_with_retry};
-use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
+use crate::common::csv::{
+    decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
+    parse_delimited_line,
+};
+use crate::common::hash::{hash_multiple_files, sha256_hex};
+use crate::common::http::{
+    build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
+};
+use crate::common::provenance::{
+    OfficialFetchOutcome, record_outcome_provenance_db, record_outcome_provenance_with_meta_db,
+};
+use crate::common::scale_metric_x10000;
 
 const SICONFI_DCA_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/dca";
+pub const SICONFI_RREO_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo";
+pub const SICONFI_RGF_BASE: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rgf";
 pub const SICONFI_ENTES_URL: &str = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/entes";
 
+pub const TESOURO_CKAN_PACKAGE_SHOW: &str =
+    "https://www.tesourotransparente.gov.br/ckan/api/3/action/package_show";
+pub const TABMUN_FALLBACK_URL: &str =
+    "https://www.tesourotransparente.gov.br/ckan/dataset/abb968cb-3710-4f85-89cf-875c91b9c7f6/resource/eebb3bc6-9eea-4496-8bcf-304f33155282/download/tabmun.csv";
+pub const FUNDEB_FALLBACK_URL: &str =
+    "https://www.tesourotransparente.gov.br/ckan/dataset/3b5a779d-78f5-4602-a6b7-23ece6d60f27/resource/18d5b0ae-8037-461e-8685-3f0d7752a287/download/fundeb-por-municipio.csv";
+pub const FPM_FALLBACK_URL: &str =
+    "https://www.tesourotransparente.gov.br/ckan/dataset/3b5a779d-78f5-4602-a6b7-23ece6d60f27/resource/d69ff32a-6681-4114-81f0-233bb6b17f58/download/fpm-por-municipio.csv";
+pub const TRANSF_MENSAL_FALLBACK_URL: &str =
+    "https://www.tesourotransparente.gov.br/ckan/dataset/af4e7c47-2132-4d9a-bd7c-34e28a210b03/resource/63b5f470-135f-4431-9158-ca8b7a43f61b/download/transferenciamensalmunicipios202610.csv.csv";
+
+pub const DEFAULT_RREO_YEARS: &[i64] = &[2019, 2020, 2021, 2022, 2023, 2024, 2025];
+
 static SICONFI_MUNICIPAL_CNPJS: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
+
+/// Mapeamento unificado das 10 funções LOA do Capiba (`prefixo DCA`, `nome RREO-02 normalizado`,
+/// `policy_domain_code`, `loa_function_code`).
+const LOA_FUNCTION_MAPPING: &[(&str, &str, &str, &str)] = &[
+    ("12 - ", "educacao", "educacao", "12"),
+    ("10 - ", "saude", "saude", "10"),
+    ("08 - ", "assistencia social", "assistencia_social", "08"),
+    ("14 - ", "direitos da cidadania", "infancia_juventude", "14"),
+    ("13 - ", "cultura", "cultura_esporte_lazer", "13"),
+    ("15 - ", "urbanismo", "infraestrutura_saneamento_habitacao", "15"),
+    ("06 - ", "seguranca publica", "seguranca_ordem_publica", "06"),
+    ("18 - ", "gestao ambiental", "meio_ambiente_defesa_civil", "18"),
+    ("26 - ", "transporte", "mobilidade_transporte", "26"),
+    ("04 - ", "administracao", "orcamento_integridade_administracao", "04"),
+];
 
 #[derive(Debug, Clone)]
 pub struct SiconfiLoaRow {
@@ -50,19 +93,6 @@ pub(crate) fn parse_siconfi_dca_rows(raw_bytes: &[u8], year: i64) -> Result<Vec<
         return Ok(Vec::new());
     }
 
-    let mapping: &[(&str, &str, &str)] = &[
-        ("12 - ", "educacao", "12"),
-        ("10 - ", "saude", "10"),
-        ("08 - ", "assistencia_social", "08"),
-        ("14 - ", "infancia_juventude", "14"),
-        ("13 - ", "cultura_esporte_lazer", "13"),
-        ("15 - ", "infraestrutura_saneamento_habitacao", "15"),
-        ("06 - ", "seguranca_ordem_publica", "06"),
-        ("18 - ", "meio_ambiente_defesa_civil", "18"),
-        ("26 - ", "mobilidade_transporte", "26"),
-        ("04 - ", "orcamento_integridade_administracao", "04"),
-    ];
-
     let mut by_fn: HashMap<&str, (i64, i64, i64)> = HashMap::new();
     for it in items {
         let conta = it.get("conta").and_then(Value::as_str).unwrap_or("");
@@ -72,7 +102,7 @@ pub(crate) fn parse_siconfi_dca_rows(raw_bytes: &[u8], year: i64) -> Result<Vec<
             continue;
         }
         let cents = (valor_reais * 100.0).round() as i64;
-        for &(prefix, _dom, code) in mapping {
+        for &(prefix, _rreo_name, _dom, code) in LOA_FUNCTION_MAPPING {
             if conta.starts_with(prefix) {
                 let e = by_fn.entry(code).or_insert((0, 0, 0));
                 if coluna == "Despesas Empenhadas" {
@@ -87,7 +117,7 @@ pub(crate) fn parse_siconfi_dca_rows(raw_bytes: &[u8], year: i64) -> Result<Vec<
     }
 
     let mut rows = Vec::new();
-    for &(_prefix, dom, code) in mapping {
+    for &(_prefix, _rreo_name, dom, code) in LOA_FUNCTION_MAPPING {
         if let Some(&(emp, liq, pag)) = by_fn.get(code)
             && emp > 0
         {
@@ -208,9 +238,9 @@ pub fn persist_siconfi_loa_rows_db(
     let upsert_loa_sql = "INSERT INTO budget_execution_loa (
             territory_id, authority_unit_id, policy_domain_code, fiscal_year,
             loa_function_code, authorized_cents, committed_cents, liquidated_cents,
-            paid_cents, source_name, source_url, updated_at
+            paid_cents, source_name, source_url, budget_basis, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                   'Tesouro Nacional — SICONFI (DCA-Anexo I-E Oficial)', ?10, ?11)
+                   'Tesouro Nacional — SICONFI (DCA-Anexo I-E Oficial)', ?10, 'dca_committed', ?11)
          ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
             authority_unit_id = EXCLUDED.authority_unit_id,
             loa_function_code = EXCLUDED.loa_function_code,
@@ -218,9 +248,45 @@ pub fn persist_siconfi_loa_rows_db(
             committed_cents = EXCLUDED.committed_cents,
             liquidated_cents = EXCLUDED.liquidated_cents,
             paid_cents = EXCLUDED.paid_cents,
+            budget_basis = 'dca_committed',
             updated_at = EXCLUDED.updated_at";
     let mut cnt = 0_usize;
     for l in items {
+        // Se RREO (`budget_basis='loa_authorized'`) já existir para este domínio/ano,
+        // apenas enriquece `paid_cents` sem duplicar linha em `SUM(authorized_cents)`.
+        let has_loa_auth = tx
+            .query_opt(
+                "SELECT EXISTS(
+                    SELECT 1 FROM budget_execution_loa
+                    WHERE territory_id = ?1 AND policy_domain_code = ?2
+                      AND fiscal_year = ?3 AND budget_basis = 'loa_authorized'
+                )",
+                &[
+                    SqlParam::from(mun_tid),
+                    SqlParam::from(l.policy_domain_code),
+                    SqlParam::Int(l.fiscal_year),
+                ],
+            )?
+            .and_then(|r| r.get_bool(0).ok())
+            .unwrap_or(false);
+        if has_loa_auth {
+            tx.execute(
+                "UPDATE budget_execution_loa
+                 SET paid_cents = CASE WHEN paid_cents = 0 THEN ?1 ELSE paid_cents END,
+                     updated_at = ?2
+                 WHERE territory_id = ?3 AND policy_domain_code = ?4
+                   AND fiscal_year = ?5 AND budget_basis = 'loa_authorized'",
+                &[
+                    SqlParam::Int(l.paid_cents),
+                    SqlParam::from(now),
+                    SqlParam::from(mun_tid),
+                    SqlParam::from(l.policy_domain_code),
+                    SqlParam::Int(l.fiscal_year),
+                ],
+            )?;
+            cnt += 1;
+            continue;
+        }
         let auth_id = find_managing_authority_for_domain_db(tx, mun_tid, l.policy_domain_code);
         tx.execute(
             upsert_loa_sql,
@@ -427,6 +493,1625 @@ pub async fn get_siconfi_municipal_cnpj(ibge_code: &str) -> Option<String> {
     map.get(ibge_code).cloned()
 }
 
+// ============================================================================
+// RREO (Anexo 01 + Anexo 02), RGF e Tesouro Transparente CKAN Transferências
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SiconfiRreoLoaRow {
+    pub policy_domain_code: &'static str,
+    pub loa_function_code: &'static str,
+    pub fiscal_year: i64,
+    pub authorized_cents: i64,
+    pub committed_cents: i64,
+    pub liquidated_cents: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiconfiRreo01Summary {
+    pub fiscal_year: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+    pub receita_prevista_atualizada_brl: Option<f64>,
+    pub receita_realizada_brl: Option<f64>,
+    pub despesa_dotacao_atualizada_brl: Option<f64>,
+    pub despesa_empenhada_brl: Option<f64>,
+    pub despesa_liquidada_brl: Option<f64>,
+    pub despesa_paga_brl: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiconfiRgfMetrics {
+    pub fiscal_year: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+    pub despesa_pessoal_rcl_pct: Option<f64>,
+    pub dcl_rcl_pct: Option<f64>,
+}
+
+fn current_utc_year() -> i64 {
+    i64::from(chrono::Utc::now().year())
+}
+
+/// Interpreta o payload JSON do `RREO-Anexo 02` (Despesas por Função Exceto Intra-Orçamentárias),
+/// preenchendo `authorized_cents` real (`DOTAÇÃO ATUALIZADA (a)`) para `budget_basis='loa_authorized'`.
+pub(crate) fn parse_siconfi_rreo_02_rows(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    current_year: i64,
+) -> Result<Vec<SiconfiRreoLoaRow>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RREO-02: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let has_exceto_intra = items.iter().any(|it| {
+        it.get("rotulo")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.to_ascii_lowercase().contains("exceto intra"))
+    });
+
+    // (dot_atualizada, dot_inicial, empenhada, liquidada)
+    let mut by_fn: HashMap<&str, (i64, i64, i64, i64)> = HashMap::new();
+    for it in items {
+        let rotulo = it.get("rotulo").and_then(Value::as_str).unwrap_or("");
+        let rot_low = rotulo.to_ascii_lowercase();
+        if has_exceto_intra {
+            if !rot_low.contains("exceto intra") {
+                continue;
+            }
+        } else if rot_low.contains("intra-or") {
+            continue;
+        }
+
+        let conta = it.get("conta").and_then(Value::as_str).unwrap_or("");
+        let conta_norm = normalize_pt_ascii(conta);
+        let coluna_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let Some(valor_reais) = it.get("valor").and_then(Value::as_f64) else {
+            continue;
+        };
+        if valor_reais <= 0.0 {
+            continue;
+        }
+        let cents = (valor_reais * 100.0).round() as i64;
+        for &(_dca_pref, rreo_name, _dom, code) in LOA_FUNCTION_MAPPING {
+            if conta_norm == rreo_name {
+                let e = by_fn.entry(code).or_insert((0, 0, 0, 0));
+                if coluna_norm.starts_with("dotacao atualizada") {
+                    e.0 = cents;
+                } else if coluna_norm.starts_with("dotacao inicial") {
+                    e.1 = cents;
+                } else if coluna_norm.starts_with("despesas empenhadas ate o bimestre") {
+                    e.2 = cents;
+                } else if coluna_norm.starts_with("despesas liquidadas ate o bimestre") {
+                    e.3 = cents;
+                }
+            }
+        }
+    }
+
+    let reference_period = format!("{year}-B{periodo}");
+    let is_provisional = periodo < 6 || year > current_year;
+    let mut rows = Vec::new();
+    for &(_dca_pref, _rreo_name, dom, code) in LOA_FUNCTION_MAPPING {
+        if let Some(&(dot_atual, dot_ini, emp, liq)) = by_fn.get(code) {
+            let auth = if dot_atual > 0 { dot_atual } else { dot_ini };
+            if auth > 0 || emp > 0 {
+                rows.push(SiconfiRreoLoaRow {
+                    policy_domain_code: dom,
+                    loa_function_code: code,
+                    fiscal_year: year,
+                    authorized_cents: auth.max(0),
+                    committed_cents: emp.max(0),
+                    liquidated_cents: liq.max(0),
+                    reference_period: reference_period.clone(),
+                    is_provisional,
+                });
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Interpreta o payload JSON do `RREO-Anexo 01` (Balanço Orçamentário agregado).
+pub(crate) fn parse_siconfi_rreo_01_summary(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    current_year: i64,
+) -> Result<Option<SiconfiRreo01Summary>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RREO-01: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sum = SiconfiRreo01Summary {
+        fiscal_year: year,
+        reference_period: format!("{year}-B{periodo}"),
+        is_provisional: periodo < 6 || year > current_year,
+        receita_prevista_atualizada_brl: None,
+        receita_realizada_brl: None,
+        despesa_dotacao_atualizada_brl: None,
+        despesa_empenhada_brl: None,
+        despesa_liquidada_brl: None,
+        despesa_paga_brl: None,
+    };
+
+    for it in items {
+        let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
+        let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let Some(v) = it.get("valor").and_then(Value::as_f64) else {
+            continue;
+        };
+        match cod {
+            "ReceitasExcetoIntraOrcamentarias" => {
+                if col_norm.starts_with("previsao atualizada") {
+                    sum.receita_prevista_atualizada_brl = Some(v);
+                } else if col_norm.starts_with("ate o bimestre") {
+                    sum.receita_realizada_brl = Some(v);
+                }
+            }
+            "DespesasExcetoIntraOrcamentarias" => {
+                if col_norm.starts_with("dotacao atualizada") {
+                    sum.despesa_dotacao_atualizada_brl = Some(v);
+                } else if col_norm.starts_with("despesas empenhadas ate o bimestre") {
+                    sum.despesa_empenhada_brl = Some(v);
+                } else if col_norm.starts_with("despesas liquidadas ate o bimestre") {
+                    sum.despesa_liquidada_brl = Some(v);
+                } else if col_norm.starts_with("despesas pagas ate o bimestre") {
+                    sum.despesa_paga_brl = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let any_present = sum.receita_realizada_brl.is_some()
+        || sum.despesa_dotacao_atualizada_brl.is_some()
+        || sum.despesa_paga_brl.is_some();
+    Ok(any_present.then_some(sum))
+}
+
+/// Interpreta o payload JSON do `/tt/rgf` (`rgf_despesa_pessoal_rcl_pct`, `rgf_dcl_rcl_pct`).
+pub(crate) fn parse_siconfi_rgf_metrics(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    periodicidade: &str,
+    current_year: i64,
+) -> Result<Option<SiconfiRgfMetrics>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RGF: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut dtp_pct: Option<f64> = None;
+    let mut dtp_val: Option<f64> = None;
+    let mut rcl_pessoal_adj: Option<f64> = None;
+    let mut dcl_pct: Option<f64> = None;
+    let mut dcl_val: Option<f64> = None;
+    let mut rcl_divida_adj: Option<f64> = None;
+
+    for it in items {
+        let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
+        let col_raw = it.get("coluna").and_then(Value::as_str).unwrap_or("");
+        let col_norm = normalize_pt_ascii(col_raw);
+        let Some(v) = it.get("valor").and_then(Value::as_f64) else {
+            continue;
+        };
+
+        if cod == "DespesaComPessoalTotal" {
+            if col_raw.contains('%') && col_norm.contains("sobre a rcl") {
+                dtp_pct = Some(v);
+            } else if col_norm == "valor" || col_norm.contains("quadrimestre") || col_norm.contains("semestre") {
+                dtp_val = Some(v);
+            }
+        } else if cod == "ReceitaCorrenteLiquidaAjustada" && col_norm == "valor" {
+            rcl_pessoal_adj = Some(v);
+        } else if cod == "DividaConsolidadaLiquidaDemonstrativoSimplificado" {
+            if col_raw.contains('%') && col_norm.contains("sobre a rcl") {
+                dcl_pct = Some(v);
+            } else if col_norm.starts_with("valor") {
+                dcl_val = Some(v);
+            }
+        } else if cod == "DividaConsolidadaLiquida" {
+            let matches_period = col_norm.contains(&format!("{periodo}o quadrimestre"))
+                || col_norm.contains(&format!("{periodo}o semestre"))
+                || col_norm == "valor";
+            if matches_period && dcl_val.is_none() {
+                dcl_val = Some(v);
+            }
+        } else if cod == "ReceitaCorrenteLiquidaAjustadaParaCalculoDosLimitesDeEndividamento" {
+            let matches_period = col_norm.contains(&format!("{periodo}o quadrimestre"))
+                || col_norm.contains(&format!("{periodo}o semestre"))
+                || col_norm == "valor"
+                || col_norm.starts_with("valor ate");
+            if matches_period && rcl_divida_adj.is_none() {
+                rcl_divida_adj = Some(v);
+            }
+        }
+    }
+
+    if dtp_pct.is_none()
+        && let (Some(dtp), Some(rcl)) = (dtp_val, rcl_pessoal_adj)
+        && rcl > 0.0
+    {
+        dtp_pct = Some((dtp / rcl) * 100.0);
+    }
+    if dcl_pct.is_none()
+        && let (Some(dcl), Some(rcl)) = (dcl_val, rcl_divida_adj)
+        && rcl > 0.0
+    {
+        dcl_pct = Some((dcl / rcl) * 100.0);
+    }
+
+    if dtp_pct.is_none() && dcl_pct.is_none() {
+        return Ok(None);
+    }
+
+    let is_provisional = match periodicidade {
+        "S" => periodo < 2 || year > current_year,
+        _ => periodo < 3 || year > current_year,
+    };
+
+    Ok(Some(SiconfiRgfMetrics {
+        fiscal_year: year,
+        reference_period: format!("{year}-{periodicidade}{periodo}"),
+        is_provisional,
+        despesa_pessoal_rcl_pct: dtp_pct,
+        dcl_rcl_pct: dcl_pct,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct RreoYearBundle {
+    pub rows: Vec<SiconfiRreoLoaRow>,
+    pub summary_01: Option<SiconfiRreo01Summary>,
+    pub source_url: String,
+    pub payload_sha256: String,
+    pub reference_period: String,
+    pub is_provisional: bool,
+}
+
+async fn fetch_siconfi_rreo_year_with_client(
+    client: &reqwest::Client,
+    ibge_code: &str,
+    year: i64,
+    current_year: i64,
+) -> OfficialFetchOutcome<RreoYearBundle> {
+    let default_url = format!(
+        "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo=6&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2002&id_ente={ibge_code}"
+    );
+    if is_distrito_federal_ibge(ibge_code) {
+        return OfficialFetchOutcome::Inapplicable {
+            reference_year: Some(year),
+            source_url: default_url,
+            payload_sha256: sha256_hex(b"INAPPLICABLE_DF_MUNICIPAL_RREO"),
+            detail: String::from(
+                "Distrito Federal (CF/88 art. 32): ente federativo sem esfera municipal; RREO municipal no SICONFI é estruturalmente inaplicável.",
+            ),
+        };
+    }
+
+    let candidate_periods: &[i64] = &[6, 5, 4, 3, 2, 1];
+    let mut verified_empty: Option<(String, String)> = None;
+
+    for &periodo in candidate_periods {
+        let url_02 = format!(
+            "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo={periodo}&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2002&id_ente={ibge_code}"
+        );
+        let Ok((status_02, bytes_02)) = get_bytes_with_retry(client, &url_02, &[], 2).await else {
+            continue;
+        };
+        if !(200..300).contains(&status_02) {
+            continue;
+        }
+        let Ok(rows) = parse_siconfi_rreo_02_rows(&bytes_02, year, periodo, current_year) else {
+            continue;
+        };
+        if rows.is_empty() {
+            verified_empty = Some((url_02, sha256_hex(&bytes_02)));
+            continue;
+        }
+
+        // Consulta também RREO-Anexo 01 para o mesmo exercício/bimestre.
+        let url_01 = format!(
+            "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo={periodo}&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2001&id_ente={ibge_code}"
+        );
+        let mut combined = bytes_02;
+        let summary_01 = match get_bytes_with_retry(client, &url_01, &[], 1).await {
+            Ok((st, b1)) if (200..300).contains(&st) => {
+                combined.extend_from_slice(&b1);
+                parse_siconfi_rreo_01_summary(&b1, year, periodo, current_year)
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+
+        let ref_period = rows[0].reference_period.clone();
+        let is_prov = rows[0].is_provisional;
+        let cnt = rows.len();
+        return OfficialFetchOutcome::Ingested {
+            items: RreoYearBundle {
+                rows,
+                summary_01,
+                source_url: url_02.clone(),
+                payload_sha256: sha256_hex(&combined),
+                reference_period: ref_period.clone(),
+                is_provisional: is_prov,
+            },
+            reference_year: Some(year),
+            source_url: url_02,
+            payload_sha256: sha256_hex(&combined),
+            detail: format!(
+                "SICONFI RREO Anexos 01/02 ({ref_period}, provisional={is_prov}): {cnt} funções LOA com dotação atualizada oficial."
+            ),
+        };
+    }
+
+    if let Some((url, hash)) = verified_empty {
+        OfficialFetchOutcome::EntityOmissionVerified {
+            reference_year: Some(year),
+            source_url: url,
+            payload_sha256: hash,
+            detail: format!(
+                "Omissão verificada: município sem RREO-Anexo 02 publicado no SICONFI para {year}."
+            ),
+        }
+    } else {
+        OfficialFetchOutcome::SourceUnavailable {
+            source_url: default_url,
+            detail: format!("API SICONFI RREO ({year}) temporariamente indisponível."),
+        }
+    }
+}
+
+async fn fetch_siconfi_rgf_year_with_client(
+    client: &reqwest::Client,
+    ibge_code: &str,
+    year: i64,
+    current_year: i64,
+) -> OfficialFetchOutcome<SiconfiRgfMetrics> {
+    let default_url = format!(
+        "{SICONFI_RGF_BASE}?an_exercicio={year}&in_periodicidade=Q&nr_periodo=3&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge_code}"
+    );
+    if is_distrito_federal_ibge(ibge_code) {
+        return OfficialFetchOutcome::Inapplicable {
+            reference_year: Some(year),
+            source_url: default_url,
+            payload_sha256: sha256_hex(b"INAPPLICABLE_DF_MUNICIPAL_RGF"),
+            detail: String::from(
+                "Distrito Federal (CF/88 art. 32): RGF municipal no SICONFI é estruturalmente inaplicável.",
+            ),
+        };
+    }
+
+    let attempts: &[(&str, i64)] = &[("Q", 3), ("Q", 2), ("Q", 1), ("S", 2), ("S", 1)];
+    let mut verified_empty: Option<(String, String)> = None;
+
+    for &(per, num) in attempts {
+        let url = format!(
+            "{SICONFI_RGF_BASE}?an_exercicio={year}&in_periodicidade={per}&nr_periodo={num}&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge_code}"
+        );
+        let Ok((status, bytes)) = get_bytes_with_retry(client, &url, &[], 2).await else {
+            continue;
+        };
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        let hash = sha256_hex(&bytes);
+        let Ok(parsed) = parse_siconfi_rgf_metrics(&bytes, year, num, per, current_year) else {
+            continue;
+        };
+        if let Some(metrics) = parsed {
+            let ref_p = metrics.reference_period.clone();
+            return OfficialFetchOutcome::Ingested {
+                items: metrics,
+                reference_year: Some(year),
+                source_url: url,
+                payload_sha256: hash,
+                detail: format!("SICONFI RGF Poder Executivo ({ref_p}) ingerido."),
+            };
+        }
+        verified_empty = Some((url, hash));
+    }
+
+    if let Some((url, hash)) = verified_empty {
+        OfficialFetchOutcome::EntityOmissionVerified {
+            reference_year: Some(year),
+            source_url: url,
+            payload_sha256: hash,
+            detail: format!("Omissão verificada: município sem RGF publicado no SICONFI para {year}."),
+        }
+    } else {
+        OfficialFetchOutcome::SourceUnavailable {
+            source_url: default_url,
+            detail: format!("API SICONFI RGF ({year}) temporariamente indisponível."),
+        }
+    }
+}
+
+pub fn persist_siconfi_rreo_rows_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    items: &[SiconfiRreoLoaRow],
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let upsert_sql = "INSERT INTO budget_execution_loa (
+            territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+            loa_function_code, authorized_cents, committed_cents, liquidated_cents,
+            paid_cents, source_name, source_url, reference_period, is_provisional,
+            budget_basis, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                   'Tesouro Nacional — SICONFI (RREO Anexo 02 Oficial)', ?10, ?11, ?12,
+                   'loa_authorized', ?13)
+         ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
+            authority_unit_id = EXCLUDED.authority_unit_id,
+            loa_function_code = EXCLUDED.loa_function_code,
+            authorized_cents = EXCLUDED.authorized_cents,
+            committed_cents = EXCLUDED.committed_cents,
+            liquidated_cents = EXCLUDED.liquidated_cents,
+            paid_cents = CASE WHEN EXCLUDED.paid_cents > 0 THEN EXCLUDED.paid_cents ELSE budget_execution_loa.paid_cents END,
+            source_url = EXCLUDED.source_url,
+            reference_period = EXCLUDED.reference_period,
+            is_provisional = EXCLUDED.is_provisional,
+            budget_basis = 'loa_authorized',
+            updated_at = EXCLUDED.updated_at";
+
+    let mut cnt = 0_usize;
+    for r in items {
+        // Preserva `paid_cents` de eventual linha DCA anterior e remove a linha `dca_committed`
+        // para impedir contagem dupla em `SUM(authorized_cents)` nos repositórios.
+        let dca_paid: i64 = tx
+            .query_opt(
+                "SELECT COALESCE(MAX(paid_cents), 0) FROM budget_execution_loa
+                 WHERE territory_id = ?1 AND policy_domain_code = ?2
+                   AND fiscal_year = ?3 AND budget_basis = 'dca_committed'",
+                &[
+                    SqlParam::from(mun_tid),
+                    SqlParam::from(r.policy_domain_code),
+                    SqlParam::Int(r.fiscal_year),
+                ],
+            )?
+            .and_then(|row| row.get_i64(0).ok())
+            .unwrap_or(0);
+
+        tx.execute(
+            "DELETE FROM budget_execution_loa
+             WHERE territory_id = ?1 AND policy_domain_code = ?2
+               AND fiscal_year = ?3 AND budget_basis = 'dca_committed'",
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from(r.policy_domain_code),
+                SqlParam::Int(r.fiscal_year),
+            ],
+        )?;
+
+        let auth_id = find_managing_authority_for_domain_db(tx, mun_tid, r.policy_domain_code);
+        tx.execute(
+            upsert_sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from(auth_id),
+                SqlParam::from(r.policy_domain_code),
+                SqlParam::Int(r.fiscal_year),
+                SqlParam::from(r.loa_function_code),
+                SqlParam::Int(r.authorized_cents),
+                SqlParam::Int(r.committed_cents),
+                SqlParam::Int(r.liquidated_cents),
+                SqlParam::Int(dca_paid.max(0)),
+                SqlParam::from(source_url),
+                SqlParam::from(&r.reference_period),
+                SqlParam::Int(if r.is_provisional { 1 } else { 0 }),
+                SqlParam::from(now),
+            ],
+        )?;
+        cnt += 1;
+    }
+    Ok(cnt)
+}
+
+const INDICATOR_WITH_META_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
+        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+        source_name, source_url, is_provisional, reference_period, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+        metric_value_x10000 = EXCLUDED.metric_value_x10000,
+        source_url = EXCLUDED.source_url,
+        is_provisional = EXCLUDED.is_provisional,
+        reference_period = EXCLUDED.reference_period,
+        updated_at = EXCLUDED.updated_at";
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_indicator_with_meta_db(
+    tx: &impl SqlExec,
+    territory_id: &str,
+    metric_key: &str,
+    value: f64,
+    unit: &str,
+    reference_year: i64,
+    source_name: &str,
+    source_url: &str,
+    is_provisional: bool,
+    reference_period: &str,
+    now: &str,
+) -> StoreResult<()> {
+    tx.execute(
+        INDICATOR_WITH_META_UPSERT_SQL,
+        &[
+            SqlParam::from(territory_id),
+            SqlParam::from(metric_key),
+            SqlParam::Int(scale_metric_x10000(value)),
+            SqlParam::from(unit),
+            SqlParam::Int(reference_year),
+            SqlParam::from(source_name),
+            SqlParam::from(source_url),
+            SqlParam::Int(if is_provisional { 1 } else { 0 }),
+            SqlParam::from(reference_period),
+            SqlParam::from(now),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn persist_siconfi_rreo_01_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    s: &SiconfiRreo01Summary,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let src = "Tesouro Nacional — SICONFI (RREO Anexo 01 Oficial)";
+    let pairs = [
+        ("rreo_receita_prevista_atualizada_brl", s.receita_prevista_atualizada_brl),
+        ("rreo_receita_realizada_brl", s.receita_realizada_brl),
+        ("rreo_despesa_dotacao_atualizada_brl", s.despesa_dotacao_atualizada_brl),
+        ("rreo_despesa_empenhada_brl", s.despesa_empenhada_brl),
+        ("rreo_despesa_liquidada_brl", s.despesa_liquidada_brl),
+        ("rreo_despesa_paga_brl", s.despesa_paga_brl),
+    ];
+    let mut cnt = 0_usize;
+    for (key, val_opt) in pairs {
+        if let Some(v) = val_opt {
+            upsert_indicator_with_meta_db(
+                tx,
+                mun_tid,
+                key,
+                v,
+                "BRL",
+                s.fiscal_year,
+                src,
+                source_url,
+                s.is_provisional,
+                &s.reference_period,
+                now,
+            )?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
+}
+
+pub fn persist_siconfi_rgf_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    m: &SiconfiRgfMetrics,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let src = "Tesouro Nacional — SICONFI (RGF Poder Executivo Oficial)";
+    let mut cnt = 0_usize;
+    for (key, val_opt) in [
+        ("rgf_despesa_pessoal_rcl_pct", m.despesa_pessoal_rcl_pct),
+        ("rgf_dcl_rcl_pct", m.dcl_rcl_pct),
+    ] {
+        if let Some(v) = val_opt {
+            upsert_indicator_with_meta_db(
+                tx,
+                mun_tid,
+                key,
+                v,
+                "pct",
+                m.fiscal_year,
+                src,
+                source_url,
+                m.is_provisional,
+                &m.reference_period,
+                now,
+            )?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
+}
+
+// --- Tesouro Transparente CKAN Transferências (`tabmun.csv` + FUNDEB/FPM/Mensal) ---
+
+#[derive(Debug, Clone, Default)]
+pub struct TabmunLookup {
+    pub siafi_to_ibge7: HashMap<String, String>,
+    pub uf_name_to_ibge7: HashMap<(String, String), String>,
+}
+
+impl TabmunLookup {
+    pub fn resolve_by_siafi_or_name(&self, siafi_raw: &str, uf_raw: &str, mun_raw: &str) -> Option<&String> {
+        let siafi_digits = digits_only(siafi_raw);
+        if !siafi_digits.is_empty() {
+            let padded = format!("{siafi_digits:0>4}");
+            if let Some(ibge) = self.siafi_to_ibge7.get(&padded) {
+                return Some(ibge);
+            }
+        }
+        let uf_up = uf_raw.trim().to_ascii_uppercase();
+        let mun_norm = normalize_pt_ascii(mun_raw);
+        self.uf_name_to_ibge7.get(&(uf_up, mun_norm))
+    }
+}
+
+/// Faz parsing do `tabmun.csv` (sem cabeçalho: `SIAFI;CNPJ;MUNICIPIO;UF;IBGE7`).
+pub(crate) fn parse_tabmun_csv(raw_bytes: &[u8]) -> TabmunLookup {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lookup = TabmunLookup::default();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let delim = detect_csv_delimiter(line);
+        let cols = parse_delimited_line(line, delim);
+        if cols.len() < 5 {
+            continue;
+        }
+        let siafi = digits_only(&cols[0]);
+        let name = cols[2].trim();
+        let uf = cols[3].trim().to_ascii_uppercase();
+        let ibge7 = digits_only(&cols[4]);
+        if siafi.is_empty() || ibge7.len() != 7 || uf.len() != 2 {
+            continue;
+        }
+        let padded = format!("{siafi:0>4}");
+        lookup.siafi_to_ibge7.insert(padded, ibge7.clone());
+        lookup
+            .uf_name_to_ibge7
+            .insert((uf, normalize_pt_ascii(name)), ibge7);
+    }
+    lookup
+}
+
+fn parse_pt_brl_float(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s == "-" || s.eq_ignore_ascii_case("n.d.") {
+        return None;
+    }
+    let clean = s.replace(' ', "");
+    if clean.contains(',') && clean.contains('.') {
+        clean.replace('.', "").replace(',', ".").parse::<f64>().ok()
+    } else if clean.contains(',') {
+        clean.replace(',', ".").parse::<f64>().ok()
+    } else {
+        clean.parse::<f64>().ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnualTransferPoint {
+    pub ibge7: String,
+    pub year: i64,
+    pub total_brl: f64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+}
+
+/// Faz parsing de séries mensais matriciais do Tesouro CKAN (`fundeb-por-municipio.csv`,
+/// `fpm-por-municipio.csv`) com join SIAFI->IBGE7 via `tabmun.csv`, agregando por ano.
+pub(crate) fn parse_tesouro_annual_matrix_csv(
+    raw_bytes: &[u8],
+    tabmun: &TabmunLookup,
+    target_years: &[i64],
+    current_year: i64,
+) -> Vec<AnnualTransferPoint> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let delim = detect_csv_delimiter(header);
+    let hdr_cols = parse_delimited_line(header, delim);
+    let headers: HashMap<String, usize> = hdr_cols
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(h), i))
+        .collect();
+
+    let Some(i_cod) = headers.get("cod_mun").copied() else {
+        return Vec::new();
+    };
+    let i_mun = headers.get("municipio").copied();
+    let i_uf = headers.get("uf").copied();
+    let i_mes = headers.get("mes").copied();
+
+    let year_filter: HashSet<i64> = target_years.iter().copied().collect();
+    let mut year_cols: Vec<(i64, usize)> = Vec::new();
+    for (idx, h) in hdr_cols.iter().enumerate() {
+        if let Ok(yr) = h.trim().parse::<i64>()
+            && (2007..=2035).contains(&yr)
+            && (year_filter.is_empty() || year_filter.contains(&yr))
+        {
+            year_cols.push((yr, idx));
+        }
+    }
+    if year_cols.is_empty() {
+        return Vec::new();
+    }
+
+    // (ibge7, year) -> (sum_brl, max_month, months_seen)
+    let mut acc: HashMap<(String, i64), (f64, i64, BTreeSet<i64>)> = HashMap::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let cod = cols.get(i_cod).map(String::as_str).unwrap_or("");
+        let mun = i_mun.and_then(|i| cols.get(i)).map(String::as_str).unwrap_or("");
+        let uf = i_uf.and_then(|i| cols.get(i)).map(String::as_str).unwrap_or("");
+        let Some(ibge7) = tabmun.resolve_by_siafi_or_name(cod, uf, mun) else {
+            continue;
+        };
+        let mes = i_mes
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(12)
+            .clamp(1, 12);
+
+        for &(yr, col_idx) in &year_cols {
+            let Some(val) = cols.get(col_idx).and_then(|s| parse_pt_brl_float(s)) else {
+                continue;
+            };
+            if val <= 0.0 {
+                continue;
+            }
+            let entry = acc
+                .entry((ibge7.clone(), yr))
+                .or_insert_with(|| (0.0, 0, BTreeSet::new()));
+            entry.0 += val;
+            entry.1 = entry.1.max(mes);
+            entry.2.insert(mes);
+        }
+    }
+
+    let mut out: Vec<AnnualTransferPoint> = acc
+        .into_iter()
+        .map(|((ibge7, year), (total_brl, max_month, months))| AnnualTransferPoint {
+            ibge7,
+            year,
+            total_brl,
+            reference_period: format!("{year}-M{max_month:02}"),
+            is_provisional: months.len() < 12 && (year >= current_year || max_month < 12),
+        })
+        .collect();
+    out.sort_by(|a, b| a.ibge7.cmp(&b.ibge7).then_with(|| a.year.cmp(&b.year)));
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct MonthlyTransferPoint {
+    pub ibge7: String,
+    pub year: i64,
+    pub month: i64,
+    pub total_brl: f64,
+    pub fpm_brl: f64,
+    pub fundeb_brl: f64,
+}
+
+/// Faz parsing de `transferenciamensalmunicipiosYYYYMM.csv` (`Município;UF;ANO;Mês;1º..3º Decêndio;...;Transferência`),
+/// resolvendo IBGE7 via `tabmun.csv`.
+pub(crate) fn parse_tesouro_transferencia_mensal_csv(
+    raw_bytes: &[u8],
+    tabmun: &TabmunLookup,
+) -> Vec<MonthlyTransferPoint> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+
+    let Some(i_mun) = headers.get("municipio").copied() else {
+        return Vec::new();
+    };
+    let Some(i_uf) = headers.get("uf").copied() else {
+        return Vec::new();
+    };
+    let Some(i_ano) = headers.get("ano").copied() else {
+        return Vec::new();
+    };
+    let Some(i_mes) = headers.get("mes").copied() else {
+        return Vec::new();
+    };
+    let i_d1 = headers.get("1o_decendio").or_else(|| headers.get("1_decendio")).copied();
+    let i_d2 = headers.get("2o_decendio").or_else(|| headers.get("2_decendio")).copied();
+    let i_d3 = headers.get("3o_decendio").or_else(|| headers.get("3_decendio")).copied();
+    let i_transf = headers.get("transferencia").copied();
+
+    // (ibge7, ano, mes) -> (total, fpm, fundeb)
+    let mut acc: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let mun = cols.get(i_mun).map(String::as_str).unwrap_or("");
+        let uf = cols.get(i_uf).map(String::as_str).unwrap_or("");
+        let Some(ibge7) = tabmun.resolve_by_siafi_or_name("", uf, mun) else {
+            continue;
+        };
+        let Some(ano) = cols.get(i_ano).and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(mes) = cols.get(i_mes).and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let sum_dec = [i_d1, i_d2, i_d3]
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| cols.get(idx).and_then(|s| parse_pt_brl_float(s)))
+            .sum::<f64>();
+        if sum_dec <= 0.0 {
+            continue;
+        }
+        let t_kind = i_transf
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let entry = acc.entry((ibge7.clone(), ano, mes)).or_insert((0.0, 0.0, 0.0));
+        entry.0 += sum_dec;
+        if t_kind == "FPM" {
+            entry.1 += sum_dec;
+        } else if t_kind == "FUNDEB" {
+            entry.2 += sum_dec;
+        }
+    }
+
+    let mut out: Vec<MonthlyTransferPoint> = acc
+        .into_iter()
+        .map(|((ibge7, year, month), (total_brl, fpm_brl, fundeb_brl))| MonthlyTransferPoint {
+            ibge7,
+            year,
+            month,
+            total_brl,
+            fpm_brl,
+            fundeb_brl,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.ibge7
+            .cmp(&b.ibge7)
+            .then_with(|| a.year.cmp(&b.year))
+            .then_with(|| a.month.cmp(&b.month))
+    });
+    out
+}
+
+pub(crate) fn select_ckan_resource_url(bytes: &[u8], url_substring: &str) -> Option<String> {
+    let val = serde_json::from_slice::<Value>(bytes).ok()?;
+    let resources = val.pointer("/result/resources")?.as_array()?;
+    let needle = url_substring.to_ascii_lowercase();
+    let mut best: Option<(String, String)> = None; // (yyyymm_or_last_mod, url)
+    for res in resources {
+        let Some(u) = res.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !u.to_ascii_lowercase().contains(&needle) {
+            continue;
+        }
+        let stamp = res
+            .get("last_modified")
+            .or_else(|| res.get("created"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if best.as_ref().is_none_or(|(b_st, b_u)| (stamp.as_str(), u) > (b_st.as_str(), b_u.as_str())) {
+            best = Some((stamp, u.to_owned()));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TesouroTransfersReport {
+    pub status: String,
+    pub territories_updated: usize,
+    pub indicators_upserted: usize,
+    pub payload_sha256: Option<String>,
+    pub detail: String,
+}
+
+async fn resolve_cached_or_download_ckan(
+    client: Option<&reqwest::Client>,
+    cache_path: &Path,
+    ckan_package_id: &str,
+    url_needle: &str,
+    fallback_url: &str,
+    online: bool,
+) -> Result<(String, Vec<u8>), String> {
+    if cache_path.is_file()
+        && let Ok(bytes) = std::fs::read(cache_path)
+        && !bytes.is_empty()
+    {
+        return Ok((fallback_url.to_owned(), bytes));
+    }
+    if !online {
+        return Err(format!("Cache local ausente em {} (modo offline).", cache_path.display()));
+    }
+    let Some(c) = client else {
+        return Err(String::from("Cliente HTTP indisponível."));
+    };
+    let pkg_url = format!("{TESOURO_CKAN_PACKAGE_SHOW}?id={ckan_package_id}");
+    let discovered = match get_bytes_with_retry(c, &pkg_url, &[], 1).await {
+        Ok((st, b)) if (200..300).contains(&st) => select_ckan_resource_url(&b, url_needle),
+        _ => None,
+    };
+    let mut urls: Vec<&str> = Vec::new();
+    if let Some(ref d) = discovered {
+        urls.push(d.as_str());
+    }
+    if discovered.as_deref() != Some(fallback_url) {
+        urls.push(fallback_url);
+    }
+    let (used_url, _sha) = stream_download_to_cache(c, &urls, cache_path).await?;
+    let bytes = std::fs::read(cache_path).map_err(|e| format!("Falha ao ler cache {}: {e}", cache_path.display()))?;
+    Ok((used_url, bytes))
+}
+
+/// Sincroniza transferências oficiais do Tesouro Transparente CKAN (`fundeb-por-municipio.csv`,
+/// `fpm-por-municipio.csv` e `transferenciamensalmunicipios...csv`) via `tabmun.csv` (SIAFI->IBGE7).
+pub async fn sync_tesouro_transferencias_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+    years: &[i64],
+) -> StoreResult<TesouroTransfersReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_dir, "siconfi");
+    let client = build_http_client(45).ok();
+    let target_years: Vec<i64> = if years.is_empty() {
+        DEFAULT_RREO_YEARS.to_vec()
+    } else {
+        years.to_vec()
+    };
+
+    let tabmun_res = resolve_cached_or_download_ckan(
+        client.as_ref(),
+        &cache_dir.join("tabmun.csv"),
+        "lista-de-municipios-do-siafi",
+        "tabmun.csv",
+        TABMUN_FALLBACK_URL,
+        online,
+    )
+    .await;
+    let Ok((tabmun_url, tabmun_bytes)) = tabmun_res else {
+        return Ok(TesouroTransfersReport {
+            status: String::from("source_unavailable"),
+            territories_updated: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+            detail: String::from("tabmun.csv do Tesouro CKAN indisponível."),
+        });
+    };
+    let tabmun = parse_tabmun_csv(&tabmun_bytes);
+
+    let fundeb_res = resolve_cached_or_download_ckan(
+        client.as_ref(),
+        &cache_dir.join("fundeb-por-municipio.csv"),
+        "transferencias-obrigatorias-da-uniao-por-municipio",
+        "fundeb-por-municipio.csv",
+        FUNDEB_FALLBACK_URL,
+        online,
+    )
+    .await;
+    let fpm_res = resolve_cached_or_download_ckan(
+        client.as_ref(),
+        &cache_dir.join("fpm-por-municipio.csv"),
+        "transferencias-obrigatorias-da-uniao-por-municipio",
+        "fpm-por-municipio.csv",
+        FPM_FALLBACK_URL,
+        online,
+    )
+    .await;
+    let mensal_res = resolve_cached_or_download_ckan(
+        client.as_ref(),
+        &cache_dir.join("transferenciamensalmunicipios_latest.csv"),
+        "transferencias-constitucionais-para-municipios",
+        "transferenciamensalmunicipios2026",
+        TRANSF_MENSAL_FALLBACK_URL,
+        online,
+    )
+    .await;
+
+    let current_year = current_utc_year();
+    let mut file_paths = vec![cache_dir.join("tabmun.csv")];
+    let mut fundeb_pts = Vec::new();
+    let mut fundeb_url = FUNDEB_FALLBACK_URL.to_owned();
+    if let Ok((u, bytes)) = fundeb_res {
+        fundeb_url = u;
+        file_paths.push(cache_dir.join("fundeb-por-municipio.csv"));
+        fundeb_pts = parse_tesouro_annual_matrix_csv(&bytes, &tabmun, &target_years, current_year);
+    }
+    let mut fpm_pts = Vec::new();
+    let mut fpm_url = FPM_FALLBACK_URL.to_owned();
+    if let Ok((u, bytes)) = fpm_res {
+        fpm_url = u;
+        file_paths.push(cache_dir.join("fpm-por-municipio.csv"));
+        fpm_pts = parse_tesouro_annual_matrix_csv(&bytes, &tabmun, &target_years, current_year);
+    }
+    let mut mensal_pts = Vec::new();
+    let mut mensal_url = TRANSF_MENSAL_FALLBACK_URL.to_owned();
+    if let Ok((u, bytes)) = mensal_res {
+        mensal_url = u;
+        file_paths.push(cache_dir.join("transferenciamensalmunicipios_latest.csv"));
+        mensal_pts = parse_tesouro_transferencia_mensal_csv(&bytes, &tabmun);
+    }
+
+    if fundeb_pts.is_empty() && fpm_pts.is_empty() && mensal_pts.is_empty() {
+        return Ok(TesouroTransfersReport {
+            status: String::from("source_unavailable"),
+            territories_updated: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+            detail: format!("CSVs de transferências do Tesouro CKAN indisponíveis (tabmun={tabmun_url})."),
+        });
+    }
+
+    let combined_sha = hash_multiple_files(&file_paths)?;
+    let uf_parent = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("br-{}", u.to_lowercase()));
+    let mun_rows = if let Some(ref pid) = uf_parent {
+        db.query_rows(
+            "SELECT id, ibge_code FROM territories
+             WHERE level = 'municipality' AND ibge_code IS NOT NULL AND parent_id = ?1",
+            &[SqlParam::from(pid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT id, ibge_code FROM territories
+             WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            &[],
+        )?
+    };
+    let mun_by_ibge: HashMap<String, String> = mun_rows
+        .into_iter()
+        .filter_map(|r| Some((r.get_string(1).ok()?, r.get_string(0).ok()?)))
+        .collect();
+
+    let now = utc_now_iso();
+    let mut touched: HashMap<String, (usize, Option<i64>, Option<String>, bool)> = HashMap::new();
+    let mut indicators_upserted = 0_usize;
+
+    db.in_transaction(|tx| {
+        let mut record_touch = |tid: &str, yr: i64, period: &str, prov: bool| {
+            let e = touched.entry(tid.to_owned()).or_insert((0, None, None, false));
+            e.0 += 1;
+            if e.1.is_none_or(|cur| yr >= cur) {
+                e.1 = Some(yr);
+                e.2 = Some(period.to_owned());
+                e.3 = prov;
+            }
+        };
+
+        for pt in &fundeb_pts {
+            let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
+                continue;
+            };
+            upsert_indicator_with_meta_db(
+                tx,
+                tid,
+                "tesouro_fundeb_transferido_brl",
+                pt.total_brl,
+                "BRL",
+                pt.year,
+                "Tesouro Transparente CKAN — Transferências Obrigatórias (FUNDEB)",
+                &fundeb_url,
+                pt.is_provisional,
+                &pt.reference_period,
+                &now,
+            )?;
+            indicators_upserted += 1;
+            record_touch(tid, pt.year, &pt.reference_period, pt.is_provisional);
+        }
+
+        for pt in &fpm_pts {
+            let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
+                continue;
+            };
+            upsert_indicator_with_meta_db(
+                tx,
+                tid,
+                "tesouro_fpm_transferido_brl",
+                pt.total_brl,
+                "BRL",
+                pt.year,
+                "Tesouro Transparente CKAN — Transferências Obrigatórias (FPM)",
+                &fpm_url,
+                pt.is_provisional,
+                &pt.reference_period,
+                &now,
+            )?;
+            indicators_upserted += 1;
+            record_touch(tid, pt.year, &pt.reference_period, pt.is_provisional);
+        }
+
+        for pt in &mensal_pts {
+            let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
+                continue;
+            };
+            let ref_p = format!("{}-M{:02}", pt.year, pt.month);
+            upsert_indicator_with_meta_db(
+                tx,
+                tid,
+                "tesouro_transferencias_constitucionais_mes_brl",
+                pt.total_brl,
+                "BRL",
+                pt.year,
+                "Tesouro Transparente CKAN — Transferências Constitucionais Mensais",
+                &mensal_url,
+                true,
+                &ref_p,
+                &now,
+            )?;
+            indicators_upserted += 1;
+            if pt.fpm_brl > 0.0 {
+                upsert_indicator_with_meta_db(
+                    tx,
+                    tid,
+                    "tesouro_fpm_mes_brl",
+                    pt.fpm_brl,
+                    "BRL",
+                    pt.year,
+                    "Tesouro Transparente CKAN — Transferências Constitucionais Mensais",
+                    &mensal_url,
+                    true,
+                    &ref_p,
+                    &now,
+                )?;
+                indicators_upserted += 1;
+            }
+            if pt.fundeb_brl > 0.0 {
+                upsert_indicator_with_meta_db(
+                    tx,
+                    tid,
+                    "tesouro_fundeb_mes_brl",
+                    pt.fundeb_brl,
+                    "BRL",
+                    pt.year,
+                    "Tesouro Transparente CKAN — Transferências Constitucionais Mensais",
+                    &mensal_url,
+                    true,
+                    &ref_p,
+                    &now,
+                )?;
+                indicators_upserted += 1;
+            }
+            record_touch(tid, pt.year, &ref_p, true);
+        }
+
+        for (tid, (cnt, max_yr, ref_p, is_prov)) in &touched {
+            let meta = ProvenanceMeta {
+                source_total_records: Some(*cnt as i64),
+                is_truncated: false,
+                reference_period: ref_p.as_deref(),
+                is_provisional: *is_prov,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "tesouro_transferencias",
+                "Tesouro Transparente CKAN — Transferências Constitucionais / FUNDEB",
+                "ingested",
+                *max_yr,
+                *cnt as i64,
+                Some(&fundeb_url),
+                Some(&combined_sha),
+                &format!(
+                    "{cnt} indicadores de transferências federais (FUNDEB/FPM/mensal via tabmun.csv) ingeridos."
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok(TesouroTransfersReport {
+        status: String::from("ingested"),
+        territories_updated: touched.len(),
+        indicators_upserted,
+        payload_sha256: Some(combined_sha),
+        detail: format!(
+            "FUNDEB ({} pontos), FPM ({} pontos) e Mensal ({} pontos) ingeridos em {} municípios.",
+            fundeb_pts.len(),
+            fpm_pts.len(),
+            mensal_pts.len(),
+            touched.len()
+        ),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiconfiRreoBatchReport {
+    pub years_requested: Vec<i64>,
+    pub municipalities_checked: usize,
+    pub rreo_municipalities_ingested: usize,
+    pub rreo_municipalities_inapplicable: usize,
+    pub rreo_municipalities_omission_verified: usize,
+    pub rreo_municipalities_unavailable: usize,
+    pub loa_rows_upserted: usize,
+    pub rreo_01_indicators_upserted: usize,
+    pub rgf_municipalities_ingested: usize,
+    pub rgf_indicators_upserted: usize,
+    pub transfers: TesouroTransfersReport,
+}
+
+/// Sincroniza em lote SICONFI RREO (`RREO-Anexo 01` e `02`, `2019..=2025`, `budget_basis='loa_authorized'`),
+/// SICONFI RGF (`rgf_despesa_pessoal_rcl_pct`, `rgf_dcl_rcl_pct`) e Tesouro CKAN Transferências
+/// (`fundeb-por-municipio.csv`, `fpm-por-municipio.csv`, `transferenciamensalmunicipios...csv` via `tabmun.csv`).
+pub async fn sync_siconfi_rreo_batch_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+    years: &[i64],
+) -> StoreResult<SiconfiRreoBatchReport> {
+    db.init_schema()?;
+    let target_years: Vec<i64> = if years.is_empty() {
+        DEFAULT_RREO_YEARS.to_vec()
+    } else {
+        years.to_vec()
+    };
+    let current_year = current_utc_year();
+
+    let uf_parent = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("br-{}", u.to_lowercase()));
+    let targets: Vec<(String, String)> = if let Some(ref pid) = uf_parent {
+        db.query_rows(
+            "SELECT DISTINCT m.id, m.ibge_code
+             FROM authority_territories at
+             JOIN territories m ON m.id = at.territory_id
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+               AND m.parent_id = ?1
+             ORDER BY m.id ASC",
+            &[SqlParam::from(pid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT DISTINCT m.id, m.ibge_code
+             FROM authority_territories at
+             JOIN territories m ON m.id = at.territory_id
+             WHERE m.level = 'municipality' AND m.ibge_code IS NOT NULL AND length(m.ibge_code) = 7
+             ORDER BY m.id ASC",
+            &[],
+        )?
+    }
+    .into_iter()
+    .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+    .collect::<StoreResult<Vec<_>>>()?;
+
+    let selected: Vec<(String, String)> = match limit {
+        Some(n) if n > 0 => targets.into_iter().take(n).collect(),
+        _ => targets,
+    };
+
+    let mut report = SiconfiRreoBatchReport {
+        years_requested: target_years.clone(),
+        municipalities_checked: selected.len(),
+        rreo_municipalities_ingested: 0,
+        rreo_municipalities_inapplicable: 0,
+        rreo_municipalities_omission_verified: 0,
+        rreo_municipalities_unavailable: 0,
+        loa_rows_upserted: 0,
+        rreo_01_indicators_upserted: 0,
+        rgf_municipalities_ingested: 0,
+        rgf_indicators_upserted: 0,
+        transfers: TesouroTransfersReport {
+            status: String::from("pending"),
+            territories_updated: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+            detail: String::new(),
+        },
+    };
+
+    let client = if online { build_http_client(25).ok() } else { None };
+
+    for chunk in selected.chunks(4) {
+        let mut results = Vec::with_capacity(chunk.len());
+        for (tid, ibge) in chunk {
+            let tid_c = tid.clone();
+            let ibge_c = ibge.clone();
+            let years_c = target_years.clone();
+            let client_c = client.clone();
+            results.push(async move {
+                if is_distrito_federal_ibge(&ibge_c) {
+                    let df_rreo: OfficialFetchOutcome<Vec<RreoYearBundle>> =
+                        OfficialFetchOutcome::Inapplicable {
+                            reference_year: None,
+                            source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge_c}"),
+                            payload_sha256: sha256_hex(b"INAPPLICABLE_DF_MUNICIPAL_RREO"),
+                            detail: String::from(
+                                "Distrito Federal (CF/88 art. 32): ente federativo sem esfera municipal; RREO municipal no SICONFI é estruturalmente inaplicável.",
+                            ),
+                        };
+                    let df_rgf: OfficialFetchOutcome<Vec<SiconfiRgfMetrics>> =
+                        OfficialFetchOutcome::Inapplicable {
+                            reference_year: None,
+                            source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge_c}"),
+                            payload_sha256: sha256_hex(b"INAPPLICABLE_DF_MUNICIPAL_RGF"),
+                            detail: String::from(
+                                "Distrito Federal (CF/88 art. 32): RGF municipal no SICONFI é estruturalmente inaplicável.",
+                            ),
+                        };
+                    return (tid_c, df_rreo, df_rgf);
+                }
+                let Some(ref c) = client_c else {
+                    let off_rreo = OfficialFetchOutcome::SourceUnavailable {
+                        source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge_c}"),
+                        detail: String::from("Modo offline ou cliente HTTP indisponível."),
+                    };
+                    let off_rgf = OfficialFetchOutcome::SourceUnavailable {
+                        source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge_c}"),
+                        detail: String::from("Modo offline ou cliente HTTP indisponível."),
+                    };
+                    return (tid_c, off_rreo, off_rgf);
+                };
+
+                let mut rreo_bundles = Vec::new();
+                let mut rreo_empty: Option<(i64, String, String)> = None;
+                let mut rgf_list = Vec::new();
+                let mut rgf_empty: Option<(i64, String, String)> = None;
+
+                for yr in years_c {
+                    match fetch_siconfi_rreo_year_with_client(c, &ibge_c, yr, current_year).await {
+                        OfficialFetchOutcome::Ingested { items, .. } => rreo_bundles.push(items),
+                        OfficialFetchOutcome::EntityOmissionVerified {
+                            reference_year,
+                            source_url,
+                            payload_sha256,
+                            ..
+                        } => rreo_empty = Some((reference_year.unwrap_or(yr), source_url, payload_sha256)),
+                        _ => {}
+                    }
+                    match fetch_siconfi_rgf_year_with_client(c, &ibge_c, yr, current_year).await {
+                        OfficialFetchOutcome::Ingested { items, .. } => rgf_list.push(items),
+                        OfficialFetchOutcome::EntityOmissionVerified {
+                            reference_year,
+                            source_url,
+                            payload_sha256,
+                            ..
+                        } => rgf_empty = Some((reference_year.unwrap_or(yr), source_url, payload_sha256)),
+                        _ => {}
+                    }
+                }
+
+                let rreo_out = if !rreo_bundles.is_empty() {
+                    let latest = rreo_bundles.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
+                    let latest_yr = latest.rows[0].fiscal_year;
+                    let total_rows: usize = rreo_bundles.iter().map(|b| b.rows.len()).sum();
+                    OfficialFetchOutcome::Ingested {
+                        reference_year: Some(latest_yr),
+                        source_url: latest.source_url.clone(),
+                        payload_sha256: latest.payload_sha256.clone(),
+                        detail: format!(
+                            "SICONFI RREO Anexos 01/02 ({} anos, última safra {}): {total_rows} funções LOA reais (budget_basis=loa_authorized).",
+                            rreo_bundles.len(),
+                            latest.reference_period
+                        ),
+                        items: rreo_bundles,
+                    }
+                } else if let Some((yr, url, hash)) = rreo_empty {
+                    OfficialFetchOutcome::EntityOmissionVerified {
+                        reference_year: Some(yr),
+                        source_url: url,
+                        payload_sha256: hash,
+                        detail: format!("Omissão verificada: município sem RREO publicado no SICONFI ({yr})."),
+                    }
+                } else {
+                    OfficialFetchOutcome::SourceUnavailable {
+                        source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge_c}"),
+                        detail: String::from("API SICONFI RREO temporariamente indisponível."),
+                    }
+                };
+
+                let rgf_out = if !rgf_list.is_empty() {
+                    let latest = rgf_list.iter().max_by_key(|m| m.fiscal_year).unwrap();
+                    let latest_yr = latest.fiscal_year;
+                    let cnt = rgf_list.len();
+                    OfficialFetchOutcome::Ingested {
+                        reference_year: Some(latest_yr),
+                        source_url: format!(
+                            "{SICONFI_RGF_BASE}?an_exercicio={latest_yr}&in_periodicidade=Q&nr_periodo=3&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge_c}"
+                        ),
+                        payload_sha256: sha256_hex(latest.reference_period.as_bytes()),
+                        detail: format!(
+                            "SICONFI RGF Poder Executivo ({cnt} anos, última safra {}).",
+                            latest.reference_period
+                        ),
+                        items: rgf_list,
+                    }
+                } else if let Some((yr, url, hash)) = rgf_empty {
+                    OfficialFetchOutcome::EntityOmissionVerified {
+                        reference_year: Some(yr),
+                        source_url: url,
+                        payload_sha256: hash,
+                        detail: format!("Omissão verificada: município sem RGF publicado no SICONFI ({yr})."),
+                    }
+                } else {
+                    OfficialFetchOutcome::SourceUnavailable {
+                        source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge_c}"),
+                        detail: String::from("API SICONFI RGF temporariamente indisponível."),
+                    }
+                };
+
+                (tid_c, rreo_out, rgf_out)
+            });
+        }
+
+        let batch_outcomes = match results.len() {
+            0 => Vec::new(),
+            1 => vec![results.pop().unwrap().await],
+            2 => {
+                let f1 = results.pop().unwrap();
+                let f0 = results.pop().unwrap();
+                let (r0, r1) = tokio::join!(f0, f1);
+                vec![r0, r1]
+            }
+            3 => {
+                let f2 = results.pop().unwrap();
+                let f1 = results.pop().unwrap();
+                let f0 = results.pop().unwrap();
+                let (r0, r1, r2) = tokio::join!(f0, f1, f2);
+                vec![r0, r1, r2]
+            }
+            _ => {
+                let f3 = results.pop().unwrap();
+                let f2 = results.pop().unwrap();
+                let f1 = results.pop().unwrap();
+                let f0 = results.pop().unwrap();
+                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+                vec![r0, r1, r2, r3]
+            }
+        };
+
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            for (tid, rreo_out, rgf_out) in &batch_outcomes {
+                let (rreo_ref_p, rreo_prov) = match rreo_out {
+                    OfficialFetchOutcome::Ingested { items, .. } => {
+                        for b in items {
+                            report.loa_rows_upserted +=
+                                persist_siconfi_rreo_rows_db(tx, tid, &b.rows, &b.source_url, &now)?;
+                            if let Some(ref s1) = b.summary_01 {
+                                report.rreo_01_indicators_upserted +=
+                                    persist_siconfi_rreo_01_indicators_db(
+                                        tx,
+                                        tid,
+                                        s1,
+                                        &b.source_url,
+                                        &now,
+                                    )?;
+                            }
+                        }
+                        report.rreo_municipalities_ingested += 1;
+                        let latest = items.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
+                        (Some(latest.reference_period.as_str()), latest.is_provisional)
+                    }
+                    OfficialFetchOutcome::Inapplicable { .. } => {
+                        report.rreo_municipalities_inapplicable += 1;
+                        (None, false)
+                    }
+                    OfficialFetchOutcome::EntityOmissionVerified { .. } => {
+                        report.rreo_municipalities_omission_verified += 1;
+                        (None, false)
+                    }
+                    OfficialFetchOutcome::MeasuredZero { .. } => (None, false),
+                    OfficialFetchOutcome::SourceUnavailable { .. } => {
+                        report.rreo_municipalities_unavailable += 1;
+                        (None, false)
+                    }
+                };
+                let rreo_meta = ProvenanceMeta {
+                    source_total_records: None,
+                    is_truncated: false,
+                    reference_period: rreo_ref_p,
+                    is_provisional: rreo_prov,
+                    budget_basis: Some("loa_authorized"),
+                };
+                record_outcome_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "A",
+                    "siconfi_rreo",
+                    "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
+                    rreo_out,
+                    |bundles| bundles.iter().map(|b| b.rows.len() as i64).sum(),
+                    &now,
+                    &rreo_meta,
+                )?;
+
+                let (rgf_ref_p, rgf_prov) = match rgf_out {
+                    OfficialFetchOutcome::Ingested {
+                        items, source_url, ..
+                    } => {
+                        for m in items {
+                            report.rgf_indicators_upserted +=
+                                persist_siconfi_rgf_indicators_db(tx, tid, m, source_url, &now)?;
+                        }
+                        report.rgf_municipalities_ingested += 1;
+                        let latest = items.iter().max_by_key(|m| m.fiscal_year).unwrap();
+                        (Some(latest.reference_period.as_str()), latest.is_provisional)
+                    }
+                    _ => (None, false),
+                };
+                let rgf_meta = ProvenanceMeta {
+                    source_total_records: None,
+                    is_truncated: false,
+                    reference_period: rgf_ref_p,
+                    is_provisional: rgf_prov,
+                    budget_basis: None,
+                };
+                record_outcome_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "A",
+                    "siconfi_rgf",
+                    "Tesouro Nacional — SICONFI (RGF Poder Executivo)",
+                    rgf_out,
+                    |v| v.len() as i64,
+                    &now,
+                    &rgf_meta,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        if online {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+    }
+
+    report.transfers =
+        sync_tesouro_transferencias_db(db, raw_dir, online, uf_filter, &target_years).await?;
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +2153,158 @@ mod tests {
         assert_eq!(rows[0].committed_cents, 100_050);
         assert_eq!(rows[0].liquidated_cents, 90_025);
         assert_eq!(rows[0].paid_cents, 85_000);
+    }
+
+    #[test]
+    fn parses_rreo_01_02_and_rgf_with_provisional_flag() {
+        let rreo_02 = r#"{
+            "items": [
+                {"rotulo": "Total das Despesas Exceto Intra-Orçamentárias", "conta": "Educação", "coluna": "DOTAÇÃO ATUALIZADA (a)", "valor": 2000000.00},
+                {"rotulo": "Total das Despesas Exceto Intra-Orçamentárias", "conta": "Educação", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE (b)", "valor": 1800000.00},
+                {"rotulo": "Total das Despesas Exceto Intra-Orçamentárias", "conta": "Educação", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 1700000.00},
+                {"rotulo": "Total das Despesas Intra-Orçamentárias", "conta": "Educação", "coluna": "DOTAÇÃO ATUALIZADA (a)", "valor": 999999.00},
+                {"rotulo": "Total das Despesas Exceto Intra-Orçamentárias", "conta": "Saúde", "coluna": "DOTAÇÃO ATUALIZADA (a)", "valor": 1500000.00},
+                {"rotulo": "Total das Despesas Exceto Intra-Orçamentárias", "conta": "Saúde", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE (b)", "valor": 1400000.00}
+            ]
+        }"#.as_bytes();
+
+        let rows_b6 = parse_siconfi_rreo_02_rows(rreo_02, 2024, 6, 2026).expect("rreo02 b6");
+        assert_eq!(rows_b6.len(), 2);
+        assert_eq!(rows_b6[0].policy_domain_code, "educacao");
+        assert_eq!(rows_b6[0].authorized_cents, 200_000_000);
+        assert_eq!(rows_b6[0].committed_cents, 180_000_000);
+        assert_eq!(rows_b6[0].liquidated_cents, 170_000_000);
+        assert_eq!(rows_b6[0].reference_period, "2024-B6");
+        assert!(!rows_b6[0].is_provisional);
+
+        let rows_b4 = parse_siconfi_rreo_02_rows(rreo_02, 2026, 4, 2026).expect("rreo02 b4");
+        assert_eq!(rows_b4[0].reference_period, "2026-B4");
+        assert!(rows_b4[0].is_provisional);
+
+        let rreo_01 = r#"{
+            "items": [
+                {"cod_conta": "ReceitasExcetoIntraOrcamentarias", "coluna": "PREVISÃO ATUALIZADA (a)", "valor": 9400000.0},
+                {"cod_conta": "ReceitasExcetoIntraOrcamentarias", "coluna": "Até o Bimestre (c)", "valor": 9000000.0},
+                {"cod_conta": "DespesasExcetoIntraOrcamentarias", "coluna": "DOTAÇÃO ATUALIZADA (e)", "valor": 9700000.0},
+                {"cod_conta": "DespesasExcetoIntraOrcamentarias", "coluna": "DESPESAS PAGAS ATÉ O BIMESTRE (j)", "valor": 8500000.0}
+            ]
+        }"#.as_bytes();
+        let s1 = parse_siconfi_rreo_01_summary(rreo_01, 2024, 6, 2026)
+            .expect("rreo01")
+            .expect("some summary");
+        assert_eq!(s1.receita_realizada_brl, Some(9_000_000.0));
+        assert_eq!(s1.despesa_paga_brl, Some(8_500_000.0));
+
+        let rgf = r#"{
+            "items": [
+                {"cod_conta": "DespesaComPessoalTotal", "coluna": "% sobre a RCL Ajustada", "valor": 43.4},
+                {"cod_conta": "DividaConsolidadaLiquidaDemonstrativoSimplificado", "coluna": "% SOBRE A RCL AJUSTADA", "valor": 35.89}
+            ]
+        }"#.as_bytes();
+        let m_rgf = parse_siconfi_rgf_metrics(rgf, 2024, 3, "Q", 2026)
+            .expect("rgf")
+            .expect("some rgf");
+        assert_eq!(m_rgf.despesa_pessoal_rcl_pct, Some(43.4));
+        assert_eq!(m_rgf.dcl_rcl_pct, Some(35.89));
+        assert_eq!(m_rgf.reference_period, "2024-Q3");
+        assert!(!m_rgf.is_provisional);
+    }
+
+    #[test]
+    fn rreo_replaces_dca_without_double_counting_and_persists_transfers() {
+        let tmp = std::env::temp_dir().join(format!("capiba-siconfi-rreo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("test.db");
+        let stat_path = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat_path).expect("seed fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        let now = utc_now_iso();
+
+        // 1. Seed DCA para 2024 educacao com paid_cents = 80_000_000
+        db.in_transaction(|tx| {
+            persist_siconfi_loa_rows_db(
+                tx,
+                "br-pe-recife",
+                &[SiconfiLoaRow {
+                    policy_domain_code: "educacao",
+                    loa_function_code: "12",
+                    fiscal_year: 2024,
+                    authorized_cents: 90_000_000,
+                    committed_cents: 90_000_000,
+                    liquidated_cents: 85_000_000,
+                    paid_cents: 80_000_000,
+                }],
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/dca",
+                &now,
+            )
+        })
+        .expect("persist dca");
+
+        // 2. RREO-02 2024 para educacao deve substituir DCA, preservar paid_cents e gravar loa_authorized
+        db.in_transaction(|tx| {
+            persist_siconfi_rreo_rows_db(
+                tx,
+                "br-pe-recife",
+                &[SiconfiRreoLoaRow {
+                    policy_domain_code: "educacao",
+                    loa_function_code: "12",
+                    fiscal_year: 2024,
+                    authorized_cents: 120_000_000,
+                    committed_cents: 100_000_000,
+                    liquidated_cents: 95_000_000,
+                    reference_period: String::from("2024-B6"),
+                    is_provisional: false,
+                }],
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo",
+                &now,
+            )
+        })
+        .expect("persist rreo");
+
+        let row = db
+            .query_opt(
+                "SELECT COUNT(*), COALESCE(SUM(authorized_cents), 0), COALESCE(SUM(paid_cents), 0), MAX(budget_basis), MAX(reference_period)
+                 FROM budget_execution_loa
+                 WHERE territory_id = 'br-pe-recife' AND policy_domain_code = 'educacao' AND fiscal_year = 2024",
+                &[],
+            )
+            .expect("query loa")
+            .expect("row");
+        assert_eq!(row.get_i64(0).unwrap(), 1, "must not double count DCA + RREO");
+        assert_eq!(row.get_i64(1).unwrap(), 120_000_000);
+        assert_eq!(row.get_i64(2).unwrap(), 80_000_000);
+        assert_eq!(row.get_opt_string(3).unwrap().as_deref(), Some("loa_authorized"));
+        assert_eq!(row.get_opt_string(4).unwrap().as_deref(), Some("2024-B6"));
+
+        // 3. Parsing de tabmun + fundeb + transferenciamensalmunicipios
+        let tabmun = parse_tabmun_csv(b"2531;10565000000192;RECIFE                                       ;PE;2611606\n");
+        let fundeb = parse_tesouro_annual_matrix_csv(
+            "COD_MUN;Município;UF;Município - UF;Mês;2024;2025\n\
+             2531;Recife;PE;Recife - PE;1; 10.000.000,50 ; 11.000.000,00 \n\
+             2531;Recife;PE;Recife - PE;2; 5.000.000,25 ;  \n".as_bytes(),
+            &tabmun,
+            &[2024, 2025],
+            2026,
+        );
+        assert_eq!(fundeb.len(), 2);
+        assert!((fundeb[0].total_brl - 15_000_000.75).abs() < 0.01);
+        assert_eq!(fundeb[0].reference_period, "2024-M02");
+        assert!(fundeb[0].is_provisional);
+
+        let mensal = parse_tesouro_transferencia_mensal_csv(
+            "Município;UF;ANO;Mês;1º Decêndio;2º Decêndio;3º Decêndio;Item transferência;Transferência;\n\
+             Recife;PE;2026;09;1000.00;2000.00;3000.00;FPM;FPM;\n\
+             Recife;PE;2026;09;500.00;500.00;0.00;FPM;FUNDEB;\n".as_bytes(),
+            &tabmun,
+        );
+        assert_eq!(mensal.len(), 1);
+        assert!((mensal[0].total_brl - 7000.0).abs() < 0.01);
+        assert!((mensal[0].fpm_brl - 6000.0).abs() < 0.01);
+        assert!((mensal[0].fundeb_brl - 1000.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

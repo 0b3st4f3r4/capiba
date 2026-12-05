@@ -26,16 +26,19 @@ use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
 use capiba_etl::connectors::pncp::sync_pncp_and_qsa_with_limit_db;
 use capiba_etl::connectors::qsa::sync_qsa_for_contractors_db;
 use capiba_etl::connectors::senado::ingest_senado_mandates_db;
-use capiba_etl::connectors::siconfi::sync_siconfi_batch_db;
+use capiba_etl::connectors::siconfi::{
+    sync_siconfi_batch_db, sync_siconfi_rreo_batch_db, sync_tesouro_transferencias_db,
+};
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
 use capiba_etl::connectors::tse::{
-    TseDumpSyncInput, import_tse_candidates_csv_db, sync_tse_cycles_db, sync_tse_dump_db,
+    TseDumpSyncInput, import_tse_accounts_db, import_tse_candidates_csv_db, sync_tse_cycles_db,
+    sync_tse_dump_db,
 };
 use capiba_etl::corpus_bundle::{apply_corpus_bundle_db, export_corpus_bundle_db};
 use capiba_etl::lakehouse_sync::sync_lakehouse_from_db;
 use capiba_etl::maintenance::{
-    migrate_identity_db, purge_synthetic_db, re_enrich_offline_db,
+    dedupe_indicators_db, migrate_identity_db, purge_synthetic_db, re_enrich_offline_db,
 };
 use capiba_etl::national::orchestrator::{
     ActivateMunicipalityInput, DEFAULT_MIN_ACTIVATION_POPULATION,
@@ -135,6 +138,7 @@ async fn handle_subcommand() -> Option<i32> {
             | "sync-tse-dump"
             | "re-enrich-offline"
             | "sync-hero-bank"
+            | "dedupe-indicators"
     ) {
         return None;
     }
@@ -218,9 +222,11 @@ async fn handle_subcommand() -> Option<i32> {
             let mut postgres_url: Option<String> = None;
             let mut cand_zip: Option<PathBuf> = None;
             let mut votes_zip: Option<PathBuf> = None;
+            let mut accounts_zip: Option<PathBuf> = None;
             let mut year: Option<i64> = None;
             let mut expected_cand_sha256: Option<String> = None;
             let mut expected_votes_sha256: Option<String> = None;
+            let mut expected_accounts_sha256: Option<String> = None;
             let mut uf_filter: Option<String> = None;
 
             while let Some(arg) = raw_args.next() {
@@ -229,26 +235,34 @@ async fn handle_subcommand() -> Option<i32> {
                     "--postgres-url" => postgres_url = raw_args.next(),
                     "--cand-zip" => cand_zip = raw_args.next().map(PathBuf::from),
                     "--votes-zip" => votes_zip = raw_args.next().map(PathBuf::from),
+                    "--accounts-zip" => accounts_zip = raw_args.next().map(PathBuf::from),
                     "--year" => {
                         year = raw_args.next().and_then(|v| v.trim().parse::<i64>().ok());
                     }
                     "--expected-cand-sha256" => expected_cand_sha256 = raw_args.next(),
                     "--expected-votes-sha256" => expected_votes_sha256 = raw_args.next(),
+                    "--expected-accounts-sha256" => expected_accounts_sha256 = raw_args.next(),
                     "--uf" => uf_filter = raw_args.next(),
                     _ => {}
                 }
             }
 
             let pg_resolved = resolve_postgres_url(postgres_url.as_deref());
-            let (Some(cand), Some(yr)) = (cand_zip, year) else {
+            let Some(yr) = year else {
                 eprintln!(
-                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) --cand-zip <zip> [--votes-zip <zip>] --year <2022|2024|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>]"
+                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) [--cand-zip <zip>] [--votes-zip <zip>] [--accounts-zip <zip>] --year <2020|2022|2024|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>] [--expected-accounts-sha256 <hex>]"
                 );
                 return Some(1);
             };
+            if cand_zip.is_none() && accounts_zip.is_none() {
+                eprintln!(
+                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) [--cand-zip <zip>] [--accounts-zip <zip>] --year <2020|2022|2024|2026>"
+                );
+                return Some(1);
+            }
             if pg_resolved.as_ref().ok().and_then(|o| o.as_ref()).is_none() && db_path.is_none() {
                 eprintln!(
-                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) --cand-zip <zip> ..."
+                    "Uso: capiba-etl sync-tse-dump (--db <path> | --postgres-url <url>) [--cand-zip <zip>] ..."
                 );
                 return Some(1);
             }
@@ -262,11 +276,13 @@ async fn handle_subcommand() -> Option<i32> {
             };
 
             let input = TseDumpSyncInput {
-                cand_zip: &cand,
+                cand_zip: cand_zip.as_deref(),
                 votes_zip: votes_zip.as_deref(),
+                accounts_zip: accounts_zip.as_deref(),
                 year: yr,
                 expected_cand_sha256: expected_cand_sha256.as_deref(),
                 expected_votes_sha256: expected_votes_sha256.as_deref(),
+                expected_accounts_sha256: expected_accounts_sha256.as_deref(),
                 uf_filter: uf_filter.as_deref(),
             };
             match sync_tse_dump_db(&db, &input) {
@@ -326,6 +342,46 @@ async fn handle_subcommand() -> Option<i32> {
                 }
                 Err(err) => {
                     eprintln!("Erro ao executar re-enrich-offline: {err}");
+                    Some(1)
+                }
+            }
+        }
+        "dedupe-indicators" => {
+            let mut db_path: Option<PathBuf> = None;
+            let mut postgres_url: Option<String> = None;
+            let mut dry_run = false;
+
+            while let Some(arg) = raw_args.next() {
+                match arg.as_str() {
+                    "--db" | "--db-path" => db_path = raw_args.next().map(PathBuf::from),
+                    "--postgres-url" => postgres_url = raw_args.next(),
+                    "--dry-run" => dry_run = true,
+                    _ => {}
+                }
+            }
+
+            let pg_resolved = resolve_postgres_url(postgres_url.as_deref());
+            if pg_resolved.as_ref().ok().and_then(|o| o.as_ref()).is_none() && db_path.is_none() {
+                eprintln!(
+                    "Uso: capiba-etl dedupe-indicators (--db <path> | --postgres-url <url>) [--dry-run]"
+                );
+                return Some(1);
+            }
+            let fallback_db = db_path.unwrap_or_else(|| PathBuf::from("data/capiba_brasil.db"));
+            let (db, db_label) = match open_cli_db(postgres_url.as_deref(), &fallback_db) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return Some(1);
+                }
+            };
+            match dedupe_indicators_db(&db, &db_label, dry_run) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Erro ao executar dedupe-indicators: {err}");
                     Some(1)
                 }
             }
@@ -393,6 +449,8 @@ async fn main() {
     let mut sync_sipia = false;
     let mut sync_ibge_9514 = false;
     let mut sync_siconfi = false;
+    let mut sync_siconfi_rreo = false;
+    let mut sync_tesouro_transferencias = false;
     let mut sync_cnes = false;
     let mut sync_amendments = false;
     let mut sync_cgu_sancoes = false;
@@ -403,6 +461,7 @@ async fn main() {
     let mut sync_inpe = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
+    let mut import_tse_accounts: Option<PathBuf> = None;
     let mut import_inep: Option<PathBuf> = None;
     let mut export_corpus_dir: Option<PathBuf> = None;
     let mut apply_corpus_dir: Option<PathBuf> = None;
@@ -450,6 +509,8 @@ async fn main() {
             "--sync-sipia" => sync_sipia = true,
             "--sync-ibge-9514" => sync_ibge_9514 = true,
             "--sync-siconfi" => sync_siconfi = true,
+            "--sync-siconfi-rreo" => sync_siconfi_rreo = true,
+            "--sync-tesouro-transferencias" => sync_tesouro_transferencias = true,
             "--sync-cnes" => sync_cnes = true,
             "--sync-amendments" => sync_amendments = true,
             "--sync-cgu-sancoes" => sync_cgu_sancoes = true,
@@ -473,6 +534,7 @@ async fn main() {
                 }
             }
             "--import-tse-cand" => import_tse_cand = args.next().map(PathBuf::from),
+            "--import-tse-accounts" => import_tse_accounts = args.next().map(PathBuf::from),
             "--import-inep" => import_inep = args.next().map(PathBuf::from),
             "--export-corpus-bundle" => export_corpus_dir = args.next().map(PathBuf::from),
             "--apply-corpus-bundle" => apply_corpus_dir = args.next().map(PathBuf::from),
@@ -675,6 +737,49 @@ async fn main() {
         }
     }
 
+    if sync_siconfi_rreo {
+        match sync_siconfi_rreo_batch_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+            batch_limit,
+            &tse_years,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar SICONFI RREO/RGF/Transferências: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_tesouro_transferencias {
+        match sync_tesouro_transferencias_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+            &tse_years,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Tesouro CKAN Transferências: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if sync_siconfi {
         match sync_siconfi_batch_db(&db, opts.online, city_uf.as_deref(), batch_limit).await {
             Ok(rep) => {
@@ -807,7 +912,7 @@ async fn main() {
                 return;
             }
             Err(err) => {
-                eprintln!("Erro ao sincronizar ciclos TSE (2022/2024/2026): {err}");
+                eprintln!("Erro ao sincronizar ciclos TSE (2020/2022/2024/2026): {err}");
                 std::process::exit(1);
             }
         }
@@ -942,6 +1047,19 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao importar CSV TSE: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(acc_path) = import_tse_accounts {
+        match import_tse_accounts_db(&db, &acc_path, tse_years.first().copied(), city_uf.as_deref()) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao importar Prestação de Contas TSE: {err}");
                 std::process::exit(1);
             }
         }

@@ -58,16 +58,16 @@ pub struct IpeaInpeSyncReport {
     pub inpe_payload_sha256: Option<String>,
 }
 
-/// Extrai o último ano disponível por município (`NIVNOME == "Municípios"` e `TERCODIGO` 7 dígitos).
-pub(crate) fn parse_ipea_odata_latest(raw_bytes: &[u8]) -> HashMap<String, IpeaLatestPoint> {
+/// Extrai todos os anos disponíveis por município (`NIVNOME == "Municípios"` e `TERCODIGO` 7 dígitos).
+pub(crate) fn parse_ipea_odata_all_years(raw_bytes: &[u8]) -> Vec<IpeaLatestPoint> {
     let Ok(val) = serde_json::from_slice::<Value>(raw_bytes) else {
-        return HashMap::new();
+        return Vec::new();
     };
     let Some(items) = val.get("value").and_then(Value::as_array) else {
-        return HashMap::new();
+        return Vec::new();
     };
 
-    let mut latest: HashMap<String, IpeaLatestPoint> = HashMap::new();
+    let mut by_key: HashMap<(String, i64), IpeaLatestPoint> = HashMap::new();
     for it in items {
         let niv = it.get("NIVNOME").and_then(Value::as_str).unwrap_or("");
         if !niv.to_lowercase().contains("munic") {
@@ -93,18 +93,28 @@ pub(crate) fn parse_ipea_odata_latest(raw_bytes: &[u8]) -> HashMap<String, IpeaL
             continue;
         };
 
-        let replace = latest
-            .get(&ter)
-            .is_none_or(|cur| year >= cur.year);
+        by_key.insert(
+            (ter.clone(), year),
+            IpeaLatestPoint {
+                ibge7: ter,
+                year,
+                value: v,
+            },
+        );
+    }
+    let mut out: Vec<IpeaLatestPoint> = by_key.into_values().collect();
+    out.sort_by(|a, b| a.ibge7.cmp(&b.ibge7).then_with(|| a.year.cmp(&b.year)));
+    out
+}
+
+/// Extrai o último ano disponível por município (compatibilidade).
+#[cfg(test)]
+pub(crate) fn parse_ipea_odata_latest(raw_bytes: &[u8]) -> HashMap<String, IpeaLatestPoint> {
+    let mut latest: HashMap<String, IpeaLatestPoint> = HashMap::new();
+    for pt in parse_ipea_odata_all_years(raw_bytes) {
+        let replace = latest.get(&pt.ibge7).is_none_or(|cur| pt.year >= cur.year);
         if replace {
-            latest.insert(
-                ter.clone(),
-                IpeaLatestPoint {
-                    ibge7: ter,
-                    year,
-                    value: v,
-                },
-            );
+            latest.insert(pt.ibge7.clone(), pt);
         }
     }
     latest
@@ -176,7 +186,7 @@ pub struct IpeaSeriesSpec<'a> {
     pub unit: &'static str,
     pub source_name: &'static str,
     pub source_url: &'a str,
-    pub points: &'a HashMap<String, IpeaLatestPoint>,
+    pub points: &'a [IpeaLatestPoint],
 }
 
 pub fn persist_ipea_series_db(
@@ -208,8 +218,8 @@ pub fn persist_ipea_series_db(
 
     db.in_transaction(|tx| {
         for spec in series {
-            for (ibge7, pt) in spec.points {
-                let Some(tid) = mun_by_ibge.get(ibge7) else {
+            for pt in spec.points {
+                let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
                     continue;
                 };
                 tx.execute(
@@ -412,21 +422,21 @@ pub async fn sync_ipea_inpe_db(
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ipea_odata_latest(b)
+                parse_ipea_odata_all_years(b)
             })
             .unwrap_or_default();
         let m_gini = b_gini
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ipea_odata_latest(b)
+                parse_ipea_odata_all_years(b)
             })
             .unwrap_or_default();
         let m_homic = b_homic
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ipea_odata_latest(b)
+                parse_ipea_odata_all_years(b)
             })
             .unwrap_or_default();
 
@@ -510,11 +520,16 @@ mod tests {
     fn parses_ipea_and_inpe_fixtures_and_persists_indicators() {
         let ipea_json = r#"{
             "value": [
+                {"TERCODIGO": "2611606", "NIVNOME": "Municípios", "VALDATA": "2000-01-01T00:00:00-02:00", "VALVALOR": 0.690},
                 {"TERCODIGO": "2611606", "NIVNOME": "Municípios", "VALDATA": "2010-01-01T00:00:00-02:00", "VALVALOR": 0.772},
                 {"TERCODIGO": "26", "NIVNOME": "Estados", "VALDATA": "2010-01-01", "VALVALOR": 0.673}
             ]
         }"#
         .as_bytes();
+        let ipea_all = parse_ipea_odata_all_years(ipea_json);
+        assert_eq!(ipea_all.len(), 2);
+        assert_eq!(ipea_all[0].year, 2000);
+        assert_eq!(ipea_all[1].year, 2010);
         let ipea_map = parse_ipea_odata_latest(ipea_json);
         assert_eq!(ipea_map.len(), 1);
         assert_eq!(ipea_map.get("2611606").unwrap().year, 2010);
@@ -550,12 +565,12 @@ lat,lon,data_pas,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
                 unit: "indice_0_1",
                 source_name: "IPEA IDHM",
                 source_url: IPEA_IDHM_URL,
-                points: &ipea_map,
+                points: &ipea_all,
             }],
             &sha256_hex(ipea_json),
         )
         .expect("persist ipea");
-        assert_eq!((it, iu), (1, 1));
+        assert_eq!((it, iu), (1, 2));
 
         let (qt, qu) = persist_inpe_queimadas_db(
             &db,

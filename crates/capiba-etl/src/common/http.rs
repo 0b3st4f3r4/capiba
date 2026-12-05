@@ -210,3 +210,68 @@ pub async fn stream_download_to_cache(
     }
     Err(last_err)
 }
+
+/// Lista entradas de um diretório `ftp://` usando `/usr/bin/curl` (sem invocação de shell).
+pub fn list_ftp_dir_curl(ftp_dir_url: &str) -> Result<Vec<String>, String> {
+    if !ftp_dir_url.starts_with("ftp://") {
+        return Err(String::from("Apenas URLs ftp:// são suportadas por list_ftp_dir_curl."));
+    }
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "--list-only", "--max-time", "30", ftp_dir_url])
+        .output()
+        .map_err(|e| format!("Falha ao executar curl --list-only em {ftp_dir_url}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl --list-only em {ftp_dir_url} retornou status {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Baixa um arquivo `ftp://` em streaming via `curl` com escrita atômica e cálculo de SHA-256.
+pub fn stream_download_ftp_curl(ftp_url: &str, dest_path: &Path) -> Result<String, String> {
+    if !ftp_url.starts_with("ftp://") {
+        return Err(String::from("Apenas URLs ftp:// são suportadas por stream_download_ftp_curl."));
+    }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Falha ao criar cache {}: {e}", parent.display()))?;
+    }
+    let part_path = dest_path.with_extension("part");
+    let _ = std::fs::remove_file(&part_path);
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "1800",
+            "-o",
+            &part_path.to_string_lossy(),
+            ftp_url,
+        ])
+        .output()
+        .map_err(|e| format!("Falha ao executar curl em {ftp_url}: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "curl em {ftp_url} falhou ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let sha = crate::common::hash::sha256_file(&part_path)
+        .map_err(|e| format!("Falha ao calcular SHA-256 de {}: {e}", part_path.display()))?;
+    std::fs::rename(&part_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("Erro ao promover cache {}: {e}", dest_path.display())
+    })?;
+    Ok(sha)
+}

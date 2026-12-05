@@ -4,7 +4,9 @@
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::sql_db::{SqlExec, SqliteConnRef};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_with_meta_db,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,34 @@ pub fn record_outcome_provenance_db<T, F>(
 where
     F: FnOnce(&T) -> i64,
 {
+    record_outcome_provenance_with_meta_db(
+        db,
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        outcome,
+        count_fn,
+        checked_at,
+        &ProvenanceMeta::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_outcome_provenance_with_meta_db<T, F>(
+    db: &impl SqlExec,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    outcome: &OfficialFetchOutcome<T>,
+    count_fn: F,
+    checked_at: &str,
+    meta: &ProvenanceMeta<'_>,
+) -> StoreResult<()>
+where
+    F: FnOnce(&T) -> i64,
+{
     match outcome {
         OfficialFetchOutcome::Ingested {
             items,
@@ -61,7 +91,7 @@ where
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance_db(
+        } => upsert_data_provenance_with_meta_db(
             db,
             territory_id,
             axis_code,
@@ -74,13 +104,14 @@ where
             Some(payload_sha256.as_str()),
             detail,
             checked_at,
+            meta,
         ),
         OfficialFetchOutcome::MeasuredZero {
             reference_year,
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance_db(
+        } => upsert_data_provenance_with_meta_db(
             db,
             territory_id,
             axis_code,
@@ -93,13 +124,14 @@ where
             Some(payload_sha256.as_str()),
             detail,
             checked_at,
+            meta,
         ),
         OfficialFetchOutcome::Inapplicable {
             reference_year,
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance_db(
+        } => upsert_data_provenance_with_meta_db(
             db,
             territory_id,
             axis_code,
@@ -112,13 +144,14 @@ where
             Some(payload_sha256.as_str()),
             detail,
             checked_at,
+            meta,
         ),
         OfficialFetchOutcome::EntityOmissionVerified {
             reference_year,
             source_url,
             payload_sha256,
             detail,
-        } => upsert_data_provenance_db(
+        } => upsert_data_provenance_with_meta_db(
             db,
             territory_id,
             axis_code,
@@ -131,9 +164,10 @@ where
             Some(payload_sha256.as_str()),
             detail,
             checked_at,
+            meta,
         ),
         OfficialFetchOutcome::SourceUnavailable { source_url, detail } => {
-            upsert_data_provenance_db(
+            upsert_data_provenance_with_meta_db(
                 db,
                 territory_id,
                 axis_code,
@@ -146,6 +180,7 @@ where
                 None,
                 detail,
                 checked_at,
+                meta,
             )
         }
     }

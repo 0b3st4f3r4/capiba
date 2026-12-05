@@ -10,7 +10,7 @@ use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_db};
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +19,9 @@ use crate::common::bairro_match::slugify;
 use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, percent_encode_query};
-use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
+use crate::common::provenance::{
+    OfficialFetchOutcome, record_outcome_provenance_with_meta_db,
+};
 use crate::connectors::qsa::{
     QsaCompanyResult, fetch_rfb_qsa_for_cnpj, is_qsa_structurally_inapplicable,
     persist_qsa_company_result_db,
@@ -39,8 +41,9 @@ pub const PNCP_HALF_WINDOW_DAYS: i64 = 180;
 const PNCP_PAGE_SIZE: usize = 50;
 /// Tamanho de página reduzido usado no fallback automático após HTTP 422.
 pub const PNCP_FALLBACK_PAGE_SIZE: usize = 20;
-/// Limite superior de páginas ingeridas por janela (`pagina = 1..=totalPaginas.min(5)`).
-pub const PNCP_MAX_PAGES: usize = 5;
+/// Teto de segurança operacional de páginas por janela (sem truncamento silencioso: quando atingido,
+/// `territory_data_provenance.is_truncated` e `source_total_records` registram o recorte).
+pub const PNCP_SAFETY_MAX_PAGES: usize = 200;
 /// Número máximo de tentativas extras em respostas `HTTP 429 Too Many Requests`.
 pub const PNCP_MAX_429_RETRIES: usize = 3;
 /// Base do backoff exponencial em milissegundos para `HTTP 429`.
@@ -51,8 +54,6 @@ const PNCP_MAX_RETRY_DELAY_MS: u64 = 30_000;
 const PNCP_HTTP_TIMEOUT_SECS: u64 = 30;
 /// Pausa cortês entre consultas externas de QSA (BrasilAPI / Minha Receita).
 const QSA_POLITE_DELAY_MS: u64 = 350;
-/// Limite mínimo de contratos recentes para encerrar busca em janelas anteriores sem chamadas extras.
-const PNCP_ENOUGH_RECENT_CONTRACTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct PncpContract {
@@ -122,6 +123,14 @@ pub async fn fetch_pncp_contracts(
             };
         }
     };
+    if resp.status == 204 {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: String::from(
+                "Codd A-mark (applicable_unknown): API PNCP respondeu HTTP 204 sem corpo JSON — não é possível afirmar zero medido.",
+            ),
+        };
+    }
     if !(200..300).contains(&resp.status) {
         return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
@@ -283,6 +292,9 @@ pub struct RealPncpContract {
     pub start_date: String,
     pub end_date: Option<String>,
     pub fiscal_year: i64,
+    pub modalidade: Option<String>,
+    pub valor_estimado_cents: Option<i64>,
+    pub valor_homologado_cents: Option<i64>,
     pub source_url: String,
 }
 
@@ -721,6 +733,29 @@ pub fn parse_pncp_contracts_payload(
             .unwrap_or(2025);
 
         let sequencial = it.get("sequencialContrato").and_then(Value::as_i64);
+        let modalidade = it
+            .get("modalidadeNome")
+            .or_else(|| it.get("modalidadeCompra"))
+            .or_else(|| it.pointer("/tipoContrato/nome"))
+            .or_else(|| it.pointer("/categoriaProcesso/nome"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let valor_estimado_cents = it
+            .get("valorTotalEstimado")
+            .or_else(|| it.get("valorEstimado"))
+            .or_else(|| it.get("valorInicial"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 100.0).round() as i64);
+        let valor_homologado_cents = it
+            .get("valorTotalHomologado")
+            .or_else(|| it.get("valorHomologado"))
+            .or_else(|| it.get("valorGlobal"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 100.0).round() as i64);
         let domain = classify_policy_domain(&object_summary, unidade_name.as_deref());
         let supplier_kind = infer_supplier_entity_kind(&supplier_name);
         let source_url =
@@ -744,6 +779,9 @@ pub fn parse_pncp_contracts_payload(
             start_date,
             end_date,
             fiscal_year,
+            modalidade,
+            valor_estimado_cents,
+            valor_homologado_cents,
             source_url,
         });
     }
@@ -841,10 +879,10 @@ async fn resolve_municipal_cnpj(ibge_code: &str, mun_name: &str, uf: &str) -> Op
     resolve_municipal_cnpj_via_pncp_orgaos(ibge_code, mun_name, uf).await
 }
 
-/// Classifica o resultado de janelas PNCP sem contratos coletados:
-/// - Qualquer erro HTTP (422, 429, 5xx) ou timeout mantém `SourceUnavailable` (nunca penaliza);
-/// - Município <= 20 mil hab (Lei 14.133/2021 art. 176) ou HTTP 204/sem confirmação JSON completa -> `MeasuredZero`;
-/// - Todas as janelas com HTTP 200 JSON explícito (`totalRegistros = 0`) em ente sujeito à obrigação -> `EntityOmissionVerified`.
+/// Classifica resultado vazio no PNCP segundo os 4 estados epistêmicos (Codd):
+/// - Erro HTTP / timeout em qualquer janela ou ausência de confirmação JSON (HTTP 204/vazio) -> `SourceUnavailable` (Codd A-mark);
+/// - Município <= 20 mil hab (Lei 14.133/2021 art. 176) -> `Inapplicable` (Codd I-mark);
+/// - Todas as janelas com HTTP 200 JSON explícito (`totalRegistros = 0`) em ente > 20k hab -> `EntityOmissionVerified`.
 pub(crate) fn classify_pncp_empty_windows(
     cnpj_orgao: &str,
     population: Option<f64>,
@@ -871,12 +909,22 @@ pub(crate) fn classify_pncp_empty_windows(
         .collect();
 
     if population.is_some_and(|p| p <= 20_000.0) {
-        return OfficialFetchOutcome::MeasuredZero {
+        return OfficialFetchOutcome::Inapplicable {
             reference_year: Some(yr),
             source_url: url,
             payload_sha256: hash,
             detail: format!(
-                "Município <= 20 mil habitantes (Lei 14.133/2021 art. 176): consulta PNCP para CNPJ {cnpj_orgao} retornou 0 contratos nas janelas {} (zero medido, sem omissão legal).",
+                "Codd I-mark (inapplicable): município <= 20 mil habitantes (Lei 14.133/2021 art. 176) com 0 contratos no PNCP (CNPJ {cnpj_orgao}, janelas {}).",
+                years_list.join("/")
+            ),
+        };
+    }
+
+    if population.is_none() {
+        return OfficialFetchOutcome::SourceUnavailable {
+            source_url: url,
+            detail: format!(
+                "Codd A-mark (applicable_unknown): população municipal ausente para verificar isenção do art. 176 (Lei 14.133/2021) para CNPJ {cnpj_orgao} nas janelas {}.",
                 years_list.join("/")
             ),
         };
@@ -886,12 +934,10 @@ pub(crate) fn classify_pncp_empty_windows(
         .iter()
         .all(|(_, _, _, explicit_json)| *explicit_json)
     {
-        return OfficialFetchOutcome::MeasuredZero {
-            reference_year: Some(yr),
+        return OfficialFetchOutcome::SourceUnavailable {
             source_url: url,
-            payload_sha256: hash,
             detail: format!(
-                "Consulta PNCP para CNPJ {cnpj_orgao} retornou HTTP 204/corpo vazio nas janelas {} sem confirmação JSON integral de omissão (zero medido).",
+                "Codd A-mark (applicable_unknown): consulta PNCP para CNPJ {cnpj_orgao} retornou HTTP 204/corpo vazio nas janelas {} sem confirmação JSON integral — não é possível afirmar zero medido.",
                 years_list.join("/")
             ),
         };
@@ -1155,7 +1201,7 @@ where
         let json_total_paginas = meta
             .as_ref()
             .and_then(|v| v.get("totalPaginas").and_then(Value::as_u64))
-            .map(|p| (p as usize).clamp(1, PNCP_MAX_PAGES));
+            .map(|p| (p as usize).clamp(1, PNCP_SAFETY_MAX_PAGES));
         let raw_items_empty = meta
             .as_ref()
             .and_then(|v| v.get("data").and_then(Value::as_array))
@@ -1387,9 +1433,6 @@ where
                     if seen_pncp_ids.insert(ct.pncp_id.clone()) {
                         collected.push(ct);
                     }
-                }
-                if collected.len() >= PNCP_ENOUGH_RECENT_CONTRACTS {
-                    break;
                 }
             }
             WindowPageOutcome::Empty {
@@ -1648,15 +1691,24 @@ pub fn persist_city_pncp_contracts_db(
         } else {
             c.source_url.as_str()
         };
+        let meta_json = serde_json::json!({
+            "modalidade": c.modalidade,
+            "valor_estimado_cents": c.valor_estimado_cents,
+            "valor_homologado_cents": c.valor_homologado_cents,
+            "orgao_cnpj": c.orgao_cnpj,
+            "orgao_name": c.orgao_name,
+            "unidade_name": c.unidade_name,
+        })
+        .to_string();
 
         tx.execute(
             "INSERT INTO public_contracts (
                 id, contract_number, contractor_id, authority_unit_id, territory_id,
                 policy_domain_code, object_summary, initial_value_cents,
                 amendments_value_cents, paid_value_cents, start_date, end_date,
-                status, source_name, source_url, updated_at
+                status, source_name, source_url, metadata_json, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, 'active',
-                       'PNCP — Portal Nacional de Contratações Públicas (Oficial)', ?12, ?13)
+                       'PNCP — Portal Nacional de Contratações Públicas (Oficial)', ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 contract_number = excluded.contract_number,
                 contractor_id = excluded.contractor_id,
@@ -1668,6 +1720,7 @@ pub fn persist_city_pncp_contracts_db(
                 start_date = excluded.start_date,
                 end_date = excluded.end_date,
                 source_url = excluded.source_url,
+                metadata_json = excluded.metadata_json,
                 updated_at = excluded.updated_at",
             &[
                 SqlParam::from(&ct_id),
@@ -1682,6 +1735,7 @@ pub fn persist_city_pncp_contracts_db(
                 SqlParam::from(&c.start_date),
                 SqlParam::from(c.end_date.as_deref()),
                 SqlParam::from(contract_url),
+                SqlParam::from(&meta_json),
                 SqlParam::from(now),
             ],
         )?;
@@ -1691,6 +1745,16 @@ pub fn persist_city_pncp_contracts_db(
     Ok((seen_contractors.len(), contracts_upserted))
 }
 
+fn extract_pncp_source_total(detail: &str, persisted_count: usize) -> Option<i64> {
+    if let Some(prefix) = detail.split(" registros totais").next()
+        && let Some(num_str) = prefix.rsplit("; ").next()
+        && let Ok(n) = num_str.trim().parse::<i64>()
+    {
+        return Some(n.max(persisted_count as i64));
+    }
+    Some(persisted_count as i64)
+}
+
 fn record_pncp_provenance_db(
     tx: &impl SqlExec,
     mun_tid: &str,
@@ -1698,7 +1762,30 @@ fn record_pncp_provenance_db(
     persisted_count: usize,
     checked_at: &str,
 ) -> StoreResult<()> {
-    record_outcome_provenance_db(
+    let meta = match outcome {
+        OfficialFetchOutcome::Ingested { detail, .. } => {
+            let src_tot = extract_pncp_source_total(detail, persisted_count);
+            let truncated = src_tot.is_some_and(|t| t > persisted_count as i64);
+            ProvenanceMeta {
+                source_total_records: src_tot,
+                is_truncated: truncated,
+                reference_period: None,
+                is_provisional: false,
+                budget_basis: None,
+            }
+        }
+        OfficialFetchOutcome::EntityOmissionVerified { .. }
+        | OfficialFetchOutcome::Inapplicable { .. }
+        | OfficialFetchOutcome::MeasuredZero { .. } => ProvenanceMeta {
+            source_total_records: Some(0),
+            is_truncated: false,
+            reference_period: None,
+            is_provisional: false,
+            budget_basis: None,
+        },
+        OfficialFetchOutcome::SourceUnavailable { .. } => ProvenanceMeta::default(),
+    };
+    record_outcome_provenance_with_meta_db(
         tx,
         mun_tid,
         "A",
@@ -1707,6 +1794,7 @@ fn record_pncp_provenance_db(
         outcome,
         |_| persisted_count as i64,
         checked_at,
+        &meta,
     )
 }
 
@@ -2279,6 +2367,9 @@ mod tests {
             start_date: String::from("2026-01-10"),
             end_date: Some(String::from("2027-01-09")),
             fiscal_year: 2026,
+            modalidade: Some(String::from("Pregão Eletrônico")),
+            valor_estimado_cents: Some(52_000_000),
+            valor_homologado_cents: Some(50_000_000),
             source_url: String::from("https://pncp.gov.br/app/contratos/10565000000192/2026/254"),
         }];
 
@@ -2401,7 +2492,7 @@ mod tests {
             OfficialFetchOutcome::SourceUnavailable { .. }
         ));
 
-        // 2. Município <= 20k hab (Lei 14.133/2021 art. 176) -> MeasuredZero
+        // 2. Município <= 20k hab (Lei 14.133/2021 art. 176) -> Inapplicable (Codd I-mark)
         let small_mun = classify_pncp_empty_windows(
             "10565000000192",
             Some(12_000.0),
@@ -2411,9 +2502,9 @@ mod tests {
             "https://pncp.gov.br/2026",
             "ok",
         );
-        assert!(matches!(small_mun, OfficialFetchOutcome::MeasuredZero { .. }));
+        assert!(matches!(small_mun, OfficialFetchOutcome::Inapplicable { .. }));
 
-        // 3. HTTP 204 sem confirmação JSON totalRegistros=0 -> MeasuredZero
+        // 3. HTTP 204 sem confirmação JSON totalRegistros=0 -> SourceUnavailable (Codd A-mark)
         let http_204 = vec![
             (2026, String::from("https://pncp.gov.br/2026"), String::from("h1"), false),
             (2025, String::from("https://pncp.gov.br/2025"), String::from("h2"), true),
@@ -2428,7 +2519,7 @@ mod tests {
             "https://pncp.gov.br/2026",
             "ok",
         );
-        assert!(matches!(no_json, OfficialFetchOutcome::MeasuredZero { .. }));
+        assert!(matches!(no_json, OfficialFetchOutcome::SourceUnavailable { .. }));
 
         // 4. Todas as 3 janelas HTTP 200 JSON explícito com 0 contratos em ente > 20k hab -> EntityOmissionVerified
         let omission = classify_pncp_empty_windows(
@@ -2496,7 +2587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_429_splits_422_half_windows_and_bounds_pagination_to_5() {
+    async fn retries_429_splits_422_half_windows_and_paginates_all_pages() {
         let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
         let mut seen_urls: Vec<String> = Vec::new();
         let mut recorded_sleeps: Vec<Duration> = Vec::new();
@@ -2587,15 +2678,15 @@ mod tests {
         assert_eq!(recorded_sleeps, vec![Duration::from_millis(2_000)]);
         assert!(seen_urls.iter().all(|u| u.contains("cnpjOrgao=10565000000192")));
         assert!(seen_urls.iter().any(|u| u.contains("tamanhoPagina=20")));
-        // Paginação limitada a 1..=5 apesar de totalPaginas=8
-        assert!(seen_urls.iter().any(|u| u.contains("pagina=5&tamanhoPagina=20")));
-        assert!(!seen_urls.iter().any(|u| u.contains("pagina=6")));
+        // Paginação completa sem truncamento silencioso em 5 páginas (todas as 8 páginas ingeridas)
+        assert!(seen_urls.iter().any(|u| u.contains("pagina=8&tamanhoPagina=20")));
+        assert!(!seen_urls.iter().any(|u| u.contains("pagina=9")));
 
         match outcome {
             OfficialFetchOutcome::Ingested { items, .. } => {
-                assert_eq!(items.len(), 5);
+                assert_eq!(items.len(), 8);
             }
-            other => panic!("expected Ingested with 5 paginated items, got {other:?}"),
+            other => panic!("expected Ingested with 8 paginated items, got {other:?}"),
         }
     }
 }

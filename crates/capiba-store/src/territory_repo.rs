@@ -900,6 +900,15 @@ pub struct TerritoryProvenanceReportOut {
     pub sources: Vec<DataProvenanceEntryOut>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProvenanceMeta<'a> {
+    pub source_total_records: Option<i64>,
+    pub is_truncated: bool,
+    pub reference_period: Option<&'a str>,
+    pub is_provisional: bool,
+    pub budget_basis: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_data_provenance_db(
     db: &impl SqlExec,
@@ -914,6 +923,39 @@ pub fn upsert_data_provenance_db(
     payload_sha256: Option<&str>,
     detail: &str,
     checked_at: &str,
+) -> StoreResult<()> {
+    upsert_data_provenance_with_meta_db(
+        db,
+        territory_id,
+        axis_code,
+        source_code,
+        source_label,
+        status,
+        reference_year,
+        records_count,
+        source_url,
+        payload_sha256,
+        detail,
+        checked_at,
+        &ProvenanceMeta::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_data_provenance_with_meta_db(
+    db: &impl SqlExec,
+    territory_id: &str,
+    axis_code: &str,
+    source_code: &str,
+    source_label: &str,
+    status: &str,
+    reference_year: Option<i64>,
+    records_count: i64,
+    source_url: Option<&str>,
+    payload_sha256: Option<&str>,
+    detail: &str,
+    checked_at: &str,
+    meta: &ProvenanceMeta<'_>,
 ) -> StoreResult<()> {
     let prev: Option<crate::notifications_repo::PreviousProvenanceSnapshot> = db
         .query_opt(
@@ -935,14 +977,21 @@ pub fn upsert_data_provenance_db(
     db.execute(
         "INSERT INTO territory_data_provenance (
             territory_id, axis_code, source_code, source_label, status,
-            reference_year, records_count, source_url, payload_sha256, detail, checked_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            reference_year, records_count, source_total_records, is_truncated,
+            reference_period, is_provisional, budget_basis,
+            source_url, payload_sha256, detail, checked_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(territory_id, source_code) DO UPDATE SET
             axis_code = excluded.axis_code,
             source_label = excluded.source_label,
             status = excluded.status,
             reference_year = excluded.reference_year,
             records_count = excluded.records_count,
+            source_total_records = COALESCE(excluded.source_total_records, territory_data_provenance.source_total_records),
+            is_truncated = excluded.is_truncated,
+            reference_period = COALESCE(excluded.reference_period, territory_data_provenance.reference_period),
+            is_provisional = excluded.is_provisional,
+            budget_basis = COALESCE(excluded.budget_basis, territory_data_provenance.budget_basis),
             source_url = excluded.source_url,
             payload_sha256 = excluded.payload_sha256,
             detail = excluded.detail,
@@ -955,6 +1004,11 @@ pub fn upsert_data_provenance_db(
             SqlParam::from(status),
             SqlParam::from(reference_year),
             SqlParam::from(records_count.max(0)),
+            SqlParam::from(meta.source_total_records),
+            SqlParam::Int(i64::from(meta.is_truncated)),
+            SqlParam::from(meta.reference_period),
+            SqlParam::Int(i64::from(meta.is_provisional)),
+            SqlParam::from(meta.budget_basis),
             SqlParam::from(source_url),
             SqlParam::from(payload_sha256),
             SqlParam::from(detail),

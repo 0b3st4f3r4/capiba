@@ -684,6 +684,124 @@ pub async fn re_enrich_offline_db(
     Ok(report)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DedupeIndicatorsReport {
+    pub db_path: String,
+    pub dry_run: bool,
+    pub duplicate_groups: usize,
+    pub duplicate_rows_found: usize,
+    pub rows_deleted: usize,
+    pub sample_keys: Vec<String>,
+}
+
+fn indicator_source_priority(source_name: &str, unit: &str) -> u8 {
+    let is_canonical_source = source_name == "IBGE Censo Demográfico 2022 (API Oficial)"
+        || source_name == "IBGE Contas Municipais — PIB per capita 2021 (Oficial)"
+        || (!source_name.contains("Tabela 6805")
+            && !source_name.contains("Tabela 9543")
+            && !source_name.contains("Tabela 4714"));
+    let unit_score = if unit == "%" { 2 } else if unit == "pct" { 0 } else { 1 };
+    let src_score = if is_canonical_source { 10 } else { 0 };
+    src_score + unit_score
+}
+
+/// Remove duplicatas semânticas em `territory_indicators` por `(territory_id, metric_key, reference_year)`,
+/// preservando o registro canônico mais recente (`API Oficial` > aliases legados, depois `updated_at` / `id`).
+pub fn dedupe_indicators_db(
+    db: &CivicSqlDb,
+    db_label: &str,
+    dry_run: bool,
+) -> StoreResult<DedupeIndicatorsReport> {
+    use std::collections::HashMap;
+
+    db.init_schema()?;
+    let rows = db.query_rows(
+        "SELECT id, territory_id, metric_key, reference_year, unit, source_name, updated_at
+         FROM territory_indicators
+         ORDER BY territory_id ASC, metric_key ASC, reference_year ASC, id ASC",
+        &[],
+    )?;
+
+    #[derive(Clone)]
+    struct IndRow {
+        id: i64,
+        unit: String,
+        source_name: String,
+        updated_at: String,
+    }
+
+    let mut groups: HashMap<(String, String, i64), Vec<IndRow>> = HashMap::new();
+    for r in rows {
+        let id = r.get_i64(0)?;
+        let tid = r.get_string(1)?;
+        let key = r.get_string(2)?;
+        let year = r.get_i64(3)?;
+        let unit = r.get_string(4)?;
+        let source_name = r.get_string(5)?;
+        let updated_at = r.get_string(6)?;
+        groups
+            .entry((tid, key, year))
+            .or_default()
+            .push(IndRow {
+                id,
+                unit,
+                source_name,
+                updated_at,
+            });
+    }
+
+    let mut to_delete: Vec<i64> = Vec::new();
+    let mut duplicate_groups = 0_usize;
+    let mut sample_keys: Vec<String> = Vec::new();
+
+    for ((tid, key, year), mut list) in groups {
+        if list.len() <= 1 {
+            continue;
+        }
+        duplicate_groups += 1;
+        if sample_keys.len() < 12 {
+            sample_keys.push(format!("{tid}|{key}|{year} (x{})", list.len()));
+        }
+        list.sort_by(|a, b| {
+            indicator_source_priority(&b.source_name, &b.unit)
+                .cmp(&indicator_source_priority(&a.source_name, &a.unit))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        for dup in list.into_iter().skip(1) {
+            to_delete.push(dup.id);
+        }
+    }
+
+    let duplicate_rows_found = to_delete.len();
+    let mut rows_deleted = 0_usize;
+    if !dry_run && !to_delete.is_empty() {
+        db.in_transaction(|tx| {
+            for chunk in to_delete.chunks(200) {
+                let placeholders: Vec<String> =
+                    (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+                let sql = format!(
+                    "DELETE FROM territory_indicators WHERE id IN ({})",
+                    placeholders.join(", ")
+                );
+                let params: Vec<SqlParam> = chunk.iter().copied().map(SqlParam::Int).collect();
+                tx.execute(&sql, &params)?;
+                rows_deleted += chunk.len();
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(DedupeIndicatorsReport {
+        db_path: db_label.to_owned(),
+        dry_run,
+        duplicate_groups,
+        duplicate_rows_found,
+        rows_deleted,
+        sample_keys,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use capiba_store::db::open_connection;
@@ -1193,5 +1311,60 @@ mod tests {
         assert_eq!(rep.sample_municipalities[0].offline_sources_count, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dedupe_indicators_keeps_canonical_and_supports_dry_run() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators
+                 (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES
+                 ('br-pe-recife', 'saneamento_adequado_pct', 710000, 'pct', 2022, 'IBGE Censo Demográfico 2022 — Saneamento (Tabela 6805)', '2026-01-01T00:00:00Z'),
+                 ('br-pe-recife', 'saneamento_adequado_pct', 712500, '%', 2022, 'IBGE Censo Demográfico 2022 (API Oficial)', '2026-01-02T00:00:00Z'),
+                 ('br-pe-recife', 'pib_per_capita_brl', 350000000, 'BRL', 2021, 'IBGE Contas Municipais — PIB 2021 (Tabela 5938)', '2026-01-01T00:00:00Z'),
+                 ('br-pe-recife', 'pib_per_capita_brl', 351230000, 'BRL', 2021, 'IBGE Contas Municipais — PIB per capita 2021 (Oficial)', '2026-01-02T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let dry = dedupe_indicators_db(&db, ":memory:", true).expect("dry");
+        assert!(dry.dry_run);
+        assert_eq!(dry.duplicate_groups, 2);
+        assert_eq!(dry.duplicate_rows_found, 2);
+        assert_eq!(dry.rows_deleted, 0);
+
+        let rep = dedupe_indicators_db(&db, ":memory:", false).expect("apply");
+        assert!(!rep.dry_run);
+        assert_eq!(rep.duplicate_groups, 2);
+        assert_eq!(rep.rows_deleted, 2);
+
+        let kept = db
+            .query_rows(
+                "SELECT metric_key, source_name FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' ORDER BY metric_key ASC",
+                &[],
+            )
+            .expect("query");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].get_string(0).unwrap(), "pib_per_capita_brl");
+        assert_eq!(
+            kept[0].get_string(1).unwrap(),
+            "IBGE Contas Municipais — PIB per capita 2021 (Oficial)"
+        );
+        assert_eq!(kept[1].get_string(0).unwrap(), "saneamento_adequado_pct");
+        assert_eq!(
+            kept[1].get_string(1).unwrap(),
+            "IBGE Censo Demográfico 2022 (API Oficial)"
+        );
     }
 }

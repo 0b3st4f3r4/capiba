@@ -9,7 +9,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,15 +29,16 @@ pub const MAPA_OSC_DEFAULT_CSV_URL: &str =
     "https://mapaosc.ipea.gov.br/download/20260806_MOSC_baseDivulgacao.csv";
 pub const MAPA_OSC_API_BASE: &str = "https://mapaosc.ipea.gov.br/api/api";
 
-/// Limite determinístico de OSCs indexadas em `public_facilities` por município para preservar
-/// latência de resposta dos dossiês territoriais (o total real de OSCs ativas no município é
-/// sempre registrado em `territory_data_provenance.records_count`).
+/// Limite explícito de OSCs indexadas em `public_facilities` por município (amostragem priorizada
+/// para preservar latência; quando `indexed < total_active`, `territory_data_provenance` registra
+/// `source_total_records = total_active` e `is_truncated = 1` — zero truncamento silencioso).
 const MAX_OSCS_PER_MUNICIPALITY: usize = 200;
 
 /// Limite de OSCs cívicas pré-cadastradas como `pending` em `community_orgs` por município.
 const MAX_PRE_REGISTERED_ORGS_PER_MUN: usize = 15;
 
-/// Limite de consultas detalhadas via API REST do Mapa das OSCs por município no modo fallback.
+/// Limite explícito de consultas detalhadas via API REST do Mapa das OSCs por município no modo fallback
+/// (`territory_data_provenance` marca `is_truncated = 1` sempre que `total_geo > MAX_MAPA_OSC_API_SAMPLE_PER_MUN`).
 const MAX_MAPA_OSC_API_SAMPLE_PER_MUN: usize = 30;
 
 // =========================================================================
@@ -730,7 +731,24 @@ pub async fn sync_oscs_ipea_db(
             let indexed = selected_by_mun.get(&m.id).map(Vec::len).unwrap_or(0);
             if total_active > 0 {
                 muns_ingested += 1;
-                upsert_data_provenance_db(
+                let truncated = indexed < total_active;
+                let prov_meta = ProvenanceMeta {
+                    source_total_records: Some(total_active as i64),
+                    is_truncated: truncated,
+                    reference_period: None,
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                let detail = if truncated {
+                    format!(
+                        "{total_active} OSCs ativas oficiais identificadas no Mapa das OSCs/IPEA (amostragem explícita: {indexed}/{total_active} indexadas prioritariamente; is_truncated=1)."
+                    )
+                } else {
+                    format!(
+                        "{total_active} OSCs ativas oficiais identificadas no Mapa das OSCs/IPEA ({indexed} indexadas integralmente em equipamentos/rede cívica)."
+                    )
+                };
+                upsert_data_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
@@ -738,17 +756,23 @@ pub async fn sync_oscs_ipea_db(
                     source_label,
                     "ingested",
                     Some(2026),
-                    total_active as i64,
+                    indexed as i64,
                     Some(&used_url),
                     payload_hash.as_deref(),
-                    &format!(
-                        "{total_active} OSCs ativas oficiais identificadas no Mapa das OSCs/IPEA ({indexed} indexadas prioritariamente em equipamentos/rede cívica)."
-                    ),
+                    &detail,
                     &now,
+                    &prov_meta,
                 )?;
             } else if covered_muns.contains(&m.id) {
                 muns_measured_zero += 1;
-                upsert_data_provenance_db(
+                let prov_meta = ProvenanceMeta {
+                    source_total_records: Some(0),
+                    is_truncated: false,
+                    reference_period: None,
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
@@ -761,9 +785,10 @@ pub async fn sync_oscs_ipea_db(
                     payload_hash.as_deref(),
                     "Base oficial do Mapa das OSCs/IPEA consultada (HTTP 200) com 0 OSCs ativas cadastradas neste município (zero medido).",
                     &now,
+                    &prov_meta,
                 )?;
             } else {
-                upsert_data_provenance_db(
+                upsert_data_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
@@ -776,6 +801,7 @@ pub async fn sync_oscs_ipea_db(
                     None,
                     "Modo offline sem CSV/JSON em data/raw/oscs/ ou indisponibilidade temporária do portal IPEA Mapa das OSCs.",
                     &now,
+                    &ProvenanceMeta::default(),
                 )?;
             }
         }

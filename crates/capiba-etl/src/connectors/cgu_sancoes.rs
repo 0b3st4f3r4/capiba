@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
+};
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,12 +52,23 @@ pub struct CguSanctionsSyncReport {
     pub ceis_pj_records: usize,
     pub cnep_pj_records: usize,
     pub cepim_records: usize,
+    #[serde(default)]
+    pub ceaf_expulsions_total: usize,
     pub unique_sanctioned_cnpjs: usize,
     pub matched_contractors: usize,
     pub matched_osc_facilities: usize,
     pub territories_flagged: usize,
     pub payload_sha256: Option<String>,
     pub source_url: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CguCeafSummary {
+    pub total: usize,
+    pub federal_total: usize,
+    pub by_uf: HashMap<String, usize>,
+    pub by_sphere: HashMap<String, usize>,
+    pub by_organ: HashMap<String, usize>,
 }
 
 fn parse_brl_cents_opt(raw: Option<&str>) -> Option<i64> {
@@ -165,6 +178,189 @@ pub(crate) fn parse_cgu_ceis_cnep_csv(raw_bytes: &[u8], registry: &str) -> Vec<C
         });
     }
     out
+}
+
+/// Faz o parsing agregado Zero-PII do CSV do CEAF (Expulsões de Servidores Federais).
+/// Descarta integralmente nomes e CPFs de pessoas físicas, retendo apenas totais por UF e esfera.
+pub(crate) fn parse_cgu_ceaf_csv_aggregated(raw_bytes: &[u8]) -> CguCeafSummary {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return CguCeafSummary::default();
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+    let find_col = |names: &[&str]| names.iter().find_map(|&n| headers.get(n).copied());
+
+    let i_uf = find_col(&["uf_orgao_sancionador", "uf"]);
+    let i_esf = find_col(&["esfera_orgao_sancionador", "esfera"]);
+    let i_org = find_col(&["orgao_sancionador", "orgao_de_lotacao"]);
+    let i_cat = find_col(&["categoria_da_sancao", "tipo_de_sancao", "cadastro"]);
+
+    let mut summary = CguCeafSummary::default();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let get = |idx_opt: Option<usize>| -> String {
+            idx_opt
+                .and_then(|i| cols.get(i))
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default()
+        };
+        let cat = get(i_cat);
+        let uf = get(i_uf);
+        let esf = get(i_esf);
+        let org = get(i_org);
+        if cat.is_empty() && uf.is_empty() && esf.is_empty() && org.is_empty() {
+            continue;
+        }
+        summary.total += 1;
+        if esf.contains("FEDERAL") || esf == "F" {
+            summary.federal_total += 1;
+        }
+        if !esf.is_empty() {
+            *summary.by_sphere.entry(esf).or_insert(0) += 1;
+        }
+        if !org.is_empty() {
+            *summary.by_organ.entry(org).or_insert(0) += 1;
+        }
+        if uf.len() == 2 && uf.bytes().all(|b| b.is_ascii_alphabetic()) {
+            *summary.by_uf.entry(uf).or_insert(0) += 1;
+        }
+    }
+    summary
+}
+
+pub fn persist_cgu_ceaf_summary_db(
+    db: &CivicSqlDb,
+    summary: &CguCeafSummary,
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<usize> {
+    let now = utc_now_iso();
+    let known_terrs: HashSet<String> = db
+        .query_rows("SELECT id FROM territories WHERE level IN ('country', 'state')", &[])?
+        .into_iter()
+        .filter_map(|r| r.get_string(0).ok())
+        .collect();
+
+    let mut top_organs: Vec<(&String, &usize)> = summary.by_organ.iter().collect();
+    top_organs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    let top_organs_str: String = top_organs
+        .into_iter()
+        .take(5)
+        .map(|(o, c)| format!("{o}:{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, updated_at
+         ) VALUES (?1, ?2, ?3, 'expulsoes', 2026, 'CGU / Portal da Transparência — CEAF (Zero-PII Agregado)', ?4, ?5)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            updated_at = excluded.updated_at";
+
+    let mut ufs_touched = 0_usize;
+    db.in_transaction(|tx| {
+        if known_terrs.contains("br") {
+            for (k, v) in [
+                ("cgu_ceaf_expulsoes_total", summary.total),
+                ("cgu_ceaf_expulsoes_federal_total", summary.federal_total),
+            ] {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from("br"),
+                        SqlParam::from(k),
+                        SqlParam::Int(crate::common::scale_metric_x10000(v as f64)),
+                        SqlParam::from(source_url),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+            }
+            let detail = if top_organs_str.is_empty() {
+                format!(
+                    "{} expulsões agregadas por UF/órgão/esfera no CEAF (zero PII: nomes e CPFs descartados).",
+                    summary.total
+                )
+            } else {
+                format!(
+                    "{} expulsões agregadas por UF/órgão/esfera no CEAF (zero PII: nomes e CPFs descartados; principais órgãos: {top_organs_str}).",
+                    summary.total
+                )
+            };
+            let br_meta = ProvenanceMeta {
+                source_total_records: Some(summary.total as i64),
+                is_truncated: false,
+                reference_period: Some("2026"),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                "br",
+                "A",
+                "cgu_ceaf_expulsoes",
+                "CGU / Portal da Transparência — CEAF (Expulsões Agregadas Zero-PII)",
+                if summary.total > 0 { "ingested" } else { "measured_zero" },
+                Some(2026),
+                summary.total as i64,
+                Some(source_url),
+                Some(payload_sha256),
+                &detail,
+                &now,
+                &br_meta,
+            )?;
+        }
+        for (uf, &cnt) in &summary.by_uf {
+            let tid = format!("br-{}", uf.to_ascii_lowercase());
+            if !known_terrs.contains(&tid) {
+                continue;
+            }
+            ufs_touched += 1;
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(&tid),
+                    SqlParam::from("cgu_ceaf_expulsoes_uf_total"),
+                    SqlParam::Int(crate::common::scale_metric_x10000(cnt as f64)),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            let uf_meta = ProvenanceMeta {
+                source_total_records: Some(cnt as i64),
+                is_truncated: false,
+                reference_period: Some("2026"),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                &tid,
+                "A",
+                "cgu_ceaf_expulsoes",
+                "CGU / Portal da Transparência — CEAF (Expulsões Agregadas Zero-PII)",
+                "ingested",
+                Some(2026),
+                cnt as i64,
+                Some(source_url),
+                Some(payload_sha256),
+                &format!("{cnt} expulsões no CEAF vinculadas a órgãos sancionadores em {uf} (zero PII)."),
+                &now,
+                &uf_meta,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(ufs_touched)
 }
 
 /// Faz o parsing de CSV do CEPIM (entidades privadas sem fins lucrativos impedidas).
@@ -503,6 +699,7 @@ pub fn persist_cgu_sanctions_db(
         ceis_pj_records: ceis_cnt,
         cnep_pj_records: cnep_cnt,
         cepim_records: cepim_cnt,
+        ceaf_expulsions_total: 0,
         unique_sanctioned_cnpjs: by_cnpj.len(),
         matched_contractors,
         matched_osc_facilities,
@@ -512,7 +709,7 @@ pub fn persist_cgu_sanctions_db(
     })
 }
 
-/// Sincroniza CEIS, CNEP e CEPIM (CGU Portal da Transparência) com cache em `data/raw/cgu_sancoes/`.
+/// Sincroniza CEIS, CNEP, CEPIM e CEAF (CGU Portal da Transparência) com cache em `data/raw/cgu_sancoes/`.
 pub async fn sync_cgu_sancoes_db(
     db: &CivicSqlDb,
     raw_cache_dir: &Path,
@@ -564,7 +761,38 @@ pub async fn sync_cgu_sancoes_db(
     let cepim_bytes = read_first_csv_from_zip(&zip_paths[2])?;
     records.extend(parse_cgu_cepim_csv(&cepim_bytes));
 
-    persist_cgu_sanctions_db(db, &records, &combined_hash, &format!("{CGU_PORTAL_BASE}/ceis"))
+    let mut rep = persist_cgu_sanctions_db(
+        db,
+        &records,
+        &combined_hash,
+        &format!("{CGU_PORTAL_BASE}/ceis"),
+    )?;
+
+    // CEAF (Expulsões de Servidores — Zero-PII agregado por UF/esfera)
+    let ceaf_dest = cache_dir.join("ceaf.zip");
+    let mut ceaf_ready = ceaf_dest.is_file() && ceaf_dest.metadata().map(|m| m.len() > 22).unwrap_or(false);
+    if !ceaf_ready
+        && let Some(ref cli) = client
+        && download_cgu_registry_zip(cli, "ceaf", &ceaf_dest).await.is_ok()
+    {
+        ceaf_ready = true;
+    }
+    if ceaf_ready
+        && let Ok(ceaf_bytes) = read_first_csv_from_zip(&ceaf_dest)
+    {
+        let ceaf_sha = crate::common::hash::sha256_file(&ceaf_dest)
+            .unwrap_or_else(|_| sha256_hex(&ceaf_bytes));
+        let ceaf_summary = parse_cgu_ceaf_csv_aggregated(&ceaf_bytes);
+        let _ = persist_cgu_ceaf_summary_db(
+            db,
+            &ceaf_summary,
+            &ceaf_sha,
+            &format!("{CGU_PORTAL_BASE}/ceaf"),
+        )?;
+        rep.ceaf_expulsions_total = ceaf_summary.total;
+    }
+
+    Ok(rep)
 }
 
 #[cfg(test)]
@@ -656,5 +884,48 @@ mod tests {
             arquivos.push({"ano":"2026","mes":"12","dia":"04"});
         "#;
         assert_eq!(extract_latest_cgu_date_yyyymmdd(html).as_deref(), Some("20261204"));
+    }
+
+    #[test]
+    fn parses_ceaf_aggregated_zero_pii_by_uf_and_sphere() {
+        let ceaf_csv = "\
+\"CADASTRO\";\"CÓDIGO DA SANÇÃO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME DO SANCIONADO\";\"CATEGORIA DA SANÇÃO\";\"CARGO EFETIVO\";\"ÓRGÃO DE LOTAÇÃO\";\"ÓRGÃO SANCIONADOR\";\"UF ÓRGÃO SANCIONADOR\";\"ESFERA ÓRGÃO SANCIONADOR\"
+\"CEAF\";\"9001\";\"F\";\"***.433.393-**\";\"FULANO EXPULSO\";\"DEMISSAO\";\"AUDITOR\";\"MINISTERIO X\";\"CGU\";\"PE\";\"Federal\"
+\"CEAF\";\"9002\";\"F\";\"***.999.111-**\";\"BELTRANO EXPULSO\";\"CASSACAO\";\"TECNICO\";\"INSS\";\"MPS\";\"SP\";\"Federal\"
+";
+        let sum = parse_cgu_ceaf_csv_aggregated(ceaf_csv.as_bytes());
+        assert_eq!(sum.total, 2);
+        assert_eq!(sum.federal_total, 2);
+        assert_eq!(sum.by_uf.get("PE"), Some(&1));
+        assert_eq!(sum.by_uf.get("SP"), Some(&1));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let touched = persist_cgu_ceaf_summary_db(&db, &sum, "abc", "https://portaldatransparencia.gov.br/download-de-dados/ceaf")
+            .expect("persist ceaf");
+        assert_eq!(touched, 1);
+
+        let pe_cnt: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe' AND metric_key = 'cgu_ceaf_expulsoes_uf_total'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(pe_cnt, 10_000);
     }
 }

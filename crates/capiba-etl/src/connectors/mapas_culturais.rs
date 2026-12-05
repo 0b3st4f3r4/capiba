@@ -14,7 +14,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde_json::{Value, json};
 
 use crate::common::bairro_match::{
@@ -26,9 +26,8 @@ use crate::common::http::{build_http_client, get_bytes_with_retry, percent_encod
 use crate::common::provenance::AxisBSyncReport;
 
 pub const MAPAS_CULTURAIS_API_URL: &str = "https://mapa.cultura.gov.br/api/space/find";
-const MAX_SPACES_PER_MUNICIPALITY: usize = 300;
+const MAX_UF_PAGES: usize = 100;
 const PAGE_SIZE: usize = 200;
-const MAX_UF_PAGES: usize = 30;
 
 #[derive(Debug, Clone)]
 pub struct CulturalSpaceRecord {
@@ -238,6 +237,7 @@ fn persist_municipality_spaces_db(
     db: &CivicSqlDb,
     mun: &TargetMunicipality,
     spaces: &[CulturalSpaceRecord],
+    source_truncated: bool,
     payload_sha256: &str,
     source_url: &str,
     now: &str,
@@ -259,7 +259,7 @@ fn persist_municipality_spaces_db(
 
         let mut inserted = 0_usize;
         let mut bairro_matches = 0_usize;
-        for rec in spaces.iter().take(MAX_SPACES_PER_MUNICIPALITY) {
+        for rec in spaces {
             let tid = bairro_idx.resolve(&mun.id, rec.bairro_raw.as_deref());
             if tid != mun.id {
                 bairro_matches += 1;
@@ -310,12 +310,12 @@ fn persist_municipality_spaces_db(
         }
 
         let status = if spaces.is_empty() {
-            "measured_zero"
+            "source_unavailable"
         } else {
             "ingested"
         };
         let detail = if spaces.is_empty() {
-            "Consulta Mapas Culturais / MinC concluída com 0 espaços cadastrados no município."
+            "Codd A-mark (applicable_unknown): portal voluntário Mapas Culturais / MinC retornou 0 espaços cadastrados para este município (não prova ausência de equipamentos culturais)."
                 .to_owned()
         } else {
             format!(
@@ -324,8 +324,15 @@ fn persist_municipality_spaces_db(
                 inserted
             )
         };
+        let prov_meta = ProvenanceMeta {
+            source_total_records: Some(spaces.len() as i64),
+            is_truncated: source_truncated,
+            reference_period: None,
+            is_provisional: false,
+            budget_basis: None,
+        };
 
-        upsert_data_provenance_db(
+        upsert_data_provenance_with_meta_db(
             tx,
             &mun.id,
             "B",
@@ -333,11 +340,12 @@ fn persist_municipality_spaces_db(
             "MinC — Rede Mapas Culturais (Espaços Culturais e Esportivos)",
             status,
             Some(2025),
-            spaces.len() as i64,
+            inserted as i64,
             Some(source_url),
             Some(payload_sha256),
             &detail,
             now,
+            &prov_meta,
         )?;
 
         Ok((inserted, bairro_matches))
@@ -347,13 +355,14 @@ fn persist_municipality_spaces_db(
 async fn fetch_uf_mapas_culturais(
     client: &reqwest::Client,
     uf: &str,
-) -> Result<(Vec<CulturalSpaceRecord>, String, String), String> {
+) -> Result<(Vec<CulturalSpaceRecord>, String, String, bool), String> {
     let mut all = Vec::new();
     let mut hasher_input = Vec::new();
     let uf_enc = percent_encode_query(uf);
     let first_url = format!(
         "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&@limit={PAGE_SIZE}&@page=1"
     );
+    let mut truncated = true;
 
     for page in 1..=MAX_UF_PAGES {
         let url = format!(
@@ -371,19 +380,20 @@ async fn fetch_uf_mapas_culturais(
         let n = chunk.len();
         all.extend(chunk);
         if n < PAGE_SIZE {
+            truncated = false;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
 
     let digest = sha256_hex(&hasher_input);
-    Ok((all, digest, first_url))
+    Ok((all, digest, first_url, truncated))
 }
 
 async fn fetch_municipality_mapas_culturais(
     client: &reqwest::Client,
     mun: &TargetMunicipality,
-) -> Result<(Vec<CulturalSpaceRecord>, String, String), String> {
+) -> Result<(Vec<CulturalSpaceRecord>, String, String, bool), String> {
     let mut all = Vec::new();
     let mut hasher_input = Vec::new();
     let mun_enc = percent_encode_query(&mun.name);
@@ -391,8 +401,9 @@ async fn fetch_municipality_mapas_culturais(
     let first_url = format!(
         "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&En_Municipio=ILIKE({mun_enc})&@limit={PAGE_SIZE}&@page=1"
     );
+    let mut truncated = true;
 
-    for page in 1..=3_usize {
+    for page in 1..=20_usize {
         let url = format!(
             "{MAPAS_CULTURAIS_API_URL}?@select=id,name,type,location,endereco,En_Bairro,En_Municipio,En_Estado,terms,isPublic,esferaPublica&En_Estado=EQ({uf_enc})&En_Municipio=ILIKE({mun_enc})&@limit={PAGE_SIZE}&@page={page}"
         );
@@ -407,13 +418,14 @@ async fn fetch_municipality_mapas_culturais(
         let chunk = parse_mapas_culturais_json_items(&body)?;
         let n = chunk.len();
         all.extend(chunk);
-        if n < PAGE_SIZE || all.len() >= MAX_SPACES_PER_MUNICIPALITY {
+        if n < PAGE_SIZE {
+            truncated = false;
             break;
         }
     }
 
     let digest = sha256_hex(&hasher_input);
-    Ok((all, digest, first_url))
+    Ok((all, digest, first_url, truncated))
 }
 
 pub fn import_mapas_culturais_json(
@@ -494,6 +506,7 @@ pub fn import_mapas_culturais_json_db(
             db,
             mun,
             &spaces,
+            false,
             &digest,
             MAPAS_CULTURAIS_API_URL,
             &now,
@@ -565,7 +578,7 @@ pub async fn sync_mapas_culturais_db(
         for mun in &selected {
             let detail =
                 "Modo offline: execute `capiba-etl --online --sync-mapas-culturais` ou `--import-mapas-culturais <json>`.";
-            upsert_data_provenance_db(
+            upsert_data_provenance_with_meta_db(
                 db,
                 &mun.id,
                 "B",
@@ -578,6 +591,7 @@ pub async fn sync_mapas_culturais_db(
                 None,
                 detail,
                 &now,
+                &ProvenanceMeta::default(),
             )?;
         }
         rep.detail = format!("{} municípios marcados como pendentes (modo offline).", selected.len());
@@ -592,19 +606,20 @@ pub async fn sync_mapas_culturais_db(
     if selected.len() <= 5 {
         for mun in &selected {
             match fetch_municipality_mapas_culturais(&client, mun).await {
-                Ok((spaces, digest, src_url)) => {
+                Ok((spaces, digest, src_url, truncated)) => {
                     rep.records_read += spaces.len();
                     let (ins, b_matches) = persist_municipality_spaces_db(
                         db,
                         mun,
                         &spaces,
+                        truncated,
                         &digest,
                         &src_url,
                         &now,
                     )?;
                     rep.bairro_matches += b_matches;
                     if spaces.is_empty() {
-                        rep.municipalities_measured_zero += 1;
+                        rep.municipalities_unavailable += 1;
                     } else {
                         rep.municipalities_ingested += 1;
                         rep.facilities_upserted += ins;
@@ -612,7 +627,7 @@ pub async fn sync_mapas_culturais_db(
                 }
                 Err(err_msg) => {
                     rep.municipalities_unavailable += 1;
-                    upsert_data_provenance_db(
+                    upsert_data_provenance_with_meta_db(
                         db,
                         &mun.id,
                         "B",
@@ -625,6 +640,7 @@ pub async fn sync_mapas_culturais_db(
                         None,
                         &err_msg,
                         &now,
+                        &ProvenanceMeta::default(),
                     )?;
                 }
             }
@@ -638,7 +654,7 @@ pub async fn sync_mapas_culturais_db(
 
         for (uf, uf_muns) in by_uf {
             match fetch_uf_mapas_culturais(&client, &uf).await {
-                Ok((uf_spaces, digest, src_url)) => {
+                Ok((uf_spaces, digest, src_url, truncated)) => {
                     rep.records_read += uf_spaces.len();
                     let mut by_mun_name: HashMap<String, Vec<CulturalSpaceRecord>> = HashMap::new();
                     for rec in uf_spaces {
@@ -657,13 +673,14 @@ pub async fn sync_mapas_culturais_db(
                             db,
                             mun,
                             &spaces,
+                            truncated,
                             &digest,
                             &src_url,
                             &now,
                         )?;
                         rep.bairro_matches += b_matches;
                         if spaces.is_empty() {
-                            rep.municipalities_measured_zero += 1;
+                            rep.municipalities_unavailable += 1;
                         } else {
                             rep.municipalities_ingested += 1;
                             rep.facilities_upserted += ins;
@@ -673,7 +690,7 @@ pub async fn sync_mapas_culturais_db(
                 Err(err_msg) => {
                     for mun in uf_muns {
                         rep.municipalities_unavailable += 1;
-                        upsert_data_provenance_db(
+                        upsert_data_provenance_with_meta_db(
                             db,
                             &mun.id,
                             "B",
@@ -686,6 +703,7 @@ pub async fn sync_mapas_culturais_db(
                             None,
                             &err_msg,
                             &now,
+                            &ProvenanceMeta::default(),
                         )?;
                     }
                 }

@@ -658,6 +658,77 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
             [],
         )?;
     }
+
+    let ensure_col = |table: &str, col: &str, alter_sql: &str| -> StoreResult<()> {
+        let mut s = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = s
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == col) {
+            conn.execute(alter_sql, [])?;
+        }
+        Ok(())
+    };
+    ensure_col(
+        "territory_data_provenance",
+        "source_total_records",
+        "ALTER TABLE territory_data_provenance ADD COLUMN source_total_records INTEGER",
+    )?;
+    ensure_col(
+        "territory_data_provenance",
+        "is_truncated",
+        "ALTER TABLE territory_data_provenance ADD COLUMN is_truncated INTEGER NOT NULL DEFAULT 0 CHECK (is_truncated IN (0, 1))",
+    )?;
+    ensure_col(
+        "territory_data_provenance",
+        "reference_period",
+        "ALTER TABLE territory_data_provenance ADD COLUMN reference_period TEXT",
+    )?;
+    ensure_col(
+        "territory_data_provenance",
+        "is_provisional",
+        "ALTER TABLE territory_data_provenance ADD COLUMN is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1))",
+    )?;
+    ensure_col(
+        "territory_data_provenance",
+        "budget_basis",
+        "ALTER TABLE territory_data_provenance ADD COLUMN budget_basis TEXT",
+    )?;
+    ensure_col(
+        "territory_indicators",
+        "is_provisional",
+        "ALTER TABLE territory_indicators ADD COLUMN is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1))",
+    )?;
+    ensure_col(
+        "territory_indicators",
+        "reference_period",
+        "ALTER TABLE territory_indicators ADD COLUMN reference_period TEXT",
+    )?;
+    ensure_col(
+        "budget_execution_loa",
+        "reference_period",
+        "ALTER TABLE budget_execution_loa ADD COLUMN reference_period TEXT",
+    )?;
+    ensure_col(
+        "budget_execution_loa",
+        "is_provisional",
+        "ALTER TABLE budget_execution_loa ADD COLUMN is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1))",
+    )?;
+    ensure_col(
+        "budget_execution_loa",
+        "budget_basis",
+        "ALTER TABLE budget_execution_loa ADD COLUMN budget_basis TEXT NOT NULL DEFAULT 'dca_committed'",
+    )?;
+    ensure_col(
+        "contractor_partners_qsa",
+        "cpf_cnpj_socio",
+        "ALTER TABLE contractor_partners_qsa ADD COLUMN cpf_cnpj_socio TEXT",
+    )?;
+    ensure_col(
+        "public_contracts",
+        "metadata_json",
+        "ALTER TABLE public_contracts ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
+    )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
             ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);

@@ -19,8 +19,12 @@ use crate::common::provenance::OfficialFetchOutcome;
 
 const IBGE_IDEB_2023_BASE: &str =
     "https://servicodados.ibge.gov.br/api/v1/pesquisas/40/periodos/2023/indicadores/78187|78192/resultados";
+const IBGE_IDEB_HIST_BASE: &str =
+    "https://servicodados.ibge.gov.br/api/v1/pesquisas/40/periodos/2017|2019|2021|2023/indicadores/78187|78192/resultados";
 const IBGE_SIM_2022_BASE: &str =
     "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2022/indicadores/30279/resultados";
+const IBGE_SIM_HIST_BASE: &str =
+    "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2019|2020|2021|2022/indicadores/30279/resultados";
 const IBGE_PIB_2021_BASE: &str =
     "https://servicodados.ibge.gov.br/api/v1/pesquisas/38/periodos/2021/indicadores/47001/resultados";
 const IBGE_RENDA_2022_ALL_URL: &str =
@@ -51,7 +55,10 @@ impl CityOutcomeMetrics {
     }
 }
 
-fn parse_ibge_pesquisa_map(raw: &[u8], period: &str) -> HashMap<(i64, String), f64> {
+fn parse_ibge_pesquisa_multi_period(
+    raw: &[u8],
+    periods: &[i64],
+) -> HashMap<(i64, String, i64), f64> {
     let mut out = HashMap::new();
     let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(raw) else {
         return out;
@@ -67,16 +74,29 @@ fn parse_ibge_pesquisa_map(raw: &[u8], period: &str) -> HashMap<(i64, String), f
             let Some(loc) = item.get("localidade").and_then(Value::as_str) else {
                 continue;
             };
-            let val_opt = item
-                .pointer(&format!("/res/{period}"))
-                .and_then(Value::as_str)
-                .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok());
-            if let Some(v) = val_opt {
-                out.insert((ind_id, loc.to_owned()), v);
+            for &yr in periods {
+                let ptr = format!("/res/{yr}");
+                let val_opt = item
+                    .pointer(&ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok());
+                if let Some(v) = val_opt {
+                    out.insert((ind_id, loc.to_owned(), yr), v);
+                }
             }
         }
     }
     out
+}
+
+fn parse_ibge_pesquisa_map(raw: &[u8], period: &str) -> HashMap<(i64, String), f64> {
+    let Ok(yr) = period.parse::<i64>() else {
+        return HashMap::new();
+    };
+    parse_ibge_pesquisa_multi_period(raw, &[yr])
+        .into_iter()
+        .map(|((ind_id, loc, _), v)| ((ind_id, loc), v))
+        .collect()
 }
 
 /// Busca em paralelo os 4 indicadores reais de resultado (IDEB Anos Iniciais/Finais 2023,
@@ -466,6 +486,15 @@ pub async fn sync_outcomes_batch_db(
                          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
                             metric_value_x10000 = excluded.metric_value_x10000,
                             updated_at = excluded.updated_at";
+                    let pib_pc_sql = "INSERT INTO territory_indicators (
+                            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                            source_name, source_url, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, 2021,
+                                   'IBGE Contas Municipais — PIB per capita 2021 (Oficial)',
+                                   ?5, ?6)
+                         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                            metric_value_x10000 = excluded.metric_value_x10000,
+                            updated_at = excluded.updated_at";
                     for (tid, ibge7) in &targets {
                         if let Some(&pib_mil) = pib_map.get(ibge7) {
                             tx.execute(
@@ -485,7 +514,7 @@ pub async fn sync_outcomes_batch_db(
                             {
                                 let pib_pc = ((pib_mil * 1000.0) / pop * 100.0).round() / 100.0;
                                 tx.execute(
-                                    pib_sql,
+                                    pib_pc_sql,
                                     &[
                                         SqlParam::from(tid),
                                         SqlParam::from("pib_per_capita_brl"),
@@ -532,8 +561,8 @@ pub async fn sync_outcomes_batch_db(
             .map(|(_, code)| &code[..6])
             .collect::<Vec<_>>()
             .join("|");
-        let u_ideb = format!("{IBGE_IDEB_2023_BASE}/{pipe}");
-        let u_sim = format!("{IBGE_SIM_2022_BASE}/{pipe}");
+        let u_ideb = format!("{IBGE_IDEB_HIST_BASE}/{pipe}");
+        let u_sim = format!("{IBGE_SIM_HIST_BASE}/{pipe}");
         let u_pib = format!("{IBGE_PIB_2021_BASE}/{pipe}");
 
         let fetch = |u: String| {
@@ -555,18 +584,18 @@ pub async fn sync_outcomes_batch_db(
         consecutive_v1_failures = 0;
 
         let mut combined = Vec::new();
-        let m_ideb = b_ideb
+        let m_ideb_hist = b_ideb
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ibge_pesquisa_map(b, "2023")
+                parse_ibge_pesquisa_multi_period(b, &[2017, 2019, 2021, 2023])
             })
             .unwrap_or_default();
-        let m_sim = b_sim
+        let m_sim_hist = b_sim
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ibge_pesquisa_map(b, "2022")
+                parse_ibge_pesquisa_multi_period(b, &[2019, 2020, 2021, 2022])
             })
             .unwrap_or_default();
         let m_pib = b_pib
@@ -579,16 +608,61 @@ pub async fn sync_outcomes_batch_db(
         let chunk_hash = sha256_hex(&combined);
 
         let now = utc_now_iso();
+        let hist_ind_sql = "INSERT INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                source_name, source_url, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                metric_value_x10000 = excluded.metric_value_x10000,
+                updated_at = excluded.updated_at";
         db.in_transaction(|tx| {
             for (tid, ibge7) in chunk {
                 let ibge6 = &ibge7[..6];
                 let m = CityOutcomeMetrics {
-                    ideb_anos_iniciais: m_ideb.get(&(78187, ibge6.to_owned())).copied(),
-                    ideb_anos_finais: m_ideb.get(&(78192, ibge6.to_owned())).copied(),
-                    taxa_mortalidade_infantil: m_sim.get(&(30279, ibge6.to_owned())).copied(),
+                    ideb_anos_iniciais: m_ideb_hist.get(&(78187, ibge6.to_owned(), 2023)).copied(),
+                    ideb_anos_finais: m_ideb_hist.get(&(78192, ibge6.to_owned(), 2023)).copied(),
+                    taxa_mortalidade_infantil: m_sim_hist.get(&(30279, ibge6.to_owned(), 2022)).copied(),
                     pib_per_capita_brl: m_pib.get(&(47001, ibge6.to_owned())).copied(),
                 };
-                let n = persist_city_outcomes_db(tx, tid, &m, &now)?;
+                let mut n = persist_city_outcomes_db(tx, tid, &m, &now)?;
+                for yr in [2017_i64, 2019, 2021] {
+                    for (ind_id, key) in [(78187_i64, "ideb_anos_iniciais"), (78192, "ideb_anos_finais")] {
+                        if let Some(&v) = m_ideb_hist.get(&(ind_id, ibge6.to_owned(), yr)) {
+                            tx.execute(
+                                hist_ind_sql,
+                                &[
+                                    SqlParam::from(tid),
+                                    SqlParam::from(key),
+                                    SqlParam::Int(crate::common::scale_metric_x10000(v)),
+                                    SqlParam::from("nota_0_10"),
+                                    SqlParam::Int(yr),
+                                    SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública (Oficial)"),
+                                    SqlParam::from(IBGE_IDEB_HIST_BASE),
+                                    SqlParam::from(&now),
+                                ],
+                            )?;
+                            n += 1;
+                        }
+                    }
+                }
+                for yr in [2019_i64, 2020, 2021] {
+                    if let Some(&v) = m_sim_hist.get(&(30279, ibge6.to_owned(), yr)) {
+                        tx.execute(
+                            hist_ind_sql,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from("taxa_mortalidade_infantil"),
+                                SqlParam::Int(crate::common::scale_metric_x10000(v)),
+                                SqlParam::from("obitos_por_1000_nv"),
+                                SqlParam::Int(yr),
+                                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)"),
+                                SqlParam::from(IBGE_SIM_HIST_BASE),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        n += 1;
+                    }
+                }
                 if n > 0 {
                     with_outcomes += 1;
                     indicators_inserted += n;
@@ -597,13 +671,13 @@ pub async fn sync_outcomes_batch_db(
                         tid,
                         "C",
                         "inep_ideb_snis_sim",
-                        "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
+                        "Resultados Reais — IDEB (2017–2023), Mortalidade Infantil (2019–2022) e PIB per capita",
                         "ingested",
                         Some(2023),
                         n as i64,
-                        Some(IBGE_IDEB_2023_BASE),
+                        Some(IBGE_IDEB_HIST_BASE),
                         Some(&chunk_hash),
-                        &format!("{n} indicadores reais de resultado ingeridos em lote oficial IBGE/INEP/SIM."),
+                        &format!("{n} indicadores reais de resultado (série multi-ano IBGE/INEP/SIM) ingeridos."),
                         &now,
                     )?;
                 } else {
@@ -653,6 +727,31 @@ mod tests {
             "https://servicodados.ibge.gov.br/api/v1/pesquisas/test",
         );
         assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+    }
+
+    #[test]
+    fn parses_ideb_and_sim_multi_year_series() {
+        let raw = br#"[
+            {
+                "id": 78187,
+                "res": [{
+                    "localidade": "261160",
+                    "res": {"2017": "4.8", "2019": "5.1", "2021": "5.3", "2023": "5.6"}
+                }]
+            },
+            {
+                "id": 78192,
+                "res": [{
+                    "localidade": "261160",
+                    "res": {"2017": "4.2", "2019": "-", "2021": "4.7", "2023": "4.9"}
+                }]
+            }
+        ]"#;
+        let parsed = parse_ibge_pesquisa_multi_period(raw, &[2017, 2019, 2021, 2023]);
+        assert_eq!(parsed.get(&(78187, String::from("261160"), 2017)), Some(&4.8));
+        assert_eq!(parsed.get(&(78187, String::from("261160"), 2023)), Some(&5.6));
+        assert_eq!(parsed.get(&(78192, String::from("261160"), 2019)), None);
+        assert_eq!(parsed.get(&(78192, String::from("261160"), 2021)), Some(&4.7));
     }
 }
 
