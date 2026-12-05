@@ -49,8 +49,11 @@ fn web_dir_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web")
 }
 
+static PG_E2E_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
+    let _pg_guard = PG_E2E_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
     let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
         Ok(v) if !v.trim().is_empty() => v,
@@ -413,6 +416,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
+    let _pg_guard = PG_E2E_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
     let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
         Ok(v) if !v.trim().is_empty() => v,
