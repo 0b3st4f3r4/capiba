@@ -1,0 +1,2403 @@
+//! Conectores Oficiais de Capacidade Institucional, Desastres, Saneamento, Cultura e Segurança (Eixo C):
+//! - IBGE MUNIC 2023 + 2024 (`Base_MUNIC_2024_20251107.xlsx` e `Base_MUNIC_2023.xlsx`)
+//! - Atlas Digital S2iD (`BD_Atlas_1991_2025_v1.1_2026.08.06_Consolidado.csv`)
+//! - SINISA 2023 (`SINISA_Resultados_Ref2023.zip`, `SINISA_ESGOTO_Planilhas_2023_v2.zip`, `SINISA_GESTAOMUNICIPAL_Informacoes_2023.xlsx` — exclusivamente via GET)
+//! - SALIC API (`https://api.salic.cultura.gov.br/api/v1/projetos` — agregação Zero-PII)
+//! - ISP-RJ (`https://www.ispdados.rj.gov.br/Arquivos/BaseMunicipioMensal.csv`)
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
+
+use capiba_core::cpf::normalize_pt_ascii;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::common::csv::{
+    decode_cp1252_line, decode_html_entities, detect_csv_delimiter, digits_only, is_valid_zip_file,
+    normalize_header_key, parse_br_float, parse_delimited_line,
+};
+use crate::common::hash::{hash_multiple_files, sha256_file, sha256_hex};
+use crate::common::http::{
+    build_http_client, get_bytes_with_retry, percent_encode_query, source_cache_dir,
+    stream_download_to_cache,
+};
+use crate::common::scale_metric_x10000;
+
+pub const IBGE_MUNIC_2024_URL: &str =
+    "https://ftp.ibge.gov.br/Perfil_Municipios/2024/Base_de_Dados/Base_MUNIC_2024_20251107.xlsx";
+pub const IBGE_MUNIC_2023_URL: &str =
+    "https://ftp.ibge.gov.br/Perfil_Municipios/2023/Base_de_Dados/Base_MUNIC_2023.xlsx";
+
+pub const S2ID_ATLAS_CSV_URL: &str =
+    "https://atlasdigital.mdr.gov.br/arquivos/2026/BD_Atlas_1991_2025_v1.1_2026.08.06_Consolidado.csv";
+
+pub const SINISA_RESULTADOS_ZIP_URL: &str =
+    "https://www.gov.br/cidades/pt-br/acesso-a-informacao/acoes-e-programas/saneamento/sinisa/arquivos/SINISA_Resultados_Ref2023.zip";
+pub const SINISA_RESULTADOS_ZIP_FALLBACK_URL: &str =
+    "https://www.gov.br/cidades/pt-br/acesso-a-informacao/acoes-e-programas/saneamento/sinisa/resultados-sinisa/SINISA_Resultados_Ref2023.zip";
+pub const SINISA_ESGOTO_ZIP_URL: &str =
+    "https://www.gov.br/cidades/pt-br/acesso-a-informacao/acoes-e-programas/saneamento/sinisa/resultados-sinisa/SINISA_ESGOTO_Planilhas_2023_v2.zip";
+pub const SINISA_GESTAO_XLSX_URL: &str =
+    "https://www.gov.br/cidades/pt-br/acesso-a-informacao/acoes-e-programas/saneamento/sinisa/resultados-sinisa/SINISA_GESTAOMUNICIPAL_Informacoes_2023.xlsx";
+
+pub const SALIC_PROJETOS_URL: &str = "https://api.salic.cultura.gov.br/api/v1/projetos";
+pub const ISP_RJ_CSV_URL: &str =
+    "https://www.ispdados.rj.gov.br/Arquivos/BaseMunicipioMensal.csv";
+
+const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
+        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+        source_name, source_url, is_provisional, reference_period, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+        metric_value_x10000 = EXCLUDED.metric_value_x10000,
+        source_url = EXCLUDED.source_url,
+        is_provisional = EXCLUDED.is_provisional,
+        reference_period = EXCLUDED.reference_period,
+        updated_at = EXCLUDED.updated_at";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MunicSyncReport {
+    pub status: String,
+    pub sheets_read: Vec<String>,
+    pub municipalities_updated: usize,
+    pub indicators_upserted: usize,
+    pub payload_sha256: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S2idSyncReport {
+    pub status: String,
+    pub source_url: String,
+    pub cache_path: Option<String>,
+    pub payload_sha256: Option<String>,
+    pub rows_read: usize,
+    pub municipalities_updated: usize,
+    pub indicators_upserted: usize,
+    pub max_year: Option<i64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SinisaSyncReport {
+    pub status: String,
+    pub files_loaded: Vec<String>,
+    pub municipalities_updated: usize,
+    pub indicators_upserted: usize,
+    pub payload_sha256: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalicSyncReport {
+    pub status: String,
+    pub source_url: String,
+    pub payload_sha256: Option<String>,
+    pub projects_fetched: usize,
+    pub source_total_records: Option<i64>,
+    pub is_truncated: bool,
+    pub municipalities_updated: usize,
+    pub indicators_upserted: usize,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IspRjSyncReport {
+    pub status: String,
+    pub source_url: String,
+    pub cache_path: Option<String>,
+    pub payload_sha256: Option<String>,
+    pub rows_read: usize,
+    pub municipalities_updated: usize,
+    pub indicators_upserted: usize,
+    pub years_covered: Vec<i64>,
+    pub detail: String,
+}
+
+// ============================================================================
+// Leitor puro-Rust multi-aba de XLSX (`zip`, Zero deps externas)
+// ============================================================================
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        let mut search_from = 0;
+        while let Some(rel) = attrs[search_from..].find(&pat) {
+            let idx = search_from + rel;
+            let boundary_ok = idx == 0
+                || attrs.as_bytes()[idx - 1].is_ascii_whitespace()
+                || attrs.as_bytes()[idx - 1] == b':';
+            if boundary_ok {
+                let rest = &attrs[idx + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(&rest[..end]);
+                }
+            }
+            search_from = idx + pat.len();
+        }
+    }
+    None
+}
+
+fn col_ref_to_index(cell_ref: &str) -> Option<usize> {
+    let mut col: usize = 0;
+    let mut saw_alpha = false;
+    for b in cell_ref.bytes() {
+        if b.is_ascii_alphabetic() {
+            saw_alpha = true;
+            col = col * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1;
+        } else {
+            break;
+        }
+    }
+    saw_alpha.then(|| col.saturating_sub(1))
+}
+
+fn extract_all_t_segments(xml_slice: &str) -> String {
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(rel) = xml_slice[pos..].find("<t") {
+        let tag_start = pos + rel;
+        let after_t = &xml_slice[tag_start + 2..];
+        if !after_t
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+        {
+            pos = tag_start + 2;
+            continue;
+        }
+        let Some(gt_rel) = xml_slice[tag_start..].find('>') else {
+            break;
+        };
+        if xml_slice[tag_start..tag_start + gt_rel + 1].ends_with("/>") {
+            pos = tag_start + gt_rel + 1;
+            continue;
+        }
+        let text_start = tag_start + gt_rel + 1;
+        let Some(close_rel) = xml_slice[text_start..].find("</t>") else {
+            break;
+        };
+        out.push_str(&decode_html_entities(
+            &xml_slice[text_start..text_start + close_rel],
+        ));
+        pos = text_start + close_rel + 4;
+    }
+    out
+}
+
+fn parse_shared_strings(xml: &str) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<si") {
+        let start = pos + rel;
+        let after = &xml[start + 3..];
+        if !after
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+        {
+            pos = start + 3;
+            continue;
+        }
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let body_start = start + gt_rel + 1;
+        let Some(end_rel) = xml[body_start..].find("</si>") else {
+            break;
+        };
+        strings.push(extract_all_t_segments(&xml[body_start..body_start + end_rel]));
+        pos = body_start + end_rel + 5;
+    }
+    strings
+}
+
+fn extract_first_v(cell_body: &str) -> Option<String> {
+    let start_rel = cell_body.find("<v")?;
+    let gt_rel = cell_body[start_rel..].find('>')?;
+    let val_start = start_rel + gt_rel + 1;
+    let end_rel = cell_body[val_start..].find("</v>")?;
+    Some(decode_html_entities(&cell_body[val_start..val_start + end_rel]))
+}
+
+fn parse_worksheet_rows(sheet_xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut rpos = 0;
+    while let Some(r_rel) = sheet_xml[rpos..].find("<row") {
+        let row_start = rpos + r_rel;
+        let after = &sheet_xml[row_start + 4..];
+        if !after
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+        {
+            rpos = row_start + 4;
+            continue;
+        }
+        let Some(gt_rel) = sheet_xml[row_start..].find('>') else {
+            break;
+        };
+        if sheet_xml[row_start..row_start + gt_rel + 1].ends_with("/>") {
+            rpos = row_start + gt_rel + 1;
+            continue;
+        }
+        let body_start = row_start + gt_rel + 1;
+        let Some(end_rel) = sheet_xml[body_start..].find("</row>") else {
+            break;
+        };
+        let row_body = &sheet_xml[body_start..body_start + end_rel];
+        rpos = body_start + end_rel + 6;
+
+        let mut row_cells: Vec<String> = Vec::new();
+        let mut cpos = 0;
+        let mut fallback_col = 0_usize;
+        while let Some(c_rel) = row_body[cpos..].find("<c") {
+            let c_start = cpos + c_rel;
+            let c_after = &row_body[c_start + 2..];
+            if !c_after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '>' || ch.is_ascii_whitespace())
+            {
+                cpos = c_start + 2;
+                continue;
+            }
+            let Some(c_gt_rel) = row_body[c_start..].find('>') else {
+                break;
+            };
+            let open_tag = &row_body[c_start..c_start + c_gt_rel + 1];
+            let c_type = extract_xml_attr(open_tag, "t").unwrap_or("");
+            let col_idx = extract_xml_attr(open_tag, "r")
+                .and_then(col_ref_to_index)
+                .unwrap_or(fallback_col);
+            fallback_col = col_idx + 1;
+
+            if open_tag.ends_with("/>") {
+                cpos = c_start + c_gt_rel + 1;
+                continue;
+            }
+            let c_body_start = c_start + c_gt_rel + 1;
+            let Some(c_end_rel) = row_body[c_body_start..].find("</c>") else {
+                break;
+            };
+            let cell_body = &row_body[c_body_start..c_body_start + c_end_rel];
+            cpos = c_body_start + c_end_rel + 4;
+
+            let value = match c_type {
+                "s" => extract_first_v(cell_body)
+                    .and_then(|idx_str| idx_str.trim().parse::<usize>().ok())
+                    .and_then(|idx| shared_strings.get(idx).cloned())
+                    .unwrap_or_default(),
+                "inlineStr" => extract_all_t_segments(cell_body),
+                _ => extract_first_v(cell_body).unwrap_or_default(),
+            };
+
+            if row_cells.len() <= col_idx {
+                row_cells.resize(col_idx + 1, String::new());
+            }
+            row_cells[col_idx] = value.trim().to_owned();
+        }
+
+        if row_cells.iter().any(|c| !c.is_empty()) {
+            rows.push(row_cells);
+        }
+    }
+    rows
+}
+
+fn parse_workbook_sheet_targets<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Vec<(String, String)> {
+    let mut rel_targets: HashMap<String, String> = HashMap::new();
+    if let Ok(mut rels_file) = archive.by_name("xl/_rels/workbook.xml.rels") {
+        let mut rels_xml = String::new();
+        if rels_file.read_to_string(&mut rels_xml).is_ok() {
+            let mut pos = 0;
+            while let Some(rel) = rels_xml[pos..].find("<Relationship") {
+                let start = pos + rel;
+                let Some(gt) = rels_xml[start..].find('>') else {
+                    break;
+                };
+                let tag = &rels_xml[start..start + gt + 1];
+                if let (Some(id), Some(target)) =
+                    (extract_xml_attr(tag, "Id"), extract_xml_attr(tag, "Target"))
+                {
+                    let clean = target.trim_start_matches('/');
+                    let full = if clean.starts_with("xl/") {
+                        clean.to_owned()
+                    } else {
+                        format!("xl/{clean}")
+                    };
+                    rel_targets.insert(id.to_owned(), full);
+                }
+                pos = start + gt + 1;
+            }
+        }
+    }
+
+    let mut sheets = Vec::new();
+    if let Ok(mut wb_file) = archive.by_name("xl/workbook.xml") {
+        let mut wb_xml = String::new();
+        if wb_file.read_to_string(&mut wb_xml).is_ok() {
+            let mut pos = 0;
+            while let Some(rel) = wb_xml[pos..].find("<sheet") {
+                let start = pos + rel;
+                let after = &wb_xml[start + 6..];
+                if !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+                {
+                    pos = start + 6;
+                    continue;
+                }
+                let Some(gt) = wb_xml[start..].find('>') else {
+                    break;
+                };
+                let tag = &wb_xml[start..start + gt + 1];
+                if let Some(raw_name) = extract_xml_attr(tag, "name") {
+                    let name = decode_html_entities(raw_name);
+                    let rid = extract_xml_attr(tag, "id").or_else(|| extract_xml_attr(tag, "r:id"));
+                    if let Some(rid_val) = rid
+                        && let Some(path) = rel_targets.get(rid_val)
+                    {
+                        sheets.push((name, path.clone()));
+                    }
+                }
+                pos = start + gt + 1;
+            }
+        }
+    }
+    sheets
+}
+
+/// Lê apenas as abas solicitadas de um arquivo `.xlsx` (matching por nome exato ou ASCII normalizado).
+pub(crate) fn read_xlsx_named_sheets_from_reader<R: Read + Seek>(
+    reader: R,
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| StoreError::BadRequest(format!("Arquivo XLSX/ZIP inválido: {e}")))?;
+
+    let available = parse_workbook_sheet_targets(&mut archive);
+    let mut selected: Vec<(String, String)> = Vec::new();
+    for &wanted in wanted_sheets {
+        let wanted_norm = normalize_pt_ascii(wanted);
+        if let Some((_, path)) = available.iter().find(|(n, _)| {
+            n.trim().eq_ignore_ascii_case(wanted) || normalize_pt_ascii(n) == wanted_norm
+        }) {
+            selected.push((wanted.to_owned(), path.clone()));
+        }
+    }
+
+    if selected.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut shared_strings = Vec::new();
+    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
+        let mut ss_xml = String::new();
+        ss_file
+            .read_to_string(&mut ss_xml)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler sharedStrings.xml: {e}")))?;
+        shared_strings = parse_shared_strings(&ss_xml);
+    }
+
+    let mut out = BTreeMap::new();
+    for (sheet_key, zip_path) in selected {
+        let Ok(mut sheet_file) = archive.by_name(&zip_path) else {
+            continue;
+        };
+        let mut sheet_xml = String::new();
+        sheet_file
+            .read_to_string(&mut sheet_xml)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler {zip_path}: {e}")))?;
+        out.insert(sheet_key, parse_worksheet_rows(&sheet_xml, &shared_strings));
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_xlsx_named_sheets_from_path(
+    path: &Path,
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    let file = File::open(path).map_err(|e| {
+        StoreError::BadRequest(format!("Falha ao abrir XLSX '{}': {e}", path.display()))
+    })?;
+    read_xlsx_named_sheets_from_reader(file, wanted_sheets)
+}
+
+pub(crate) fn read_xlsx_named_sheets_from_bytes(
+    bytes: &[u8],
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    read_xlsx_named_sheets_from_reader(Cursor::new(bytes), wanted_sheets)
+}
+
+fn parse_ibge7_cell(raw: &str) -> Option<String> {
+    let base = raw.trim().split('.').next().unwrap_or(raw);
+    let d = digits_only(base);
+    (d.len() == 7).then_some(d)
+}
+
+type MunLookupMaps = (HashMap<String, String>, HashMap<(String, String), String>);
+type S2idAggMap = BTreeMap<(String, i64), S2idMunYearAgg>;
+type IspRjAggMap = BTreeMap<(String, i64), IspRjMunYearAgg>;
+
+fn load_mun_maps(db: &CivicSqlDb, uf_filter: Option<&str>) -> StoreResult<MunLookupMaps> {
+    let norm_uf = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let uf_parent = norm_uf.as_deref().map(|u| format!("br-{}", u.to_lowercase()));
+
+    let rows = if let Some(ref pid) = uf_parent {
+        db.query_rows(
+            "SELECT id, name, ibge_code, parent_id
+             FROM territories
+             WHERE level = 'municipality' AND parent_id = ?1",
+            &[SqlParam::from(pid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT id, name, ibge_code, parent_id
+             FROM territories
+             WHERE level = 'municipality'",
+            &[],
+        )?
+    };
+
+    let mut by_ibge = HashMap::with_capacity(rows.len());
+    let mut by_name_uf = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let tid = r.get_string(0)?;
+        let name = r.get_string(1)?;
+        let ibge_opt = r.get_opt_string(2)?;
+        let parent_id = r.get_opt_string(3)?.unwrap_or_default();
+        if let Some(ibge) = ibge_opt
+            && ibge.len() == 7
+        {
+            by_ibge.insert(ibge, tid.clone());
+        }
+        let uf = parent_id
+            .strip_prefix("br-")
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if uf.len() == 2 {
+            by_name_uf.insert((normalize_pt_ascii(&name), uf), tid);
+        }
+    }
+    Ok((by_ibge, by_name_uf))
+}
+
+async fn resolve_cached_or_download(
+    cache_path: &Path,
+    urls: &[&str],
+    online: bool,
+    timeout_secs: u64,
+    validate_zip: bool,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let cache_ok = if validate_zip {
+        is_valid_zip_file(cache_path)
+    } else {
+        cache_path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    };
+    if cache_ok {
+        let sha = sha256_file(cache_path).map_err(|e| e.to_string())?;
+        return Ok(Some((cache_path.to_path_buf(), sha)));
+    }
+    if !online {
+        return Ok(None);
+    }
+    let client = build_http_client(timeout_secs).map_err(|e| e.to_string())?;
+    let (_url, sha) = stream_download_to_cache(&client, urls, cache_path).await?;
+    Ok(Some((cache_path.to_path_buf(), sha)))
+}
+
+// ============================================================================
+// 1) IBGE MUNIC 2023 + 2024
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MunicVarSpec {
+    col_key: &'static str,
+    metric_key: &'static str,
+    is_structure_kind: bool,
+}
+
+const MUNIC_2024_SPECS: &[(&str, &[MunicVarSpec])] = &[
+    (
+        "Governanca",
+        &[
+            MunicVarSpec { col_key: "mgov01", metric_key: "munic_lei_acesso_informacao", is_structure_kind: false },
+            MunicVarSpec { col_key: "mgov09", metric_key: "munic_controle_interno", is_structure_kind: false },
+            MunicVarSpec { col_key: "mgov36", metric_key: "munic_lgpd_regulamentacao", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Informática e comunicação",
+        &[
+            MunicVarSpec { col_key: "mtic06", metric_key: "munic_estrutura_tic", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtic12a4", metric_key: "munic_diario_oficial_site", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtic12b1", metric_key: "munic_ouvidoria_online", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtic271", metric_key: "munic_portal_transparencia", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtic272", metric_key: "munic_portal_dados_abertos", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Transporte e mobilidade urbana",
+        &[
+            MunicVarSpec { col_key: "mtra01", metric_key: "munic_orgao_transporte", is_structure_kind: true },
+            MunicVarSpec { col_key: "mtra07", metric_key: "munic_plano_transporte", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtra10", metric_key: "munic_conselho_transporte", is_structure_kind: false },
+            MunicVarSpec { col_key: "mtra16", metric_key: "munic_fundo_transporte", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Habitacao",
+        &[
+            MunicVarSpec { col_key: "mhab01", metric_key: "munic_orgao_habitacao", is_structure_kind: true },
+            MunicVarSpec { col_key: "mhab07", metric_key: "munic_plano_habitacao", is_structure_kind: false },
+            MunicVarSpec { col_key: "mhab10", metric_key: "munic_conselho_habitacao", is_structure_kind: false },
+        ],
+    ),
+];
+
+const MUNIC_2023_SPECS: &[(&str, &[MunicVarSpec])] = &[
+    (
+        "Direitos Humanos",
+        &[
+            MunicVarSpec { col_key: "mdhu01", metric_key: "munic_orgao_direitos_humanos", is_structure_kind: true },
+            MunicVarSpec { col_key: "mdhu12", metric_key: "munic_conselho_direitos_humanos", is_structure_kind: false },
+            MunicVarSpec { col_key: "mdhu18", metric_key: "munic_conselho_crianca_adolescente", is_structure_kind: false },
+            MunicVarSpec { col_key: "mdhu24", metric_key: "munic_conselho_idoso", is_structure_kind: false },
+            MunicVarSpec { col_key: "mdhu30", metric_key: "munic_conselho_pcd", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Primeira Infância",
+        &[
+            MunicVarSpec { col_key: "mpri01", metric_key: "munic_plano_primeira_infancia", is_structure_kind: false },
+            MunicVarSpec { col_key: "mpri02", metric_key: "munic_comite_primeira_infancia", is_structure_kind: false },
+            MunicVarSpec { col_key: "mpri05", metric_key: "munic_programa_primeira_infancia", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Assistência Social",
+        &[
+            MunicVarSpec { col_key: "mass01", metric_key: "munic_orgao_assistencia_social", is_structure_kind: true },
+            MunicVarSpec { col_key: "mass11", metric_key: "munic_plano_assistencia_social", is_structure_kind: false },
+            MunicVarSpec { col_key: "mass16", metric_key: "munic_conselho_assistencia_social", is_structure_kind: false },
+            MunicVarSpec { col_key: "mass22", metric_key: "munic_fundo_assistencia_social", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Segurança Alimentar",
+        &[
+            MunicVarSpec { col_key: "msan01", metric_key: "munic_orgao_seguranca_alimentar", is_structure_kind: true },
+            MunicVarSpec { col_key: "msan04", metric_key: "munic_lei_seguranca_alimentar", is_structure_kind: false },
+            MunicVarSpec { col_key: "msan05", metric_key: "munic_conselho_seguranca_alimentar", is_structure_kind: false },
+        ],
+    ),
+    (
+        "Segurança Pública",
+        &[
+            MunicVarSpec { col_key: "mseg01", metric_key: "munic_orgao_seguranca_publica", is_structure_kind: true },
+            MunicVarSpec { col_key: "mseg07", metric_key: "munic_conselho_seguranca_publica", is_structure_kind: false },
+        ],
+    ),
+];
+
+fn parse_munic_indicator_value(raw: &str, is_structure_kind: bool) -> Option<f64> {
+    let norm = normalize_pt_ascii(raw);
+    if norm.is_empty()
+        || norm == "-"
+        || norm == "null"
+        || norm.contains("recusa")
+        || norm.contains("nao informou")
+        || norm.contains("nao sabe")
+        || norm.contains("nao aplicavel")
+    {
+        return None;
+    }
+    if is_structure_kind {
+        if norm.contains("nao possui") || norm == "nao" {
+            return Some(0.0);
+        }
+        return Some(1.0);
+    }
+    if norm == "sim" || norm.starts_with("sim ") || norm.starts_with("possui") || norm == "1" {
+        Some(1.0)
+    } else if norm.contains("em elaboracao") {
+        Some(0.5)
+    } else if norm == "nao"
+        || norm.starts_with("nao ")
+        || norm.contains("nao possui")
+        || norm.contains("nao disponibiliza")
+        || norm == "0"
+    {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MunicPoint {
+    pub ibge7: String,
+    pub year: i64,
+    pub metric_key: &'static str,
+    pub value: f64,
+    pub unit: &'static str,
+    pub source_url: &'static str,
+}
+
+pub(crate) fn parse_munic_sheets(
+    sheets: &BTreeMap<String, Vec<Vec<String>>>,
+    specs: &[(&str, &[MunicVarSpec])],
+    year: i64,
+    source_url: &'static str,
+    composite_metric_key: &'static str,
+) -> (Vec<MunicPoint>, Vec<String>) {
+    let mut points = Vec::new();
+    let mut read_sheets = Vec::new();
+    let mut score_acc: HashMap<String, (f64, usize)> = HashMap::new();
+
+    for &(sheet_name, var_specs) in specs {
+        let Some(rows) = sheets.get(sheet_name) else {
+            continue;
+        };
+        let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
+            let map: HashMap<String, usize> = row
+                .iter()
+                .enumerate()
+                .map(|(c, v)| (normalize_header_key(v), c))
+                .collect();
+            let has_cod = map.contains_key("codmun") || map.contains_key("cod_munic");
+            has_cod.then_some((idx, map))
+        }) else {
+            continue;
+        };
+        read_sheets.push(format!("{year}:{sheet_name}"));
+        let i_cod = headers
+            .get("codmun")
+            .or_else(|| headers.get("cod_munic"))
+            .copied()
+            .unwrap_or(0);
+
+        let mapped_vars: Vec<(usize, &MunicVarSpec)> = var_specs
+            .iter()
+            .filter_map(|vs| headers.get(vs.col_key).map(|&col| (col, vs)))
+            .collect();
+
+        for row in rows.iter().skip(hdr_idx + 1) {
+            let Some(ibge7) = row.get(i_cod).and_then(|s| parse_ibge7_cell(s)) else {
+                continue;
+            };
+            for &(col_idx, vs) in &mapped_vars {
+                let Some(raw) = row.get(col_idx) else {
+                    continue;
+                };
+                if let Some(val) = parse_munic_indicator_value(raw, vs.is_structure_kind) {
+                    points.push(MunicPoint {
+                        ibge7: ibge7.clone(),
+                        year,
+                        metric_key: vs.metric_key,
+                        value: val,
+                        unit: "indicador_0_1",
+                        source_url,
+                    });
+                    let entry = score_acc.entry(ibge7.clone()).or_insert((0.0, 0));
+                    entry.0 += val;
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+
+    for (ibge7, (sum, cnt)) in score_acc {
+        if cnt > 0 {
+            points.push(MunicPoint {
+                ibge7,
+                year,
+                metric_key: composite_metric_key,
+                value: (sum / (cnt as f64)) * 100.0,
+                unit: "%",
+                source_url,
+            });
+        }
+    }
+
+    (points, read_sheets)
+}
+
+pub(crate) fn persist_munic_points_db(
+    db: &CivicSqlDb,
+    points: &[MunicPoint],
+    payload_sha256: &str,
+    uf_filter: Option<&str>,
+) -> StoreResult<(usize, usize)> {
+    let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
+    let now = utc_now_iso();
+    let src_name = "IBGE — Pesquisa de Informações Básicas Municipais (MUNIC 2023/2024)";
+
+    let mut counts_by_tid: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut indicators_upserted = 0_usize;
+
+    db.in_transaction(|tx| {
+        for pt in points {
+            let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
+                continue;
+            };
+            let yr_str = pt.year.to_string();
+            tx.execute(
+                INDICATOR_UPSERT_SQL,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from(pt.metric_key),
+                    SqlParam::Int(scale_metric_x10000(pt.value)),
+                    SqlParam::from(pt.unit),
+                    SqlParam::Int(pt.year),
+                    SqlParam::from(src_name),
+                    SqlParam::from(pt.source_url),
+                    SqlParam::Int(0),
+                    SqlParam::from(&yr_str),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            indicators_upserted += 1;
+            let entry = counts_by_tid.entry(tid.clone()).or_insert((0, pt.year));
+            entry.0 += 1;
+            entry.1 = entry.1.max(pt.year);
+        }
+
+        for (tid, (cnt, max_yr)) in &counts_by_tid {
+            let period = max_yr.to_string();
+            let meta = ProvenanceMeta {
+                source_total_records: Some(*cnt),
+                is_truncated: false,
+                reference_period: Some(&period),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "C",
+                "ibge_munic_capacidade",
+                "IBGE MUNIC (2023/2024) — Capacidade Institucional Municipal",
+                "ingested",
+                Some(*max_yr),
+                *cnt,
+                Some(IBGE_MUNIC_2024_URL),
+                Some(payload_sha256),
+                &format!("{cnt} indicadores MUNIC 2023/2024 ingeridos (ref. até {max_yr})."),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((counts_by_tid.len(), indicators_upserted))
+}
+
+/// Sincroniza IBGE MUNIC 2023 e 2024 (priorizando cache em `data/raw/ibge_munic/`).
+pub async fn sync_ibge_munic_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+) -> StoreResult<MunicSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_dir, "ibge_munic");
+    let p2024 = cache_dir.join("Base_MUNIC_2024_20251107.xlsx");
+    let p2023 = cache_dir.join("Base_MUNIC_2023.xlsx");
+
+    let mut used_files = Vec::new();
+    let mut all_points = Vec::new();
+    let mut sheets_read = Vec::new();
+
+    if let Ok(Some((path, _))) =
+        resolve_cached_or_download(&p2024, &[IBGE_MUNIC_2024_URL], online, 120, true).await
+    {
+        let sheets = read_xlsx_named_sheets_from_path(
+            &path,
+            &[
+                "Governanca",
+                "Informática e comunicação",
+                "Transporte e mobilidade urbana",
+                "Habitacao",
+            ],
+        )?;
+        let (pts, s_names) = parse_munic_sheets(
+            &sheets,
+            MUNIC_2024_SPECS,
+            2024,
+            IBGE_MUNIC_2024_URL,
+            "munic_capacidade_institucional_2024_pct",
+        );
+        all_points.extend(pts);
+        sheets_read.extend(s_names);
+        used_files.push(path);
+    }
+
+    if let Ok(Some((path, _))) =
+        resolve_cached_or_download(&p2023, &[IBGE_MUNIC_2023_URL], online, 120, true).await
+    {
+        let sheets = read_xlsx_named_sheets_from_path(
+            &path,
+            &[
+                "Direitos Humanos",
+                "Primeira Infância",
+                "Assistência Social",
+                "Segurança Alimentar",
+                "Segurança Pública",
+            ],
+        )?;
+        let (pts, s_names) = parse_munic_sheets(
+            &sheets,
+            MUNIC_2023_SPECS,
+            2023,
+            IBGE_MUNIC_2023_URL,
+            "munic_capacidade_social_dh_2023_pct",
+        );
+        all_points.extend(pts);
+        sheets_read.extend(s_names);
+        used_files.push(path);
+    }
+
+    if used_files.is_empty() || all_points.is_empty() {
+        return Ok(MunicSyncReport {
+            status: String::from("source_unavailable"),
+            sheets_read,
+            municipalities_updated: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+            detail: String::from(
+                "Planilhas IBGE MUNIC 2023/2024 ausentes no cache e indisponíveis online.",
+            ),
+        });
+    }
+
+    let payload_sha256 = hash_multiple_files(&used_files)?;
+    let (muns_updated, indicators_upserted) =
+        persist_munic_points_db(db, &all_points, &payload_sha256, uf_filter)?;
+
+    Ok(MunicSyncReport {
+        status: String::from("ingested"),
+        sheets_read,
+        municipalities_updated: muns_updated,
+        indicators_upserted,
+        payload_sha256: Some(payload_sha256),
+        detail: format!(
+            "IBGE MUNIC 2023/2024 ingerido: {indicators_upserted} indicadores em {muns_updated} municípios."
+        ),
+    })
+}
+
+// ============================================================================
+// 2) Atlas Digital S2iD (Desastres & Decretos)
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct S2idMunYearAgg {
+    pub registros: usize,
+    pub reconhecidos: usize,
+    pub danos_humanos_diretos: f64,
+    pub prejuizo_economico_brl: f64,
+}
+
+fn extract_year_br_date(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if t.len() >= 10 {
+        if let Some(yr_part) = t.get(6..10)
+            && yr_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(y) = yr_part.parse::<i64>()
+            && (1990..=2050).contains(&y)
+        {
+            return Some(y);
+        }
+        if let Some(yr_part) = t.get(0..4)
+            && yr_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(y) = yr_part.parse::<i64>()
+            && (1990..=2050).contains(&y)
+        {
+            return Some(y);
+        }
+    }
+    None
+}
+
+pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
+    reader: &mut R,
+) -> StoreResult<(usize, S2idAggMap)> {
+    let mut buf = Vec::with_capacity(8192);
+    if reader
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler cabeçalho S2iD: {e}")))?
+        == 0
+    {
+        return Ok((0, BTreeMap::new()));
+    }
+
+    let hdr = decode_cp1252_line(&buf);
+    let delim = detect_csv_delimiter(&hdr);
+    let headers: HashMap<String, usize> = parse_delimited_line(&hdr, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+
+    let i_ibge = headers
+        .get("cod_ibge_mun")
+        .or_else(|| headers.get("codigo_ibge"))
+        .copied()
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna Cod_IBGE_Mun ausente no CSV S2iD.")))?;
+    let i_data_evento = headers.get("data_evento").copied();
+    let i_data_reg = headers.get("data_registro").copied();
+    let i_status = headers.get("status").copied();
+    let i_dh = headers.get("dh_total_danos_humanos_diretos").copied();
+    let i_dm_val = headers.get("dm_total_danos_materiais").copied();
+    let i_pe_total = headers.get("pe_plepr").copied();
+
+    let mut rows_read = 0_usize;
+    let mut agg: BTreeMap<(String, i64), S2idMunYearAgg> = BTreeMap::new();
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler linha S2iD: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let line = decode_cp1252_line(&buf);
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows_read += 1;
+
+        let cols = parse_delimited_line(&line, delim);
+        let get = |idx: Option<usize>| idx.and_then(|i| cols.get(i)).map(|s| s.trim());
+
+        let Some(ibge7) = get(Some(i_ibge)).and_then(parse_ibge7_cell) else {
+            continue;
+        };
+        let year = get(i_data_evento)
+            .and_then(extract_year_br_date)
+            .or_else(|| get(i_data_reg).and_then(extract_year_br_date));
+        let Some(yr) = year else {
+            continue;
+        };
+
+        let entry = agg.entry((ibge7, yr)).or_default();
+        entry.registros += 1;
+
+        if let Some(st) = get(i_status) {
+            let st_norm = normalize_pt_ascii(st);
+            if !st_norm.contains("nao reconhec")
+                && (st_norm.contains("reconhec")
+                    || st_norm.contains("decreto")
+                    || st_norm.contains("homolog"))
+            {
+                entry.reconhecidos += 1;
+            }
+        }
+        if let Some(dh) = get(i_dh).and_then(parse_br_float)
+            && dh >= 0.0
+        {
+            entry.danos_humanos_diretos += dh;
+        }
+        let dm = get(i_dm_val)
+            .and_then(parse_br_float)
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(0.0);
+        let pe = get(i_pe_total)
+            .and_then(parse_br_float)
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(0.0);
+        entry.prejuizo_economico_brl += dm + pe;
+    }
+
+    Ok((rows_read, agg))
+}
+
+pub(crate) fn persist_s2id_agg_db(
+    db: &CivicSqlDb,
+    agg: &BTreeMap<(String, i64), S2idMunYearAgg>,
+    payload_sha256: &str,
+    uf_filter: Option<&str>,
+) -> StoreResult<(usize, usize, Option<i64>)> {
+    let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
+    let max_year = agg.keys().map(|(_, yr)| *yr).max();
+    let now = utc_now_iso();
+    let src_name = "MDR / Defesa Civil — Atlas Digital S2iD (1991–2025)";
+
+    let mut by_tid: BTreeMap<String, Vec<(i64, &S2idMunYearAgg)>> = BTreeMap::new();
+    for ((ibge7, yr), stats) in agg {
+        if let Some(tid) = mun_by_ibge.get(ibge7) {
+            by_tid.entry(tid.clone()).or_default().push((*yr, stats));
+        }
+    }
+
+    let mut indicators_upserted = 0_usize;
+    db.in_transaction(|tx| {
+        for (tid, series) in &by_tid {
+            let mut total_recs = 0_i64;
+            let mut latest_yr = 0_i64;
+            let mut has_provisional = false;
+            for (yr, st) in series {
+                latest_yr = latest_yr.max(*yr);
+                total_recs = total_recs.saturating_add(st.registros as i64);
+                let is_prov = max_year.is_some_and(|my| *yr == my && my >= 2025);
+                has_provisional |= is_prov;
+                let yr_str = yr.to_string();
+
+                for (key, val, unit) in [
+                    ("s2id_desastres_registros", st.registros as f64, "ocorrencias"),
+                    ("s2id_desastres_reconhecidos", st.reconhecidos as f64, "decretos"),
+                    ("s2id_danos_humanos_diretos", st.danos_humanos_diretos, "pessoas"),
+                    ("s2id_prejuizo_economico_brl", st.prejuizo_economico_brl, "BRL"),
+                ] {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(scale_metric_x10000(val)),
+                            SqlParam::from(unit),
+                            SqlParam::Int(*yr),
+                            SqlParam::from(src_name),
+                            SqlParam::from(S2ID_ATLAS_CSV_URL),
+                            SqlParam::Int(i64::from(is_prov)),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
+            }
+
+            let period = latest_yr.to_string();
+            let meta = ProvenanceMeta {
+                source_total_records: Some(total_recs),
+                is_truncated: false,
+                reference_period: Some(&period),
+                is_provisional: has_provisional,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "C",
+                "s2id_atlas_desastres",
+                "MDR — Atlas Digital de Desastres S2iD (1991–2025)",
+                "ingested",
+                Some(latest_yr),
+                total_recs,
+                Some(S2ID_ATLAS_CSV_URL),
+                Some(payload_sha256),
+                &format!(
+                    "{total_recs} registros S2iD agregados em {} ano(s).",
+                    series.len()
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((by_tid.len(), indicators_upserted, max_year))
+}
+
+/// Sincroniza Atlas Digital S2iD (`data/raw/s2id/`).
+pub async fn sync_atlas_s2id_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+) -> StoreResult<S2idSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_dir, "s2id");
+    let csv_path = cache_dir.join("BD_Atlas_1991_2025_v1.1_2026.08.06_Consolidado.csv");
+
+    let resolved = match resolve_cached_or_download(
+        &csv_path,
+        &[S2ID_ATLAS_CSV_URL],
+        online,
+        120,
+        false,
+    )
+    .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Ok(S2idSyncReport {
+                status: String::from("source_unavailable"),
+                source_url: String::from(S2ID_ATLAS_CSV_URL),
+                cache_path: None,
+                payload_sha256: None,
+                rows_read: 0,
+                municipalities_updated: 0,
+                indicators_upserted: 0,
+                max_year: None,
+                detail: format!(
+                    "Cache S2iD ausente em {} e modo offline ativo.",
+                    csv_path.display()
+                ),
+            });
+        }
+        Err(err) => {
+            return Ok(S2idSyncReport {
+                status: String::from("source_unavailable"),
+                source_url: String::from(S2ID_ATLAS_CSV_URL),
+                cache_path: None,
+                payload_sha256: None,
+                rows_read: 0,
+                municipalities_updated: 0,
+                indicators_upserted: 0,
+                max_year: None,
+                detail: format!("Falha ao baixar Atlas S2iD: {err}"),
+            });
+        }
+    };
+
+    let file = File::open(&resolved.0).map_err(|e| {
+        StoreError::BadRequest(format!("Erro ao abrir {}: {e}", resolved.0.display()))
+    })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (rows_read, agg) = stream_parse_s2id_csv(&mut reader)?;
+    let (muns_updated, indicators_upserted, max_year) =
+        persist_s2id_agg_db(db, &agg, &resolved.1, uf_filter)?;
+
+    Ok(S2idSyncReport {
+        status: String::from("ingested"),
+        source_url: String::from(S2ID_ATLAS_CSV_URL),
+        cache_path: Some(resolved.0.display().to_string()),
+        payload_sha256: Some(resolved.1),
+        rows_read,
+        municipalities_updated: muns_updated,
+        indicators_upserted,
+        max_year,
+        detail: format!(
+            "Atlas S2iD ingerido: {rows_read} linhas, {indicators_upserted} indicadores em {muns_updated} municípios."
+        ),
+    })
+}
+
+// ============================================================================
+// 3) SINISA 2023 (Água, Esgoto, Gestão Municipal — APENAS GET, NUNCA HEAD)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct SinisaPoint {
+    pub ibge7: String,
+    pub metric_key: &'static str,
+    pub value: f64,
+    pub unit: &'static str,
+    pub source_url: &'static str,
+}
+
+fn parse_sinisa_numeric(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    let norm = normalize_pt_ascii(t);
+    if t.is_empty()
+        || t == "-"
+        || norm == "null"
+        || norm.starts_with("nao calc")
+        || norm.contains("nao se aplica")
+    {
+        return None;
+    }
+    parse_br_float(t).filter(|v| *v >= 0.0)
+}
+
+fn parse_sinisa_bool(raw: &str) -> Option<f64> {
+    let norm = normalize_pt_ascii(raw);
+    if norm.is_empty() || norm == "-" || norm == "null" {
+        return None;
+    }
+    if norm == "sim" || norm.starts_with("sim ") {
+        Some(1.0)
+    } else if norm == "nao" || norm.starts_with("nao ") {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+fn normalize_sinisa_col_key(raw: &str) -> String {
+    normalize_header_key(&raw.replace('*', ""))
+}
+
+pub(crate) fn parse_sinisa_numeric_sheet(
+    rows: &[Vec<String>],
+    var_specs: &[(&str, &'static str, &'static str)],
+    source_url: &'static str,
+) -> Vec<SinisaPoint> {
+    let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
+        let map: HashMap<String, usize> = row
+            .iter()
+            .enumerate()
+            .map(|(c, v)| (normalize_sinisa_col_key(v), c))
+            .collect();
+        let has_ibge = map.contains_key("cod_ibge") || map.contains_key("codigo_do_ibge");
+        let has_any_var = var_specs.iter().any(|(k, _, _)| map.contains_key(*k));
+        (has_ibge && has_any_var).then_some((idx, map))
+    }) else {
+        return Vec::new();
+    };
+
+    let i_ibge = headers
+        .get("cod_ibge")
+        .or_else(|| headers.get("codigo_do_ibge"))
+        .copied()
+        .unwrap_or(0);
+    let cols: Vec<(usize, &'static str, &'static str)> = var_specs
+        .iter()
+        .filter_map(|&(col_k, mkey, unit)| headers.get(col_k).map(|&idx| (idx, mkey, unit)))
+        .collect();
+
+    let mut out = Vec::new();
+    for row in rows.iter().skip(hdr_idx + 1) {
+        let Some(ibge7) = row.get(i_ibge).and_then(|s| parse_ibge7_cell(s)) else {
+            continue;
+        };
+        for &(col_idx, metric_key, unit) in &cols {
+            if let Some(raw) = row.get(col_idx)
+                && let Some(val) = parse_sinisa_numeric(raw)
+            {
+                out.push(SinisaPoint {
+                    ibge7: ibge7.clone(),
+                    metric_key,
+                    value: val,
+                    unit,
+                    source_url,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_sinisa_gestao_sheet(
+    rows: &[Vec<String>],
+    var_specs: &[(&str, &'static str)],
+    source_url: &'static str,
+) -> Vec<SinisaPoint> {
+    let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
+        let map: HashMap<String, usize> = row
+            .iter()
+            .enumerate()
+            .map(|(c, v)| (normalize_sinisa_col_key(v), c))
+            .collect();
+        let has_ibge = map.contains_key("cod_ibge") || map.contains_key("codigo_do_ibge");
+        let has_any_var = var_specs.iter().any(|(k, _)| map.contains_key(*k));
+        (has_ibge && has_any_var).then_some((idx, map))
+    }) else {
+        return Vec::new();
+    };
+
+    let i_ibge = headers
+        .get("cod_ibge")
+        .or_else(|| headers.get("codigo_do_ibge"))
+        .copied()
+        .unwrap_or(0);
+    let cols: Vec<(usize, &'static str)> = var_specs
+        .iter()
+        .filter_map(|&(col_k, mkey)| headers.get(col_k).map(|&idx| (idx, mkey)))
+        .collect();
+
+    let mut out = Vec::new();
+    for row in rows.iter().skip(hdr_idx + 1) {
+        let Some(ibge7) = row.get(i_ibge).and_then(|s| parse_ibge7_cell(s)) else {
+            continue;
+        };
+        for &(col_idx, metric_key) in &cols {
+            if let Some(raw) = row.get(col_idx)
+                && let Some(val) = parse_sinisa_bool(raw)
+            {
+                out.push(SinisaPoint {
+                    ibge7: ibge7.clone(),
+                    metric_key,
+                    value: val,
+                    unit: "indicador_0_1",
+                    source_url,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn read_inner_xlsx_from_zip(
+    zip_path: &Path,
+    filename_needle: &str,
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    let file = File::open(zip_path).map_err(|e| {
+        StoreError::BadRequest(format!("Falha ao abrir ZIP SINISA {}: {e}", zip_path.display()))
+    })?;
+    let mut outer = zip::ZipArchive::new(file)
+        .map_err(|e| StoreError::BadRequest(format!("ZIP SINISA inválido: {e}")))?;
+
+    let needle_low = filename_needle.to_ascii_lowercase();
+    let mut entry_name = None;
+    for i in 0..outer.len() {
+        if let Ok(e) = outer.by_index(i) {
+            let name = e.name().to_owned();
+            if name.to_ascii_lowercase().contains(&needle_low)
+                && name.to_ascii_lowercase().ends_with(".xlsx")
+            {
+                entry_name = Some(name);
+                break;
+            }
+        }
+    }
+    let Some(target) = entry_name else {
+        return Ok(BTreeMap::new());
+    };
+    let mut inner_entry = outer
+        .by_name(&target)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler {target}: {e}")))?;
+    let mut bytes = Vec::new();
+    inner_entry
+        .read_to_end(&mut bytes)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao extrair {target}: {e}")))?;
+    read_xlsx_named_sheets_from_bytes(&bytes, wanted_sheets)
+}
+
+pub(crate) fn persist_sinisa_points_db(
+    db: &CivicSqlDb,
+    points: &[SinisaPoint],
+    payload_sha256: &str,
+    uf_filter: Option<&str>,
+) -> StoreResult<(usize, usize)> {
+    let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
+    let now = utc_now_iso();
+    let src_name = "Ministério das Cidades — SINISA 2023 (Água, Esgoto e Gestão Municipal)";
+
+    let mut dedup: BTreeMap<(String, &'static str), &SinisaPoint> = BTreeMap::new();
+    for pt in points {
+        if let Some(tid) = mun_by_ibge.get(&pt.ibge7) {
+            dedup.insert((tid.clone(), pt.metric_key), pt);
+        }
+    }
+
+    let mut counts_by_tid: BTreeMap<String, i64> = BTreeMap::new();
+    let mut indicators_upserted = 0_usize;
+
+    db.in_transaction(|tx| {
+        for ((tid, _), pt) in &dedup {
+            tx.execute(
+                INDICATOR_UPSERT_SQL,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from(pt.metric_key),
+                    SqlParam::Int(scale_metric_x10000(pt.value)),
+                    SqlParam::from(pt.unit),
+                    SqlParam::Int(2023),
+                    SqlParam::from(src_name),
+                    SqlParam::from(pt.source_url),
+                    SqlParam::Int(0),
+                    SqlParam::from("2023"),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            indicators_upserted += 1;
+            *counts_by_tid.entry(tid.clone()).or_insert(0) += 1;
+        }
+
+        let meta = ProvenanceMeta {
+            source_total_records: None,
+            is_truncated: false,
+            reference_period: Some("2023"),
+            is_provisional: false,
+            budget_basis: None,
+        };
+        for (tid, cnt) in &counts_by_tid {
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "C",
+                "sinisa_saneamento_2023",
+                "Ministério das Cidades — SINISA 2023",
+                "ingested",
+                Some(2023),
+                *cnt,
+                Some(SINISA_RESULTADOS_ZIP_URL),
+                Some(payload_sha256),
+                &format!("{cnt} indicadores SINISA 2023 de água/esgoto/gestão municipal ingeridos."),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((counts_by_tid.len(), indicators_upserted))
+}
+
+/// Sincroniza SINISA 2023 usando exclusivamente requisições `GET` (nunca `HEAD`).
+pub async fn sync_sinisa_2023_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+) -> StoreResult<SinisaSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_dir, "sinisa");
+    let p_res = cache_dir.join("SINISA_Resultados_Ref2023.zip");
+    let p_esg = cache_dir.join("SINISA_ESGOTO_Planilhas_2023_v2.zip");
+    let p_gm = cache_dir.join("SINISA_GESTAOMUNICIPAL_Informacoes_2023.xlsx");
+
+    let mut used_files = Vec::new();
+    let mut files_loaded = Vec::new();
+    let mut all_points = Vec::new();
+
+    if let Ok(Some((path, _))) = resolve_cached_or_download(
+        &p_res,
+        &[SINISA_RESULTADOS_ZIP_URL, SINISA_RESULTADOS_ZIP_FALLBACK_URL],
+        online,
+        120,
+        true,
+    )
+    .await
+    {
+        let sheets = read_inner_xlsx_from_zip(
+            &path,
+            "SINISA_AGUA_Indicadores_Base Municipal_2023.xlsx",
+            &["Atendimento", "Estruturais e Operacionais"],
+        )?;
+        if let Some(rows) = sheets.get("Atendimento") {
+            all_points.extend(parse_sinisa_numeric_sheet(
+                rows,
+                &[
+                    ("iag0001", "sinisa_agua_atendimento_pop_pct", "%"),
+                    ("iag0002", "sinisa_agua_atendimento_urbano_pct", "%"),
+                    ("iag0003", "sinisa_agua_atendimento_rural_pct", "%"),
+                    ("iag0004", "sinisa_agua_atendimento_domicilios_pct", "%"),
+                ],
+                SINISA_RESULTADOS_ZIP_URL,
+            ));
+        }
+        if let Some(rows) = sheets.get("Estruturais e Operacionais") {
+            all_points.extend(parse_sinisa_numeric_sheet(
+                rows,
+                &[("iag1003", "sinisa_agua_hidrometracao_pct", "%")],
+                SINISA_RESULTADOS_ZIP_URL,
+            ));
+        }
+        files_loaded.push(String::from("SINISA_Resultados_Ref2023.zip"));
+        used_files.push(path);
+    }
+
+    if let Ok(Some((path, _))) =
+        resolve_cached_or_download(&p_esg, &[SINISA_ESGOTO_ZIP_URL], online, 120, true).await
+    {
+        let sheets = read_inner_xlsx_from_zip(
+            &path,
+            "SINISA_ESGOTO_Indicadores_Base Municipal_2023",
+            &["Atendimento"],
+        )?;
+        if let Some(rows) = sheets.get("Atendimento") {
+            all_points.extend(parse_sinisa_numeric_sheet(
+                rows,
+                &[
+                    ("ies0001", "sinisa_esgoto_atendimento_pop_pct", "%"),
+                    ("ies0002", "sinisa_esgoto_atendimento_urbano_pct", "%"),
+                    ("ies0004", "sinisa_esgoto_atendimento_domicilios_pct", "%"),
+                ],
+                SINISA_ESGOTO_ZIP_URL,
+            ));
+        }
+        files_loaded.push(String::from("SINISA_ESGOTO_Planilhas_2023_v2.zip"));
+        used_files.push(path);
+    }
+
+    if let Ok(Some((path, _))) =
+        resolve_cached_or_download(&p_gm, &[SINISA_GESTAO_XLSX_URL], online, 120, true).await
+    {
+        let sheets = read_xlsx_named_sheets_from_path(
+            &path,
+            &["GM - Política e Planos", "GM - Controle Social"],
+        )?;
+        if let Some(rows) = sheets.get("GM - Política e Planos") {
+            all_points.extend(parse_sinisa_gestao_sheet(
+                rows,
+                &[
+                    ("ogm3001", "sinisa_politica_saneamento_existe"),
+                    ("ogm3004", "sinisa_plano_saneamento_existe"),
+                ],
+                SINISA_GESTAO_XLSX_URL,
+            ));
+        }
+        if let Some(rows) = sheets.get("GM - Controle Social") {
+            all_points.extend(parse_sinisa_gestao_sheet(
+                rows,
+                &[
+                    ("ogm3201", "sinisa_conselho_saneamento_existe"),
+                    ("ogm3204", "sinisa_conselho_afim_saneamento_existe"),
+                ],
+                SINISA_GESTAO_XLSX_URL,
+            ));
+        }
+        files_loaded.push(String::from("SINISA_GESTAOMUNICIPAL_Informacoes_2023.xlsx"));
+        used_files.push(path);
+    }
+
+    if used_files.is_empty() || all_points.is_empty() {
+        return Ok(SinisaSyncReport {
+            status: String::from("source_unavailable"),
+            files_loaded,
+            municipalities_updated: 0,
+            indicators_upserted: 0,
+            payload_sha256: None,
+            detail: String::from(
+                "Arquivos SINISA 2023 ausentes em data/raw/sinisa/ e indisponíveis via GET.",
+            ),
+        });
+    }
+
+    let payload_sha256 = hash_multiple_files(&used_files)?;
+    let (muns_updated, indicators_upserted) =
+        persist_sinisa_points_db(db, &all_points, &payload_sha256, uf_filter)?;
+
+    Ok(SinisaSyncReport {
+        status: String::from("ingested"),
+        files_loaded,
+        municipalities_updated: muns_updated,
+        indicators_upserted,
+        payload_sha256: Some(payload_sha256),
+        detail: format!(
+            "SINISA 2023 ingerido: {indicators_upserted} indicadores em {muns_updated} municípios."
+        ),
+    })
+}
+
+// ============================================================================
+// 4) SALIC API (MinC / Lei Rouanet — Agregado Municipal Zero-PII)
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SalicMunYearAgg {
+    pub projects_count: usize,
+    pub valor_aprovado_brl: f64,
+    pub valor_captado_brl: f64,
+    pub valor_solicitado_brl: f64,
+}
+
+fn parse_salic_year(raw_ano: Option<&Value>, raw_data_inicio: Option<&Value>) -> Option<i64> {
+    let ano_opt = raw_ano.and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    if let Some(y) = ano_opt {
+        if (1990..=2050).contains(&y) {
+            return Some(y);
+        }
+        if (0..=49).contains(&y) {
+            return Some(2000 + y);
+        }
+        if (50..=99).contains(&y) {
+            return Some(1900 + y);
+        }
+    }
+    raw_data_inicio
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().get(0..4))
+        .and_then(|y| y.parse::<i64>().ok())
+        .filter(|y| (1990..=2050).contains(y))
+}
+
+fn parse_json_num(raw: Option<&Value>) -> f64 {
+    match raw {
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+        Some(Value::String(s)) => parse_br_float(s).filter(|v| *v >= 0.0).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Faz parsing de uma página JSON da SALIC API descartando imediatamente `cgccpf`, `proponente`,
+/// `nome`, `PRONAC` e textos descritivos (Zero-PII), retornando `(projetos_lidos, total_reportado)`.
+pub(crate) fn parse_salic_page_into_agg(
+    raw_bytes: &[u8],
+    agg: &mut BTreeMap<((String, String), i64), SalicMunYearAgg>,
+) -> Result<(usize, Option<i64>), String> {
+    let val: Value =
+        serde_json::from_slice(raw_bytes).map_err(|e| format!("JSON SALIC inválido: {e}"))?;
+    let total = val.get("total").and_then(Value::as_i64);
+    let items = val
+        .pointer("/_embedded/projetos")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .ok_or_else(|| String::from("Lista '_embedded.projetos' ausente na resposta SALIC."))?;
+
+    for proj in items {
+        let mun = proj
+            .get("municipio")
+            .and_then(Value::as_str)
+            .map(normalize_pt_ascii)
+            .unwrap_or_default();
+        let uf = proj
+            .get("UF")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        if mun.is_empty() || uf.len() != 2 {
+            continue;
+        }
+        let Some(yr) = parse_salic_year(proj.get("ano_projeto"), proj.get("data_inicio")) else {
+            continue;
+        };
+
+        let entry = agg.entry(((mun, uf), yr)).or_default();
+        entry.projects_count += 1;
+        entry.valor_aprovado_brl += parse_json_num(proj.get("valor_aprovado"));
+        entry.valor_captado_brl += parse_json_num(proj.get("valor_captado"));
+        entry.valor_solicitado_brl += parse_json_num(proj.get("valor_solicitado"));
+    }
+
+    Ok((items.len(), total))
+}
+
+pub(crate) fn persist_salic_agg_db(
+    db: &CivicSqlDb,
+    agg: &BTreeMap<((String, String), i64), SalicMunYearAgg>,
+    payload_sha256: &str,
+    uf_filter: Option<&str>,
+    source_total_records: Option<i64>,
+    is_truncated: bool,
+) -> StoreResult<(usize, usize)> {
+    let (_, mun_by_name_uf) = load_mun_maps(db, uf_filter)?;
+    let now = utc_now_iso();
+    let src_name = "MinC — SALIC API v1 (Lei Rouanet, Agregado Municipal Zero-PII)";
+
+    let mut by_tid: BTreeMap<String, Vec<(i64, &SalicMunYearAgg)>> = BTreeMap::new();
+    for (((mun_norm, uf), yr), stats) in agg {
+        if let Some(tid) = mun_by_name_uf.get(&(mun_norm.clone(), uf.clone())) {
+            by_tid.entry(tid.clone()).or_default().push((*yr, stats));
+        }
+    }
+
+    let mut indicators_upserted = 0_usize;
+    db.in_transaction(|tx| {
+        for (tid, series) in &by_tid {
+            let mut total_proj = 0_i64;
+            let mut max_yr = 0_i64;
+            for (yr, stats) in series {
+                max_yr = max_yr.max(*yr);
+                total_proj = total_proj.saturating_add(stats.projects_count as i64);
+                let yr_str = yr.to_string();
+
+                for (key, val, unit) in [
+                    ("salic_projetos_qtd", stats.projects_count as f64, "projetos"),
+                    ("salic_valor_aprovado_brl", stats.valor_aprovado_brl, "BRL"),
+                    ("salic_valor_captado_brl", stats.valor_captado_brl, "BRL"),
+                    ("salic_valor_solicitado_brl", stats.valor_solicitado_brl, "BRL"),
+                ] {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(scale_metric_x10000(val)),
+                            SqlParam::from(unit),
+                            SqlParam::Int(*yr),
+                            SqlParam::from(src_name),
+                            SqlParam::from(SALIC_PROJETOS_URL),
+                            SqlParam::Int(0),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
+            }
+
+            let period = max_yr.to_string();
+            let meta = ProvenanceMeta {
+                source_total_records,
+                is_truncated,
+                reference_period: Some(&period),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "C",
+                "salic_rouanet_cultura",
+                "MinC — SALIC (Projetos Culturais Incentivados, Zero-PII)",
+                "ingested",
+                Some(max_yr),
+                total_proj,
+                Some(SALIC_PROJETOS_URL),
+                Some(payload_sha256),
+                &format!(
+                    "{total_proj} projetos SALIC agregados por município/ano (Zero-PII)."
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((by_tid.len(), indicators_upserted))
+}
+
+/// Sincroniza projetos culturais SALIC (`--limit N` controla teto de registros paginados).
+pub async fn sync_salic_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+    uf_filter: Option<&str>,
+    limit: Option<usize>,
+) -> StoreResult<SalicSyncReport> {
+    db.init_schema()?;
+    let norm_uf = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let cache_dir = source_cache_dir(raw_dir, "salic");
+    let max_items = limit.unwrap_or(500).max(1);
+
+    let mut agg: BTreeMap<((String, String), i64), SalicMunYearAgg> = BTreeMap::new();
+    let mut projects_fetched = 0_usize;
+    let mut source_total: Option<i64> = None;
+    let mut cache_files: Vec<PathBuf> = Vec::new();
+
+    // Prioriza cache local se existir em data/raw/salic/*.json
+    if cache_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&cache_dir)
+    {
+        let mut json_paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))
+            .collect();
+        json_paths.sort();
+        for p in json_paths {
+            if projects_fetched >= max_items {
+                break;
+            }
+            if let Ok(bytes) = std::fs::read(&p)
+                && let Ok((cnt, tot)) = parse_salic_page_into_agg(&bytes, &mut agg)
+            {
+                projects_fetched += cnt;
+                if tot.is_some() {
+                    source_total = tot;
+                }
+                cache_files.push(p);
+            }
+        }
+    }
+
+    if projects_fetched == 0 && online {
+        let client = build_http_client(45)
+            .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP SALIC: {e}")))?;
+        let mut offset = 0_usize;
+        let uf_tag = norm_uf.as_deref().unwrap_or("BR");
+
+        while projects_fetched < max_items {
+            let page_limit = (max_items - projects_fetched).min(100);
+            let mut url = format!(
+                "{SALIC_PROJETOS_URL}?limit={page_limit}&offset={offset}&format=json"
+            );
+            if let Some(ref uf) = norm_uf {
+                url.push_str("&UF=");
+                url.push_str(&percent_encode_query(uf));
+            }
+
+            let Ok((status, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
+                break;
+            };
+            if !(200..300).contains(&status) || bytes.is_empty() {
+                break;
+            }
+            let Ok((cnt, tot)) = parse_salic_page_into_agg(&bytes, &mut agg) else {
+                break;
+            };
+            if tot.is_some() {
+                source_total = tot;
+            }
+            if cnt == 0 {
+                break;
+            }
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let page_path = cache_dir.join(format!("salic_{uf_tag}_offset_{offset}.json"));
+            let tmp_path = page_path.with_extension("json.part");
+            if std::fs::write(&tmp_path, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp_path, &page_path);
+                cache_files.push(page_path);
+            }
+            projects_fetched += cnt;
+            offset += cnt;
+            if cnt < page_limit {
+                break;
+            }
+        }
+    }
+
+    if projects_fetched == 0 {
+        return Ok(SalicSyncReport {
+            status: String::from("source_unavailable"),
+            source_url: String::from(SALIC_PROJETOS_URL),
+            payload_sha256: None,
+            projects_fetched: 0,
+            source_total_records: source_total,
+            is_truncated: false,
+            municipalities_updated: 0,
+            indicators_upserted: 0,
+            detail: String::from(
+                "SALIC API sem cache local em data/raw/salic/ e indisponível ou offline.",
+            ),
+        });
+    }
+
+    let payload_sha256 = if cache_files.is_empty() {
+        sha256_hex(b"SALIC_EMPTY")
+    } else {
+        hash_multiple_files(&cache_files)?
+    };
+    let is_truncated = source_total.is_some_and(|tot| (projects_fetched as i64) < tot);
+    let (muns_updated, indicators_upserted) = persist_salic_agg_db(
+        db,
+        &agg,
+        &payload_sha256,
+        norm_uf.as_deref(),
+        source_total,
+        is_truncated,
+    )?;
+
+    Ok(SalicSyncReport {
+        status: String::from("ingested"),
+        source_url: String::from(SALIC_PROJETOS_URL),
+        payload_sha256: Some(payload_sha256),
+        projects_fetched,
+        source_total_records: source_total,
+        is_truncated,
+        municipalities_updated: muns_updated,
+        indicators_upserted,
+        detail: format!(
+            "SALIC ingerido: {projects_fetched} projetos agregados em {muns_updated} municípios (Zero-PII)."
+        ),
+    })
+}
+
+// ============================================================================
+// 5) ISP-RJ (`BaseMunicipioMensal.csv` — Criminalidade RJ Agregada Anual)
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct IspRjMunYearAgg {
+    pub months_seen: BTreeSet<i64>,
+    pub hom_doloso: f64,
+    pub cvli: f64,
+    pub letalidade_violenta: f64,
+    pub feminicidio: f64,
+    pub estupro: f64,
+    pub total_roubos: f64,
+    pub total_furtos: f64,
+    pub registro_ocorrencias: f64,
+}
+
+pub(crate) fn stream_parse_isp_rj_csv<R: BufRead>(
+    reader: &mut R,
+) -> StoreResult<(usize, IspRjAggMap)> {
+    let mut buf = Vec::with_capacity(4096);
+    if reader
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler cabeçalho ISP-RJ: {e}")))?
+        == 0
+    {
+        return Ok((0, BTreeMap::new()));
+    }
+    let hdr = decode_cp1252_line(&buf);
+    let delim = detect_csv_delimiter(&hdr);
+    let headers: HashMap<String, usize> = parse_delimited_line(&hdr, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+
+    let i_ibge = headers
+        .get("fmun_cod")
+        .or_else(|| headers.get("cod_mun"))
+        .copied()
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna fmun_cod ausente no CSV ISP-RJ.")))?;
+    let i_ano = headers
+        .get("ano")
+        .copied()
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna ano ausente no CSV ISP-RJ.")))?;
+    let i_mes = headers.get("mes").copied();
+    let i_hom = headers.get("hom_doloso").copied();
+    let i_cvli = headers.get("cvli").copied();
+    let i_let = headers.get("letalidade_violenta").copied();
+    let i_fem = headers.get("feminicidio").copied();
+    let i_est = headers.get("estupro").copied();
+    let i_roubos = headers.get("total_roubos").copied();
+    let i_furtos = headers.get("total_furtos").copied();
+    let i_reg = headers.get("registro_ocorrencias").copied();
+
+    let mut rows_read = 0_usize;
+    let mut agg: BTreeMap<(String, i64), IspRjMunYearAgg> = BTreeMap::new();
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler linha ISP-RJ: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let line = decode_cp1252_line(&buf);
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows_read += 1;
+
+        let cols = parse_delimited_line(&line, delim);
+        let get = |idx: Option<usize>| idx.and_then(|i| cols.get(i)).map(|s| s.trim());
+
+        let Some(ibge7) = get(Some(i_ibge)).and_then(parse_ibge7_cell) else {
+            continue;
+        };
+        let Some(ano) = get(Some(i_ano)).and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        if !(1990..=2050).contains(&ano) {
+            continue;
+        }
+        let mes = get(i_mes)
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|m| (1..=12).contains(m));
+
+        let entry = agg.entry((ibge7, ano)).or_default();
+        if let Some(m) = mes {
+            entry.months_seen.insert(m);
+        }
+        let num = |idx: Option<usize>| {
+            get(idx)
+                .and_then(parse_br_float)
+                .filter(|v| *v >= 0.0)
+                .unwrap_or(0.0)
+        };
+        entry.hom_doloso += num(i_hom);
+        entry.cvli += num(i_cvli);
+        entry.letalidade_violenta += num(i_let);
+        entry.feminicidio += num(i_fem);
+        entry.estupro += num(i_est);
+        entry.total_roubos += num(i_roubos);
+        entry.total_furtos += num(i_furtos);
+        entry.registro_ocorrencias += num(i_reg);
+    }
+
+    Ok((rows_read, agg))
+}
+
+pub(crate) fn persist_isp_rj_agg_db(
+    db: &CivicSqlDb,
+    agg: &BTreeMap<(String, i64), IspRjMunYearAgg>,
+    payload_sha256: &str,
+) -> StoreResult<(usize, usize, Vec<i64>)> {
+    let (mun_by_ibge, _) = load_mun_maps(db, Some("RJ"))?;
+    let now = utc_now_iso();
+    let src_name = "ISP-RJ — Instituto de Segurança Pública (BaseMunicipioMensal)";
+
+    let mut by_tid: BTreeMap<String, Vec<(i64, &IspRjMunYearAgg)>> = BTreeMap::new();
+    let mut years = BTreeSet::new();
+    for ((ibge7, yr), stats) in agg {
+        if let Some(tid) = mun_by_ibge.get(ibge7) {
+            by_tid.entry(tid.clone()).or_default().push((*yr, stats));
+            years.insert(*yr);
+        }
+    }
+
+    let mut indicators_upserted = 0_usize;
+    db.in_transaction(|tx| {
+        for (tid, series) in &by_tid {
+            let mut latest_yr = 0_i64;
+            let mut latest_prov = false;
+            let mut latest_period = String::new();
+            let mut total_months = 0_i64;
+
+            for (yr, st) in series {
+                latest_yr = latest_yr.max(*yr);
+                total_months = total_months.saturating_add(st.months_seen.len() as i64);
+                let max_m = st.months_seen.iter().copied().max().unwrap_or(12);
+                let is_prov = !st.months_seen.is_empty() && st.months_seen.len() < 12;
+                let period = if is_prov {
+                    format!("{yr}-01..{max_m:02}")
+                } else {
+                    yr.to_string()
+                };
+                if *yr == latest_yr {
+                    latest_prov = is_prov;
+                    latest_period = period.clone();
+                }
+
+                for (key, val) in [
+                    ("isp_rj_hom_doloso", st.hom_doloso),
+                    ("isp_rj_cvli", st.cvli),
+                    ("isp_rj_letalidade_violenta", st.letalidade_violenta),
+                    ("isp_rj_feminicidio", st.feminicidio),
+                    ("isp_rj_estupro", st.estupro),
+                    ("isp_rj_total_roubos", st.total_roubos),
+                    ("isp_rj_total_furtos", st.total_furtos),
+                    ("isp_rj_registro_ocorrencias", st.registro_ocorrencias),
+                ] {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(scale_metric_x10000(val)),
+                            SqlParam::from("ocorrencias"),
+                            SqlParam::Int(*yr),
+                            SqlParam::from(src_name),
+                            SqlParam::from(ISP_RJ_CSV_URL),
+                            SqlParam::Int(i64::from(is_prov)),
+                            SqlParam::from(&period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
+            }
+
+            let meta = ProvenanceMeta {
+                source_total_records: Some(total_months),
+                is_truncated: false,
+                reference_period: Some(&latest_period),
+                is_provisional: latest_prov,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "C",
+                "isp_rj_seguranca",
+                "ISP-RJ — Estatísticas Municipais de Segurança Pública",
+                "ingested",
+                Some(latest_yr),
+                total_months,
+                Some(ISP_RJ_CSV_URL),
+                Some(payload_sha256),
+                &format!(
+                    "Séries anuais ISP-RJ consolidadas ({total_months} meses em {} ano(s)).",
+                    series.len()
+                ),
+                &now,
+                &meta,
+            )?;
+        }
+        Ok(())
+    })?;
+
+    Ok((by_tid.len(), indicators_upserted, years.into_iter().collect()))
+}
+
+/// Sincroniza ISP-RJ `BaseMunicipioMensal.csv` (`data/raw/isp_rj/`).
+pub async fn sync_isp_rj_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    online: bool,
+) -> StoreResult<IspRjSyncReport> {
+    db.init_schema()?;
+    let cache_dir = source_cache_dir(raw_dir, "isp_rj");
+    let csv_path = cache_dir.join("BaseMunicipioMensal.csv");
+
+    let resolved = match resolve_cached_or_download(
+        &csv_path,
+        &[ISP_RJ_CSV_URL],
+        online,
+        60,
+        false,
+    )
+    .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Ok(IspRjSyncReport {
+                status: String::from("source_unavailable"),
+                source_url: String::from(ISP_RJ_CSV_URL),
+                cache_path: None,
+                payload_sha256: None,
+                rows_read: 0,
+                municipalities_updated: 0,
+                indicators_upserted: 0,
+                years_covered: Vec::new(),
+                detail: format!(
+                    "Cache ISP-RJ ausente em {} e modo offline ativo.",
+                    csv_path.display()
+                ),
+            });
+        }
+        Err(err) => {
+            return Ok(IspRjSyncReport {
+                status: String::from("source_unavailable"),
+                source_url: String::from(ISP_RJ_CSV_URL),
+                cache_path: None,
+                payload_sha256: None,
+                rows_read: 0,
+                municipalities_updated: 0,
+                indicators_upserted: 0,
+                years_covered: Vec::new(),
+                detail: format!("Falha ao baixar ISP-RJ: {err}"),
+            });
+        }
+    };
+
+    let file = File::open(&resolved.0).map_err(|e| {
+        StoreError::BadRequest(format!("Erro ao abrir {}: {e}", resolved.0.display()))
+    })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (rows_read, agg) = stream_parse_isp_rj_csv(&mut reader)?;
+    let (muns_updated, indicators_upserted, years_covered) =
+        persist_isp_rj_agg_db(db, &agg, &resolved.1)?;
+
+    Ok(IspRjSyncReport {
+        status: String::from("ingested"),
+        source_url: String::from(ISP_RJ_CSV_URL),
+        cache_path: Some(resolved.0.display().to_string()),
+        payload_sha256: Some(resolved.1),
+        rows_read,
+        municipalities_updated: muns_updated,
+        indicators_upserted,
+        years_covered,
+        detail: format!(
+            "ISP-RJ ingerido: {rows_read} linhas mensais agregadas em {muns_updated} municípios RJ."
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use capiba_store::db::{init_schema, open_connection};
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    fn build_multi_sheet_xlsx(sheets: &[(&str, &str)], shared: &[&str]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            let mut ss_xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            );
+            for s in shared {
+                ss_xml.push_str(&format!("<si><t>{s}</t></si>"));
+            }
+            ss_xml.push_str("</sst>");
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(ss_xml.as_bytes()).unwrap();
+
+            let mut wb_xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+            );
+            let mut rels_xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            );
+            for (idx, (name, body)) in sheets.iter().enumerate() {
+                let n = idx + 1;
+                wb_xml.push_str(&format!(r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#));
+                rels_xml.push_str(&format!(
+                    r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#
+                ));
+                zw.start_file(format!("xl/worksheets/sheet{n}.xml"), opts)
+                    .unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            wb_xml.push_str("</sheets></workbook>");
+            rels_xml.push_str("</Relationships>");
+
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb_xml.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn multi_sheet_xlsx_parses_munic_and_sinisa_headers() {
+        let munic_bytes = build_multi_sheet_xlsx(
+            &[
+                (
+                    "Dicionário",
+                    r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Ignorar</t></is></c></row></sheetData></worksheet>"#,
+                ),
+                (
+                    "Governanca",
+                    r#"<worksheet><sheetData>
+                        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>
+                        <row r="2"><c r="A2"><v>2611606</v></c><c r="B2" t="s"><v>3</v></c><c r="C2" t="s"><v>4</v></c></row>
+                    </sheetData></worksheet>"#,
+                ),
+            ],
+            &["Cod Munic", "Mgov01", "Mgov09", "Sim", "Não"],
+        );
+        let sheets = read_xlsx_named_sheets_from_bytes(&munic_bytes, &["Governanca"]).expect("xlsx");
+        let (pts, read_names) = parse_munic_sheets(
+            &sheets,
+            MUNIC_2024_SPECS,
+            2024,
+            IBGE_MUNIC_2024_URL,
+            "munic_capacidade_institucional_2024_pct",
+        );
+        assert_eq!(read_names, vec!["2024:Governanca"]);
+        assert_eq!(pts.len(), 3);
+        assert!(pts.iter().any(|p| p.metric_key == "munic_lei_acesso_informacao" && (p.value - 1.0).abs() < 1e-6));
+        assert!(pts.iter().any(|p| p.metric_key == "munic_controle_interno" && p.value.abs() < 1e-6));
+        assert!(pts.iter().any(|p| p.metric_key == "munic_capacidade_institucional_2024_pct" && (p.value - 50.0).abs() < 1e-6));
+
+        let sinisa_bytes = build_multi_sheet_xlsx(
+            &[(
+                "Atendimento",
+                r#"<worksheet><sheetData>
+                    <row r="1"><c r="A1" t="inlineStr"><is><t>SINISA</t></is></c></row>
+                    <row r="2"><c r="A2" t="inlineStr"><is><t>cod_IBGE</t></is></c><c r="B2" t="inlineStr"><is><t>IAG0001</t></is></c><c r="C2" t="inlineStr"><is><t>IAG0002</t></is></c></row>
+                    <row r="3"><c r="A3"><v>2611606</v></c><c r="B3"><v>94.5</v></c><c r="C3" t="inlineStr"><is><t>Não Calc.- Div/0</t></is></c></row>
+                </sheetData></worksheet>"#,
+            )],
+            &[],
+        );
+        let s_sheets = read_xlsx_named_sheets_from_bytes(&sinisa_bytes, &["Atendimento"]).expect("sinisa");
+        let s_pts = parse_sinisa_numeric_sheet(
+            s_sheets.get("Atendimento").unwrap(),
+            &[
+                ("iag0001", "sinisa_agua_atendimento_pop_pct", "%"),
+                ("iag0002", "sinisa_agua_atendimento_urbano_pct", "%"),
+            ],
+            SINISA_RESULTADOS_ZIP_URL,
+        );
+        assert_eq!(s_pts.len(), 1);
+        assert_eq!(s_pts[0].metric_key, "sinisa_agua_atendimento_pop_pct");
+        assert!((s_pts[0].value - 94.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn s2id_and_isp_rj_csv_aggregate_and_flag_provisional_latest_year() {
+        let s2id_csv = "\
+Protocolo_S2iD;Nome_Municipio;Sigla_UF;Data_Registro;Data_Evento;Cod_IBGE_Mun;Status;DH_total_danos_humanos_diretos;DM_total_danos_materiais;PE_PLePR
+P1;Recife;PE;10/05/2024;09/05/2024;2611606;Reconhecido;120;50000.50;10000.25
+P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
+";
+        let (s_rows, s_agg) =
+            stream_parse_s2id_csv(&mut Cursor::new(s2id_csv.as_bytes())).expect("s2id");
+        assert_eq!(s_rows, 2);
+        let a24 = s_agg.get(&(String::from("2611606"), 2024)).unwrap();
+        assert_eq!(a24.reconhecidos, 1);
+        assert!((a24.prejuizo_economico_brl - 60000.75).abs() < 1e-6);
+
+        let isp_csv = "\
+\"fmun_cod\";\"fmun\";\"ano\";\"mes\";\"hom_doloso\";\"cvli\";\"letalidade_violenta\";\"feminicidio\";\"estupro\";\"total_roubos\";\"total_furtos\";\"registro_ocorrencias\"
+3304557;\"Rio de Janeiro\";2025;1;50;55;70;2;15;1000;2000;10000
+3304557;\"Rio de Janeiro\";2025;2;40;45;60;1;10;900;1800;9000
+";
+        let (i_rows, i_agg) =
+            stream_parse_isp_rj_csv(&mut Cursor::new(isp_csv.as_bytes())).expect("isp");
+        assert_eq!(i_rows, 2);
+        let rj25 = i_agg.get(&(String::from("3304557"), 2025)).unwrap();
+        assert_eq!(rj25.months_seen.len(), 2);
+        assert!((rj25.hom_doloso - 90.0).abs() < 1e-6);
+
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}'),
+             ('br-rj', 'br', 'state', 'Rio de Janeiro', '33', '{now}'),
+             ('br-rj-rio-de-janeiro', 'br-rj', 'municipality', 'Rio de Janeiro', '3304557', '{now}');"
+        ))
+        .expect("seed");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        let (sm, si, my) = persist_s2id_agg_db(&db, &s_agg, "sha-s2id", None).expect("p s2id");
+        assert_eq!(sm, 1);
+        assert_eq!(si, 8);
+        assert_eq!(my, Some(2025));
+
+        let prov_rows = db
+            .query_rows(
+                "SELECT reference_year, is_provisional FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_desastres_registros'
+                 ORDER BY reference_year ASC",
+                &[],
+            )
+            .expect("q prov");
+        assert_eq!(prov_rows[0].get_i64(0).unwrap(), 2024);
+        assert_eq!(prov_rows[0].get_i64(1).unwrap(), 0);
+        assert_eq!(prov_rows[1].get_i64(0).unwrap(), 2025);
+        assert_eq!(prov_rows[1].get_i64(1).unwrap(), 1);
+
+        let (im, ii, yrs) = persist_isp_rj_agg_db(&db, &i_agg, "sha-isp").expect("p isp");
+        assert_eq!(im, 1);
+        assert_eq!(ii, 8);
+        assert_eq!(yrs, vec![2025]);
+    }
+
+    #[test]
+    fn salic_parser_aggregates_zero_pii_and_discards_cpf_proponente() {
+        let payload = br#"{
+          "total": 200,
+          "_embedded": {
+            "projetos": [
+              {
+                "PRONAC": "2616878",
+                "nome": "Festival Pessoal",
+                "cgccpf": "***551486**",
+                "proponente": "Pessoa Fisica Fulano",
+                "UF": "MG",
+                "municipio": "Itabirito",
+                "ano_projeto": "26",
+                "valor_solicitado": 100000.0,
+                "valor_aprovado": 80000.5,
+                "valor_captado": 25000.0
+              },
+              {
+                "PRONAC": "2616879",
+                "cgccpf": "12345678000199",
+                "proponente": "Outro Proponente",
+                "UF": "MG",
+                "municipio": "Itabirito",
+                "ano_projeto": "2026",
+                "valor_solicitado": 50000.0,
+                "valor_aprovado": 40000.0,
+                "valor_captado": 10000.0
+              }
+            ]
+          }
+        }"#;
+        let mut agg = BTreeMap::new();
+        let (cnt, tot) = parse_salic_page_into_agg(payload, &mut agg).expect("salic");
+        assert_eq!(cnt, 2);
+        assert_eq!(tot, Some(200));
+        let st = agg
+            .get(&((String::from("itabirito"), String::from("MG")), 2026))
+            .expect("itabirito 2026");
+        assert_eq!(st.projects_count, 2);
+        assert!((st.valor_aprovado_brl - 120000.5).abs() < 1e-6);
+        assert!((st.valor_captado_brl - 35000.0).abs() < 1e-6);
+    }
+}

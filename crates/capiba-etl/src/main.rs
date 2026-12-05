@@ -8,10 +8,14 @@ use capiba_etl::connectors::capag::sync_capag_db;
 use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
 use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
+use capiba_etl::connectors::ckan_federated::sync_ckan_catalog_db;
 use capiba_etl::connectors::cnes::{sync_cnes_batch_db, sync_cnes_bulk_db};
 use capiba_etl::connectors::compras_pgfn_tcu::{
     sync_compras_gov_14133_db, sync_pgfn_divida_ativa_db, sync_tcu_certidoes_db,
     sync_transferegov_extra_db,
+};
+use capiba_etl::connectors::eixo_f_ouvidorias::{
+    sync_falabr_ouvidorias_db, sync_querido_diario_db,
 };
 use capiba_etl::connectors::facility_geo::sync_facility_geo_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
@@ -21,6 +25,9 @@ use capiba_etl::connectors::ibge::{
 use capiba_etl::connectors::ibge_extras::sync_ibge_censo_extras_db;
 use capiba_etl::connectors::ibge_malhas_bairros::{
     sync_ibge_bairros_geojson_db, sync_ibge_multilayer_rural_batch_db,
+};
+use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
+    sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
@@ -487,6 +494,14 @@ async fn main() {
     let mut all_municipalities = false;
     let mut sync_anatel = false;
     let mut anatel_fixa_only = false;
+    let mut sync_falabr_ouvidorias = false;
+    let mut sync_querido_diario = false;
+    let mut sync_ibge_munic = false;
+    let mut sync_atlas_s2id = false;
+    let mut sync_sinisa = false;
+    let mut sync_salic = false;
+    let mut sync_isp_rj = false;
+    let mut sync_ckan_catalog = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
     let mut import_tse_accounts: Option<PathBuf> = None;
@@ -568,6 +583,14 @@ async fn main() {
             "--all-municipalities" => all_municipalities = true,
             "--sync-anatel" => sync_anatel = true,
             "--anatel-fixa-only" => anatel_fixa_only = true,
+            "--sync-falabr-ouvidorias" => sync_falabr_ouvidorias = true,
+            "--sync-querido-diario" => sync_querido_diario = true,
+            "--sync-ibge-munic" => sync_ibge_munic = true,
+            "--sync-atlas-s2id" => sync_atlas_s2id = true,
+            "--sync-sinisa" => sync_sinisa = true,
+            "--sync-salic" => sync_salic = true,
+            "--sync-isp-rj" => sync_isp_rj = true,
+            "--sync-ckan-catalog" => sync_ckan_catalog = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
             "--years" => {
@@ -1119,6 +1142,154 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar ANATEL Conectividade: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_falabr_ouvidorias {
+        match sync_falabr_ouvidorias_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+            &tse_years,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Fala.BR e-Ouvidorias: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_querido_diario {
+        match sync_querido_diario_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Querido Diário: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ibge_munic {
+        match sync_ibge_munic_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IBGE MUNIC 2023/2024: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_atlas_s2id {
+        match sync_atlas_s2id_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Atlas Digital S2iD: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_sinisa {
+        match sync_sinisa_2023_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar SINISA 2023: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_salic {
+        match sync_salic_db(
+            &db,
+            std::path::Path::new("data/raw"),
+            opts.online,
+            city_uf.as_deref(),
+            batch_limit,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar SALIC API: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_isp_rj {
+        match sync_isp_rj_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar ISP-RJ Segurança Pública: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ckan_catalog {
+        match sync_ckan_catalog_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Catálogo Federado CKAN: {err}");
                 std::process::exit(1);
             }
         }
