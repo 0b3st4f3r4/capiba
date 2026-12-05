@@ -20,7 +20,7 @@ use capiba_core::sha256::sha256_hex;
 use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::EpistemicBlindSpotOut;
-use capiba_store::ports::CivicOltpStore;
+use capiba_store::ports::{CivicOltpStore, SurvivalClockInputs};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,8 +84,9 @@ pub struct HarnessReport {
     pub requires_official_redirect: bool,
     pub official_redirect_message: Option<String>,
     pub tts_seconds: i64,
-    pub ttr_seconds: i64,
+    pub ttr_seconds: Option<i64>,
     pub vital_halt_triggered: bool,
+    pub survival_clock: SurvivalClockAssessment,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub equivocation_certificates: Vec<EquivocationCertificateOut>,
     pub receipt_sha256: String,
@@ -108,8 +109,9 @@ pub struct EvidenceBundle {
     pub tools_used: u8,
     pub evidence_hashes: Vec<String>,
     pub tts_seconds: i64,
-    pub ttr_seconds: i64,
+    pub ttr_seconds: Option<i64>,
     pub vital_halt_triggered: bool,
+    pub survival_clock: SurvivalClockAssessment,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub equivocation_certificates: Vec<EquivocationCertificateOut>,
     pub seal_error: Option<HarnessError>,
@@ -125,42 +127,88 @@ fn map_domain_for_vital_clock(domain_code: &str) -> &str {
     }
 }
 
-async fn compute_territory_survival_clocks(
-    store: &dyn CivicOltpStore,
-    territory_id: Option<&str>,
-) -> (i64, i64, bool) {
-    let scope_tid = territory_id.map(str::trim).filter(|s| !s.is_empty());
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SurvivalClockAssessment {
+    pub tts_seconds: i64,
+    pub ttr_seconds: Option<i64>,
+    pub ttr_p90_seconds: Option<i64>,
+    pub ttr_median_seconds: Option<i64>,
+    pub ttr_sample_n: usize,
+    pub censored_ratio_ppm: Option<i64>,
+    pub corroborated_backlog_max_secs: Option<i64>,
+    pub backlog_age_alert: bool,
+    pub halt_triggered: bool,
+}
 
-    let now = Utc::now();
-    let inputs = store
-        .get_survival_clock_inputs(scope_tid)
-        .await
-        .unwrap_or_default();
+fn evaluate_survival_clock_inputs(
+    inputs: SurvivalClockInputs,
+    now: DateTime<Utc>,
+) -> SurvivalClockAssessment {
+    const MAX_VALID_TTR_SECS: i64 = 365 * 86_400;
+    const BACKLOG_ALERT_SECS: i64 = 30 * 86_400;
 
-    // 1. TTR (latência mediana de resposta institucional em segundos)
+    // 1. TTR (sanidade temporal `0 < ttr <= 365d`; `p90` para `n >= 5`; sem fallback sintético 15d!)
     let mut response_latencies: Vec<i64> = Vec::new();
     for (sig_at, resp_at) in inputs.response_latencies {
         if let (Ok(s_dt), Ok(r_dt)) = (
             DateTime::parse_from_rfc3339(&sig_at),
             DateTime::parse_from_rfc3339(&resp_at),
         ) {
-            let secs = (r_dt - s_dt).num_seconds().max(60);
-            response_latencies.push(secs);
+            let secs = (r_dt - s_dt).num_seconds();
+            if secs > 0 && secs <= MAX_VALID_TTR_SECS {
+                response_latencies.push(secs);
+            }
         }
     }
+    response_latencies.sort_unstable();
+    let ttr_sample_n = response_latencies.len();
 
-    let ttr_seconds = if !response_latencies.is_empty() {
-        response_latencies.sort_unstable();
-        response_latencies[response_latencies.len() / 2]
+    let (ttr_median_seconds, ttr_p90_seconds, ttr_from_latencies) = if ttr_sample_n > 0 {
+        let med = response_latencies[ttr_sample_n / 2];
+        if ttr_sample_n >= 5 {
+            let idx = (9 * ttr_sample_n).div_ceil(10).saturating_sub(1).min(ttr_sample_n - 1);
+            let p90 = response_latencies[idx];
+            (Some(med), Some(p90), Some(p90))
+        } else {
+            // Para n < 5 expõe mediana como referência sem disparar AlgedonicHalt por cauda estatística (`DEC-016`)
+            (Some(med), None, Some(med))
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let ttr_seconds = if let Some(v) = ttr_from_latencies {
+        Some(v)
     } else {
         let mut sla_days_list = inputs.active_sla_days;
         if sla_days_list.is_empty() {
-            15 * 86_400
+            None
         } else {
             sla_days_list.sort_unstable();
-            sla_days_list[sla_days_list.len() / 2].max(1) * 86_400
+            Some(sla_days_list[sla_days_list.len() / 2].max(1) * 86_400)
         }
     };
+
+    let censored_ratio_ppm = if inputs.total_responded_or_open_count > 0 {
+        let num = u128::from(inputs.contested_or_unanswered_count) * 1_000_000;
+        let ratio = (num / u128::from(inputs.total_responded_or_open_count)).min(1_000_000);
+        Some(i64::try_from(ratio).unwrap_or(1_000_000))
+    } else {
+        None
+    };
+
+    // Backlog de sinais corroborados abertos (`DEC-019` — alerta próprio sem AlgedonicHalt cego)
+    let mut corroborated_backlog_max_secs: Option<i64> = None;
+    for created_str in inputs.corroborated_open_created_at {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&created_str) {
+            let age = (now - dt.with_timezone(&Utc)).num_seconds().max(0);
+            corroborated_backlog_max_secs = Some(match corroborated_backlog_max_secs {
+                Some(cur) if cur >= age => cur,
+                _ => age,
+            });
+        }
+    }
+    let backlog_age_alert = corroborated_backlog_max_secs.is_some_and(|age| age > BACKLOG_ALERT_SECS);
 
     // 2. TTS (janela crítica de sobrevivência dos sinais abertos)
     let mut worst_tts: Option<(i64, i64, String)> = None;
@@ -185,7 +233,10 @@ async fn compute_territory_survival_clocks(
         {
             let remaining = (sla_dt.with_timezone(&Utc) - now).num_seconds();
             if remaining < 0 {
-                sig_tts = 0;
+                // `DEC-019`: atraso em SLA rotineiro (sev < 4) vai para backlog/escalonamento, nunca colapsa TTS=0 letal.
+                if sev >= 4 {
+                    sig_tts = 0;
+                }
             } else {
                 sig_tts = sig_tts.min(remaining);
             }
@@ -202,10 +253,48 @@ async fn compute_territory_survival_clocks(
         }
     }
 
-    let (tts_seconds, max_sev, worst_domain) =
-        worst_tts.unwrap_or_else(|| (ttr_seconds.max(30 * 86_400), 1, String::from("geral")));
-    let assessment = evaluate_vital_halt(tts_seconds, ttr_seconds, max_sev, &worst_domain);
-    (tts_seconds, ttr_seconds, assessment.halt_triggered)
+    let (tts_seconds, max_sev, worst_domain) = worst_tts
+        .unwrap_or_else(|| (ttr_seconds.unwrap_or(30 * 86_400).max(30 * 86_400), 1, String::from("geral")));
+
+    let allow_tail_halt = ttr_from_latencies.is_none() || ttr_sample_n >= 5;
+    let emergency_physical =
+        is_vital_domain(&worst_domain) && (max_sev >= 5 || (max_sev >= 4 && tts_seconds == 0));
+    let halt_triggered = if let Some(ttr) = ttr_seconds {
+        let vital_eval = evaluate_vital_halt(tts_seconds, ttr, max_sev, &worst_domain);
+        if allow_tail_halt {
+            vital_eval.halt_triggered
+        } else {
+            emergency_physical
+        }
+    } else {
+        emergency_physical
+    };
+
+    SurvivalClockAssessment {
+        tts_seconds,
+        ttr_seconds,
+        ttr_p90_seconds,
+        ttr_median_seconds,
+        ttr_sample_n,
+        censored_ratio_ppm,
+        corroborated_backlog_max_secs,
+        backlog_age_alert,
+        halt_triggered,
+    }
+}
+
+async fn compute_territory_survival_clocks(
+    store: &dyn CivicOltpStore,
+    territory_id: Option<&str>,
+) -> SurvivalClockAssessment {
+    let scope_tid = territory_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let now = Utc::now();
+    let inputs = store
+        .get_survival_clock_inputs(scope_tid)
+        .await
+        .unwrap_or_default();
+    evaluate_survival_clock_inputs(inputs, now)
 }
 
 fn ppm_to_pct(ppm: i64) -> f64 {
@@ -676,17 +765,23 @@ pub async fn build_territory_evidence_bundle(
         accept_ppm: DEFAULT_ACCEPT_PPM,
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
     };
-    let (tts_seconds, ttr_seconds, vital_halt_triggered) =
-        compute_territory_survival_clocks(store, resolved_id.as_deref()).await;
-    let (tts_ms, ttr_eff_ms) = if vital_halt_triggered || tts_seconds < ttr_seconds {
+    let survival_clock = compute_territory_survival_clocks(store, resolved_id.as_deref()).await;
+    let tts_seconds = survival_clock.tts_seconds;
+    let ttr_seconds = survival_clock.ttr_seconds;
+    let vital_halt_triggered = survival_clock.halt_triggered;
+    let (tts_ms, ttr_eff_ms) = if vital_halt_triggered {
         let tts_c = tts_seconds.clamp(0, 999_999).saturating_mul(1_000);
         let ttr_c = ttr_seconds
+            .unwrap_or(0)
             .clamp(0, 1_000_000)
             .saturating_mul(1_000)
             .max(tts_c + 1);
         (tts_c, ttr_c)
     } else {
-        let ttr_c = ttr_seconds.clamp(0, 1_000_000).saturating_mul(1_000);
+        let ttr_c = ttr_seconds
+            .unwrap_or(0)
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000);
         let tts_c = tts_seconds
             .clamp(0, 1_000_000)
             .saturating_mul(1_000)
@@ -736,6 +831,7 @@ pub async fn build_territory_evidence_bundle(
         tts_seconds,
         ttr_seconds,
         vital_halt_triggered,
+        survival_clock,
         epistemic_blind_spot,
         equivocation_certificates,
         seal_error,
@@ -1149,6 +1245,7 @@ pub fn verify_llm_output(
         tts_seconds: bundle.tts_seconds,
         ttr_seconds: bundle.ttr_seconds,
         vital_halt_triggered: bundle.vital_halt_triggered,
+        survival_clock: bundle.survival_clock.clone(),
         epistemic_blind_spot: bundle.epistemic_blind_spot.clone(),
         equivocation_certificates: bundle.equivocation_certificates.clone(),
         receipt_sha256,
@@ -1214,8 +1311,13 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         requires_official_redirect: true,
         official_redirect_message: Some(String::from(OFFICIAL_REDIRECT_MESSAGE)),
         tts_seconds: 0,
-        ttr_seconds: 0,
+        ttr_seconds: None,
         vital_halt_triggered: true,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 0,
+            halt_triggered: true,
+            ..SurvivalClockAssessment::default()
+        },
         epistemic_blind_spot: None,
         equivocation_certificates: Vec::new(),
         receipt_sha256,
@@ -1255,8 +1357,13 @@ mod tests {
             tools_used: 1,
             evidence_hashes: Vec::new(),
             tts_seconds: 100,
-            ttr_seconds: 10,
+            ttr_seconds: Some(10),
             vital_halt_triggered: false,
+            survival_clock: SurvivalClockAssessment {
+                tts_seconds: 100,
+                ttr_seconds: Some(10),
+                ..SurvivalClockAssessment::default()
+            },
             epistemic_blind_spot: None,
             equivocation_certificates: Vec::new(),
             seal_error: Some(HarnessError::BoundsInverted),
@@ -1268,5 +1375,80 @@ mod tests {
         assert_eq!(report.unparsable_reason.as_deref(), Some("skeleton"));
         assert_eq!(report.regime, "quarantine");
         assert!(!bundle.gov_channel_ok);
+    }
+
+    #[test]
+    fn survival_clock_removes_synthetic_15d_uses_p90_and_separates_backlog() {
+        let now = Utc::now();
+
+        // 1. Empty inputs -> ttr_seconds is None (never synthetic 15d!)
+        let empty = evaluate_survival_clock_inputs(SurvivalClockInputs::default(), now);
+        assert_eq!(empty.ttr_seconds, None);
+        assert_eq!(empty.ttr_sample_n, 0);
+        assert!(!empty.halt_triggered);
+
+        // 2. n = 3 (< 5) uses median for display without statistical-tail AlgedonicHalt
+        let mk_pair = |days_ago: i64, latency_days: i64| {
+            let sig = (now - chrono::Duration::days(days_ago + latency_days)).to_rfc3339();
+            let resp = (now - chrono::Duration::days(days_ago)).to_rfc3339();
+            (sig, resp)
+        };
+        let small = evaluate_survival_clock_inputs(
+            SurvivalClockInputs {
+                response_latencies: vec![mk_pair(5, 2), mk_pair(4, 10), mk_pair(3, 50)],
+                open_signals: vec![(3, String::from("educacao"), None)],
+                ..SurvivalClockInputs::default()
+            },
+            now,
+        );
+        assert_eq!(small.ttr_sample_n, 3);
+        assert_eq!(small.ttr_p90_seconds, None);
+        assert_eq!(small.ttr_median_seconds, Some(10 * 86_400));
+        assert!(!small.halt_triggered);
+
+        // 3. Sanity filter drops <= 0 and > 365d; n >= 5 computes p90 + corroborated backlog alert
+        let mut latencies = vec![
+            mk_pair(20, 0),    // invalid 0s -> filtered
+            mk_pair(19, 500),  // > 365d -> filtered
+            mk_pair(10, 2),
+            mk_pair(9, 4),
+            mk_pair(8, 6),
+            mk_pair(7, 8),
+            mk_pair(6, 20),
+        ];
+        // Add 5 more so p90 = 20d
+        latencies.extend(vec![mk_pair(5, 10), mk_pair(4, 12), mk_pair(3, 14), mk_pair(2, 16), mk_pair(1, 20)]);
+        let full = evaluate_survival_clock_inputs(
+            SurvivalClockInputs {
+                response_latencies: latencies,
+                contested_or_unanswered_count: 3,
+                total_responded_or_open_count: 10,
+                corroborated_open_created_at: vec![(now - chrono::Duration::days(45)).to_rfc3339()],
+                ..SurvivalClockInputs::default()
+            },
+            now,
+        );
+        assert_eq!(full.ttr_sample_n, 10);
+        assert_eq!(full.ttr_p90_seconds, Some(20 * 86_400));
+        assert_eq!(full.censored_ratio_ppm, Some(300_000));
+        assert!(full.backlog_age_alert);
+        assert!(!full.halt_triggered);
+
+        // 4. Expired SLA on routine signal (sev = 2) must not collapse TTS to 0 or trigger AlgedonicHalt;
+        //    small sample (n = 3 < 5) with tts < ttr on non-vital signal keeps halt_triggered == false.
+        let routine_overdue = evaluate_survival_clock_inputs(
+            SurvivalClockInputs {
+                response_latencies: vec![mk_pair(5, 2), mk_pair(4, 35), mk_pair(3, 50)],
+                open_signals: vec![(
+                    2,
+                    String::from("educacao"),
+                    Some((now - chrono::Duration::days(5)).to_rfc3339()),
+                )],
+                ..SurvivalClockInputs::default()
+            },
+            now,
+        );
+        assert!(routine_overdue.tts_seconds > 0);
+        assert!(!routine_overdue.halt_triggered);
     }
 }

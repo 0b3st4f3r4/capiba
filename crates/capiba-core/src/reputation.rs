@@ -274,12 +274,178 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         min_quorum: input.min_quorum,
         resolution_verdict: classify_axis(Some(res_ppm), eligible, input.min_quorum),
         sla_verdict: classify_axis(Some(sla_ppm), eligible, input.min_quorum),
-        integrity_verdict: classify_axis(int_ppm, eligible, input.min_quorum),
+        integrity_verdict: classify_axis(int_ppm, input.responses_total, input.min_quorum),
         spread_ppm: Some(spread_ppm),
         degraded_non_binding_axes: degraded_non_binding,
         shadow_masking_risk,
         deltas: input.deltas,
         rapid_degradation_alert: rapid_drop,
+    }
+}
+
+/// Registo de função orçamentária da LOA para regra de materialidade (`>= 5%` da dotação total).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaFunctionExecution {
+    pub code: alloc::string::String,
+    pub authorized_cents: i64,
+    pub paid_cents: i64,
+    pub is_vital: bool,
+}
+
+/// Resumo de uma função orçamentária individual (exposta na UI mesmo quando `< 5%`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaFunctionSummary {
+    pub code: alloc::string::String,
+    pub authorized_cents: i64,
+    pub paid_cents: i64,
+    pub execution_ppm: i64,
+    pub budget_share_ppm: i64,
+    pub is_vital: bool,
+    pub is_material: bool,
+}
+
+/// Diagnóstico material da execução LOA (`DEC-014`):
+/// - `worst_loa_function` expõe a função de menor execução (mesmo se residual `< 5%`) para transparência.
+/// - `material_vital_floor_ppm` e `material_vital_alert` consideram apenas funções vitais com `>= 5%`
+///   da dotação total autorizada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaMaterialityReport {
+    pub total_authorized_cents: i64,
+    pub worst_loa_function: Option<LoaFunctionSummary>,
+    pub material_vital_floor_ppm: Option<i64>,
+    pub material_vital_alert: bool,
+}
+
+/// Avalia execução por função da LOA separando transparência total da regra material `>= 5%` (`DEC-014`).
+#[must_use]
+pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMaterialityReport {
+    let total_authorized_cents: i128 = functions
+        .iter()
+        .filter(|f| f.authorized_cents > 0)
+        .map(|f| i128::from(f.authorized_cents))
+        .sum();
+    if total_authorized_cents <= 0 {
+        return LoaMaterialityReport {
+            total_authorized_cents: 0,
+            worst_loa_function: None,
+            material_vital_floor_ppm: None,
+            material_vital_alert: false,
+        };
+    }
+
+    let mut worst_loa_function: Option<LoaFunctionSummary> = None;
+    let mut material_vital_floor_ppm: Option<i64> = None;
+
+    for f in functions {
+        if f.authorized_cents <= 0 {
+            continue;
+        }
+        let auth = i128::from(f.authorized_cents);
+        let paid = i128::from(f.paid_cents.max(0));
+        let execution_ppm = i64::try_from((paid * i128::from(SCALE)) / auth)
+            .unwrap_or(SCALE)
+            .clamp(0, SCALE);
+        let budget_share_ppm = i64::try_from((auth * i128::from(SCALE)) / total_authorized_cents)
+            .unwrap_or(SCALE)
+            .clamp(0, SCALE);
+        // >= 5% da dotação total (exato sem float: auth * 20 >= total)
+        let is_material = auth.saturating_mul(20) >= total_authorized_cents;
+
+        let candidate = LoaFunctionSummary {
+            code: f.code.clone(),
+            authorized_cents: f.authorized_cents,
+            paid_cents: f.paid_cents,
+            execution_ppm,
+            budget_share_ppm,
+            is_vital: f.is_vital,
+            is_material,
+        };
+
+        let replace_worst = match &worst_loa_function {
+            None => true,
+            Some(cur) => candidate.execution_ppm < cur.execution_ppm,
+        };
+        if replace_worst {
+            worst_loa_function = Some(candidate);
+        }
+
+        if f.is_vital && is_material {
+            material_vital_floor_ppm = Some(match material_vital_floor_ppm {
+                Some(cur) if cur <= execution_ppm => cur,
+                _ => execution_ppm,
+            });
+        }
+    }
+
+    let material_vital_alert =
+        material_vital_floor_ppm.is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM);
+    LoaMaterialityReport {
+        total_authorized_cents: i64::try_from(total_authorized_cents).unwrap_or(i64::MAX),
+        worst_loa_function,
+        material_vital_floor_ppm,
+        material_vital_alert,
+    }
+}
+
+/// Faixa de incerteza conjunta de um eixo da Tríade Nuclear para propagação de mínimo (`08:232`, `DEC-041`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisBand {
+    pub axis: &'static str,
+    pub lo_ppm: i64,
+    pub hi_ppm: i64,
+    pub floor_breached: bool,
+}
+
+/// Diagnóstico de intervalo da dobra de Leontief sob incerteza ou sobreposição entre eixos (`DEC-041`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriadBandDiagnosis {
+    pub min_lo_ppm: Option<i64>,
+    pub min_hi_ppm: Option<i64>,
+    pub binding_axis_inconclusive: bool,
+    pub tied_or_overlapping_axes: Vec<&'static str>,
+    pub independently_breached_axes: Vec<&'static str>,
+}
+
+/// Propaga bandas `[min lo_k, min hi_k]` sem ocultar sobreposição nem rebaixar pisos individuais (`DEC-041`).
+#[must_use]
+pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
+    if bands.is_empty() {
+        return TriadBandDiagnosis {
+            min_lo_ppm: None,
+            min_hi_ppm: None,
+            binding_axis_inconclusive: false,
+            tied_or_overlapping_axes: Vec::new(),
+            independently_breached_axes: Vec::new(),
+        };
+    }
+
+    let mut min_lo = i64::MAX;
+    let mut min_hi = i64::MAX;
+    let mut breached = Vec::new();
+    for b in bands {
+        let lo = b.lo_ppm.min(b.hi_ppm);
+        let hi = b.lo_ppm.max(b.hi_ppm);
+        min_lo = min_lo.min(lo);
+        min_hi = min_hi.min(hi);
+        if b.floor_breached {
+            breached.push(b.axis);
+        }
+    }
+
+    // Todos os eixos cuja extremidade inferior entra no intervalo `[min_lo, min_hi]` podem ser o verdadeiro mínimo.
+    let overlapping: Vec<&'static str> = bands
+        .iter()
+        .filter(|b| b.lo_ppm.min(b.hi_ppm) <= min_hi)
+        .map(|b| b.axis)
+        .collect();
+    let binding_axis_inconclusive = overlapping.len() >= 2;
+
+    TriadBandDiagnosis {
+        min_lo_ppm: Some(min_lo),
+        min_hi_ppm: Some(min_hi),
+        binding_axis_inconclusive,
+        tied_or_overlapping_axes: overlapping,
+        independently_breached_axes: breached,
     }
 }
 
@@ -338,6 +504,7 @@ pub struct OfficialOutcomeScore {
     pub opacity_alert: bool,
     pub verdict_code: &'static str,
     pub binding_axis: Option<&'static str>,
+    pub binding_axis_inconclusive: bool,
     pub s_vital_ppm: Option<i64>,
     pub s_epi_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
@@ -464,6 +631,7 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
     // explicitamente sobre o mínimo dos eixos presentes sem fabricar LOA sintética.
     let mut binding_axis: Option<&'static str> = None;
     let mut final_min: Option<i64> = None;
+    let mut tied_min_axes: usize = 0;
     for (axis_name, axis_val) in [
         ("vital", s_vital_ppm),
         ("epistemic", s_epi_ppm),
@@ -471,14 +639,19 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
     ] {
         if let Some(val) = axis_val {
             match final_min {
-                Some(cur) if cur <= val => {}
+                Some(cur) if cur < val => {}
+                Some(cur) if cur == val => {
+                    tied_min_axes += 1;
+                }
                 _ => {
                     final_min = Some(val);
                     binding_axis = Some(axis_name);
+                    tied_min_axes = 1;
                 }
             }
         }
     }
+    let binding_axis_inconclusive = tied_min_axes >= 2;
 
     let final_score_ppm = if base_gov_ppm.is_none() && opacity_penalty_ppm > 0 {
         final_min.map(|m| m.saturating_sub(opacity_penalty_ppm).max(0))
@@ -517,6 +690,7 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         opacity_alert,
         verdict_code,
         binding_axis,
+        binding_axis_inconclusive,
         s_vital_ppm,
         s_epi_ppm,
         s_gov_ppm,
@@ -1011,6 +1185,97 @@ mod tests {
         });
         assert_eq!(low_culture_drags_gov.s_gov_ppm, Some(550_000));
         assert_eq!(low_culture_drags_gov.binding_axis, Some("governance"));
+        assert!(!low_culture_drags_gov.binding_axis_inconclusive);
         assert_eq!(low_culture_drags_gov.verdict_code, "moderate_outcomes");
+    }
+
+    #[test]
+    fn integrity_verdict_uses_responses_total_not_signals_quorum() {
+        let rep = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 5,
+            eligible_signals: 5,
+            open_signals: 4,
+            confirmed_resolutions: 0,
+            responses_total: 1,
+            contested_responses: 1,
+            overdue_or_escalated: 0,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(rep.response_integrity_ppm, Some(0));
+        assert_eq!(
+            rep.integrity_verdict,
+            ReputationVerdict::InsufficientData,
+            "1 response below min_quorum=3 must not emit integrity Collapse"
+        );
+    }
+
+    #[test]
+    fn loa_materiality_threshold_ignores_sub_5pct_rubric_for_collapse() {
+        let report = compute_loa_material_floor(&[
+            LoaFunctionExecution {
+                code: alloc::string::String::from("10-Saúde"),
+                authorized_cents: 96_000_000,
+                paid_cents: 80_000_000, // 83.3%
+                is_vital: true,
+            },
+            LoaFunctionExecution {
+                code: alloc::string::String::from("08-Assistência Social"),
+                authorized_cents: 4_000_000, // 4% (< 5%)
+                paid_cents: 400_000,         // 10%
+                is_vital: true,
+            },
+        ]);
+        assert!(!report.material_vital_alert);
+        assert_eq!(report.material_vital_floor_ppm, Some(833_333));
+        let worst = report.worst_loa_function.expect("worst loa function");
+        assert_eq!(worst.code, "08-Assistência Social");
+        assert!(!worst.is_material);
+
+        let material_report = compute_loa_material_floor(&[
+            LoaFunctionExecution {
+                code: alloc::string::String::from("10-Saúde"),
+                authorized_cents: 90_000_000,
+                paid_cents: 81_000_000,
+                is_vital: true,
+            },
+            LoaFunctionExecution {
+                code: alloc::string::String::from("08-Assistência Social"),
+                authorized_cents: 10_000_000, // 10% (>= 5%)
+                paid_cents: 2_000_000,        // 20%
+                is_vital: true,
+            },
+        ]);
+        assert!(material_report.material_vital_alert);
+        assert_eq!(material_report.material_vital_floor_ppm, Some(200_000));
+    }
+
+    #[test]
+    fn triad_band_overlap_sets_inconclusive_without_hiding_floor_breaches() {
+        let diag = evaluate_triad_bands(&[
+            AxisBand {
+                axis: "epistemic",
+                lo_ppm: 400_000,
+                hi_ppm: 700_000,
+                floor_breached: true,
+            },
+            AxisBand {
+                axis: "vital",
+                lo_ppm: 200_000,
+                hi_ppm: 500_000,
+                floor_breached: true,
+            },
+            AxisBand {
+                axis: "governance",
+                lo_ppm: 600_000,
+                hi_ppm: 800_000,
+                floor_breached: false,
+            },
+        ]);
+        assert_eq!(diag.min_lo_ppm, Some(200_000));
+        assert_eq!(diag.min_hi_ppm, Some(500_000));
+        assert!(diag.binding_axis_inconclusive);
+        assert_eq!(diag.tied_or_overlapping_axes, alloc::vec!["epistemic", "vital"]);
+        assert_eq!(diag.independently_breached_axes, alloc::vec!["epistemic", "vital"]);
     }
 }

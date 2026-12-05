@@ -18,9 +18,9 @@ use capiba_federation::{
     AllostaticCareLedger, BindingAxisTag, CeremonyKey, CoddStatusTag, EmergencyLease,
     FederatedCheckpointEnvelope, FederationError, ForkManifest, FrostRound1Request,
     FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
-    GuardianNodeInfo, Level1Cue, Level2AuditDrilldown, LocalEmergencyController, PeerAnnouncement,
-    RegimeTag, RetrospectiveAudit, SignedEmergencyLease, SolarReading, SolarState,
-    SuperCheckpointEnvelope, aggregate_and_verify_super_checkpoint, build_frost_signing_package,
+    GuardianNodeInfo, Level1Cue, LocalEmergencyController, PeerAnnouncement, RegimeTag,
+    RetrospectiveAudit, SignedEmergencyLease, SolarReading, SolarState, SuperCheckpointEnvelope,
+    aggregate_and_verify_super_checkpoint, build_frost_signing_package,
     ceremony_attempt_key, guardian_frost_round1, guardian_frost_round2, run_distributed_dkg_epoch,
     verify_federated_checkpoint, verify_super_checkpoint,
 };
@@ -779,6 +779,14 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
     }))
 }
 
+fn build_drilldown_retrospective_audit(steps: &[StepReading]) -> Option<RetrospectiveAudit> {
+    if steps.len() < 2 {
+        return None;
+    }
+    let diag = diagnose(&Trajectory::seal(steps));
+    Some(RetrospectiveAudit::from_diagnosis(&diag))
+}
+
 /// `GET /api/federation/audit-drilldown`: drilldown forense `Level2AuditDrilldown` e estado
 /// do `AllostaticCareLedger` para auditoria fora de turno.
 pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -800,42 +808,45 @@ pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -
         )
         .unwrap_or(0);
         let epi_ppm = epistemic_ppm_from_snapshot(&snap);
-        let theta_ppm = epi_ppm.min(vital_ppm).min(gov_ppm);
-        let step_reading = StepReading::new(
+        // 1 leitura pontual não fabrica trajetória retrospectiva (`DEC-025`) nem alia `theta_basin` (`DEC-039`).
+        let current_step = StepReading::new(
             Score::Present(epi_ppm),
             Score::Present(vital_ppm),
             Score::Present(gov_ppm),
-            Score::Present(theta_ppm),
+            Score::Missing,
             care_breached,
             0,
         );
-        let diag = diagnose(&Trajectory::seal(&[step_reading]));
-        let retrospective_audit = RetrospectiveAudit::from_diagnosis(&diag);
-        let drilldown = Level2AuditDrilldown {
-            custody_heads: heads.into(),
-            retrospective_audit,
-            metrics: snap.into(),
+        let retrospective_audit = build_drilldown_retrospective_audit(&[current_step]);
+        let retrospective_status = if retrospective_audit.is_some() {
+            "available"
+        } else {
+            "insufficient_trajectory_steps"
         };
+        let retrospective_audit_json = retrospective_audit.map(|audit| {
+            json!({
+                "binding_axis": audit.binding_axis().map(|a| format!("{a:?}")),
+                "is_absorbed": audit.is_absorbed(),
+                "theta_basin_raw": match audit.theta_basin() {
+                    Score::Present(v) => Some(v),
+                    Score::Missing => None,
+                },
+            })
+        });
 
         Ok(json!({
             "node_id": node_id,
             "level2_audit_drilldown": {
                 "custody_heads": {
-                    "control_active_seq": drilldown.custody_heads.control_active_seq,
-                    "control_total_sealed": drilldown.custody_heads.control_total_sealed,
-                    "contingency_active_seq": drilldown.custody_heads.contingency_active_seq,
-                    "contingency_total_sealed": drilldown.custody_heads.contingency_total_sealed,
-                    "reopen_total": drilldown.custody_heads.reopen_total,
+                    "control_active_seq": heads.control_active_seq,
+                    "control_total_sealed": heads.control_total_sealed,
+                    "contingency_active_seq": heads.contingency_active_seq,
+                    "contingency_total_sealed": heads.contingency_total_sealed,
+                    "reopen_total": heads.reopen_total,
                     "tip_hash": tip_hash,
                 },
-                "retrospective_audit": {
-                    "binding_axis": drilldown.retrospective_audit.binding_axis().map(|a| format!("{a:?}")),
-                    "is_absorbed": drilldown.retrospective_audit.is_absorbed(),
-                    "theta_basin_raw": match drilldown.retrospective_audit.theta_basin() {
-                        Score::Present(v) => Some(v),
-                        Score::Missing => None,
-                    },
-                },
+                "retrospective_audit": retrospective_audit_json,
+                "retrospective_audit_status": retrospective_status,
                 "metrics": metrics_snapshot_json(snap),
             },
             "allostatic_care_ledger": {
@@ -1382,7 +1393,7 @@ pub async fn care_ledger_handler(
     Ok(Json(out))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SolarReadingApiReq {
     pub voltage_scaled: i64,
     pub soc_scaled: i64,
@@ -1832,10 +1843,16 @@ mod tests {
         };
         let mut h2 = HeaderMap::new();
         h2.insert("x-test", HeaderValue::from_static("1"));
+        let Json(lvd_res_1) = solar_reading_handler(State(lvd_state.clone()), h2.clone(), Json(req_lvd.clone()))
+            .await
+            .map_err(|e| e.0)
+            .expect("first low solar reading debounces to conserve");
+        assert_eq!(lvd_res_1["watchdog"]["state"], "conserve");
+
         let Json(lvd_res) = solar_reading_handler(State(lvd_state), h2, Json(req_lvd))
             .await
             .map_err(|e| e.0)
-            .expect("pre-lvd solar reading");
+            .expect("second consecutive low solar reading enters pre-lvd shutdown");
         assert_eq!(lvd_res["watchdog"]["state"], "pre_lvd_shutdown");
         assert_eq!(lvd_res["local_emergency"]["algedonic_halt"], true);
 

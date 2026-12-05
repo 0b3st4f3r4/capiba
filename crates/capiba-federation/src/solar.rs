@@ -129,6 +129,7 @@ pub struct SolarWatchdogEngine {
     config: SolarWatchdogConfig,
     state: SolarState,
     ema_floor: Option<i64>,
+    consecutive_lvd_raw_readings: u8,
 }
 
 impl SolarWatchdogEngine {
@@ -139,6 +140,7 @@ impl SolarWatchdogEngine {
             config,
             state: SolarState::Nominal,
             ema_floor: None,
+            consecutive_lvd_raw_readings: 0,
         })
     }
 
@@ -173,7 +175,7 @@ impl SolarWatchdogEngine {
             CoddValue::Inapplicable | CoddValue::NotAskable => 0,
         };
 
-        let ema = match self.ema_floor {
+        let mut ema = match self.ema_floor {
             None => raw_vital_floor,
             Some(prev) => {
                 let a_num = i128::from(self.config.alpha_num);
@@ -186,10 +188,34 @@ impl SolarWatchdogEngine {
                 })?
             }
         };
-        self.ema_floor = Some(ema);
 
         let prev_state = self.state;
-        self.state = next_schmitt_state(prev_state, ema, &self.config);
+        if raw_vital_floor < self.config.lvd_enter {
+            self.consecutive_lvd_raw_readings = self.consecutive_lvd_raw_readings.saturating_add(1);
+        } else {
+            self.consecutive_lvd_raw_readings = 0;
+        }
+
+        // Debounce de 2 leituras consecutivas (`DEC-020`):
+        // - 2 leituras brutas seguidas < lvd_enter entram imediatamente em PreLvdShutdown (sem lag de 7 ticks da EMA)
+        //   e ajustam `ema_floor` para baixo preservando a histerese de Schmitt até `lvd_recover`.
+        // - 1 única leitura ruidosa I2C não dispara flapping para PreLvdShutdown.
+        self.state = if self.consecutive_lvd_raw_readings >= 2 {
+            ema = ema.min(raw_vital_floor);
+            SolarState::PreLvdShutdown
+        } else if prev_state == SolarState::PreLvdShutdown
+            && raw_vital_floor < self.config.lvd_recover
+        {
+            SolarState::PreLvdShutdown
+        } else {
+            let candidate = next_schmitt_state(prev_state, ema, &self.config);
+            if candidate == SolarState::PreLvdShutdown && prev_state != SolarState::PreLvdShutdown {
+                SolarState::Conserve
+            } else {
+                candidate
+            }
+        };
+        self.ema_floor = Some(ema);
         let kappa = self.state.energy_kappa_scale_millionths();
         metrics.solar_kappa_scale_millionths.store(
             u64::try_from(kappa.max(0)).unwrap_or(0),
@@ -266,5 +292,123 @@ const fn next_schmitt_state(
                 SolarState::PreLvdShutdown
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn solar_two_reading_debounce_avoids_glitch_and_ema_lag() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_solar_debounce_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x42_u8; 32]).expect("open ledger");
+        let metrics = LockFreeMetrics::new();
+        let mut engine =
+            SolarWatchdogEngine::new(SolarWatchdogConfig::default_calibrated()).expect("cfg");
+
+        // Warm nominal reading
+        let s0 = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 900_000,
+                    soc_scaled: 900_000,
+                    bus_powered: true,
+                },
+                1,
+                1,
+                &ledger,
+                &metrics,
+            )
+            .expect("nominal");
+        assert_eq!(s0.state, SolarState::Nominal);
+
+        // Single 1-tick I2C glitch must NOT trigger PreLvdShutdown
+        let glitch = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 0,
+                    soc_scaled: 100_000,
+                    bus_powered: false,
+                },
+                2,
+                2,
+                &ledger,
+                &metrics,
+            )
+            .expect("glitch");
+        assert_ne!(glitch.state, SolarState::PreLvdShutdown);
+        assert!(!glitch.checkpoint_written);
+
+        // Nominal recovery resets debounce counter
+        let rec = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 900_000,
+                    soc_scaled: 900_000,
+                    bus_powered: true,
+                },
+                3,
+                3,
+                &ledger,
+                &metrics,
+            )
+            .expect("recover");
+        assert_ne!(rec.state, SolarState::PreLvdShutdown);
+
+        // 2 consecutive brownout readings MUST enter PreLvdShutdown on tick 2 (without 7-tick EMA lag)
+        let b1 = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 0,
+                    soc_scaled: 800_000,
+                    bus_powered: false,
+                },
+                4,
+                4,
+                &ledger,
+                &metrics,
+            )
+            .expect("brownout 1");
+        assert_ne!(b1.state, SolarState::PreLvdShutdown);
+
+        let b2 = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 0,
+                    soc_scaled: 800_000,
+                    bus_powered: false,
+                },
+                5,
+                5,
+                &ledger,
+                &metrics,
+            )
+            .expect("brownout 2");
+        assert_eq!(b2.state, SolarState::PreLvdShutdown);
+        assert!(b2.checkpoint_written);
+
+        // Schmitt hysteresis hold: reading in [lvd_enter, lvd_recover) must stay in PreLvdShutdown
+        let hold = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 160_000,
+                    soc_scaled: 800_000,
+                    bus_powered: true,
+                },
+                6,
+                6,
+                &ledger,
+                &metrics,
+            )
+            .expect("hysteresis hold");
+        assert_eq!(hold.state, SolarState::PreLvdShutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

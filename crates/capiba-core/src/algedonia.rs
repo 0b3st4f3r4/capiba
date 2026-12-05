@@ -179,7 +179,9 @@ pub fn evaluate_next_trust_tier(
 ) -> &'static str {
     let promoted = match current_tier {
         "flagged_anomaly" => {
-            if org_corroborations >= 1 {
+            if org_corroborations >= 1
+                || citizen_corroborations >= cfg.citizen_corroboration_threshold
+            {
                 "corroborated"
             } else {
                 "flagged_anomaly"
@@ -215,14 +217,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn burst_anomaly_only_clears_with_verified_org() {
+    fn burst_anomaly_clears_with_verified_org_or_citizen_quorum() {
         let cfg = AlgedoniaConfig::default();
         let score = compute_algedonic_score_x100(4, 3, 0, 0, cfg.citizen_score_cap);
         assert_eq!(score, 401_500);
         assert_eq!(evaluate_next_trust_tier("logged", 3, 0, score, cfg), "alert_ready");
+        // Abaixo do quórum cidadão e sem OSC verificada, mantém flagged_anomaly (`DEC-037`).
+        assert_eq!(
+            evaluate_next_trust_tier("flagged_anomaly", 2, 0, score, cfg),
+            "flagged_anomaly"
+        );
+        // Quórum cidadão distinto (>= threshold) também pode limpar flagged_anomaly sem monopólio de OSC.
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 5, 0, score, cfg),
-            "flagged_anomaly"
+            "alert_ready"
         );
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 0, 1, compute_algedonic_score_x100(4, 0, 1, 0, 10), cfg),
@@ -243,6 +251,14 @@ mod tests {
         assert_eq!(
             evaluate_next_trust_tier("logged", 3, 0, sev3_citizens, cfg),
             "corroborated"
+        );
+        assert_eq!(
+            evaluate_next_trust_tier("flagged_anomaly", 3, 0, sev3_citizens, cfg),
+            "corroborated"
+        );
+        assert_eq!(
+            evaluate_next_trust_tier("flagged_anomaly", 2, 0, sev3_citizens, cfg),
+            "flagged_anomaly"
         );
         let sev3_org = compute_algedonic_score_x100(3, 0, 1, 0, cfg.citizen_score_cap);
         assert_eq!(

@@ -1304,20 +1304,33 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
     assert_eq!(st, StatusCode::OK);
     assert_eq!(care_res["evaluation"]["vital_floor_breached"], true);
 
+    let solar_payload = json!({
+        "voltage_scaled": 0,
+        "soc_scaled": 100_000,
+        "bus_powered": false,
+        "fleet_brownout_ratio_millionths": 750_000
+    });
+    let (st, _, solar_res_1) = send(
+        &guardian_apps[0],
+        Method::POST,
+        "/api/federation/solar/reading",
+        &mtls_hdrs,
+        Some(solar_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "first solar reading failed: {solar_res_1}");
+    assert_eq!(solar_res_1["watchdog"]["state"], "conserve");
+    assert_eq!(solar_res_1["watchdog"]["checkpoint_written"], false);
+
     let (st, _, solar_res) = send(
         &guardian_apps[0],
         Method::POST,
         "/api/federation/solar/reading",
         &mtls_hdrs,
-        Some(json!({
-            "voltage_scaled": 0,
-            "soc_scaled": 100_000,
-            "bus_powered": false,
-            "fleet_brownout_ratio_millionths": 750_000
-        })),
+        Some(solar_payload),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "solar reading failed: {solar_res}");
+    assert_eq!(st, StatusCode::OK, "second solar reading failed: {solar_res}");
     assert_eq!(solar_res["watchdog"]["state"], "pre_lvd_shutdown");
     assert_eq!(solar_res["watchdog"]["checkpoint_written"], true);
     assert_eq!(solar_res["local_emergency"]["algedonic_halt"], true);

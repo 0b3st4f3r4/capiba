@@ -7,11 +7,72 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::reputation::{SCALE, ppm_to_tenths_pct};
+use crate::sha256::sha256_hex;
 
 pub const HIGH_PAID_RATIO_PPM: i64 = 600_000;        // >= 60% pago
 pub const HIGH_AMENDMENT_RATIO_PPM: i64 = 150_000;   // >= 15% aditivo
 pub const HIGH_VALUE_SILENCE_CENTS: i64 = 50_000_000; // R$ 500.000,00
 pub const MIN_HIGH_VALUE_SILENCE_CENTS: i64 = 5_000_000; // R$ 50.000,00
+pub const MIN_CONTRACTS_FOR_CONCENTRATION: usize = 5;
+pub const DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM: i64 = 50_000; // 5% sorteio auditável abaixo do corte
+
+/// Participação de concentração (`C1` / `C3`) em pontos por milhão, condicionada a `n >= 5` (`DEC-017`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcentrationShares {
+    pub c1_ppm: i64,
+    pub c3_ppm: i64,
+    pub n_contracts: usize,
+    pub total_cents: i64,
+}
+
+/// Calcula `C1` e `C3` inteiros em ppm para contratos de uma jurisdição, retornando `None` quando
+/// `n < 5` ou soma total `<= 0` para evitar concentração ilusória em amostra minúscula (`DEC-017`).
+#[must_use]
+pub fn compute_concentration_shares_ppm(values_cents: &[i64]) -> Option<ConcentrationShares> {
+    let positives: Vec<i64> = values_cents.iter().copied().filter(|&v| v > 0).collect();
+    if positives.len() < MIN_CONTRACTS_FOR_CONCENTRATION {
+        return None;
+    }
+    let mut sorted = positives;
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let total: i128 = sorted.iter().map(|&v| i128::from(v)).sum();
+    if total <= 0 {
+        return None;
+    }
+    let c1_num = i128::from(sorted[0]) * i128::from(SCALE);
+    let c3_sum: i128 = sorted.iter().take(3).map(|&v| i128::from(v)).sum();
+    let c3_num = c3_sum * i128::from(SCALE);
+    Some(ConcentrationShares {
+        c1_ppm: i64::try_from(c1_num / total).unwrap_or(SCALE).clamp(0, SCALE),
+        c3_ppm: i64::try_from(c3_num / total).unwrap_or(SCALE).clamp(0, SCALE),
+        n_contracts: sorted.len(),
+        total_cents: i64::try_from(total).unwrap_or(i64::MAX),
+    })
+}
+
+/// Seleção aleatória determinística e auditável por época para *spot-checks* S3* abaixo do corte
+/// contra *threshold bunching* (`DEC-036`, `07:213`). Reprodutível por qualquer auditor externo.
+#[must_use]
+pub fn is_s3star_random_spot_check(
+    contract_id: &str,
+    territory_id: &str,
+    epoch_key: &str,
+    sample_rate_ppm: i64,
+) -> bool {
+    let rate = sample_rate_ppm.clamp(0, SCALE);
+    if rate == 0 {
+        return false;
+    }
+    if rate >= SCALE {
+        return true;
+    }
+    let digest = sha256_hex(
+        format!("s3star-spot-check:v1|{epoch_key}|{territory_id}|{contract_id}").as_bytes(),
+    );
+    let prefix = digest.get(0..16).unwrap_or("ffffffffffffffff");
+    let bucket = u64::from_str_radix(prefix, 16).unwrap_or(u64::MAX) % (SCALE as u64);
+    bucket < (rate as u64)
+}
 
 /// Resolve o limiar efetivo de silêncio de alto valor (Sistema 3*) em centavos a partir da
 /// LOA municipal autorizada (0,5% clamped entre R$ 50 mil e R$ 500 mil), com fallback por
@@ -245,5 +306,35 @@ mod tests {
             small_city_contract.observability_status,
             ObservabilityStatus::UnverifiedHighValueSilence
         );
+    }
+
+    #[test]
+    fn concentration_shares_require_min_five_contracts_and_spot_check_is_deterministic() {
+        assert_eq!(
+            compute_concentration_shares_ppm(&[100, 200, 300, 400]),
+            None
+        );
+        let shares = compute_concentration_shares_ppm(&[100, 100, 200, 300, 300])
+            .expect("five contracts yield concentration shares");
+        assert_eq!(shares.n_contracts, 5);
+        assert_eq!(shares.total_cents, 1_000);
+        assert_eq!(shares.c1_ppm, 300_000);
+        assert_eq!(shares.c3_ppm, 800_000);
+
+        assert!(!is_s3star_random_spot_check("c1", "t1", "2026-W49", 0));
+        assert!(is_s3star_random_spot_check("c1", "t1", "2026-W49", SCALE));
+        let a = is_s3star_random_spot_check(
+            "contract-123",
+            "mun-pe-recife",
+            "2026-W49",
+            DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM,
+        );
+        let b = is_s3star_random_spot_check(
+            "contract-123",
+            "mun-pe-recife",
+            "2026-W49",
+            DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM,
+        );
+        assert_eq!(a, b);
     }
 }

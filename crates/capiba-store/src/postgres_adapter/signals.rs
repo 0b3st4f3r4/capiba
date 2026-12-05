@@ -2740,18 +2740,29 @@ impl SignalStorePort for PostgresCivicStore {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(|e| pg_err("pg_pool", e))?;
             let scope_tid = scope.as_deref();
+            let cutoff_iso = (Utc::now() - chrono::Duration::days(365))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
 
             let response_latencies: Vec<(String, String)> = if let Some(tid) = scope_tid {
                 let sql = format!(
-                    "SELECT s.created_at, ae.created_at
+                    "SELECT s.created_at, MIN(ae.created_at) AS first_resp_at
                      FROM authority_events ae
                      JOIN algedonic_signals s ON s.id = ae.signal_id
-                     WHERE ae.event_kind = 'authority_response'
-                       AND s.territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                     ORDER BY ae.created_at DESC LIMIT 200"
+                     WHERE s.territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+                       AND ae.event_kind = 'authority_response'
+                       AND s.created_at >= $2
+                       AND s.trust_tier NOT IN ('escalated', 'flagged_anomaly')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM authority_events c
+                           WHERE c.signal_id = s.id
+                             AND c.event_kind = 'response_contested_by_community'
+                       )
+                     GROUP BY s.id, s.created_at
+                     ORDER BY first_resp_at DESC LIMIT 5000"
                 );
                 client
-                    .query(&sql, &[&tid])
+                    .query(&sql, &[&tid, &cutoff_iso])
                     .await
                     .map_err(|e| pg_err("survival_latencies_scoped", e))?
                     .into_iter()
@@ -2760,12 +2771,20 @@ impl SignalStorePort for PostgresCivicStore {
             } else {
                 client
                     .query(
-                        "SELECT s.created_at, ae.created_at
+                        "SELECT s.created_at, MIN(ae.created_at) AS first_resp_at
                          FROM authority_events ae
                          JOIN algedonic_signals s ON s.id = ae.signal_id
                          WHERE ae.event_kind = 'authority_response'
-                         ORDER BY ae.created_at DESC LIMIT 200",
-                        &[],
+                           AND s.created_at >= $1
+                           AND s.trust_tier NOT IN ('escalated', 'flagged_anomaly')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM authority_events c
+                               WHERE c.signal_id = s.id
+                                 AND c.event_kind = 'response_contested_by_community'
+                           )
+                         GROUP BY s.id, s.created_at
+                         ORDER BY first_resp_at DESC LIMIT 5000",
+                        &[&cutoff_iso],
                     )
                     .await
                     .map_err(|e| pg_err("survival_latencies_all", e))?
@@ -2803,7 +2822,7 @@ impl SignalStorePort for PostgresCivicStore {
                     "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
+                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')"
                 );
                 client
                     .query(&sql, &[&tid])
@@ -2817,7 +2836,7 @@ impl SignalStorePort for PostgresCivicStore {
                     .query(
                         "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                          FROM algedonic_signals
-                         WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
+                         WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')",
                         &[],
                     )
                     .await
@@ -2827,10 +2846,108 @@ impl SignalStorePort for PostgresCivicStore {
                     .collect()
             };
 
+            let (contested_or_unanswered_raw, total_responded_or_open_raw): (i64, i64) =
+                if let Some(tid) = scope_tid {
+                    let sql = format!(
+                        "SELECT
+                            COALESCE(SUM(CASE
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                  AND (
+                                      s.trust_tier = 'escalated'
+                                      OR EXISTS (
+                                          SELECT 1 FROM authority_events c
+                                          WHERE c.signal_id = s.id
+                                            AND c.event_kind = 'response_contested_by_community'
+                                      )
+                                      OR NOT EXISTS (
+                                          SELECT 1 FROM authority_events a
+                                          WHERE a.signal_id = s.id
+                                            AND a.event_kind = 'authority_response'
+                                      )
+                                  )
+                                THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COUNT(*)::BIGINT
+                         FROM algedonic_signals s
+                         WHERE s.territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+                           AND s.trust_tier != 'flagged_anomaly'
+                           AND s.created_at >= $2"
+                    );
+                    let row = client
+                        .query_one(&sql, &[&tid, &cutoff_iso])
+                        .await
+                        .map_err(|e| pg_err("survival_censored_scoped", e))?;
+                    (row.get(0), row.get(1))
+                } else {
+                    let row = client
+                        .query_one(
+                            "SELECT
+                                COALESCE(SUM(CASE
+                                    WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                      AND (
+                                          s.trust_tier = 'escalated'
+                                          OR EXISTS (
+                                              SELECT 1 FROM authority_events c
+                                              WHERE c.signal_id = s.id
+                                                AND c.event_kind = 'response_contested_by_community'
+                                          )
+                                          OR NOT EXISTS (
+                                              SELECT 1 FROM authority_events a
+                                              WHERE a.signal_id = s.id
+                                                AND a.event_kind = 'authority_response'
+                                          )
+                                      )
+                                    THEN 1 ELSE 0 END), 0)::BIGINT,
+                                COUNT(*)::BIGINT
+                             FROM algedonic_signals s
+                             WHERE s.trust_tier != 'flagged_anomaly'
+                               AND s.created_at >= $1",
+                            &[&cutoff_iso],
+                        )
+                        .await
+                        .map_err(|e| pg_err("survival_censored_all", e))?;
+                    (row.get(0), row.get(1))
+                };
+
+            let corroborated_open_created_at: Vec<String> = if let Some(tid) = scope_tid {
+                let sql = format!(
+                    "SELECT created_at
+                     FROM algedonic_signals
+                     WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+                       AND trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                     ORDER BY created_at ASC LIMIT 2000"
+                );
+                client
+                    .query(&sql, &[&tid])
+                    .await
+                    .map_err(|e| pg_err("survival_backlog_scoped", e))?
+                    .into_iter()
+                    .map(|r| r.get(0))
+                    .collect()
+            } else {
+                client
+                    .query(
+                        "SELECT created_at
+                         FROM algedonic_signals
+                         WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                         ORDER BY created_at ASC LIMIT 2000",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| pg_err("survival_backlog_all", e))?
+                    .into_iter()
+                    .map(|r| r.get(0))
+                    .collect()
+            };
+
             Ok(SurvivalClockInputs {
                 response_latencies,
                 active_sla_days,
                 open_signals,
+                contested_or_unanswered_count: u64::try_from(contested_or_unanswered_raw.max(0))
+                    .unwrap_or(0),
+                total_responded_or_open_count: u64::try_from(total_responded_or_open_raw.max(0))
+                    .unwrap_or(0),
+                corroborated_open_created_at,
             })
         })
     }

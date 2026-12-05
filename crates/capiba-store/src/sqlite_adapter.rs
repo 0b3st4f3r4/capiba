@@ -1265,27 +1265,48 @@ impl SignalStorePort for SqliteCivicStore {
             .map(str::to_owned);
         Box::pin(self.run_read(move |conn| {
             let scope_tid = scope.as_deref();
+            let cutoff_iso = (chrono::Utc::now() - chrono::Duration::days(365))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
             let response_latencies: Vec<(String, String)> = if let Some(tid) = scope_tid {
                 let sql = format!(
-                    "SELECT s.created_at, ae.created_at
+                    "SELECT s.created_at, MIN(ae.created_at) AS first_resp_at
                      FROM authority_events ae
                      JOIN algedonic_signals s ON s.id = ae.signal_id
-                     WHERE ae.event_kind = 'authority_response'
-                       AND s.territory_id IN ({TERRITORY_SUBTREE_SQL})
-                     ORDER BY ae.created_at DESC LIMIT 200"
+                     WHERE s.territory_id IN ({TERRITORY_SUBTREE_SQL})
+                       AND ae.event_kind = 'authority_response'
+                       AND s.created_at >= ?2
+                       AND s.trust_tier NOT IN ('escalated', 'flagged_anomaly')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM authority_events c
+                           WHERE c.signal_id = s.id
+                             AND c.event_kind = 'response_contested_by_community'
+                       )
+                     GROUP BY s.id, s.created_at
+                     ORDER BY first_resp_at DESC LIMIT 5000"
                 );
                 conn.prepare(&sql)?
-                    .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(rusqlite::params![tid, cutoff_iso.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 conn.prepare(
-                    "SELECT s.created_at, ae.created_at
+                    "SELECT s.created_at, MIN(ae.created_at) AS first_resp_at
                      FROM authority_events ae
                      JOIN algedonic_signals s ON s.id = ae.signal_id
                      WHERE ae.event_kind = 'authority_response'
-                     ORDER BY ae.created_at DESC LIMIT 200",
+                       AND s.created_at >= ?1
+                       AND s.trust_tier NOT IN ('escalated', 'flagged_anomaly')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM authority_events c
+                           WHERE c.signal_id = s.id
+                             AND c.event_kind = 'response_contested_by_community'
+                       )
+                     GROUP BY s.id, s.created_at
+                     ORDER BY first_resp_at DESC LIMIT 5000",
                 )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([cutoff_iso.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
             };
 
@@ -1310,7 +1331,7 @@ impl SignalStorePort for SqliteCivicStore {
                     "SELECT severity, policy_domain_code, sla_due_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
-                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')"
+                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')"
                 );
                 conn.prepare(&sql)?
                     .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1319,9 +1340,88 @@ impl SignalStorePort for SqliteCivicStore {
                 conn.prepare(
                     "SELECT severity, policy_domain_code, sla_due_at
                      FROM algedonic_signals
-                     WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')",
+                     WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')",
                 )?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let (contested_or_unanswered_raw, total_responded_or_open_raw): (i64, i64) =
+                if let Some(tid) = scope_tid {
+                    let sql = format!(
+                        "SELECT
+                            COALESCE(SUM(CASE
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                  AND (
+                                      s.trust_tier = 'escalated'
+                                      OR EXISTS (
+                                          SELECT 1 FROM authority_events c
+                                          WHERE c.signal_id = s.id
+                                            AND c.event_kind = 'response_contested_by_community'
+                                      )
+                                      OR NOT EXISTS (
+                                          SELECT 1 FROM authority_events a
+                                          WHERE a.signal_id = s.id
+                                            AND a.event_kind = 'authority_response'
+                                      )
+                                  )
+                                THEN 1 ELSE 0 END), 0),
+                            COUNT(*)
+                         FROM algedonic_signals s
+                         WHERE s.territory_id IN ({TERRITORY_SUBTREE_SQL})
+                           AND s.trust_tier != 'flagged_anomaly'
+                           AND s.created_at >= ?2"
+                    );
+                    conn.prepare(&sql)?.query_row(
+                        rusqlite::params![tid, cutoff_iso.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                } else {
+                    conn.prepare(
+                        "SELECT
+                            COALESCE(SUM(CASE
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                  AND (
+                                      s.trust_tier = 'escalated'
+                                      OR EXISTS (
+                                          SELECT 1 FROM authority_events c
+                                          WHERE c.signal_id = s.id
+                                            AND c.event_kind = 'response_contested_by_community'
+                                      )
+                                      OR NOT EXISTS (
+                                          SELECT 1 FROM authority_events a
+                                          WHERE a.signal_id = s.id
+                                            AND a.event_kind = 'authority_response'
+                                      )
+                                  )
+                                THEN 1 ELSE 0 END), 0),
+                            COUNT(*)
+                         FROM algedonic_signals s
+                         WHERE s.trust_tier != 'flagged_anomaly'
+                           AND s.created_at >= ?1",
+                    )?
+                    .query_row([cutoff_iso.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                };
+
+            let corroborated_open_created_at: Vec<String> = if let Some(tid) = scope_tid {
+                let sql = format!(
+                    "SELECT created_at
+                     FROM algedonic_signals
+                     WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+                       AND trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                     ORDER BY created_at ASC LIMIT 2000"
+                );
+                conn.prepare(&sql)?
+                    .query_map([tid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                conn.prepare(
+                    "SELECT created_at
+                     FROM algedonic_signals
+                     WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                     ORDER BY created_at ASC LIMIT 2000",
+                )?
+                .query_map([], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?
             };
 
@@ -1329,6 +1429,11 @@ impl SignalStorePort for SqliteCivicStore {
                 response_latencies,
                 active_sla_days,
                 open_signals,
+                contested_or_unanswered_count: u64::try_from(contested_or_unanswered_raw.max(0))
+                    .unwrap_or(0),
+                total_responded_or_open_count: u64::try_from(total_responded_or_open_raw.max(0))
+                    .unwrap_or(0),
+                corroborated_open_created_at,
             })
         }))
     }

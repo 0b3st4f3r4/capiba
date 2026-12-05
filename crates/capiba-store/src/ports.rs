@@ -163,6 +163,12 @@ pub struct SurvivalClockInputs {
     pub response_latencies: Vec<(String, String)>,
     pub active_sla_days: Vec<i64>,
     pub open_signals: Vec<(i64, String, Option<String>)>,
+    #[serde(default)]
+    pub contested_or_unanswered_count: u64,
+    #[serde(default)]
+    pub total_responded_or_open_count: u64,
+    #[serde(default)]
+    pub corroborated_open_created_at: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

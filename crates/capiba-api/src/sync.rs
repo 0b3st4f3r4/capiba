@@ -269,11 +269,72 @@ struct RemoteEventsPushReq {
     events: Vec<FederationOutboxEvent>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PeerConcentrationAlert {
+    pub dominant_host: String,
+    pub peers_on_host: usize,
+    pub total_active_peers: usize,
+    pub share_ppm: i64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct S2SyncCycleStats {
     pub pulled_events: usize,
     pub pushed_events: usize,
     pub equivocations_detected: usize,
+    pub total_active_peers: usize,
+    pub healthy_peers: usize,
+    pub unreachable_peers_ratio_ppm: i64,
+    pub peer_concentration_alert: Option<PeerConcentrationAlert>,
+}
+
+fn extract_peer_host(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    let clean = host.trim().to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Detecta concentração de múltiplos pares federados no mesmo domínio/provedor (`DEC-020`)
+/// para alertar risco de ponto único de falha/FROST sem acionar `AlgedonicHalt` cego por DNS local.
+pub fn compute_peer_host_concentration_alert(
+    peers: &[FederationPeerRow],
+) -> Option<PeerConcentrationAlert> {
+    let total = peers.len();
+    if total < 3 {
+        return None;
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for p in peers {
+        if let Some(host) = extract_peer_host(&p.base_url) {
+            *counts.entry(host).or_insert(0) += 1;
+        }
+    }
+    let (dominant_host, peers_on_host) = counts.into_iter().max_by_key(|(_, c)| *c)?;
+    let share_ppm = i64::try_from((peers_on_host as u128 * 1_000_000) / (total as u128))
+        .unwrap_or(1_000_000);
+    if peers_on_host >= 3 && share_ppm >= 666_666 {
+        Some(PeerConcentrationAlert {
+            dominant_host,
+            peers_on_host,
+            total_active_peers: total,
+            share_ppm,
+        })
+    } else {
+        None
+    }
 }
 
 async fn load_peers_and_outbox(
@@ -433,7 +494,11 @@ pub async fn run_s2_sync_cycle_with_store(
         }
     }
 
-    let mut stats = S2SyncCycleStats::default();
+    let mut stats = S2SyncCycleStats {
+        total_active_peers: active_peers.len(),
+        peer_concentration_alert: compute_peer_host_concentration_alert(&active_peers),
+        ..S2SyncCycleStats::default()
+    };
     let mut healthy_count: u64 = 0;
 
     // 1. Pull incremental de cada par ativo
@@ -520,6 +585,15 @@ pub async fn run_s2_sync_cycle_with_store(
     metrics
         .anchors_active
         .store(healthy_count, std::sync::atomic::Ordering::Relaxed);
+    let healthy_usize = usize::try_from(healthy_count).unwrap_or(active_peers.len());
+    stats.healthy_peers = healthy_usize.min(active_peers.len());
+    if !active_peers.is_empty() {
+        let unreachable = active_peers.len().saturating_sub(stats.healthy_peers);
+        stats.unreachable_peers_ratio_ppm = i64::try_from(
+            (unreachable as u128 * 1_000_000) / (active_peers.len() as u128),
+        )
+        .unwrap_or(1_000_000);
+    }
 
     // 2. Push urgente da fila DTN StoreCarryQueue
     let mut batch = Vec::new();
@@ -572,4 +646,41 @@ pub async fn run_s2_sync_cycle(
 ) -> StoreResult<S2SyncCycleStats> {
     let db = CivicSqlDb::open_sqlite(db_path)?;
     run_s2_sync_cycle_with_store(&db, None, node_id, ed_seed, mtls_cfg, metrics, dtn_queue).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_peer(id: &str, url: &str) -> FederationPeerRow {
+        FederationPeerRow {
+            node_id: String::from(id),
+            base_url: String::from(url),
+            role: String::from("guardian"),
+            ed25519_pubkey_hex: String::new(),
+            mtls_fingerprint: None,
+            status: String::from("active"),
+            last_seen_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn detects_peer_host_concentration_without_false_positive_on_diverse_peers() {
+        let diverse = vec![
+            mk_peer("n1", "https://node1.pe.gov.br:8443"),
+            mk_peer("n2", "https://node2.ba.gov.br:8443"),
+            mk_peer("n3", "https://node3.ce.gov.br:8443"),
+        ];
+        assert!(compute_peer_host_concentration_alert(&diverse).is_none());
+
+        let concentrated = vec![
+            mk_peer("n1", "https://same-cloud.example.org:8001"),
+            mk_peer("n2", "https://same-cloud.example.org:8002"),
+            mk_peer("n3", "https://same-cloud.example.org:8003"),
+        ];
+        let alert = compute_peer_host_concentration_alert(&concentrated).expect("concentration");
+        assert_eq!(alert.dominant_host, "same-cloud.example.org");
+        assert_eq!(alert.peers_on_host, 3);
+        assert_eq!(alert.share_ppm, 1_000_000);
+    }
 }

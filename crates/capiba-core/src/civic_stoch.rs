@@ -10,18 +10,15 @@ use alloc::string::String;
 
 pub use capiba_stoch::core;
 pub use capiba_stoch::crdt::{
-    self, CrdtError, DegreeLieProof, EquivocationCertificate, ExilePhase, JoinSemilattice,
-    LeontiefEpochState, RehabLattice, RehabPolicy, SignedWitness, SpentCapabilities,
-    StoreCarryBundle, StoreCarryQueue, WitnessOutcome, cross_witness_median,
-    cross_witness_reconcile, cross_witness_reconcile_quorum,
+    EquivocationCertificate, ExilePhase, RehabLattice, RehabPolicy, SignedWitness,
+    SpentCapabilities, WitnessOutcome, cross_witness_reconcile, cross_witness_reconcile_quorum,
 };
 pub use capiba_stoch::disclosure::{
-    self, BindingAxisTag, CoddStatusTag, CustodyHeads, DisclosureError, Level1Cue,
-    Level2AuditDrilldown, MetricsSnapshot, RegimeTag, RetrospectiveAudit,
+    BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag,
 };
 pub use capiba_stoch::math::{
-    self, CoddValue, Interval, MathError, OperatorError, ScaleKind, UNIT, chao1_lower_bound,
-    chao2_two_list_lower_bound, epistemic, governance, paraconsistent, vital,
+    CoddValue, MathError, OperatorError, UNIT, chao2_two_list_lower_bound, epistemic,
+    paraconsistent,
 };
 
 use crate::sha256::sha256_hex;
@@ -44,6 +41,91 @@ pub struct BlindSpotAssessment {
     pub meng_abs_bias_ppm: i64,
     pub meng_signed_bias_ppm: i64,
     pub debiased_level_ppm: i64,
+}
+
+/// Regime escolhido para captura-recaptura em duas listas (`DEC-034`, Cap. 06 / Cap. 34).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureRecaptureEstimator {
+    /// Listas dependentes/subconjunto (ex.: PNCP x S3*) ou sobreposição nula: cálculo recusado.
+    RefusedDependentOrZeroOverlap,
+    /// Heterogeneidade simétrica ($M_h$, coberturas comparáveis `max <= 2*min`): usa `Chao2`.
+    Chao2LowerBound,
+    /// Assimetria entre listas ($M_t$, `max > 2*min`): usa estimador de Chapman sem superestimar via Chao2.
+    ChapmanAsymmetricMt,
+}
+
+/// Resultado da captura-recaptura com guarda contra listas dependentes ou assimétricas (`DEC-034`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SafeCaptureRecaptureOut {
+    pub estimator: CaptureRecaptureEstimator,
+    pub observed_union: u64,
+    pub unseen_estimate: Option<i64>,
+    pub total_estimate: Option<i64>,
+    pub asymmetry_warning: bool,
+}
+
+/// Wrapper seguro sobre [`chao2_two_list_lower_bound`] (`DEC-034`):
+/// recusa listas dependentes ou `n11 == 0`, aplica `Chao2` apenas quando as coberturas são
+/// comparáveis (`max(n10, n01) <= 2 * min(n10, n01)` ou ambos 0) e usa Chapman quando há assimetria $M_t$.
+pub fn safe_two_list_capture_recapture(
+    list_a_only: u64,
+    list_b_only: u64,
+    both_lists: u64,
+    lists_independent: bool,
+) -> Result<SafeCaptureRecaptureOut, OperatorError> {
+    let observed_union = list_a_only
+        .saturating_add(list_b_only)
+        .saturating_add(both_lists);
+    if !lists_independent || both_lists == 0 {
+        return Ok(SafeCaptureRecaptureOut {
+            estimator: CaptureRecaptureEstimator::RefusedDependentOrZeroOverlap,
+            observed_union,
+            unseen_estimate: None,
+            total_estimate: None,
+            asymmetry_warning: false,
+        });
+    }
+
+    let n_a = u128::from(list_a_only).saturating_add(u128::from(both_lists));
+    let n_b = u128::from(list_b_only).saturating_add(u128::from(both_lists));
+    let min_cov = n_a.min(n_b);
+    let max_cov = n_a.max(n_b);
+    let comparable_coverage = max_cov <= min_cov.saturating_mul(2);
+
+    let observed_i64 = i64::try_from(observed_union).map_err(|_| OperatorError::Overflow)?;
+    if comparable_coverage {
+        let chao2_unseen_scaled = chao2_two_list_lower_bound(list_a_only, list_b_only, both_lists)
+            .map_err(|err| match err {
+                MathError::InvalidDomain(msg) => OperatorError::OutOfRange(msg),
+                MathError::Overflow => OperatorError::Overflow,
+            })?;
+        let unseen = (chao2_unseen_scaled / UNIT).max(0);
+        return Ok(SafeCaptureRecaptureOut {
+            estimator: CaptureRecaptureEstimator::Chao2LowerBound,
+            observed_union,
+            unseen_estimate: Some(unseen),
+            total_estimate: Some(observed_i64.saturating_add(unseen)),
+            asymmetry_warning: false,
+        });
+    }
+
+    // Assimetria severa (Modelo M_t): estimador de Chapman ((n_a + 1)(n_b + 1))/(n_11 + 1) - 1
+    let denom = u128::from(both_lists).saturating_add(1);
+    let chapman_num = (n_a + 1)
+        .checked_mul(n_b + 1)
+        .ok_or(OperatorError::Overflow)?;
+    let chapman_total_u128 = chapman_num / denom;
+    let total = i64::try_from(chapman_total_u128.saturating_sub(1))
+        .map_err(|_| OperatorError::Overflow)?
+        .max(observed_i64);
+    let unseen = total.saturating_sub(observed_i64);
+    Ok(SafeCaptureRecaptureOut {
+        estimator: CaptureRecaptureEstimator::ChapmanAsymmetricMt,
+        observed_union,
+        unseen_estimate: Some(unseen),
+        total_estimate: Some(total),
+        asymmetry_warning: true,
+    })
 }
 
 /// Avalia cegueira de arquivo entre duas listas independentes (ex.: cadastro oficial vs. campo)
@@ -1303,5 +1385,33 @@ mod tests {
         };
         assert!(Level1Cue::within_throughput_ceiling(1));
         assert_eq!(Level1Cue::unpack(cue.pack()).unwrap(), cue);
+
+        // DEC-034: dependent lists (e.g. PNCP x S3*) must be refused
+        let dep = safe_two_list_capture_recapture(50, 0, 10, false).unwrap();
+        assert_eq!(dep.estimator, CaptureRecaptureEstimator::RefusedDependentOrZeroOverlap);
+        assert_eq!(dep.total_estimate, None);
+
+        // DEC-034: symmetric M_h uses Chao2
+        let sym = safe_two_list_capture_recapture(10, 15, 5, true).unwrap();
+        assert_eq!(sym.estimator, CaptureRecaptureEstimator::Chao2LowerBound);
+        assert!(!sym.asymmetry_warning);
+        assert_eq!(sym.total_estimate, Some(61));
+
+        // DEC-034: severe asymmetry M_t refuses Chao2 overestimation and uses Chapman
+        let asym = safe_two_list_capture_recapture(100, 2, 5, true).unwrap();
+        assert_eq!(asym.estimator, CaptureRecaptureEstimator::ChapmanAsymmetricMt);
+        assert!(asym.asymmetry_warning);
+        assert_eq!(asym.total_estimate, Some(140));
+
+        // High-overlap lists with tiny exclusive tail (1, 0, both=100) have comparable coverage -> Chao2
+        let near_identical = safe_two_list_capture_recapture(1, 0, 100, true).unwrap();
+        assert_eq!(near_identical.estimator, CaptureRecaptureEstimator::Chao2LowerBound);
+        assert!(!near_identical.asymmetry_warning);
+
+        // Extreme u64 inputs must return clean Overflow instead of u128 multiplication panic
+        assert_eq!(
+            safe_two_list_capture_recapture(u64::MAX, 0, 1, true),
+            Err(OperatorError::Overflow)
+        );
     }
 }
