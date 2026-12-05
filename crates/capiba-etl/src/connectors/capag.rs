@@ -125,7 +125,9 @@ pub(crate) fn parse_capag_municipios_rows(rows: &[Vec<String>]) -> Vec<CapagReco
     let mut out = Vec::new();
     for row in rows.iter().skip(hdr_idx + 1) {
         let get = |col: Option<usize>| col.and_then(|i| row.get(i)).map(String::as_str);
-        let ibge = digits_only(get(i_ibge).unwrap_or(""));
+        let raw_ibge = get(i_ibge).unwrap_or("").trim();
+        let ibge_base = raw_ibge.split('.').next().unwrap_or(raw_ibge);
+        let ibge = digits_only(ibge_base);
         if ibge.len() != 7 {
             continue;
         }
@@ -204,6 +206,82 @@ pub(crate) fn parse_capag_estados_csv(raw_bytes: &[u8]) -> Vec<CapagRecord> {
     out
 }
 
+fn extract_max_year_in_text(text: &str) -> u32 {
+    let mut best = 0_u32;
+    let bytes = text.as_bytes();
+    for w in bytes.windows(4) {
+        if w.iter().all(u8::is_ascii_digit)
+            && let Ok(s) = std::str::from_utf8(w)
+            && let Ok(yr) = s.parse::<u32>()
+            && (2015..=2035).contains(&yr)
+            && yr > best
+        {
+            best = yr;
+        }
+    }
+    best
+}
+
+pub(crate) fn select_latest_capag_urls_from_ckan(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return (None, None);
+    };
+    let Some(results) = val.pointer("/result/results").and_then(Value::as_array) else {
+        return (None, None);
+    };
+
+    let mut best_mun: Option<(u32, String, String)> = None; // (year_hint, last_modified, url)
+    let mut best_est: Option<(u32, String, String)> = None;
+
+    for pkg in results {
+        let pkg_name = pkg.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let pkg_title = pkg.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let Some(resources) = pkg.get("resources").and_then(Value::as_array) else {
+            continue;
+        };
+        for res in resources {
+            let Some(u) = res.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let res_name = res.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let fmt = res.get("format").and_then(Value::as_str).unwrap_or("").to_uppercase();
+            let last_mod = res
+                .get("last_modified")
+                .or_else(|| res.get("created"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let u_low = u.to_lowercase();
+            let yr_hint = extract_max_year_in_text(&format!("{u_low} {res_name} {pkg_title}"))
+                .max(extract_max_year_in_text(&last_mod));
+
+            if (pkg_name.contains("municip") || u_low.contains("municip"))
+                && (fmt == "XLSX" || u_low.ends_with(".xlsx"))
+            {
+                let key = (yr_hint, last_mod.clone());
+                let replace = best_mun
+                    .as_ref()
+                    .is_none_or(|(by, bm, _)| key > (*by, bm.clone()));
+                if replace {
+                    best_mun = Some((yr_hint, last_mod.clone(), u.to_owned()));
+                }
+            }
+            if (pkg_name.contains("estado") || u_low.contains("planilhacapag"))
+                && (fmt == "CSV" || u_low.ends_with(".csv"))
+            {
+                let key = (yr_hint, last_mod.clone());
+                let replace = best_est
+                    .as_ref()
+                    .is_none_or(|(by, bm, _)| key > (*by, bm.clone()));
+                if replace {
+                    best_est = Some((yr_hint, last_mod, u.to_owned()));
+                }
+            }
+        }
+    }
+    (best_mun.map(|(_, _, u)| u), best_est.map(|(_, _, u)| u))
+}
+
 async fn discover_capag_urls(client: &reqwest::Client) -> (Option<String>, Option<String>) {
     let Ok((status, bytes)) = get_bytes_with_retry(client, CAPAG_CKAN_SEARCH_URL, &[], 1).await
     else {
@@ -212,39 +290,7 @@ async fn discover_capag_urls(client: &reqwest::Client) -> (Option<String>, Optio
     if !(200..300).contains(&status) {
         return (None, None);
     }
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return (None, None);
-    };
-    let Some(results) = val.pointer("/result/results").and_then(Value::as_array) else {
-        return (None, None);
-    };
-    let mut mun_xlsx: Option<String> = None;
-    let mut est_csv: Option<String> = None;
-    for pkg in results {
-        let name = pkg.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        let Some(resources) = pkg.get("resources").and_then(Value::as_array) else {
-            continue;
-        };
-        for res in resources {
-            let Some(u) = res.get("url").and_then(Value::as_str) else {
-                continue;
-            };
-            let fmt = res.get("format").and_then(Value::as_str).unwrap_or("").to_uppercase();
-            if (name.contains("municip") || u.contains("municip"))
-                && (fmt == "XLSX" || u.to_lowercase().ends_with(".xlsx"))
-                && mun_xlsx.is_none()
-            {
-                mun_xlsx = Some(u.to_owned());
-            }
-            if (name.contains("estado") || u.contains("planilhacapag"))
-                && (fmt == "CSV" || u.to_lowercase().ends_with(".csv"))
-                && est_csv.is_none()
-            {
-                est_csv = Some(u.to_owned());
-            }
-        }
-    }
-    (mun_xlsx, est_csv)
+    select_latest_capag_urls_from_ckan(&bytes)
 }
 
 pub fn persist_capag_records_db(
@@ -417,8 +463,8 @@ pub async fn sync_capag_db(
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache CAPAG: {e}")))?;
 
-    let mun_path = cache_dir.join("capag_municipios.xlsx");
-    let est_path = cache_dir.join("capag_estados.csv");
+    let mun_path = cache_dir.join("capag_municipios_2026.xlsx");
+    let est_path = cache_dir.join("capag_estados_2026.csv");
 
     let mut used_mun_url = String::from(CAPAG_MUN_FALLBACK_URL);
     let mut used_est_url = String::from(CAPAG_ESTADOS_FALLBACK_URL);
@@ -545,5 +591,35 @@ mod tests {
         assert_eq!(rep.municipalities_ingested, 1);
         assert_eq!(rep.states_ingested, 1);
         assert_eq!(rep.indicators_upserted, 11);
+    }
+
+    #[test]
+    fn ckan_discovery_prefers_latest_2026_capag_over_2018() {
+        let ckan = br#"{
+            "result": {
+                "results": [{
+                    "name": "capag-municipios",
+                    "resources": [
+                        {
+                            "name": "CAPAG Municipios 2018",
+                            "format": "XLSX",
+                            "last_modified": "2019-03-01T10:00:00",
+                            "url": "https://www.tesourotransparente.gov.br/ckan/dataset/x/capag-municipios---2018.xlsx"
+                        },
+                        {
+                            "name": "CAPAG Municipios 2026 Set",
+                            "format": "XLSX",
+                            "last_modified": "2026-09-01T10:00:00",
+                            "url": "https://www.tesourotransparente.gov.br/ckan/dataset/x/capag-municipios-posicao-2026-set-1.xlsx"
+                        }
+                    ]
+                }]
+            }
+        }"#;
+        let (mun, _) = select_latest_capag_urls_from_ckan(ckan);
+        assert_eq!(
+            mun.as_deref(),
+            Some("https://www.tesourotransparente.gov.br/ckan/dataset/x/capag-municipios-posicao-2026-set-1.xlsx")
+        );
     }
 }
