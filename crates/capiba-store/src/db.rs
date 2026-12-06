@@ -194,6 +194,22 @@ fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         ("govbr_sub", "ALTER TABLE citizen_accounts ADD COLUMN govbr_sub TEXT"),
         ("govbr_level", "ALTER TABLE citizen_accounts ADD COLUMN govbr_level TEXT"),
         ("govbr_linked_at", "ALTER TABLE citizen_accounts ADD COLUMN govbr_linked_at TEXT"),
+        (
+            "public_exposure_status",
+            "ALTER TABLE citizen_accounts ADD COLUMN public_exposure_status TEXT NOT NULL DEFAULT 'none' CHECK (public_exposure_status IN ('none', 'public_servant', 'politician_or_pep', 'related_to_pep'))",
+        ),
+        (
+            "public_exposure_role",
+            "ALTER TABLE citizen_accounts ADD COLUMN public_exposure_role TEXT",
+        ),
+        (
+            "public_exposure_org",
+            "ALTER TABLE citizen_accounts ADD COLUMN public_exposure_org TEXT",
+        ),
+        (
+            "public_exposure_relationship",
+            "ALTER TABLE citizen_accounts ADD COLUMN public_exposure_relationship TEXT CHECK (public_exposure_relationship IS NULL OR public_exposure_relationship IN ('spouse_partner', 'first_degree_family', 'other_relative', 'close_associate', 'business_partner'))",
+        ),
     ];
     for &(col_name, ddl) in additions {
         if !cols.iter().any(|c| c == col_name) {
@@ -773,6 +789,31 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "s3star_witness_attestations",
         "action_nullifier",
         "ALTER TABLE s3star_witness_attestations ADD COLUMN action_nullifier TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "reporter_pep_declared",
+        "ALTER TABLE algedonic_signals ADD COLUMN reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1))",
+    )?;
+    ensure_col(
+        "signal_corroborations",
+        "actor_pep_declared",
+        "ALTER TABLE signal_corroborations ADD COLUMN actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1))",
+    )?;
+    ensure_col(
+        "signal_community_attestations",
+        "actor_pep_declared",
+        "ALTER TABLE signal_community_attestations ADD COLUMN actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1))",
+    )?;
+    ensure_col(
+        "s3star_witness_attestations",
+        "actor_pep_declared",
+        "ALTER TABLE s3star_witness_attestations ADD COLUMN actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1))",
+    )?;
+    ensure_col(
+        "field_audits_s3star",
+        "pep_witness_count",
+        "ALTER TABLE field_audits_s3star ADD COLUMN pep_witness_count INTEGER NOT NULL DEFAULT 0 CHECK (pep_witness_count >= 0)",
     )?;
     ensure_col(
         "authority_events",

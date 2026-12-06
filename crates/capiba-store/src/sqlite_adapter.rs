@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
     SignalSummaryOut, SubmitSignalInput, confirm_community_resolution, contest_authority_response,
-    corroborate_signal_with_nullifier, escalate_overdue_signal, generate_verifiable_dossier,
+    corroborate_signal_full, escalate_overdue_signal, generate_verifiable_dossier,
     get_signal_detail, list_signals, list_signals_page, record_authority_response, submit_community_attestation,
     submit_signal,
 };
@@ -1040,6 +1040,7 @@ impl SignalStorePort for SqliteCivicStore {
         community_org_id: Option<&'a str>,
         note: Option<&'a str>,
         action_nullifier: Option<&'a str>,
+        actor_pep_declared: bool,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
         let sid = signal_id.to_owned();
@@ -1050,7 +1051,7 @@ impl SignalStorePort for SqliteCivicStore {
         let nullifier = action_nullifier.map(str::to_owned);
         let ctx_opt = outbox_ctx.cloned();
         Box::pin(self.run_write(move |conn| {
-            let receipt = corroborate_signal_with_nullifier(
+            let receipt = corroborate_signal_full(
                 conn,
                 &sid,
                 &ctype,
@@ -1058,6 +1059,7 @@ impl SignalStorePort for SqliteCivicStore {
                 oid.as_deref(),
                 n.as_deref(),
                 nullifier.as_deref(),
+                actor_pep_declared,
                 None,
             )?;
             if let Some(ref ctx) = ctx_opt {

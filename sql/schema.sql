@@ -293,6 +293,7 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         location_verification_status IN ('not_provided', 'gps_matched', 'gps_outside_target')
     ),
     reporter_pseudonym_hash TEXT NOT NULL,
+    reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1)),
     author_corroborate_nullifier TEXT,
     author_attest_nullifier TEXT,
     trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
@@ -392,6 +393,7 @@ CREATE TABLE IF NOT EXISTS signal_corroborations (
     corroborator_ref_hash TEXT NOT NULL,
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     note TEXT,
+    actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1)),
     action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (signal_id, corroborator_ref_hash)
@@ -507,6 +509,7 @@ CREATE TABLE IF NOT EXISTS signal_community_attestations (
     actor_signature_hex TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_hash TEXT,
+    actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1)),
     action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (signal_id, action_kind, actor_pubkey_hex)
@@ -699,6 +702,7 @@ CREATE TABLE IF NOT EXISTS field_audits_s3star (
     actor_pubkey_hex TEXT,
     actor_signature_hex TEXT,
     quorum_count INTEGER NOT NULL DEFAULT 1,
+    pep_witness_count INTEGER NOT NULL DEFAULT 0 CHECK (pep_witness_count >= 0),
     finding_status TEXT NOT NULL CHECK (
         finding_status IN ('regular_verified', 'irregularity_found', 'access_denied')
     ),
@@ -722,6 +726,7 @@ CREATE TABLE IF NOT EXISTS s3star_witness_attestations (
     actor_signature_hex TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_hash TEXT NOT NULL,
+    actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1)),
     action_nullifier TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (subject_key, finding_status, actor_pubkey_hex)

@@ -110,8 +110,171 @@ pub struct UpdateCitizenProfileInput {
     pub territory_id: Option<String>,
     pub reference_facility_id: Option<String>,
     pub clear_reference_facility: bool,
+    pub public_exposure_status: Option<String>,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
+}
+
+pub const PUBLIC_EXPOSURE_STATUSES: &[&str] =
+    &["none", "public_servant", "politician_or_pep", "related_to_pep"];
+
+pub const PUBLIC_EXPOSURE_RELATIONSHIPS: &[&str] = &[
+    "spouse_partner",
+    "first_degree_family",
+    "other_relative",
+    "close_associate",
+    "business_partner",
+];
+
+pub fn public_exposure_status_label(status: &str) -> &'static str {
+    match status {
+        "none" => "Não sou PEP nem possuo vínculo público",
+        "public_servant" => "Servidor(a) / agente público",
+        "politician_or_pep" => "Pessoa Politicamente Exposta (PEP) / mandato eletivo",
+        "related_to_pep" => "Familiar, cônjuge ou estreito colaborador de PEP / servidor",
+        _ => "Outro",
+    }
+}
+
+pub fn public_exposure_relationship_label(rel: &str) -> &'static str {
+    match rel {
+        "spouse_partner" => "Cônjuge / companheiro(a)",
+        "first_degree_family" => "Familiar de 1º grau (pais, filhos, irmãos)",
+        "other_relative" => "Outro parente",
+        "close_associate" => "Estreito colaborador / assessor(a)",
+        "business_partner" => "Sócio(a) / vínculo empresarial",
+        _ => "Outro vínculo",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedPublicExposure {
+    pub status: String,
+    pub role: Option<String>,
+    pub org: Option<String>,
+    pub relationship: Option<String>,
+}
+
+fn sanitize_optional_exposure_text(
+    raw: Option<&str>,
+    field_label: &str,
+) -> StoreResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(|c| c.is_control()) || trimmed.chars().count() > 160 {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: format!(
+                "{field_label} inválido (máx. 160 caracteres, sem caracteres de controle)."
+            ),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub fn normalize_and_validate_public_exposure(
+    status_raw: &str,
+    role_raw: Option<&str>,
+    org_raw: Option<&str>,
+    rel_raw: Option<&str>,
+) -> StoreResult<NormalizedPublicExposure> {
+    let trimmed_status = status_raw.trim();
+    let status = if trimmed_status.is_empty() {
+        "none"
+    } else {
+        trimmed_status
+    };
+    if !PUBLIC_EXPOSURE_STATUSES.contains(&status) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: format!("Situação de exposição pública / PEP inválida: {status}"),
+        });
+    }
+
+    if status == "none" {
+        return Ok(NormalizedPublicExposure {
+            status: String::from("none"),
+            role: None,
+            org: None,
+            relationship: None,
+        });
+    }
+
+    let role = sanitize_optional_exposure_text(role_raw, "Cargo ou função pública")?;
+    let org = sanitize_optional_exposure_text(org_raw, "Órgão / entidade / casa legislativa")?;
+    let rel_clean = sanitize_optional_exposure_text(rel_raw, "Tipo de vínculo / relação")?;
+
+    match status {
+        "public_servant" | "politician_or_pep" => {
+            if role.as_deref().is_none_or(|r| r.chars().count() < 3) {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Informe o cargo ou função pública (mín. 3 caracteres) para servidor público ou PEP.",
+                    ),
+                });
+            }
+            if org.as_deref().is_none_or(|o| o.chars().count() < 2) {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Informe o órgão, entidade pública ou casa legislativa (mín. 2 caracteres).",
+                    ),
+                });
+            }
+            Ok(NormalizedPublicExposure {
+                status: String::from(status),
+                role,
+                org,
+                relationship: None,
+            })
+        }
+        "related_to_pep" => {
+            let Some(rel_val) = rel_clean else {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Informe o tipo de vínculo com a pessoa politicamente exposta ou servidor.",
+                    ),
+                });
+            };
+            if !PUBLIC_EXPOSURE_RELATIONSHIPS.contains(&rel_val.as_str()) {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: format!("Tipo de vínculo PEP inválido: {rel_val}"),
+                });
+            }
+            if org.as_deref().is_none_or(|o| o.chars().count() < 2) {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Informe o órgão, entidade pública ou casa legislativa do vínculo (mín. 2 caracteres).",
+                    ),
+                });
+            }
+            if let Some(ref r) = role
+                && r.chars().count() < 3
+            {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "Quando informado, o cargo/função do vínculo deve ter pelo menos 3 caracteres.",
+                    ),
+                });
+            }
+            Ok(NormalizedPublicExposure {
+                status: String::from(status),
+                role,
+                org,
+                relationship: Some(rel_val),
+            })
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub fn housing_status_label(status: &str) -> &'static str {
@@ -155,8 +318,19 @@ pub struct CitizenAccount {
     pub reference_facility_id: Option<String>,
     pub home_territory_id: String,
     pub home_rpa_id: Option<String>,
+    pub public_exposure_status: String,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl CitizenAccount {
+    #[must_use]
+    pub fn is_publicly_exposed(&self) -> bool {
+        self.public_exposure_status != "none"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,7 +346,7 @@ pub struct TemporaryStayOut {
     pub active: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RegisterCitizenInput {
     pub cpf_raw: String,
     pub password: String,
@@ -187,6 +361,10 @@ pub struct RegisterCitizenInput {
     pub address_state: String,
     pub territory_id: Option<String>,
     pub reference_facility_id: Option<String>,
+    pub public_exposure_status: String,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +537,12 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenAccount> {
         reference_facility_id: r.get("reference_facility_id")?,
         home_territory_id: r.get("home_territory_id")?,
         home_rpa_id: r.get("home_rpa_id")?,
+        public_exposure_status: r
+            .get::<_, Option<String>>("public_exposure_status")?
+            .unwrap_or_else(|| String::from("none")),
+        public_exposure_role: r.get("public_exposure_role")?,
+        public_exposure_org: r.get("public_exposure_org")?,
+        public_exposure_relationship: r.get("public_exposure_relationship")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
@@ -417,6 +601,13 @@ pub fn register_citizen_account_only(
             message: format!("Situação de moradia inválida: {}", input.housing_status),
         });
     }
+
+    let exposure = normalize_and_validate_public_exposure(
+        &input.public_exposure_status,
+        input.public_exposure_role.as_deref(),
+        input.public_exposure_org.as_deref(),
+        input.public_exposure_relationship.as_deref(),
+    )?;
 
     let clean_name = input.display_name.trim();
     if clean_name.chars().count() < 2 {
@@ -558,8 +749,9 @@ pub fn register_citizen_account_only(
             password_hash,
             housing_status, cep, address_neighborhood, address_city, address_state,
             address_hash, reference_facility_id, home_territory_id, home_rpa_id,
+            public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             account_id,
             cpf_hash,
@@ -579,6 +771,10 @@ pub fn register_citizen_account_only(
             input.reference_facility_id,
             home_territory_id,
             home_rpa_id,
+            exposure.status,
+            exposure.role,
+            exposure.org,
+            exposure.relationship,
             now_str,
             now_str
         ],
@@ -1254,6 +1450,43 @@ pub fn update_citizen_profile(
         current_pw_hash
     };
 
+    let target_exposure_status = input
+        .public_exposure_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current.public_exposure_status);
+    let merged_role: Option<String> = match input.public_exposure_role {
+        Some(ref s) if s.trim().is_empty() => None,
+        Some(ref s) => Some(s.clone()),
+        None => current.public_exposure_role.clone(),
+    };
+    let merged_org: Option<String> = match input.public_exposure_org {
+        Some(ref s) if s.trim().is_empty() => None,
+        Some(ref s) => Some(s.clone()),
+        None => current.public_exposure_org.clone(),
+    };
+    let merged_rel: Option<String> = match input.public_exposure_relationship {
+        Some(ref s) if s.trim().is_empty() => None,
+        Some(ref s) => Some(s.clone()),
+        None => current.public_exposure_relationship.clone(),
+    };
+    let next_exposure = normalize_and_validate_public_exposure(
+        target_exposure_status,
+        merged_role.as_deref(),
+        merged_org.as_deref(),
+        merged_rel.as_deref(),
+    )?;
+    if next_exposure.status != current.public_exposure_status {
+        changed_fields.push("public_exposure_status");
+    }
+    if next_exposure.role != current.public_exposure_role
+        || next_exposure.org != current.public_exposure_org
+        || next_exposure.relationship != current.public_exposure_relationship
+    {
+        changed_fields.push("public_exposure_details");
+    }
+
     if changed_fields.is_empty() {
         return Err(StoreError::Auth {
             status: 422,
@@ -1296,8 +1529,12 @@ pub fn update_citizen_profile(
              reference_facility_id = ?14,
              home_territory_id = ?15,
              home_rpa_id = ?16,
-             updated_at = ?17
-         WHERE id = ?18",
+             public_exposure_status = ?17,
+             public_exposure_role = ?18,
+             public_exposure_org = ?19,
+             public_exposure_relationship = ?20,
+             updated_at = ?21
+         WHERE id = ?22",
         params![
             next_name,
             next_email,
@@ -1315,6 +1552,10 @@ pub fn update_citizen_profile(
             next_ref_fac,
             next_home_terr,
             next_home_rpa,
+            next_exposure.status,
+            next_exposure.role,
+            next_exposure.org,
+            next_exposure.relationship,
             now_str,
             account_id
         ],
@@ -1407,6 +1648,16 @@ pub struct TerritorialEligibilityPass {
     pub action_nullifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_handle_sealed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor_pep_declared: bool,
+}
+
+pub(crate) fn append_pass_pep_claim(base_msg: String, actor_pep_declared: bool) -> String {
+    if actor_pep_declared {
+        format!("{base_msg}|pep=1")
+    } else {
+        base_msg
+    }
 }
 
 pub fn current_epoch_day() -> i64 {
@@ -1581,6 +1832,8 @@ pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
             ),
         ),
     };
+    let actor_pep_declared = account.is_publicly_exposed();
+    let msg = append_pass_pep_claim(msg, actor_pep_declared);
     let signature = kp.sign(msg.as_bytes())?;
     let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -1593,6 +1846,7 @@ pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
         action_scope,
         action_nullifier,
         author_handle_sealed: Some(author_handle_sealed),
+        actor_pep_declared,
     })
 }
 
@@ -1651,6 +1905,7 @@ pub fn verify_territorial_eligibility_pass_with_public_key(
         }
         _ => return false,
     };
+    let msg = append_pass_pep_claim(msg, pass.actor_pep_declared);
     verify_with_public_key(pub_info, msg.as_bytes(), &pass.signature)
 }
 
@@ -1773,6 +2028,13 @@ pub(crate) fn build_profile_json_from_parts(
         "reference_facility_id": account.reference_facility_id,
         "home_territory": home_t.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
         "home_rpa": home_rpa.map(|(id, name, level)| json!({"id": id, "name": name, "level": level})),
+        "public_exposure_status": account.public_exposure_status,
+        "public_exposure_status_label": public_exposure_status_label(&account.public_exposure_status),
+        "is_pep_or_public_agent": account.is_publicly_exposed(),
+        "public_exposure_role": account.public_exposure_role,
+        "public_exposure_org": account.public_exposure_org,
+        "public_exposure_relationship": account.public_exposure_relationship,
+        "public_exposure_relationship_label": account.public_exposure_relationship.as_deref().map(public_exposure_relationship_label),
         "eligible_regions": eligible_regions,
         "active_temporary_stays": stays_json,
         "profile_update_quota": quota,
@@ -2469,7 +2731,7 @@ pub fn get_govbr_pending_signup_preview(
     }))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompleteGovBrRegistrationInput {
     pub pending_token: String,
     pub display_name: Option<String>,
@@ -2482,6 +2744,10 @@ pub struct CompleteGovBrRegistrationInput {
     pub address_state: String,
     pub territory_id: Option<String>,
     pub reference_facility_id: Option<String>,
+    pub public_exposure_status: String,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
 }
 
 pub fn complete_govbr_registration(
@@ -2527,6 +2793,13 @@ pub fn complete_govbr_registration(
             message: format!("Situação de moradia inválida: {}", input.housing_status),
         });
     }
+
+    let exposure = normalize_and_validate_public_exposure(
+        &input.public_exposure_status,
+        input.public_exposure_role.as_deref(),
+        input.public_exposure_org.as_deref(),
+        input.public_exposure_relationship.as_deref(),
+    )?;
 
     let final_name = input
         .display_name
@@ -2651,8 +2924,9 @@ pub fn complete_govbr_registration(
             password_hash,
             housing_status, cep, address_neighborhood, address_city, address_state,
             address_hash, reference_facility_id, home_territory_id, home_rpa_id,
+            public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             account_id,
             cpf_hash,
@@ -2676,6 +2950,10 @@ pub fn complete_govbr_registration(
             input.reference_facility_id,
             home_territory_id,
             home_rpa_id,
+            exposure.status,
+            exposure.role,
+            exposure.org,
+            exposure.relationship,
             now_str,
             now_str
         ],
@@ -2809,6 +3087,7 @@ mod tests {
                 reference_facility_id: None,
                 email: None,
                 two_factor_email_enabled: None,
+                ..Default::default()
             },
             salt,
         )
@@ -2956,6 +3235,7 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("br-pe-recife-varzea")),
                 reference_facility_id: None,
+                ..Default::default()
             },
             salt,
         )
@@ -3037,6 +3317,7 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("br-pe-recife-bv")),
                 reference_facility_id: None,
+                ..Default::default()
             },
             salt,
         )
@@ -3072,6 +3353,7 @@ mod tests {
                 address_state: String::from("PE"),
                 territory_id: Some(String::from("br-pe-recife-bv")),
                 reference_facility_id: None,
+                ..Default::default()
             },
             salt,
         )
@@ -3135,5 +3417,156 @@ mod tests {
             &[idp_pk],
             &decoded,
         ));
+    }
+
+    #[test]
+    fn public_exposure_validation_pass_binding_and_zero_pii_profile_updates() {
+        let (id_conn, pub_conn) = setup_dual_dbs_with_territories();
+        let salt = "test-salt-pep";
+        let kp = HybridKeypair::from_seed_material("pep-test-kp").expect("kp");
+
+        // 1. Validation rules
+        assert!(
+            normalize_and_validate_public_exposure("none", Some("Cargo"), Some("Orgao"), Some("spouse_partner"))
+                .expect("none clears details")
+                == NormalizedPublicExposure {
+                    status: String::from("none"),
+                    role: None,
+                    org: None,
+                    relationship: None,
+                }
+        );
+        assert!(matches!(
+            normalize_and_validate_public_exposure("public_servant", None, Some("Prefeitura"), None),
+            Err(StoreError::Auth { status: 422, .. })
+        ));
+        assert!(matches!(
+            normalize_and_validate_public_exposure("politician_or_pep", Some("Vereador"), None, None),
+            Err(StoreError::Auth { status: 422, .. })
+        ));
+        assert!(matches!(
+            normalize_and_validate_public_exposure("related_to_pep", None, Some("Câmara"), None),
+            Err(StoreError::Auth { status: 422, .. })
+        ));
+        let rel_ok = normalize_and_validate_public_exposure(
+            "related_to_pep",
+            None,
+            Some("Câmara Municipal"),
+            Some("spouse_partner"),
+        )
+        .expect("related_to_pep valid without role");
+        assert_eq!(rel_ok.relationship.as_deref(), Some("spouse_partner"));
+        assert_eq!(rel_ok.org.as_deref(), Some("Câmara Municipal"));
+        assert!(rel_ok.role.is_none());
+
+        // 2. Register PEP citizen + non-PEP citizen
+        let (pep_acc, _, _) = register_citizen(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("SenhaForte#123"),
+                display_name: String::from("Vereador Exemplo"),
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("51020-000")),
+                address_street: Some(String::from("Av Boa Viagem, 100")),
+                address_neighborhood: String::from("Boa Viagem"),
+                territory_id: Some(String::from("br-pe-recife-bv")),
+                public_exposure_status: String::from("politician_or_pep"),
+                public_exposure_role: Some(String::from("Vereador")),
+                public_exposure_org: Some(String::from("Câmara Municipal do Recife")),
+                ..Default::default()
+            },
+            salt,
+        )
+        .expect("register pep");
+        assert!(pep_acc.is_publicly_exposed());
+
+        let (plain_acc, _, _) = register_citizen(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("11144477735"),
+                password: String::from("SenhaForte#123"),
+                display_name: String::from("Cidada Comum"),
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("51020-000")),
+                address_street: Some(String::from("Rua Setúbal, 50")),
+                address_neighborhood: String::from("Boa Viagem"),
+                territory_id: Some(String::from("br-pe-recife-bv")),
+                ..Default::default()
+            },
+            salt,
+        )
+        .expect("register plain");
+        assert!(!plain_acc.is_publicly_exposed());
+
+        // 3. Pass cryptographic binding: stripping or forging actor_pep_declared fails PQC verify
+        let ephem_sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let ephem_pk = hex::encode(ephem_sk.verifying_key().to_bytes());
+        let pep_pass = issue_territorial_eligibility_pass(
+            &id_conn,
+            &pub_conn,
+            &kp,
+            &pep_acc,
+            "br-pe-recife-bv",
+            &ephem_pk,
+            current_epoch_day(),
+        )
+        .expect("pep pass");
+        assert!(pep_pass.actor_pep_declared);
+        assert!(verify_territorial_eligibility_pass(&kp, &pep_pass));
+
+        let mut stripped = pep_pass.clone();
+        stripped.actor_pep_declared = false;
+        assert!(!verify_territorial_eligibility_pass(&kp, &stripped));
+
+        let plain_pass = issue_territorial_eligibility_pass(
+            &id_conn,
+            &pub_conn,
+            &kp,
+            &plain_acc,
+            "br-pe-recife-bv",
+            &ephem_pk,
+            current_epoch_day(),
+        )
+        .expect("plain pass");
+        assert!(!plain_pass.actor_pep_declared);
+        assert!(verify_territorial_eligibility_pass(&kp, &plain_pass));
+
+        let mut forged = plain_pass.clone();
+        forged.actor_pep_declared = true;
+        assert!(!verify_territorial_eligibility_pass(&kp, &forged));
+
+        // 4. Profile update clears details when reverting to none and logs zero PII in changed_fields_json
+        let policy = ProfileUpdatePolicy::default();
+        let (reverted, _) = update_citizen_profile(
+            &id_conn,
+            &pub_conn,
+            &pep_acc.id,
+            UpdateCitizenProfileInput {
+                public_exposure_status: Some(String::from("none")),
+                ..Default::default()
+            },
+            salt,
+            policy,
+        )
+        .expect("revert to none");
+        assert_eq!(reverted.public_exposure_status, "none");
+        assert!(!reverted.is_publicly_exposed());
+        assert!(reverted.public_exposure_role.is_none());
+        assert!(reverted.public_exposure_org.is_none());
+        assert!(reverted.public_exposure_relationship.is_none());
+
+        let log_json: String = id_conn
+            .query_row(
+                "SELECT changed_fields_json FROM citizen_profile_updates WHERE account_id = ?1 LIMIT 1",
+                [&pep_acc.id],
+                |r| r.get(0),
+            )
+            .expect("log row");
+        assert!(log_json.contains("public_exposure_status"));
+        assert!(!log_json.contains("Vereador"));
+        assert!(!log_json.contains("Câmara Municipal"));
     }
 }

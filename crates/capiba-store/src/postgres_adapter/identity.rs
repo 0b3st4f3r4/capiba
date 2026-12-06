@@ -22,11 +22,11 @@ use crate::auth_repo::{
     GovBrLoginOutcome, GovBrOAuthState, MAX_DAILY_ELIGIBILITY_PASSES, MAX_TEMP_STAY_DAYS,
     ProfileUpdatePolicy, ProfileUpdateQuota, RegisterCitizenInput, SESSION_TTL_DAYS,
     TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
-    base64url_encode_no_pad, build_profile_json_from_parts,
+    append_pass_pep_claim, base64url_encode_no_pad, build_profile_json_from_parts,
     compute_otp_hash, compute_profile_update_quota_from_timestamps, eligibility_pass_message,
     generate_random_b64url, generate_session_token, generate_six_digit_otp,
-    normalize_action_scope, sanitize_return_to, scoped_eligibility_pass_message,
-    stay_reason_label,
+    normalize_action_scope, normalize_and_validate_public_exposure, sanitize_return_to,
+    scoped_eligibility_pass_message, stay_reason_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
@@ -45,6 +45,7 @@ const CITIZEN_ACCOUNT_COLS: &str = "
     govbr_sub, govbr_level, govbr_linked_at,
     housing_status, cep, address_neighborhood, address_city, address_state,
     reference_facility_id, home_territory_id, home_rpa_id,
+    public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
     created_at, updated_at";
 
 const CITIZEN_ACCOUNT_COLS_CA: &str = "
@@ -53,6 +54,7 @@ const CITIZEN_ACCOUNT_COLS_CA: &str = "
     ca.govbr_sub, ca.govbr_level, ca.govbr_linked_at,
     ca.housing_status, ca.cep, ca.address_neighborhood, ca.address_city, ca.address_state,
     ca.reference_facility_id, ca.home_territory_id, ca.home_rpa_id,
+    ca.public_exposure_status, ca.public_exposure_role, ca.public_exposure_org, ca.public_exposure_relationship,
     ca.created_at, ca.updated_at";
 
 fn row_to_pg_account(r: &Row) -> CitizenAccount {
@@ -75,8 +77,14 @@ fn row_to_pg_account(r: &Row) -> CitizenAccount {
         reference_facility_id: r.get(15),
         home_territory_id: r.get(16),
         home_rpa_id: r.get(17),
-        created_at: r.get(18),
-        updated_at: r.get(19),
+        public_exposure_status: r
+            .get::<_, Option<String>>(18)
+            .unwrap_or_else(|| String::from("none")),
+        public_exposure_role: r.get(19),
+        public_exposure_org: r.get(20),
+        public_exposure_relationship: r.get(21),
+        created_at: r.get(22),
+        updated_at: r.get(23),
     }
 }
 
@@ -479,6 +487,13 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
         });
     }
 
+    let exposure = normalize_and_validate_public_exposure(
+        &input.public_exposure_status,
+        input.public_exposure_role.as_deref(),
+        input.public_exposure_org.as_deref(),
+        input.public_exposure_relationship.as_deref(),
+    )?;
+
     let clean_name = input.display_name.trim();
     if clean_name.chars().count() < 2 {
         return Err(StoreError::Auth {
@@ -609,8 +624,9 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
                 password_hash,
                 housing_status, cep, address_neighborhood, address_city, address_state,
                 address_hash, reference_facility_id, home_territory_id, home_rpa_id,
+                public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
                 created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
             &[
                 &account_id,
                 &cpf_hash,
@@ -630,6 +646,10 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
                 &input.reference_facility_id,
                 &home_territory_id,
                 &home_rpa_id,
+                &exposure.status,
+                &exposure.role,
+                &exposure.org,
+                &exposure.relationship,
                 &now_str,
                 &now_str,
             ],
@@ -1178,8 +1198,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             };
             let current = row_to_pg_account(&r);
-            let current_pw_hash: String = r.get(20);
-            let current_addr_hash: Option<String> = r.get(21);
+            let current_pw_hash: String = r.get(24);
+            let current_addr_hash: Option<String> = r.get(25);
 
             let mut changed_fields: Vec<&'static str> = Vec::new();
             let next_name = match input.display_name {
@@ -1450,6 +1470,43 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 current_pw_hash
             };
 
+            let target_exposure_status = input
+                .public_exposure_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.public_exposure_status);
+            let merged_role: Option<String> = match input.public_exposure_role {
+                Some(ref s) if s.trim().is_empty() => None,
+                Some(ref s) => Some(s.clone()),
+                None => current.public_exposure_role.clone(),
+            };
+            let merged_org: Option<String> = match input.public_exposure_org {
+                Some(ref s) if s.trim().is_empty() => None,
+                Some(ref s) => Some(s.clone()),
+                None => current.public_exposure_org.clone(),
+            };
+            let merged_rel: Option<String> = match input.public_exposure_relationship {
+                Some(ref s) if s.trim().is_empty() => None,
+                Some(ref s) => Some(s.clone()),
+                None => current.public_exposure_relationship.clone(),
+            };
+            let next_exposure = normalize_and_validate_public_exposure(
+                target_exposure_status,
+                merged_role.as_deref(),
+                merged_org.as_deref(),
+                merged_rel.as_deref(),
+            )?;
+            if next_exposure.status != current.public_exposure_status {
+                changed_fields.push("public_exposure_status");
+            }
+            if next_exposure.role != current.public_exposure_role
+                || next_exposure.org != current.public_exposure_org
+                || next_exposure.relationship != current.public_exposure_relationship
+            {
+                changed_fields.push("public_exposure_details");
+            }
+
             if changed_fields.is_empty() {
                 return Err(StoreError::Auth {
                     status: 422,
@@ -1495,8 +1552,12 @@ impl IdentityVaultStore for PostgresIdentityStore {
                          reference_facility_id = $14,
                          home_territory_id = $15,
                          home_rpa_id = $16,
-                         updated_at = $17
-                     WHERE id = $18",
+                         public_exposure_status = $17,
+                         public_exposure_role = $18,
+                         public_exposure_org = $19,
+                         public_exposure_relationship = $20,
+                         updated_at = $21
+                     WHERE id = $22",
                     &[
                         &next_name,
                         &next_email,
@@ -1514,6 +1575,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &next_ref_fac,
                         &next_home_terr,
                         &next_home_rpa,
+                        &next_exposure.status,
+                        &next_exposure.role,
+                        &next_exposure.org,
+                        &next_exposure.relationship,
                         &now_str,
                         &account_id,
                     ],
@@ -1640,6 +1705,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     ),
                 ),
             };
+            let actor_pep_declared = account.is_publicly_exposed();
+            let msg = append_pass_pep_claim(msg, actor_pep_declared);
             let signature = kp.sign(msg.as_bytes())?;
             let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -1652,6 +1719,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 action_scope,
                 action_nullifier,
                 author_handle_sealed: Some(author_handle_sealed),
+                actor_pep_declared,
             })
         })
     }
@@ -2124,6 +2192,13 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             }
 
+            let exposure = normalize_and_validate_public_exposure(
+                &input.public_exposure_status,
+                input.public_exposure_role.as_deref(),
+                input.public_exposure_org.as_deref(),
+                input.public_exposure_relationship.as_deref(),
+            )?;
+
             let final_name = input
                 .display_name
                 .as_deref()
@@ -2258,8 +2333,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         password_hash,
                         housing_status, cep, address_neighborhood, address_city, address_state,
                         address_hash, reference_facility_id, home_territory_id, home_rpa_id,
+                        public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
                         created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
                     &[
                         &account_id,
                         &cpf_hash,
@@ -2283,6 +2359,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &input.reference_facility_id,
                         &home_territory_id,
                         &home_rpa_id,
+                        &exposure.status,
+                        &exposure.role,
+                        &exposure.org,
+                        &exposure.relationship,
                         &now_str,
                         &now_str,
                     ],

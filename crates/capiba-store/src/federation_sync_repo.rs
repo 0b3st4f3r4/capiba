@@ -114,6 +114,8 @@ pub struct FederatedSignalRecord {
     pub location_verification_status: String,
     pub reporter_pseudonym_hash: String,
     #[serde(default)]
+    pub reporter_pep_declared: bool,
+    #[serde(default)]
     pub author_corroborate_nullifier: Option<String>,
     #[serde(default)]
     pub author_attest_nullifier: Option<String>,
@@ -189,6 +191,8 @@ pub struct FederatedCorroborationRecord {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
+    pub actor_pep_declared: bool,
+    #[serde(default)]
     pub action_nullifier: Option<String>,
     pub created_at: String,
 }
@@ -222,6 +226,8 @@ pub struct FederatedCommunityAttestationRecord {
     pub summary: String,
     #[serde(default)]
     pub evidence_hash: Option<String>,
+    #[serde(default)]
+    pub actor_pep_declared: bool,
     #[serde(default)]
     pub action_nullifier: Option<String>,
     pub created_at: String,
@@ -641,7 +647,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     demand_nature, federative_sphere, primary_authority_unit_id,
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
-                    location_verification_status, reporter_pseudonym_hash,
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = ?1",
@@ -663,13 +669,14 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     external_protocol_code: r.get(12)?,
                     location_verification_status: r.get(13)?,
                     reporter_pseudonym_hash: r.get(14)?,
-                    author_corroborate_nullifier: r.get(15)?,
-                    author_attest_nullifier: r.get(16)?,
-                    trust_tier: r.get(17)?,
-                    algedonic_score_x100: r.get(18)?,
-                    created_at: r.get(19)?,
-                    updated_at: r.get(20)?,
-                    sla_due_at: r.get(21)?,
+                    reporter_pep_declared: r.get::<_, i64>(15)? != 0,
+                    author_corroborate_nullifier: r.get(16)?,
+                    author_attest_nullifier: r.get(17)?,
+                    trust_tier: r.get(18)?,
+                    algedonic_score_x100: r.get(19)?,
+                    created_at: r.get(20)?,
+                    updated_at: r.get(21)?,
+                    sla_due_at: r.get(22)?,
                 })
             },
         )
@@ -707,7 +714,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut c_stmt = conn.prepare(
-        "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, action_nullifier, created_at
+        "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, actor_pep_declared, action_nullifier, created_at
          FROM signal_corroborations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -719,8 +726,9 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                 corroborator_ref_hash: r.get(1)?,
                 community_org_id: r.get(2)?,
                 note: r.get(3)?,
-                action_nullifier: r.get(4)?,
-                created_at: r.get(5)?,
+                actor_pep_declared: r.get::<_, i64>(4)? != 0,
+                action_nullifier: r.get(5)?,
+                created_at: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -751,7 +759,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
 
     let mut a_stmt = conn.prepare(
         "SELECT id, action_kind, contested_authority_id, actor_pubkey_hex,
-                actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
+                actor_signature_hex, summary, evidence_hash, actor_pep_declared, action_nullifier, created_at
          FROM signal_community_attestations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -766,8 +774,9 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                 actor_signature_hex: r.get(4)?,
                 summary: r.get(5)?,
                 evidence_hash: r.get(6)?,
-                action_nullifier: r.get(7)?,
-                created_at: r.get(8)?,
+                actor_pep_declared: r.get::<_, i64>(7)? != 0,
+                action_nullifier: r.get(8)?,
+                created_at: r.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1313,10 +1322,10 @@ fn apply_algedonic_signal_event(
                 demand_nature, federative_sphere, primary_authority_unit_id,
                 current_escalation_stage, severity, summary,
                 external_protocol_channel, external_protocol_code,
-                location_verification_status, reporter_pseudonym_hash,
+                location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
                 author_corroborate_nullifier, author_attest_nullifier,
                 trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 sig_in.id,
                 sig_in.protocol_code,
@@ -1333,6 +1342,7 @@ fn apply_algedonic_signal_event(
                 sig_in.external_protocol_code,
                 sig_in.location_verification_status,
                 sig_in.reporter_pseudonym_hash,
+                i64::from(sig_in.reporter_pep_declared),
                 auth_corr_n,
                 auth_att_n,
                 sig_in.trust_tier,
@@ -1441,14 +1451,15 @@ fn apply_algedonic_signal_event(
         conn.execute(
             "INSERT OR IGNORE INTO signal_corroborations (
                 signal_id, corroborator_type, corroborator_ref_hash,
-                community_org_id, note, action_nullifier, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                community_org_id, note, actor_pep_declared, action_nullifier, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 signal_id,
                 corr.corroborator_type,
                 corr.corroborator_ref_hash,
                 corr.community_org_id,
                 corr.note,
+                i64::from(corr.corroborator_type == "citizen" && corr.actor_pep_declared),
                 corr_nullif,
                 corr.created_at
             ],
@@ -1522,8 +1533,9 @@ fn apply_algedonic_signal_event(
         conn.execute(
             "INSERT OR IGNORE INTO signal_community_attestations (
                 id, signal_id, action_kind, contested_authority_id,
-                actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                actor_pubkey_hex, actor_signature_hex, summary, evidence_hash,
+                actor_pep_declared, action_nullifier, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 att.id,
                 signal_id,
@@ -1533,6 +1545,7 @@ fn apply_algedonic_signal_event(
                 norm_sig,
                 att.summary,
                 att.evidence_hash,
+                i64::from(att.actor_pep_declared),
                 att_nullif,
                 att.created_at
             ],
@@ -2153,6 +2166,7 @@ mod tests {
                 summary: String::from(att_summary),
                 evidence_hash: None,
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("witness contest");
@@ -2482,6 +2496,7 @@ mod tests {
                 summary: String::from(sum_conf),
                 evidence_hash: None,
                 action_nullifier: Some(shared_nullif.clone()),
+                actor_pep_declared: false,
             },
         )
         .expect("att conf a");
@@ -2505,6 +2520,7 @@ mod tests {
                 summary: String::from(sum_cont),
                 evidence_hash: Some(String::from("ev-cont-1")),
                 action_nullifier: Some(shared_nullif),
+                actor_pep_declared: false,
             },
         )
         .expect("att cont b");

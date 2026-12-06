@@ -34,6 +34,25 @@ CREATE TABLE IF NOT EXISTS citizen_accounts (
     reference_facility_id TEXT,
     home_territory_id TEXT NOT NULL,
     home_rpa_id TEXT,
+    public_exposure_status TEXT NOT NULL DEFAULT 'none' CHECK (
+        public_exposure_status IN (
+            'none',
+            'public_servant',
+            'politician_or_pep',
+            'related_to_pep'
+        )
+    ),
+    public_exposure_role TEXT,
+    public_exposure_org TEXT,
+    public_exposure_relationship TEXT CHECK (
+        public_exposure_relationship IS NULL OR public_exposure_relationship IN (
+            'spouse_partner',
+            'first_degree_family',
+            'other_relative',
+            'close_associate',
+            'business_partner'
+        )
+    ),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

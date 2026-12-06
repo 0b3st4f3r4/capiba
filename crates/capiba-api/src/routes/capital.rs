@@ -161,7 +161,7 @@ pub async fn create_field_audit_handler(
         .map(str::to_owned)
         .or_else(|| header_str(&headers, "x-capiba-signature"));
 
-    let action_nullifier = if org_opt.is_none() {
+    let (action_nullifier, actor_pep_declared) = if org_opt.is_none() {
         if !body.quorum_witnesses.is_empty() {
             return Err(StoreError::BadRequest(String::from(
                 "Testemunhas S3* cidadãs devem ser autenticadas e enviadas individualmente (lote quorum_witnesses desabilitado).",
@@ -243,9 +243,10 @@ pub async fn create_field_audit_handler(
             if actor_pk.is_none() {
                 actor_pk = Some(ephem);
             }
-            Some(expected_scope_nullifier)
+            (Some(expected_scope_nullifier), pass.actor_pep_declared)
         } else {
             let citizen = require_citizen_async(&state, token.as_deref()).await?;
+            let pep_declared = citizen.is_publicly_exposed();
             let id_store = state.require_identity_store()?;
             let elig = id_store
                 .check_territory_eligibility(&citizen, &body.territory_id)
@@ -259,11 +260,14 @@ pub async fn create_field_audit_handler(
                 }
                 .into());
             }
-            Some(state.keypair.derive_action_nullifier_with_pepper(
-                state.nullifier_pepper(),
-                &citizen.id,
-                &expected_scope,
-            ))
+            (
+                Some(state.keypair.derive_action_nullifier_with_pepper(
+                    state.nullifier_pepper(),
+                    &citizen.id,
+                    &expected_scope,
+                )),
+                pep_declared,
+            )
         }
     } else {
         let op_msg = format!(
@@ -301,7 +305,7 @@ pub async fn create_field_audit_handler(
             }
             .into());
         }
-        None
+        (None, false)
     };
 
     let out = state
@@ -318,6 +322,7 @@ pub async fn create_field_audit_handler(
             facility_id: body.facility_id,
             evidence_hash: body.evidence_hash,
             action_nullifier,
+            actor_pep_declared,
         })
         .await?;
 
@@ -338,6 +343,14 @@ pub async fn create_field_audit_handler(
                 serde_json::json!(out.quorum_required),
             );
             obj.insert(String::from("audit_id"), serde_json::json!(out.audit_id));
+            obj.insert(
+                String::from("actor_pep_declared"),
+                serde_json::json!(out.actor_pep_declared),
+            );
+            obj.insert(
+                String::from("pep_witness_count"),
+                serde_json::json!(out.pep_witness_count),
+            );
         }
         Ok((StatusCode::CREATED, Json(body_val)))
     } else {
@@ -346,6 +359,8 @@ pub async fn create_field_audit_handler(
             "quorum_count": out.quorum_count,
             "quorum_required": out.quorum_required,
             "audit_id": serde_json::Value::Null,
+            "actor_pep_declared": out.actor_pep_declared,
+            "pep_witness_count": out.pep_witness_count,
             "message": format!(
                 "Testemunho S3* registrado ({}/{} testemunhas independentes).",
                 out.quorum_count, out.quorum_required

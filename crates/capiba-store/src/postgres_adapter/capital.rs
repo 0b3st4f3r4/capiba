@@ -675,6 +675,8 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
     stored_pk: Option<&str>,
     stored_sig: Option<&str>,
     quorum_count: i64,
+    pep_witness_count: i64,
+    actor_pep_declared: bool,
     finding_status: &str,
     clean_summary: &str,
     summary_sha: &str,
@@ -684,14 +686,15 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
 ) -> StoreResult<(String, LedgerEntryOut)> {
     let audit_id = Uuid::new_v4().to_string();
     let quorum_i32 = i32::try_from(quorum_count).unwrap_or(1);
+    let pep_i32 = i32::try_from(pep_witness_count).unwrap_or(0);
 
     client
         .execute(
             "INSERT INTO field_audits_s3star (
                 id, contract_id, facility_id, territory_id, community_org_id,
-                actor_pubkey_hex, actor_signature_hex, quorum_count,
+                actor_pubkey_hex, actor_signature_hex, quorum_count, pep_witness_count,
                 finding_status, summary, evidence_hash, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
             &[
                 &audit_id,
                 &contract_id,
@@ -701,6 +704,7 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
                 &stored_pk,
                 &stored_sig,
                 &quorum_i32,
+                &pep_i32,
                 &finding_status,
                 &clean_summary,
                 &evidence_hash,
@@ -719,6 +723,8 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
         "community_org_id": org_id_opt,
         "actor_pubkey_hex": stored_pk,
         "quorum_count": quorum_count,
+        "actor_pep_declared": actor_pep_declared,
+        "pep_witness_count": pep_witness_count,
         "finding_status": finding_status,
         "evidence_hash": evidence_hash,
     });
@@ -1160,6 +1166,7 @@ impl CapitalStorePort for PostgresCivicStore {
 
             if let Some(org_id) = org_id_opt {
                 pg_ensure_verified_active_osc(&tx, org_id).await?;
+                let pep_cnt = i64::from(input.actor_pep_declared);
                 let (audit_id, entry) = pg_seal_s3star_field_audit_tx(
                     &tx,
                     &input.territory_id,
@@ -1169,6 +1176,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     input.actor_pubkey_hex.as_deref(),
                     input.actor_signature_hex.as_deref(),
                     1,
+                    pep_cnt,
+                    input.actor_pep_declared,
                     &input.finding_status,
                     &clean_summary,
                     &summary_sha,
@@ -1186,6 +1195,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     quorum_required: S3STAR_CITIZEN_QUORUM,
                     audit_id: Some(audit_id),
                     ledger_entry: Some(entry),
+                    actor_pep_declared: input.actor_pep_declared,
+                    pep_witness_count: usize::from(input.actor_pep_declared),
                 });
             }
 
@@ -1218,6 +1229,7 @@ impl CapitalStorePort for PostgresCivicStore {
                     &summary_sha,
                 )?;
                 let first = collected.first();
+                let pep_cnt = i64::from(input.actor_pep_declared);
                 let (audit_id, entry) = pg_seal_s3star_field_audit_tx(
                     &tx,
                     &input.territory_id,
@@ -1227,6 +1239,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     first.map(|w| w.actor_pubkey_hex.as_str()),
                     first.map(|w| w.actor_signature_hex.as_str()),
                     collected.len() as i64,
+                    pep_cnt,
+                    input.actor_pep_declared,
                     &input.finding_status,
                     &clean_summary,
                     &summary_sha,
@@ -1244,6 +1258,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     quorum_required: S3STAR_CITIZEN_QUORUM,
                     audit_id: Some(audit_id),
                     ledger_entry: Some(entry),
+                    actor_pep_declared: input.actor_pep_declared,
+                    pep_witness_count: usize::from(input.actor_pep_declared),
                 });
             }
 
@@ -1269,16 +1285,18 @@ impl CapitalStorePort for PostgresCivicStore {
                     }
                 }
                 let att_id = Uuid::new_v4().to_string();
+                let pep_i32 = i32::from(input.actor_pep_declared);
                 tx.execute(
                     "INSERT INTO s3star_witness_attestations (
                         id, subject_key, territory_id, contract_id, facility_id,
                         finding_status, actor_pubkey_hex, actor_signature_hex,
-                        summary, evidence_hash, action_nullifier, created_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                        summary, evidence_hash, actor_pep_declared, action_nullifier, created_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                      ON CONFLICT(subject_key, finding_status, actor_pubkey_hex) DO UPDATE SET
                         actor_signature_hex = EXCLUDED.actor_signature_hex,
                         summary = EXCLUDED.summary,
                         evidence_hash = EXCLUDED.evidence_hash,
+                        actor_pep_declared = EXCLUDED.actor_pep_declared,
                         action_nullifier = COALESCE(s3star_witness_attestations.action_nullifier, EXCLUDED.action_nullifier),
                         created_at = EXCLUDED.created_at",
                     &[
@@ -1292,6 +1310,7 @@ impl CapitalStorePort for PostgresCivicStore {
                         &w.actor_signature_hex,
                         &clean_summary,
                         &ev_hash,
+                        &pep_i32,
                         &norm_nullifier,
                         &now_str,
                     ],
@@ -1312,7 +1331,7 @@ impl CapitalStorePort for PostgresCivicStore {
 
             let att_rows = tx
                 .query(
-                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier
+                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared
                      FROM s3star_witness_attestations
                      WHERE subject_key = $1
                      ORDER BY created_at ASC, id ASC",
@@ -1321,14 +1340,25 @@ impl CapitalStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("record_s3star_att_load", e))?;
 
-            let rows: Vec<(String, String, String, String, String, Option<String>)> = att_rows
+            type S3StarAttestRow = (String, String, String, String, String, Option<String>, bool);
+            let rows: Vec<S3StarAttestRow> = att_rows
                 .into_iter()
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+                .map(|r| {
+                    (
+                        r.get(0),
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                        r.get(4),
+                        r.get(5),
+                        r.get::<_, i32>(6) != 0,
+                    )
+                })
                 .collect();
 
             let subject = sha256(subject_key.as_bytes());
             let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
-            for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif) in &rows {
+            for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif, _) in &rows {
                 let Some(issuer_bytes) =
                     crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 else {
@@ -1377,8 +1407,18 @@ impl CapitalStorePort for PostgresCivicStore {
 
             let valid_for_status: BTreeSet<[u8; 32]> = rows
                 .iter()
-                .filter(|(_, row_status, _, _, _, _)| row_status == &input.finding_status)
-                .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+                .filter(|(_, row_status, _, _, _, _, _)| row_status == &input.finding_status)
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+                    crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
+                })
+                .filter(|issuer| !equivocating_issuers.contains(issuer))
+                .collect();
+            let pep_issuers: BTreeSet<[u8; 32]> = rows
+                .iter()
+                .filter(|(_, row_status, _, _, _, _, is_pep)| {
+                    row_status == &input.finding_status && *is_pep
+                })
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
                     crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 })
                 .filter(|issuer| !equivocating_issuers.contains(issuer))
@@ -1390,6 +1430,7 @@ impl CapitalStorePort for PostgresCivicStore {
             });
 
             let quorum_count = valid_for_status.len();
+            let pep_witness_count = pep_issuers.len();
             if !submitted_equivocated && quorum_count >= S3STAR_CITIZEN_QUORUM {
                 let first = collected.first();
                 let (audit_id, entry) = pg_seal_s3star_field_audit_tx(
@@ -1401,6 +1442,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     first.map(|w| w.actor_pubkey_hex.as_str()),
                     first.map(|w| w.actor_signature_hex.as_str()),
                     quorum_count as i64,
+                    pep_witness_count as i64,
+                    input.actor_pep_declared,
                     &input.finding_status,
                     &clean_summary,
                     &summary_sha,
@@ -1418,6 +1461,8 @@ impl CapitalStorePort for PostgresCivicStore {
                     quorum_required: S3STAR_CITIZEN_QUORUM,
                     audit_id: Some(audit_id),
                     ledger_entry: Some(entry),
+                    actor_pep_declared: input.actor_pep_declared,
+                    pep_witness_count,
                 });
             }
 
@@ -1430,6 +1475,8 @@ impl CapitalStorePort for PostgresCivicStore {
                 quorum_required: S3STAR_CITIZEN_QUORUM,
                 audit_id: None,
                 ledger_entry: None,
+                actor_pep_declared: input.actor_pep_declared,
+                pep_witness_count,
             })
         })
     }

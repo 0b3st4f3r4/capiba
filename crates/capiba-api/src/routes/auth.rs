@@ -107,6 +107,10 @@ pub async fn auth_register_handler(
         address_state: body.address_state,
         territory_id: body.territory_id,
         reference_facility_id: body.reference_facility_id,
+        public_exposure_status: body.public_exposure_status,
+        public_exposure_role: body.public_exposure_role,
+        public_exposure_org: body.public_exposure_org,
+        public_exposure_relationship: body.public_exposure_relationship,
     };
 
     if require_2fa {
@@ -342,6 +346,10 @@ pub async fn auth_update_profile_handler(
                 territory_id: body.territory_id,
                 reference_facility_id: body.reference_facility_id,
                 clear_reference_facility: body.clear_reference_facility,
+                public_exposure_status: body.public_exposure_status,
+                public_exposure_role: body.public_exposure_role,
+                public_exposure_org: body.public_exposure_org,
+                public_exposure_relationship: body.public_exposure_relationship,
                 current_password: body.current_password,
                 new_password: body.new_password,
             },
@@ -790,6 +798,10 @@ pub async fn auth_govbr_complete_registration_handler(
                 address_state: body.address_state,
                 territory_id: body.territory_id,
                 reference_facility_id: body.reference_facility_id,
+                public_exposure_status: body.public_exposure_status,
+                public_exposure_role: body.public_exposure_role,
+                public_exposure_org: body.public_exposure_org,
+                public_exposure_relationship: body.public_exposure_relationship,
             },
             &state.identity_pepper,
         )

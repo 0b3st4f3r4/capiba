@@ -36,6 +36,9 @@ impl From<LedgerEntryOut> for LedgerEventApiOut {
 fn default_housing() -> String {
     String::from("fixed_residence")
 }
+fn default_public_exposure() -> String {
+    String::from("none")
+}
 fn default_empty() -> String {
     String::new()
 }
@@ -86,6 +89,11 @@ pub struct RegisterReq {
     pub address_state: String,
     pub territory_id: Option<String>,
     pub reference_facility_id: Option<String>,
+    #[serde(default = "default_public_exposure")]
+    pub public_exposure_status: String,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -103,6 +111,10 @@ pub struct UpdateProfileReq {
     pub reference_facility_id: Option<String>,
     #[serde(default)]
     pub clear_reference_facility: bool,
+    pub public_exposure_status: Option<String>,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
 }
@@ -162,6 +174,11 @@ pub struct CompleteGovBrRegistrationReq {
     pub address_state: String,
     pub territory_id: Option<String>,
     pub reference_facility_id: Option<String>,
+    #[serde(default = "default_public_exposure")]
+    pub public_exposure_status: String,
+    pub public_exposure_role: Option<String>,
+    pub public_exposure_org: Option<String>,
+    pub public_exposure_relationship: Option<String>,
 }
 
 #[derive(Deserialize)]

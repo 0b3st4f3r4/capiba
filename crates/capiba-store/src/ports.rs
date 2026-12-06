@@ -408,6 +408,7 @@ pub trait SignalStorePort: Send + Sync {
         community_org_id: Option<&'a str>,
         note: Option<&'a str>,
         action_nullifier: Option<&'a str>,
+        actor_pep_declared: bool,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>>;
 

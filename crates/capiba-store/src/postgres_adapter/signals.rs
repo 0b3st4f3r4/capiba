@@ -60,7 +60,12 @@ SELECT
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen'), 0)::BIGINT AS citizen_corroborations,
     COALESCE((SELECT COUNT(*)::BIGINT FROM signal_corroborations sc
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'community_org'), 0)::BIGINT AS org_corroborations,
-    s.created_at, s.updated_at, s.sla_due_at
+    s.created_at, s.updated_at, s.sla_due_at,
+    s.reporter_pep_declared,
+    COALESCE((SELECT COUNT(*)::BIGINT FROM signal_corroborations sc
+              WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen' AND sc.actor_pep_declared = 1), 0)::BIGINT AS pep_corroborations,
+    COALESCE((SELECT COUNT(*)::BIGINT FROM signal_community_attestations sca
+              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0)::BIGINT AS pep_attestations
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -89,6 +94,9 @@ fn row_to_pg_signal_summary(r: &Row) -> SignalSummaryOut {
         algedonic_score_x100: score_x100,
         citizen_corroborations: r.get(18),
         org_corroborations: r.get(19),
+        reporter_pep_declared: r.get::<_, i32>(23) != 0,
+        pep_corroborations: r.get(24),
+        pep_attestations: r.get(25),
         created_at: r.get(20),
         updated_at: r.get(21),
         sla_due_at: r.get(22),
@@ -729,17 +737,37 @@ pub(crate) async fn pg_get_signal_detail<C: GenericClient + Sync>(
         })
         .collect();
 
+    let pep_citizens: i64 = signal.pep_corroborations;
     let corroborations = CorroborationCountsOut {
         citizens: signal.citizen_corroborations,
         community_orgs: signal.org_corroborations,
         total: signal.citizen_corroborations + signal.org_corroborations,
+        pep_citizens,
     };
+
+    let att_row = client
+        .query_one(
+            "SELECT
+                COALESCE(SUM(CASE WHEN action_kind = 'contest' THEN 1 ELSE 0 END), 0)::BIGINT,
+                COALESCE(SUM(CASE WHEN action_kind = 'confirm_resolution' THEN 1 ELSE 0 END), 0)::BIGINT,
+                COALESCE(SUM(CASE WHEN action_kind = 'contest' AND actor_pep_declared = 1 THEN 1 ELSE 0 END), 0)::BIGINT,
+                COALESCE(SUM(CASE WHEN action_kind = 'confirm_resolution' AND actor_pep_declared = 1 THEN 1 ELSE 0 END), 0)::BIGINT
+             FROM signal_community_attestations
+             WHERE signal_id = $1",
+            &[&signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("signal_detail_attestations", e))?;
 
     Ok(SignalDetailOut {
         signal,
         targets,
         corroborations,
         events,
+        contest_quorum_count: att_row.get(0),
+        confirm_quorum_count: att_row.get(1),
+        pep_contest_attestations: att_row.get(2),
+        pep_confirm_attestations: att_row.get(3),
     })
 }
 
@@ -785,6 +813,8 @@ async fn pg_apply_community_contest<C: GenericClient + Sync>(
     evidence_hash: Option<&str>,
     quorum_kind: &str,
     quorum_count: usize,
+    actor_pep_declared: bool,
+    pep_quorum_count: usize,
     now_str: &str,
 ) -> StoreResult<LedgerEntryOut> {
     let next_stage = (current_stage + 1).min(4);
@@ -880,6 +910,8 @@ async fn pg_apply_community_contest<C: GenericClient + Sync>(
             "evidence_hash": evidence_hash,
             "quorum_kind": quorum_kind,
             "quorum_count": quorum_count,
+            "actor_pep_declared": actor_pep_declared,
+            "pep_quorum_count": pep_quorum_count,
             "delta_status_zero": true,
         }),
         Some(now_str),
@@ -898,6 +930,8 @@ async fn pg_apply_community_resolution_confirm<C: GenericClient + Sync>(
     evidence_hash: Option<&str>,
     quorum_kind: &str,
     quorum_count: usize,
+    actor_pep_declared: bool,
+    pep_quorum_count: usize,
     now_str: &str,
 ) -> StoreResult<LedgerEntryOut> {
     let event_id = Uuid::new_v4().to_string();
@@ -976,6 +1010,8 @@ async fn pg_apply_community_resolution_confirm<C: GenericClient + Sync>(
             "trust_tier": "resolved_confirmed",
             "quorum_kind": quorum_kind,
             "quorum_count": quorum_count,
+            "actor_pep_declared": actor_pep_declared,
+            "pep_quorum_count": pep_quorum_count,
             "delta_status_zero": true,
         }),
         Some(now_str),
@@ -1165,6 +1201,7 @@ impl SignalStorePort for PostgresCivicStore {
             }
 
             let sev_i32 = i32::try_from(input.severity).unwrap_or(3);
+            let pep_i32 = i32::from(input.reporter_pep_declared);
             let summary_ref = clean_summary.as_str();
             tx.execute(
                 "INSERT INTO algedonic_signals (
@@ -1172,10 +1209,10 @@ impl SignalStorePort for PostgresCivicStore {
                     policy_domain_code, demand_nature, federative_sphere,
                     primary_authority_unit_id, current_escalation_stage,
                     severity, summary, external_protocol_channel, external_protocol_code,
-                    location_verification_status, reporter_pseudonym_hash,
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
                     author_corroborate_nullifier, author_attest_nullifier, trust_tier,
                     algedonic_score_x100, created_at, updated_at, sla_due_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
                 &[
                     &signal_id,
                     &protocol_code,
@@ -1191,6 +1228,7 @@ impl SignalStorePort for PostgresCivicStore {
                     &ext_code,
                     &input.location_verification_status,
                     &input.reporter_pseudonym_hash,
+                    &pep_i32,
                     &author_corr_nullifier,
                     &author_att_nullifier,
                     &trust_tier,
@@ -1266,6 +1304,7 @@ impl SignalStorePort for PostgresCivicStore {
                     "external_protocol_channel": ext_channel,
                     "external_protocol_code": ext_code,
                     "location_verification_status": input.location_verification_status,
+                    "reporter_pep_declared": input.reporter_pep_declared,
                     "trust_tier": trust_tier,
                     "algedonic_score": score,
                     "algedonic_score_x100": score_x100,
@@ -1295,6 +1334,7 @@ impl SignalStorePort for PostgresCivicStore {
                 ledger_seq: entry.seq,
                 entry_hash: entry.entry_hash,
                 created_at: entry.created_at,
+                reporter_pep_declared: input.reporter_pep_declared,
             })
         })
     }
@@ -1494,6 +1534,7 @@ impl SignalStorePort for PostgresCivicStore {
         community_org_id: Option<&'a str>,
         note: Option<&'a str>,
         action_nullifier: Option<&'a str>,
+        actor_pep_declared: bool,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
         Box::pin(async move {
@@ -1520,7 +1561,7 @@ impl SignalStorePort for PostgresCivicStore {
                 .query_opt(
                     "SELECT protocol_code, severity::BIGINT, trust_tier, primary_authority_unit_id,
                             current_escalation_stage::BIGINT, reporter_pseudonym_hash, territory_id, summary,
-                            author_corroborate_nullifier
+                            author_corroborate_nullifier, reporter_pep_declared
                      FROM algedonic_signals WHERE id = $1",
                     &[&signal_id],
                 )
@@ -1540,6 +1581,7 @@ impl SignalStorePort for PostgresCivicStore {
             let signal_territory_id: String = sr.get(6);
             let signal_summary: String = sr.get(7);
             let author_corroborate_nullifier: Option<String> = sr.get(8);
+            let reporter_pep_declared = sr.get::<_, i32>(9) != 0;
 
             let norm_nullifier = action_nullifier
                 .map(str::trim)
@@ -1561,18 +1603,21 @@ impl SignalStorePort for PostgresCivicStore {
                 pg_ensure_verified_active_osc(&tx, oid).await?;
             }
 
+            let eff_pep = corroborator_type == "citizen" && actor_pep_declared;
+            let eff_pep_i32 = i32::from(eff_pep);
             let now_str = utc_now_iso();
             tx.execute(
                 "INSERT INTO signal_corroborations (
                     signal_id, corroborator_type, corroborator_ref_hash,
-                    community_org_id, note, action_nullifier, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    community_org_id, note, actor_pep_declared, action_nullifier, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &signal_id,
                     &corroborator_type,
                     &corroborator_ref_hash,
                     &community_org_id,
                     &clean_note,
+                    &eff_pep_i32,
                     &norm_nullifier,
                     &now_str,
                 ],
@@ -1622,6 +1667,7 @@ impl SignalStorePort for PostgresCivicStore {
                 &json!({
                     "corroborator_type": corroborator_type,
                     "community_org_id": community_org_id,
+                    "actor_pep_declared": eff_pep,
                     "citizen_corroborations": cit_cnt,
                     "org_corroborations": org_cnt,
                     "previous_tier": current_tier,
@@ -1678,6 +1724,7 @@ impl SignalStorePort for PostgresCivicStore {
                 ledger_seq: entry.seq,
                 entry_hash: entry.entry_hash,
                 created_at: entry.created_at,
+                reporter_pep_declared,
             })
         })
     }
@@ -2363,6 +2410,8 @@ impl SignalStorePort for PostgresCivicStore {
                 evidence_hash,
                 "verified_real_osc",
                 1,
+                false,
+                0,
                 &now_str,
             )
             .await?;
@@ -2600,6 +2649,8 @@ impl SignalStorePort for PostgresCivicStore {
                 evidence_hash,
                 "verified_real_osc",
                 1,
+                false,
+                0,
                 &now_str,
             )
             .await?;
@@ -2703,11 +2754,13 @@ impl SignalStorePort for PostgresCivicStore {
             let now_str = utc_now_iso();
             let att_id = Uuid::new_v4().to_string();
             let sum_ref = clean_summary.as_str();
+            let actor_pep_i32 = i32::from(input.actor_pep_declared);
             tx.execute(
                 "INSERT INTO signal_community_attestations (
                     id, signal_id, action_kind, contested_authority_id,
-                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash,
+                    actor_pep_declared, action_nullifier, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                 &[
                     &att_id,
                     &input.signal_id,
@@ -2717,6 +2770,7 @@ impl SignalStorePort for PostgresCivicStore {
                     &norm_sig,
                     &sum_ref,
                     &input.evidence_hash,
+                    &actor_pep_i32,
                     &norm_nullifier,
                     &now_str,
                 ],
@@ -2734,7 +2788,7 @@ impl SignalStorePort for PostgresCivicStore {
 
             let all_rows = tx
                 .query(
-                    "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
+                    "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared
                      FROM signal_community_attestations
                      WHERE signal_id = $1
                      ORDER BY created_at ASC, id ASC",
@@ -2744,16 +2798,26 @@ impl SignalStorePort for PostgresCivicStore {
                 .map_err(|e| pg_err("attest_load_all", e))?;
 
             type AttestReconcileRow =
-                (String, String, String, String, Option<String>, Option<String>);
+                (String, String, String, String, Option<String>, Option<String>, bool);
             let parsed_rows: Vec<AttestReconcileRow> = all_rows
                     .into_iter()
-                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+                    .map(|r| {
+                        (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(4),
+                            r.get(5),
+                            r.get::<_, i32>(6) != 0,
+                        )
+                    })
                     .collect();
 
             let subject = sha256(input.signal_id.as_bytes());
             let epoch = current_stage.max(1) as u64;
             let mut witnesses: Vec<(String, SignedWitness)> = Vec::with_capacity(parsed_rows.len());
-            for (row_id, kind, pk_hex, sum, ev_h, row_nullif) in &parsed_rows {
+            for (row_id, kind, pk_hex, sum, ev_h, row_nullif, _) in &parsed_rows {
                 let Some(issuer_bytes) = witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 else {
                     continue;
@@ -2809,14 +2873,23 @@ impl SignalStorePort for PostgresCivicStore {
 
             let valid_for_action: BTreeSet<[u8; 32]> = parsed_rows
                 .iter()
-                .filter(|(_, kind, _, _, _, _)| kind == &input.action_kind)
-                .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+                .filter(|(_, kind, _, _, _, _, _)| kind == &input.action_kind)
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+                    witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
+                })
+                .filter(|issuer| !equivocating_issuers.contains(issuer))
+                .collect();
+            let pep_issuers: BTreeSet<[u8; 32]> = parsed_rows
+                .iter()
+                .filter(|(_, kind, _, _, _, _, is_pep)| kind == &input.action_kind && *is_pep)
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
                     witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 })
                 .filter(|issuer| !equivocating_issuers.contains(issuer))
                 .collect();
 
             let quorum_count = valid_for_action.len();
+            let pep_quorum_count = pep_issuers.len();
             let mut transitioned = false;
             let mut new_tier = current_tier;
             let mut ledger_entry = None;
@@ -2843,6 +2916,8 @@ impl SignalStorePort for PostgresCivicStore {
                         input.evidence_hash.as_deref(),
                         "citizen_witness_quorum",
                         quorum_count,
+                        input.actor_pep_declared,
+                        pep_quorum_count,
                         &now_str,
                     )
                     .await?;
@@ -2859,6 +2934,8 @@ impl SignalStorePort for PostgresCivicStore {
                         input.evidence_hash.as_deref(),
                         "citizen_witness_quorum",
                         quorum_count,
+                        input.actor_pep_declared,
+                        pep_quorum_count,
                         &now_str,
                     )
                     .await?;
@@ -2892,6 +2969,8 @@ impl SignalStorePort for PostgresCivicStore {
                 new_trust_tier: new_tier,
                 equivocation_detected,
                 ledger_entry,
+                actor_pep_declared: input.actor_pep_declared,
+                pep_quorum_count,
             })
         })
     }

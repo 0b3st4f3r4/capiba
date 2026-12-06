@@ -155,6 +155,8 @@ pub struct SignalReceiptOut {
     pub ledger_seq: i64,
     pub entry_hash: String,
     pub created_at: String,
+    #[serde(default)]
+    pub reporter_pep_declared: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +182,12 @@ pub struct SignalSummaryOut {
     pub algedonic_score_x100: i64,
     pub citizen_corroborations: i64,
     pub org_corroborations: i64,
+    #[serde(default)]
+    pub reporter_pep_declared: bool,
+    #[serde(default)]
+    pub pep_corroborations: i64,
+    #[serde(default)]
+    pub pep_attestations: i64,
     pub created_at: String,
     pub updated_at: String,
     pub sla_due_at: Option<String>,
@@ -225,6 +233,8 @@ pub struct CorroborationCountsOut {
     pub citizens: i64,
     pub community_orgs: i64,
     pub total: i64,
+    #[serde(default)]
+    pub pep_citizens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +244,14 @@ pub struct SignalDetailOut {
     pub targets: Vec<SignalTargetOut>,
     pub corroborations: CorroborationCountsOut,
     pub events: Vec<AuthorityEventOut>,
+    #[serde(default)]
+    pub contest_quorum_count: i64,
+    #[serde(default)]
+    pub confirm_quorum_count: i64,
+    #[serde(default)]
+    pub pep_contest_attestations: i64,
+    #[serde(default)]
+    pub pep_confirm_attestations: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -242,6 +260,7 @@ pub struct SubmitSignalInput {
     pub summary: String,
     pub severity: i64,
     pub reporter_pseudonym_hash: String,
+    pub reporter_pep_declared: bool,
     pub policy_domain_code: Option<String>,
     pub demand_nature: String,
     pub federative_sphere: Option<String>,
@@ -284,7 +303,12 @@ SELECT
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen'), 0) AS citizen_corroborations,
     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'community_org'), 0) AS org_corroborations,
-    s.created_at, s.updated_at, s.sla_due_at
+    s.created_at, s.updated_at, s.sla_due_at,
+    s.reporter_pep_declared,
+    COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
+              WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen' AND sc.actor_pep_declared = 1), 0) AS pep_corroborations,
+    COALESCE((SELECT COUNT(*) FROM signal_community_attestations sca
+              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0) AS pep_attestations
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -315,6 +339,9 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
         algedonic_score_x100: score_x100,
         citizen_corroborations: r.get(18)?,
         org_corroborations: r.get(19)?,
+        reporter_pep_declared: r.get::<_, i64>(23)? != 0,
+        pep_corroborations: r.get(24)?,
+        pep_attestations: r.get(25)?,
         created_at: r.get(20)?,
         updated_at: r.get(21)?,
         sla_due_at: r.get(22)?,
@@ -494,10 +521,10 @@ pub fn submit_signal(
             policy_domain_code, demand_nature, federative_sphere,
             primary_authority_unit_id, current_escalation_stage,
             severity, summary, external_protocol_channel, external_protocol_code,
-            location_verification_status, reporter_pseudonym_hash,
+            location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             signal_id,
             protocol_code,
@@ -513,6 +540,7 @@ pub fn submit_signal(
             ext_code,
             input.location_verification_status,
             input.reporter_pseudonym_hash,
+            i64::from(input.reporter_pep_declared),
             author_corr_nullifier,
             author_att_nullifier,
             trust_tier,
@@ -577,6 +605,7 @@ pub fn submit_signal(
             "external_protocol_channel": ext_channel,
             "external_protocol_code": ext_code,
             "location_verification_status": input.location_verification_status,
+            "reporter_pep_declared": input.reporter_pep_declared,
             "trust_tier": trust_tier,
             "algedonic_score": score,
             "algedonic_score_x100": score_x100,
@@ -598,6 +627,7 @@ pub fn submit_signal(
         ledger_seq: entry.seq,
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
+        reporter_pep_declared: input.reporter_pep_declared,
     })
 }
 
@@ -633,6 +663,31 @@ pub fn corroborate_signal_with_nullifier(
     action_nullifier: Option<&str>,
     cfg: Option<AlgedoniaConfig>,
 ) -> StoreResult<SignalReceiptOut> {
+    corroborate_signal_full(
+        conn,
+        signal_id,
+        corroborator_type,
+        corroborator_ref_hash,
+        community_org_id,
+        note,
+        action_nullifier,
+        false,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn corroborate_signal_full(
+    conn: &mut Connection,
+    signal_id: &str,
+    corroborator_type: &str,
+    corroborator_ref_hash: &str,
+    community_org_id: Option<&str>,
+    note: Option<&str>,
+    action_nullifier: Option<&str>,
+    actor_pep_declared: bool,
+    cfg: Option<AlgedoniaConfig>,
+) -> StoreResult<SignalReceiptOut> {
     let cfg = cfg.unwrap_or_default();
     if !matches!(corroborator_type, "citizen" | "community_org") {
         return Err(StoreError::BadRequest(String::from(
@@ -658,12 +713,13 @@ pub fn corroborate_signal_with_nullifier(
         signal_territory_id: String,
         signal_summary: String,
         author_corroborate_nullifier: Option<String>,
+        reporter_pep_declared: bool,
     }
     let sig: Option<CorroborateSignalRow> = tx
         .query_row(
             "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
                     current_escalation_stage, reporter_pseudonym_hash, territory_id, summary,
-                    author_corroborate_nullifier
+                    author_corroborate_nullifier, reporter_pep_declared
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
             |r| {
@@ -677,6 +733,7 @@ pub fn corroborate_signal_with_nullifier(
                     signal_territory_id: r.get(6)?,
                     signal_summary: r.get(7)?,
                     author_corroborate_nullifier: r.get(8)?,
+                    reporter_pep_declared: r.get::<_, i64>(9)? != 0,
                 })
             },
         )
@@ -691,6 +748,7 @@ pub fn corroborate_signal_with_nullifier(
         signal_territory_id,
         signal_summary,
         author_corroborate_nullifier,
+        reporter_pep_declared,
     }) = sig
     else {
         return Err(StoreError::NotFound(format!(
@@ -719,18 +777,20 @@ pub fn corroborate_signal_with_nullifier(
         ensure_verified_active_osc(&tx, oid)?;
     }
 
+    let eff_pep = corroborator_type == "citizen" && actor_pep_declared;
     let now_str = utc_now_iso();
     tx.execute(
         "INSERT INTO signal_corroborations (
             signal_id, corroborator_type, corroborator_ref_hash,
-            community_org_id, note, action_nullifier, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            community_org_id, note, actor_pep_declared, action_nullifier, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             signal_id,
             corroborator_type,
             corroborator_ref_hash,
             community_org_id,
             clean_note,
+            i64::from(eff_pep),
             norm_nullifier,
             now_str
         ],
@@ -774,6 +834,7 @@ pub fn corroborate_signal_with_nullifier(
         &json!({
             "corroborator_type": corroborator_type,
             "community_org_id": community_org_id,
+            "actor_pep_declared": eff_pep,
             "citizen_corroborations": cit_cnt,
             "org_corroborations": org_cnt,
             "previous_tier": current_tier,
@@ -821,6 +882,7 @@ pub fn corroborate_signal_with_nullifier(
         ledger_seq: entry.seq,
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
+        reporter_pep_declared,
     })
 }
 
@@ -1287,6 +1349,8 @@ fn apply_community_contest(
     evidence_hash: Option<&str>,
     quorum_kind: &str,
     quorum_count: usize,
+    actor_pep_declared: bool,
+    pep_quorum_count: usize,
     now_str: &str,
 ) -> StoreResult<LedgerEntryOut> {
     let next_stage = (current_stage + 1).min(4);
@@ -1366,6 +1430,8 @@ fn apply_community_contest(
             "evidence_hash": evidence_hash,
             "quorum_kind": quorum_kind,
             "quorum_count": quorum_count,
+            "actor_pep_declared": actor_pep_declared,
+            "pep_quorum_count": pep_quorum_count,
             "delta_status_zero": true,
         }),
         Some(now_str),
@@ -1383,6 +1449,8 @@ fn apply_community_resolution_confirm(
     evidence_hash: Option<&str>,
     quorum_kind: &str,
     quorum_count: usize,
+    actor_pep_declared: bool,
+    pep_quorum_count: usize,
     now_str: &str,
 ) -> StoreResult<LedgerEntryOut> {
     let event_id = Uuid::new_v4().to_string();
@@ -1451,6 +1519,8 @@ fn apply_community_resolution_confirm(
             "trust_tier": "resolved_confirmed",
             "quorum_kind": quorum_kind,
             "quorum_count": quorum_count,
+            "actor_pep_declared": actor_pep_declared,
+            "pep_quorum_count": pep_quorum_count,
             "delta_status_zero": true,
         }),
         Some(now_str),
@@ -1521,6 +1591,8 @@ pub fn contest_authority_response(
         evidence_hash,
         "verified_real_osc",
         1,
+        false,
+        0,
         &now_str,
     )?;
     tx.commit()?;
@@ -1705,13 +1777,15 @@ pub fn confirm_community_resolution(
         evidence_hash,
         "verified_real_osc",
         1,
+        false,
+        0,
         &now_str,
     )?;
     tx.commit()?;
     Ok(entry)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommunityAttestationInput {
     pub signal_id: String,
     pub action_kind: String, // "contest" | "confirm_resolution"
@@ -1721,6 +1795,7 @@ pub struct CommunityAttestationInput {
     pub summary: String,
     pub evidence_hash: Option<String>,
     pub action_nullifier: Option<String>,
+    pub actor_pep_declared: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1734,6 +1809,10 @@ pub struct CommunityAttestationReceipt {
     pub new_trust_tier: String,
     pub equivocation_detected: bool,
     pub ledger_entry: Option<LedgerEntryOut>,
+    #[serde(default)]
+    pub actor_pep_declared: bool,
+    #[serde(default)]
+    pub pep_quorum_count: usize,
 }
 
 pub fn community_attestation_message(
@@ -1843,8 +1922,9 @@ pub fn submit_community_attestation(
     tx.execute(
         "INSERT INTO signal_community_attestations (
             id, signal_id, action_kind, contested_authority_id,
-            actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            actor_pubkey_hex, actor_signature_hex, summary, evidence_hash,
+            actor_pep_declared, action_nullifier, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             att_id,
             input.signal_id,
@@ -1854,6 +1934,7 @@ pub fn submit_community_attestation(
             norm_sig,
             clean_summary.as_str(),
             input.evidence_hash,
+            i64::from(input.actor_pep_declared),
             norm_nullifier,
             now_str
         ],
@@ -1870,16 +1951,24 @@ pub fn submit_community_attestation(
     })?;
 
     // Carrega todas as atestações para reconciliação CRDT paraconsistente (detecta equivocação inclusive por action_nullifier!)
-    type AttestReconcileRow = (String, String, String, String, Option<String>, Option<String>);
+    type AttestReconcileRow = (String, String, String, String, Option<String>, Option<String>, bool);
     let mut stmt = tx.prepare(
-        "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
+        "SELECT id, action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared
          FROM signal_community_attestations
          WHERE signal_id = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
     let all_rows: Vec<AttestReconcileRow> = stmt
         .query_map([&input.signal_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get::<_, i64>(6)? != 0,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
@@ -1887,7 +1976,7 @@ pub fn submit_community_attestation(
     let subject = sha256(input.signal_id.as_bytes());
     let epoch = current_stage.max(1) as u64;
     let mut witnesses: Vec<(String, SignedWitness)> = Vec::with_capacity(all_rows.len());
-    for (row_id, kind, pk_hex, sum, ev_h, row_nullif) in &all_rows {
+    for (row_id, kind, pk_hex, sum, ev_h, row_nullif, _) in &all_rows {
         let Some(issuer_bytes) = witness_issuer_bytes(row_nullif.as_deref(), pk_hex) else {
             continue;
         };
@@ -1941,14 +2030,23 @@ pub fn submit_community_attestation(
 
     let valid_for_action: BTreeSet<[u8; 32]> = all_rows
         .iter()
-        .filter(|(_, kind, _, _, _, _)| kind == &input.action_kind)
-        .filter_map(|(_, _, pk_hex, _, _, row_nullif)| {
+        .filter(|(_, kind, _, _, _, _, _)| kind == &input.action_kind)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+            witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
+        })
+        .filter(|issuer| !equivocating_issuers.contains(issuer))
+        .collect();
+    let pep_issuers: BTreeSet<[u8; 32]> = all_rows
+        .iter()
+        .filter(|(_, kind, _, _, _, _, is_pep)| kind == &input.action_kind && *is_pep)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
             witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
         .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect();
 
     let quorum_count = valid_for_action.len();
+    let pep_quorum_count = pep_issuers.len();
     let mut transitioned = false;
     let mut new_tier = current_tier;
     let mut ledger_entry = None;
@@ -1974,6 +2072,8 @@ pub fn submit_community_attestation(
                 input.evidence_hash.as_deref(),
                 "citizen_witness_quorum",
                 quorum_count,
+                input.actor_pep_declared,
+                pep_quorum_count,
                 &now_str,
             )?;
             new_tier = String::from("escalated");
@@ -1989,6 +2089,8 @@ pub fn submit_community_attestation(
                 input.evidence_hash.as_deref(),
                 "citizen_witness_quorum",
                 quorum_count,
+                input.actor_pep_declared,
+                pep_quorum_count,
                 &now_str,
             )?;
             new_tier = String::from("resolved_confirmed");
@@ -2011,6 +2113,8 @@ pub fn submit_community_attestation(
         new_trust_tier: new_tier,
         equivocation_detected,
         ledger_entry,
+        actor_pep_declared: input.actor_pep_declared,
+        pep_quorum_count,
     })
 }
 
@@ -2183,17 +2287,40 @@ pub fn get_signal_detail(conn: &Connection, signal_id: &str) -> StoreResult<Sign
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let pep_citizens: i64 = signal.pep_corroborations;
     let corroborations = CorroborationCountsOut {
         citizens: signal.citizen_corroborations,
         community_orgs: signal.org_corroborations,
         total: signal.citizen_corroborations + signal.org_corroborations,
+        pep_citizens,
     };
+
+    let (contest_quorum_count, confirm_quorum_count, pep_contest_attestations, pep_confirm_attestations): (
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN action_kind = 'contest' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN action_kind = 'confirm_resolution' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN action_kind = 'contest' AND actor_pep_declared = 1 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN action_kind = 'confirm_resolution' AND actor_pep_declared = 1 THEN 1 ELSE 0 END), 0)
+         FROM signal_community_attestations
+         WHERE signal_id = ?1",
+        [signal_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
 
     Ok(SignalDetailOut {
         signal,
         targets,
         corroborations,
         events: authority_events,
+        contest_quorum_count,
+        confirm_quorum_count,
+        pep_contest_attestations,
+        pep_confirm_attestations,
     })
 }
 

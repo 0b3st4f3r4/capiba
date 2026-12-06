@@ -92,7 +92,7 @@ pub async fn create_signal_handler(
         .verify_device_in_territory(&body.territory_id, coords, body.facility_id.as_deref())
         .await?;
 
-    let (pseudonym, author_account_id) = if let Some(ref pass) = body.eligibility_pass {
+    let (pseudonym, author_account_id, reporter_pep_declared) = if let Some(ref pass) = body.eligibility_pass {
         let nonce_str = nonce.as_deref().unwrap_or("");
         let msg = format!(
             "capiba:signal:v1|{}|{}|{}",
@@ -139,9 +139,11 @@ pub async fn create_signal_handler(
         (
             sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes()),
             acc_id,
+            pass.actor_pep_declared,
         )
     } else {
         let citizen = require_citizen_async(&state, token.as_deref()).await?;
+        let pep_declared = citizen.is_publicly_exposed();
         let id_store = state.require_identity_store()?;
         let elig = id_store
             .check_territory_eligibility(&citizen, &body.territory_id)
@@ -163,6 +165,7 @@ pub async fn create_signal_handler(
         (
             pseudonymize_actor(&format!("acct:{}", citizen.id), &body.territory_id, &state.salt),
             Some(citizen.id),
+            pep_declared,
         )
     };
 
@@ -191,6 +194,7 @@ pub async fn create_signal_handler(
                 summary: body.summary,
                 severity: body.severity,
                 reporter_pseudonym_hash: pseudonym,
+                reporter_pep_declared,
                 policy_domain_code: body.policy_domain_code,
                 demand_nature: body.demand_nature,
                 federative_sphere: body.federative_sphere,
@@ -296,7 +300,7 @@ async fn resolve_citizen_corroborate_actor(
     signal_id: &str,
     sig_territory: &str,
     reporter_hash: &str,
-) -> ApiResult<(String, Option<String>)> {
+) -> ApiResult<(String, Option<String>, bool)> {
     let corr_scope = format!("corroborate:{signal_id}");
     if let Some(pass) = eligibility_pass {
         let local_pk = state.keypair.public_key_info();
@@ -332,9 +336,10 @@ async fn resolve_citizen_corroborate_actor(
             msg.as_bytes(),
         )
         .await?;
-        Ok((ah, Some(nullifier)))
+        Ok((ah, Some(nullifier), pass.actor_pep_declared))
     } else {
         let citizen = require_citizen_async(state, token).await?;
+        let pep_declared = citizen.is_publicly_exposed();
         let id_store = state.require_identity_store()?;
         let elig = id_store
             .check_territory_eligibility(&citizen, sig_territory)
@@ -356,6 +361,7 @@ async fn resolve_citizen_corroborate_actor(
         Ok((
             pseudonymize_actor(&format!("acct:{}", citizen.id), sig_territory, &state.salt),
             Some(nullifier),
+            pep_declared,
         ))
     }
 }
@@ -384,7 +390,7 @@ pub async fn corroborate_handler(
     let sig_territory = sig_ctx.territory_id;
     let reporter_hash = sig_ctx.reporter_pseudonym_hash;
 
-    let (actor_hash, action_nullifier) = if body.corroborator_type == "citizen" {
+    let (actor_hash, action_nullifier, actor_pep_declared) = if body.corroborator_type == "citizen" {
         let _ = state
             .oltp
             .verify_device_in_territory(&sig_territory, coords, None)
@@ -445,6 +451,7 @@ pub async fn corroborate_handler(
         (
             pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt),
             None,
+            false,
         )
     };
 
@@ -458,6 +465,7 @@ pub async fn corroborate_handler(
             body.community_org_id.as_deref(),
             body.note.as_deref(),
             action_nullifier.as_deref(),
+            actor_pep_declared,
             Some(&outbox_ctx),
         )
         .await?;
@@ -494,7 +502,7 @@ pub async fn me_too_handler(
         .verify_device_in_territory(&sig_territory, coords, None)
         .await?;
 
-    let (actor_hash, action_nullifier) = resolve_citizen_corroborate_actor(
+    let (actor_hash, action_nullifier, actor_pep_declared) = resolve_citizen_corroborate_actor(
         &state,
         body.eligibility_pass.as_ref(),
         token.as_deref(),
@@ -516,6 +524,7 @@ pub async fn me_too_handler(
             None,
             body.note.as_deref(),
             action_nullifier.as_deref(),
+            actor_pep_declared,
             Some(&outbox_ctx),
         )
         .await?;
@@ -1205,7 +1214,7 @@ async fn run_community_contest_or_confirm(
         let reporter_hash = sig_ctx.reporter_pseudonym_hash;
         let attest_scope = format!("attest:{signal_id}");
 
-        let (resolved_pk, action_nullifier) = if let Some(pass) = eligibility_pass {
+        let (resolved_pk, action_nullifier, actor_pep_declared) = if let Some(pass) = eligibility_pass {
             let local_pk = state.keypair.public_key_info();
             if !verify_territorial_eligibility_pass_against_trusted(
                 &local_pk,
@@ -1276,10 +1285,11 @@ async fn run_community_contest_or_confirm(
                     message: String::from("Nonce de atestação já utilizado (replay bloqueado)."),
                 });
             }
-            (ephem, Some(nullifier))
+            (ephem, Some(nullifier), pass.actor_pep_declared)
         } else {
             let token = extract_session_token(headers);
             let citizen = require_citizen_async(state, token.as_deref()).await?;
+            let pep_declared = citizen.is_publicly_exposed();
             let id_store = state.require_identity_store()?;
             let elig = id_store
                 .check_territory_eligibility(&citizen, &sig_territory)
@@ -1309,7 +1319,7 @@ async fn run_community_contest_or_confirm(
                     "Informe actor_pubkey_hex e actor_signature_hex (ou community_org_id).",
                 ))
             })?;
-            (pk, Some(nullifier))
+            (pk, Some(nullifier), pep_declared)
         };
 
         let actor_sig = sig_opt.ok_or_else(|| {
@@ -1336,6 +1346,7 @@ async fn run_community_contest_or_confirm(
                     summary: summary.to_owned(),
                     evidence_hash: evidence_hash.map(str::to_owned),
                     action_nullifier,
+                    actor_pep_declared,
                 },
                 Some(&outbox_ctx),
             )

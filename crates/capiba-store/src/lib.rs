@@ -161,6 +161,7 @@ mod tests {
                 reference_facility_id: Some(String::from("cras-coelhos")),
                 email: None,
                 two_factor_email_enabled: None,
+                ..Default::default()
             },
             salt,
         )
@@ -258,6 +259,7 @@ mod tests {
                 facility_id: Some(String::from("creche-ibura-1")),
                 evidence_hash: None,
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("s3star");
@@ -425,6 +427,7 @@ mod tests {
                 reference_facility_id: None,
                 email: None,
                 two_factor_email_enabled: None,
+                ..Default::default()
             },
             salt,
         )
@@ -804,6 +807,7 @@ mod tests {
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("w1");
@@ -830,6 +834,7 @@ mod tests {
                 summary: String::from(sum_conf),
                 evidence_hash: None,
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("equiv first");
@@ -844,6 +849,7 @@ mod tests {
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("equiv second");
@@ -862,6 +868,7 @@ mod tests {
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("w2");
@@ -879,6 +886,7 @@ mod tests {
                 summary: String::from(sum_contest),
                 evidence_hash: Some(String::from("ev-hash-1")),
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("w3 triggers quorum");
@@ -923,6 +931,7 @@ mod tests {
                     facility_id: Some(String::from("creche-ibura-1")),
                     evidence_hash: Some(String::from(s3_ev)),
                     action_nullifier: None,
+                    actor_pep_declared: false,
                 },
             )
             .is_err()
@@ -942,6 +951,7 @@ mod tests {
                 facility_id: Some(String::from("creche-ibura-1")),
                 evidence_hash: Some(String::from(s3_ev)),
                 action_nullifier: None,
+                actor_pep_declared: false,
             },
         )
         .expect("citizen-quorum s3star audit");

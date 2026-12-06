@@ -340,6 +340,7 @@ pub async fn run_oltp_conformance_suite(
             None,
             Some("Corroborado via conformance"),
             None,
+            false,
             Some(&outbox_ctx),
         )
         .await
@@ -471,6 +472,7 @@ pub async fn run_identity_conformance_suite(
                 address_state: String::new(),
                 territory_id: Some(home_territory_id.to_owned()),
                 reference_facility_id: None,
+                ..Default::default()
             },
             "conf-salt-secret",
         )
@@ -545,6 +547,7 @@ pub async fn run_identity_conformance_suite(
                 address_state: String::new(),
                 territory_id: Some(home_territory_id.to_owned()),
                 reference_facility_id: None,
+                ..Default::default()
             },
             "conf-salt-secret",
         )
@@ -604,8 +607,7 @@ pub async fn run_identity_conformance_suite(
                 territory_id: None,
                 reference_facility_id: None,
                 clear_reference_facility: false,
-                current_password: None,
-                new_password: None,
+                ..Default::default()
             },
             "conf-salt-secret",
             ProfileUpdatePolicy::default(),
@@ -703,6 +705,7 @@ pub async fn run_identity_conformance_suite(
                 address_state: String::new(),
                 territory_id: Some(home_territory_id.to_owned()),
                 reference_facility_id: None,
+                ..Default::default()
             },
             "conf-salt-secret",
         )
