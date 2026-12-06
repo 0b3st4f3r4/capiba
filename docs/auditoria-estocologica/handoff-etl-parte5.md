@@ -220,3 +220,32 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
 
 #### 6.5 `[DADO | L29+L30]` TCU `CADIRREG` + Pareceres Prévios de Contas de Governo dos TCEs — **Prioridade `[P2]`**
 - **Escopo estrito (Zero-PII):** apenas agregado municipal `(ibge7, exercicio, veredito)` (Contas Aprovadas / Com Ressalvas / Rejeitadas) como âncora externa independente de balanço, com status `connector_pending` explícito para UFs cujos TCEs não possuam API/CSV aberto estável.
+
+---
+
+## §7 — Estrato VII & Encerramento da Parte V (`L31`–`L35`): Custódia de Domínios, Bacias Hidrográficas & Fluxo Judicial (`DEC-127`, `DEC-129`)
+
+### Fase 5A — Correção Crítica de Domínio Oficial & Idempotência
+
+#### 7.1 `[P1/ETL-BUG | L31+L33]` Validação de Domínios Oficiais & Proveniência (`channels.rs:14-32, 90-108`)
+- **Onde:** [channels.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/channels.rs#L14-L32) e [`:90-108`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/channels.rs#L90-L108).
+- **Correções obrigatórias:**
+  1. `is_official_brazilian_domain` (`:14-32`) divide apenas por `'/'` e `':'`, permitindo que `"https://phishing.com?.gov.br"` e `"https://phishing.com#.gov.br"` retornem **`true`**. Substituir por `reqwest::Url::parse` (**já disponível no workspace; ZERO crate `publicsuffix`**), exigindo `url.username().is_empty() && url.password().is_none()` e `host_str()` terminando em um dos 6 sufixos oficiais com **`host.len() > suf.len()`** (rejeita sufixo nu e domínios como `gov.br.evil.com`), além de checagem estrita de e-mail sem `'/' | '?' | '#' | ':'`.
+  2. `seed_verified_federal_channels_db` (`:90-108`) grava `Some(2026)` fixo e `"ingested"` mesmo com `updated == 0`. Derivar `ref_year` dinamicamente de `now[..4]` e não gravar `"ingested"` quando `updated == 0`.
+
+---
+
+### Fase 5B — Novas Fontes Inéditas de Perímetro Biofísico (`L35`) & Contencioso Cívico (`L31`, `L32`)
+
+> Já cobertos ou entregues anteriormente e **não duplicar**: `SNISB/SIGBM`, `INMET`, `CEMADEN × ANA Hidroweb/SNIRH + Ottobacias`, `IBGE Biomas + TerraBrasilis PRODES/DETER-B`, `FUNAI/INCRA CARE/FPIC`, `DATASUS SIM R00–R99`, `RREO A07 / RGF A05` e `TCU/TCEs`.
+
+#### 7.2 `[DADO | L35]` ANA `Qualiágua` (`IQA`) + `SINIR`/`SINISA` Resíduos Sólidos — **Prioridade `[P1]`**
+- **Objeto estocológico (`85` — Perímetro externo $\Theta_{\mathrm{basin}}$ físico):** qualidade medida da água superficial (`IQA`) e destinação de resíduos sólidos urbanos (`lixão controlado/a céu aberto` × `aterro sanitário`), substituindo o proxy estadual de saneamento em `compute_external_theta` por telemetria física real.
+- **Travas obrigatórias:** exigir `nearest_station_km` para estações `Qualiágua` e `data_provenance` explícito (em linha com `parte5 §1.3` / `§3.3`).
+
+#### 7.3 `[DADO | L31]` CNJ `Justiça em Números` / `DataJud` Agregado + Audiências de Custódia — **Prioridade `[P2]`**
+- **Objeto estocológico (`81:58-60` — Demora processual e $\mathrm{TTS} < \mathrm{TTR}_{\mathrm{jud}}$):** Taxa de Congestionamento e tempo médio de tramitação ($\mathrm{TTR}_{\mathrm{jud}}$) por comarca / tribunal.
+- **Travas obrigatórias:** Zero-PII, carimbo explícito **`geo_level = comarca | tribunal_uf | br`** (bloqueando atribuição municipal automática a municípios fora da sede de comarca), supressão com **$k \ge 5$ processos/casos** em comarcas pequenas anti-reidentificação, e **fora de `s_gov_ppm`**.
+
+#### 7.4 `[DADO | L32]` CNMP / MPF Contagem Agregada Municipal de `TACs` — **Prioridade `[P2]`**
+- **Escopo estrito (Zero-PII por construção de schema):** ingerir **exclusivamente contadores inteiros `(ibge7, dominio, status_tac, count)`** em Saúde, Educação, Meio Ambiente e Patrimônio — **nunca texto livre nem nomes de empresas/pessoas**, nunca como prova individual em $V = 0$, e com `connector_pending` explícito para Ministérios Públicos Estaduais sem API aberta.
