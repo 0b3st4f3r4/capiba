@@ -8,7 +8,9 @@ use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,6 +63,26 @@ impl CityOutcomeMetrics {
     }
 }
 
+const IDEB_SOURCE_NAME: &str = "INEP / IBGE Pesquisas — IDEB Rede Pública (Oficial)";
+const SIM_INFANTIL_SOURCE_NAME: &str =
+    "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)";
+
+fn parse_json_finite_f64(v: &Value) -> Option<f64> {
+    let parsed = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.replace(',', ".").parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    };
+    parsed.filter(|x| x.is_finite())
+}
+
 fn parse_ibge_pesquisa_multi_period(
     raw: &[u8],
     periods: &[i64],
@@ -82,11 +104,7 @@ fn parse_ibge_pesquisa_multi_period(
             };
             for &yr in periods {
                 let ptr = format!("/res/{yr}");
-                let val_opt = item
-                    .pointer(&ptr)
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok());
-                if let Some(v) = val_opt {
+                if let Some(v) = item.pointer(&ptr).and_then(parse_json_finite_f64) {
                     out.insert((ind_id, loc.to_owned(), yr), v);
                 }
             }
@@ -259,21 +277,18 @@ pub(crate) fn classify_city_outcomes_payloads(
             .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2023]))
             || b_sim.is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2022]))
             || b_pib.is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2021]));
-        if partial_http_failure || has_unavailable_marker {
-            return OfficialFetchOutcome::SourceUnavailable {
-                source_url: summary_url.to_owned(),
-                detail: String::from(
-                    "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas (IDEB/SIM/PIB); não é zero medido.",
-                ),
-            };
-        }
-        return OfficialFetchOutcome::MeasuredZero {
-            reference_year: ref_year,
+        let detail = if partial_http_failure || has_unavailable_marker {
+            String::from(
+                "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas (IDEB/SIM/PIB); não é zero medido.",
+            )
+        } else {
+            String::from(
+                "Codd A-mark: resposta HTTP 200 vazia ou sem valores numéricos confirmados em IBGE Pesquisas (IDEB/SIM/PIB); tratado como source_unavailable.",
+            )
+        };
+        return OfficialFetchOutcome::SourceUnavailable {
             source_url: summary_url.to_owned(),
-            payload_sha256: hash,
-            detail: String::from(
-                "Consulta IBGE Pesquisas (IDEB 2023, SIM 2022, PIB 2021) retornou HTTP 200 com 0 valores publicados para este município (zero medido).",
-            ),
+            detail,
         };
     }
 
@@ -322,7 +337,7 @@ pub fn persist_city_outcomes_db(
                 SqlParam::from(scaled),
                 SqlParam::from("nota_0_10"),
                 SqlParam::from(2023_i64),
-                SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
+                SqlParam::from(IDEB_SOURCE_NAME),
                 SqlParam::from(IBGE_IDEB_2023_BASE),
                 SqlParam::from(now),
             ],
@@ -340,7 +355,7 @@ pub fn persist_city_outcomes_db(
                 SqlParam::from(scaled),
                 SqlParam::from("nota_0_10"),
                 SqlParam::from(2023_i64),
-                SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
+                SqlParam::from(IDEB_SOURCE_NAME),
                 SqlParam::from(IBGE_IDEB_2023_BASE),
                 SqlParam::from(now),
             ],
@@ -358,7 +373,7 @@ pub fn persist_city_outcomes_db(
                 SqlParam::from(scaled),
                 SqlParam::from("obitos_por_1000_nv"),
                 SqlParam::from(2022_i64),
-                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil 2022 (Oficial)"),
+                SqlParam::from(SIM_INFANTIL_SOURCE_NAME),
                 SqlParam::from(IBGE_SIM_2022_BASE),
                 SqlParam::from(now),
             ],
@@ -394,7 +409,7 @@ pub fn persist_city_outcomes_db(
                 SqlParam::from(scaled),
                 SqlParam::from("obitos"),
                 SqlParam::from(2022_i64),
-                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)"),
+                SqlParam::from(SIM_INFANTIL_SOURCE_NAME),
                 SqlParam::from(IBGE_SIM_2022_BASE),
                 SqlParam::from(now),
             ],
@@ -443,11 +458,10 @@ fn parse_ibge_agregado_n6_map(raw: &[u8], year: &str) -> HashMap<String, f64> {
         let Some(ibge7) = item.pointer("/localidade/id").and_then(Value::as_str) else {
             continue;
         };
-        let val_opt = item
+        if let Some(v) = item
             .pointer(&format!("/serie/{year}"))
-            .and_then(Value::as_str)
-            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok());
-        if let Some(v) = val_opt {
+            .and_then(parse_json_finite_f64)
+        {
             out.insert(ibge7.to_owned(), v);
         }
     }
@@ -538,28 +552,15 @@ pub async fn sync_outcomes_batch_db(
     if renda_bytes_opt.is_some() || pib_bytes_opt.is_some() {
         let now = utc_now_iso();
 
-        // Carrega população Censo 2022 para derivar PIB per capita oficial quando Pesquisas v1 estiver fora
-        let pop_by_tid: HashMap<String, f64> = db
-            .query_rows(
-                "SELECT territory_id, metric_value_x10000 FROM territory_indicators
-                 WHERE metric_key = 'populacao_total' AND reference_year = 2022",
-                &[],
-            )?
-            .into_iter()
-            .filter_map(|r| {
-                let tid = r.get_string(0).ok()?;
-                let val_x10000 = r.get_i64(1).ok()?;
-                Some((tid, crate::common::unscale_metric_x10000(val_x10000)))
-            })
-            .collect();
-
         db.in_transaction(|tx| {
             if let Some(ref raw_renda) = renda_bytes_opt {
                 let renda_hash = sha256_hex(raw_renda);
                 let renda_map = parse_ibge_agregado_n6_map(raw_renda, "2022");
                 if !renda_map.is_empty() {
                     for (tid, ibge7) in &targets {
-                        if let Some(&v) = renda_map.get(ibge7) {
+                        if let Some(&v) = renda_map.get(ibge7)
+                            && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+                        {
                             tx.execute(
                                 "INSERT INTO territory_indicators (
                                     territory_id, metric_key, metric_value_x10000, unit, reference_year,
@@ -572,7 +573,7 @@ pub async fn sync_outcomes_batch_db(
                                     updated_at = excluded.updated_at",
                                 &[
                                     SqlParam::from(tid),
-                                    SqlParam::from(crate::common::scale_metric_x10000(v)),
+                                    SqlParam::from(scaled),
                                     SqlParam::from(IBGE_RENDA_2022_ALL_URL),
                                     SqlParam::from(&now),
                                 ],
@@ -610,46 +611,22 @@ pub async fn sync_outcomes_batch_db(
                          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
                             metric_value_x10000 = excluded.metric_value_x10000,
                             updated_at = excluded.updated_at";
-                    let pib_pc_sql = "INSERT INTO territory_indicators (
-                            territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                            source_name, source_url, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, 2021,
-                                   'IBGE Contas Municipais — PIB per capita 2021 (Oficial)',
-                                   ?5, ?6)
-                         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                            metric_value_x10000 = excluded.metric_value_x10000,
-                            updated_at = excluded.updated_at";
                     for (tid, ibge7) in &targets {
-                        if let Some(&pib_mil) = pib_map.get(ibge7) {
+                        if let Some(&pib_mil) = pib_map.get(ibge7)
+                            && let Some(scaled) = crate::common::checked_scale_metric_x10000(pib_mil)
+                        {
                             tx.execute(
                                 pib_sql,
                                 &[
                                     SqlParam::from(tid),
                                     SqlParam::from("pib_municipal_mil_brl"),
-                                    SqlParam::from(crate::common::scale_metric_x10000(pib_mil)),
+                                    SqlParam::from(scaled),
                                     SqlParam::from("mil_BRL"),
                                     SqlParam::from(IBGE_PIB_5938_ALL_URL),
                                     SqlParam::from(&now),
                                 ],
                             )?;
                             indicators_inserted += 1;
-                            if let Some(&pop) = pop_by_tid.get(tid)
-                                && pop > 0.0
-                            {
-                                let pib_pc = ((pib_mil * 1000.0) / pop * 100.0).round() / 100.0;
-                                tx.execute(
-                                    pib_pc_sql,
-                                    &[
-                                        SqlParam::from(tid),
-                                        SqlParam::from("pib_per_capita_brl"),
-                                        SqlParam::from(crate::common::scale_metric_x10000(pib_pc)),
-                                        SqlParam::from("BRL"),
-                                        SqlParam::from(IBGE_PIB_5938_ALL_URL),
-                                        SqlParam::from(&now),
-                                    ],
-                                )?;
-                                indicators_inserted += 1;
-                            }
                             upsert_data_provenance_db(
                                 tx,
                                 tid,
@@ -673,12 +650,15 @@ pub async fn sync_outcomes_batch_db(
     }
 
     // 2. IBGE Pesquisas v1 (IDEB 2023 + Mortalidade Infantil SIM 2022 + PIB per capita 2021)
-    // com circuit breaker: se 3 lotes consecutivos falharem, interrompe sem travar o ETL.
+    // com circuit breaker: se 3 lotes consecutivos falharem, grava source_unavailable (is_truncated=true)
+    // para os lotes falhos e restantes abandonados.
     let mut total_checked = 0_usize;
     let total_chunks = targets.len().div_ceil(80);
     let mut consecutive_v1_failures = 0_usize;
+    let mut pending_failed_chunks: Vec<&[(String, String)]> = Vec::new();
+    let chunks_vec: Vec<&[(String, String)]> = targets.chunks(80).collect();
 
-    for (chunk_idx, chunk) in targets.chunks(80).enumerate() {
+    for (chunk_idx, &chunk) in chunks_vec.iter().enumerate() {
         total_checked += chunk.len();
         let pipe: String = chunk
             .iter()
@@ -700,10 +680,44 @@ pub async fn sync_outcomes_batch_db(
         let (b_ideb, b_sim, b_pib) = tokio::join!(fetch(u_ideb), fetch(u_sim), fetch(u_pib));
         if b_ideb.is_none() && b_sim.is_none() && b_pib.is_none() {
             consecutive_v1_failures += 1;
+            pending_failed_chunks.push(chunk);
             if consecutive_v1_failures >= 3 {
+                let now = utc_now_iso();
+                let mut abandoned: Vec<&str> = Vec::new();
+                for failed_chunk in pending_failed_chunks.drain(..) {
+                    abandoned.extend(failed_chunk.iter().map(|(tid, _)| tid.as_str()));
+                }
+                for rem_chunk in chunks_vec.iter().skip(chunk_idx + 1) {
+                    abandoned.extend(rem_chunk.iter().map(|(tid, _)| tid.as_str()));
+                }
+                db.in_transaction(|tx| {
+                    record_outcomes_unavailable_tids_db(
+                        tx,
+                        &abandoned,
+                        true,
+                        "Circuit breaker IBGE Pesquisas v1 acionado após 3 falhas consecutivas (lotes abandonados com is_truncated=true).",
+                        &now,
+                    )
+                })?;
                 break;
             }
             continue;
+        }
+        if !pending_failed_chunks.is_empty() {
+            let now = utc_now_iso();
+            let recovered_failed: Vec<&str> = pending_failed_chunks
+                .drain(..)
+                .flat_map(|c| c.iter().map(|(tid, _)| tid.as_str()))
+                .collect();
+            db.in_transaction(|tx| {
+                record_outcomes_unavailable_tids_db(
+                    tx,
+                    &recovered_failed,
+                    false,
+                    "Falha HTTP em lote da API IBGE Pesquisas v1 (source_unavailable).",
+                    &now,
+                )
+            })?;
         }
         consecutive_v1_failures = 0;
 
@@ -765,7 +779,7 @@ pub async fn sync_outcomes_batch_db(
                                     SqlParam::Int(scaled),
                                     SqlParam::from("nota_0_10"),
                                     SqlParam::Int(yr),
-                                    SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública (Oficial)"),
+                                    SqlParam::from(IDEB_SOURCE_NAME),
                                     SqlParam::from(IBGE_IDEB_HIST_BASE),
                                     SqlParam::from(&now),
                                 ],
@@ -781,7 +795,7 @@ pub async fn sync_outcomes_batch_db(
                             30279_i64,
                             "taxa_mortalidade_infantil",
                             "obitos_por_1000_nv",
-                            "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)",
+                            SIM_INFANTIL_SOURCE_NAME,
                         ),
                         (
                             78159_i64,
@@ -793,7 +807,7 @@ pub async fn sync_outcomes_batch_db(
                             78160_i64,
                             "sim_obitos_infantis",
                             "obitos",
-                            "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)",
+                            SIM_INFANTIL_SOURCE_NAME,
                         ),
                     ] {
                         if let Some(&v) = m_sim_hist.get(&(ind_id, ibge6.to_owned(), yr))
@@ -846,43 +860,26 @@ pub async fn sync_outcomes_batch_db(
                         || b_pib
                             .as_deref()
                             .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2021]));
-                    if partial_http_failure || has_unavail_marker {
-                        upsert_data_provenance_db(
-                            tx,
-                            tid,
-                            "C",
-                            "inep_ideb_snis_sim",
-                            "Resultados Reais — IDEB (INEP), Mortalidade Infantil (SIM) e PIB per capita (IBGE)",
-                            "source_unavailable",
-                            None,
-                            0,
-                            Some(IBGE_IDEB_HIST_BASE),
-                            Some(&chunk_hash),
-                            "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas v1 (não classificado como zero medido).",
-                            &now,
-                        )?;
+                    let detail = if partial_http_failure || has_unavail_marker {
+                        "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas v1 (não classificado como zero medido)."
                     } else {
-                        let dyn_yr = derive_outcomes_reference_year(
-                            &m,
-                            b_ideb.is_some(),
-                            b_sim.is_some(),
-                            b_pib.is_some(),
-                        );
-                        upsert_data_provenance_db(
-                            tx,
-                            tid,
-                            "C",
-                            "inep_ideb_snis_sim",
-                            "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
-                            "measured_zero",
-                            dyn_yr,
-                            0,
-                            Some(IBGE_IDEB_2023_BASE),
-                            Some(&chunk_hash),
-                            "Consulta IBGE Pesquisas v1 (IDEB/SIM/PIB) retornou HTTP 200 sem valores publicados (zero medido).",
-                            &now,
-                        )?;
-                    }
+                        "Codd A-mark: consulta IBGE Pesquisas v1 (IDEB/SIM/PIB) retornou HTTP 200 sem valores numéricos confirmados (tratado como source_unavailable)."
+                    };
+                    upsert_data_provenance_with_meta_db(
+                        tx,
+                        tid,
+                        "C",
+                        "inep_ideb_snis_sim",
+                        "Resultados Reais — IDEB (INEP), Mortalidade Infantil (SIM) e PIB per capita (IBGE)",
+                        "source_unavailable",
+                        None,
+                        0,
+                        Some(IBGE_IDEB_HIST_BASE),
+                        Some(&chunk_hash),
+                        detail,
+                        &now,
+                        &ProvenanceMeta::default(),
+                    )?;
                 }
             }
             Ok(())
@@ -893,6 +890,23 @@ pub async fn sync_outcomes_batch_db(
         }
     }
 
+    if !pending_failed_chunks.is_empty() {
+        let now = utc_now_iso();
+        let tail_failed: Vec<&str> = pending_failed_chunks
+            .drain(..)
+            .flat_map(|c| c.iter().map(|(tid, _)| tid.as_str()))
+            .collect();
+        db.in_transaction(|tx| {
+            record_outcomes_unavailable_tids_db(
+                tx,
+                &tail_failed,
+                false,
+                "Falha HTTP em lote da API IBGE Pesquisas v1 (source_unavailable).",
+                &now,
+            )
+        })?;
+    }
+
     Ok(OutcomesBatchReport {
         municipalities_checked: total_checked,
         municipalities_with_outcomes: with_outcomes,
@@ -901,12 +915,46 @@ pub async fn sync_outcomes_batch_db(
     })
 }
 
+fn record_outcomes_unavailable_tids_db(
+    tx: &impl SqlExec,
+    tids: &[&str],
+    is_truncated: bool,
+    detail: &str,
+    now: &str,
+) -> StoreResult<()> {
+    let meta = ProvenanceMeta {
+        source_total_records: None,
+        is_truncated,
+        reference_period: None,
+        is_provisional: false,
+        budget_basis: None,
+    };
+    for &tid in tids {
+        upsert_data_provenance_with_meta_db(
+            tx,
+            tid,
+            "C",
+            "inep_ideb_snis_sim",
+            "Resultados Reais — IDEB (INEP), Mortalidade Infantil (SIM) e PIB per capita (IBGE)",
+            "source_unavailable",
+            None,
+            0,
+            Some(IBGE_IDEB_HIST_BASE),
+            None,
+            detail,
+            now,
+            &meta,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn empty_outcomes_http_200_returns_measured_zero() {
+    fn empty_outcomes_http_200_returns_source_unavailable() {
         let out = classify_city_outcomes_payloads(
             Some(b"[]"),
             Some(b"[]"),
@@ -914,7 +962,99 @@ mod tests {
             "261160",
             "https://servicodados.ibge.gov.br/api/v1/pesquisas/test",
         );
-        assert!(matches!(out, OfficialFetchOutcome::MeasuredZero { .. }));
+        assert!(matches!(out, OfficialFetchOutcome::SourceUnavailable { .. }));
+
+        let dash_payload = br#"[{"id": 78187, "res": [{"localidade": "261160", "res": {"2023": "-"}}]}]"#;
+        let out_dash = classify_city_outcomes_payloads(
+            Some(dash_payload),
+            Some(b"[]"),
+            Some(b"[]"),
+            "261160",
+            "https://servicodados.ibge.gov.br/api/v1/pesquisas/test",
+        );
+        assert!(matches!(out_dash, OfficialFetchOutcome::SourceUnavailable { .. }));
+    }
+
+    #[test]
+    fn outcomes_accepts_json_numbers_rejects_non_finite_unifies_sources_and_circuit_breaker() {
+        let num_payload = br#"[
+            {"id": 78187, "res": [{"localidade": "261160", "res": {"2023": 5.4, "2021": "NaN"}}]},
+            {"id": 78192, "res": [{"localidade": "261160", "res": {"2023": "inf", "2021": 4.9}}]}
+        ]"#;
+        let parsed = parse_ibge_pesquisa_multi_period(num_payload, &[2021, 2023]);
+        assert_eq!(parsed.get(&(78187, String::from("261160"), 2023)), Some(&5.4));
+        assert_eq!(parsed.get(&(78187, String::from("261160"), 2021)), None);
+        assert_eq!(parsed.get(&(78192, String::from("261160"), 2023)), None);
+        assert_eq!(parsed.get(&(78192, String::from("261160"), 2021)), Some(&4.9));
+
+        let ag_payload = br#"[{"resultados":[{"series":[
+            {"localidade":{"id":"2611606"},"serie":{"2022": 2150.25}},
+            {"localidade":{"id":"2609600"},"serie":{"2022": "Infinity"}}
+        ]}]}]"#;
+        let ag_map = parse_ibge_agregado_n6_map(ag_payload, "2022");
+        assert_eq!(ag_map.get("2611606"), Some(&2150.25));
+        assert_eq!(ag_map.get("2609600"), None);
+
+        // Verifica source_name unificado entre latest e histórico + circuit breaker gravando source_unavailable + is_truncated=1
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            let m = CityOutcomeMetrics {
+                ideb_anos_iniciais: Some(5.4),
+                ideb_anos_finais: Some(5.1),
+                taxa_mortalidade_infantil: Some(11.2),
+                sinasc_nascidos_vivos: None,
+                sim_obitos_infantis: None,
+                pib_per_capita_brl: Some(36000.0),
+            };
+            persist_city_outcomes_db(tx, "br-pe-recife", &m, "2026-12-06T00:00:00Z")?;
+            record_outcomes_unavailable_tids_db(
+                tx,
+                &["br-pe-recife"],
+                true,
+                "Circuit breaker test",
+                "2026-12-06T00:00:00Z",
+            )?;
+            Ok(())
+        })
+        .expect("persist");
+
+        let ideb_src = db
+            .query_opt(
+                "SELECT source_name FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'ideb_anos_iniciais'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(ideb_src, IDEB_SOURCE_NAME);
+
+        let sim_src = db
+            .query_opt(
+                "SELECT source_name FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'taxa_mortalidade_infantil'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(sim_src, SIM_INFANTIL_SOURCE_NAME);
+
+        let prov = db
+            .query_opt(
+                "SELECT status, is_truncated FROM territory_data_provenance WHERE territory_id = 'br-pe-recife' AND source_code = 'inep_ideb_snis_sim'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prov.get_string(0).unwrap(), "source_unavailable");
+        assert_eq!(prov.get_i64(1).unwrap(), 1);
     }
 
     #[test]

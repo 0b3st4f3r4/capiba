@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
-use chrono::{Datelike, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
@@ -28,7 +28,7 @@ use crate::common::http::{
     build_http_client, get_bytes_with_retry, percent_encode_query, source_cache_dir,
     stream_download_to_cache,
 };
-use crate::common::{checked_scale_metric_x10000, scale_metric_x10000};
+use crate::common::checked_scale_metric_x10000;
 
 pub const IBGE_MUNIC_2024_URL: &str =
     "https://ftp.ibge.gov.br/Perfil_Municipios/2024/Base_de_Dados/Base_MUNIC_2024_20251107.xlsx";
@@ -713,7 +713,16 @@ pub(crate) fn parse_munic_sheets(
     let mut total_mapped_vars = 0_usize;
 
     for &(sheet_name, var_specs) in specs {
-        let Some(rows) = sheets.get(sheet_name) else {
+        let wanted_norm = normalize_pt_ascii(sheet_name);
+        let Some(rows) = sheets.get(sheet_name).or_else(|| {
+            sheets
+                .iter()
+                .find(|(k, _)| {
+                    k.trim().eq_ignore_ascii_case(sheet_name)
+                        || normalize_pt_ascii(k) == wanted_norm
+                })
+                .map(|(_, v)| v)
+        }) else {
             continue;
         };
         let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
@@ -832,6 +841,7 @@ pub(crate) fn persist_munic_points_db(
     points: &[MunicPoint],
     payload_sha256: &str,
     uf_filter: Option<&str>,
+    is_truncated: bool,
 ) -> StoreResult<(usize, usize)> {
     let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
     let now = utc_now_iso();
@@ -874,7 +884,7 @@ pub(crate) fn persist_munic_points_db(
             let period = max_yr.to_string();
             let meta = ProvenanceMeta {
                 source_total_records: Some(*cnt),
-                is_truncated: false,
+                is_truncated,
                 reference_period: Some(&period),
                 is_provisional: false,
                 budget_basis: None,
@@ -980,8 +990,10 @@ pub async fn sync_ibge_munic_db(
     }
 
     let payload_sha256 = hash_multiple_files(&used_files)?;
+    let expected_sheets = MUNIC_2024_SPECS.len() + MUNIC_2023_SPECS.len();
+    let is_truncated = sheets_read.len() < expected_sheets;
     let (muns_updated, indicators_upserted) =
-        persist_munic_points_db(db, &all_points, &payload_sha256, uf_filter)?;
+        persist_munic_points_db(db, &all_points, &payload_sha256, uf_filter, is_truncated)?;
 
     Ok(MunicSyncReport {
         status: String::from("ingested"),
@@ -1010,56 +1022,66 @@ pub(crate) struct S2idMunYearAgg {
     pub has_dm: bool,
     pub has_pe: bool,
     pub maior_evento_brl: Option<f64>,
+    pub atraso_registro_dias_sum: i64,
+    pub atraso_registro_count: usize,
     pub cobrade_grupos: BTreeMap<String, usize>,
 }
 
-fn classify_cobrade_group(grupo_raw: Option<&str>, cobrade_raw: Option<&str>) -> Option<&'static str> {
+fn classify_cobrade_group(grupo_raw: Option<&str>, cobrade_raw: Option<&str>) -> &'static str {
     if let Some(raw) = grupo_raw.map(str::trim).filter(|s| !s.is_empty()) {
         let norm = normalize_pt_ascii(raw);
         if norm.contains("hidrol") {
-            return Some("hidrologico");
+            return "hidrologico";
         }
         if norm.contains("climat") {
-            return Some("climatologico");
+            return "climatologico";
         }
         if norm.contains("meteor") {
-            return Some("meteorologico");
+            return "meteorologico";
         }
         if norm.contains("geol") {
-            return Some("geologico");
+            return "geologico";
         }
         if norm.contains("biol") {
-            return Some("biologico");
+            return "biologico";
         }
         if norm.contains("tecnol") {
-            return Some("tecnologico");
+            return "tecnologico";
         }
         if norm == "outros" || norm == "outro" {
-            return Some("outros");
+            return "outros";
         }
     }
     if let Some(raw) = cobrade_raw.map(str::trim).filter(|s| !s.is_empty()) {
         let d = digits_only(raw);
         if d.starts_with("11") {
-            return Some("geologico");
+            return "geologico";
         }
         if d.starts_with("12") {
-            return Some("hidrologico");
+            return "hidrologico";
         }
         if d.starts_with("13") {
-            return Some("meteorologico");
+            return "meteorologico";
         }
         if d.starts_with("14") {
-            return Some("climatologico");
+            return "climatologico";
         }
         if d.starts_with("15") {
-            return Some("biologico");
+            return "biologico";
         }
         if d.starts_with('2') {
-            return Some("tecnologico");
+            return "tecnologico";
         }
     }
-    None
+    "nao_classificado"
+}
+
+fn parse_s2id_naive_date(raw: &str) -> Option<NaiveDate> {
+    let t = raw.trim();
+    let head = t.get(0..10)?;
+    NaiveDate::parse_from_str(head, "%d/%m/%Y")
+        .or_else(|_| NaiveDate::parse_from_str(head, "%Y-%m-%d"))
+        .ok()
 }
 
 fn extract_year_br_date(raw: &str) -> Option<i64> {
@@ -1175,8 +1197,17 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
             entry.obitos += mortos;
             entry.obitos_observed = true;
         }
-        if let Some(grp) = classify_cobrade_group(get(i_grupo), get(i_cobrade)) {
-            *entry.cobrade_grupos.entry(grp.to_owned()).or_insert(0) += 1;
+        let grp = classify_cobrade_group(get(i_grupo), get(i_cobrade));
+        *entry.cobrade_grupos.entry(grp.to_owned()).or_insert(0) += 1;
+        if let (Some(ev_raw), Some(reg_raw)) = (get(i_data_evento), get(i_data_reg))
+            && let (Some(ev_d), Some(reg_d)) =
+                (parse_s2id_naive_date(ev_raw), parse_s2id_naive_date(reg_raw))
+        {
+            let delay_days = (reg_d - ev_d).num_days();
+            if delay_days >= 0 {
+                entry.atraso_registro_dias_sum += delay_days;
+                entry.atraso_registro_count += 1;
+            }
         }
         let dm = get(i_dm_val)
             .and_then(parse_br_float)
@@ -1282,6 +1313,13 @@ pub(crate) fn persist_s2id_agg_db(
                             ));
                         }
                     }
+                    if st.atraso_registro_count > 0 {
+                        metrics.push((
+                            String::from("s2id_atraso_registro_medio_dias"),
+                            (st.atraso_registro_dias_sum as f64) / (st.atraso_registro_count as f64),
+                            "dias",
+                        ));
+                    }
                     for (grupo, cnt) in &st.cobrade_grupos {
                         if *cnt > 0 {
                             metrics.push((
@@ -1315,9 +1353,11 @@ pub(crate) fn persist_s2id_agg_db(
                     }
                 }
 
+                let mut prov_yr = latest_yr;
                 if let Some(closed_yr) = closed_ref_year
                     && !saw_closed_ref
                 {
+                    prov_yr = prov_yr.max(closed_yr);
                     let yr_str = closed_yr.to_string();
                     for (key, unit) in [
                         ("s2id_desastres_registros", "ocorrencias"),
@@ -1342,7 +1382,7 @@ pub(crate) fn persist_s2id_agg_db(
                     }
                 }
 
-                let period = latest_yr.to_string();
+                let period = prov_yr.to_string();
                 let meta = ProvenanceMeta {
                     source_total_records: Some(total_recs),
                     is_truncated: false,
@@ -1357,7 +1397,7 @@ pub(crate) fn persist_s2id_agg_db(
                     "s2id_atlas_desastres",
                     "MDR — Atlas Digital de Desastres S2iD (1991–2025)",
                     "ingested",
-                    Some(latest_yr),
+                    Some(prov_yr),
                     total_recs,
                     Some(S2ID_ATLAS_CSV_URL),
                     Some(payload_sha256),
@@ -1687,6 +1727,7 @@ pub(crate) fn persist_sinisa_points_db(
     points: &[SinisaPoint],
     payload_sha256: &str,
     uf_filter: Option<&str>,
+    is_truncated: bool,
 ) -> StoreResult<(usize, usize)> {
     let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
     let now = utc_now_iso();
@@ -1704,12 +1745,15 @@ pub(crate) fn persist_sinisa_points_db(
 
     db.in_transaction(|tx| {
         for ((tid, _), pt) in &dedup {
+            let Some(scaled) = checked_scale_metric_x10000(pt.value) else {
+                continue;
+            };
             tx.execute(
                 INDICATOR_UPSERT_SQL,
                 &[
                     SqlParam::from(tid),
                     SqlParam::from(pt.metric_key),
-                    SqlParam::Int(scale_metric_x10000(pt.value)),
+                    SqlParam::Int(scaled),
                     SqlParam::from(pt.unit),
                     SqlParam::Int(2023),
                     SqlParam::from(src_name),
@@ -1725,7 +1769,7 @@ pub(crate) fn persist_sinisa_points_db(
 
         let meta = ProvenanceMeta {
             source_total_records: None,
-            is_truncated: false,
+            is_truncated,
             reference_period: Some("2023"),
             is_provisional: false,
             budget_basis: None,
@@ -1769,6 +1813,8 @@ pub async fn sync_sinisa_2023_db(
     let mut used_files = Vec::new();
     let mut files_loaded = Vec::new();
     let mut all_points = Vec::new();
+    let mut sheets_read = 0_usize;
+    let expected_sheets = 8_usize;
 
     if let Ok(Some((path, _))) = resolve_cached_or_download(
         &p_res,
@@ -1785,6 +1831,7 @@ pub async fn sync_sinisa_2023_db(
             &["Atendimento", "Estruturais e Operacionais", "Qualidade"],
         )?;
         if let Some(rows) = sheets.get("Atendimento") {
+            sheets_read += 1;
             all_points.extend(parse_sinisa_numeric_sheet(
                 rows,
                 &[
@@ -1798,6 +1845,7 @@ pub async fn sync_sinisa_2023_db(
         }
         for op_sheet in ["Estruturais e Operacionais", "Qualidade"] {
             if let Some(rows) = sheets.get(op_sheet) {
+                sheets_read += 1;
                 all_points.extend(parse_sinisa_numeric_sheet(
                     rows,
                     &[
@@ -1832,6 +1880,7 @@ pub async fn sync_sinisa_2023_db(
             &["Atendimento", "Estruturais e Operacionais", "Qualidade"],
         )?;
         if let Some(rows) = sheets.get("Atendimento") {
+            sheets_read += 1;
             all_points.extend(parse_sinisa_numeric_sheet(
                 rows,
                 &[
@@ -1844,6 +1893,7 @@ pub async fn sync_sinisa_2023_db(
         }
         for op_sheet in ["Estruturais e Operacionais", "Qualidade"] {
             if let Some(rows) = sheets.get(op_sheet) {
+                sheets_read += 1;
                 all_points.extend(parse_sinisa_numeric_sheet(
                     rows,
                     &[
@@ -1867,6 +1917,7 @@ pub async fn sync_sinisa_2023_db(
             &["GM - Política e Planos", "GM - Controle Social"],
         )?;
         if let Some(rows) = sheets.get("GM - Política e Planos") {
+            sheets_read += 1;
             all_points.extend(parse_sinisa_gestao_sheet(
                 rows,
                 &[
@@ -1877,6 +1928,7 @@ pub async fn sync_sinisa_2023_db(
             ));
         }
         if let Some(rows) = sheets.get("GM - Controle Social") {
+            sheets_read += 1;
             all_points.extend(parse_sinisa_gestao_sheet(
                 rows,
                 &[
@@ -1904,8 +1956,9 @@ pub async fn sync_sinisa_2023_db(
     }
 
     let payload_sha256 = hash_multiple_files(&used_files)?;
+    let is_truncated = sheets_read < expected_sheets;
     let (muns_updated, indicators_upserted) =
-        persist_sinisa_points_db(db, &all_points, &payload_sha256, uf_filter)?;
+        persist_sinisa_points_db(db, &all_points, &payload_sha256, uf_filter, is_truncated)?;
 
     Ok(SinisaSyncReport {
         status: String::from("ingested"),
@@ -2521,13 +2574,16 @@ pub(crate) fn persist_isp_rj_agg_db(
                     let Some(val) = val_opt else {
                         continue;
                     };
+                    let Some(scaled) = checked_scale_metric_x10000(val) else {
+                        continue;
+                    };
                     let key = if is_prov { ytd_key } else { annual_key };
                     tx.execute(
                         INDICATOR_UPSERT_SQL,
                         &[
                             SqlParam::from(tid),
                             SqlParam::from(key),
-                            SqlParam::Int(scale_metric_x10000(val)),
+                            SqlParam::Int(scaled),
                             SqlParam::from("ocorrencias"),
                             SqlParam::Int(*yr),
                             SqlParam::from(src_name),
@@ -2802,7 +2858,7 @@ P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
         let db = CivicSqlDb::from_sqlite_connection(conn);
         let (sm, si, my) = persist_s2id_agg_db(&db, &s_agg, "sha-s2id", None).expect("p s2id");
         assert_eq!(sm, 1);
-        assert_eq!(si, 12); // 10 for Recife (2024+2025 including s2id_maior_evento_brl) + 2 MeasuredZero (2024) for Rio de Janeiro
+        assert_eq!(si, 16); // 14 for Recife (2024+2025 including s2id_maior_evento_brl, s2id_cobrade_nao_classificado_registros, s2id_atraso_registro_medio_dias) + 2 MeasuredZero (2024) for Rio de Janeiro
         assert_eq!(my, Some(2025));
 
         let rj_prov = db
@@ -3408,5 +3464,146 @@ P_EV3;Recife;PE;10/06/2024;09/06/2024;2611606;Reconhecido;5;;2000
             .unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         assert!(rep.is_truncated);
+    }
+
+    #[test]
+    fn munic_normalizes_accented_sheets_and_flags_dynamic_truncation_with_sinisa() {
+        let mut sheets = BTreeMap::new();
+        sheets.insert(
+            String::from("Governança"),
+            vec![
+                vec![String::from("CodMun"), String::from("mgov01")],
+                vec![String::from("2611606"), String::from("Sim")],
+            ],
+        );
+        sheets.insert(
+            String::from("Habitação"),
+            vec![
+                vec![String::from("CodMun"), String::from("mhab01")],
+                vec![String::from("2611606"), String::from("Secretaria exclusiva")],
+            ],
+        );
+        let (pts, read_names) = parse_munic_sheets(
+            &sheets,
+            MUNIC_2024_SPECS,
+            2024,
+            IBGE_MUNIC_2024_URL,
+            "munic_capacidade_institucional_2024_pct",
+        );
+        assert_eq!(read_names, vec!["2024:Governanca", "2024:Habitacao"]);
+        assert!(pts.iter().any(|p| p.metric_key == "munic_lei_acesso_informacao"));
+        assert!(pts.iter().any(|p| p.metric_key == "munic_orgao_habitacao"));
+
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}');"
+        ))
+        .expect("seed");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+
+        persist_munic_points_db(&db, &pts, "sha-munic-trunc", None, true).expect("munic trunc");
+        let munic_trunc = db
+            .query_opt(
+                "SELECT is_truncated FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'ibge_munic_capacidade'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(munic_trunc, 1);
+
+        let sinisa_pts = vec![SinisaPoint {
+            ibge7: String::from("2611606"),
+            metric_key: "sinisa_agua_atendimento_pop_pct",
+            value: 95.0,
+            unit: "%",
+            source_url: SINISA_RESULTADOS_ZIP_URL,
+        }];
+        persist_sinisa_points_db(&db, &sinisa_pts, "sha-sinisa-trunc", None, true).expect("sinisa trunc");
+        let sinisa_trunc = db
+            .query_opt(
+                "SELECT is_truncated FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'sinisa_saneamento_2023'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(sinisa_trunc, 1);
+    }
+
+    #[test]
+    fn s2id_emits_unclassified_cobrade_delay_and_updates_prov_year_for_closed_zero() {
+        // Olinda só tem ocorrência em 2010 com COBRADE desconhecido e atraso de 10 dias;
+        // Recife tem ocorrência em 2024 (closed_ref_year = 2024).
+        // Para Olinda, !saw_closed_ref gera registros 0 em 2024 e proveniência deve registrar 2024 (não 2010!).
+        let csv = "\
+Protocolo_S2iD;Nome_Municipio;Sigla_UF;Data_Registro;Data_Evento;Cod_IBGE_Mun;Status;Grupo_de_Desastre;COBRADE;DH_total_danos_humanos_diretos;DM_total_danos_materiais;PE_PLePR
+P1;Olinda;PE;20/05/2010;10/05/2010;2609600;Reconhecido;;;5;100;0
+P2;Recife;PE;12/05/2024;10/05/2024;2611606;Reconhecido;Hidrológico;12100;10;200;0
+";
+        let (_, agg) = stream_parse_s2id_csv(&mut Cursor::new(csv.as_bytes())).expect("parse");
+        let olinda_2010 = agg.get(&(String::from("2609600"), 2010)).unwrap();
+        assert_eq!(olinda_2010.cobrade_grupos.get("nao_classificado"), Some(&1));
+        assert_eq!(olinda_2010.atraso_registro_dias_sum, 10);
+        assert_eq!(olinda_2010.atraso_registro_count, 1);
+
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}'),
+             ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '{now}');"
+        ))
+        .expect("seed");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        persist_s2id_agg_db(&db, &agg, "sha-s2id-fix", Some("PE")).expect("persist");
+
+        let unclass = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-olinda' AND metric_key = 's2id_cobrade_nao_classificado_registros' AND reference_year = 2010",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(unclass, 10_000);
+
+        let delay = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-olinda' AND metric_key = 's2id_atraso_registro_medio_dias' AND reference_year = 2010",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(delay, 100_000);
+
+        let (prov_yr, prov_period): (Option<i64>, Option<String>) = db
+            .query_opt(
+                "SELECT reference_year, reference_period FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-olinda' AND source_code = 's2id_atlas_desastres'",
+                &[],
+            )
+            .unwrap()
+            .map(|r| (r.get_opt_i64(0).unwrap(), r.get_opt_string(1).unwrap()))
+            .unwrap();
+        assert_eq!(prov_yr, Some(2024));
+        assert_eq!(prov_period.as_deref(), Some("2024"));
     }
 }

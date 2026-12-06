@@ -79,8 +79,8 @@ fn json_f64(v: Option<&Value>) -> Option<f64> {
 
 fn classify_cnes_unit_type(unit_code: i64, ds_tipo: Option<&str>, name: &str) -> Option<&'static str> {
     match unit_code {
-        1 | 2 | 4 | 15 | 32 => return Some("ubs"),
-        5 | 7 | 20 | 21 | 73 => return Some("hospital_or_upa"),
+        1 | 2 | 4 | 15 | 32 | 71 | 72 | 74 => return Some("ubs"),
+        5 | 7 | 20 | 21 | 61 | 62 | 73 => return Some("hospital_or_upa"),
         70 => return Some("caps"),
         _ => {}
     }
@@ -157,19 +157,50 @@ fn cnes_service_priority(name: &str) -> u8 {
     }
 }
 
+pub(crate) struct CnesOnlineFetchResult {
+    pub outcome: OfficialFetchOutcome<Vec<CnesFacility>>,
+    pub source_total_records: Option<i64>,
+    pub is_truncated: bool,
+}
+
 /// Faz o parsing da lista do serviço oficial `cnes.datasus.gov.br/services/estabelecimentos?municipio={ibge6}`
 /// combinada com os detalhes por `id` (`/services/estabelecimentos/{id}`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_cnes_services_payload(
     list_bytes: &[u8],
     details_by_id: &HashMap<String, Vec<u8>>,
     source_url: &str,
 ) -> OfficialFetchOutcome<Vec<CnesFacility>> {
+    parse_cnes_services_payload_with_meta(list_bytes, details_by_id, source_url, None).outcome
+}
+
+pub(crate) fn parse_cnes_services_payload_with_meta(
+    list_bytes: &[u8],
+    details_by_id: &HashMap<String, Vec<u8>>,
+    source_url: &str,
+    public_candidates_len_opt: Option<usize>,
+) -> CnesOnlineFetchResult {
     let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(list_bytes) else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: source_url.to_owned(),
-            detail: String::from("JSON inválido na resposta CNES DataSUS."),
+        return CnesOnlineFetchResult {
+            outcome: OfficialFetchOutcome::SourceUnavailable {
+                source_url: source_url.to_owned(),
+                detail: String::from("JSON inválido na resposta CNES DataSUS."),
+            },
+            source_total_records: None,
+            is_truncated: false,
         };
     };
+
+    let public_candidates_len = public_candidates_len_opt.unwrap_or_else(|| {
+        items
+            .iter()
+            .filter(|it| {
+                json_str_or_num(it.get("id")).is_some()
+                    && infer_cnes_services_sphere(it, None).is_some()
+            })
+            .count()
+    });
+    let is_truncated = public_candidates_len > MAX_CNES_DETAIL_REQUESTS_PER_CITY;
 
     let mut combined_bytes = list_bytes.to_vec();
     let mut seen_codes: BTreeSet<String> = BTreeSet::new();
@@ -261,32 +292,57 @@ pub(crate) fn parse_cnes_services_payload(
 
     let hash = sha256_hex(&combined_bytes);
     if out.is_empty() {
-        return OfficialFetchOutcome::MeasuredZero {
-            reference_year: Some(2025),
-            source_url: source_url.to_owned(),
-            payload_sha256: hash,
-            detail: String::from(
-                "Consulta CNES/DataSUS (/services/estabelecimentos) retornou HTTP 200 com 0 estabelecimentos públicos SUS próprios (zero medido).",
-            ),
+        if is_truncated {
+            return CnesOnlineFetchResult {
+                outcome: OfficialFetchOutcome::SourceUnavailable {
+                    source_url: source_url.to_owned(),
+                    detail: format!(
+                        "CNES/DataSUS retornou {public_candidates_len} candidatos públicos (> {MAX_CNES_DETAIL_REQUESTS_PER_CITY}), mas nenhum detalhe pôde ser classificado (truncamento na API)."
+                    ),
+                },
+                source_total_records: Some(public_candidates_len as i64),
+                is_truncated: true,
+            };
+        }
+        return CnesOnlineFetchResult {
+            outcome: OfficialFetchOutcome::MeasuredZero {
+                reference_year: Some(2025),
+                source_url: source_url.to_owned(),
+                payload_sha256: hash,
+                detail: String::from(
+                    "Consulta CNES/DataSUS (/services/estabelecimentos) retornou HTTP 200 com 0 estabelecimentos públicos SUS próprios (zero medido).",
+                ),
+            },
+            source_total_records: Some(0),
+            is_truncated: false,
         };
     }
 
     let cnt = out.len();
-    OfficialFetchOutcome::Ingested {
-        items: out,
-        reference_year: Some(2025),
-        source_url: source_url.to_owned(),
-        payload_sha256: hash,
-        detail: format!(
-            "{cnt} estabelecimentos públicos reais do SUS (UBS/CAPS/UPA/Hospital) ingeridos via CNES/DataSUS."
-        ),
+    let source_total = if is_truncated {
+        public_candidates_len as i64
+    } else {
+        public_candidates_len.max(cnt) as i64
+    };
+    CnesOnlineFetchResult {
+        outcome: OfficialFetchOutcome::Ingested {
+            items: out,
+            reference_year: Some(2025),
+            source_url: source_url.to_owned(),
+            payload_sha256: hash,
+            detail: format!(
+                "{cnt} estabelecimentos públicos reais do SUS (UBS/CAPS/UPA/Hospital) ingeridos via CNES/DataSUS."
+            ),
+        },
+        source_total_records: Some(source_total),
+        is_truncated,
     }
 }
 
 async fn fetch_cnes_via_datasus_services(
     client: &reqwest::Client,
     ibge6: &str,
-) -> Option<OfficialFetchOutcome<Vec<CnesFacility>>> {
+) -> Option<CnesOnlineFetchResult> {
     let list_url = format!("{CNES_SERVICES_BASE}?municipio={ibge6}");
     let headers = [("Referer", CNES_SERVICES_REFERER), ("Accept", "application/json")];
     let (status, list_bytes) = get_bytes_with_retry(client, &list_url, &headers, 2).await.ok()?;
@@ -298,7 +354,7 @@ async fn fetch_cnes_via_datasus_services(
     };
 
     // Busca detalhes completos para até `MAX_CNES_DETAIL_REQUESTS_PER_CITY` unidades prioritárias;
-    // todas as unidades da lista oficial continuam sendo ingeridas em `parse_cnes_services_payload`.
+    // sinaliza `is_truncated = true` e `source_total_records` real sempre que exceder o teto.
     let mut public_ids: Vec<(u8, String)> = Vec::new();
     for it in &items {
         if infer_cnes_services_sphere(it, None).is_none() {
@@ -313,6 +369,7 @@ async fn fetch_cnes_via_datasus_services(
             .unwrap_or("");
         public_ids.push((cnes_service_priority(nome), id_str));
     }
+    let public_candidates_len = public_ids.len();
     public_ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     public_ids.truncate(MAX_CNES_DETAIL_REQUESTS_PER_CITY);
 
@@ -339,7 +396,12 @@ async fn fetch_cnes_via_datasus_services(
         }
     }
 
-    Some(parse_cnes_services_payload(&list_bytes, &details_by_id, &list_url))
+    Some(parse_cnes_services_payload_with_meta(
+        &list_bytes,
+        &details_by_id,
+        &list_url,
+        Some(public_candidates_len),
+    ))
 }
 
 /// Busca estabelecimentos públicos reais do SUS (UBS, CAPS, UPA, Hospitais) no CNES/DataSUS,
@@ -348,6 +410,15 @@ pub async fn fetch_cnes_public_facilities(
     ibge_code: &str,
     online: bool,
 ) -> OfficialFetchOutcome<Vec<CnesFacility>> {
+    fetch_cnes_public_facilities_with_meta(ibge_code, online)
+        .await
+        .outcome
+}
+
+pub(crate) async fn fetch_cnes_public_facilities_with_meta(
+    ibge_code: &str,
+    online: bool,
+) -> CnesOnlineFetchResult {
     let ibge6 = if ibge_code.len() >= 6 {
         &ibge_code[..6]
     } else {
@@ -356,22 +427,30 @@ pub async fn fetch_cnes_public_facilities(
     let primary_url = format!("{CNES_SERVICES_BASE}?municipio={ibge6}");
     let summary_url = format!("{CNES_BASE}?codigo_municipio={ibge6}&codigo_tipo_unidade=2,70,73,5");
     if !online || ibge_code.len() < 6 {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: primary_url,
-            detail: String::from("Modo offline ou código IBGE inválido."),
+        return CnesOnlineFetchResult {
+            outcome: OfficialFetchOutcome::SourceUnavailable {
+                source_url: primary_url,
+                detail: String::from("Modo offline ou código IBGE inválido."),
+            },
+            source_total_records: None,
+            is_truncated: false,
         };
     }
     let Ok(client) = build_http_client(18) else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: primary_url,
-            detail: String::from("Falha ao inicializar cliente HTTP CNES."),
+        return CnesOnlineFetchResult {
+            outcome: OfficialFetchOutcome::SourceUnavailable {
+                source_url: primary_url,
+                detail: String::from("Falha ao inicializar cliente HTTP CNES."),
+            },
+            source_total_records: None,
+            is_truncated: false,
         };
     };
 
-    if let Some(outcome) = fetch_cnes_via_datasus_services(&client, ibge6).await
-        && !matches!(outcome, OfficialFetchOutcome::SourceUnavailable { .. })
+    if let Some(res) = fetch_cnes_via_datasus_services(&client, ibge6).await
+        && !matches!(res.outcome, OfficialFetchOutcome::SourceUnavailable { .. })
     {
-        return outcome;
+        return res;
     }
 
     let fetch_type = |tipo: u32| {
@@ -396,7 +475,17 @@ pub async fn fetch_cnes_public_facilities(
 
     let responses = [r_ubs, r_caps, r_upa, r_hosp];
     let slices: Vec<&[u8]> = responses.iter().flatten().map(Vec::as_slice).collect();
-    parse_cnes_responses(&slices, &summary_url)
+    let outcome = parse_cnes_responses(&slices, &summary_url);
+    let src_total = match &outcome {
+        OfficialFetchOutcome::Ingested { items, .. } => Some(items.len() as i64),
+        OfficialFetchOutcome::MeasuredZero { .. } => Some(0),
+        _ => None,
+    };
+    CnesOnlineFetchResult {
+        outcome,
+        source_total_records: src_total,
+        is_truncated: false,
+    }
 }
 
 pub(crate) fn parse_cnes_responses(
@@ -438,11 +527,14 @@ pub(crate) fn parse_cnes_responses(
                 .get("codigo_tipo_unidade")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let facility_type = match unit_type {
-                1 | 2 | 4 | 15 | 32 => "ubs",
-                5 | 7 | 20 | 21 | 73 => "hospital_or_upa",
-                70 => "caps",
-                _ => continue,
+            let raw_name = it
+                .get("nome_fantasia")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| it.get("nome_razao_social").and_then(Value::as_str))
+                .unwrap_or("Unidade de Saúde SUS");
+            let Some(facility_type) = classify_cnes_unit_type(unit_type, None, raw_name) else {
+                continue;
             };
 
             let code = match it.get("codigo_cnes") {
@@ -453,12 +545,6 @@ pub(crate) fn parse_cnes_responses(
             if !seen_codes.insert(code.clone()) {
                 continue;
             }
-            let raw_name = it
-                .get("nome_fantasia")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| it.get("nome_razao_social").and_then(Value::as_str))
-                .unwrap_or("Unidade de Saúde SUS");
             let name = title_case_pt(raw_name);
             let street = it
                 .get("endereco_estabelecimento")
@@ -558,6 +644,33 @@ pub fn persist_cnes_facilities_db(
     bairro_idx: &BairroIndex,
     now: &str,
 ) -> StoreResult<usize> {
+    persist_cnes_facilities_with_extra_db(
+        tx,
+        mun_tid,
+        uf,
+        city_name,
+        center_lat,
+        center_lon,
+        items,
+        bairro_idx,
+        None,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_cnes_facilities_with_extra_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    uf: &str,
+    city_name: &str,
+    center_lat: Option<f64>,
+    center_lon: Option<f64>,
+    items: &[CnesFacility],
+    bairro_idx: &BairroIndex,
+    extra_meta_by_cnes: Option<&HashMap<String, Value>>,
+    now: &str,
+) -> StoreResult<usize> {
     let uf_low = uf.to_lowercase();
     let prefix = format!("{uf_low}-{}", slugify(city_name));
     let sec_saude: Option<String> = find_managing_authority_for_domain_db(tx, mun_tid, "saude");
@@ -602,7 +715,17 @@ pub fn persist_cnes_facilities_db(
             "federal" => ms_br.as_deref().or(sec_saude.as_deref()),
             _ => sec_saude.as_deref(),
         };
-        let meta_json = json!({"cnes": cf.cnes_code, "official": true}).to_string();
+        let mut meta_obj = serde_json::Map::new();
+        meta_obj.insert(String::from("cnes"), json!(cf.cnes_code));
+        meta_obj.insert(String::from("official"), json!(true));
+        if let Some(extra_map) = extra_meta_by_cnes
+            && let Some(Value::Object(extra_obj)) = extra_map.get(&cf.cnes_code)
+        {
+            for (k, v) in extra_obj {
+                meta_obj.insert(k.clone(), v.clone());
+            }
+        }
+        let meta_json = Value::Object(meta_obj).to_string();
         tx.execute(
             upsert_fac_sql,
             &[
@@ -662,7 +785,8 @@ pub async fn sync_cnes_batch_db(
     };
 
     for mun in &selected {
-        let outcome = fetch_cnes_public_facilities(&mun.ibge7, online).await;
+        let fetch_res = fetch_cnes_public_facilities_with_meta(&mun.ibge7, online).await;
+        let outcome = fetch_res.outcome;
         let now = utc_now_iso();
         let (clat, clon) = centroids_by_tid.get(&mun.id).copied().unwrap_or((None, None));
         db.in_transaction(|tx| {
@@ -689,14 +813,14 @@ pub async fn sync_cnes_batch_db(
                 }
                 _ => {}
             }
-            let source_total = match &outcome {
+            let source_total = fetch_res.source_total_records.or(match &outcome {
                 OfficialFetchOutcome::Ingested { items, .. } => Some(items.len() as i64),
                 OfficialFetchOutcome::MeasuredZero { .. } => Some(0),
                 _ => None,
-            };
+            });
             let meta = ProvenanceMeta {
                 source_total_records: source_total,
-                is_truncated: false,
+                is_truncated: fetch_res.is_truncated,
                 reference_period: None,
                 is_provisional: false,
                 budget_basis: None,
@@ -745,15 +869,7 @@ pub struct CnesBulkReport {
 }
 
 fn classify_cnes_bulk_facility_type(tp_unidade: i64, name: &str) -> &'static str {
-    if let Some(ft) = classify_cnes_unit_type(tp_unidade, None, name) {
-        return ft;
-    }
-    match tp_unidade {
-        1 | 2 | 4 | 15 | 32 | 71 | 72 | 74 => "ubs",
-        5 | 7 | 20 | 21 | 73 => "hospital_or_upa",
-        70 => "caps",
-        _ => "other",
-    }
+    classify_cnes_unit_type(tp_unidade, None, name).unwrap_or("other")
 }
 
 fn infer_bulk_cnes_sphere(
@@ -929,6 +1045,16 @@ struct ParsedCnesBulkRow {
     uf: String,
     city_name: String,
     facility: CnesFacility,
+    extra_meta: Option<Value>,
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R_KM: f64 = 6371.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * R_KM * a.sqrt().min(1.0).asin()
 }
 
 fn infer_cnes_period_from_filename(path: &Path) -> (i64, Option<String>) {
@@ -1030,6 +1156,24 @@ fn ingest_cnes_bulk_zip_db(
         })?;
     }
 
+    let mut centroids_by_tid: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+    let mut centroids_by_ibge6: HashMap<String, (f64, f64)> = HashMap::new();
+    for r in db.query_rows(
+        "SELECT id, ibge_code, centroid_lat, centroid_lon FROM territories WHERE level = 'municipality'",
+        &[],
+    )? {
+        let tid = r.get_string(0)?;
+        let ibge_opt = r.get_opt_string(1)?;
+        let clat = r.get_opt_f64(2)?;
+        let clon = r.get_opt_f64(3)?;
+        centroids_by_tid.insert(tid, (clat, clon));
+        if let (Some(code), Some(la), Some(lo)) = (ibge_opt, clat, clon)
+            && code.len() >= 6
+        {
+            centroids_by_ibge6.insert(code[..6].to_owned(), (la, lo));
+        }
+    }
+
     let mut unit_to_mun: HashMap<String, String> = HashMap::new();
     let mut facilities_out: Vec<ParsedCnesBulkRow> = Vec::new();
     let mut cap_by_mun: HashMap<String, CnesMunCapacity> = HashMap::new();
@@ -1049,15 +1193,21 @@ fn ingest_cnes_bulk_zip_db(
             if !desab.is_empty() {
                 return Ok(());
             }
-            let ibge6 = {
-                let g = digits_only(get("co_municipio_gestor"));
-                if g.len() >= 6 {
-                    g
-                } else {
-                    digits_only(get("co_municipio"))
-                }
+            let is_valid_ibge6 =
+                |d: &str| d.len() >= 6 && d[..6].bytes().any(|b| b != b'0');
+            let co_mun = digits_only(get("co_municipio"));
+            let codufmun = digits_only(get("codufmun"));
+            let co_mun_gestor = digits_only(get("co_municipio_gestor"));
+            let (ibge6, used_gestor_fallback) = if is_valid_ibge6(&co_mun) {
+                (&co_mun[..6], false)
+            } else if is_valid_ibge6(&codufmun) {
+                (&codufmun[..6], false)
+            } else if is_valid_ibge6(&co_mun_gestor) {
+                (&co_mun_gestor[..6], true)
+            } else {
+                ("", false)
             };
-            let Some(&mun) = mun_by_ibge6.get(ibge6.as_str()) else {
+            let Some(&mun) = mun_by_ibge6.get(ibge6) else {
                 return Ok(());
             };
             let co_unidade = get("co_unidade");
@@ -1108,6 +1258,31 @@ fn ingest_cnes_bulk_zip_db(
                 .ok()
                 .filter(|v| (-75.0..=-32.0).contains(v));
 
+            let extra_meta = if gestao.eq_ignore_ascii_case("E")
+                && is_valid_ibge6(&co_mun_gestor)
+                && let (Some(flat), Some(flon)) = (lat, lon)
+                && let Some(&(glat, glon)) = centroids_by_ibge6.get(&co_mun_gestor[..6])
+            {
+                let dist_km = haversine_km(flat, flon, glat, glon);
+                if dist_km > 50.0 {
+                    Some(json!({
+                        "gestor_location_divergence": true,
+                        "tp_gestao": "E",
+                        "co_municipio_gestor": &co_mun_gestor[..6],
+                        "gestor_centroid_distance_km": (dist_km * 10.0).round() / 10.0,
+                        "resolved_via_gestor_fallback": used_gestor_fallback,
+                        "gestor_divergence_note": format!(
+                            "Coordenadas ({flat:.4}, {flon:.4}) divergem {dist_km:.1} km do município gestor {} sob tp_gestao='E'",
+                            &co_mun_gestor[..6]
+                        ),
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             if !co_unidade.is_empty() {
                 unit_to_mun.insert(co_unidade.to_owned(), mun.id.clone());
             }
@@ -1126,6 +1301,7 @@ fn ingest_cnes_bulk_zip_db(
                     lat,
                     lon,
                 },
+                extra_meta,
             });
             Ok(())
         })?
@@ -1403,21 +1579,27 @@ fn ingest_cnes_bulk_zip_db(
 
     let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
     let bairro_idx = BairroIndex::load_for_municipalities_db(db, &mun_id_refs)?;
-    let centroids_by_tid: HashMap<String, (Option<f64>, Option<f64>)> = db
-        .query_rows(
-            "SELECT id, centroid_lat, centroid_lon FROM territories WHERE level = 'municipality'",
-            &[],
-        )?
-        .into_iter()
-        .map(|r| Ok((r.get_string(0)?, (r.get_opt_f64(1)?, r.get_opt_f64(2)?))))
-        .collect::<StoreResult<HashMap<_, _>>>()?;
 
-    let mut by_mun_rows: HashMap<String, (String, String, Vec<CnesFacility>)> = HashMap::new();
+    struct CnesMunBatchRows {
+        uf: String,
+        city_name: String,
+        facilities: Vec<CnesFacility>,
+        extra_meta: HashMap<String, Value>,
+    }
+    let mut by_mun_rows: HashMap<String, CnesMunBatchRows> = HashMap::new();
     for row in facilities_out {
         let entry = by_mun_rows
             .entry(row.mun_id)
-            .or_insert_with(|| (row.uf, row.city_name, Vec::new()));
-        entry.2.push(row.facility);
+            .or_insert_with(|| CnesMunBatchRows {
+                uf: row.uf,
+                city_name: row.city_name,
+                facilities: Vec::new(),
+                extra_meta: HashMap::new(),
+            });
+        if let Some(extra) = row.extra_meta {
+            entry.extra_meta.insert(row.facility.cnes_code.clone(), extra);
+        }
+        entry.facilities.push(row.facility);
     }
 
     let now = utc_now_iso();
@@ -1441,10 +1623,19 @@ fn ingest_cnes_bulk_zip_db(
             for mun in mun_chunk {
                 let cap = cap_by_mun.get(&mun.id);
                 let fac_count = cap.map_or(0, |c| c.facilities_count);
-                if let Some((uf, city_name, facs)) = by_mun_rows.get(&mun.id) {
+                if let Some(mun_rows) = by_mun_rows.get(&mun.id) {
                     let (clat, clon) = centroids_by_tid.get(&mun.id).copied().unwrap_or((None, None));
-                    facilities_upserted += persist_cnes_facilities_db(
-                        tx, &mun.id, uf, city_name, clat, clon, facs, &bairro_idx, &now,
+                    facilities_upserted += persist_cnes_facilities_with_extra_db(
+                        tx,
+                        &mun.id,
+                        &mun_rows.uf,
+                        &mun_rows.city_name,
+                        clat,
+                        clon,
+                        &mun_rows.facilities,
+                        &bairro_idx,
+                        (!mun_rows.extra_meta.is_empty()).then_some(&mun_rows.extra_meta),
+                        &now,
                     )?;
                 }
                 if let Some(c) = cap {
@@ -1524,12 +1715,15 @@ fn ingest_cnes_bulk_zip_db(
                         ));
                     }
                     for (key, val, unit) in metrics {
+                        let Some(scaled) = crate::common::checked_scale_metric_x10000(val) else {
+                            continue;
+                        };
                         tx.execute(
                             ind_sql,
                             &[
                                 SqlParam::from(mun.id.as_str()),
                                 SqlParam::from(key),
-                                SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                                SqlParam::Int(scaled),
                                 SqlParam::from(unit),
                                 SqlParam::Int(ref_year),
                                 SqlParam::from(source_url),
@@ -2130,6 +2324,167 @@ mod tests {
         assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 100_000);
         assert_eq!(get_metric("cnes_leitos_uti_pediatrico_sus"), 80_000);
         assert_eq!(get_metric("cnes_leitos_uti_neonatal_sus"), 60_000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cnes_online_flags_truncation_above_250_and_maps_indigenous_and_parto_codes_uniformly() {
+        // 1) Online & bulk uniform classification for 71/72/74 -> ubs and 61/62 -> hospital_or_upa
+        for code in [71, 72, 74] {
+            assert_eq!(classify_cnes_unit_type(code, None, "UNIDADE"), Some("ubs"));
+            assert_eq!(classify_cnes_bulk_facility_type(code, "UNIDADE"), "ubs");
+        }
+        for code in [61, 62] {
+            assert_eq!(
+                classify_cnes_unit_type(code, None, "UNIDADE"),
+                Some("hospital_or_upa")
+            );
+            assert_eq!(
+                classify_cnes_bulk_facility_type(code, "UNIDADE"),
+                "hospital_or_upa"
+            );
+        }
+
+        // Fallback API (`apidadosabertos`) also maps 71/72/74 and 61/62
+        let api_payload = br#"{"estabelecimentos":[
+            {"codigo_cnes":"71001","codigo_tipo_unidade":71,"nome_fantasia":"POLO INDIGENA","descricao_esfera_administrativa":"FEDERAL"},
+            {"codigo_cnes":"61001","codigo_tipo_unidade":61,"nome_fantasia":"CENTRO PARTO NORMAL","descricao_esfera_administrativa":"MUNICIPAL"},
+            {"codigo_cnes":"62001","codigo_tipo_unidade":62,"nome_fantasia":"HOSPITAL DIA","descricao_esfera_administrativa":"ESTADUAL"}
+        ]}"#;
+        let api_out = parse_cnes_responses(&[api_payload.as_slice()], "https://apidadosabertos.saude.gov.br/cnes/estabelecimentos");
+        match api_out {
+            OfficialFetchOutcome::Ingested { items, .. } => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0].facility_type, "ubs");
+                assert_eq!(items[1].facility_type, "hospital_or_upa");
+                assert_eq!(items[2].facility_type, "hospital_or_upa");
+            }
+            other => panic!("expected Ingested, got {other:?}"),
+        }
+
+        // 2) Online truncation (> 250 public candidates -> is_truncated = true and real source_total_records)
+        let mut arr = Vec::new();
+        let mut details = HashMap::new();
+        for i in 0..255_usize {
+            let id = format!("261160{:04}", i + 1);
+            let cnes = format!("{:07}", i + 1);
+            arr.push(json!({
+                "id": id,
+                "cnes": cnes,
+                "noFantasia": format!("UBS UNIDADE {i}"),
+                "natJuridica": "1031",
+                "atendeSus": "S",
+                "coEsferaAdministrativa": "1"
+            }));
+            if i < MAX_CNES_DETAIL_REQUESTS_PER_CITY {
+                details.insert(
+                    id,
+                    serde_json::to_vec(&json!({
+                        "coTipoEstabelecimento": if i == 0 { "72" } else { "02" }
+                    }))
+                    .unwrap(),
+                );
+            }
+        }
+        let list_bytes = serde_json::to_vec(&arr).unwrap();
+        let res = parse_cnes_services_payload_with_meta(
+            &list_bytes,
+            &details,
+            "https://cnes.datasus.gov.br/services/estabelecimentos?municipio=261160",
+            None,
+        );
+        assert!(res.is_truncated);
+        assert_eq!(res.source_total_records, Some(255));
+        assert!(matches!(res.outcome, OfficialFetchOutcome::Ingested { .. }));
+    }
+
+    #[tokio::test]
+    async fn cnes_bulk_prioritizes_co_municipio_over_gestor_and_flags_tp_gestao_e_divergence() {
+        use std::io::Write;
+        use crate::connectors::test_helpers::setup_axis_b_test_db;
+        use capiba_store::db::open_connection;
+
+        let (base, db_path) = setup_axis_b_test_db("cnes_co_mun_prio");
+        let raw_dir = base.join("raw");
+        let cnes_dir = raw_dir.join("cnes");
+        std::fs::create_dir_all(&cnes_dir).expect("mkdir");
+
+        {
+            let conn = open_connection(&db_path).expect("conn");
+            // Garante coordenadas conhecidas para Recife (-8.05, -34.89) e Caruaru (-8.28, -35.97, >100km de Recife)
+            conn.execute(
+                "UPDATE territories SET centroid_lat = -8.05, centroid_lon = -34.89 WHERE id = 'br-pe-recife'",
+                [],
+            )
+            .expect("upd recife");
+            conn.execute(
+                "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, centroid_lat, centroid_lon, created_at)
+                 VALUES ('br-pe-caruaru', 'br-pe', 'municipality', 'Caruaru', '2604106', -8.28, -35.97, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("ins caruaru");
+        }
+
+        let zip_path = cnes_dir.join("BASE_DE_DADOS_CNES_202610.ZIP");
+        {
+            let f = File::create(&zip_path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("tbEstabelecimento202610.csv", opts).unwrap();
+            // 0009001 tem CO_MUNICIPIO=260410 (Caruaru) e CO_MUNICIPIO_GESTOR=261160 (Recife), TP_GESTAO=E
+            // 0009002 omite CO_MUNICIPIO, cai no fallback CO_MUNICIPIO_GESTOR=261160 (Recife), mas lat/lon está em Caruaru (-8.28, -35.97) sob TP_GESTAO=E -> flag de divergência
+            // 0009003 usa CODUFMUN=260410 e TP_UNIDADE=71 (Saúde Indígena -> ubs)
+            zw.write_all(
+                b"CO_UNIDADE;CO_CNES;CO_MUNICIPIO;CODUFMUN;CO_MUNICIPIO_GESTOR;NO_FANTASIA;NO_RAZAO_SOCIAL;TP_UNIDADE;CO_NATUREZA_JUR;CO_ESFERA_ADMINISTRATIVA;TP_GESTAO;NU_LATITUDE;NU_LONGITUDE;CO_MOTIVO_DESAB\n\
+                  2604100001;0009001;260410;;261160;HOSPITAL REGIONAL DO AGRESTE;SES PE;05;1023;2;E;-8.28;-35.97;\n\
+                  2611600002;0009002;;;261160;HOSPITAL ESTADUAL SEM CO_MUN;SES PE;62;1023;2;E;-8.28;-35.97;\n\
+                  2604100003;0009003;;260410;261160;POLO BASE INDIGENA;SESAI;71;1015;3;M;-8.29;-35.96;\n",
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        let rep = sync_cnes_bulk_db(&db, &raw_dir, Some("PE"), false)
+            .await
+            .expect("sync bulk");
+        assert_eq!(rep.facilities_upserted, 3);
+
+        let conn = open_connection(&db_path).expect("conn");
+        let (tid1, meta1_raw): (String, String) = conn
+            .query_row(
+                "SELECT territory_id, metadata_json FROM public_facilities WHERE external_id = '0009001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("0009001");
+        assert_eq!(tid1, "br-pe-caruaru");
+        let meta1: Value = serde_json::from_str(&meta1_raw).unwrap();
+        assert_eq!(meta1["gestor_location_divergence"], true);
+
+        let (tid2, ftype2, meta2_raw): (String, String, String) = conn
+            .query_row(
+                "SELECT territory_id, facility_type, metadata_json FROM public_facilities WHERE external_id = '0009002'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("0009002");
+        assert_eq!(tid2, "br-pe-recife");
+        assert_eq!(ftype2, "hospital_or_upa");
+        let meta2: Value = serde_json::from_str(&meta2_raw).unwrap();
+        assert_eq!(meta2["gestor_location_divergence"], true);
+        assert_eq!(meta2["resolved_via_gestor_fallback"], true);
+
+        let (tid3, ftype3): (String, String) = conn
+            .query_row(
+                "SELECT territory_id, facility_type FROM public_facilities WHERE external_id = '0009003'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("0009003");
+        assert_eq!(tid3, "br-pe-caruaru");
+        assert_eq!(ftype3, "ubs");
 
         let _ = std::fs::remove_dir_all(&base);
     }

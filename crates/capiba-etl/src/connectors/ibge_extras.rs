@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -127,6 +127,15 @@ pub fn persist_ibge_extras_points_db(
     points: &[ExtraMetricPoint],
     payload_sha256: &str,
 ) -> StoreResult<IbgeExtrasSyncReport> {
+    persist_ibge_extras_points_with_trunc_db(db, points, payload_sha256, false)
+}
+
+pub(crate) fn persist_ibge_extras_points_with_trunc_db(
+    db: &CivicSqlDb,
+    points: &[ExtraMetricPoint],
+    payload_sha256: &str,
+    is_truncated: bool,
+) -> StoreResult<IbgeExtrasSyncReport> {
     let mun_by_ibge: HashMap<String, String> = db
         .query_rows(
             "SELECT ibge_code, id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
@@ -155,12 +164,15 @@ pub fn persist_ibge_extras_points_db(
             let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
                 continue;
             };
+            let Some(scaled) = crate::common::checked_scale_metric_x10000(pt.value) else {
+                continue;
+            };
             tx.execute(
                 ind_sql,
                 &[
                     SqlParam::from(tid),
                     SqlParam::from(pt.metric_key),
-                    SqlParam::Int(crate::common::scale_metric_x10000(pt.value)),
+                    SqlParam::Int(scaled),
                     SqlParam::from(pt.unit),
                     SqlParam::from(pt.source_name),
                     SqlParam::from(pt.source_url),
@@ -181,7 +193,14 @@ pub fn persist_ibge_extras_points_db(
                 .get(tid)
                 .map(|urls| urls.iter().copied().collect::<Vec<_>>().join(" | "))
                 .filter(|s| !s.is_empty());
-            upsert_data_provenance_db(
+            let meta = ProvenanceMeta {
+                source_total_records: Some(*cnt),
+                is_truncated,
+                reference_period: Some("2022"),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
                 tx,
                 tid,
                 "C",
@@ -197,6 +216,7 @@ pub fn persist_ibge_extras_points_db(
                     actual_urls.as_deref().unwrap_or("SIDRA")
                 ),
                 &now,
+                &meta,
             )?;
         }
 
@@ -298,7 +318,8 @@ pub async fn sync_ibge_censo_extras_db(
     }
 
     let hash = sha256_hex(&combined_bytes);
-    let mut rep = persist_ibge_extras_points_db(db, &all_points, &hash)?;
+    let is_truncated = tables_succeeded < specs.len();
+    let mut rep = persist_ibge_extras_points_with_trunc_db(db, &all_points, &hash, is_truncated)?;
     rep.tables_succeeded = tables_succeeded;
     Ok(rep)
 }
@@ -386,5 +407,40 @@ mod tests {
             .get_string(0)
             .unwrap();
         assert_eq!(prov_url, IBGE_QUILOMBOLA_9578_URL);
+
+        // Verifica is_truncated = true dinâmico e descarte seguro de NaN via checked_scale_metric_x10000
+        let pts_with_nan = vec![
+            ExtraMetricPoint {
+                ibge7: String::from("2611606"),
+                metric_key: "abastecimento_agua_rede_pct",
+                value: 92.5,
+                unit: "pct",
+                source_name: "IBGE",
+                source_url: IBGE_AGUA_6803_URL,
+            },
+            ExtraMetricPoint {
+                ibge7: String::from("2611606"),
+                metric_key: "coleta_lixo_pct",
+                value: f64::NAN,
+                unit: "pct",
+                source_name: "IBGE",
+                source_url: IBGE_LIXO_6892_URL,
+            },
+        ];
+        let rep_trunc =
+            persist_ibge_extras_points_with_trunc_db(&db, &pts_with_nan, "sha-trunc", true)
+                .expect("persist trunc");
+        assert_eq!(rep_trunc.indicators_upserted, 1);
+        let is_trunc: i64 = db
+            .query_opt(
+                "SELECT is_truncated FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'ibge_censo2022_extras'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(is_trunc, 1);
     }
 }

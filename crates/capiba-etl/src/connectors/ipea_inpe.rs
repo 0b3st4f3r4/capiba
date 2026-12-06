@@ -44,9 +44,17 @@ pub struct InpeMunAgg {
     pub focos_count: usize,
     pub multisat_focos_count: usize,
     pub max_dias_sem_chuva: f64,
+    pub has_valid_max_dias: bool,
     pub sum_risco_fogo: f64,
     pub valid_risco_count: usize,
     pub total_frp: f64,
+    pub has_valid_frp: bool,
+    pub multisat_max_dias_sem_chuva: f64,
+    pub multisat_has_valid_max_dias: bool,
+    pub multisat_sum_risco_fogo: f64,
+    pub multisat_valid_risco_count: usize,
+    pub multisat_total_frp: f64,
+    pub multisat_has_valid_frp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +168,31 @@ pub(crate) fn parse_inpe_queimadas_csv(raw_bytes: &[u8]) -> (usize, HashMap<Stri
         let entry = agg.entry(ibge7).or_default();
         entry.multisat_focos_count += 1;
 
+        let dias_opt = get(i_dias)
+            .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d >= 0.0);
+        if let Some(d) = dias_opt
+            && (!entry.multisat_has_valid_max_dias || d > entry.multisat_max_dias_sem_chuva)
+        {
+            entry.multisat_max_dias_sem_chuva = d;
+            entry.multisat_has_valid_max_dias = true;
+        }
+        // Sentinela INPE `-999` fica fora de 0.0..=1.0 -> ignorada (nunca vira 0.0)
+        let risco_opt = get(i_risco)
+            .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            .filter(|r| r.is_finite() && (0.0..=1.0).contains(r));
+        if let Some(r) = risco_opt {
+            entry.multisat_sum_risco_fogo += r;
+            entry.multisat_valid_risco_count += 1;
+        }
+        let frp_opt = get(i_frp)
+            .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f >= 0.0);
+        if let Some(f) = frp_opt {
+            entry.multisat_total_frp += f;
+            entry.multisat_has_valid_frp = true;
+        }
+
         // DEC-062: série primária comparável filtra satélite de referência AQUA_M-T quando coluna `satelite` existe
         let is_aqua = match i_sat {
             Some(idx) => get(Some(idx))
@@ -172,26 +205,19 @@ pub(crate) fn parse_inpe_queimadas_csv(raw_bytes: &[u8]) -> (usize, HashMap<Stri
 
         entry.focos_count += 1;
 
-        if let Some(d) = get(i_dias).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
-            && d.is_finite()
-            && d >= 0.0
-            && d > entry.max_dias_sem_chuva
+        if let Some(d) = dias_opt
+            && (!entry.has_valid_max_dias || d > entry.max_dias_sem_chuva)
         {
             entry.max_dias_sem_chuva = d;
+            entry.has_valid_max_dias = true;
         }
-        // Sentinela INPE `-999` fica fora de 0.0..=1.0 -> ignorada (nunca vira 0.0)
-        if let Some(r) = get(i_risco).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
-            && r.is_finite()
-            && (0.0..=1.0).contains(&r)
-        {
+        if let Some(r) = risco_opt {
             entry.sum_risco_fogo += r;
             entry.valid_risco_count += 1;
         }
-        if let Some(f) = get(i_frp).and_then(|s| s.replace(',', ".").parse::<f64>().ok())
-            && f.is_finite()
-            && f > 0.0
-        {
+        if let Some(f) = frp_opt {
             entry.total_frp += f;
+            entry.has_valid_frp = true;
         }
     }
 
@@ -239,12 +265,15 @@ pub fn persist_ipea_series_db(
                 let Some(tid) = mun_by_ibge.get(&pt.ibge7) else {
                     continue;
                 };
+                let Some(scaled) = crate::common::checked_scale_metric_x10000(pt.value) else {
+                    continue;
+                };
                 tx.execute(
                     ind_sql,
                     &[
                         SqlParam::from(tid),
                         SqlParam::from(spec.metric_key),
-                        SqlParam::Int(crate::common::scale_metric_x10000(pt.value)),
+                        SqlParam::Int(scaled),
                         SqlParam::from(spec.unit),
                         SqlParam::Int(pt.year),
                         SqlParam::from(spec.source_name),
@@ -376,28 +405,60 @@ pub fn persist_inpe_queimadas_with_period_db(
                 ("focos_queimadas_multisat_mes", focos_multisat as f64, "focos"),
             ];
 
-            if let Some(m) = m_opt
-                && m.focos_count > 0
-            {
-                metrics.push((
-                    "queimadas_max_dias_sem_chuva",
-                    m.max_dias_sem_chuva,
-                    "dias",
-                ));
-                if m.valid_risco_count > 0 {
-                    let avg_risco = m.sum_risco_fogo / (m.valid_risco_count as f64);
-                    metrics.push(("queimadas_risco_fogo_medio", avg_risco, "indice_0_1"));
+            if let Some(m) = m_opt {
+                if m.focos_count > 0 {
+                    if m.has_valid_max_dias {
+                        metrics.push((
+                            "queimadas_max_dias_sem_chuva",
+                            m.max_dias_sem_chuva,
+                            "dias",
+                        ));
+                    }
+                    if m.valid_risco_count > 0 {
+                        let avg_risco = m.sum_risco_fogo / (m.valid_risco_count as f64);
+                        metrics.push(("queimadas_risco_fogo_medio", avg_risco, "indice_0_1"));
+                    }
+                    if m.has_valid_frp {
+                        metrics.push(("queimadas_frp_total_mw", m.total_frp, "MW"));
+                    }
                 }
-                metrics.push(("queimadas_frp_total_mw", m.total_frp, "MW"));
+                if m.multisat_focos_count > 0 {
+                    if m.multisat_has_valid_max_dias {
+                        metrics.push((
+                            "queimadas_multisat_max_dias_sem_chuva",
+                            m.multisat_max_dias_sem_chuva,
+                            "dias",
+                        ));
+                    }
+                    if m.multisat_valid_risco_count > 0 {
+                        let avg_risco_ms =
+                            m.multisat_sum_risco_fogo / (m.multisat_valid_risco_count as f64);
+                        metrics.push((
+                            "queimadas_risco_fogo_multisat_medio",
+                            avg_risco_ms,
+                            "indice_0_1",
+                        ));
+                    }
+                    if m.multisat_has_valid_frp {
+                        metrics.push((
+                            "queimadas_frp_multisat_total_mw",
+                            m.multisat_total_frp,
+                            "MW",
+                        ));
+                    }
+                }
             }
 
             for (key, val, unit) in metrics {
+                let Some(scaled) = crate::common::checked_scale_metric_x10000(val) else {
+                    continue;
+                };
                 tx.execute(
                     ind_sql,
                     &[
                         SqlParam::from(tid),
                         SqlParam::from(key),
-                        SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                        SqlParam::Int(scaled),
                         SqlParam::from(unit),
                         SqlParam::Int(ref_year),
                         SqlParam::from(source_url),
@@ -410,19 +471,21 @@ pub fn persist_inpe_queimadas_with_period_db(
             }
 
             // Preserva o pico sazonal anual no exercício sem sobrescrita destrutiva por meses chuvosos.
-            tx.execute(
-                peak_sql,
-                &[
-                    SqlParam::from(tid),
-                    SqlParam::Int(crate::common::scale_metric_x10000(focos_aqua as f64)),
-                    SqlParam::Int(ref_year),
-                    SqlParam::from(source_url),
-                    SqlParam::Int(is_prov_flag),
-                    SqlParam::from(ref_period),
-                    SqlParam::from(&now),
-                ],
-            )?;
-            upserted += 1;
+            if let Some(peak_scaled) = crate::common::checked_scale_metric_x10000(focos_aqua as f64) {
+                tx.execute(
+                    peak_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::Int(peak_scaled),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov_flag),
+                        SqlParam::from(ref_period),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                upserted += 1;
+            }
 
             let prov_meta = ProvenanceMeta {
                 source_total_records: Some(if focos_aqua > 0 { focos_aqua as i64 } else { 0 }),
@@ -455,20 +518,33 @@ pub fn persist_inpe_queimadas_with_period_db(
                     Some(source_url),
                     Some(payload_sha256),
                     &format!(
-                        "{} focos AQUA_M-T detectados no mês ({} multi-satélite, {risco_desc}, FRP {:.1} MW).",
+                        "{} focos AQUA_M-T detectados no mês ({} multi-satélite, {risco_desc}, FRP {:.1} MW; data_provenance=observed).",
                         m.focos_count, m.multisat_focos_count, m.total_frp
                     ),
                     &now,
                     &prov_meta,
                 )?;
             } else {
-                let detail = if focos_multisat > 0 {
-                    format!(
-                        "0 focos AQUA_M-T detectados no mês ({focos_multisat} focos multi-satélite auxiliares; zero medido na série comparável)."
+                let (prov_status, detail) = if agg.is_empty() {
+                    (
+                        "source_unavailable",
+                        String::from(
+                            "Arquivo mensal INPE BDQueimadas sem registros válidos na base nacional (data_provenance=missing_sensor_outage).",
+                        ),
+                    )
+                } else if focos_multisat > 0 {
+                    (
+                        "measured_zero",
+                        format!(
+                            "0 focos AQUA_M-T detectados no mês ({focos_multisat} focos multi-satélite ativos preservados em faixa própria; data_provenance=missing_sensor_outage para passagem AQUA_M-T).",
+                        ),
                     )
                 } else {
-                    String::from(
-                        "0 focos de calor INPE detectados no mês na base nacional (zero medido).",
+                    (
+                        "measured_zero",
+                        String::from(
+                            "0 focos de calor INPE detectados no mês na base nacional (data_provenance=observed; zero medido).",
+                        ),
                     )
                 };
                 upsert_data_provenance_with_meta_db(
@@ -477,7 +553,7 @@ pub fn persist_inpe_queimadas_with_period_db(
                     "C",
                     "inpe_bdqueimadas",
                     "INPE — Programa Queimadas / Focos Mensais (Superfície Vital)",
-                    "measured_zero",
+                    prov_status,
                     Some(ref_year),
                     0,
                     Some(source_url),
@@ -735,7 +811,7 @@ lat,lon,data_pas,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
             INPE_QUEIMADAS_MENSAL_BASE,
         )
         .expect("persist inpe");
-        assert_eq!((qt, qu), (1, 6));
+        assert_eq!((qt, qu), (1, 9));
     }
 
     #[test]
@@ -921,5 +997,95 @@ lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,fr
             .expect("prov row");
         assert_eq!(prov_flag, 1);
         assert_eq!(prov_period.as_deref(), Some("2025-12"));
+    }
+
+    #[test]
+    fn inpe_omits_invalid_max_dias_preserves_multisat_covariates_and_tags_data_provenance() {
+        // Recife: apenas AQUA_M-T com numero_dias_sem_chuva = -999 -> não emite queimadas_max_dias_sem_chuva = 0.0
+        // Olinda: 0 AQUA_M-T, mas 2 focos NOAA-20 -> preserva covariáveis multi-satélite e marca missing_sensor_outage
+        // Caruaru: 0 focos na base nacional ativa -> marca data_provenance=observed
+        let csv = "\
+lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
+-8.05,-34.90,2026-11-10,AQUA_M-T,2611606,Mata Atlantica,-999,0.50,12.0
+-8.01,-34.85,2026-11-10,NOAA-20,2609600,Mata Atlantica,18,0.80,20.0
+-8.02,-34.86,2026-11-11,NOAA-20,2609600,Mata Atlantica,22,0.90,30.0
+";
+        let (_, agg) = parse_inpe_queimadas_csv(csv.as_bytes());
+        let rec = agg.get("2611606").unwrap();
+        assert!(!rec.has_valid_max_dias);
+        let oli = agg.get("2609600").unwrap();
+        assert_eq!(oli.focos_count, 0);
+        assert_eq!(oli.multisat_focos_count, 2);
+        assert!(oli.multisat_has_valid_max_dias);
+        assert!((oli.multisat_max_dias_sem_chuva - 22.0).abs() < 1e-6);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                 ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                 ('br-pe-olinda', NULL, 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                 ('br-pe-caruaru', NULL, 'municipality', 'Caruaru', '2604106', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        persist_inpe_queimadas_db(&db, &agg, 2026, &sha256_hex(csv.as_bytes()), INPE_QUEIMADAS_MENSAL_BASE)
+            .expect("persist");
+
+        // Recife não pode fabricar queimadas_max_dias_sem_chuva = 0 quando sentinela é -999
+        let rec_max_dias = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'queimadas_max_dias_sem_chuva'",
+                &[],
+            )
+            .unwrap();
+        assert!(rec_max_dias.is_none());
+
+        // Olinda mantém focos_queimadas_mes = 0 (AQUA_M-T comparável) e preserva covariáveis multisat
+        let get_oli = |k: &str| -> i64 {
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-olinda' AND metric_key = ?1",
+                &[SqlParam::from(k)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        assert_eq!(get_oli("focos_queimadas_mes"), 0);
+        assert_eq!(get_oli("focos_queimadas_multisat_mes"), 20_000);
+        assert_eq!(get_oli("queimadas_multisat_max_dias_sem_chuva"), 220_000);
+        assert_eq!(get_oli("queimadas_risco_fogo_multisat_medio"), 8_500); // 0.85 * 10000
+        assert_eq!(get_oli("queimadas_frp_multisat_total_mw"), 500_000); // 50.0 * 10000
+
+        let oli_detail: String = db
+            .query_opt(
+                "SELECT detail FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-olinda' AND source_code = 'inpe_bdqueimadas'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert!(oli_detail.contains("data_provenance=missing_sensor_outage"));
+
+        let car_detail: String = db
+            .query_opt(
+                "SELECT detail FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-caruaru' AND source_code = 'inpe_bdqueimadas'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert!(car_detail.contains("data_provenance=observed"));
     }
 }

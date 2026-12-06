@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::common::hash::{hash_multiple_files, sha256_hex};
 use crate::common::http::{build_http_client, get_bytes_with_retry, source_cache_dir};
-use crate::common::{checked_scale_metric_x10000, scale_metric_x10000};
+use crate::common::checked_scale_metric_x10000;
 use crate::national::orchestrator::{BRAZIL_STATES, find_state_by_uf};
 
 pub const SIDRA_2609_BASE: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/2609/periodos";
@@ -360,12 +360,15 @@ pub(crate) fn persist_registro_civil_db(
             }
 
             for (key, val, unit) in pairs {
+                let Some(scaled) = checked_scale_metric_x10000(val) else {
+                    continue;
+                };
                 tx.execute(
                     ind_sql,
                     &[
                         SqlParam::from(tid),
                         SqlParam::from(key),
-                        SqlParam::Int(scale_metric_x10000(val)),
+                        SqlParam::Int(scaled),
                         SqlParam::from(unit),
                         SqlParam::Int(*yr),
                         SqlParam::from(src_name),
@@ -679,5 +682,38 @@ mod tests {
         assert!(cov_22.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn registro_civil_skips_non_finite_values_with_checked_scale() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let mut mun_by_ibge = HashMap::new();
+        mun_by_ibge.insert(String::from("2611606"), String::from("br-pe-recife"));
+        let mut nascidos = HashMap::new();
+        nascidos.insert((String::from("2611606"), 2023), f64::NAN);
+        nascidos.insert((String::from("2611606"), 2022), 1500.0);
+        let (_, upserted) = persist_registro_civil_db(
+            &db,
+            &mun_by_ibge,
+            &nascidos,
+            &HashMap::new(),
+            &HashMap::new(),
+            "sha-checked",
+        )
+        .expect("persist");
+        assert_eq!(upserted, 1);
     }
 }

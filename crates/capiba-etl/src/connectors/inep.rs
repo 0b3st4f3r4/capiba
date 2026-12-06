@@ -1,7 +1,7 @@
 //! Conector Oficial INEP / MEC — Censo Escolar (Eixo B: Escolas e Creches Públicas
 //! via ZIP streaming + importador CSV batch).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde_json::json;
 
 use crate::common::bairro_match::{
@@ -18,10 +18,9 @@ use crate::common::bairro_match::{
     resolve_target_municipalities_db,
 };
 use crate::common::csv::{
-    decode_latin1_or_utf8, detect_csv_delimiter, is_valid_zip_file, parse_csv_line_semicolon,
-    parse_delimited_line,
+    decode_latin1_or_utf8, detect_csv_delimiter, is_valid_zip_file, parse_delimited_line,
 };
-use crate::common::hash::{sha256_file, sha256_hex};
+use crate::common::hash::sha256_file;
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
 use crate::common::provenance::{AxisBSyncReport, BatchImportReport};
 
@@ -51,12 +50,19 @@ fn classify_inep_facility_type(name: &str, has_creche_flag: bool) -> &'static st
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct InepMunCounts {
+    active_schools: usize,
+    inactive_schools: usize,
+    missing_matriculas_basica: usize,
+}
+
 struct InepStreamResult {
     rows_read: usize,
     upserted: usize,
     bairro_matches: usize,
     ref_year: i64,
-    count_by_mun: HashMap<String, usize>,
+    counts_by_mun: HashMap<String, InepMunCounts>,
 }
 
 fn ingest_inep_csv_stream<R: Read>(
@@ -140,14 +146,16 @@ fn ingest_inep_csv_stream<R: Read>(
         acessibilidade: usize,
         diferenciadas: usize,
         matriculas_basica: i64,
+        matriculas_basica_present: usize,
+        matriculas_basica_ausentes: usize,
         matriculas_creche: i64,
     }
 
     let mut rows_read = 0_usize;
     let mut upserted = 0_usize;
     let mut bairro_matches = 0_usize;
-    let mut ref_year: i64 = 2024;
-    let mut count_by_mun: HashMap<String, usize> = HashMap::new();
+    let mut found_ref_year: Option<i64> = None;
+    let mut counts_by_mun: HashMap<String, InepMunCounts> = HashMap::new();
     let mut agg_by_mun: HashMap<String, MunInfraAgg> = HashMap::new();
 
     let mut line_bytes = Vec::with_capacity(2048);
@@ -167,13 +175,14 @@ fn ingest_inep_csv_stream<R: Read>(
         rows_read += 1;
         let cols = parse_delimited_line(trimmed, delim);
 
-        if rows_read == 1
-            && let Some(ia) = i_ano
-            && let Some(yr) = cols.get(ia).and_then(|s| s.trim().parse::<i64>().ok())
-            && (2020..=2030).contains(&yr)
-        {
-            ref_year = yr;
+        let row_year = i_ano
+            .and_then(|ia| cols.get(ia))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|yr| (2020..=2035).contains(yr));
+        if let Some(yr) = row_year {
+            found_ref_year = Some(found_ref_year.map_or(yr, |cur| cur.max(yr)));
         }
+        let row_ref_year = row_year.or(found_ref_year).unwrap_or(2024);
 
         // Anti-Wald (P2): ingere escolas ativas (1), paralisadas (2) e extintas (3)
         // para não apagar rastros de fechamento/paralisação na análise territorial.
@@ -297,7 +306,7 @@ fn ingest_inep_csv_stream<R: Read>(
         let fid = format!("fac-inep-{co_ent}");
         let meta = json!({
             "inep_code": co_ent,
-            "reference_year": ref_year,
+            "reference_year": row_ref_year,
             "tp_dependencia": dep,
             "tp_situacao_funcionamento": sit_code,
             "operational_status": operational_status,
@@ -350,10 +359,11 @@ fn ingest_inep_csv_stream<R: Read>(
             ],
         )?;
         upserted += 1;
-        *count_by_mun.entry(mun.id.clone()).or_insert(0) += 1;
+        let mun_cnt = counts_by_mun.entry(mun.id.clone()).or_default();
         let agg = agg_by_mun.entry(mun.id.clone()).or_default();
         match sit_code {
             "1" => {
+                mun_cnt.active_schools += 1;
                 agg.active_schools += 1;
                 if has_agua {
                     agg.agua_potavel += 1;
@@ -373,14 +383,30 @@ fn ingest_inep_csv_stream<R: Read>(
                 if matches!(dif_code, "1" | "2" | "3" | "8") {
                     agg.diferenciadas += 1;
                 }
-                agg.matriculas_basica += enrollments.unwrap_or(0).max(0);
+                if i_mat.is_some() {
+                    if let Some(mat) = enrollments {
+                        agg.matriculas_basica += mat.max(0);
+                        agg.matriculas_basica_present += 1;
+                    } else {
+                        agg.matriculas_basica_ausentes += 1;
+                        mun_cnt.missing_matriculas_basica += 1;
+                    }
+                }
                 agg.matriculas_creche += mat_creche.max(0);
             }
-            "2" => agg.paralisadas += 1,
-            "3" => agg.extintas += 1,
+            "2" => {
+                mun_cnt.inactive_schools += 1;
+                agg.paralisadas += 1;
+            }
+            "3" => {
+                mun_cnt.inactive_schools += 1;
+                agg.extintas += 1;
+            }
             _ => {}
         }
     }
+
+    let ref_year = found_ref_year.unwrap_or(2024);
 
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
@@ -434,10 +460,17 @@ fn ingest_inep_csv_stream<R: Read>(
                 ));
             }
             if i_mat.is_some() {
+                if agg.matriculas_basica_present > 0 {
+                    metrics.push((
+                        "inep_matriculas_basica",
+                        agg.matriculas_basica as f64,
+                        "matriculas",
+                    ));
+                }
                 metrics.push((
-                    "inep_matriculas_basica",
-                    agg.matriculas_basica as f64,
-                    "matriculas",
+                    "inep_escolas_sem_matricula_qtd",
+                    agg.matriculas_basica_ausentes as f64,
+                    "escolas",
                 ));
             }
             if i_mat_cre.is_some() {
@@ -471,8 +504,88 @@ fn ingest_inep_csv_stream<R: Read>(
         upserted,
         bairro_matches,
         ref_year,
-        count_by_mun,
+        counts_by_mun,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inep_mun_provenance_db(
+    tx: &impl SqlExec,
+    tid: &str,
+    source_label: &str,
+    counts: InepMunCounts,
+    ref_year: i64,
+    source_url: &str,
+    payload_hash: Option<&str>,
+    now: &str,
+) -> StoreResult<bool> {
+    let total = counts.active_schools + counts.inactive_schools;
+    let meta = ProvenanceMeta {
+        source_total_records: Some(total as i64),
+        is_truncated: false,
+        reference_period: None,
+        is_provisional: false,
+        budget_basis: None,
+    };
+    if counts.active_schools > 0 {
+        let mut detail = format!(
+            "{} escolas e creches públicas ativas",
+            counts.active_schools
+        );
+        if counts.inactive_schools > 0 {
+            detail.push_str(&format!(" ({} paralisadas/extintas)", counts.inactive_schools));
+        }
+        if counts.missing_matriculas_basica > 0 {
+            detail.push_str(&format!(
+                ", {} sem QT_MAT_BAS",
+                counts.missing_matriculas_basica
+            ));
+        }
+        detail.push_str(&format!(" (Censo Escolar INEP {ref_year}) ingeridas em streaming."));
+        upsert_data_provenance_with_meta_db(
+            tx,
+            tid,
+            "B",
+            "inep_censo_escolar",
+            source_label,
+            "ingested",
+            Some(ref_year),
+            counts.active_schools as i64,
+            Some(source_url),
+            payload_hash,
+            &detail,
+            now,
+            &meta,
+        )?;
+        Ok(true)
+    } else {
+        let detail = if counts.inactive_schools > 0 {
+            format!(
+                "Microdados oficiais do Censo Escolar INEP {ref_year} processados com 0 escolas públicas ativas ({} paralisadas/extintas registradas; zero medido de escolas ativas).",
+                counts.inactive_schools
+            )
+        } else {
+            format!(
+                "Microdados oficiais do Censo Escolar INEP {ref_year} processados com 0 escolas públicas ativas para este município (zero medido)."
+            )
+        };
+        upsert_data_provenance_with_meta_db(
+            tx,
+            tid,
+            "B",
+            "inep_censo_escolar",
+            source_label,
+            "measured_zero",
+            Some(ref_year),
+            0,
+            Some(source_url),
+            payload_hash,
+            &detail,
+            now,
+            &meta,
+        )?;
+        Ok(false)
+    }
 }
 
 /// Sincroniza escolas e creches públicas reais do Censo Escolar INEP (`public_facilities`
@@ -551,8 +664,9 @@ pub async fn sync_inep_schools_db(
 
     let Some(ref data_path) = cached_file else {
         db.in_transaction(|tx| {
+            let meta = ProvenanceMeta::default();
             for m in &targets.list {
-                upsert_data_provenance_db(
+                upsert_data_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
@@ -565,6 +679,7 @@ pub async fn sync_inep_schools_db(
                     None,
                     "Modo offline sem microdados em data/raw/inep/ ou download.inep.gov.br temporariamente indisponível.",
                     &now,
+                    &meta,
                 )?;
             }
             Ok(())
@@ -667,49 +782,26 @@ pub async fn sync_inep_schools_db(
         let facilities_upserted = stream_res.upserted;
         let bairro_matches = stream_res.bairro_matches;
         let ref_year = stream_res.ref_year;
-        let count_by_mun = stream_res.count_by_mun;
+        let counts_by_mun = stream_res.counts_by_mun;
 
         let mut muns_ingested = 0_usize;
         let mut muns_measured_zero = 0_usize;
 
         for m in &targets.list {
-            let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
-            if cnt > 0 {
+            let counts = counts_by_mun.get(&m.id).copied().unwrap_or_default();
+            if record_inep_mun_provenance_db(
+                tx,
+                &m.id,
+                source_label,
+                counts,
+                ref_year,
+                &used_url,
+                payload_hash.as_deref(),
+                &now,
+            )? {
                 muns_ingested += 1;
-                upsert_data_provenance_db(
-                    tx,
-                    &m.id,
-                    "B",
-                    "inep_censo_escolar",
-                    source_label,
-                    "ingested",
-                    Some(ref_year),
-                    cnt as i64,
-                    Some(&used_url),
-                    payload_hash.as_deref(),
-                    &format!(
-                        "{cnt} escolas e creches públicas reais (Censo Escolar INEP {ref_year}) ingeridas em streaming."
-                    ),
-                    &now,
-                )?;
             } else {
                 muns_measured_zero += 1;
-                upsert_data_provenance_db(
-                    tx,
-                    &m.id,
-                    "B",
-                    "inep_censo_escolar",
-                    source_label,
-                    "measured_zero",
-                    Some(ref_year),
-                    0,
-                    Some(&used_url),
-                    payload_hash.as_deref(),
-                    &format!(
-                        "Microdados oficiais do Censo Escolar INEP {ref_year} processados com 0 escolas públicas ativas para este município (zero medido)."
-                    ),
-                    &now,
-                )?;
             }
         }
 
@@ -764,141 +856,54 @@ pub fn import_inep_schools_csv(db_path: &Path, csv_path: &Path) -> StoreResult<B
 
 /// Versão dual-SQL de [`import_inep_schools_csv`] operando sobre [`CivicSqlDb`].
 pub fn import_inep_schools_csv_db(db: &CivicSqlDb, csv_path: &Path) -> StoreResult<BatchImportReport> {
-    let raw = std::fs::read(csv_path)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV INEP {}: {e}", csv_path.display())))?;
-    let file_hash = sha256_hex(&raw);
-    let text = decode_latin1_or_utf8(&raw);
-    let mut lines = text.lines();
-    let header_line = lines.next().unwrap_or("");
-    let headers: HashMap<String, usize> = parse_csv_line_semicolon(header_line)
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| (h.trim().trim_start_matches('\u{feff}').to_uppercase(), i))
-        .collect();
-
-    let col = |name: &str| -> StoreResult<usize> {
-        headers
-            .get(name)
-            .copied()
-            .ok_or_else(|| StoreError::BadRequest(format!("Coluna INEP ausente: {name}")))
-    };
-    let i_cod = col("CO_ENTIDADE")?;
-    let i_nome = col("NO_ENTIDADE")?;
-    let i_mun = col("CO_MUNICIPIO")?;
-    let i_dep = col("TP_DEPENDENCIA")?; // 1=Federal, 2=Estadual, 3=Municipal, 4=Privada
-    let i_sit = headers.get("TP_SITUACAO_FUNCIONAMENTO").copied();
-    let i_end = headers.get("DS_ENDERECO").copied();
-    let i_bai = headers.get("NO_BAIRRO").copied();
-    let i_creche = headers.get("IN_COMUM_CRECHE").copied();
-
+    let file_hash = sha256_file(csv_path)?;
     db.init_schema()?;
-    let mut mun_by_ibge: HashMap<String, (String, String)> = HashMap::new();
-    for r in db.query_rows(
-        "SELECT ibge_code, id, parent_id FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
-        &[],
-    )? {
-        if let (Ok(code), Ok(id), Ok(pid)) = (r.get_string(0), r.get_string(1), r.get_opt_string(2)) {
-            mun_by_ibge.insert(code, (id, pid.unwrap_or_default()));
-        }
+    let targets = resolve_target_municipalities_db(db, None)?;
+    let mun_id_refs: Vec<&str> = targets.list.iter().map(|m| m.id.as_str()).collect();
+    let bairro_index = BairroIndex::load_for_municipalities_db(db, &mun_id_refs)?;
+    let mut auth_by_mun: HashMap<String, Option<String>> = HashMap::new();
+    for m in &targets.list {
+        auth_by_mun.insert(
+            m.id.clone(),
+            find_managing_authority_for_domain_db(db, &m.id, "educacao"),
+        );
     }
 
+    let source_label = "INEP/MEC — Censo Escolar (Escolas e Creches Públicas)";
     let now = utc_now_iso();
-    let (rows_read, rows_imported, touched_len) = db.in_transaction(|tx| {
-        let mut rows_read = 0_usize;
-        let mut rows_imported = 0_usize;
-        let mut touched: HashSet<String> = HashSet::new();
+    let f = File::open(csv_path)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV INEP {}: {e}", csv_path.display())))?;
 
-        for line in lines {
-            if line.trim().is_empty() {
-                continue;
-            }
-            rows_read += 1;
-            let fields = parse_csv_line_semicolon(line);
-            if let Some(is) = i_sit
-                && fields.get(is).map(String::as_str).unwrap_or("1").trim() != "1"
-            {
-                continue; // apenas escolas em atividade
-            }
-            let dep = fields.get(i_dep).map(String::as_str).unwrap_or("").trim();
-            let sphere = match dep {
-                "1" => "federal",
-                "2" => "state",
-                "3" => "municipal",
-                _ => continue, // pula escolas privadas
-            };
-            let co_mun = fields.get(i_mun).map(String::as_str).unwrap_or("").trim();
-            let Some((mun_tid, _state_tid)) = mun_by_ibge.get(co_mun) else {
-                continue;
-            };
-            let co_ent = fields.get(i_cod).map(String::as_str).unwrap_or("").trim();
-            let nome = fields.get(i_nome).map(String::as_str).unwrap_or("").trim();
-            if co_ent.is_empty() || nome.is_empty() {
-                continue;
-            }
-            let ftype = if i_creche.and_then(|i| fields.get(i)).map(String::as_str) == Some("1")
-                && normalize_pt_ascii(nome).contains("creche")
-            {
-                "daycare"
-            } else {
-                "school"
-            };
-            let addr = match (
-                i_end.and_then(|i| fields.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
-                i_bai.and_then(|i| fields.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()),
-            ) {
-                (Some(e), Some(b)) => format!("{e} — {b}"),
-                (Some(e), None) => e.to_owned(),
-                (None, Some(b)) => b.to_owned(),
-                (None, None) => String::from("Censo Escolar INEP"),
-            };
-            let fid = format!("fac-inep-{co_ent}");
-            tx.execute(
-                "INSERT INTO public_facilities (
-                    id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                    managing_authority_id, name, address, lat, lon, source_name, external_id,
-                    metadata_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, 'educacao', NULL, ?5, ?6, NULL, NULL,
-                           'INEP/MEC — Censo Escolar (Oficial)', ?7, '{}', ?8)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, updated_at = excluded.updated_at",
-                &[
-                    SqlParam::from(&fid),
-                    SqlParam::from(mun_tid),
-                    SqlParam::from(ftype),
-                    SqlParam::from(sphere),
-                    SqlParam::from(nome),
-                    SqlParam::from(&addr),
-                    SqlParam::from(co_ent),
-                    SqlParam::from(&now),
-                ],
-            )?;
-            rows_imported += 1;
-            touched.insert(mun_tid.clone());
-        }
-
-        for tid in &touched {
-            upsert_data_provenance_db(
+    let stream_res = db.in_transaction(|tx| {
+        let res = ingest_inep_csv_stream(
+            f,
+            tx,
+            &targets,
+            &bairro_index,
+            &auth_by_mun,
+            INEP_PORTAL_URL,
+            &now,
+        )?;
+        for (tid, &counts) in &res.counts_by_mun {
+            record_inep_mun_provenance_db(
                 tx,
                 tid,
-                "B",
-                "inep_censo_escolar",
-                "INEP/MEC — Censo Escolar (Escolas e Creches Públicas)",
-                "ingested",
-                Some(2024),
-                rows_imported as i64,
-                Some("https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/censo-escolar"),
+                source_label,
+                counts,
+                res.ref_year,
+                INEP_PORTAL_URL,
                 Some(&file_hash),
-                "Escolas e creches públicas reais importadas do Censo Escolar INEP.",
                 &now,
             )?;
         }
-        Ok((rows_read, rows_imported, touched.len()))
+        Ok(res)
     })?;
 
     Ok(BatchImportReport {
         source_code: String::from("inep_censo_escolar"),
-        rows_read,
-        rows_imported,
-        territories_touched: touched_len,
+        rows_read: stream_res.rows_read,
+        rows_imported: stream_res.upserted,
+        territories_touched: stream_res.counts_by_mun.len(),
         file_sha256: file_hash,
     })
 }
@@ -1059,6 +1064,90 @@ mod tests {
         assert_eq!(get_ind("inep_escolas_acessibilidade_pct"), 500_000);
         assert_eq!(get_ind("inep_matriculas_basica"), 5_000_000);
         assert_eq!(get_ind("inep_matriculas_creche_0_3"), 450_000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_inep_csv_delegates_to_streaming_preserves_inactive_year_and_missing_matriculas() {
+        let (base, db_path) = setup_axis_b_test_db("inep_import_delegate");
+        let csv_path = base.join("microdados_2025.csv");
+        // Linha 1 tem NU_ANO_CENSO vazio; linha 2/3 têm 2025; Recife tem 1 ativa sem QT_MAT_BAS + 1 paralisada;
+        // Campinas tem apenas 1 extinta (active_schools == 0 -> measured_zero na proveniência!)
+        std::fs::write(
+            &csv_path,
+            "NU_ANO_CENSO;CO_MUNICIPIO;CO_ENTIDADE;NO_ENTIDADE;TP_DEPENDENCIA;TP_SITUACAO_FUNCIONAMENTO;IN_INF_CRE;QT_MAT_BAS\n\
+             ;2611606;26901;ESCOLA ATIVA SEM MAT;3;1;0;\n\
+             2025;2611606;26902;ESCOLA PARALISADA;3;2;0;10\n\
+             2025;3509502;35901;ESCOLA EXTINTA CAMPINAS;3;3;0;0\n",
+        )
+        .expect("write csv");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        let rep = import_inep_schools_csv_db(&db, &csv_path).expect("import csv");
+        assert_eq!(rep.rows_read, 3);
+        assert_eq!(rep.rows_imported, 3);
+        assert_eq!(rep.territories_touched, 2);
+
+        let conn = open_connection(&db_path).expect("conn");
+        // Paralisada e extinta preservadas com metadata_json completo e NU_ANO_CENSO=2025
+        let meta_rec_par: String = conn
+            .query_row(
+                "SELECT metadata_json FROM public_facilities WHERE id = 'fac-inep-26902'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("paralisada");
+        let v_par: serde_json::Value = serde_json::from_str(&meta_rec_par).unwrap();
+        assert_eq!(v_par["operational_status"], "paralisada");
+        assert_eq!(v_par["reference_year"], 2025);
+
+        // Proveniência por município (records_count = active_schools, não total nacional)
+        let (rec_st, rec_cnt, rec_yr, rec_tot): (String, i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, records_count, reference_year, source_total_records FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'inep_censo_escolar'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("recife prov");
+        assert_eq!(rec_st, "ingested");
+        assert_eq!(rec_cnt, 1); // apenas 1 ativa, não 3!
+        assert_eq!(rec_yr, Some(2025));
+        assert_eq!(rec_tot, Some(2)); // 1 ativa + 1 paralisada
+
+        // Campinas só tem 1 extinta -> active_schools = 0 -> measured_zero
+        let (cam_st, cam_cnt, cam_tot): (String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT status, records_count, source_total_records FROM territory_data_provenance
+                 WHERE territory_id = 'br-sp-campinas' AND source_code = 'inep_censo_escolar'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("campinas prov");
+        assert_eq!(cam_st, "measured_zero");
+        assert_eq!(cam_cnt, 0);
+        assert_eq!(cam_tot, Some(1));
+
+        // Recife tem 1 ativa sem QT_MAT_BAS -> inep_escolas_sem_matricula_qtd == 1, e inep_matriculas_basica não fabricado
+        let sem_mat: i64 = conn
+            .query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'inep_escolas_sem_matricula_qtd' AND reference_year = 2025",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sem_mat");
+        assert_eq!(sem_mat, 10_000);
+        let mat_opt: Option<i64> = conn
+            .query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'inep_matriculas_basica' AND reference_year = 2025",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert!(mat_opt.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -528,12 +528,20 @@ pub async fn sync_anatel_db(
     } else {
         i64::from(chrono::Utc::now().year())
     };
-    let ref_period = if !fixa_stats.period.is_empty() {
-        fixa_stats.period.clone()
+    let ref_period_fixa = if !fixa_stats.period.is_empty() {
+        fixa_stats.period.as_str()
     } else {
-        movel_stats.period.clone()
+        movel_stats.period.as_str()
     };
-    let is_prov = !ref_period.ends_with("-12");
+    let ref_period_movel = if !movel_stats.period.is_empty() {
+        movel_stats.period.as_str()
+    } else {
+        fixa_stats.period.as_str()
+    };
+    let ref_period = ref_period_fixa.to_owned();
+    let is_prov_fixa = !ref_period_fixa.ends_with("-12");
+    let is_prov_movel = !ref_period_movel.ends_with("-12");
+    let is_prov_any = is_prov_fixa || is_prov_movel;
     let now = utc_now_iso();
     let src_name = "ANATEL Dados Abertos — Acessos Banda Larga & Móvel";
     let ind_sql = "INSERT INTO territory_indicators (
@@ -576,7 +584,7 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::Int(if is_prov_fixa { 1 } else { 0 }),
                             SqlParam::from(per),
                             SqlParam::from(&now),
                         ],
@@ -598,7 +606,7 @@ pub async fn sync_anatel_db(
                                 SqlParam::Int(yr),
                                 SqlParam::from(src_name),
                                 SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                                SqlParam::Int(if is_prov { 1 } else { 0 }),
+                                SqlParam::Int(if is_prov_fixa { 1 } else { 0 }),
                                 SqlParam::from(per),
                                 SqlParam::from(&now),
                             ],
@@ -624,7 +632,7 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_MOVEL_URL),
-                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
                             SqlParam::from(per),
                             SqlParam::from(&now),
                         ],
@@ -645,7 +653,7 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_MOVEL_URL),
-                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
                             SqlParam::from(per),
                             SqlParam::from(&now),
                         ],
@@ -667,7 +675,7 @@ pub async fn sync_anatel_db(
                                 SqlParam::Int(yr),
                                 SqlParam::from(src_name),
                                 SqlParam::from(ANATEL_MOVEL_URL),
-                                SqlParam::Int(if is_prov { 1 } else { 0 }),
+                                SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
                                 SqlParam::from(per),
                                 SqlParam::from(&now),
                             ],
@@ -690,7 +698,7 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(sombra_yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::Int(if is_prov_any { 1 } else { 0 }),
                             SqlParam::from(sombra_per),
                             SqlParam::from(&now),
                         ],
@@ -706,7 +714,7 @@ pub async fn sync_anatel_db(
                     source_total_records: Some(local_cnt as i64),
                     is_truncated: false,
                     reference_period: Some(&ref_period),
-                    is_provisional: is_prov,
+                    is_provisional: is_prov_any,
                     budget_basis: None,
                 };
                 upsert_data_provenance_with_meta_db(
@@ -963,6 +971,74 @@ mod tests {
         let next_hdr = format!("{next_yr}-03");
         let parsed_col = find_latest_ym_column(&[String::from("Código IBGE Município"), next_hdr.clone()]);
         assert_eq!(parsed_col.map(|(_, y, _)| y), Some(i64::from(next_yr)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn anatel_computes_is_provisional_independently_for_fixa_and_movel() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("capiba-anatel-prov-indep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache = tmp.join("anatel");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+
+        let make_zip = |path: &std::path::Path, entry: &str, content: &str| {
+            let f = std::fs::File::create(path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(content.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+        // Fixa fechada (2025-12) vs Móvel provisória (2026-06)
+        make_zip(
+            &cache.join("acessos_banda_larga_fixa.zip"),
+            "Acessos_Banda_Larga_Fixa_2025_Colunas.csv",
+            "Ano;Código IBGE Município;2025-12\n2025;2611606;1000\n",
+        );
+        make_zip(
+            &cache.join("acessos_telefonia_movel.zip"),
+            "Acessos_Telefonia_Movel_2026_2S_Colunas.csv",
+            "Ano;Código IBGE Município;Tecnologia Geração;2026-06\n2026;2611606;5G;2000\n",
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'populacao_total', 100000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(sync_anatel_db(&db, &tmp, false, false)).expect("sync");
+
+        let get_prov = |k: &str| -> i64 {
+            db.query_opt(
+                "SELECT is_provisional FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = ?1",
+                &[SqlParam::from(k)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        assert_eq!(get_prov("anatel_banda_larga_fixa_acessos"), 0);
+        assert_eq!(get_prov("anatel_banda_larga_por_100hab"), 0);
+        assert_eq!(get_prov("anatel_telefonia_movel_acessos"), 1);
+        assert_eq!(get_prov("anatel_acessos_4g_5g"), 1);
+        assert_eq!(get_prov("anatel_movel_por_100hab"), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
