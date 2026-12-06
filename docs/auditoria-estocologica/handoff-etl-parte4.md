@@ -148,3 +148,31 @@
 
 1. **ANEEL Dados Abertos (`DEC` & `FEC` por Município / Conjunto Elétrico):**
    - **Objetivo estocológico (Cap. 47 — margem vital energética e tempo de recuperação empírico $\mathrm{TTR}_{\mathrm{elec}}$ em campo):** Capturar Duração Equivalente de Interrupção (`DEC`) e Frequência Equivalente de Interrupção (`FEC`) oficiais da ANEEL para parametrizar empiricamente o custo de indisponibilidade/corte de carga (`c_imp` e risco de *brownout* no `SolarWatchdogEngine` / resiliência territorial) sem recorrer a constantes nominais arbitradas.
+
+---
+
+## 13. Bugs Verificados em Conectores — Bloco Cap. 48 (`DEC-094`)
+
+### 13.1 `[P1/ETL-BUG INÉDITO]` Compras.gov PNCP 14.133 (`compras_pgfn_tcu.rs:54, 469-475`): Pregão Eletrônico (`6`) contado como Dispensa
+- **Onde:** [compras_pgfn_tcu.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs#L54) e [compras_pgfn_tcu.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs#L469-L475) (`sync_compras_gov_14133_db`).
+- **Problema (Cap. 48 §7.7.3 — reclassificação e falsificação do indicador de exceção competitiva):** `COMPRAS_GOV_MODALIDADES` varre códigos **PNCP** (`6 = Pregão, 8 = Dispensa, 9 = Inexigibilidade, 4 = Concorrência`), porém `:472` filtra `i.codigo_modalidade == Some(6) || normalize_pt_ascii(&i.modalidade_nome).contains("dispensa")` (usando o código `6` do SIASG legado). Como consequência, **todo Pregão Eletrônico** capturado na API PNCP 14.133 infla `compras_gov_14133_dispensas_qtd`.
+- **Ação esperada:** Priorizar correspondência em `normalize_pt_ascii(&i.modalidade_nome).contains("dispensa")` quando `modalidade_nome` não estiver vazio e usar fallback `Some(8)` (código PNCP oficial de Dispensa) quando o nome vier ausente, mantendo cobertura específica em teste unitário do parser. *(Nota: os quantis/modalidades PNCP 14.133 já existem aqui — não duplicar em `pncp.rs`.)*
+
+### 13.2 `[P1/ETL-BUG INÉDITO]` TCM-BA (`tce_captura.rs:1798-1895`): resposta parcial `1/12` meses grava `is_truncated = false`
+- **Onde:** [tce_captura.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/tce_captura.rs#L1798-L1895) (`sync_tcm_ba_db`).
+- **Problema (Cap. 48 — validade de medição & captura-recaptura PNCP × TCM-BA):** O loop dispara 12 consultas mensais (`/api/licitacao`) e 4 trimestrais (`/api/despesa`); se 11 meses e os 4 trimestres falharem e apenas 1 mês responder HTTP `200`, `any_http_ok = true` (`:1818, 1838`) grava soma anual subestimada com `is_truncated: false` (`:1879`) e status `"ingested"` / `"measured_zero"` (`:1890`).
+- **Ação esperada:** Contabilizar janelas esperadas vs. respondidas (`failed_slices > 0`) para marcar `is_truncated = true` e bloquear emissão de `"measured_zero"` sempre que qualquer fatia mensal/trimestral esperada tiver falhado.
+
+### 13.3 `[P2/ETL-BUG INÉDITO]` Querido Diário (`eixo_f_ouvidorias.rs:813, 847, 853, 868-872`): `2026` fixo, escala não checada e `"measured_zero"` sem scraper OKBR
+- **Onde:** [eixo_f_ouvidorias.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/eixo_f_ouvidorias.rs#L813-L872) (`persist_querido_diario_db`).
+- **Problemas:**
+  1. `ref_year = 2026_i64` (`:813`) e `"2026"` (`:853`) estão fixos em código em vez de derivar da data corrente / `availability_date`.
+  2. Usa `scale_metric_x10000` (`:847`) em vez de `checked_scale_metric_x10000`.
+  3. Municípios sem raspador voluntário da OKBR (`city.level == 0 && city.total_urls == 0`) recebem `"measured_zero"` (`:871`), confundindo ausência de cobertura de coletor com inexistência de Diário Oficial — o status canônico em [postgres_adapter/territory.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/postgres_adapter/territory.rs#L3003) é `"connector_pending"`.
+
+---
+
+## 14. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 48 — `DEC-094`)
+
+1. **INEP — Taxa de Participação no SAEB + Taxas de Rendimento / Fluxo Escolar (Aprovação, Reprovação e Abandono — dados abertos sem chave):**
+   - **Objetivo estocológico (Cap. 48 §7.7.2 — análogo brasileiro de TAAS × NAEP contra *teaching-to-the-test* e exclusão seletiva):** Cruzar `taxa_participacao_saeb` e fluxo escolar por município/escola com o IDEB para detectar retenção/exclusão estratégica de alunos no dia da avaliação (`taxa_participacao < 80%`) ou aprovação automática descolada de proficiência, exposto **estritamente como selo diagnóstico lateral fora de `s_epi_ppm`** (para evitar que o próprio auditor vire alvo de Goodhart).

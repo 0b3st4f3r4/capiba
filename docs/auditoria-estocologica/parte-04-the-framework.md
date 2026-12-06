@@ -230,3 +230,40 @@ Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-stor
 
 ### Próximo Passo
 - Avançar para o **Filter III** iniciando pelo **Cap. 48 (`48-reactive-worlds-performativity-goodhart.md`)**.
+
+---
+
+## 9. Cap. 48 — Reactive Worlds: Causal Invariance, Performativity, and Goodhart's Law (`48-reactive-worlds-performativity-goodhart.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#225`) × `@capiba-architect` (`#226`) × DeepSeek (`task-7402`) × `@cross-verifier` Claude (`#227`).  
+**Decisões `/grill-me` aprovadas:** `DEC-091` (`CAP-48-1..5` completos na **Wave 4C** ao fim do Filter III + PODA de `Integrity`/`differential_sign` e 5 primitivas sem substrato), `DEC-092` (âncora `YYYY-MM|checkpoint_root` pós-assinatura + janela `audit_ym`/`prev_ym` + exposição UI `scopedSpots`), `DEC-093` (fila editorial do `stochology` em `48:307` e `appendix-c-sources.md`), `DEC-094` (handoff ETL §§13–14 + avanço ao Cap. 49).
+
+### Lente 1 — O que ressoa no Capiba (Gate 1 ex-ante $g_{\text{ex-ante},t}$ · $T_6$ · $S_{\mathrm{gov}}$)
+- **Separação auditoria × KPI operacional (`48:315-318`, análogo TAAS vs. NAEP):** `splitting_clusters`, `threshold_bunching` e `s3star_brier` já vivem em [diagnostics.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/diagnostics.rs) fora do cômputo de `s_gov_ppm` ([official_index.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/official_index.rs)), evitando transformar a métrica de auditoria em KPI imediato de ranking.
+- **Guarda contra *lookahead* e quórum estatístico (`DEC-071`, `P1-3B3`):** `BUNCHING_MIN_QUORUM = 20` contém falsos positivos sob $H_0$ e `lakehouse_sync.rs:2588` já filtra contratos alterados após a vistoria (`lookahead_excluded_n`).
+
+### Lente 2 — O que não cabe (`PODA` — `DEC-091`)
+- **`crates/capiba-stoch/src/math/governance.rs:57-89, 123-150`:** apenas `Bitemporal` (`:13-53`) está ativo em produção ([iceberg.rs:1087, 1366](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/iceberg.rs#L1087)); `Integrity`, `DifferentialSign`, `differential_sign` e `signed_differential` têm 0 callers em produção e **não** devem acoplar `reputation.rs` (preservando Codd `ApplicableUnknown`).
+- **PODA de 5 primitivas teóricas no Capiba agora:** (1) Chow-$F$ ICP (`48:172-177`, premissas quebram sob $\varepsilon \ne 0$); (2) discrepância GP Kennedy–O'Hagan (`48:180-191`); (3) intervalos `PN`/`PS`/`PNS` de Tian–Pearl (`48:195-205`, exigem margens experimentais/RCTs); (4) otimizador/contrator performativo $\theta_{\mathrm{PS}}, \theta_{\mathrm{PO}}, \kappa_{\mathrm{RRM}}$ (`48:213-239`); e (5) validação cruzada CORP-PAV out-of-fold (`48:142-151`) enquanto a série histórica de vistorias S3* tiver $n < 200$ e preditores binários discretos.
+
+### Lente 3 — Candidatos aprovados para a **Wave 4C** no `capiba` (`DEC-091`, `DEC-092`)
+1. **`[P1]` `CAP-48-1` (`capital.rs`, `lakehouse_sync.rs`, `diagnostics.rs`, `web/js/capital.js`):**
+   - Ancorar `epoch_key` de *spot-checks* a compromisso público pós-assinatura já persistido (`YYYY-MM|checkpoint_root`, fallback `YYYY-MM`) para torná-lo imprevisível no ato `t_sign` sem quebrar replay determinístico / `ForkManifest` nem a listagem pública em `web/js/capital.js` (conforme apontado por `#227` e DeepSeek contra falso "commit-reveal" sem estado secreto).
+   - Corrigir o desalinhamento de alvo (`lakehouse_sync.rs:2620-2625` vs. `:2639`): usar época mensal `YYYY-MM` no relatório e avaliar `is_spot_check` no Brier aceitando `audit_ym` ou `prev_ym(audit_ym)`, além de exibir amostra dos `scopedSpots` no card de `web/js/capital.js:374`.
+2. **`[P1]` `CAP-48-2` (`reputation_repo.rs:890-913, 1105-1123` + `postgres_adapter/territory.rs:458-484`):**
+   - Eliminar o vetor de gaming cosmético $x_{\mathrm{game}}$ e seu bug espelhado (`#227`): selecionar `signal_id` nas queries SQLite e Postgres de `authority_events`, montar conjuntos `responded_signals` e `contested_signals`, computando `responses_total = responded.union(&contested).count()` e `contested_responses = contested.len()` (no máx. 1 voto por sinal, garantindo $0 \le C \le R_{\mathrm{total}}$ sem spam no mesmo `signal_id`).
+3. **`[P1]` `CAP-48-3` (`lakehouse_sync.rs:2613-2636`, `diagnostics.rs:90-114, 329-410`, `web/js/capital.js:412`):**
+   - Remover `ObservabilityStatus::UnverifiedHighValueSilence` de `ex_ante_alert` em `lakehouse_sync.rs:2615` (`A-mark` / ausência de vistoria não é previsão `forecast_ppm = 1_000_000`) e passar `PaidDisbursementState::UnknownSourceOmitted` quando `paid_cents == 0` no PNCP (`:2599`).
+   - Expor `beats_climatology = brier_ppm < uncertainty_ppm && resolution_ppm > 0` (Brake 1, `48:151`) e métrica separada `spot_check_brier_ppm: Option<i64>` em `MurphyBrierReport`.
+   - Reutilizar em `web/js/capital.js:412` o mesmo predicado da linha `:239` (exibindo `"Desembolso não informado pela fonte"` quando `paid_value_brl == 0` no PNCP).
+4. **`[P2]` `CAP-48-4` (`diagnostics.rs:191-318`):** agrupar `detect_contract_splitting` por raiz `cnpj_root_8` (8 dígitos para CNPJs PJ de 14 dígitos) para conter evasão por filiais e calcular bunching territorial local quando `evaluated_band_n >= 20`.
+5. **`[P2]` `CAP-48-5` (`harness.rs:582-635`):** injetar alertas do `GoldDiagnosticsReport` apenas como contexto lateral *read-only* (`archive_blind_spots` / `fde_conflicts`), sem alterar `t6_score` nem `s_gov_ppm`.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-093` — consolidar ao fim da Parte IV)
+`check_style_and_citations.py` passou (`0 Blocking / 1 ADVISORY` em `48:307` `'Moreover,'`; álgebra 100% exata — supostas "premissas silenciosas" de `#225` já constam explícitas em `48:172` e `48:229`, conforme refutado por `@cross-verifier` `#227`):
+1. **`book-src/48-reactive-worlds-performativity-goodhart.md:307`:** substituir `'Moreover,'` (`ADVISORY`).
+2. **`book-src/appendix-c-sources.md`:** adicionar os 3 epônimos sem ano ausentes (`Berkson` de `48:166,168`, `Chow` de `48:174,262` e `Black–Scholes` de `48:243`).
+
+### Lente 5 — Handoff ETL (`DEC-094`) & Próximo Passo
+- Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§13–14 os conectores `compras_pgfn_tcu.rs:54, 469-475` (`[P1]` Pregão `6` somado em `dispensas_qtd`), `tce_captura.rs:1798-1895` (`[P1]` TCM-BA `1/12` meses com `is_truncated = false`), `eixo_f_ouvidorias.rs:813, 847, 868-872` (`[P2]` Querido Diário `2026` fixo / `"connector_pending"`) e a oportunidade **INEP SAEB Participação + Fluxo Escolar** (selo lateral fora de `s_epi_ppm`).
+- Avançar para o **Cap. 49 (`49-moral-luck-apt-agency-institutions.md`)**.
