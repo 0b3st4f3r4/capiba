@@ -176,3 +176,32 @@
 
 1. **INEP — Taxa de Participação no SAEB + Taxas de Rendimento / Fluxo Escolar (Aprovação, Reprovação e Abandono — dados abertos sem chave):**
    - **Objetivo estocológico (Cap. 48 §7.7.2 — análogo brasileiro de TAAS × NAEP contra *teaching-to-the-test* e exclusão seletiva):** Cruzar `taxa_participacao_saeb` e fluxo escolar por município/escola com o IDEB para detectar retenção/exclusão estratégica de alunos no dia da avaliação (`taxa_participacao < 80%`) ou aprovação automática descolada de proficiência, exposto **estritamente como selo diagnóstico lateral fora de `s_epi_ppm`** (para evitar que o próprio auditor vire alvo de Goodhart).
+
+---
+
+## 15. Bugs Verificados em Conectores — Bloco Cap. 49 (`DEC-098`)
+
+> **Nota transversal INEP -> Store (Anti-Wald, `DEC-032(a)`):** O conector [inep.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/inep.rs#L303-L351) já grava corretamente `operational_status` em 100% do `metadata_json` das escolas (`ativa`, `paralisada`, `extinta`), mas o consumidor no store ([official_index.rs:691](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/official_index.rs#L691) e [postgres_adapter/territory.rs:855](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/postgres_adapter/territory.rs#L855)) soma todas as escolas sem filtrar `operational_status`. Esse filtro JSON-safe entrará na **Wave 4C** no próprio store.
+
+### 15.1 `[P1/ETL-BUG INÉDITO]` Câmara dos Deputados (`camara.rs:240, 285-295, 320-324, 378-392, 455`): deputados licenciados/cassados nunca desativados e corte silencioso em `page >= 20`
+- **Onde:** [camara.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/camara.rs#L240) e [camara.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/camara.rs#L285-L392).
+- **Problemas (Cap. 49 — roteamento algedônico e precisão de mandato em exercício):**
+  1. `ON CONFLICT(id) DO UPDATE SET ... active = 1` (`:294`) e upsert em `mandates` (`:384`) **nunca desativam ou encerram** deputados que deixaram a lista ativa da 57ª legislatura (licença, renúncia, cassação ou troca por suplente), acumulando `> 513` mandatos ativos simultaneamente.
+  2. O loop HTTP para em `page >= 20` (`:240`) sem propagar `is_truncated = true`, e `:455` grava `reference_year = Some(2026)` fixo.
+- **Ação esperada:** Só desativar (`active = 0`) gabinetes/mandatos da legislatura ausentes de `seen_ids` quando `!is_truncated` e **estritamente escopado ao `uf_filter` ativo** (para não apagar os demais 26 estados quando sincronizar apenas 1 UF!), propagar `is_truncated` se atingir teto de páginas e derivar `reference_year` da data efetiva.
+
+### 15.2 `[P2/ETL-BUG INÉDITO]` CKAN Federado (`ckan_federated.rs:21, 256-269, 291-315, 371-422, 458`): `status_show` gravando `"ingested"` com 0 registros e cache corrompido
+- **Onde:** [ckan_federated.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ckan_federated.rs#L256-L458).
+- **Problemas:**
+  1. Quando `datasets_count == None` no fallback `status_show`, grava `"ingested"` com `records_count = 0` (`:373, 414-416`).
+  2. O cache (`:256-269`) grava qualquer endpoint fallback sob `{slug}_package_search.json` e ao recarregar fabrica URL `package_search?rows=0` (`:262`).
+  3. Usa `scale_metric_x10000` sem verificação de finitude/faixa (`:388, 458`).
+
+---
+
+## 16. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 49 — `DEC-098`)
+
+1. **MTE / SIT — "Lista Suja" do Trabalho Análogo à Escravidão (`cadastro_de_empregadores.csv`, aberto sem chave):**
+   - **Objetivo estocológico (Cap. 49 §8.3.1 — responsabilidade corporativa e *clawback* contra exportação de risco trabalhista):** Cruzar por `cnpj_root_8` (ou CPF mascarado/PJ empregador) contra `contractors` do PNCP em `contract_links.rs`, complementando CEIS/CNEP/CEPIM da CGU com **Zero PII de trabalhadores**.
+2. **MDHC — Dados Abertos Disque 100 & Ligue 180 (agregados municipais por `ibge7` e grupo vulnerável, sem chave):**
+   - **Objetivo estocológico (Cap. 49 §8.2.2 + `DEC-033` + `privacy.rs:12`):** Contrastar volume agregado municipal (100% Zero-PII) de denúncias nacionais de violação contra crianças/idosos/mulheres frente à capacidade instalada de Conselhos Tutelares (`SIPIA`) e CREAS (`SUAS`), identificando descompassos silenciosos de canal local.

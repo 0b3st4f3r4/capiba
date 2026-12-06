@@ -267,3 +267,41 @@ Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-stor
 ### Lente 5 — Handoff ETL (`DEC-094`) & Próximo Passo
 - Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§13–14 os conectores `compras_pgfn_tcu.rs:54, 469-475` (`[P1]` Pregão `6` somado em `dispensas_qtd`), `tce_captura.rs:1798-1895` (`[P1]` TCM-BA `1/12` meses com `is_truncated = false`), `eixo_f_ouvidorias.rs:813, 847, 868-872` (`[P2]` Querido Diário `2026` fixo / `"connector_pending"`) e a oportunidade **INEP SAEB Participação + Fluxo Escolar** (selo lateral fora de `s_epi_ppm`).
 - Avançar para o **Cap. 49 (`49-moral-luck-apt-agency-institutions.md`)**.
+
+---
+
+## 10. Cap. 49 — Moral Luck, Apt Agency, and Institutional Design (`49-moral-luck-apt-agency-institutions.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#228`) × `@capiba-architect` (`#229`) × DeepSeek (`task-7471`) × `@cross-verifier` Claude (`#230`).  
+**Decisões `/grill-me` aprovadas:** `DEC-095` (pacote limpo para **Wave 4C**: `CAP-49-2` + `CAP-49-4` + `CAP-49-5` + filtro SQLite/PG de escolas INEP fechadas + PODA das 5 primitivas pesadas), `DEC-096` (manter isolamento de branch e diferir `DEC-025`/`DEC-033` para lote imediato pós-merge de sinais com critérios objetivos de aceite/teste), `DEC-097` (manter `49-moral-luck-apt-agency-institutions.md` intacto e enfileirar `DEC-026` em `crates/stoch-math/src/governance.rs` no lote Parte IV), `DEC-098` (handoff ETL §§15–16 + avanço ao Cap. 50).
+
+### Lente 1 — O que ressoa no Capiba (Gates 2 *kairós* & 3 *ex-post* · $T_7$ · $S_{\mathrm{gov}}$)
+- **`Level1Cue` (10 bits/s, Zheng & Meister 2025), `AllostaticCareLedger` & `CustodyLedger` (`49:161, 260-275`):** a separação tripartite $\mathcal{O}_{\mathrm{gov}} = \min(g_{\text{ex-ante}}, g_{\mathrm{kairos}}, g_{\text{ex-post}})$ já espelha o `Level1Cue` em 1 byte + canal algedônico sem desconto + `CustodyLedger` em `redb` com checkpoints HMAC/PQC e `merkle_anchors`.
+- **Cofre Temporal & Zero-PII (`web/js/vault.js:30-37`):** a PWA já gera semente Ed25519 efêmera CSPRNG por selo e `reporter_pseudonym_hash` já foi suprimido dos endpoints públicos (`/api/signals`, `/api/ledger/verify`), alinhando com a proteção pré-retaliação (`49:203`).
+
+### Lente 2 — O que não cabe (`PODA` — `DEC-095`)
+- **PODA de 5 primitivas teóricas sem substrato operacional no Capiba:** (1) fórmulas $\tau_{\mathrm{detect}}/\delta^\star/a^\star_{\mathrm{skill}}$ + *mixture e-process*/*e-CUSUM* (`49:195-199, 311-316`); (2) scores numéricos $\Delta_{\mathrm{scapegoat}}$ / $\mathrm{DB}_t$ (`49:218-222`); (3) paridade algébrica de Chouldechova por atributos demográficos sensíveis (proibida pelo desenho Zero-PII — manter apenas estratificação territorial aberta); (4) fila cognitiva $GI/G/1$ de Kingman (`49:264-270`); e (5) decibans Turing–Good $W$ / testes $\mathrm{LR}=1$ em amostras S3* reduzidas.
+- **PODA de código morto:** `federation.rs:783-789, 821-836` (`build_drilldown_retrospective_audit(&[current_step])`) passa sempre fatia de tamanho `1` para função que exige `len >= 2`, retornando `None` em 100% das chamadas.
+
+### Lente 3 — Candidatos aprovados para a **Wave 4C** (`DEC-095`) e Fila Pós-Merge (`DEC-096`)
+1. **`[P1]` Filtro Anti-Wald INEP (`inep.rs:303` -> `official_index.rs:691` & `postgres_adapter/territory.rs:855` — LIMPOS):**
+   - `inep.rs` já armazena `operational_status` (`paralisada`, `extinta`) em `metadata_json`, porém as queries de contagem em `public_facilities` somavam todas as escolas/creches como ativas, inflando `schools_per_10k_youth_x100` e `s_epi_ppm`.
+   - **Guarda `[P0]` do `@cross-verifier` (`#230`):** sementes/testes e fontes não-INEP possuem `metadata_json = '{}'` (`NULL` na extração JSON), onde `NULL NOT IN (...)` zeraria todas essas escolas! Usar obrigatoriamente `COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta')` em SQLite e equivalente seguro (`metadata_json LIKE '{%' ... ::jsonb ->> 'operational_status'`) em Postgres.
+2. **`[P1]` `CAP-49-2` (`DEC-026` — `iceberg.rs:1077-1098, 1338-1370` + `capiba-stoch/math/governance.rs` + `iceberg_parquet.rs` — LIMPOS):**
+   - Desacoplar `s_gov_ppm` da sorte moral fiscal/truncamento PNCP: remover `(None, Some(bt)) => Some(bt)` e `g.min(bt)` em `iceberg.rs:1094-1096` (`let s_gov_ppm = s_gov_base;`), preservando `bitemporal_responsibility_ppm` + `bitemporal_ex_ante/kairos/ex_post_ppm` + novo `bitemporal_binding_phase: Option<String>` (`Bitemporal::binding_phase`) como diagnósticos ortogonais (inclusive na evolução retrocompatível do Parquet via `schema.index_of`).
+   - Manter `bitemporal_kairos_ppm = None` quando `ctr_paid == 0` (sem imputar `SCALE`, Codd estrito).
+3. **`[P1]` `CAP-49-4` (`DEC-037(b)` — `routes/vault.rs:22-77`, `vault_repo.rs`, `postgres_adapter/vault_notif_fed.rs` — LIMPOS):**
+   - Sem tocar `SealVaultInput`/`dto.rs`/`conformance.rs:409` (`[P0-A]`): aceitar `valid_ts: Option<u64>` via struct local `#[serde(flatten)]` em `routes/vault.rs`, validar `eff_valid_ts <= now_ts` (HTTP `400` antes de consumir nonce), gravar `append_control(eff_valid_ts, now_ts, ...)` e retornar `custody_seq`/`valid_ts`/`tx_ts`.
+   - Preservar `sealing_pubkey_hex` intacta para verificabilidade PQC pública (refutando hasheamento sugerido em `#229`); atualizar tanto `vault_repo.rs` quanto `postgres_adapter/vault_notif_fed.rs` (`[P0-B]`) com `externally_anchored: bool` (`ledger_checkpoints.external_anchor_ref IS NOT NULL`) + `custody_mirrored: bool` em `verify_vault_handler` mantendo `valid: bool` intacto (`conformance.rs:424`).
+4. **`[P2]` `CAP-49-5` (`routes/federation.rs:783-836` + `web/js/capital.js:357-359` — LIMPOS):** podar ramo inalcançável de `RetrospectiveAudit` de 1 passo e adicionar contagens em frequências naturais de Gigerenzer (`49:278`) no painel de Brier S3* em `web/js/capital.js`.
+5. **Fila Pós-Merge Obrigatória (`DEC-096` — `DEC-025` & `DEC-033`, depende de arquivos de sinais/schema atualmente em outra frente):**
+   - `DEC-025`: habilitar `ReopenResolved` (`resolved_confirmed -> reopened`) com *cooldown*, nova evidência e quórum, acoplado em teste de integração real a `CustodyLedger::append_counter_inductive_reopen` (`REOPEN_LOG` não-vazio).
+   - `DEC-033`: habilitar `trust_tier = "mediated_institutional"` (OSC/SUAS/Conselho Tutelar Ed25519 + rate-limit + custódia + guarda de `privacy.rs`), **exigindo teste anti-colusão** que proíba contar SUAS e Conselho Tutelar do mesmo município como fontes independentes sem corroboração cidadã/externa para `AlgedonicHalt` (atendendo crítica do DeepSeek `task-7471`).
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-097` — consolidar ao fim da Parte IV)
+- `49-moral-luck-apt-agency-institutions.md:1-342` passou nos oráculos (`0 Blocking / 0 Advisory`, álgebra e citações `100%` exatas) e permanece **100% intacto**.
+- **`DEC-026` (`crates/stoch-math/src/governance.rs:13-53`):** enfileirar método puro retrocompatível `Bitemporal::binding_phase(self) -> Option<BitemporalPhase>` (`None` em empate entre fases) + precisão na docstring de `ex_post()` explicitando custódia/distinguibilidade (`49:138`) em oposição a *outcome bias* ($Y_{t+1}$).
+
+### Lente 5 — Handoff ETL (`DEC-098`) & Próximo Passo
+- Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§15–16 os conectores `camara.rs` (`[P1]` desativação escopada a `!is_truncated` + `uf_filter`), `ckan_federated.rs` (`[P2]`), a nota INEP -> store e as oportunidades **MTE "Lista Suja"** (`cnpj_root_8`, Zero-PII) e **MDHC Disque 100 / Ligue 180** (agregados `ibge7`, Zero-PII).
+- Avançar para o **Cap. 50 (`50-methodological-families-reflexivity.md`)**.
