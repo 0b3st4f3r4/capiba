@@ -152,3 +152,39 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
 - **Travas obrigatórias (`70:59-61` anti-Campbell):**
   1. Exposição **estritamente fora de `s_epi_ppm`**, exclusivamente como selo diagnóstico lateral ao lado de `taxa_participacao_saeb` (`parte4 §14`).
   2. Registrar flag explícita de ruptura metodológica pré/pós-2020 (mudança do corte etário pela Resolução CNE/CEB 2/2018 alterando `TDI` sem alteração de fluxo real) e nota documental de que `Abandono` no Censo Escolar é **autodeclarado pela escola** (não equivale à evasão medida).
+
+---
+
+## §5 — Estrato V (`L21`–`L25`): Custódia, Tafonomia de Portais, `CARE`/`FPIC` & Subnotificação (`DEC-120`, `DEC-122`)
+
+### Fase 5A — Correções de Regressão em Conectores Existentes
+
+#### 5.1 `[P1/ETL-BUG | L23+L24]` TCE-PE Contratos (`tce_captura.rs:158-184, 312-369, 414-430`)
+- **Onde:** [tce_captura.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/tce_captura.rs#L312-L369).
+- **Manter intacto:** aceitação de `AnoContrato` vazio em `parse_tce_pe_contracts_by_mun` (`:166`), pois as queries de `:324` e `:349` já filtram `?AnoContrato={year}` na URL e o campo pode vir omitido/nulo na resposta da API.
+- **Corrigir `[P1]` (falsos `"measured_zero"` que corrompem séries `L23`):**
+  1. **Modo bulk (`:333-341`):** se `Municipios!json` falhar (`pe_names_by_ibge` vazio) ou houver divergência ortográfica (`"São Caitano"` vs. `"São Caetano"`), `by_mun.get(...)` cai em `unwrap_or_default()` e grava `0` contratos com `"measured_zero"` em `:414`. Exigir `pe_names_by_ibge.contains_key(ibge) && !truncated` (ou fallback para consulta individual por `Municipio` / status `"source_unavailable"` quando não houver garantia de correspondência).
+  2. **Modo fallback (`:355-366, 414`):** `:355` descarta `_trunc` quando `by_mun` retorna vazio; além disso `:414` emite `"measured_zero"` mesmo quando `agg.truncated == true`. Propagar `agg.truncated |= trunc` e gravar `source_unavailable` (sem gravar métrica `0.0`) sempre que `agg.count == 0 && agg.truncated`.
+- **Poda confirmada (`DEC-120`):** NÃO adicionar série numérica separada `querido_diario_inicio_acervo_ano` em `eixo_f_ouvidorias.rs:751-764` (`availability_date` já persiste em `ProvenanceMeta.reference_period` em `:863`).
+
+---
+
+### Fase 5B — Novas Fontes Inéditas de Arquivo, Reclassificação & `CARE`/`FPIC` (`L21`, `L24`)
+
+> Já cobertos no codebase e **não duplicar**: mortalidade infantil SIM (`outcomes.rs:25`), Censo 2022 Tabelas `9578`/`9718` Quilombola/Indígena (`ibge_extras.rs:32-35`), CGU Fala.BR e-Ouv e Querido Diário `/cities` (`eixo_f_ouvidorias.rs`).
+
+#### 5.2 `[DADO | L24]` DATASUS SIM — Óbitos por Causas Mal Definidas (Cap. XVIII CID-10 `R00–R99`)
+- **Objeto estocológico (`74` — Reclassificação intra-schema & supressão):** proporção anual de óbitos classificados em `R00–R99` (*garbage codes*) por município como auditor lateral da qualidade de registro civil e provável subnotificação institucional.
+- **Travas obrigatórias:**
+  1. Agregar **estritamente por município de residência (`CODMUNRES`, `ibge7`), nunca por município de ocorrência (`CODMUNOCOR`)**, evitando distorção por transferências hospitalares entre polos e cidades-dormitório.
+  2. Manter **estritamente fora de `s_vital_ppm`** (selo diagnóstico de qualidade informacional).
+
+#### 5.3 `[DADO | L21+L24]` FUNAI (Terras Indígenas) + INCRA / Fundação Cultural Palmares (Comunidades Quilombolas)
+- **Objeto estocológico (`71:71-79` — Governança `CARE`/`FPIC` sobre camadas geográficas):** presença oficial reconhecida em bases abertas agregada por `ibge7` (Zero-PII; sem expor polígono ou localização fina sem mediação comunitária).
+- **Travas obrigatórias:**
+  1. Persistir `as_of_date` da extração e rótulo tipado de governança `CARE`/`FPIC`.
+  2. **Proibição expressa:** nunca inferir `"NotConsulted"` a partir de ausência de registro em dumps abertos com defasagem de atualização (apenas restrição explícita ou presença territorial sinalizada para aviso comunitário).
+
+#### 5.4 `[DADO | L24]` CGU Fala.BR / e-SIC (Pedidos LAI) + Snapshots Seletivos `BronzeCas` do `Querido Diário` (`/gazettes`)
+- **CGU Fala.BR e-SIC (LAI — distinto de e-Ouv já ingerido):** métricas agregadas de transparência passiva por município (`taxa_atendimento_lai`, `negativas_sigilo_pct`, `tempo_medio_resposta_dias`, Zero-PII) preservando guarda `Inapplicable` (órgão não aderente) vs. `MeasuredZero` idêntica à de `eixo_f_ouvidorias.rs:545-577`.
+- **`Querido Diário /gazettes` -> `LocalFsBronzeCas` (`bronze.rs:78-159`):** arquivamento seletivo SHA-256 de extratos contratuais e atos normativos oficiais (com **teto estrito de bytes/itens por município e janela**, evitando explosão de disco) como custódia contra desativação ou remoção silenciosa de portais municipais (`MIMDES 2006`).

@@ -160,3 +160,47 @@
 ### 5. O que verificamos & Handoff ETL (`handoff-etl-parte5.md`, `DEC-118`)
 
 - Refutação factual de SSRF no BYOK (`security.rs:790-925` + `llm.rs:300-313` já fazem *fail-closed* DNS + pinagem anti-TOCTOU, mantendo `[P1]` pelo vetor de DoS em streaming sem limite de bytes); `capiba-etl/src/main.rs:1572-1583` confirmou que `import_inep_schools_csv_db` é caminho ativo da CLI `--import-inep`. Pacote completo de `inep.rs` + **InfoDengue** + **INEP Rendimento/TDI** registrado em [handoff-etl-parte5.md](handoff-etl-parte5.md) §4.
+
+---
+
+## Estrato V — Linguagem, Epigrafia, Tafonomia, Arquivo Crítico & Recuperação (`L21`–`L25`, Caps. `71`–`75`, Âncora `T3Archive`)
+
+> **Tríade (`DEC-006`):** `@stoch-reader` (`Gemini`) × `@capiba-architect` (`Claude`) × `deepseek-flash` (`DeepSeek`, 4096 tok) × `@cross-verifier` (`Claude Opus 5.5 High`).  
+> **Decisões aprovadas (`/grill-me`):** `DEC-119`, `DEC-120`, `DEC-121`, `DEC-122`.
+
+### 1. O que aprendemos / o que ressoa no `capiba`
+
+- **`L25` (Ecologia da Mídia, `MAD` & `LocalHybridVectorStore`):** Em [`lakehouse_sync.rs:1877-2080`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/lakehouse_sync.rs#L1877-L2080), 100% dos produtores de `upsert_chunks` ingerem exclusivamente registros OLTP oficiais e sinais coletivos sanitizados — zero saída de LLM retorna ao índice vetorial ou à camada Bronze, prevenindo colapso recursivo de modelo (`MAD`) por construção. Em [`vector.rs:738-884`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/vector.rs#L738-L884), `LocalHybridVectorStore::hybrid_search_sync` já deduplica `query_tokens`, calcula IDF não-negativa (`ln(... + 1.0)`) sobre toda a coleção, impõe `NoGroundedEvidence` (zero Top-K forçado) e aplica guarda anti-vazamento lexical.
+- **`L24` (Custódia Anti-Takedown & Codd Zero vs. Inaplicável):** [`bronze.rs:78-159`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/bronze.rs#L78-L159) (`LocalFsBronzeCas`) persiste blobs imutáveis por SHA-256 com verificação criptográfica em `get_verified_sync` contra desaparecimento/alteração de portais públicos (`MIMDES 2006`); [`eixo_f_ouvidorias.rs:545-577`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/eixo_f_ouvidorias.rs#L545-L577) distingue municípios aderentes ao e-Ouv com zero registros (`MeasuredZero`) de não-aderentes (`Inapplicable`).
+- **`L21`–`L22` (Harness Verificador):** [`harness.rs:1035-1075, 1243-1385`](file:///home/silvano-neto/Documents/capiba/crates/capiba-api/src/harness.rs#L1243-L1385) restringe citações a `valid_ref_ids`, mantém `downside_asymmetry`/`archive_blind_spots` determinísticos imutáveis e injeta conflitos `FDE=both` omitidos pela síntese.
+
+### 2. O que não cabe no `capiba` (`PODA` confirmada — `DEC-120`)
+
+- **NÃO criar indicador numérico separado para `availability_date` (`eixo_f_ouvidorias.rs:751-764, 863`):** a data de disponibilidade do Querido Diário já é gravada em `ProvenanceMeta.reference_period`; criar série dedicada duplicaria metadado sem consumidor analítico ativo.
+- **NÃO portar formalismos de humanidades/paleobiologia para o runtime:** estemática filológica (`(2r-3)!!`, *codices descripti* textuais), decaimento exponencial tipo DNA antigo (`Allentoft 2012`), morfologia gramatical evidencial além dos rótulos do `harness.rs` e crawler irrestrito de âncoras externas permanecem estritamente fora do escopo cívico.
+
+### 3. O que avançamos na Wave 5 (`capiba`, arquivos limpos — `DEC-119`, `DEC-120`)
+
+1. **`[P1 | L25+L22]` [`vector.rs:741-884`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/vector.rs#L741-L884) + [`iceberg_parquet.rs:1085-1180`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/iceberg_parquet.rs#L1085-L1180) — Paridade `ParquetVectorStore`, Stoplist Cívica Segura & Dedup Pré-`top_k`:**
+   - Extrair helper único `score_hybrid_hits` em `vector.rs` compartilhado por `LocalHybridVectorStore` e `ParquetVectorStore`, corrigindo 3 assimetrias do `ParquetVectorStore` (`iceberg_parquet.rs:1091-1145`): ausência de dedup em `query_tokens`, cálculo de `df` apenas sobre `filtered` (inflando IDF) e omissão da guarda lexical (`bm25 > 0` furando `min_cosine_threshold`).
+   - **Ajuste crucial da arbitragem (`@cross-verifier` × DeepSeek):** substituir o bloqueio cego `tok.len() == 3` (`vector.rs:771-772`) e o fallback frágil `filtered.len() >= 3` (`:840`) por **stoplist gramatical PT explícita** (`de/da/do/em/no/na/por/com/sem/que/nao/para/...`) + termos administrativos genéricos (`contrato/prefeitura/municipio/...`), exigindo `allow_bm25 = specific_match[idx]` quando `cos < min_cosine_threshold`. Isso fecha o bypass de `"prefeitura de marte"` em coleções `>= 3` docs **sem quebrar** buscas cívicas legítimas de 3 letras (`"tce"`, `"lai"`, `"uti"`, `"rua"`, `"luz"`, `"osc"`, `"ong"`, `"rio"`, `"gas"`).
+   - Deduplicar hits por `(source_ref_id, source_sha256_hex)` **antes** de `.truncate(top_k)` (preservando cardinalidade `top_k` e mantendo versões divergentes de SHA-256).
+2. **`[P2 | L25]` [`vector.rs:369-515`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/vector.rs#L369-L515) — Endurecimento de `HttpEmbeddingAdapter`:** Adicionar `.redirect(reqwest::redirect::Policy::none())` e teto de leitura de **`2 MiB`** (batches de embeddings em float excedem `256 KiB`) antes de desserializar JSON.
+3. **`[P1 | L21+L22]` [`harness.rs:416-520, 1042-1066, 1267-1288, 1325-1346, 1467-1483`](file:///home/silvano-neto/Documents/capiba/crates/capiba-api/src/harness.rs#L1267-L1288) × [`lakehouse_sync.rs:1964, 2021, 2065`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/lakehouse_sync.rs#L1964-L2028) — Proveniência Canônica & Teto Anti-Upgrading:**
+   - **Normalização canônica `VEC:`/`CTR:`/`PROV:`:** OLTP usa `CONTRACT:{num}`/`:510` e `PROV:{src}`/`:452`, enquanto `lakehouse_sync.rs` indexa `CTR:{num}`/`:2021` (`VEC:CTR:{num}`) e `PROV:{tid}:{src}`/`:1964` (`VEC:PROV:{tid}:{src}`). Criar `canonical_evidence_ref_id(ref_id, territory_id)` para deduplicar `distinct_verified_refs`/`echo_claims_count` (`:1467-1483`) e `both_ref_ids` (`:1325-1337`), preservando os IDs brutos em `claim.source_refs` para rastreabilidade chunk vs. documento.
+   - **Alinhamento `FDE` OLTP × Vector:** sinal OLTP `logged` sem corroboração (`harness.rs:421`) deve registrar `FdeState::Neither` (paridade com `UnverifiedLead` em `lakehouse_sync.rs:2065-2068`); hits `VEC:` cujo canônico já exista em `sources_consulted` herdam o `FDE` mais restritivo (`"both"` ou `"neither"`).
+   - **Teto seguro de `evidentiality` (`:1267-1287`):** manter `"archive_gap"` e `"deduction"` sempre válidos; rebaixar `"official_record"`/`"community_signal"` para `"contested_both"` se qualquer `kept_ref` tiver `fde == "both"|"false"` (preservando `has_verified_both_coverage` em `:1336`); proibir `"web_external"`; e impedir `"official_record"` quando lastreado apenas por `SIG:`/`VEC:SIG:` (rebaixando para `"community_signal"`) ou apenas `fde == "neither"` (rebaixando para `"archive_gap"`).
+4. **`[P1 | L23+L24]` [`tce_captura.rs:333-366, 414`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/tce_captura.rs#L333-L366):** Manter aceitação de `AnoContrato` vazio em `:166` (pois `:324, 349` já filtram `?AnoContrato={year}`), mas exigir `pe_names_by_ibge.contains_key(ibge) && !bulk_truncated` antes de gravar zero medido no modo bulk, e no fallback propagar `agg.truncated |= trunc` emitindo `source_unavailable` (sem gravar `0.0`) quando `agg.count == 0 && agg.truncated`.
+
+### 4. O que questionamos no `stochology` (`DEC-121`)
+
+- **Polimentos cirúrgicos aprovados (fila de fim da Parte V, `ZERO git push`):**
+  1. `71-layer-linguistic-evidential-pragmatic-order.md:53`: explicitar *"under conditionally independent witness chains"* na fórmula paralela $w_k^{(\mathrm{multi})} = 1 - \prod_m(1 - w_{k,m})$ (`@stoch-reader` + DeepSeek `(A)`).
+  2. `crates/stoch-math/src/lib.rs:446` + `73:85`: corrigir docstring `/// L24:` $\to$ `/// L18/L23:` em `chao1_lower_bound` (rejeitando split desnecessário em duas funções) e acrescentar nota curta `(finite-sample $(n-1)/n$ Chao1)` em `73:85`.
+  3. `75:31`: incluir nota breve explicitando que implementações práticas de BM25 (como `ln(... + 1)`) aplicam piso não-negativo à IDF para termos com $n(q_i) > N/2$.
+  4. Corrigir os `5` refs `Chapter N` sem link em `71`–`75` apontados por `check_crossrefs.py`.
+- **Refutado / descartado (`@cross-verifier`):** falso positivo do DeepSeek `(B)` em `combine_deff_additive` (`stoch-math/src/lib.rs:412, 439` já impõem piso PSD e rejeitam `< UNIT`); `71:45` já define $\varepsilon_i$ como probabilidade condicional exata de Kolmogorov; `74:73` já explicita apagamento de doubletons $f_2$ sob DP.
+
+### 5. O que verificamos & Handoff ETL (`handoff-etl-parte5.md`, `DEC-122`)
+
+- Além da correção de falsos zeros no `tce_captura.rs`, verificou-se contra `outcomes.rs:25`, `ibge_extras.rs:32-35` e `eixo_f_ouvidorias.rs` o que já existe para enviar ao 2º swarm apenas 3 pacotes realmente inéditos em [handoff-etl-parte5.md](handoff-etl-parte5.md) §5: **DATASUS SIM `CID-10 R00–R99`** estritamente por residência (`CODMUNRES`, nunca ocorrência) e fora de `s_vital_ppm`; **FUNAI TIs + INCRA/Palmares** por `ibge7` para governança `CARE`/`FPIC` (`as_of_date`, proibindo inferir `NotConsulted` por ausência); e **CGU Fala.BR e-SIC/LAI** + **snapshots seletivos `BronzeCas`** de extratos contratuais `/gazettes` (com teto de bytes por município).
