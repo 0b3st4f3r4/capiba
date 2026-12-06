@@ -69,3 +69,28 @@
    - Extrair da **IBGE MUNIC** ([ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs)) existência, paridade e caráter deliberativo dos **Conselhos Municipais** (Saúde, Educação, Assistência Social, Conselho Tutelar).
 3. **Reabilitação documental & baixas objetivas (Cap. 19):**
    - Ingerir vigência/baixas no **CEIS/CNEP**, certidões **CND RFB/PGFN** e anulações/distratos em Diários Oficiais (`sync_querido_diario_db`) para evitar estigma perpétuo sobre PMEs regularizadas.
+
+---
+
+# Handoff para o 2º Swarm de ETL — Parte II / Bloco C (Física, Química & Biologia: Caps. 21–26)
+
+> **Escopo:** Achados tri-família do Bloco C (`DEC-054`, `#149`, `#150`, `#153`, `parte2_blocoC_tri_family.md`).  
+> **Fronteira:** Arquivos em `crates/capiba-etl/src/connectors/` permanecem exclusivamente sob responsabilidade do 2º Swarm de ETL.
+
+## 5. Defeito `P1` em Conector Atual (Bloco C)
+
+### 5.1 Mistura de leitos UTI privados na capacidade pública SUS (`P1/ETL-BUG`)
+- **Onde:** [cnes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cnes.rs#L1035) (lines `:1035`, `:1170`, `:1220`).
+- **Problema (Cap. 24 — Buffers & Capacidade Física Efetiva):** `entry_cap.leitos_uti += qt_sus.max(qt_exist);` soma leitos de UTI privados/não-SUS sobre o estoque de atendimento público SUS, e `:1220` grava em `territory_data_provenance` a descrição enganosa `"{} leitos SUS ({} UTI)"` — podendo gerar `leitos_uti > leitos_sus` em municípios com rede mista e inflando artificialmente o headroom hospitalar público.
+- **Ação esperada:** Separar explicitamente `leitos_uti_sus` (somando `qt_sus`) de `leitos_uti_total` (ou `leitos_uti_exist`, somando `qt_exist`), corrigir o texto de proveniência para não atribuir leitos privados ao SUS, e impor invariante/check `leitos_uti_sus <= leitos_sus` no ETL/schema.
+
+## 6. Oportunidades de Dados para Elevar a Qualidade Analítica (Bloco C)
+
+1. **Capacidade clínica efetiva & equipamentos críticos no CNES ([cnes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cnes.rs#L1006-L1115)):**
+   - Ingerir carga horária assistencial real (`qt_carga_horaria_amb` / `qt_carga_horaria_hosp`), tipificação de leitos de UTI (adulto/pediátrico/neonatal) e equipamentos críticos (`rlEstabEquipamento`: ventiladores, tomógrafos, diálise) para medir vazão clínica real além da contagem nominal de vínculos/estabelecimentos.
+2. **Saneamento como infraestrutura acoplada e estoque operacional no SINISA 2023 ([ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L1453-L1580)):**
+   - Extrair índices de **perdas na distribuição de água**, **intermitência/paralisações de abastecimento**, **coleta com tratamento efetivo de esgoto** e **capacidade de reservação** para detectar gargalos físicos antes do colapso sanitário.
+3. **Caixa líquida pós-LRF art. 42 & passivos em Restos a Pagar no SICONFI ([siconfi.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L725-L909)):**
+   - Conectar **RGF Anexo 5** (*Disponibilidade de Caixa Líquida*, discriminando restos a pagar vinculados antes e depois do art. 42 da LRF) e **RREO Anexo 07** (*Demonstrativo dos Restos a Pagar*) para distinguir saldo contábil de caixa livre real para absorver choques.
+4. **Severidade causal e desfechos humanos desagregados no S2iD ([ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L961-L1030)):**
+   - Preservar classificação **COBRADE** / `Grupo_de_Desastre`, manter **`DH_MORTOS`** estritamente separado de desalojados/desabrigados/afetados, e reter granularidade mensal/diária da ocorrência para não diluir eventos agudos em médias anuais.
