@@ -24,5 +24,5 @@ Este diretório armazena a camada curada local do **Banco de Imagens Híbrido So
      }
      ```
 2. **Cache persistente do servidor (`<dir_do_db>/hero-cache/`)** — reutilizado por 30 dias entre acessos de qualquer cidadão.
-3. **Descoberta soberana em backend (`/api/territories/{id}/hero-image`)** — consulta Wikidata (`P1585` / `P18`), Wikipedia PT e Wikimedia Commons via proxy no servidor Capiba, validando formato (`JPEG`/`PNG`/`WebP`), filtrando brasões/bandeiras/mapas e mantendo CSP `img-src 'self' data:;` sem expor o navegador a terceiros.
-4. **Fallback vetorial editorial por Bioma/UF** — renderização instantânea por bioma brasileiro (`Amazônia`, `Caatinga`, `Cerrado`, `Mata Atlântica`, `Pampa`, `Pantanal`) usando os tokens oficiais da bandeira da UF, inclusive offline/DTN.
+3. **Descoberta soberana em backend (`/api/territories/{id}/hero-image`)** — consulta Wikidata (`P1585`, `P18`, `P373`, `P625`), Wikipedia PT (`pageimages` e `images`) e Wikimedia Commons (categoria `P373` e `geosearch` na sede) via proxy no servidor Capiba, validando formato (`JPEG`/`PNG`/`WebP`), filtrando brasões/bandeiras/mapas/ícones e mantendo CSP `img-src 'self' data:;` sem expor o navegador a terceiros.
+4. **Paisagem vetorial exclusiva por cidade (sem reutilizar foto de outra cidade/capital)** — cidades sem foto livre no Wikimedia exibem arte exclusiva do bioma real + contorno geográfico oficial IBGE da própria cidade, com opção de contribuir foto livre no Wikimedia Commons.

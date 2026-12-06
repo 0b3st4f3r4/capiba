@@ -37,6 +37,7 @@ const HERO_CACHE_OK_TTL_SECS: u64 = 30 * 24 * 3600;
 const HERO_CACHE_MISS_TTL_SECS: u64 = 7 * 24 * 3600;
 const WIKIMEDIA_THUMB_WIDTH: u32 = 960;
 const MAX_CREDIT_CHARS: usize = 80;
+const HERO_DISCOVERY_STRATEGY_VERSION: u8 = 2;
 
 const ALLOWED_IMAGE_HOSTS: [&str; 2] = ["upload.wikimedia.org", "thumb.wikimedia.org"];
 
@@ -66,6 +67,8 @@ struct CachedHeroMeta {
     width: Option<u32>,
     height: Option<u32>,
     fetched_at: u64,
+    #[serde(default)]
+    strategy_version: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +162,35 @@ pub fn is_unsuitable_city_image_filename(name: &str) -> bool {
         "placeholder",
         "sin_imagen",
         "silhouette",
+        "crystal_clear",
+        "crystal clear",
+        "codex_icon",
+        "codex icon",
+        "disambig",
+        "red_pog",
+        "red pog",
+        "ambox",
+        "commons-logo",
+        "wikibooks",
+        "wikisource",
+        "wikinews",
+        "wiktionary",
+        "nuvola",
+        "question_book",
+        "symbol_",
+        "padlock",
+        "edit-clear",
+        "gnome-",
+        "tango",
+        "stub",
+        "icon_",
+        "_icon",
+        "logo",
+        "hino",
+        "localizacao",
+        "localização",
+        "pe-mapa",
+        "-mapa-",
     ];
     bad_terms.iter().any(|term| lower.contains(term))
 }
@@ -412,6 +444,9 @@ fn read_cached_hero(
     let age = now_epoch_secs().saturating_sub(cached.fetched_at);
 
     if cached.status == "miss" {
+        if cached.strategy_version < HERO_DISCOVERY_STRATEGY_VERSION {
+            return None;
+        }
         let fresh = age < HERO_CACHE_MISS_TTL_SECS;
         if !fresh {
             return None;
@@ -509,6 +544,7 @@ fn write_cached_miss(cache_dir: &Path, key: &str) {
         width: None,
         height: None,
         fetched_at: now_epoch_secs(),
+        strategy_version: HERO_DISCOVERY_STRATEGY_VERSION,
     };
     if let Ok(json_bytes) = serde_json::to_vec(&miss) {
         let _ = write_atomic_bytes(&meta_path(cache_dir, key), &json_bytes);
@@ -672,10 +708,17 @@ async fn fetch_commons_image_info(
     Ok(None)
 }
 
+struct WikidataCityMedia {
+    p18_files: Vec<String>,
+    ptwiki_title: Option<String>,
+    commons_category: Option<String>,
+    coords: Option<(f64, f64)>,
+}
+
 async fn lookup_wikidata_city_media(
     client: &reqwest::Client,
     ibge_code: &str,
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<WikidataCityMedia, String> {
     let encoded_stmt = percent_encode_query(&format!("haswbstatement:P1585={ibge_code}"));
     let search_url = format!(
         "https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={encoded_stmt}&format=json&srlimit=1"
@@ -689,7 +732,12 @@ async fn lookup_wikidata_city_media(
         .and_then(|item| item.get("title"))
         .and_then(Value::as_str)
     else {
-        return Ok((Vec::new(), None));
+        return Ok(WikidataCityMedia {
+            p18_files: Vec::new(),
+            ptwiki_title: None,
+            commons_category: None,
+            coords: None,
+        });
     };
 
     let entities_url = format!(
@@ -698,7 +746,12 @@ async fn lookup_wikidata_city_media(
     );
     let ent_val = get_json_no_throw(client, &entities_url).await?;
     let Some(entity) = ent_val.get("entities").and_then(|e| e.get(qid)) else {
-        return Ok((Vec::new(), None));
+        return Ok(WikidataCityMedia {
+            p18_files: Vec::new(),
+            ptwiki_title: None,
+            commons_category: None,
+            coords: None,
+        });
     };
 
     let mut p18_files = Vec::new();
@@ -719,6 +772,32 @@ async fn lookup_wikidata_city_media(
         }
     }
 
+    let commons_category = entity
+        .get("claims")
+        .and_then(|c| c.get("P373"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("mainsnak"))
+        .and_then(|m| m.get("datavalue"))
+        .and_then(|d| d.get("value"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let coords = entity
+        .get("claims")
+        .and_then(|c| c.get("P625"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("mainsnak"))
+        .and_then(|m| m.get("datavalue"))
+        .and_then(|d| d.get("value"))
+        .and_then(|v| {
+            let lat = v.get("latitude").and_then(Value::as_f64)?;
+            let lon = v.get("longitude").and_then(Value::as_f64)?;
+            Some((lat, lon))
+        });
+
     let ptwiki_title = entity
         .get("sitelinks")
         .and_then(|s| s.get("ptwiki"))
@@ -726,7 +805,120 @@ async fn lookup_wikidata_city_media(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    Ok((p18_files, ptwiki_title))
+    Ok(WikidataCityMedia {
+        p18_files,
+        ptwiki_title,
+        commons_category,
+        coords,
+    })
+}
+
+async fn lookup_ptwiki_article_images(
+    client: &reqwest::Client,
+    title: &str,
+) -> Result<Vec<String>, String> {
+    let encoded_title = percent_encode_query(title);
+    let url = format!(
+        "https://pt.wikipedia.org/w/api.php?action=query&titles={encoded_title}&redirects=1&prop=images&imlimit=15&format=json"
+    );
+    let val = get_json_no_throw(client, &url).await?;
+    let Some(pages) = val
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for page in pages.values() {
+        if let Some(imgs) = page.get("images").and_then(Value::as_array) {
+            for img in imgs {
+                if let Some(raw_title) = img.get("title").and_then(Value::as_str) {
+                    let clean = raw_title
+                        .trim()
+                        .trim_start_matches("Ficheiro:")
+                        .trim_start_matches("File:")
+                        .trim_start_matches("Arquivo:")
+                        .trim();
+                    if !clean.is_empty() && !is_unsuitable_city_image_filename(clean) {
+                        files.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+async fn lookup_commons_category_files(
+    client: &reqwest::Client,
+    category_name: &str,
+) -> Result<Vec<String>, String> {
+    let clean_cat = category_name
+        .trim()
+        .trim_start_matches("Category:")
+        .trim();
+    if clean_cat.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded_cat = percent_encode_query(&format!("Category:{clean_cat}"));
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&list=categorymembers&cmtitle={encoded_cat}&cmtype=file&cmlimit=15&format=json"
+    );
+    let val = get_json_no_throw(client, &url).await?;
+    let Some(members) = val
+        .get("query")
+        .and_then(|q| q.get("categorymembers"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for member in members {
+        if let Some(raw_title) = member.get("title").and_then(Value::as_str) {
+            let clean = raw_title
+                .trim()
+                .trim_start_matches("File:")
+                .trim_start_matches("Arquivo:")
+                .trim();
+            if !clean.is_empty() && !is_unsuitable_city_image_filename(clean) {
+                files.push(clean.to_owned());
+            }
+        }
+    }
+    Ok(files)
+}
+
+async fn lookup_commons_geosearch_files(
+    client: &reqwest::Client,
+    lat: f64,
+    lon: f64,
+) -> Result<Vec<String>, String> {
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&list=geosearch&gsnamespace=6&gscoord={lat:.5}%7C{lon:.5}&gsradius=3500&gslimit=10&format=json"
+    );
+    let val = get_json_no_throw(client, &url).await?;
+    let Some(items) = val
+        .get("query")
+        .and_then(|q| q.get("geosearch"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for item in items {
+        if let Some(raw_title) = item.get("title").and_then(Value::as_str) {
+            let clean = raw_title
+                .trim()
+                .trim_start_matches("File:")
+                .trim_start_matches("Arquivo:")
+                .trim();
+            if !clean.is_empty() && !is_unsuitable_city_image_filename(clean) {
+                files.push(clean.to_owned());
+            }
+        }
+    }
+    Ok(files)
 }
 
 async fn lookup_ptwiki_pageimage(
@@ -785,17 +977,22 @@ async fn download_allowed_image_bytes(
 async fn fetch_wikimedia_hero(
     info: &ResolvedHeroMunicipality,
 ) -> Result<Option<(Vec<u8>, CachedHeroMeta)>, String> {
-    let api_client = build_http_client(6).map_err(|e| e.to_string())?;
-    let img_client = build_wikimedia_image_client(6)?;
+    let api_client = build_http_client(8).map_err(|e| e.to_string())?;
+    let img_client = build_wikimedia_image_client(8)?;
 
     let mut ptwiki_title: Option<String> = None;
+    let mut commons_category: Option<String> = None;
+    let mut coords: Option<(f64, f64)> = None;
     let mut candidate: Option<CommonsCandidate> = None;
 
+    // Camada 1: Wikidata P18 (coleta também sitelink ptwiki, P373 Commons category e P625 coords)
     if let Some(ref ibge) = info.ibge_code
-        && let Ok((p18_files, wiki_title)) = lookup_wikidata_city_media(&api_client, ibge).await
+        && let Ok(wd) = lookup_wikidata_city_media(&api_client, ibge).await
     {
-        ptwiki_title = wiki_title;
-        for file_name in p18_files {
+        ptwiki_title = wd.ptwiki_title;
+        commons_category = wd.commons_category;
+        coords = wd.coords;
+        for file_name in wd.p18_files {
             if let Ok(Some(found)) = fetch_commons_image_info(&api_client, &file_name).await {
                 candidate = Some(found);
                 break;
@@ -803,19 +1000,71 @@ async fn fetch_wikimedia_hero(
         }
     }
 
-    if candidate.is_none() {
-        let mut title_attempts: Vec<String> = Vec::new();
-        if let Some(t) = ptwiki_title {
-            title_attempts.push(t);
-        }
-        if let Some(ref st) = info.state_name {
-            title_attempts.push(format!("{} ({st})", info.city_name));
-        }
-        title_attempts.push(info.city_name.clone());
+    let mut title_attempts: Vec<String> = Vec::new();
+    if let Some(t) = ptwiki_title {
+        title_attempts.push(t);
+    }
+    if let Some(ref st) = info.state_name {
+        title_attempts.push(format!("{} ({st})", info.city_name));
+    }
+    title_attempts.push(info.city_name.clone());
 
-        for title in title_attempts {
-            if let Ok(Some(pageimage)) = lookup_ptwiki_pageimage(&api_client, &title).await
+    // Camada 2: ptwiki pageimage
+    if candidate.is_none() {
+        for title in &title_attempts {
+            if let Ok(Some(pageimage)) = lookup_ptwiki_pageimage(&api_client, title).await
                 && let Ok(Some(found)) = fetch_commons_image_info(&api_client, &pageimage).await
+            {
+                candidate = Some(found);
+                break;
+            }
+        }
+    }
+
+    // Camada 3: ptwiki prop=images embutidas no artigo do município
+    if candidate.is_none() {
+        for title in &title_attempts {
+            if let Ok(files) = lookup_ptwiki_article_images(&api_client, title).await {
+                for file_name in files.into_iter().take(6) {
+                    if let Ok(Some(found)) = fetch_commons_image_info(&api_client, &file_name).await
+                        && found.width.unwrap_or(0) >= 480
+                    {
+                        candidate = Some(found);
+                        break;
+                    }
+                }
+            }
+            if candidate.is_some() {
+                break;
+            }
+        }
+    }
+
+    // Camada 4: Wikimedia Commons Category via P373
+    if candidate.is_none()
+        && let Some(ref cat) = commons_category
+        && let Ok(files) = lookup_commons_category_files(&api_client, cat).await
+    {
+        for file_name in files.into_iter().take(6) {
+            if let Ok(Some(found)) = fetch_commons_image_info(&api_client, &file_name).await
+                && found.width.unwrap_or(0) >= 480
+                && found.width.unwrap_or(0) * 4 >= found.height.unwrap_or(0) * 3
+            {
+                candidate = Some(found);
+                break;
+            }
+        }
+    }
+
+    // Camada 5: Wikimedia Commons geosearch pelas coordenadas oficiais P625
+    if candidate.is_none()
+        && let Some((lat, lon)) = coords
+        && let Ok(files) = lookup_commons_geosearch_files(&api_client, lat, lon).await
+    {
+        for file_name in files.into_iter().take(6) {
+            if let Ok(Some(found)) = fetch_commons_image_info(&api_client, &file_name).await
+                && found.width.unwrap_or(0) >= 600
+                && found.width.unwrap_or(0) >= found.height.unwrap_or(0)
             {
                 candidate = Some(found);
                 break;
@@ -837,6 +1086,7 @@ async fn fetch_wikimedia_hero(
         width: chosen.width,
         height: chosen.height,
         fetched_at: now_epoch_secs(),
+        strategy_version: HERO_DISCOVERY_STRATEGY_VERSION,
     };
     Ok(Some((bytes, meta)))
 }
@@ -1039,10 +1289,61 @@ mod tests {
         assert!(is_unsuitable_city_image_filename("Pernambuco_Municip_Recife.svg"));
         assert!(is_unsuitable_city_image_filename("Locator_map_Brasil.jpg"));
         assert!(is_unsuitable_city_image_filename("coat_of_arms_olinda.png"));
+        assert!(is_unsuitable_city_image_filename("Crystal Clear app demo.png"));
+        assert!(is_unsuitable_city_image_filename("Codex icon map color-base.svg"));
+        assert!(is_unsuitable_city_image_filename("Red pog.svg"));
+        assert!(is_unsuitable_city_image_filename("PE-mapa-Jataúba.png"));
         assert!(!is_unsuitable_city_image_filename(
             "Recife - Início da Avenida Boa Viagem.jpg"
         ));
         assert!(!is_unsuitable_city_image_filename("Ouro_Preto_MG_panorama.webp"));
+    }
+
+    #[test]
+    fn invalidates_legacy_miss_cache_and_respects_current_strategy() {
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_hero_cache_strat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("cache dir");
+
+        let info = ResolvedHeroMunicipality {
+            municipality_id: String::from("br-pe-jatauba"),
+            city_name: String::from("Jataúba"),
+            uf: Some(String::from("PE")),
+            state_name: Some(String::from("Pernambuco")),
+            ibge_code: Some(String::from("2608008")),
+        };
+
+        let legacy_miss = serde_json::json!({
+            "status": "miss",
+            "content_type": null,
+            "credit": null,
+            "license": null,
+            "page_url": null,
+            "width": null,
+            "height": null,
+            "fetched_at": now_epoch_secs()
+        });
+        fs::write(
+            meta_path(&dir, "2608008"),
+            serde_json::to_vec(&legacy_miss).expect("json"),
+        )
+        .expect("write legacy miss");
+        assert!(
+            read_cached_hero(&dir, "2608008", false, &info, "br-pe-jatauba").is_none(),
+            "miss legado (strategy_version=0) deve ser invalidado"
+        );
+
+        write_cached_miss(&dir, "2608008");
+        let fresh_miss = read_cached_hero(&dir, "2608008", false, &info, "br-pe-jatauba");
+        assert!(
+            fresh_miss.is_some(),
+            "miss da estratégia atual deve ser respeitado pelo TTL"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
