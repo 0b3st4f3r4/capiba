@@ -204,3 +204,46 @@
 ### 5. O que verificamos & Handoff ETL (`handoff-etl-parte5.md`, `DEC-122`)
 
 - Além da correção de falsos zeros no `tce_captura.rs`, verificou-se contra `outcomes.rs:25`, `ibge_extras.rs:32-35` e `eixo_f_ouvidorias.rs` o que já existe para enviar ao 2º swarm apenas 3 pacotes realmente inéditos em [handoff-etl-parte5.md](handoff-etl-parte5.md) §5: **DATASUS SIM `CID-10 R00–R99`** estritamente por residência (`CODMUNRES`, nunca ocorrência) e fora de `s_vital_ppm`; **FUNAI TIs + INCRA/Palmares** por `ibge7` para governança `CARE`/`FPIC` (`as_of_date`, proibindo inferir `NotConsulted` por ausência); e **CGU Fala.BR e-SIC/LAI** + **snapshots seletivos `BronzeCas`** de extratos contratuais `/gazettes` (com teto de bytes por município).
+
+---
+
+## Estrato VI — O Adversário Dentro da Medida (`L26`–`L30`, Caps. `76`–`80`, Âncora `T6Performative`)
+
+> **Tríade (`DEC-006`):** `@stoch-reader` (`Gemini`) × `@capiba-architect` (`Claude`) × `deepseek-flash` (`DeepSeek`) × `@cross-verifier` (`Claude Opus 5.5 High`).  
+> **Decisões aprovadas (`/grill-me`):** `DEC-123`, `DEC-124`, `DEC-125`, `DEC-126`.
+
+### 1. O que aprendemos / o que ressoa no `capiba`
+
+- **`L26`–`L27` (Anti-Lookahead & Rótulos Seletivos):** [`lakehouse_sync.rs:2588-2664`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/lakehouse_sync.rs#L2588-L2664) pré-compromete a época S3* no último *checkpoint* Merkle estritamente anterior ao mês (`cym < ym`), barra registros futuros (`lookahead_excluded_n`) e isola amostras aleatórias abaixo do corte para calibração em `spot_check_brier_ppm` ([`diagnostics.rs:154-199`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/diagnostics.rs#L154-L199)); [`capital.rs:53-100`](file:///home/silvano-neto/Documents/capiba/crates/capiba-core/src/capital.rs#L53-L100) escala o corte por `0,5%` da LOA / faixa IBGE.
+- **`L28`–`L30` (Caudas Pesadas, Vintages Fiscais & Anti-*Multitasking*):** `vital::ruined_by_tail` opera no modo diagnóstico de [`iceberg.rs:994-1027`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/iceberg.rs#L994-L1027) sem acionamento pró-cíclico; [`official_index.rs:785-808`](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/official_index.rs#L785-L808) já sinaliza `mixed_fiscal_vintages` e `soft_budget_dependency_alert` (`>= 30%` RCL); e `reputation.rs` preserva Leontief não-compensatório em `s_epi_ppm` contra drenagem de tarefas não medidas (`a_2`).
+
+### 2. O que não cabe no `capiba` (`PODA` confirmada — `DEC-124`)
+
+- **NÃO adicionar heurística de Benford / MAD em contratos ou razões fiscais (`79:26-38`):** distribuições contratuais municipais em faixas estreitas de dispensa violam o suporte multidecadal de Newcomb–Benford.
+- **NÃO fundir `fiscal_liquidity_deficit` e `liquidity_tail_ruin_risk` nem convertê-los em `Option<bool>`:** o primeiro reflete déficit observado (`latest_res < 0`) e o segundo testa absorção futura contra o maior choque anual; misturá-los esconderia semânticas ortogonais no Parquet.
+- **NÃO criar alerta cross-órgão sem filtro de objeto ou janela móvel 90d em `diagnostics.rs:214-289`:** agrupar obras hospitalares e merenda da mesma empresa sob `cnpj_root_8` violaria a Lei 14.133/2021 art. 75 §1º (exige mesmo objeto) e inundaria o painel com falsos positivos.
+- Descartar paradas ótimas contínuas (Snell/Dixit–Pindyck/Gittins), Esperança Condicional de Cauda (`ES 97.5%`) e solucionadores lineares de contrato Holmström–Milgrom ($\beta_1^\ast$) do runtime.
+
+### 3. O que avançamos na Wave 5 (`capiba`, arquivos limpos — `DEC-123`, `DEC-124`)
+
+1. **`[P1 | L26+L27]` [`lakehouse_sync.rs:2668-2697`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/lakehouse_sync.rs#L2668-L2697) + `diagnostics.rs` — Eliminação da Colisão 9,75% & Dedup de Rótulos:**
+   - Remover `|| capiba_core::capital::is_s3star_random_spot_check(..., &spot_key_prev, ...)` (derrubando a colisão acidental de auditorias direcionadas de `9,75%` para `5,00%`), deduplicar `cal_rows` por `(contract_id, audit_ym)` antes de alimentar `MurphyBrierReport` (eliminando pseudorreplicação no mesmo mês sem quebrar os testes `:3419-3526`), e adicionar `#[serde(default)] pub spot_check_reconstructed_ex_post: bool` em `MurphyBrierReport`.
+2. **`[P2 | L28]` [`iceberg.rs:994-1027`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/iceberg.rs#L994-L1027) + `iceberg_parquet.rs` — Contexto de Série de Liquidez:**
+   - Adicionar `#[serde(default)] pub reserve_history_years_n: i64` em `GoldTerritorySnapshot` (`known_reserves.len() as i64`, preservando esquema zero-float e ortogonalidade de `fiscal_liquidity_deficit` vs. `liquidity_tail_ruin_risk`), distinguindo série ausente (`< 2`) ou curta (`< 5`) de risco de cauda nulo.
+3. **`[P2 | L29]` [`official_index.rs:100-118, 718-824`](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/official_index.rs#L718-L824) — Exposição RGF/DCA em `FiscalSolvencyOut`:**
+   - Incluir `rgf_despesa_pessoal_rcl_pct`, `rgf_dcl_rcl_pct`, `siconfi_dca_caixa_equivalentes_brl` e `siconfi_dca_passivo_circulante_brl` (já gravados em [`siconfi.rs:1447-1484`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L1447-L1484)) com `#[serde(default)]`, incluindo-os em `has_any` e `mixed_fiscal_vintages` para não retornar `None` aos milhares de municípios sem nota CAPAG.
+4. **`[P2 | L27+L29]` [`diagnostics.rs:214-289`](file:///home/silvano-neto/Documents/capiba/crates/capiba-lakehouse/src/diagnostics.rs#L214-L289) — Watchlist Informativa Cross-Órgão Segura:**
+   - Manter `detect_contract_splitting` intacto e adicionar campo separado `#[serde(default)] pub cross_unit_domain_watches` restrito exclusivamente ao **mesmo `policy_domain_code` específico** (`!= "orcamento_integridade_administracao"`) quando `distinct_authority_units_n >= 2`.
+5. **`[P2 Pós-Merge | L30]` [`routes/ledger.rs:59-65`](file:///home/silvano-neto/Documents/capiba/crates/capiba-api/src/routes/ledger.rs#L59-L65) × [`cpf.rs:185`](file:///home/silvano-neto/Documents/capiba/crates/capiba-core/src/cpf.rs#L185):**
+   - `GET /api/ledger/proof/{checkpoint_id}` retorna `payload_json` bruto (exigido pelo hash SHA-256 em `capiba-core/src/ledger.rs:72`), permitindo correlação longitudinal de eventos do mesmo pseudônimo em municípios `< 20k` hab. Como emissores de sinal pertencem a módulos *dirty*, enfileirar para pós-merge gravar compromisso cego por sinal (`HMAC(salt, "{signal_id}:{actor}")`) no `payload_json`, mantendo o pseudônimo territorial apenas em coluna privada anti-Sybil.
+
+### 4. O que questionamos no `stochology` (`DEC-125`)
+
+- **Polimentos cirúrgicos aprovados (fila de fim da Parte V, `ZERO git push`):**
+  1. Corrigir os `5` refs `Chapter N` sem link markdown em `76`–`80` (`check_crossrefs.py`).
+  2. Micro-clarificações opcionais de 1 linha: anotar `(componentwise)` em `77:42` ($\beta_{\mathrm{joint}} = 1 + \lambda$) e ecoar $\kappa = q_{\mathrm{eff}} \le \beta_{\mathrm{disc}}p_{\mathrm{audit}}(W_{\mathrm{claw}}/m_{\mathrm{conc}})$ em `80:60`.
+- **Falsos positivos refutados (`@cross-verifier`):** "furo de sinal" entre `77:30` e `80:60` (algebricamente consistente: `80:60` enuncia o teto de responsabilidade limitada de Innes e compara $\Delta u_i > \kappa$); 9/9 objeções da lista #3 do DeepSeek em `76`–`80` (já impressas literalmente nas linhas citadas); e confusões factuais em `79:64` (descontinuidade na linha $y_i = z$, não `$z=0$`) e `80:54-60` (Hurwicz 1972 *mechanism design*, não critério de Hurwicz 1951).
+
+### 5. O que verificamos & Handoff ETL (`handoff-etl-parte5.md`, `DEC-126`)
+
+- Verificou-se diretamente em [`siconfi.rs:1166, 1214, 2364`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L1166) que `&co_poder=E` já é enviado em todas as requisições RGF ao SICONFI (refutando o alarme P0 em runtime), e em [`cgu_emendas.rs:102`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cgu_emendas.rs#L102) que `v.is_finite()` já existe; pacote deduplicado (Fase 5A + `RREO Anexo 07`/`RGF Anexo 05`, retificações `extrato_entregas` e `TCU CADIRREG`/`TCEs`) entregue em [handoff-etl-parte5.md](handoff-etl-parte5.md) §6.

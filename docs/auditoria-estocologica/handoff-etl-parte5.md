@@ -188,3 +188,35 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
 #### 5.4 `[DADO | L24]` CGU Fala.BR / e-SIC (Pedidos LAI) + Snapshots Seletivos `BronzeCas` do `Querido Diário` (`/gazettes`)
 - **CGU Fala.BR e-SIC (LAI — distinto de e-Ouv já ingerido):** métricas agregadas de transparência passiva por município (`taxa_atendimento_lai`, `negativas_sigilo_pct`, `tempo_medio_resposta_dias`, Zero-PII) preservando guarda `Inapplicable` (órgão não aderente) vs. `MeasuredZero` idêntica à de `eixo_f_ouvidorias.rs:545-577`.
 - **`Querido Diário /gazettes` -> `LocalFsBronzeCas` (`bronze.rs:78-159`):** arquivamento seletivo SHA-256 de extratos contratuais e atos normativos oficiais (com **teto estrito de bytes/itens por município e janela**, evitando explosão de disco) como custódia contra desativação ou remoção silenciosa de portais municipais (`MIMDES 2006`).
+
+---
+
+## §6 — Estrato VI (`L26`–`L30`): Contabilidade Forense, Passivos Ocultos & Vintages (`DEC-123`, `DEC-126`)
+
+### Fase 5A — Correções em Conectores Fiscais e de Emendas
+
+#### 6.1 `[P1/P2/ETL-BUG | L29]` SICONFI (`siconfi.rs:105-109, 755-793, 941-1004`)
+- **Onde:** [siconfi.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L755-L793), `:105-109` e `:941-1004`.
+- **Correções:**
+  1. **`[P1]` `parse_siconfi_dca_rows` (`:105-109`):** substituir `(valor_reais * 100.0).round() as i64` pelo helper exato `json_value_to_cents` **já existente em `siconfi.rs:842`**, evitando perda de precisão em centavos e campos numéricos stringificados no JSON.
+  2. **`[P2 — Defesa em Profundidade]` `parse_siconfi_rgf_metrics` (`:755-793`):** as consultas HTTP em `:1166, 1214, 2364` já passam `&co_poder=E`, porém `parse_siconfi_rgf_metrics` não valida os campos caso receba fixture/payload misto. Rejeitar itens com `co_poder != "E"` ou `!is_executive_siconfi_institution(inst)` quando preenchidos (mantendo aceitação quando ausentes em fixtures sintéticas).
+  3. **`[P1]` `parse_siconfi_extrato_entregas` (`:941-1004`):** atenção ao schema real do SICONFI — `tipo_relatorio` indica `"P"`/`"S"`, enquanto retificações aparecem em **`status_relatorio` (`"RE"` / `"Retificado"`)** ou em múltiplas entregas homologadas para o mesmo `(entregavel, periodicidade, periodo)`. Capturar contagem de retificações ($N_2 - N_2'$) e atraso frente ao prazo legal sobre a 1ª entrega homologada.
+
+#### 6.2 `[P2/ETL-BUG | L29]` CGU Emendas (`cgu_emendas.rs:161, 415-427`)
+- **Onde:** [cgu_emendas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cgu_emendas.rs#L415-L427) (`parse_brl_cents` em `:102` já valida `is_finite() && *v > 0.0`).
+- **Correção:** o CSV já interpreta `tipo_emenda` (`:161`), mas aggrega tudo apenas em `emendas_cgu_*`. Segregar `emendas_cgu_transf_especial_*` ("Emendas Pix" / Transferências Especiais) como série própria, **com proibição expressa de somar com `amendments.rs`** (que já ingere Emendas Pix via TransfereGov 2023–2026) no `official_index.rs`.
+
+---
+
+### Fase 5B — Novas Fontes Inéditas de Passivos Ocultos & Contas de Governo (`L29`, `L30`)
+
+> Já cobertos e **não duplicar**: `rgf_despesa_pessoal_rcl_pct`, `rgf_dcl_rcl_pct`, `siconfi_dca_*` (`siconfi.rs:732-915`), Emendas Pix TransfereGov (`amendments.rs:29-31`) e certidões PJ TCU (`compras_pgfn_tcu.rs:48`).
+
+#### 6.3 `[DADO | L29]` SICONFI — `RREO Anexo 07` (Restos a Pagar) & `RGF Anexo 05` (Disponibilidade de Caixa × RP, LRF art. 42) — **Prioridade `[P1]`**
+- **Objeto estocológico (`79:42-46`):** fecha a maior lacuna de obrigações fora do exercício corrente (passivos empenhados e não pagos / insuficiência de caixa em final de mandato) usando a própria API pública já integrada no `siconfi.rs`, sem chave de API.
+
+#### 6.4 `[DADO | L29]` `siconfi_retificacoes_count` & `siconfi_atraso_entrega_dias` (sobre `extrato_entregas`) — **Prioridade `[P1]`**
+- **Trava obrigatória:** manter **estritamente fora de `s_gov_ppm`** (evita Goodhart/Campbell sobre declarações contábeis), atuando como selo lateral de pontualidade e frequência de republicação ($N_2 - N_2'$).
+
+#### 6.5 `[DADO | L29+L30]` TCU `CADIRREG` + Pareceres Prévios de Contas de Governo dos TCEs — **Prioridade `[P2]`**
+- **Escopo estrito (Zero-PII):** apenas agregado municipal `(ibge7, exercicio, veredito)` (Contas Aprovadas / Com Ressalvas / Rejeitadas) como âncora externa independente de balanço, com status `connector_pending` explícito para UFs cujos TCEs não possuam API/CSV aberto estável.
