@@ -929,10 +929,51 @@ function renderHarnessBlock(h) {
         </div>`
       : "";
 
+  const vitalBannerHtml = h.vital_halt_triggered
+    ? `<div class="harness-vital-banner badge-danger" style="margin:0.5rem 0;padding:0.5rem 0.75rem;border-radius:6px;">
+        <strong>Alerta de Parada Vital (TTR &gt; TTS):</strong>
+        ${h.survival_clock ? `TTS: ${escapeHtml(h.survival_clock.tts_seconds)}s · TTR: ${escapeHtml(h.survival_clock.ttr_seconds ?? "—")}s` : ""}
+        ${h.survival_clock && h.survival_clock.backlog_age_alert ? " · Backlog acima de 30 dias" : ""}
+      </div>`
+    : "";
+
+  const blindSpotBannerHtml =
+    h.epistemic_blind_spot && h.epistemic_blind_spot.warning
+      ? `<div class="harness-blindspot-banner badge-gold" style="margin:0.5rem 0;padding:0.5rem 0.75rem;border-radius:6px;">
+          <strong>Ponto Cego Epistêmico:</strong> ${escapeHtml(h.epistemic_blind_spot.label || "Sub-observação estrutural")}
+          ${h.epistemic_blind_spot.detail ? ` — ${escapeHtml(h.epistemic_blind_spot.detail)}` : ""}
+        </div>`
+      : "";
+
+  const equivocationHtml =
+    Array.isArray(h.equivocation_certificates) && h.equivocation_certificates.length > 0
+      ? `<div style="margin-top:0.5rem;">
+          <strong>Certificados de Equivocação (${escapeHtml(h.equivocation_certificates.length)}):</strong>
+          <ul style="margin:0.25rem 0 0;padding-left:1.1rem;">
+            ${h.equivocation_certificates
+              .map(
+                (ec) =>
+                  `<li><span class="mono">${escapeHtml(ec.entity_type)}:${escapeHtml(ec.entity_id)}</span> · ${escapeHtml(ec.claim_a_ref)} × ${escapeHtml(ec.claim_b_ref)}</li>`
+              )
+              .join("")}
+          </ul>
+        </div>`
+      : "";
+
+  const gapsHtml =
+    Array.isArray(h.archive_gaps) && h.archive_gaps.length > 0
+      ? `<div style="margin-top:0.5rem;">
+          <strong>Lacunas de arquivo (${escapeHtml(h.archive_gaps.length)}):</strong>
+          <ul style="margin:0.25rem 0 0;padding-left:1.1rem;">
+            ${h.archive_gaps.map((g) => `<li>${escapeHtml(g)}</li>`).join("")}
+          </ul>
+        </div>`
+      : "";
+
   const sourcesHtml =
     Array.isArray(h.sources_consulted) && h.sources_consulted.length > 0
       ? `<div style="margin-top:0.5rem;">
-          <strong>Fontes consultadas no SQLite (${escapeHtml(h.sources_consulted.length)}):</strong>
+          <strong>Fontes oficiais consultadas (${escapeHtml(h.sources_consulted.length)}):</strong>
           <ul style="margin:0.25rem 0 0;padding-left:1.1rem;">
             ${h.sources_consulted
               .map(
@@ -965,6 +1006,8 @@ function renderHarnessBlock(h) {
       ${fdeBadge}
     </div>
     ${redirectBox}
+    ${vitalBannerHtml}
+    ${blindSpotBannerHtml}
     ${claimsHtml}
     <details class="harness-details">
       <summary>Filtro Estocológico (3 Perguntas, Lacunas &amp; Recibo Verificável)</summary>
@@ -974,6 +1017,8 @@ function renderHarnessBlock(h) {
         <div><strong>3. O que o arquivo não vê:</strong> ${escapeHtml(tqf.archive_blind_spots || "—")}</div>
       </div>
       ${conflictsHtml}
+      ${equivocationHtml}
+      ${gapsHtml}
       ${optionsHtml}
       ${sourcesHtml}
       <div class="harness-receipt mono">

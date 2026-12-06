@@ -112,6 +112,9 @@ fn gold_snapshots_schema() -> Arc<Schema> {
         Field::new("theta_basin_ppm", DataType::Int64, true),
         Field::new("trajectory_absorbed", DataType::Boolean, false),
         Field::new("ruin_step", DataType::UInt32, true),
+        Field::new("is_provisional", DataType::Boolean, false),
+        Field::new("population_n", DataType::Int64, true),
+        Field::new("n_obs", DataType::Int64, true),
         Field::new("inputs_sha256_hex", DataType::Utf8, false),
     ]))
 }
@@ -527,6 +530,9 @@ pub fn write_gold_snapshots_parquet(
     let mut theta = Int64Builder::new();
     let mut absorbed = BooleanBuilder::new();
     let mut ruin_step = UInt32Builder::new();
+    let mut is_provisional = BooleanBuilder::new();
+    let mut population_n = Int64Builder::new();
+    let mut n_obs = Int64Builder::new();
     let mut sha = StringBuilder::new();
 
     for r in rows {
@@ -553,6 +559,9 @@ pub fn write_gold_snapshots_parquet(
             Some(s) => ruin_step.append_value(s),
             None => ruin_step.append_null(),
         }
+        is_provisional.append_value(r.is_provisional);
+        push_opt_i64(&mut population_n, r.population_n);
+        push_opt_i64(&mut n_obs, r.n_obs);
         sha.append_value(&r.inputs_sha256_hex);
     }
 
@@ -577,6 +586,9 @@ pub fn write_gold_snapshots_parquet(
         Arc::new(theta.finish()),
         Arc::new(absorbed.finish()),
         Arc::new(ruin_step.finish()),
+        Arc::new(is_provisional.finish()),
+        Arc::new(population_n.finish()),
+        Arc::new(n_obs.finish()),
         Arc::new(sha.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("gold_batch", e))?;
@@ -593,6 +605,7 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
     let mut out = Vec::new();
     for batch_res in reader {
         let batch = batch_res.map_err(|e| pq_err("next_batch", e))?;
+        let schema = batch.schema();
         let tid = down_str(&batch, 0)?;
         let uf = down_str(&batch, 1)?;
         let yr = down_i32(&batch, 2)?;
@@ -613,7 +626,23 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
         let theta = down_i64(&batch, 17)?;
         let abs = down_bool(&batch, 18)?;
         let ruin = down_u32(&batch, 19)?;
-        let sha = down_str(&batch, 20)?;
+        let is_prov = schema
+            .index_of("is_provisional")
+            .ok()
+            .map(|idx| down_bool(&batch, idx))
+            .transpose()?;
+        let pop_n = schema
+            .index_of("population_n")
+            .ok()
+            .map(|idx| down_i64(&batch, idx))
+            .transpose()?;
+        let n_obs = schema
+            .index_of("n_obs")
+            .ok()
+            .map(|idx| down_i64(&batch, idx))
+            .transpose()?;
+        let sha_idx = schema.index_of("inputs_sha256_hex").unwrap_or(20);
+        let sha = down_str(&batch, sha_idx)?;
 
         for i in 0..batch.num_rows() {
             out.push(GoldTerritorySnapshot {
@@ -637,6 +666,9 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
                 theta_basin_ppm: theta.is_valid(i).then(|| theta.value(i)),
                 trajectory_absorbed: abs.value(i),
                 ruin_step: ruin.is_valid(i).then(|| ruin.value(i)),
+                is_provisional: is_prov.is_some_and(|arr| arr.is_valid(i) && arr.value(i)),
+                population_n: pop_n.and_then(|arr| arr.is_valid(i).then(|| arr.value(i))),
+                n_obs: n_obs.and_then(|arr| arr.is_valid(i).then(|| arr.value(i))),
                 inputs_sha256_hex: sha.value(i).to_owned(),
             });
         }
@@ -1248,6 +1280,9 @@ mod tests {
             theta_basin_ppm: Some(720_000),
             trajectory_absorbed: false,
             ruin_step: None,
+            is_provisional: false,
+            population_n: Some(1_490_000),
+            n_obs: Some(6),
             inputs_sha256_hex: String::from("b").repeat(64),
         }];
         let gold_path = dir.join("gold.parquet");

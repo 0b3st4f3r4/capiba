@@ -45,6 +45,6 @@ pub mod harness {
         FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause, HarnessError, Instrument,
         LocalConsistency, Regime, Score, SealedState, SealedTranscript, Thresholds,
         UnparsableReason, Verdict, accept, axial_readings_from_sites, compute_harness_receipt_hash,
-        diagnose, probe_fraction, step,
+        observe_turn, probe_fraction, step,
     };
 }

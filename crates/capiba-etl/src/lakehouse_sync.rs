@@ -768,6 +768,15 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .or_insert((*yr, auth));
     }
 
+    let sync_now_iso = utc_now_iso();
+    let ensure_recorded_at = |raw: &str, ev_yr: i32| -> String {
+        if ev_yr > 0 && parse_year_prefix(raw) < ev_yr {
+            sync_now_iso.clone()
+        } else {
+            raw.to_owned()
+        }
+    };
+
     let raw_ind_rows = db
         .query_rows_async(
             "SELECT ti.territory_id, t.parent_id, t.metadata_json, t.level, ti.reference_year,
@@ -969,11 +978,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             Option<String>,
             Option<i64>,
             i64,
+            Option<i64>,
         );
         // Composição as-of `y <= yr` evita falsos `Score::Missing` em fontes assíncronas reais (`@cross-verifier` P0).
         let compute_year_axes = |tid: &str, yr: i32| -> YearAxesSummary {
-            let mut latest_by_key: BTreeMap<&str, (i64, bool, Option<&str>)> = BTreeMap::new();
-            for ((t, _y), items) in
+            let mut latest_by_key: BTreeMap<&str, (i64, bool, Option<&str>, i32)> = BTreeMap::new();
+            for ((t, y), items) in
                 ind_by_tid_year.range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
             {
                 if t != tid {
@@ -981,30 +991,42 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 }
                 for (k, v, is_prov, rp) in items {
                     if *v >= 0 {
-                        latest_by_key.insert(k.as_str(), (*v, *is_prov, rp.as_deref()));
+                        latest_by_key.insert(k.as_str(), (*v, *is_prov, rp.as_deref(), *y));
                     }
                 }
             }
+            // P1-4A3: exige caixa e passivo circulante presentes no MESMO `reference_year`, sem imputar `passivo = 0` nem mascarar saldo negativo.
+            let dca_reserve_brl = match (
+                latest_by_key.get("siconfi_dca_caixa_equivalentes_brl"),
+                latest_by_key.get("siconfi_dca_passivo_circulante_brl"),
+            ) {
+                (Some(&(caixa_x10k, _, _, c_yr)), Some(&(passivo_x10k, _, _, p_yr)))
+                    if c_yr == p_yr =>
+                {
+                    Some(caixa_x10k.saturating_sub(passivo_x10k) / 10_000)
+                }
+                _ => None,
+            };
             let any_prov = latest_by_key
                 .iter()
                 .filter(|(k, _)| is_triad_metric(k))
-                .any(|(_, (_, p, _))| *p);
+                .any(|(_, (_, p, _, _))| *p);
             let ref_period = latest_by_key
                 .values()
-                .filter_map(|(_, _, rp)| *rp)
+                .filter_map(|(_, _, rp, _)| *rp)
                 .next_back()
                 .map(str::to_owned);
-            let get_tenth = |k: &str| latest_by_key.get(k).map(|(v, _, _)| (v + 500) / 1_000);
-            let get_cent = |k: &str| latest_by_key.get(k).map(|(v, _, _)| (v + 50) / 100);
+            let get_tenth = |k: &str| latest_by_key.get(k).map(|(v, _, _, _)| (v + 500) / 1_000);
+            let get_cent = |k: &str| latest_by_key.get(k).map(|(v, _, _, _)| (v + 50) / 100);
             let target_ai = latest_by_key
                 .get("meta_ideb_anos_iniciais")
-                .filter(|&&(v, _, _)| v >= 10_000)
-                .map(|(v, _, _)| (v + 500) / 1_000)
+                .filter(|&&(v, _, _, _)| v >= 10_000)
+                .map(|(v, _, _, _)| (v + 500) / 1_000)
                 .or(Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10));
             let target_af = latest_by_key
                 .get("meta_ideb_anos_finais")
-                .filter(|&&(v, _, _)| v >= 10_000)
-                .map(|(v, _, _)| (v + 500) / 1_000)
+                .filter(|&&(v, _, _, _)| v >= 10_000)
+                .map(|(v, _, _, _)| (v + 500) / 1_000)
                 .or(Some(PNE_IDEB_ANOS_FINAIS_TARGET_X10));
             let loa_exec_ppm = loa_by_tid_year
                 .range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
@@ -1033,16 +1055,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .get("sinasc_nascidos_vivos")
                 .or_else(|| latest_by_key.get("nascidos_vivos"))
                 .or_else(|| latest_by_key.get("registro_civil_nascidos_vivos"))
-                .map(|(v, _, _)| (v + 5_000) / 10_000)
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000)
                 .filter(|&n| n >= 0);
             let pop_n = latest_by_key
                 .get("populacao_total")
-                .filter(|&&(v, _, _)| v > 0)
-                .map(|(v, _, _)| (v + 5_000) / 10_000);
+                .filter(|&&(v, _, _, _)| v > 0)
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000);
             let pop_total_denom = pop_n.filter(|&p| p >= 100);
             let pop_youth = latest_by_key
                 .get("populacao_0_17")
-                .map(|(v, _, _)| (v + 5_000) / 10_000)
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000)
                 .filter(|&p| p >= 100);
 
             let mut prov_status_asof: HashMap<&str, (&str, bool)> = HashMap::new();
@@ -1159,6 +1181,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 ref_period,
                 pop_n,
                 latest_by_key.len() as i64,
+                dca_reserve_brl,
             )
         };
 
@@ -1209,7 +1232,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             };
 
             for yr in years {
-                let (h_epi, h_vital, h_gov, is_prov, ref_per, pop_n, n_obs) =
+                let (h_epi, h_vital, h_gov, is_prov, ref_per, pop_n, n_obs, dca_reserve_brl) =
                     compute_year_axes(&tid, yr);
                 let (s_epi, s_vital, s_gov) = if yr == latest_yr && has_snapshot {
                     (h_epi.or(snap_epi), h_vital.or(snap_vital), h_gov.or(snap_gov))
@@ -1220,17 +1243,21 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 // marcar `<50%` como `absorbed` travaria `AlgedonicHalt` perpetuamente e apagaria `s_vital` em `diagnose`.
                 let absorbed = false;
                 let theta = compute_external_theta(&tid, &uf, yr);
-                let (reserve_i64, reserve_known) = match loa_by_tid_year.get(&(tid.clone(), yr)) {
-                    Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => {
-                        ((loa_auth.saturating_sub(loa_comm)).max(0) / 100, true)
-                    }
-                    _ => (0, false),
+                // Prioriza liquidez líquida DCA Anexo I-AB (`caixa - passivo_circulante`, `DEC-067`); fallback orçamentário só se ausente.
+                let (reserve_i64, reserve_known) = match dca_reserve_brl {
+                    Some(brl) => (brl, true),
+                    None => match loa_by_tid_year.get(&(tid.clone(), yr)) {
+                        Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => {
+                            ((loa_auth.saturating_sub(loa_comm)).max(0) / 100, true)
+                        }
+                        _ => (0, false),
+                    },
                 };
                 out.push(SilverRow::OfficialIndicator {
                     territory_id: tid.clone(),
                     uf: uf.clone(),
                     valid_year: yr,
-                    recorded_at: recorded_at.clone(),
+                    recorded_at: ensure_recorded_at(&recorded_at, yr),
                     s_epi_ppm: to_cell(s_epi),
                     s_vital_ppm: to_cell(s_vital),
                     s_gov_ppm: to_cell(s_gov),
@@ -1284,7 +1311,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
             territory_id: tid,
             fiscal_year: yr,
-            recorded_at: updated_at,
+            recorded_at: ensure_recorded_at(&updated_at, yr),
             authorized_cents: auth,
             committed_cents: comm,
             liquidated_cents: liq,
@@ -1475,12 +1502,13 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 "escalated" => (300_000, 750_000),
                 _ => (500_000, 200_000),
             };
+            let sig_yr = parse_year_prefix(&created_at);
             civic_rows.push(SilverRow::CivicEventPublic {
                 event_id: format!("sig:{id}"),
                 uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
                 territory_id: tid,
-                valid_year: parse_year_prefix(&created_at),
-                recorded_at: created_at,
+                valid_year: sig_yr,
+                recorded_at: ensure_recorded_at(&created_at, sig_yr),
                 favorable_ppm: fav,
                 unfavorable_ppm: unfav,
                 field_delivery_ppm: (tier == "resolved_confirmed").then_some(850_000),
@@ -1509,12 +1537,13 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 "irregularity_found" => (100_000, 850_000, 150_000),
                 _ => (100_000, 900_000, 0),
             };
+            let s3_yr = parse_year_prefix(&created_at);
             civic_rows.push(SilverRow::CivicEventPublic {
                 event_id: format!("s3:{id}"),
                 uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
                 territory_id: tid,
-                valid_year: parse_year_prefix(&created_at),
-                recorded_at: created_at,
+                valid_year: s3_yr,
+                recorded_at: ensure_recorded_at(&created_at, s3_yr),
                 favorable_ppm: fav,
                 unfavorable_ppm: unfav,
                 field_delivery_ppm: Some(field_ppm),
@@ -3452,16 +3481,23 @@ mod tests {
             tx.execute(
                 "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
                  VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
-                        ('br-pe-rec', 'Recife Teste', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                        ('br-pe-rec', 'Recife Teste', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'Teste Passivo Ausente', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2024-01-01T00:00:00Z')",
                 &[],
             )?;
-            // Em 2022 saneamento < 50% (crítico retrospectivo); em 2025 recuperou para 82%!
+            // Em 2022 saneamento < 50% (crítico retrospectivo); em 2025 recuperou para 82%! Plus DCA I-AB liquidez em 2025.
             tx.execute(
                 "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
                  VALUES ('br-pe-rec', 'saneamento_adequado_pct', 350000, '%', 2022, 'SNIS', '2023-01-01T00:00:00Z'),
                         ('br-pe-rec', 'taxa_alfabetizacao_pct', 900000, '%', 2022, 'IBGE', '2023-01-01T00:00:00Z'),
                         ('br-pe-rec', 'saneamento_adequado_pct', 820000, '%', 2025, 'SNIS', '2026-01-01T00:00:00Z'),
-                        ('br-pe-rec', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z')",
+                        ('br-pe-rec', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'siconfi_dca_caixa_equivalentes_brl', 250000000, 'BRL', 2025, 'SICONFI', '2026-02-01T00:00:00Z'),
+                        ('br-pe-rec', 'siconfi_dca_passivo_circulante_brl', 50000000, 'BRL', 2025, 'SICONFI', '2026-02-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'saneamento_adequado_pct', 820000, '%', 2025, 'SNIS', '2026-01-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'siconfi_dca_passivo_circulante_brl', 10000000, 'BRL', 2022, 'SICONFI', '2023-02-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'siconfi_dca_caixa_equivalentes_brl', 100000000, 'BRL', 2025, 'SICONFI', '2026-02-01T00:00:00Z')",
                 &[],
             )?;
             // 2022 DCA + 2025 encerrado RREO sem DCA (`paid_cents=0, liquidated_cents=85%`), + 2026-B1 provisório (`liquidated=10%`)
@@ -3469,7 +3505,8 @@ mod tests {
                 "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, is_provisional, budget_basis, updated_at)
                  VALUES ('br-pe-rec', 'educacao', 2022, '12', 10000000, 9000000, 8500000, 8500000, 'SICONFI', 0, 'dca_committed', '2023-02-01T00:00:00Z'),
                         ('br-pe-rec', 'educacao', 2025, '12', 10000000, 9000000, 8500000, 0, 'SICONFI', 0, 'loa_authorized', '2026-02-01T00:00:00Z'),
-                        ('br-pe-rec', 'educacao', 2026, '12', 10000000, 1500000, 1000000, 0, 'SICONFI', 1, 'loa_authorized', '2026-04-01T00:00:00Z')",
+                        ('br-pe-rec', 'educacao', 2026, '12', 10000000, 1500000, 1000000, 0, 'SICONFI', 1, 'loa_authorized', '2026-04-01T00:00:00Z'),
+                        ('br-pe-crossyr', 'educacao', 2025, '12', 10000000, 9000000, 8500000, 0, 'SICONFI', 0, 'loa_authorized', '2026-02-01T00:00:00Z')",
                 &[],
             )?;
             Ok(())
@@ -3500,6 +3537,15 @@ mod tests {
             .expect("traj 3c");
         assert!(!traj.absorbed);
         assert_eq!(traj.binding_axis.as_deref(), Some("vital"), "C1: eixo vital preservado no diagnóstico longitudinal");
+        // DCA I-AB (25k - 5k = 20k BRL) sobrepõe folga LOA (10k/100 = 100) em 2025 (`DEC-067`).
+        assert_eq!(traj.terminal_reserve_i64, Some(20_000));
+
+        // P1-4A2 / P1-4A3: `t.created_at = 2024` com indicador 2025 normaliza recorded_at sem falha, e passivo 2022 != caixa 2025 cai no fallback LOA (10_000 BRL).
+        let traj_cross = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-crossyr", 2020, 2030)
+            .expect("traj crossyr");
+        assert_eq!(traj_cross.terminal_reserve_i64, Some(10_000));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

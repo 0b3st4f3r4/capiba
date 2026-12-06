@@ -81,6 +81,8 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         "codd_coverage_label": codd_coverage_label,
         "structural_framing": profile.structural_load.framing,
         "blind_spot_warning": blind_spot_warning,
+        "olc_calibrated": oi.map(|o| o.olc_calibrated),
+        "binding_axis_inconclusive": oi.map(|o| o.binding_axis_inconclusive),
         "packed_byte": cue.pack(),
         "bits_per_cue": 8,
         "within_10bps_ceiling": Level1Cue::within_throughput_ceiling(1),
@@ -163,6 +165,7 @@ mod tests {
                 total_signals: 5,
                 eligible_signals: 5,
                 open_signals: 1,
+                open_within_sla_signals: 1,
                 confirmed_resolutions: 4,
                 responses_total: 4,
                 contested_responses: 0,
@@ -251,6 +254,8 @@ mod tests {
         let d = build_level1_disclosure(&prof);
         assert_eq!(d["binding_axis"], "epistemic");
         assert_eq!(d["regime"], "reversible_fractional_probe");
+        assert_eq!(d["olc_calibrated"], false);
+        assert_eq!(d["binding_axis_inconclusive"], false);
         let packed = u8::try_from(d["packed_byte"].as_u64().unwrap()).unwrap();
         let unpacked = Level1Cue::unpack(packed).expect("valid Level1Cue byte");
         assert_eq!(unpacked.binding_axis, BindingAxisTag::Epistemic);

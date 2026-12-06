@@ -42,7 +42,7 @@ use crate::reputation_repo::{
     ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, TEMPORAL_DELTA_MIN_QUORUM,
     aggregate_reputation_inputs_with_created, assemble_structural_load, classify_mandate_signals,
     compute_level1_cue_from_profile, diagnostic_priority_key, format_brl_value,
-    partition_matured_delta_ids, ppm_to_pct_opt, validate_mandate_status_filter,
+    partition_matured_delta_ids, validate_mandate_status_filter,
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
@@ -1337,13 +1337,25 @@ async fn pg_compute_subunit_dispersion<C: GenericClient + Sync>(
 
     let mut floors: Vec<(i64, String, String)> = Vec::new();
     let mut degraded = 0_i64;
+    let mut subunits_with_signals = 0_usize;
     for (sid, sname) in &sub_rows {
         let sids = pg_signal_ids_for_entity(client, sub_type, sid).await?;
         if sids.is_empty() {
             continue;
         }
-        let m = pg_compute_metrics_for_signals(client, &sids, now_str, 1, false, None).await?;
-        if let Some(floor) = m.leontief_floor_ppm {
+        subunits_with_signals += 1;
+        let m = pg_compute_metrics_for_signals(
+            client,
+            &sids,
+            now_str,
+            capiba_core::reputation::DEFAULT_MIN_QUORUM,
+            false,
+            None,
+        )
+        .await?;
+        if let Some(floor) = m.leontief_floor_ppm
+            && m.verdict != capiba_core::reputation::ReputationVerdict::InsufficientData
+        {
             floors.push((floor, sid.clone(), sname.clone()));
             if floor < INTERIOR_THRESHOLD_PPM {
                 degraded += 1;
@@ -1351,30 +1363,12 @@ async fn pg_compute_subunit_dispersion<C: GenericClient + Sync>(
         }
     }
 
-    if floors.is_empty() {
-        return Ok(Some(json!({
-            "subunits_total": sub_rows.len(),
-            "subunits_with_signals": 0,
-            "subunits_degraded": 0,
-            "best_floor_pct": null,
-            "worst_floor_pct": null,
-            "dispersion_pct": null,
-        })));
-    }
-
-    floors.sort_by_key(|x| x.0);
-    let (worst_ppm, ref worst_id, ref worst_name) = floors[0];
-    let (best_ppm, ref best_id, ref best_name) = floors[floors.len() - 1];
-    Ok(Some(json!({
-        "subunits_total": sub_rows.len(),
-        "subunits_with_signals": floors.len(),
-        "subunits_degraded": degraded,
-        "best_floor_pct": ppm_to_pct_opt(Some(best_ppm)),
-        "best_subunit": { "id": best_id, "name": best_name },
-        "worst_floor_pct": ppm_to_pct_opt(Some(worst_ppm)),
-        "worst_subunit": { "id": worst_id, "name": worst_name },
-        "dispersion_pct": ppm_to_pct_opt(Some(best_ppm - worst_ppm)),
-    })))
+    Ok(Some(crate::reputation_repo::build_subunit_dispersion_json(
+        sub_rows.len(),
+        subunits_with_signals,
+        degraded,
+        &mut floors,
+    )))
 }
 
 async fn pg_resolve_device_location<C: GenericClient + Sync>(

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::reputation::DEFAULT_MIN_QUORUM;
+use capiba_stoch::math::{epistemic, kish_design_effect};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +35,10 @@ pub struct StateMetricSummaryOut {
     pub unweighted_mean: Option<f64>,
     pub population_weighted_mean: Option<f64>,
     pub population_weighted_n: i64,
+    #[serde(default)]
+    pub kish_deff_ppm: Option<i64>,
+    #[serde(default)]
+    pub kish_effective_n: Option<i64>,
     #[serde(default)]
     pub min_reference_year: Option<i64>,
     #[serde(default)]
@@ -69,6 +74,7 @@ pub(crate) fn summarize_state_metric_with_years(
     let mut w_sum = 0.0_f64;
     let mut p_sum = 0.0_f64;
     let mut w_n = 0_i64;
+    let mut pop_weights: Vec<i64> = Vec::new();
     for &(_, _, v, pop_opt) in &valid {
         if let Some(p) = pop_opt
             && p.is_finite()
@@ -77,9 +83,21 @@ pub(crate) fn summarize_state_metric_with_years(
             w_sum += v * p;
             p_sum += p;
             w_n += 1;
+            pop_weights.push((p.round() as i64).max(1));
         }
     }
     let population_weighted_mean = (p_sum > 0.0).then(|| round_2dp(w_sum / p_sum));
+    let (kish_deff_ppm, kish_effective_n) = if !pop_weights.is_empty() {
+        match kish_design_effect(&pop_weights) {
+            Ok(deff) => {
+                let eff_n = epistemic::effective_sample(w_n, deff).ok();
+                (Some(deff), eff_n)
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     let worst = valid[0];
     let best = valid[n - 1];
@@ -103,6 +121,8 @@ pub(crate) fn summarize_state_metric_with_years(
         unweighted_mean: Some(unweighted_mean),
         population_weighted_mean,
         population_weighted_n: w_n,
+        kish_deff_ppm,
+        kish_effective_n,
         min_reference_year,
         max_reference_year,
         mixed_vintages,
@@ -714,5 +734,17 @@ mod tests {
         assert_eq!(pe.min_reference_year, Some(2021));
         assert_eq!(pe.max_reference_year, Some(2023));
         assert!(pe.mixed_vintages);
+
+        // Hájek com heterogeneidade extrema (ex.: capital x município pequeno) expõe DEFF_Kish > 1 e n_eff << n (`DEC-079`)
+        let skewed = vec![
+            (String::from("m1"), String::from("Metrópole"), 60.0, Some(10_000_000.0)),
+            (String::from("m2"), String::from("Pequeno A"), 40.0, Some(1_000.0)),
+            (String::from("m3"), String::from("Pequeno B"), 42.0, Some(1_000.0)),
+            (String::from("m4"), String::from("Pequeno C"), 44.0, Some(1_000.0)),
+        ];
+        let summary = summarize_state_metric_with_years(&skewed, None).expect("skewed summary");
+        assert_eq!(summary.population_weighted_n, 4);
+        assert!(summary.kish_deff_ppm.is_some_and(|d| d > 3_000_000));
+        assert_eq!(summary.kish_effective_n, Some(1));
     }
 }

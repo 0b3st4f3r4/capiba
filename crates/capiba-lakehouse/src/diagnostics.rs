@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::LakehouseResult;
 
 pub const DEFAULT_SPOT_CHECK_RATE_PPM: i64 = DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM;
-pub const BUNCHING_MIN_QUORUM: usize = 5;
+/// Quórum mínimo para snapshot descritivo de *bunching* (`DEC-071`, reduzindo falso positivo sob H0 de 18,75% em n=5 para 5,77% em n=20).
+pub const BUNCHING_MIN_QUORUM: usize = 20;
 pub const BUNCHING_ALERT_SHARE_PPM: i64 = 700_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +258,7 @@ pub fn detect_contract_splitting(
     clusters
 }
 
-/// Calcula razão de *bunching* na janela `[80%, 100%)` vs `[100%, 120%]` do limiar S3* (`DEC-036(a)`).
+/// Snapshot descritivo de razão de *bunching* na janela `[80%, 100%)` vs `[100%, 120%]` do limiar S3* (`DEC-036(a)`, `DEC-076`: não constitui teste sequencial anytime-valid).
 #[must_use]
 pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
     let mut just_below_n = 0_usize;
@@ -571,17 +572,37 @@ mod tests {
         assert_eq!(splits.len(), 2);
         assert!(splits.iter().any(|cl| cl.contractor_cnpj == "11111111000199" && cl.below_threshold_contracts_n == 3));
 
-        let bunch = compute_threshold_bunching(&contracts);
-        assert_eq!(bunch.evaluated_band_n, 6);
-        assert_eq!(bunch.just_below_n, 6);
-        assert_eq!(bunch.just_above_n, 0);
-        assert_eq!(bunch.just_below_share_ppm, Some(1_000_000));
+        // n = 6 < BUNCHING_MIN_QUORUM (20): evita falso alarme em amostra sub-poder (Cap. 43, `DEC-071`)
+        let small_bunch = compute_threshold_bunching(&contracts);
+        assert_eq!(small_bunch.evaluated_band_n, 6);
+        assert_eq!(small_bunch.just_below_share_ppm, None);
+        assert!(!small_bunch.bunching_alert);
+
+        let bunch20_contracts: Vec<ContractDiagnosticInput> = (0..20)
+            .map(|i| {
+                mk_contract(
+                    &format!("ctr-b20-{i}"),
+                    "br-pe-recife",
+                    if i < 10 { "11111111000199" } else { "22222222000188" },
+                    "sec-educ-recife",
+                    "educacao",
+                    2026,
+                    if i < 16 { 45_000_000 } else { 52_000_000 },
+                    thr,
+                )
+            })
+            .collect();
+        let bunch = compute_threshold_bunching(&bunch20_contracts);
+        assert_eq!(bunch.evaluated_band_n, 20);
+        assert_eq!(bunch.just_below_n, 16);
+        assert_eq!(bunch.just_above_n, 4);
+        assert_eq!(bunch.just_below_share_ppm, Some(800_000));
         assert!(bunch.bunching_alert);
         assert_eq!(bunch.distinct_territories_n, 1);
         assert_eq!(bunch.distinct_contractors_n, 2);
         assert!(!bunch.single_entity_concentration_warning);
 
-        let single_contractor: Vec<ContractDiagnosticInput> = (0..6)
+        let single_contractor: Vec<ContractDiagnosticInput> = (0..20)
             .map(|i| {
                 mk_contract(
                     &format!("ctr-solo-{i}"),
@@ -598,11 +619,6 @@ mod tests {
         let solo_bunch = compute_threshold_bunching(&single_contractor);
         assert!(solo_bunch.bunching_alert);
         assert!(solo_bunch.single_entity_concentration_warning);
-
-        let small_bunch = compute_threshold_bunching(&contracts[..3]);
-        assert_eq!(small_bunch.evaluated_band_n, 3);
-        assert_eq!(small_bunch.just_below_share_ppm, None);
-        assert!(!small_bunch.bunching_alert);
     }
 
     #[test]

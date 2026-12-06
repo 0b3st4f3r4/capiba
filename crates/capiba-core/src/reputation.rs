@@ -118,6 +118,7 @@ pub struct ReputationMetrics {
     pub responses_total: i64,
     pub contested_responses: i64,
     pub overdue_or_escalated: i64,
+    pub open_within_sla_signals: i64,
     pub resolution_confirmed_ppm: Option<i64>,
     pub sla_compliance_ppm: Option<i64>,
     pub response_integrity_ppm: Option<i64>,
@@ -186,6 +187,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
             responses_total: input.responses_total,
             contested_responses: input.contested_responses,
             overdue_or_escalated: input.overdue_or_escalated,
+            open_within_sla_signals: 0,
             resolution_confirmed_ppm: None,
             sla_compliance_ppm: None,
             response_integrity_ppm: None,
@@ -206,9 +208,18 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
 
     let eligible = input.eligible_signals;
     let confirmed = input.confirmed_resolutions.clamp(0, eligible);
-    let on_time = (eligible - input.overdue_or_escalated.max(0)).max(0);
+    let overdue_pos = input.overdue_or_escalated.max(0);
+    let open_within_sla_signals = (eligible - confirmed - overdue_pos)
+        .max(0)
+        .min(input.open_signals.max(0));
+    let on_time = (eligible - overdue_pos).max(0);
 
     let res_ppm = confirmed.saturating_mul(SCALE) / eligible;
+    let res_upper_ppm = confirmed
+        .saturating_add(open_within_sla_signals)
+        .min(eligible)
+        .saturating_mul(SCALE)
+        / eligible;
     let sla_ppm = on_time.saturating_mul(SCALE) / eligible;
     // Semântica Codd rigorosa: sem respostas oficiais (`responses_total <= 0`), o eixo é
     // `ApplicableUnknown` (`None`), NUNCA `SCALE` (100% sintético).
@@ -252,10 +263,20 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
             || (spread_ppm >= SHADOW_SPREAD_THRESHOLD_PPM && rapid_drop));
 
     let raw_verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum);
-    // Decisão Normativa 2-A: quando `responses_total == 0` (`response_integrity_ppm == None`,
-    // `CoddValue::ApplicableUnknown`), o veredito é limitado ao teto `Boundary` ("Em Alerta — A-mark")
-    // até haver resposta oficial auditável (nunca emite `Interior` sobre apenas 2 eixos).
-    let verdict = if int_ppm.is_none() && raw_verdict == ReputationVerdict::Interior {
+    let uncensored_collapse = sla_ppm < BOUNDARY_THRESHOLD_PPM
+        || int_ppm.is_some_and(|v| v < BOUNDARY_THRESHOLD_PPM);
+    // Decisão Normativa 2-A + Censura à direita de Peterson (`44:189-190`, `DEC-075`):
+    // - sem resposta oficial (`int_ppm == None`), nunca emite `Interior`;
+    // - se nenhum eixo não-censurado colapsou (`sla_ppm >= 50%` e `int_ppm` não colapsado),
+    //   a travessia `[res_ppm, sla_ppm]` ao redor de 50% por sinais ainda no SLA limita `Collapse` a `Boundary`.
+    let peterson_straddle_boundary = raw_verdict == ReputationVerdict::Collapse
+        && !uncensored_collapse
+        && open_within_sla_signals > 0
+        && res_ppm < BOUNDARY_THRESHOLD_PPM
+        && res_upper_ppm >= BOUNDARY_THRESHOLD_PPM;
+    let verdict = if (int_ppm.is_none() && raw_verdict == ReputationVerdict::Interior)
+        || peterson_straddle_boundary
+    {
         ReputationVerdict::Boundary
     } else {
         raw_verdict
@@ -269,6 +290,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         responses_total: input.responses_total,
         contested_responses: input.contested_responses,
         overdue_or_escalated: input.overdue_or_escalated,
+        open_within_sla_signals,
         resolution_confirmed_ppm: Some(res_ppm),
         sla_compliance_ppm: Some(sla_ppm),
         response_integrity_ppm: int_ppm,
@@ -911,7 +933,8 @@ mod tests {
             min_quorum: 3,
             deltas: TemporalDeltas::default(),
         });
-        assert_eq!(m.verdict, ReputationVerdict::Collapse);
+        assert_eq!(m.open_within_sla_signals, 7);
+        assert_eq!(m.verdict, ReputationVerdict::Boundary);
         assert_eq!(m.binding_axis, Some(ReputationAxis::ResolutionConfirmed));
         assert_eq!(m.integrity_verdict, ReputationVerdict::Boundary);
         assert!(m.shadow_masking_risk);
@@ -920,6 +943,23 @@ mod tests {
             alloc::vec![ReputationAxis::ResponseIntegrity]
         );
         assert_eq!(m.spread_ppm, Some(700_000));
+
+        // Sem sinais abertos no SLA (restante fechado sem resolução), o colapso não-censurado dispara.
+        let closed_collapse = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 10,
+            eligible_signals: 10,
+            open_signals: 0,
+            confirmed_resolutions: 2,
+            responses_total: 4,
+            contested_responses: 2,
+            overdue_or_escalated: 1,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(closed_collapse.open_within_sla_signals, 0);
+        assert_eq!(closed_collapse.verdict, ReputationVerdict::Collapse);
+        assert!(closed_collapse.shadow_masking_risk);
+        assert_eq!(closed_collapse.spread_ppm, Some(700_000));
 
         let drop = compute_anti_shadow_reputation(ReputationInput {
             total_signals: 8,
@@ -1373,5 +1413,40 @@ mod tests {
         assert_eq!(score.vital_shortfall_ppm, Some(150_000));
         assert_eq!(score.epistemic_shortfall_ppm, Some(0));
         assert_eq!(score.governance_shortfall_ppm, Some(90_000));
+    }
+
+    #[test]
+    fn peterson_right_censoring_bounds_straddle_to_boundary_without_false_collapse() {
+        let within_sla = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 5,
+            eligible_signals: 5,
+            open_signals: 5,
+            confirmed_resolutions: 0,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 0,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(within_sla.resolution_confirmed_ppm, Some(0));
+        assert_eq!(within_sla.sla_compliance_ppm, Some(SCALE));
+        assert_eq!(within_sla.open_within_sla_signals, 5);
+        assert_eq!(within_sla.verdict, ReputationVerdict::Boundary);
+
+        // Quando SLA vence (>50% vencidos), o colapso real dispara normalmente.
+        let expired = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 5,
+            eligible_signals: 5,
+            open_signals: 5,
+            confirmed_resolutions: 0,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 4,
+            min_quorum: 3,
+            deltas: TemporalDeltas::default(),
+        });
+        assert_eq!(expired.sla_compliance_ppm, Some(200_000));
+        assert_eq!(expired.open_within_sla_signals, 1);
+        assert_eq!(expired.verdict, ReputationVerdict::Collapse);
     }
 }

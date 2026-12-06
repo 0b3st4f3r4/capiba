@@ -432,6 +432,7 @@ pub fn spawn_background_jobs_with_store(
         );
         handles.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(hours.saturating_mul(3600)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // pula tick imediato no startup
             loop {
                 ticker.tick().await;
@@ -484,6 +485,7 @@ pub fn spawn_background_jobs_with_store(
         );
         handles.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(hours.saturating_mul(3600)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // pula tick imediato no startup
             loop {
                 ticker.tick().await;
@@ -523,6 +525,7 @@ pub fn spawn_background_jobs_with_store(
         );
         handles.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
                 StoreCarryQueue::new(256, 192).expect("valid StoreCarryQueue bounds");
@@ -619,6 +622,7 @@ fn spawn_solar_poll_job(
     );
     handles.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -692,6 +696,7 @@ fn spawn_frost_orchestrator_job_with_store(
     );
     handles.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;

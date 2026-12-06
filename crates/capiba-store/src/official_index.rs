@@ -622,7 +622,8 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
         });
     }
 
-    let bound = signals_count.max(vuln_markers as i64);
+    // `structural_vulnerability_lower_bound` mede estritamente marcadores oficiais (sem misturar escala com `signals_count`, `DEC-079`).
+    let vuln_i64 = i64::try_from(vuln_markers).unwrap_or(i64::MAX);
     Some(EpistemicBlindSpotOut {
         warning: false,
         reason_code: String::from("none"),
@@ -632,9 +633,9 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
         ),
         signals_count,
         official_vulnerability_markers: vuln_markers,
-        structural_vulnerability_lower_bound: bound,
+        structural_vulnerability_lower_bound: vuln_i64,
         estimator_kind: String::from("official_vulnerability_markers_not_chao2"),
-        chao2_total_lower_bound: bound,
+        chao2_total_lower_bound: vuln_i64,
         unobserved_lower_bound: 0,
         meng_abs_bias_ppm: None,
         debiased_level_ppm: score.final_score_ppm,
@@ -1377,5 +1378,44 @@ mod tests {
         );
         assert_eq!(mixed_fn.total_execution_ppm, Some(850_000));
         assert_eq!(mixed_fn.functions[0].3, "mixed_basis");
+
+        // `build_epistemic_blind_spot_from_counts` não mistura `signals_count` na escala de marcadores (`DEC-079`).
+        let prov_ok = ProvenanceCounts {
+            entity_omissions_verified: 1,
+            ..Default::default()
+        };
+        let score_ok = OfficialOutcomeScore {
+            base_outcome_ppm: Some(idx.base_outcome_ppm.unwrap_or(800_000)),
+            opacity_penalty_ppm: idx.opacity_penalty_ppm,
+            final_score_ppm: idx.final_score_ppm,
+            audited_metrics_count: idx.audited_metrics_count,
+            not_audited_sources_count: idx.not_audited_sources_count,
+            opacity_alert: idx.opacity_alert,
+            verdict_code: "moderate_outcomes",
+            binding_axis: Some("vital"),
+            binding_axis_inconclusive: idx.binding_axis_inconclusive,
+            olc_calibrated: idx.olc_calibrated,
+            s_vital_ppm: idx.s_vital_ppm,
+            s_epi_ppm: idx.s_epi_ppm,
+            s_gov_ppm: idx.s_gov_ppm,
+            vital_shortfall_ppm: idx.vital_shortfall_ppm,
+            epistemic_shortfall_ppm: idx.epistemic_shortfall_ppm,
+            governance_shortfall_ppm: idx.governance_shortfall_ppm,
+            critical_vital_alert: true,
+        };
+        let bs = build_epistemic_blind_spot_from_counts(
+            25,
+            100,
+            Some(500_000_000),
+            1,
+            0,
+            &score_ok,
+            &prov_ok,
+        )
+        .expect("blind spot");
+        assert!(!bs.warning);
+        assert_eq!(bs.official_vulnerability_markers, 3);
+        assert_eq!(bs.structural_vulnerability_lower_bound, 3);
+        assert_eq!(bs.chao2_total_lower_bound, 3);
     }
 }

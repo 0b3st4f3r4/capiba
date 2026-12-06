@@ -236,7 +236,7 @@ export async function loadCapitalTraceability() {
             <div class="item-meta">${escapeHtml(c.object_summary)}</div>
             <div class="item-meta">
               CNPJ: <span class="mono">${escapeHtml(c.contractor_cnpj)}</span> · Órgão: ${escapeHtml(c.authority_name)} ·
-              Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · Pago: <strong>${escapeHtml(formatBrl(c.paid_value_brl))}</strong> (${escapeHtml(formatNumber(c.paid_pct, "%"))})
+              Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${c.paid_disbursement_state === "unknown_source_omitted" || (c.paid_disbursement_state !== "measured" && Number(c.paid_value_brl || 0) === 0 && /pncp/i.test(String(c.source_name || ""))) ? `<strong>Desembolso não informado pela fonte</strong>` : `Pago: <strong>${escapeHtml(formatBrl(c.paid_value_brl))}</strong> (${escapeHtml(formatNumber(c.paid_pct, "%"))})`}
             </div>
             <div class="item-meta">Fonte: ${escapeHtml(c.source_name)} · Vigência: ${escapeHtml(c.start_date)}${c.end_date ? ` até ${escapeHtml(c.end_date)}` : ""}</div>
           </li>
@@ -304,7 +304,7 @@ export async function loadCapitalTraceability() {
             <div class="item-meta">${escapeHtml(em.purpose)}</div>
             <div class="item-meta">
               Empenhado/Alocado: <strong>${escapeHtml(formatBrl(em.allocated_brl))}</strong> ·
-              Pago: <strong>${escapeHtml(formatBrl(em.paid_brl))}</strong> ·
+              ${em.paid_brl === null || em.paid_brl === undefined || (Number(em.paid_brl || 0) === 0 && /transferegov/i.test(String(em.source_name || ""))) ? `<strong>Desembolso não informado pela fonte</strong>` : `Pago: <strong>${escapeHtml(formatBrl(em.paid_brl))}</strong>`} ·
               Fonte: ${escapeHtml(em.source_name)}
             </div>
           </li>

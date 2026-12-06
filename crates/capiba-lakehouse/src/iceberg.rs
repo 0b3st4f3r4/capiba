@@ -264,7 +264,60 @@ pub struct GoldTerritorySnapshot {
     pub theta_basin_ppm: Option<i64>,
     pub trajectory_absorbed: bool,
     pub ruin_step: Option<u32>,
+    #[serde(default)]
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub population_n: Option<i64>,
+    #[serde(default)]
+    pub n_obs: Option<i64>,
     pub inputs_sha256_hex: String,
+}
+
+fn validate_bitemporal_recorded_year(recorded_at: &str, event_year: i32) -> LakehouseResult<()> {
+    if event_year <= 0 {
+        return Ok(());
+    }
+    if let Some(rec_y) = recorded_at
+        .trim()
+        .get(..4)
+        .and_then(|s| s.parse::<i32>().ok())
+        && rec_y < event_year
+    {
+        return Err(LakehouseError::BadRequest(format!(
+            "Violação bitemporal (Cap. 45: t_disp < t_ev): recorded_at={recorded_at} < valid_year={event_year}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_silver_row_bitemporal(row: &SilverRow) -> LakehouseResult<()> {
+    match row {
+        SilverRow::OfficialIndicator {
+            valid_year,
+            recorded_at,
+            ..
+        }
+        | SilverRow::CivicEventPublic {
+            valid_year,
+            recorded_at,
+            ..
+        } => validate_bitemporal_recorded_year(recorded_at, *valid_year),
+        SilverRow::BudgetLoa {
+            fiscal_year,
+            recorded_at,
+            ..
+        } => validate_bitemporal_recorded_year(recorded_at, *fiscal_year),
+        SilverRow::ContractPncp { .. } => {
+            // `signed_year` reflete `start_date` (`dataVigenciaInicio`), que em contratos assinados
+            // em dezembro inicia legitimamente em `Y+1`; não rejeita vigência futura válida (`P1-4A2`).
+            Ok(())
+        }
+        SilverRow::QsaRelation {
+            ref_year,
+            recorded_at,
+            ..
+        } => validate_bitemporal_recorded_year(recorded_at, *ref_year),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +510,7 @@ impl FileIcebergCatalog {
 
         let mut jsonl = String::new();
         for row in rows {
+            validate_silver_row_bitemporal(row)?;
             jsonl.push_str(&serde_json::to_string(row)?);
             jsonl.push('\n');
         }
@@ -564,6 +618,7 @@ impl FileIcebergCatalog {
 
             let mut jsonl = String::new();
             for row in rows {
+                validate_silver_row_bitemporal(row)?;
                 jsonl.push_str(&serde_json::to_string(row)?);
                 jsonl.push('\n');
             }
@@ -824,10 +879,17 @@ impl FileIcebergCatalog {
             let lpa = AnnotatedEvidence::new(fav_max, unfav_max)
                 .unwrap_or_else(|_| AnnotatedEvidence::new(0, 0).expect("zero LPA2v"));
 
-            let latest_year = ind_by_year
-                .keys()
-                .next_back()
-                .copied()
+            // Elege safra encerrada (`!is_provisional`) mais recente quando existir (`45:251`),
+            // preservando alertas de ruína/colapso já presentes em safra preliminar mais nova.
+            let latest_sealed_ind_year = ind_by_year
+                .iter()
+                .rev()
+                .find_map(|(&yr, row)| match row {
+                    SilverRow::OfficialIndicator { is_provisional: false, .. } => Some(yr),
+                    _ => None,
+                });
+            let latest_ind_year = latest_sealed_ind_year.or_else(|| ind_by_year.keys().next_back().copied());
+            let latest_year = latest_ind_year
                 .or_else(|| loa_by_year.keys().next_back().copied())
                 .or_else(|| ctr_by_year.keys().next_back().copied())
                 .or(max_ev_year)
@@ -885,27 +947,71 @@ impl FileIcebergCatalog {
             };
 
             // Os eixos do snapshot corrente refletem o passo `latest_year` (sem envenenamento por `Score::Missing` de anos anteriores na dobra longitudinal).
-            let (s_epi_ppm, s_vital_ppm, s_gov_base, theta_basin_ppm) =
+            let (mut s_epi_ppm, mut s_vital_ppm, mut s_gov_base, theta_basin_ppm, mut snapshot_is_provisional, snapshot_pop_n, snapshot_n_obs) =
                 match ind_by_year.get(&latest_year) {
                     Some(SilverRow::OfficialIndicator {
                         s_epi_ppm,
                         s_vital_ppm,
                         s_gov_ppm,
                         theta_basin_ppm,
+                        is_provisional,
+                        population_n,
+                        n_obs,
                         ..
                     }) => (
                         cell_opt(*s_epi_ppm),
                         cell_opt(*s_vital_ppm),
                         cell_opt(*s_gov_ppm),
                         cell_opt(*theta_basin_ppm),
+                        *is_provisional,
+                        *population_n,
+                        Some(*n_obs),
                     ),
                     _ => (
                         diag_view.and_then(|d| score_opt(d.s_epi)),
                         diag_view.and_then(|d| score_opt(d.s_vital)),
                         diag_view.and_then(|d| score_opt(d.s_gov)),
                         diag_view.and_then(|d| score_opt(d.theta_basin)),
+                        false,
+                        None,
+                        None,
                     ),
                 };
+            // Guarda `45:251`: se safra preliminar mais nova que a selada acusar colapso (< 500k), preserva o pior piso sem otimismo automático.
+            for (&yr, row) in ind_by_year.range((latest_year + 1)..) {
+                let _ = yr;
+                if let SilverRow::OfficialIndicator {
+                    is_provisional: true,
+                    s_epi_ppm: pe,
+                    s_vital_ppm: pv,
+                    s_gov_ppm: pg,
+                    ..
+                } = row
+                {
+                    let mut triggered_prov = false;
+                    if let Some(p_val) = cell_opt(*pe)
+                        && p_val < 500_000
+                    {
+                        s_epi_ppm = Some(s_epi_ppm.map_or(p_val, |cur| cur.min(p_val)));
+                        triggered_prov = true;
+                    }
+                    if let Some(p_val) = cell_opt(*pv)
+                        && p_val < 500_000
+                    {
+                        s_vital_ppm = Some(s_vital_ppm.map_or(p_val, |cur| cur.min(p_val)));
+                        triggered_prov = true;
+                    }
+                    if let Some(p_val) = cell_opt(*pg)
+                        && p_val < 500_000
+                    {
+                        s_gov_base = Some(s_gov_base.map_or(p_val, |cur| cur.min(p_val)));
+                        triggered_prov = true;
+                    }
+                    if triggered_prov {
+                        snapshot_is_provisional = true;
+                    }
+                }
+            }
             let trajectory_absorbed = diag_view.is_some_and(|d| d.absorbed);
             let ruin_step = diag_view.and_then(|d| d.ruin_step);
 
@@ -1051,6 +1157,9 @@ impl FileIcebergCatalog {
                 theta_basin_ppm,
                 trajectory_absorbed,
                 ruin_step,
+                is_provisional: snapshot_is_provisional,
+                population_n: snapshot_pop_n,
+                n_obs: snapshot_n_obs,
                 inputs_sha256_hex,
             });
         }
@@ -1126,7 +1235,7 @@ impl FileIcebergCatalog {
             }
         }
 
-        // Enriquece componentes bitemporais separados (ex_ante, kairos, ex_post) e min por ano (`DEC-024`)
+        // Enriquece componentes bitemporais separados (ex_ante, kairos, ex_post) e min por ano (`DEC-024` + paridade Wave 3C `DEC-079`)
         for (&year, pt) in &mut points_map {
             let (loa_auth, loa_paid) = loa_rows
                 .iter()
@@ -1135,19 +1244,26 @@ impl FileIcebergCatalog {
                         territory_id: tid,
                         fiscal_year,
                         authorized_cents,
+                        liquidated_cents,
                         paid_cents,
+                        codd_tag,
                         ..
-                    } if tid == territory_id && *fiscal_year == year => {
-                        Some((*authorized_cents, *paid_cents))
+                    } if tid == territory_id && *fiscal_year == year && *codd_tag == 0 => {
+                        let eff_paid = if *paid_cents > 0 {
+                            *paid_cents
+                        } else {
+                            (*liquidated_cents).max(0)
+                        };
+                        Some(((*authorized_cents).max(0), eff_paid.max(0)))
                     }
                     _ => None,
                 })
                 .fold((0_i64, 0_i64), |acc, x| {
                     (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
                 });
-            let loa = (loa_auth > 0).then(|| {
+            let loa = (loa_auth > 0 && loa_paid > 0).then(|| {
                 i64::try_from(
-                    (i128::from(loa_paid.max(0)) * i128::from(SCALE)) / i128::from(loa_auth),
+                    (i128::from(loa_paid) * i128::from(SCALE)) / i128::from(loa_auth),
                 )
                 .unwrap_or(SCALE)
                 .clamp(0, SCALE)
@@ -1172,9 +1288,9 @@ impl FileIcebergCatalog {
                 .fold((0_i64, 0_i64), |acc, x| {
                     (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
                 });
-            let ctr = (ctr_tot > 0).then(|| {
+            let ctr = (ctr_tot > 0 && ctr_paid > 0).then(|| {
                 i64::try_from(
-                    (i128::from(ctr_paid.max(0)) * i128::from(SCALE)) / i128::from(ctr_tot),
+                    (i128::from(ctr_paid) * i128::from(SCALE)) / i128::from(ctr_tot),
                 )
                 .unwrap_or(SCALE)
                 .clamp(0, SCALE)
@@ -1974,6 +2090,151 @@ mod tests {
         assert_eq!(gold[0].bitemporal_ex_post_ppm, Some(900_000));
         assert_eq!(gold[0].bitemporal_responsibility_ppm, Some(860_000));
         assert_eq!(gold[0].s_gov_ppm, Some(860_000));
+        assert!(!gold[0].is_provisional);
+        assert_eq!(gold[0].population_n, Some(50_000));
+        assert_eq!(gold[0].n_obs, Some(5));
+
+        // Bitemporalidade (`DEC-079`): rejeita `recorded_at < valid_year` e preserva safra selada sobre preliminar sem colapso
+        let backdated = cat
+            .append_silver_rows(
+                SilverTable::OfficialIndicators,
+                "PE",
+                2026,
+                &[SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-bitemp"),
+                    uf: String::from("PE"),
+                    valid_year: 2026,
+                    recorded_at: String::from("2025-12-31T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    reserve_i64: 100,
+                    reserve_known: true,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(50_000),
+                    n_obs: 3,
+                    absorbed: false,
+                    source_payload_sha256: String::from("h-bad"),
+                }],
+                "prov-bad",
+            )
+            .await;
+        assert!(backdated.is_err());
+
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2025,
+            &[
+                SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-bitemp"),
+                    uf: String::from("PE"),
+                    valid_year: 2025,
+                    recorded_at: String::from("2026-01-10T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(820_000)),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(840_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(810_000)),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(850_000)),
+                    reserve_i64: 500,
+                    reserve_known: true,
+                    is_provisional: false,
+                    reference_period: Some(String::from("2025")),
+                    population_n: Some(50_000),
+                    n_obs: 4,
+                    absorbed: false,
+                    source_payload_sha256: String::from("h-sealed"),
+                },
+                SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-bitemp"),
+                    uf: String::from("PE"),
+                    valid_year: 2026,
+                    recorded_at: String::from("2026-06-01T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(780_000)),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(770_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(760_000)),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(790_000)),
+                    reserve_i64: 400,
+                    reserve_known: true,
+                    is_provisional: true,
+                    reference_period: Some(String::from("2026-B1")),
+                    population_n: Some(50_000),
+                    n_obs: 1,
+                    absorbed: false,
+                    source_payload_sha256: String::from("h-prov-ok"),
+                },
+            ],
+            "prov-bitemp",
+        )
+        .await
+        .unwrap();
+        let gold_bi = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        let bi = gold_bi
+            .iter()
+            .find(|r| r.territory_id == "br-pe-bitemp")
+            .expect("bitemp gold");
+        assert_eq!(bi.valid_year, 2025);
+        assert!(!bi.is_provisional);
+        assert_eq!(bi.population_n, Some(50_000));
+        assert_eq!(bi.n_obs, Some(4));
+
+        // Trajetória longitudinal ignora codd_tag=1 da LOA provisória e PNCP A-mark (paid=0)
+        let traj = cat
+            .load_territory_trajectory_sync("br-pe-rreo", 2024, 2026);
+        let traj = traj.expect("traj");
+        assert_eq!(traj.points.len(), 1);
+        assert_eq!(traj.points[0].bitemporal_ex_ante_ppm, Some(860_000));
+        assert_eq!(traj.points[0].bitemporal_kairos_ppm, Some(860_000));
+
+        let backdated_overwrite = cat.overwrite_silver_partitions_sync(
+            SilverTable::OfficialIndicators,
+            &[(
+                (String::from("PE"), 2026),
+                vec![SilverRow::OfficialIndicator {
+                    territory_id: String::from("br-pe-bitemp"),
+                    uf: String::from("PE"),
+                    valid_year: 2026,
+                    recorded_at: String::from("2025-12-31T00:00:00Z"),
+                    s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                    reserve_i64: 100,
+                    reserve_known: true,
+                    is_provisional: false,
+                    reference_period: None,
+                    population_n: Some(50_000),
+                    n_obs: 3,
+                    absorbed: false,
+                    source_payload_sha256: String::from("h-bad-ow"),
+                }],
+            )],
+            "prov-bad-ow",
+        );
+        assert!(backdated_overwrite.is_err());
+        let dec_contract_ok = cat.overwrite_silver_partitions_sync(
+            SilverTable::ContractsPncp,
+            &[(
+                (String::from("PE"), 2026),
+                vec![SilverRow::ContractPncp {
+                    contract_id: String::from("ct-dec"),
+                    territory_id: String::from("br-pe-bitemp"),
+                    uf: String::from("PE"),
+                    signed_year: 2026,
+                    recorded_at: String::from("2025-12-20T00:00:00Z"),
+                    contractor_cnpj: String::from("11111111000111"),
+                    authority_unit_id: String::from("pref"),
+                    loa_domain_code: String::from("saude"),
+                    initial_cents: 500_000,
+                    amendments_cents: 0,
+                    paid_cents: 0,
+                    source_payload_sha256: String::from("h-dec"),
+                }],
+            )],
+            "prov-dec-ct",
+        );
+        assert!(dec_contract_ok.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

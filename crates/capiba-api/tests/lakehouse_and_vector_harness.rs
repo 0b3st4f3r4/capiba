@@ -427,7 +427,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     assert_eq!(st, StatusCode::OK);
     let diag: Value = serde_json::from_slice(&d_bytes).unwrap();
     assert_eq!(diag["spot_check_rate_ppm"], 50_000);
-    assert!(diag["threshold_bunching"]["min_quorum"].as_u64() == Some(5));
+    assert!(diag["threshold_bunching"]["min_quorum"].as_u64() == Some(20));
 
     // 5. GET /api/lakehouse/snapshots é estritamente read-only em disco (não sobrescreve latest.json)
     let gold_json_path = lakehouse_dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.json");

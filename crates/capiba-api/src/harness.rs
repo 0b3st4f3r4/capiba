@@ -2,7 +2,7 @@
 
 //! Harness Estocológico de IA do Capiba (`stochology-v1`).
 //!
-//! Integra o núcleo determinístico [`capiba_core::harness`] (`step`, `accept`, `diagnose`,
+//! Integra o núcleo determinístico [`capiba_core::harness`] (`step`, `accept`, `observe_turn`,
 //! `FdeState` e os 7 sítios de guarda `T1`–`T7`) com consultas somente-leitura ao banco SQLite
 //! (`capiba-store`), verificação estrita de citações pós-geração e recibo SHA-256 verificável.
 
@@ -15,7 +15,7 @@ use capiba_core::harness::{
     Bounds, Budget, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause,
     HarnessError, Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript,
     Thresholds, UnparsableReason, Verdict, accept, axial_readings_from_sites,
-    compute_harness_receipt_hash, diagnose, step,
+    compute_harness_receipt_hash, observe_turn, step,
 };
 use capiba_core::privacy::OFFICIAL_REDIRECT_MESSAGE;
 use capiba_core::sha256::sha256_hex;
@@ -363,6 +363,7 @@ pub async fn build_territory_evidence_bundle(
             });
             fde_summary.true_count += 1;
 
+            let total_indicators = dossier.indicators.len();
             let ind_summary: Vec<String> = dossier
                 .indicators
                 .iter()
@@ -375,13 +376,15 @@ pub async fn build_territory_evidence_bundle(
                 })
                 .collect();
             context_lines.push(format!(
-                "[{ref_id}] Território={} (nível={}, IBGE={}): equipamentos={}, autoridades={}, sinais={}, indicadores=[{}]",
+                "[{ref_id}] Território={} (nível={}, IBGE={}): equipamentos={}, autoridades={}, sinais={}, indicadores(exibindo {} de {})=[{}]",
                 dossier.territory.name,
                 dossier.territory.level,
                 dossier.territory.ibge_code.as_deref().unwrap_or("—"),
                 dossier.facilities.len(),
                 dossier.authorities.len(),
                 dossier.signals.len(),
+                ind_summary.len(),
+                total_indicators,
                 ind_summary.join("; ")
             ));
 
@@ -422,10 +425,10 @@ pub async fn build_territory_evidence_bundle(
                 gov_channel_ok = false;
             }
 
-            for src in prov.sources.iter().take(12) {
+            for src in &prov.sources {
                 let pref = format!("PROV:{}", src.source_code);
                 let fde = match src.status.as_str() {
-                    "ingested" => {
+                    "ingested" | "measured_zero" => {
                         fde_summary.true_count += 1;
                         FdeState::True
                     }
@@ -437,6 +440,7 @@ pub async fn build_territory_evidence_bundle(
                         ));
                         FdeState::False
                     }
+                    "inapplicable" => FdeState::Neither,
                     _ => {
                         fde_summary.neither_gaps += 1;
                         archive_gaps.push(format!(
@@ -469,15 +473,35 @@ pub async fn build_territory_evidence_bundle(
             .await
         {
             tools_used = tools_used.saturating_add(1);
-            for c in contracts.iter().take(6) {
+            let mut ordered_contracts = contracts.clone();
+            ordered_contracts.sort_by_key(|c| !c.capital_divergence_alert);
+            let shown_contracts: Vec<_> = ordered_contracts.iter().take(6).collect();
+            if !contracts.is_empty() {
+                context_lines.push(format!(
+                    "[CONTRACT_SUMMARY] Contratos PNCP exibindo {} de {} (priorizados por divergência)",
+                    shown_contracts.len(),
+                    contracts.len()
+                ));
+            }
+            for c in shown_contracts {
                 let cref = format!("CONTRACT:{}", c.contract_number);
-                let paid_ppm = Some(c.paid_ratio_ppm.clamp(0, HARNESS_SCALE));
+                let pncp_paid_unknown =
+                    c.paid_ratio_ppm <= 0 && c.source_name.to_ascii_lowercase().contains("pncp");
+                let paid_ppm =
+                    (!pncp_paid_unknown).then_some(c.paid_ratio_ppm.clamp(0, HARNESS_SCALE));
                 let merged = if c.capital_divergence_alert {
-                    let paper_claim =
-                        Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, paid_ppm);
-                    let field_claim =
-                        Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, None);
-                    paper_claim.merge_claim(field_claim)
+                    if pncp_paid_unknown
+                        && c.field_audit_irregularities == 0
+                        && c.amendment_ratio_ppm < capiba_core::capital::HIGH_AMENDMENT_RATIO_PPM
+                    {
+                        Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, None)
+                    } else {
+                        let paper_claim =
+                            Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, paid_ppm);
+                        let field_claim =
+                            Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, None);
+                        paper_claim.merge_claim(field_claim)
+                    }
                 } else if c.observability_status == "verified_regular_s3star"
                     || (c.field_audits_count > 0 && c.field_audit_irregularities == 0)
                 {
@@ -501,6 +525,14 @@ pub async fn build_territory_evidence_bundle(
                     }
                     FdeState::False => {
                         fde_summary.false_count += 1;
+                        if c.capital_divergence_alert && !c.divergence_reasons.is_empty() {
+                            fde_conflicts.push(format!(
+                                "Divergência sob desembolso omitido no contrato {} ({}): {}",
+                                c.contract_number,
+                                c.contractor_name,
+                                c.divergence_reasons.join("; ")
+                            ));
+                        }
                     }
                     FdeState::Neither => {
                         fde_summary.neither_gaps += 1;
@@ -514,11 +546,16 @@ pub async fn build_territory_evidence_bundle(
                     fde: String::from(merged.fde.as_str()),
                     sha256: None,
                 });
+                let pago_desc = if pncp_paid_unknown {
+                    String::from("nao_informado")
+                } else {
+                    format!("{:.1}%", c.paid_pct)
+                };
                 context_lines.push(format!(
-                    "[{cref}] contratada={}, total_brl={:.2}, pago_pct={:.1}%, fde={}, divergência={}, obs={}",
+                    "[{cref}] contratada={}, total_brl={:.2}, pago_pct={}, fde={}, divergência={}, obs={}",
                     c.contractor_name,
                     c.total_value_brl,
-                    c.paid_pct,
+                    pago_desc,
                     merged.fde.as_str(),
                     c.capital_divergence_alert,
                     c.observability_label
@@ -761,7 +798,7 @@ pub async fn build_territory_evidence_bundle(
     Ok(bundle)
 }
 
-fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_widen_note: bool) {
+fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_seal_error_note: bool) {
     let present_scores: Vec<i64> = bundle
         .site_scores
         .iter()
@@ -778,35 +815,9 @@ fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_widen_note: bool) {
         (min_v, max_v)
     };
 
-    let meng_bias_abs = bundle
-        .epistemic_blind_spot
-        .as_ref()
-        .filter(|b| b.warning)
-        .and_then(|b| b.meng_abs_bias_ppm)
-        .filter(|&v| v > 0);
-    let widened_bounds = if let Some(meng_bias) = meng_bias_abs
-        && !present_scores.is_empty()
-    {
-        if append_widen_note {
-            bundle.context_lines.push(format!(
-                "[SYS:epistemic-widen] Viés de Meng ({meng_bias} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
-            ));
-            bundle.archive_gaps.push(String::from(
-                "DEFF empírico ausente no cálculo estocológico: aplicado DEFF neutro (SCALE = 1.0) sem imputação.",
-            ));
-        }
-        capiba_stoch::math::Interval::new(min_site_score, max_site_score)
-            .and_then(|raw| {
-                capiba_stoch::math::widen_before_seal(raw, meng_bias, HARNESS_SCALE, 0)
-            })
-            .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
-            .unwrap_or((min_site_score, max_site_score))
-    } else {
-        (min_site_score, max_site_score)
-    };
     bundle.bounds = Bounds {
-        lower_ppm: widened_bounds.0,
-        upper_ppm: widened_bounds.1.max(widened_bounds.0),
+        lower_ppm: min_site_score,
+        upper_ppm: max_site_score.max(min_site_score),
         capacity_ppm: DEFAULT_ACCEPT_PPM,
     };
 
@@ -852,7 +863,7 @@ fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_widen_note: bool) {
     ) {
         Ok(sealed_state) => (None, step(&sealed_state)),
         Err(err) => {
-            if append_widen_note {
+            if append_seal_error_note {
                 bundle.archive_gaps.push(format!(
                     "Estado estocológico não selado ({err:?}); turno propagado como não-selado/Unparsable sem fabricação de leitura."
                 ));
@@ -1087,7 +1098,7 @@ fn default_three_question_filter(bundle: &EvidenceBundle) -> ThreeQuestionFilter
     }
 }
 
-/// Verifica a saída da DeepSeek contra o pacote de evidências real, executa `accept` + `diagnose`
+/// Verifica a saída da DeepSeek contra o pacote de evidências real, executa `accept` + `observe_turn`
 /// e devolve `(answer_limpa, HarnessReport)`.
 pub fn verify_llm_output(
     prompt: &str,
@@ -1193,6 +1204,58 @@ pub fn verify_llm_output(
         cleaned
     };
 
+    let has_verified_claim = evidential_claims
+        .iter()
+        .any(|c| c.verified && !c.source_refs.is_empty());
+    let skeleton_ok =
+        !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
+
+    let report = build_harness_report_from_bundle(
+        prompt,
+        bundle,
+        elapsed_ms,
+        evidential_claims,
+        reversible_options,
+        filter,
+        unverified_citations_blocked,
+        skeleton_ok,
+    );
+
+    let final_answer = if unverified_citations_blocked > 0 {
+        let verified_texts: Vec<&str> = report
+            .evidential_claims
+            .iter()
+            .filter(|c| c.verified && !c.source_refs.is_empty() && !c.text.trim().is_empty())
+            .map(|c| c.text.trim())
+            .collect();
+        if verified_texts.is_empty() {
+            format!(
+                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`).]"
+            )
+        } else {
+            format!(
+                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`). Trechos com lastro verificável:]\n\n{}",
+                verified_texts.join("\n")
+            )
+        }
+    } else {
+        answer_text
+    };
+
+    (final_answer, report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_harness_report_from_bundle(
+    prompt: &str,
+    bundle: &EvidenceBundle,
+    elapsed_ms: i64,
+    evidential_claims: Vec<EvidentialClaim>,
+    reversible_options: Vec<String>,
+    filter: ThreeQuestionFilter,
+    unverified_citations_blocked: usize,
+    skeleton_ok: bool,
+) -> HarnessReport {
     let thresholds = Thresholds {
         accept_ppm: DEFAULT_ACCEPT_PPM,
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
@@ -1204,11 +1267,6 @@ pub fn verify_llm_output(
         used_tools: bundle.tools_used,
     };
     let readings = axial_readings_from_sites(bundle.site_scores);
-    let has_verified_claim = evidential_claims
-        .iter()
-        .any(|c| c.verified && !c.source_refs.is_empty());
-    let skeleton_ok =
-        !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
 
     let verdict = if let Some(seal_err) = bundle.seal_error {
         let reason = match seal_err {
@@ -1233,7 +1291,7 @@ pub fn verify_llm_output(
         .unwrap_or(Verdict::Unparsable(UnparsableReason::Skeleton))
     };
 
-    let diag = diagnose(bundle.regime, verdict);
+    let diag = observe_turn(bundle.regime, verdict);
     let view = diag.view();
 
     let weakest_site_obj = view.verdict.weakest_site().or(
@@ -1265,27 +1323,7 @@ pub fn verify_llm_output(
         &hash_refs,
     );
 
-    let final_answer = if unverified_citations_blocked > 0 {
-        let verified_texts: Vec<&str> = evidential_claims
-            .iter()
-            .filter(|c| c.verified && !c.source_refs.is_empty() && !c.text.trim().is_empty())
-            .map(|c| c.text.trim())
-            .collect();
-        if verified_texts.is_empty() {
-            format!(
-                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`).]"
-            )
-        } else {
-            format!(
-                "[Verificador Estocológico: {unverified_citations_blocked} afirmação(ões) ou citação(ões) não encontrada(s) no arquivo oficial foram bloqueadas e o turno entrou em quarentena (`unverified_citation`). Trechos com lastro verificável:]\n\n{}",
-                verified_texts.join("\n")
-            )
-        }
-    } else {
-        answer_text
-    };
-
-    let report = HarnessReport {
+    HarnessReport {
         regime: String::from(view.regime.as_str()),
         regime_label: String::from(view.regime.label_pt()),
         verdict: String::from(view.verdict.as_str()),
@@ -1313,9 +1351,66 @@ pub fn verify_llm_output(
         epistemic_blind_spot: bundle.epistemic_blind_spot.clone(),
         equivocation_certificates: bundle.equivocation_certificates.clone(),
         receipt_sha256,
-    };
+    }
+}
 
-    (final_answer, report)
+/// Constrói resposta determinística verificável baseada exclusivamente no `EvidenceBundle`
+/// quando o provedor LLM externo está indisponível (`DEC-067` / fallback sem perda de lastro).
+pub fn build_deterministic_fallback_report(
+    prompt: &str,
+    bundle: &EvidenceBundle,
+    fallback_note: &str,
+) -> (String, HarnessReport) {
+    let evidential_claims: Vec<EvidentialClaim> = bundle
+        .sources_consulted
+        .iter()
+        .filter(|s| bundle.valid_ref_ids.contains(&s.ref_id))
+        .take(3)
+        .map(|s| {
+            let evidentiality = match s.fde.as_str() {
+                "both" => "contested_both",
+                "neither" => "archive_gap",
+                _ => "official_record",
+            };
+            EvidentialClaim {
+                text: format!("{} (FDE={})", s.label, s.fde),
+                evidentiality: String::from(evidentiality),
+                source_refs: vec![s.ref_id.clone()],
+                verified: true,
+            }
+        })
+        .collect();
+
+    let note = fallback_note.trim();
+    let skeleton_ok = !note.is_empty() && !bundle.territory_label.trim().is_empty();
+    let reversible_options = vec![
+        String::from("Inspecionar fontes oficiais e lacunas de arquivo no Filtro Estocológico acima."),
+        String::from("Repetir a consulta após restabelecer o provedor LLM configurado."),
+    ];
+    let report = build_harness_report_from_bundle(
+        prompt,
+        bundle,
+        0,
+        evidential_claims,
+        reversible_options,
+        default_three_question_filter(bundle),
+        0,
+        skeleton_ok,
+    );
+    let answer = format!(
+        "{note}\n\nTerritório: {} | Regime: {} | Halt vital: {} | FDE: {} oficiais, {} lacunas, {} conflitos.",
+        bundle.territory_label,
+        report.regime_label,
+        if bundle.vital_halt_triggered {
+            "ativo"
+        } else {
+            "não"
+        },
+        bundle.fde_summary.true_count,
+        bundle.fde_summary.neither_gaps,
+        bundle.fde_summary.both_conflicts
+    );
+    (answer, report)
 }
 
 /// Constrói resposta determinística imediata de Parada Algedônica (`AlgedonicHalt`)
@@ -1717,6 +1812,28 @@ mod tests {
             "unaudited contracts without S3* must be FdeState::Neither, got {contract_refs:?}"
         );
         assert!(bundle.fde_summary.neither_gaps >= contract_refs.len());
+
+        // Wave 4A: build_deterministic_fallback_report preserva lastro e seal_evidence_bundle não alarga bounds
+        let present_scores: Vec<i64> = bundle
+            .site_scores
+            .iter()
+            .filter_map(|s| match s {
+                Score::Present(v) => Some(*v),
+                Score::Missing => None,
+            })
+            .collect();
+        if let (Some(&min_s), Some(&max_s)) = (present_scores.iter().min(), present_scores.iter().max()) {
+            assert_eq!(bundle.bounds.lower_ppm, min_s);
+            assert_eq!(bundle.bounds.upper_ppm, max_s.max(min_s));
+        }
+        let (fb_answer, fb_report) = build_deterministic_fallback_report(
+            "Pergunta fallback",
+            &bundle,
+            "Provedor LLM externo indisponível.",
+        );
+        assert!(fb_answer.contains("Provedor LLM externo indisponível."));
+        assert_eq!(fb_report.unverified_citations_blocked, 0);
+        assert_eq!(fb_report.fde_summary.true_count, bundle.fde_summary.true_count);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

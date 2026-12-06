@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::reputation::{
     DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics,
-    StructuralLoadInput, TemporalDeltas, compute_anti_shadow_reputation,
+    ReputationVerdict, SCALE, StructuralLoadInput, TemporalDeltas, compute_anti_shadow_reputation,
     compute_structural_load_metrics,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
@@ -105,6 +105,8 @@ pub struct ReputationMetricsOut {
     pub responses_total: i64,
     pub contested_responses: i64,
     pub overdue_or_escalated: i64,
+    #[serde(default)]
+    pub open_within_sla_signals: i64,
     pub resolution_confirmed_ppm: Option<i64>,
     pub sla_compliance_ppm: Option<i64>,
     pub response_integrity_ppm: Option<i64>,
@@ -162,6 +164,7 @@ impl From<ReputationMetrics> for ReputationMetricsOut {
             responses_total: m.responses_total,
             contested_responses: m.contested_responses,
             overdue_or_escalated: m.overdue_or_escalated,
+            open_within_sla_signals: m.open_within_sla_signals,
             resolution_confirmed_ppm: m.resolution_confirmed_ppm,
             sla_compliance_ppm: m.sla_compliance_ppm,
             response_integrity_ppm: m.response_integrity_ppm,
@@ -1136,6 +1139,57 @@ pub(crate) fn compute_metrics_for_signals_windowed(
     Ok(compute_anti_shadow_reputation(rep_input))
 }
 
+/// Constrói JSON determinístico de dispersão entre subunidades respeitando quórum mínimo e cobertura de Manski (`DEC-075`).
+pub(crate) fn build_subunit_dispersion_json(
+    subunits_total: usize,
+    subunits_with_signals: usize,
+    degraded: i64,
+    floors: &mut [(i64, String, String)],
+) -> Value {
+    let observed_coverage_ppm = if subunits_total > 0 {
+        i64::try_from(
+            (i128::from(floors.len() as i64) * i128::from(SCALE))
+                / i128::from(subunits_total as i64),
+        )
+        .unwrap_or(SCALE)
+        .clamp(0, SCALE)
+    } else {
+        0
+    };
+    let unobserved_subunits_warning = floors.len() < subunits_total;
+
+    if floors.is_empty() {
+        return json!({
+            "subunits_total": subunits_total,
+            "subunits_with_signals": subunits_with_signals,
+            "subunits_meeting_quorum": 0,
+            "subunits_degraded": 0,
+            "observed_coverage_ppm": observed_coverage_ppm,
+            "unobserved_subunits_warning": unobserved_subunits_warning,
+            "best_floor_pct": null,
+            "worst_floor_pct": null,
+            "dispersion_pct": null,
+        });
+    }
+
+    floors.sort_by_key(|x| x.0);
+    let (worst_ppm, ref worst_id, ref worst_name) = floors[0];
+    let (best_ppm, ref best_id, ref best_name) = floors[floors.len() - 1];
+    json!({
+        "subunits_total": subunits_total,
+        "subunits_with_signals": subunits_with_signals,
+        "subunits_meeting_quorum": floors.len(),
+        "subunits_degraded": degraded,
+        "observed_coverage_ppm": observed_coverage_ppm,
+        "unobserved_subunits_warning": unobserved_subunits_warning,
+        "best_floor_pct": ppm_to_pct_opt(Some(best_ppm)),
+        "best_subunit": { "id": best_id, "name": best_name },
+        "worst_floor_pct": ppm_to_pct_opt(Some(worst_ppm)),
+        "worst_subunit": { "id": worst_id, "name": worst_name },
+        "dispersion_pct": ppm_to_pct_opt(Some(best_ppm - worst_ppm)),
+    })
+}
+
 fn compute_subunit_dispersion(
     conn: &Connection,
     entity_type: &str,
@@ -1165,13 +1219,17 @@ fn compute_subunit_dispersion(
 
     let mut floors: Vec<(i64, String, String)> = Vec::new();
     let mut degraded = 0_i64;
+    let mut subunits_with_signals = 0_usize;
     for (sid, sname) in &sub_rows {
         let sids = signal_ids_for_entity(conn, sub_type, sid)?;
         if sids.is_empty() {
             continue;
         }
-        let m = compute_metrics_for_signals(conn, &sids, now_str, 1, false, None)?;
-        if let Some(floor) = m.leontief_floor_ppm {
+        subunits_with_signals += 1;
+        let m = compute_metrics_for_signals(conn, &sids, now_str, DEFAULT_MIN_QUORUM, false, None)?;
+        if let Some(floor) = m.leontief_floor_ppm
+            && m.verdict != ReputationVerdict::InsufficientData
+        {
             floors.push((floor, sid.clone(), sname.clone()));
             if floor < INTERIOR_THRESHOLD_PPM {
                 degraded += 1;
@@ -1179,30 +1237,12 @@ fn compute_subunit_dispersion(
         }
     }
 
-    if floors.is_empty() {
-        return Ok(Some(json!({
-            "subunits_total": sub_rows.len(),
-            "subunits_with_signals": 0,
-            "subunits_degraded": 0,
-            "best_floor_pct": null,
-            "worst_floor_pct": null,
-            "dispersion_pct": null,
-        })));
-    }
-
-    floors.sort_by_key(|x| x.0);
-    let (worst_ppm, ref worst_id, ref worst_name) = floors[0];
-    let (best_ppm, ref best_id, ref best_name) = floors[floors.len() - 1];
-    Ok(Some(json!({
-        "subunits_total": sub_rows.len(),
-        "subunits_with_signals": floors.len(),
-        "subunits_degraded": degraded,
-        "best_floor_pct": ppm_to_pct_opt(Some(best_ppm)),
-        "best_subunit": { "id": best_id, "name": best_name },
-        "worst_floor_pct": ppm_to_pct_opt(Some(worst_ppm)),
-        "worst_subunit": { "id": worst_id, "name": worst_name },
-        "dispersion_pct": ppm_to_pct_opt(Some(best_ppm - worst_ppm)),
-    })))
+    Ok(Some(build_subunit_dispersion_json(
+        sub_rows.len(),
+        subunits_with_signals,
+        degraded,
+        &mut floors,
+    )))
 }
 
 fn cached_structural_load(
@@ -2658,6 +2698,7 @@ mod tests {
                 responses_total,
                 contested_responses: 0,
                 overdue_or_escalated: 0,
+                open_within_sla_signals: 0,
                 resolution_confirmed_ppm: floor_ppm,
                 sla_compliance_ppm: floor_ppm,
                 response_integrity_ppm: if responses_total > 0 { floor_ppm } else { None },
@@ -2797,5 +2838,18 @@ mod tests {
             TemporalDeltas::default(),
         );
         assert_eq!(after_grace.overdue_or_escalated, 2);
+
+        // `build_subunit_dispersion_json` expõe quórum vs sinais e cobertura Manski (`DEC-075`)
+        let mut floors = vec![
+            (800_000, String::from("s1"), String::from("Sub 1")),
+            (400_000, String::from("s2"), String::from("Sub 2")),
+        ];
+        let disp = build_subunit_dispersion_json(5, 3, 1, &mut floors);
+        assert_eq!(disp["subunits_total"], 5);
+        assert_eq!(disp["subunits_with_signals"], 3);
+        assert_eq!(disp["subunits_meeting_quorum"], 2);
+        assert_eq!(disp["observed_coverage_ppm"], 400_000);
+        assert_eq!(disp["unobserved_subunits_warning"], true);
+        assert_eq!(disp["dispersion_pct"], 40.0);
     }
 }

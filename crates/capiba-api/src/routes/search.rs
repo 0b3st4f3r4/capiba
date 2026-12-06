@@ -17,8 +17,9 @@ use serde_json::Value;
 
 use crate::error::{ApiError, ApiResult};
 use crate::harness::{
-    HarnessReport, build_algedonic_redirect_report, build_stochological_system_prompt,
-    build_territory_evidence_bundle, enrich_bundle_with_vector_lakehouse, verify_llm_output,
+    HarnessReport, build_algedonic_redirect_report, build_deterministic_fallback_report,
+    build_stochological_system_prompt, build_territory_evidence_bundle,
+    enrich_bundle_with_vector_lakehouse, verify_llm_output,
 };
 use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
@@ -468,7 +469,7 @@ pub async fn assistant_ask_handler(
         body.signal_term.as_deref(),
     );
 
-    let llm_resp = invoke_llm(&LlmCallRequest {
+    match invoke_llm(&LlmCallRequest {
         provider,
         base_url,
         model: selected_model,
@@ -477,19 +478,43 @@ pub async fn assistant_ask_handler(
         user_prompt: prompt.clone(),
         validated_endpoint,
     })
-    .await?;
+    .await
+    {
+        Ok(llm_resp) => {
+            // 3. Verificação pós-geração + predicado de aceitação (`accept`) + recibo SHA-256
+            let (answer, harness) =
+                verify_llm_output(&prompt, &llm_resp.content, llm_resp.elapsed_ms, &bundle);
 
-    // 3. Verificação pós-geração + predicado de aceitação (`accept`) + recibo SHA-256
-    let (answer, harness) =
-        verify_llm_output(&prompt, &llm_resp.content, llm_resp.elapsed_ms, &bundle);
-
-    Ok(Json(AssistantAskResp {
-        provider: provider.as_str().to_owned(),
-        model: llm_resp.model,
-        answer,
-        prompt_tokens: llm_resp.prompt_tokens,
-        completion_tokens: llm_resp.completion_tokens,
-        total_tokens: llm_resp.total_tokens,
-        harness,
-    }))
+            Ok(Json(AssistantAskResp {
+                provider: provider.as_str().to_owned(),
+                model: llm_resp.model,
+                answer,
+                prompt_tokens: llm_resp.prompt_tokens,
+                completion_tokens: llm_resp.completion_tokens,
+                total_tokens: llm_resp.total_tokens,
+                harness,
+            }))
+        }
+        Err(_err) => {
+            tracing::warn!(
+                provider = %provider.as_str(),
+                "invoke_llm indisponível; degradando para fallback determinístico"
+            );
+            // DEC-067: falha externa degrada deterministicamente para o bundle verificado sem silenciar nem vazar erro bruto
+            let (answer, harness) = build_deterministic_fallback_report(
+                &prompt,
+                &bundle,
+                "Provedor LLM externo indisponível; resposta gerada deterministicamente a partir do arquivo oficial verificado.",
+            );
+            Ok(Json(AssistantAskResp {
+                provider: String::from("capiba-deterministic-fallback"),
+                model: String::from("stochology-bundle-only"),
+                answer,
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: None,
+                harness,
+            }))
+        }
+    }
 }

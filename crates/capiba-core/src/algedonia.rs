@@ -1,6 +1,6 @@
 //! Regras determinísticas de pontuação algedônica e camadas de confiança (sem float).
 
-use capiba_stoch::core::{Constraint, HaltCause, Regime};
+use capiba_stoch::core::{Constraint, HaltCause, MissingSlot, Regime};
 use capiba_stoch::math::vital::{SurvivalOutcome, survival_outcome};
 
 const ALGEDONIC_SEVERITY_BAND_STRIDE: i64 = 100_000;
@@ -109,10 +109,17 @@ pub fn evaluate_vital_halt(
     let domain_code_is_vital = is_vital_domain(domain_code);
     let severity_critical = severity >= 4;
     let headroom_seconds = tts_seconds.saturating_sub(ttr_seconds);
-    let outcome = survival_outcome(tts_seconds, (ttr_seconds >= 0).then_some(ttr_seconds));
+    let outcome = survival_outcome(
+        tts_seconds,
+        (tts_seconds >= 0 && ttr_seconds >= 0).then_some(ttr_seconds),
+    );
 
     let vital_floor_breached = domain_code_is_vital && severity >= 5;
-    let regime = if tts_seconds < ttr_seconds || tts_seconds < 0 || ttr_seconds < 0 {
+    let regime = if tts_seconds < 0 || ttr_seconds < 0 {
+        Regime::Quarantine {
+            missing: MissingSlot::T5,
+        }
+    } else if tts_seconds < ttr_seconds {
         Regime::AlgedonicHalt {
             cause: HaltCause::SurvivalLatency,
         }
@@ -347,6 +354,13 @@ mod tests {
         assert_eq!(safe.headroom_seconds, 0);
         assert_eq!(safe.survival_outcome, SurvivalOutcome::RecoversInTime);
         assert_eq!(safe.halt_cause, None);
+
+        // Relógios negativos não-calibrados entram em quarentena `T5`, alinhado a `core::step`.
+        let uncal = evaluate_vital_halt(-1, 600, 4, "saude");
+        assert!(!uncal.halt_triggered);
+        assert_eq!(uncal.survival_outcome, SurvivalOutcome::NoCrossingWithinHorizon);
+        assert_eq!(uncal.halt_cause, None);
+        assert_eq!(uncal.regime, Regime::Quarantine { missing: MissingSlot::T5 });
     }
 
     #[test]

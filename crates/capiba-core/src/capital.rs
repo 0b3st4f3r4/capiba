@@ -139,6 +139,12 @@ pub struct ContractAuditInput {
     pub field_audit_irregularities: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidDisbursementState {
+    Measured,
+    UnknownSourceOmitted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractAuditResult {
     pub total_value_cents: i64,
@@ -147,6 +153,7 @@ pub struct ContractAuditResult {
     pub capital_divergence_alert: bool,
     pub divergence_reasons: Vec<String>,
     pub observability_status: ObservabilityStatus,
+    pub paid_disbursement_state: PaidDisbursementState,
 }
 
 fn format_tenths_pct(ppm: i64) -> String {
@@ -161,6 +168,18 @@ pub fn evaluate_contract_audit(input: ContractAuditInput) -> ContractAuditResult
 pub fn evaluate_contract_audit_with_threshold(
     input: ContractAuditInput,
     silence_threshold_cents: i64,
+) -> ContractAuditResult {
+    evaluate_contract_audit_with_disbursement(
+        input,
+        silence_threshold_cents,
+        PaidDisbursementState::Measured,
+    )
+}
+
+pub fn evaluate_contract_audit_with_disbursement(
+    input: ContractAuditInput,
+    silence_threshold_cents: i64,
+    disbursement: PaidDisbursementState,
 ) -> ContractAuditResult {
     let total_cents = input
         .initial_value_cents
@@ -177,13 +196,31 @@ pub fn evaluate_contract_audit_with_threshold(
     };
 
     let mut reasons = Vec::new();
-    let high_flow = paid_ratio_ppm >= HIGH_PAID_RATIO_PPM
+    let paid_known = disbursement == PaidDisbursementState::Measured;
+    let high_flow = (paid_known && paid_ratio_ppm >= HIGH_PAID_RATIO_PPM)
         || amendment_ratio_ppm >= HIGH_AMENDMENT_RATIO_PPM;
+    let corroborated_cluster = input.corroborated_signals >= 2 && input.affected_facilities >= 2;
 
     if high_flow && (input.corroborated_signals >= 2 || input.affected_facilities >= 2) {
+        if paid_known {
+            reasons.push(format!(
+                "Desembolso/aditivo elevado ({} pago; {} de aditivo) simultâneo a {} relato(s) corroborado(s) em {} unidade(s).",
+                format_tenths_pct(paid_ratio_ppm),
+                format_tenths_pct(amendment_ratio_ppm),
+                input.corroborated_signals,
+                input.affected_facilities
+            ));
+        } else {
+            reasons.push(format!(
+                "Aditivo elevado ({}; desembolso não informado pela fonte) simultâneo a {} relato(s) corroborado(s) em {} unidade(s).",
+                format_tenths_pct(amendment_ratio_ppm),
+                input.corroborated_signals,
+                input.affected_facilities
+            ));
+        }
+    } else if !paid_known && corroborated_cluster {
         reasons.push(format!(
-            "Desembolso/aditivo elevado ({} pago; {} de aditivo) simultâneo a {} relato(s) corroborado(s) em {} unidade(s).",
-            format_tenths_pct(paid_ratio_ppm),
+            "Divergência sob desembolso não informado pela fonte (Codd A-mark; {} de aditivo): {} relato(s) corroborado(s) em {} unidade(s).",
             format_tenths_pct(amendment_ratio_ppm),
             input.corroborated_signals,
             input.affected_facilities
@@ -191,11 +228,18 @@ pub fn evaluate_contract_audit_with_threshold(
     }
 
     if input.field_audit_irregularities > 0 {
-        reasons.push(format!(
-            "Vistoria comunitária Sistema 3* apontou {} irregularidade(s)/bloqueio(s) em contrato com {} já pago.",
-            input.field_audit_irregularities,
-            format_tenths_pct(paid_ratio_ppm)
-        ));
+        if paid_known {
+            reasons.push(format!(
+                "Vistoria comunitária Sistema 3* apontou {} irregularidade(s)/bloqueio(s) em contrato com {} já pago.",
+                input.field_audit_irregularities,
+                format_tenths_pct(paid_ratio_ppm)
+            ));
+        } else {
+            reasons.push(format!(
+                "Vistoria comunitária Sistema 3* apontou {} irregularidade(s)/bloqueio(s) em contrato com desembolso não informado pela fonte.",
+                input.field_audit_irregularities
+            ));
+        }
     }
 
     let divergence_alert = !reasons.is_empty();
@@ -222,6 +266,7 @@ pub fn evaluate_contract_audit_with_threshold(
         capital_divergence_alert: divergence_alert,
         divergence_reasons: reasons,
         observability_status,
+        paid_disbursement_state: disbursement,
     }
 }
 
@@ -355,5 +400,62 @@ mod tests {
             low_paid_irreg.observability_status,
             ObservabilityStatus::DivergenceAlert
         );
+        assert_eq!(
+            low_paid_irreg.paid_disbursement_state,
+            PaidDisbursementState::Measured
+        );
+    }
+
+    #[test]
+    fn pncp_unknown_disbursement_alerts_corroborated_signals_without_saying_zero_paid() {
+        let input = ContractAuditInput {
+            initial_value_cents: 1_000_000_000,
+            amendments_value_cents: 0,
+            paid_value_cents: 0,
+            total_signals: 4,
+            corroborated_signals: 3,
+            affected_facilities: 2,
+            field_audits_count: 0,
+            field_audit_irregularities: 0,
+        };
+        // Fonte medida (ex.: TCE/LicitaCon/SICONFI) com paid=0 não deve ser rotulada como UnknownSourceOmitted
+        let measured_zero = evaluate_contract_audit(input);
+        assert_eq!(
+            measured_zero.paid_disbursement_state,
+            PaidDisbursementState::Measured
+        );
+        assert!(!measured_zero.capital_divergence_alert);
+
+        // Fonte com desembolso omitido (ex.: PNCP) recebe Explicit UnknownSourceOmitted
+        let pncp = evaluate_contract_audit_with_disbursement(
+            input,
+            HIGH_VALUE_SILENCE_CENTS,
+            PaidDisbursementState::UnknownSourceOmitted,
+        );
+        assert_eq!(
+            pncp.paid_disbursement_state,
+            PaidDisbursementState::UnknownSourceOmitted
+        );
+        assert!(pncp.capital_divergence_alert);
+        assert_eq!(pncp.observability_status, ObservabilityStatus::DivergenceAlert);
+        assert!(pncp.divergence_reasons[0].contains("não informado"));
+
+        let s3_unknown = evaluate_contract_audit_with_disbursement(
+            ContractAuditInput {
+                initial_value_cents: 1_000_000_000,
+                amendments_value_cents: 0,
+                paid_value_cents: 0,
+                total_signals: 0,
+                corroborated_signals: 0,
+                affected_facilities: 0,
+                field_audits_count: 1,
+                field_audit_irregularities: 1,
+            },
+            HIGH_VALUE_SILENCE_CENTS,
+            PaidDisbursementState::UnknownSourceOmitted,
+        );
+        assert!(s3_unknown.capital_divergence_alert);
+        assert!(!s3_unknown.divergence_reasons[0].contains("0.0% já pago"));
+        assert!(s3_unknown.divergence_reasons[0].contains("não informado pela fonte"));
     }
 }

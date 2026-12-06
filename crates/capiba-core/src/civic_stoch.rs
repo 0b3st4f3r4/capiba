@@ -128,61 +128,9 @@ pub fn safe_two_list_capture_recapture(
     })
 }
 
-/// Avalia cegueira de arquivo entre duas listas independentes (ex.: cadastro oficial vs. campo)
-/// usando limite inferior Chao2 + identidade de defeito de dados de Meng + tamanho efetivo Kish.
-pub fn evaluate_archive_blind_spot(
-    list_a_only: u64,
-    list_b_only: u64,
-    both_lists: u64,
-    design_effect_ppm: i64,
-    rho_r_y_ppm: i64,
-    sigma_y_ppm: i64,
-    observed_level_ppm: i64,
-) -> Result<BlindSpotAssessment, OperatorError> {
-    // `chao2_two_list_lower_bound` retorna unidades NÃO observadas escaladas por `UNIT = 1_000_000`.
-    let chao2_unseen_scaled = chao2_two_list_lower_bound(list_a_only, list_b_only, both_lists)
-        .map_err(|err| match err {
-            MathError::InvalidDomain(msg) => OperatorError::OutOfRange(msg),
-            MathError::Overflow => OperatorError::Overflow,
-        })?;
-    let observed_union = list_a_only
-        .saturating_add(list_b_only)
-        .saturating_add(both_lists);
-    let observed_i64 = i64::try_from(observed_union).map_err(|_| OperatorError::Overflow)?;
-    let unobserved_lower_bound = (chao2_unseen_scaled / UNIT).max(0);
-    let chao2_total_lower_bound = observed_i64.saturating_add(unobserved_lower_bound);
-
-    let effective_n = if observed_i64 == 0 {
-        0
-    } else {
-        epistemic::effective_sample(observed_i64, design_effect_ppm)?
-    };
-
-    let total_scaled = i128::from(observed_i64) * i128::from(UNIT) + i128::from(chao2_unseen_scaled);
-    let fraction_ppm = if total_scaled > 0 && observed_i64 > 0 {
-        let num = i128::from(observed_i64) * i128::from(UNIT) * i128::from(UNIT);
-        i64::try_from((num / total_scaled).clamp(1, i128::from(UNIT)))
-            .map_err(|_| OperatorError::Overflow)?
-    } else {
-        UNIT
-    };
-
-    let nonresponse = epistemic::Nonresponse::new(rho_r_y_ppm, sigma_y_ppm, fraction_ppm)?;
-    let meng_abs_bias_ppm = epistemic::meng_bias(nonresponse)?;
-    let meng_signed_bias_ppm = epistemic::signed_bias(nonresponse)?;
-    let debiased_level_ppm = epistemic::corrected_level(observed_level_ppm, nonresponse)?;
-
-    Ok(BlindSpotAssessment {
-        chao2_total_lower_bound,
-        unobserved_lower_bound,
-        observed_union,
-        effective_n,
-        meng_abs_bias_ppm,
-        meng_signed_bias_ppm,
-        debiased_level_ppm,
-    })
-}
-
+/// Motivo de falha em captura-recaptura / verificação de arquivo (`DEC-034`, `Cap. 45`).
+// `evaluate_archive_blind_spot` foi removida em `Wave 4A` (`DEC-079`) por contornar `DEC-034`
+// e aplicar `corrected_level` pontual sem caller em produção; manter `safe_two_list_capture_recapture`.
 /// Afirmação pré-decisional no Filtro I antes da selagem, respaldada por [`StochFilter1Claim`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Filter1Claim {
@@ -384,12 +332,14 @@ pub struct Budget {
     pub used_tools: u8,
 }
 
-/// Causa de interrupção algedônica imediata por latência vital ou falha de canal de governança.
+/// Causa de interrupção algedônica imediata por latência vital ou falha de canal/operação irreversível.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HaltCause {
     SurvivalLatency,
     GovernanceCorruption,
     SurvivalAndGovernance,
+    IrreversibleProbeRefused,
+    LethalOmissionImpasse,
 }
 
 impl HaltCause {
@@ -399,6 +349,8 @@ impl HaltCause {
             Self::SurvivalLatency => "Latência de sobrevivência (TTS < TTR)",
             Self::GovernanceCorruption => "Corrupção de canal de governança",
             Self::SurvivalAndGovernance => "Latência de sobrevivência e falha de governança",
+            Self::IrreversibleProbeRefused => "Sonda irreversível recusada (proteção de margem vital)",
+            Self::LethalOmissionImpasse => "Impasse binário por omissão letal irreversível",
         }
     }
 }
@@ -477,10 +429,11 @@ pub struct SealedState {
     tts_ms: i64,
     ttr_eff_ms: i64,
     gov_channel_ok: bool,
+    reversible: bool,
 }
 
 impl SealedState {
-    /// Sela um estado verificando atestação, inversão de limites, escala `0..=HARNESS_SCALE` e relógios não-negativos.
+    /// Sela um estado assumindo sonda reversível (`reversible = true`).
     pub fn seal(
         tape: ControlTape,
         bounds: Bounds,
@@ -489,6 +442,30 @@ impl SealedState {
         tts_ms: i64,
         ttr_eff_ms: i64,
         gov_channel_ok: bool,
+    ) -> Result<Self, HarnessError> {
+        Self::seal_with_reversibility(
+            tape,
+            bounds,
+            instrument,
+            thresholds,
+            tts_ms,
+            ttr_eff_ms,
+            gov_channel_ok,
+            true,
+        )
+    }
+
+    /// Sela um estado verificando atestação, inversão de limites, escala (`band_width_ppm > 0`), relógios e reversibilidade explícita.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_with_reversibility(
+        tape: ControlTape,
+        bounds: Bounds,
+        instrument: Instrument,
+        thresholds: Thresholds,
+        tts_ms: i64,
+        ttr_eff_ms: i64,
+        gov_channel_ok: bool,
+        reversible: bool,
     ) -> Result<Self, HarnessError> {
         if !matches!(tape, ControlTape::Attested) {
             return Err(HarnessError::TapeUnsealed);
@@ -501,7 +478,7 @@ impl SealedState {
             return Err(HarnessError::BoundsInverted);
         }
         if !(0..=HARNESS_SCALE).contains(&thresholds.accept_ppm)
-            || !(0..=HARNESS_SCALE).contains(&thresholds.band_width_ppm)
+            || !(1..=HARNESS_SCALE).contains(&thresholds.band_width_ppm)
         {
             return Err(HarnessError::ScaleOverflow);
         }
@@ -522,6 +499,7 @@ impl SealedState {
             tts_ms,
             ttr_eff_ms,
             gov_channel_ok,
+            reversible,
         })
     }
 
@@ -574,7 +552,7 @@ pub fn step(state: &SealedState) -> Regime {
     let params = core::Params::new(
         state.tts_ms.min(core::MAX_ABS),
         state.ttr_eff_ms.min(core::MAX_ABS),
-        true,
+        state.reversible,
         vital_breached,
         gov_breached,
         !state.gov_channel_ok,
@@ -591,7 +569,7 @@ pub fn step(state: &SealedState) -> Regime {
         core::Guards::new(core_instrument),
         params,
     ) else {
-        return Regime::NoAction;
+        return Regime::Quarantine(GuardSite::T1Framing);
     };
 
     match core::step(&core_state) {
@@ -606,14 +584,15 @@ pub fn step(state: &SealedState) -> Regime {
         Ok(core::Regime::AlgedonicHalt { cause }) => {
             let mapped = match cause {
                 core::HaltCause::SurvivalLatency => HaltCause::SurvivalLatency,
-                core::HaltCause::GovernanceChannel
-                | core::HaltCause::IrreversibleProbeRefused
-                | core::HaltCause::LethalOmissionImpasse => HaltCause::GovernanceCorruption,
+                core::HaltCause::GovernanceChannel => HaltCause::GovernanceCorruption,
+                core::HaltCause::IrreversibleProbeRefused => HaltCause::IrreversibleProbeRefused,
+                core::HaltCause::LethalOmissionImpasse => HaltCause::LethalOmissionImpasse,
                 core::HaltCause::SurvivalAndGovernance => HaltCause::SurvivalAndGovernance,
             };
             Regime::AlgedonicHalt(mapped)
         }
-        Ok(core::Regime::NoAction) | Err(_) => Regime::NoAction,
+        Ok(core::Regime::NoAction) => Regime::NoAction,
+        Err(_) => Regime::Quarantine(GuardSite::T1Framing),
     }
 }
 
@@ -659,6 +638,7 @@ pub enum UnparsableReason {
     UnverifiedCitation,
     AxialCoverage,
     MarginMissing,
+    CounterInductiveReopen,
 }
 
 impl UnparsableReason {
@@ -670,6 +650,7 @@ impl UnparsableReason {
             Self::UnverifiedCitation => "unverified_citation",
             Self::AxialCoverage => "axial_coverage",
             Self::MarginMissing => "margin_missing",
+            Self::CounterInductiveReopen => "counter_inductive_reopen",
         }
     }
 
@@ -681,6 +662,7 @@ impl UnparsableReason {
             Self::UnverifiedCitation => "Citação não verificada no arquivo",
             Self::AxialCoverage => "Cobertura axial incompleta",
             Self::MarginMissing => "Margem ausente (ausência != zero)",
+            Self::CounterInductiveReopen => "Reabertura contra-indutiva bloqueada",
         }
     }
 }
@@ -907,8 +889,10 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
         }
         Ok(core::Verdict::Unparsable { reason }) => {
             let mapped = match reason {
-                core::UnparsableReason::Skeleton
-                | core::UnparsableReason::CounterInductiveReopen => UnparsableReason::Skeleton,
+                core::UnparsableReason::Skeleton => UnparsableReason::Skeleton,
+                core::UnparsableReason::CounterInductiveReopen => {
+                    UnparsableReason::CounterInductiveReopen
+                }
                 core::UnparsableReason::AxialCoverage => UnparsableReason::AxialCoverage,
                 core::UnparsableReason::MarginMissing => UnparsableReason::MarginMissing,
                 core::UnparsableReason::BudgetExceeded => UnparsableReason::BudgetExceeded,
@@ -942,9 +926,9 @@ impl Diagnosis {
     }
 }
 
-/// Função de diagnóstico estritamente separada de ação (`diagnose` nunca muda o mundo).
+/// Observação de turno único estritamente separada de ação e de `core::diagnose(&Trajectory)` (`DEC-068`).
 #[must_use]
-pub const fn diagnose(regime: Regime, verdict: Verdict) -> Diagnosis {
+pub const fn observe_turn(regime: Regime, verdict: Verdict) -> Diagnosis {
     Diagnosis { regime, verdict }
 }
 
@@ -1342,7 +1326,7 @@ mod tests {
             Verdict::Interior { fold_ppm: 680_000 }
         );
 
-        let diag = diagnose(Regime::BufferedAction, accept(&i_tx));
+        let diag = observe_turn(Regime::BufferedAction, accept(&i_tx));
         assert_eq!(diag.view().regime, Regime::BufferedAction);
         let h1 = compute_harness_receipt_hash(
             "buffered_action",
@@ -1355,23 +1339,52 @@ mod tests {
     }
 
     #[test]
-    fn meng_chao2_blind_spot_and_crdt_and_disclosure_smoke() {
-        let bs = evaluate_archive_blind_spot(
-            10,
-            15,
-            5,
-            1_000_000,
-            500_000,
-            200_000,
-            800_000,
+    fn seal_rejects_zero_bandwidth_and_maps_irreversible_halt_causes() {
+        assert_eq!(
+            SealedState::seal(
+                ControlTape::Attested,
+                Bounds {
+                    lower_ppm: 100_000,
+                    upper_ppm: 900_000,
+                    capacity_ppm: 500_000,
+                },
+                Instrument::Sealed([800_000; 7]),
+                Thresholds {
+                    accept_ppm: 600_000,
+                    band_width_ppm: 0,
+                },
+                1000,
+                100,
+                true,
+            ),
+            Err(HarnessError::ScaleOverflow)
+        );
+        let irrev = SealedState::seal_with_reversibility(
+            ControlTape::Attested,
+            Bounds {
+                lower_ppm: 200_000,
+                upper_ppm: 800_000,
+                capacity_ppm: 500_000,
+            },
+            Instrument::Sealed([800_000; 7]),
+            Thresholds {
+                accept_ppm: 500_000,
+                band_width_ppm: 50_000,
+            },
+            10_000,
+            100,
+            true,
+            false,
         )
         .unwrap();
-        assert_eq!(bs.observed_union, 30);
-        // f1 = 25, m = 5 -> Chao2 unseen = 25^2 / 20 = 31.25 -> floor = 31; total = 30 + 31 = 61
-        assert_eq!(bs.unobserved_lower_bound, 31);
-        assert_eq!(bs.chao2_total_lower_bound, 61);
-        assert!(bs.meng_abs_bias_ppm > 0 && bs.meng_abs_bias_ppm < 200_000);
-        assert!(bs.debiased_level_ppm < 800_000 && bs.debiased_level_ppm > 600_000);
+        assert_eq!(
+            step(&irrev),
+            Regime::AlgedonicHalt(HaltCause::IrreversibleProbeRefused)
+        );
+    }
+
+    #[test]
+    fn dec034_capture_recapture_crdt_and_disclosure_smoke() {
 
         let mut caps = SpentCapabilities::new();
         assert!(caps.consume([7u8; 32]));
