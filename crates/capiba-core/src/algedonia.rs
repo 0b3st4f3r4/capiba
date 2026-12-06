@@ -377,4 +377,13 @@ mod tests {
         assert_eq!(vital_domain_severity4_tts_secs("assistencia_social"), 86_400);
         assert_eq!(vital_domain_severity4_tts_secs("seguranca_alimentar"), 86_400);
     }
+
+    #[test]
+    fn isolated_osc_threshold_edge_respects_301_500_cutoff() {
+        let cfg = AlgedoniaConfig::default();
+        let sev2_org = compute_algedonic_score_x100(2, 0, 1, 0, cfg.citizen_score_cap);
+        assert_eq!(evaluate_next_trust_tier("logged", 0, 1, sev2_org, cfg), "corroborated");
+        assert_eq!(evaluate_next_trust_tier("logged", 0, 1, 301_499, cfg), "corroborated");
+        assert_eq!(evaluate_next_trust_tier("logged", 0, 1, 301_500, cfg), "alert_ready");
+    }
 }

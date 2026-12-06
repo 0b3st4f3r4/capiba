@@ -221,6 +221,7 @@ mod tests {
                 verdict_label: String::from("Moderado"),
                 binding_axis: Some(String::from(b)),
                 binding_axis_inconclusive: false,
+                olc_calibrated: false,
                 tied_or_overlapping_axes: Vec::new(),
                 independently_breached_axes: Vec::new(),
                 truncated_sources: Vec::new(),
@@ -231,6 +232,9 @@ mod tests {
                 s_vital_pct: Some(if critical_vital { 35.0 } else { 80.0 }),
                 s_epi_pct: Some(60.0),
                 s_gov_pct: Some(85.0),
+                vital_shortfall_ppm: Some(if critical_vital { 150_000 } else { 0 }),
+                epistemic_shortfall_ppm: Some(0),
+                governance_shortfall_ppm: Some(0),
                 critical_vital_alert: critical_vital,
                 epistemic_blind_spot: None,
                 zero_synthetic_policy: true,
@@ -277,5 +281,12 @@ mod tests {
         let dc = build_level1_disclosure(&collapse_prof);
         assert_eq!(dc["binding_axis"], "governance");
         assert_eq!(dc["regime"], "inward_action");
+
+        // Round 3 P2: `min_oi_pair` é None quando official_outcome_index está ausente mesmo com alerta em reputation
+        let mut no_oi_prof = sample_profile("collapse", None, false);
+        no_oi_prof.official_outcome_index = None;
+        let dn = build_level1_disclosure(&no_oi_prof);
+        assert_eq!(dn["binding_axis"], "governance");
+        assert_eq!(dn["regime"], "inward_action");
     }
 }

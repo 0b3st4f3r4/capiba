@@ -704,15 +704,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         .query_rows_async(
             "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
                     b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
-                    COALESCE(b.budget_basis, 'dca_committed'), COALESCE(b.loa_function_code, b.policy_domain_code)
+                    COALESCE(b.budget_basis, 'dca_committed'), COALESCE(b.loa_function_code, b.policy_domain_code),
+                    COALESCE(b.is_provisional, 0)
              FROM budget_execution_loa b
              JOIN territories t ON t.id = b.territory_id
              ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
             &[],
         )
         .await?;
-    // `(auth_total, comm_total, paid_total, loa_auth_only, loa_comm_only, has_loa_authorized_basis)`
-    type LoaYearAgg = (i64, i64, i64, i64, i64, bool);
+    // `(auth_total, comm_total, eff_paid_total, loa_auth_only, loa_comm_only, has_loa_authorized_basis, any_provisional, has_measured_exec)`
+    type LoaYearAgg = (i64, i64, i64, i64, i64, bool, bool, bool);
     let mut loa_by_tid_year: BTreeMap<(String, i32), LoaYearAgg> = BTreeMap::new();
     let mut loa_funcs_by_tid_year: BTreeMap<(String, i32), Vec<LoaFunctionExecution>> =
         BTreeMap::new();
@@ -722,20 +723,30 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let yr = r.get_i32(3)?;
         let auth = r.get_i64(5)?;
         let comm = r.get_i64(6)?;
+        let liq = r.get_i64(7)?;
         let paid = r.get_i64(8)?;
         let basis = r.get_string(9)?;
         let fn_code = r.get_string(10)?;
+        let is_prov = r.get_i64(11)? != 0;
         let e = loa_by_tid_year
             .entry((tid.clone(), yr))
-            .or_insert((0, 0, 0, 0, 0, false));
+            .or_insert((0, 0, 0, 0, 0, false, false, false));
+        e.6 |= is_prov;
+        if basis == "loa_authorized" && paid <= 0 && liq <= 0 {
+            e.5 = true;
+            continue;
+        }
+        let (eff_paid, eff_basis) =
+            capiba_store::official_index::effective_loa_row_execution(&basis, paid, liq);
         e.0 = e.0.saturating_add(auth.max(0));
         e.1 = e.1.saturating_add(comm.max(0));
-        e.2 = e.2.saturating_add(paid.max(0));
-        if basis == "loa_authorized" {
+        e.2 = e.2.saturating_add(eff_paid.max(0));
+        if eff_basis != "dca_committed" {
             e.3 = e.3.saturating_add(auth.max(0));
             e.4 = e.4.saturating_add(comm.max(0));
             e.5 = true;
         }
+        e.7 |= paid > 0 || liq > 0;
         loa_funcs_by_tid_year
             .entry((tid.clone(), yr))
             .or_default()
@@ -743,10 +754,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 is_vital: capiba_store::official_index::is_vital_loa_function(&fn_code),
                 code: fn_code,
                 authorized_cents: auth.max(0),
-                paid_cents: paid.max(0),
+                paid_cents: eff_paid.max(0),
             });
     }
-    for ((tid, yr), &(auth, _, _, _, _, _)) in &loa_by_tid_year {
+    for ((tid, yr), &(auth, _, _, _, _, _, _, _)) in &loa_by_tid_year {
         latest_loa_auth_by_tid
             .entry(tid.clone())
             .and_modify(|cur| {
@@ -955,7 +966,6 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             Option<i64>,
             Option<i64>,
             bool,
-            bool,
             Option<String>,
             Option<i64>,
             i64,
@@ -998,23 +1008,26 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .or(Some(PNE_IDEB_ANOS_FINAIS_TARGET_X10));
             let loa_exec_ppm = loa_by_tid_year
                 .range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
-                .next_back()
                 .filter(|((t, _), _)| t == tid)
-                .and_then(|((t, loa_yr), &(auth, _, paid, _, _, _))| {
-                    let tot = (auth > 0).then(|| {
-                        i64::try_from(
-                            (i128::from(paid.max(0)) * 1_000_000) / i128::from(auth),
-                        )
-                        .unwrap_or(1_000_000)
-                        .clamp(0, 1_000_000)
-                    });
+                .max_by_key(|&((_, loa_yr), &(_, _, _, _, _, _, is_prov, has_exec))| {
+                    (!is_prov && has_exec, has_exec, loa_yr)
+                })
+                .and_then(|((t, loa_yr), &(auth, _, eff_paid, _, _, has_loa_auth, is_prov, _))| {
+                    if is_prov || auth <= 0 || (has_loa_auth && eff_paid <= 0) {
+                        return None;
+                    }
+                    let tot = i64::try_from(
+                        (i128::from(eff_paid.max(0)) * 1_000_000) / i128::from(auth),
+                    )
+                    .unwrap_or(1_000_000)
+                    .clamp(0, 1_000_000);
                     let mv = loa_funcs_by_tid_year
                         .get(&(t.clone(), *loa_yr))
                         .and_then(|fns| compute_loa_material_floor(fns).material_vital_floor_ppm);
-                    match (tot, mv) {
-                        (Some(t_ppm), Some(mv_ppm)) => Some(t_ppm.min(mv_ppm)),
-                        (t_opt, _) => t_opt,
-                    }
+                    Some(match mv {
+                        Some(mv_ppm) => tot.min(mv_ppm),
+                        None => tot,
+                    })
                 });
             let live_births_n = latest_by_key
                 .get("sinasc_nascidos_vivos")
@@ -1142,7 +1155,6 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 score.s_epi_ppm,
                 score.s_vital_ppm,
                 score.s_gov_ppm,
-                score.critical_vital_alert,
                 any_prov,
                 ref_period,
                 pop_n,
@@ -1159,7 +1171,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let snap_epi = r.get_opt_i64(4)?;
             let snap_vital = r.get_opt_i64(5)?;
             let snap_gov = r.get_opt_i64(6)?;
-            let snap_critical = r.get_i64(7)? != 0;
+            let _snap_critical = r.get_i64(7)? != 0;
             let recorded_at = r.get_string(8)?;
             let default_latest_yr = r.get_i32(9)?;
             let has_snapshot = r.get_i64(10)? != 0;
@@ -1178,8 +1190,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     years.insert(*yr);
                 }
             }
-            for (t, yr) in loa_by_tid_year.keys() {
-                if t == &tid {
+            for ((t, yr), &(_, _, _, _, _, _, is_prov, has_exec)) in &loa_by_tid_year {
+                if t == &tid && !is_prov && has_exec {
                     years.insert(*yr);
                 }
             }
@@ -1197,21 +1209,19 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             };
 
             for yr in years {
-                let (h_epi, h_vital, h_gov, h_crit, is_prov, ref_per, pop_n, n_obs) =
+                let (h_epi, h_vital, h_gov, is_prov, ref_per, pop_n, n_obs) =
                     compute_year_axes(&tid, yr);
-                let (s_epi, s_vital, s_gov, absorbed) = if yr == latest_yr && has_snapshot {
-                    (
-                        h_epi.or(snap_epi),
-                        h_vital.or(snap_vital),
-                        h_gov.or(snap_gov),
-                        h_crit || (h_vital.is_none() && snap_critical),
-                    )
+                let (s_epi, s_vital, s_gov) = if yr == latest_yr && has_snapshot {
+                    (h_epi.or(snap_epi), h_vital.or(snap_vital), h_gov.or(snap_gov))
                 } else {
-                    (h_epi, h_vital, h_gov, h_crit)
+                    (h_epi, h_vital, h_gov)
                 };
+                // Indicadores anuais retrospectivos (censo/SNIS/CNES) não são barreiras absorventes (`DEC-040(a)`, `Cap. 38`);
+                // marcar `<50%` como `absorbed` travaria `AlgedonicHalt` perpetuamente e apagaria `s_vital` em `diagnose`.
+                let absorbed = false;
                 let theta = compute_external_theta(&tid, &uf, yr);
                 let (reserve_i64, reserve_known) = match loa_by_tid_year.get(&(tid.clone(), yr)) {
-                    Some(&(_, _, _, loa_auth, loa_comm, true)) if loa_auth > 0 => {
+                    Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => {
                         ((loa_auth.saturating_sub(loa_comm)).max(0) / 100, true)
                     }
                     _ => (0, false),
@@ -1261,6 +1271,15 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let comm = r.get_i64(6)?;
         let liq = r.get_i64(7)?;
         let paid = r.get_i64(8)?;
+        let basis = r.get_string(9)?;
+        let is_prov = r.get_i64(11)? != 0;
+        // Provisório B1..B5 ou RREO sem pago nem liquidado é marcado `codd_tag = 1` (A-mark),
+        // preservando linha no Bronze/Silver sem derrubar `Bitemporal::ex_ante` no Gold para 0%.
+        let loa_codd_tag = if is_prov || (basis == "loa_authorized" && paid <= 0 && liq <= 0) {
+            1
+        } else {
+            0
+        };
         loa_rows.push(SilverRow::BudgetLoa {
             uf: extract_uf(&tid, pid.as_deref(), None, meta.as_deref()),
             territory_id: tid,
@@ -1270,7 +1289,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             committed_cents: comm,
             liquidated_cents: liq,
             paid_cents: paid,
-            codd_tag: 0,
+            codd_tag: loa_codd_tag,
             source_payload_sha256: snap_bronze_sha.clone(),
         });
     }
@@ -3413,8 +3432,74 @@ mod tests {
         assert_eq!(brier2["lookahead_excluded_n"].as_u64(), Some(1));
         assert_eq!(brier2["sample_n"].as_u64(), Some(1));
         assert_eq!(brier2["brier_ppm"].as_i64(), Some(0), "root8 PGFN 2026 must not false-trigger ex-ante alert on 2024 audit");
-        // Verified regular S3* contract with ONLY expired sanction must NOT trigger false ex_ante_alert (Brier should be 0)
+        // P1-3B3: Brier check ok
         assert_eq!(brier["brier_ppm"].as_i64(), Some(0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn retrospective_vital_recovery_is_not_locked_absorbed_and_rreo_liquidated_fallback() {
+        let tmp = std::env::temp_dir().join(format!("capiba_sync_3c_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("capiba_sync_3c.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'Recife Teste', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Em 2022 saneamento < 50% (crítico retrospectivo); em 2025 recuperou para 82%!
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-rec', 'saneamento_adequado_pct', 350000, '%', 2022, 'SNIS', '2023-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'taxa_alfabetizacao_pct', 900000, '%', 2022, 'IBGE', '2023-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'saneamento_adequado_pct', 820000, '%', 2025, 'SNIS', '2026-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // 2022 DCA + 2025 encerrado RREO sem DCA (`paid_cents=0, liquidated_cents=85%`), + 2026-B1 provisório (`liquidated=10%`)
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, is_provisional, budget_basis, updated_at)
+                 VALUES ('br-pe-rec', 'educacao', 2022, '12', 10000000, 9000000, 8500000, 8500000, 'SICONFI', 0, 'dca_committed', '2023-02-01T00:00:00Z'),
+                        ('br-pe-rec', 'educacao', 2025, '12', 10000000, 9000000, 8500000, 0, 'SICONFI', 0, 'loa_authorized', '2026-02-01T00:00:00Z'),
+                        ('br-pe-rec', 'educacao', 2026, '12', 10000000, 1500000, 1000000, 0, 'SICONFI', 1, 'loa_authorized', '2026-04-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed 3c");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync 3c");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let gold = lk
+            .iceberg
+            .compute_gold_snapshots_sync(None, Some("PE"))
+            .expect("gold 3c");
+        let row = gold
+            .iter()
+            .find(|r| r.territory_id == "br-pe-rec")
+            .expect("rec row");
+        assert_eq!(row.s_vital_ppm, Some(820_000), "C1: saneamento recuperado em 2025 reflete 82% sem ser mascarado");
+        assert_eq!(row.s_gov_ppm, Some(850_000), "C2a: 2025 RREO sem DCA deve usar liquidated 85%, não 0% de paid ou B1");
+        assert!(!row.trajectory_absorbed);
+        let cue = capiba_core::civic_stoch::Level1Cue::unpack(row.level1_packed_byte).unwrap();
+        assert!(!cue.algedonic, "C1: DEC-040(a) não pode travar AlgedonicHalt em município recuperado");
+
+        let traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-rec", 2020, 2030)
+            .expect("traj 3c");
+        assert!(!traj.absorbed);
+        assert_eq!(traj.binding_axis.as_deref(), Some("vital"), "C1: eixo vital preservado no diagnóstico longitudinal");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

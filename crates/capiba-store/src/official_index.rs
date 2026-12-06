@@ -108,6 +108,12 @@ pub struct FiscalSolvencyOut {
     pub amendments_allocated_brl: Option<f64>,
     pub transfers_plus_amendments_to_rcl_pct: Option<f64>,
     pub soft_budget_dependency_alert: bool,
+    #[serde(default)]
+    pub capag_rcl_reference_year: Option<i64>,
+    #[serde(default)]
+    pub transfers_reference_year: Option<i64>,
+    #[serde(default)]
+    pub mixed_fiscal_vintages: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -209,6 +215,8 @@ pub struct OfficialOutcomeIndexOut {
     #[serde(default)]
     pub binding_axis_inconclusive: bool,
     #[serde(default)]
+    pub olc_calibrated: bool,
+    #[serde(default)]
     pub tied_or_overlapping_axes: Vec<String>,
     #[serde(default)]
     pub independently_breached_axes: Vec<String>,
@@ -222,6 +230,12 @@ pub struct OfficialOutcomeIndexOut {
     pub s_vital_pct: Option<f64>,
     pub s_epi_pct: Option<f64>,
     pub s_gov_pct: Option<f64>,
+    #[serde(default)]
+    pub vital_shortfall_ppm: Option<i64>,
+    #[serde(default)]
+    pub epistemic_shortfall_ppm: Option<i64>,
+    #[serde(default)]
+    pub governance_shortfall_ppm: Option<i64>,
     pub critical_vital_alert: bool,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub zero_synthetic_policy: bool,
@@ -361,15 +375,129 @@ fn load_territory_official_indicators(
     Ok(raw_indicators)
 }
 
+/// Ordenação determinística compartilhada (SQLite/PostgreSQL) para eleger o exercício LOA
+/// mais recente encerrado e com execução efetiva medida antes de recorrer a bimestres provisórios.
+pub fn effective_loa_row_execution(
+    basis: &str,
+    paid_c: i64,
+    liquidated_c: i64,
+) -> (i64, &'static str) {
+    if basis == "loa_authorized" {
+        if paid_c > 0 {
+            (paid_c, "loa_authorized")
+        } else if liquidated_c > 0 {
+            (liquidated_c, "loa_authorized_liquidated")
+        } else {
+            (0, "loa_authorized")
+        }
+    } else {
+        (paid_c.max(0), "dca_committed")
+    }
+}
+
+pub(crate) fn summarize_loa_execution_rows(
+    fy: i64,
+    rows: Vec<(String, i64, i64, i64, String, bool)>,
+) -> LatestLoaSummary {
+    let mut total_auth = 0_i64;
+    let mut total_paid = 0_i64;
+    let mut any_loa_authorized = false;
+    let mut any_loa_liquidated_fallback = false;
+    let mut all_dca_committed = !rows.is_empty();
+    let mut any_provisional = false;
+    // Soma por `loa_function_code` após resolver cada linha individualmente, evitando
+    // que linhas mistas (`dca_committed` + `loa_authorized`) dentro da mesma função se distorçam.
+    let mut by_code: BTreeMap<String, (i64, i64, &'static str)> = BTreeMap::new();
+
+    for (code, auth_c, paid_c, liq_c, basis, is_prov) in rows {
+        any_provisional |= is_prov;
+        // RREO Anexo 02 (`loa_authorized`) sem pago nem liquidado (`paid == 0 && liq == 0`) é A-mark
+        // (ausência de medição), nunca 0% de execução nem veneno no piso material misto.
+        if basis == "loa_authorized" && paid_c <= 0 && liq_c <= 0 {
+            all_dca_committed = false;
+            any_loa_authorized = true;
+            continue;
+        }
+        let auth_pos = auth_c.max(0);
+        let (eff_paid_c, eff_basis) = effective_loa_row_execution(&basis, paid_c, liq_c);
+        let paid_pos = eff_paid_c.max(0);
+        total_auth = total_auth.saturating_add(auth_pos);
+        total_paid = total_paid.saturating_add(paid_pos);
+        if eff_basis != "dca_committed" {
+            all_dca_committed = false;
+            any_loa_authorized = true;
+            if eff_basis == "loa_authorized_liquidated" {
+                any_loa_liquidated_fallback = true;
+            }
+        }
+        by_code
+            .entry(code)
+            .and_modify(|(a, p, b)| {
+                *a = a.saturating_add(auth_pos);
+                *p = p.saturating_add(paid_pos);
+                if *b != eff_basis {
+                    *b = "mixed_basis";
+                }
+            })
+            .or_insert((auth_pos, paid_pos, eff_basis));
+    }
+
+    let mut functions: Vec<(String, i64, i64, String)> = by_code
+        .into_iter()
+        .map(|(code, (a, p, b))| (code, a, p, String::from(b)))
+        .collect();
+    functions.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+
+    let summary_basis = if all_dca_committed {
+        "dca_committed"
+    } else if any_loa_liquidated_fallback {
+        "loa_authorized_liquidated"
+    } else {
+        "loa_authorized"
+    };
+
+    // Bimestres provisórios (`B1..B5`) ou RREO sem pago nem liquidado (`Codd A-mark`)
+    // não podem esmagar o piso normativo anual `S_gov` com execução parcial/0%.
+    let exec_ppm = if any_provisional
+        || total_auth <= 0
+        || (any_loa_authorized && total_paid <= 0)
+    {
+        None
+    } else {
+        let ratio = (i128::from(total_paid) * i128::from(SCALE)) / i128::from(total_auth);
+        Some(i64::try_from(ratio).unwrap_or(SCALE).clamp(0, SCALE))
+    };
+
+    LatestLoaSummary {
+        fiscal_year: Some(fy),
+        authorized_brl: Some(cents_to_brl(total_auth)),
+        paid_brl: Some(cents_to_brl(total_paid)),
+        total_execution_ppm: exec_ppm,
+        budget_basis: Some(String::from(summary_basis)),
+        is_provisional: any_provisional,
+        functions,
+    }
+}
+
 fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResult<LatestLoaSummary> {
     let latest_fy: Option<i64> = conn
         .query_row(
-            "SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1",
+            "SELECT fiscal_year
+             FROM budget_execution_loa
+             WHERE territory_id = ?1
+             GROUP BY fiscal_year
+             ORDER BY
+                CASE WHEN MAX(COALESCE(is_provisional, 0)) = 0
+                      AND (COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0)
+                     THEN 0 ELSE 1 END ASC,
+                CASE WHEN COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0
+                     THEN 0 ELSE 1 END ASC,
+                fiscal_year DESC
+             LIMIT 1",
             [territory_id],
             |r| r.get(0),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
 
     let Some(fy) = latest_fy else {
         return Ok(LatestLoaSummary::default());
@@ -377,19 +505,14 @@ fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResu
 
     let mut stmt = conn.prepare(
         "SELECT loa_function_code,
-                COALESCE(SUM(authorized_cents), 0),
-                COALESCE(SUM(paid_cents), 0),
-                CASE
-                    WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
-                     AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
-                    THEN 'loa_authorized'
-                    ELSE 'dca_committed'
-                END,
-                MAX(COALESCE(is_provisional, 0))
+                COALESCE(authorized_cents, 0),
+                COALESCE(paid_cents, 0),
+                COALESCE(liquidated_cents, 0),
+                COALESCE(budget_basis, 'dca_committed'),
+                COALESCE(is_provisional, 0)
          FROM budget_execution_loa
          WHERE territory_id = ?1 AND fiscal_year = ?2
-         GROUP BY loa_function_code
-         ORDER BY COALESCE(SUM(authorized_cents), 0) DESC, loa_function_code ASC",
+         ORDER BY authorized_cents DESC, loa_function_code ASC",
     )?;
     let rows = stmt
         .query_map(params![territory_id, fy], |r| {
@@ -397,47 +520,14 @@ fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResu
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)? != 0,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut total_auth = 0_i64;
-    let mut total_paid = 0_i64;
-    let mut all_loa_authorized = !rows.is_empty();
-    let mut any_provisional = false;
-    let mut functions = Vec::with_capacity(rows.len());
-
-    for (code, auth_c, paid_c, basis, is_prov) in rows {
-        total_auth = total_auth.saturating_add(auth_c);
-        total_paid = total_paid.saturating_add(paid_c);
-        if basis != "loa_authorized" {
-            all_loa_authorized = false;
-        }
-        any_provisional |= is_prov;
-        functions.push((code, auth_c, paid_c, basis));
-    }
-
-    let exec_ppm = if total_auth > 0 {
-        Some(total_paid.saturating_mul(SCALE) / total_auth)
-    } else {
-        None
-    };
-
-    Ok(LatestLoaSummary {
-        fiscal_year: Some(fy),
-        authorized_brl: Some(cents_to_brl(total_auth)),
-        paid_brl: Some(cents_to_brl(total_paid)),
-        total_execution_ppm: exec_ppm,
-        budget_basis: Some(String::from(if all_loa_authorized {
-            "loa_authorized"
-        } else {
-            "dca_committed"
-        })),
-        is_provisional: any_provisional,
-        functions,
-    })
+    Ok(summarize_loa_execution_rows(fy, rows))
 }
 
 fn load_territory_provenance_counts(
@@ -618,9 +708,9 @@ fn build_fiscal_solvency(
             _ => None,
         }
     });
-    let capag_rcl_brl = raw_indicators
-        .get("capag_rcl_brl")
-        .map(|r| x10000_to_f64(r.value_x10000));
+    let capag_rcl_entry = raw_indicators.get("capag_rcl_brl");
+    let capag_rcl_brl = capag_rcl_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let capag_rcl_reference_year = capag_rcl_entry.map(|r| r.reference_year);
     let capag_ind1 = raw_indicators
         .get("capag_indicador_1_endividamento")
         .or_else(|| raw_indicators.get("capag_ind1_endividamento"))
@@ -633,23 +723,28 @@ fn build_fiscal_solvency(
         .get("capag_indicador_3_liquidez")
         .or_else(|| raw_indicators.get("capag_ind3_liquidez"))
         .map(|r| x10000_to_f64(r.value_x10000));
-    let transfers_brl = raw_indicators
-        .get("transferencias_correntes_brl")
-        .map(|r| x10000_to_f64(r.value_x10000))
-        .or_else(|| {
-            let fpm = raw_indicators
-                .get("tesouro_fpm_transferido_brl")
-                .map(|r| x10000_to_f64(r.value_x10000));
-            let fundeb = raw_indicators
-                .get("tesouro_fundeb_transferido_brl")
-                .map(|r| x10000_to_f64(r.value_x10000));
-            match (fpm, fundeb) {
-                (Some(a), Some(b)) => Some(round_2dp(a + b)),
-                (Some(a), None) => Some(round_2dp(a)),
-                (None, Some(b)) => Some(round_2dp(b)),
+    let (transfers_brl, transfers_reference_year) = match raw_indicators.get("transferencias_correntes_brl") {
+        Some(r) => (Some(x10000_to_f64(r.value_x10000)), Some(r.reference_year)),
+        None => {
+            let fpm = raw_indicators.get("tesouro_fpm_transferido_brl");
+            let fundeb = raw_indicators.get("tesouro_fundeb_transferido_brl");
+            let tr_yr = match (fpm, fundeb) {
+                (Some(a), Some(b)) => Some(a.reference_year.max(b.reference_year)),
+                (Some(a), None) => Some(a.reference_year),
+                (None, Some(b)) => Some(b.reference_year),
                 (None, None) => None,
-            }
-        });
+            };
+            let tr_val = match (fpm, fundeb) {
+                (Some(a), Some(b)) => {
+                    Some(round_2dp(x10000_to_f64(a.value_x10000) + x10000_to_f64(b.value_x10000)))
+                }
+                (Some(a), None) => Some(round_2dp(x10000_to_f64(a.value_x10000))),
+                (None, Some(b)) => Some(round_2dp(x10000_to_f64(b.value_x10000))),
+                (None, None) => None,
+            };
+            (tr_val, tr_yr)
+        }
+    };
     let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
 
     let has_any = capag_grade.is_some()
@@ -661,6 +756,20 @@ fn build_fiscal_solvency(
     if !has_any {
         return None;
     }
+
+    let mut fiscal_years = Vec::with_capacity(3);
+    if let Some(y) = amendments_latest_fy {
+        fiscal_years.push(y);
+    }
+    if let Some(y) = transfers_reference_year {
+        fiscal_years.push(y);
+    }
+    if let Some(y) = capag_rcl_reference_year {
+        fiscal_years.push(y);
+    }
+    let mixed_fiscal_vintages = fiscal_years
+        .first()
+        .is_some_and(|first| fiscal_years.iter().any(|y| y != first));
 
     let transfers_plus_amendments_to_rcl_pct = match capag_rcl_brl {
         Some(rcl) if rcl > 0.0 && (amendments_allocated_brl.is_some() || transfers_brl.is_some()) => {
@@ -683,6 +792,9 @@ fn build_fiscal_solvency(
         amendments_allocated_brl,
         transfers_plus_amendments_to_rcl_pct,
         soft_budget_dependency_alert,
+        capag_rcl_reference_year,
+        transfers_reference_year,
+        mixed_fiscal_vintages,
     })
 }
 
@@ -833,7 +945,11 @@ pub(crate) fn assemble_official_outcome_bundle(
             is_vital: is_vital_loa_function(code),
         })
         .collect();
-    let loa_report = compute_loa_material_floor(&loa_execs);
+    let loa_report = if inputs.loa.is_provisional || inputs.loa.total_execution_ppm.is_none() {
+        compute_loa_material_floor(&[])
+    } else {
+        compute_loa_material_floor(&loa_execs)
+    };
     let worst_loa_function = loa_report.worst_loa_function.map(|w| LoaFunctionOut {
         budget_basis: loa_basis_by_code
             .get(&w.code)
@@ -849,12 +965,16 @@ pub(crate) fn assemble_official_outcome_bundle(
         is_vital: w.is_vital,
         is_material: w.is_material,
     });
-    let effective_loa_ppm = match (
-        inputs.loa.total_execution_ppm,
-        loa_report.material_vital_floor_ppm,
-    ) {
-        (Some(tot), Some(mv)) => Some(tot.min(mv)),
-        (tot, _) => tot,
+    let effective_loa_ppm = if inputs.loa.is_provisional {
+        None
+    } else {
+        match (
+            inputs.loa.total_execution_ppm,
+            loa_report.material_vital_floor_ppm,
+        ) {
+            (Some(tot), Some(mv)) => Some(tot.min(mv)),
+            (tot, _) => tot,
+        }
     };
 
     let core_input = OfficialOutcomeInput {
@@ -1011,6 +1131,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         verdict_label: String::from(score.verdict_label_pt()),
         binding_axis: score.binding_axis.map(String::from),
         binding_axis_inconclusive,
+        olc_calibrated: score.olc_calibrated,
         tied_or_overlapping_axes,
         independently_breached_axes,
         truncated_sources,
@@ -1021,6 +1142,9 @@ pub(crate) fn assemble_official_outcome_bundle(
         s_vital_pct: ppm_to_pct_opt(score.s_vital_ppm),
         s_epi_pct: ppm_to_pct_opt(score.s_epi_ppm),
         s_gov_pct: ppm_to_pct_opt(score.s_gov_ppm),
+        vital_shortfall_ppm: score.vital_shortfall_ppm,
+        epistemic_shortfall_ppm: score.epistemic_shortfall_ppm,
+        governance_shortfall_ppm: score.governance_shortfall_ppm,
         critical_vital_alert: score.critical_vital_alert,
         epistemic_blind_spot,
         zero_synthetic_policy: true,
@@ -1170,4 +1294,88 @@ pub fn evaluate_official_outcome_index(
         return Ok(None);
     }
     Ok(Some(compute_official_outcome_bundle(conn, tid)?.index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loa_rreo_without_dca_uses_liquidated_and_prefers_closed_year_over_provisional() {
+        let conn = Connection::open_in_memory().expect("mem sqlite");
+        conn.execute_batch(
+            "CREATE TABLE territories (id TEXT PRIMARY KEY, parent_id TEXT, name TEXT, level TEXT);
+             CREATE TABLE territory_indicators (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                territory_id TEXT, metric_key TEXT, metric_value_x10000 INTEGER,
+                reference_year INTEGER, is_provisional INTEGER, reference_period TEXT, updated_at TEXT
+             );
+             CREATE TABLE budget_execution_loa (
+                territory_id TEXT, policy_domain_code TEXT, fiscal_year INTEGER,
+                loa_function_code TEXT, authorized_cents INTEGER, paid_cents INTEGER,
+                liquidated_cents INTEGER DEFAULT 0, budget_basis TEXT DEFAULT 'dca_committed',
+                is_provisional INTEGER DEFAULT 0
+             );
+             CREATE TABLE parliamentary_amendments (territory_id TEXT, fiscal_year INTEGER, allocated_cents INTEGER);
+             CREATE TABLE territory_data_provenance (territory_id TEXT, source_code TEXT, status TEXT, axis_code TEXT, is_truncated INTEGER DEFAULT 0, is_provisional INTEGER DEFAULT 0);
+             CREATE TABLE public_facilities (id TEXT, territory_id TEXT, facility_type TEXT);
+             CREATE TABLE algedonic_signals (id TEXT, territory_id TEXT);
+             INSERT INTO territories VALUES ('br-pe-mun', 'br-pe', 'Mun Teste', 'municipality');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, reference_year, is_provisional, reference_period, updated_at) VALUES
+                ('br-pe-mun', 'capag_rcl_brl', 1000000000, 2023, 0, '2023', '2026-01-01T00:00:00Z'),
+                ('br-pe-mun', 'transferencias_correntes_brl', 400000000, 2025, 0, '2025', '2026-01-01T00:00:00Z');
+             INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, liquidated_cents, budget_basis, is_provisional) VALUES
+                ('br-pe-mun', 'saude', 2025, '10', 10000000, 0, 8500000, 'loa_authorized', 0),
+                ('br-pe-mun', 'saude', 2026, '10', 10000000, 0, 1200000, 'loa_authorized', 1);",
+        )
+        .expect("seed sql");
+
+        let idx = evaluate_official_outcome_index(&conn, Some("br-pe-mun"))
+            .expect("eval ok")
+            .expect("eval some");
+        // Prefere 2025 encerrado (com liquidated fallback 85%) em vez do 2026-B1 provisório!
+        assert_eq!(idx.indicators.loa_fiscal_year, Some(2025));
+        assert_eq!(idx.indicators.loa_budget_basis.as_deref(), Some("loa_authorized_liquidated"));
+        assert_eq!(idx.indicators.loa_execution_ppm, Some(850_000));
+        assert_eq!(idx.s_gov_ppm, Some(850_000));
+        assert!(!idx.olc_calibrated);
+        let fs = idx.fiscal_solvency.expect("fiscal solvency");
+        assert!(fs.mixed_fiscal_vintages);
+        assert_eq!(fs.capag_rcl_reference_year, Some(2023));
+        assert_eq!(fs.transfers_reference_year, Some(2025));
+
+        // Se só existir B1 provisório, não colapsa s_gov_ppm para 0% / critical_outcomes
+        conn.execute("DELETE FROM budget_execution_loa WHERE fiscal_year = 2025", [])
+            .unwrap();
+        let idx_prov = evaluate_official_outcome_index(&conn, Some("br-pe-mun"))
+            .expect("eval prov ok")
+            .expect("eval prov some");
+        assert_eq!(idx_prov.indicators.loa_fiscal_year, Some(2026));
+        assert_eq!(idx_prov.s_gov_ppm, None);
+
+        // Escala bilionária (> R$ 100 bi = 10^13 centavos) sem overflow + linha A-mark RREO sem execução ignorada
+        let sp_scale = summarize_loa_execution_rows(
+            2025,
+            vec![
+                (String::from("10"), 6_000_000_000_000, 0, 5_100_000_000_000, String::from("loa_authorized"), false),
+                (String::from("12"), 6_000_000_000_000, 5_100_000_000_000, 5_100_000_000_000, String::from("dca_committed"), false),
+                (String::from("10"), 1_000_000, 0, 0, String::from("loa_authorized"), false),
+            ],
+        );
+        assert_eq!(sp_scale.total_execution_ppm, Some(850_000));
+        assert_eq!(sp_scale.functions.len(), 2);
+        assert_eq!(sp_scale.functions[0].3, "loa_authorized_liquidated");
+        assert_eq!(sp_scale.functions[1].3, "dca_committed");
+
+        // Linhas mistas na mesma função (`loa_authorized` + `dca_committed`) marcam `"mixed_basis"`
+        let mixed_fn = summarize_loa_execution_rows(
+            2025,
+            vec![
+                (String::from("10"), 6_000_000_000_000, 0, 5_100_000_000_000, String::from("loa_authorized"), false),
+                (String::from("10"), 6_000_000_000_000, 5_100_000_000_000, 5_100_000_000_000, String::from("dca_committed"), false),
+            ],
+        );
+        assert_eq!(mixed_fn.total_execution_ppm, Some(850_000));
+        assert_eq!(mixed_fn.functions[0].3, "mixed_basis");
+    }
 }

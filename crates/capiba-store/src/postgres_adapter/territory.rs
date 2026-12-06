@@ -8,7 +8,7 @@ use capiba_core::geo::{
     RawDeviceCoords, level_match_radius_meters,
 };
 use capiba_core::reputation::{
-    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics, SCALE,
+    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics,
     TemporalDeltas, compute_anti_shadow_reputation,
 };
 use deadpool_postgres::GenericClient;
@@ -17,8 +17,8 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, build_state_metric_summaries, parse_uf_from_meta,
-    state_data_status_label,
+    MunicipalityComparisonItem, StateOverviewOut, build_comparison_scale_controls,
+    build_state_metric_summaries_with_years, parse_uf_from_meta, state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::geo_repo::{
@@ -30,7 +30,8 @@ use crate::notifications_repo::{NewAlgedonicNotification, PreviousProvenanceSnap
 use crate::official_index::{
     LatestLoaSummary, OFFICIAL_INDICATOR_KEYS, OfficialBundleInputs, OfficialOutcomeBundle,
     OfficialOutcomeIndexOut, ProvenanceCounts, RawIndicatorValue, SourceProvenanceInfo,
-    assemble_official_outcome_bundle, cents_to_brl,
+    assemble_official_outcome_bundle, effective_loa_row_execution,
+    summarize_loa_execution_rows,
 };
 use crate::ports::{
     BoxFuture, OutboxSignerContext, RegisterOfficialChannelInput, RegisterOfficialChannelOut,
@@ -38,9 +39,10 @@ use crate::ports::{
 };
 use crate::reputation_repo::{
     ELIGIBLE_TIERS, MandateAttributionBreakdown, MetricTimeWindow, ReputationMetricsOut,
-    ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, aggregate_reputation_inputs,
-    assemble_structural_load, classify_mandate_signals, compute_level1_cue_from_profile,
-    diagnostic_priority_key, format_brl_value, ppm_to_pct_opt, validate_mandate_status_filter,
+    ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, TEMPORAL_DELTA_MIN_QUORUM,
+    aggregate_reputation_inputs_with_created, assemble_structural_load, classify_mandate_signals,
+    compute_level1_cue_from_profile, diagnostic_priority_key, format_brl_value,
+    partition_matured_delta_ids, ppm_to_pct_opt, validate_mandate_status_filter,
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
@@ -328,29 +330,32 @@ async fn pg_compute_temporal_deltas<C: GenericClient + Sync>(
     authority_filter: Option<&str>,
     window: Option<MetricTimeWindow<'_>>,
 ) -> StoreResult<TemporalDeltas> {
-    if signal_ids.len() < 4 {
+    let min_total = (TEMPORAL_DELTA_MIN_QUORUM as usize) * 2;
+    if signal_ids.len() < min_total {
         return Ok(TemporalDeltas::default());
     }
     let tiers: Vec<String> = ELIGIBLE_TIERS.iter().map(|&s| String::from(s)).collect();
     let rows = client
         .query(
-            "SELECT id FROM algedonic_signals
+            "SELECT id, sla_due_at, created_at FROM algedonic_signals
              WHERE id = ANY($1) AND trust_tier = ANY($2)
              ORDER BY created_at ASC, id ASC",
             &[&signal_ids, &tiers],
         )
         .await
         .map_err(|e| pg_err("compute_temporal_deltas", e))?;
-    let ordered: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
-    if ordered.len() < 4 {
+    let ordered_rows: Vec<(String, Option<String>, String)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let Some((earlier_ids, recent_ids)) = partition_matured_delta_ids(&ordered_rows, now_str, window) else {
         return Ok(TemporalDeltas::default());
-    }
-    let mid = ordered.len() / 2;
+    };
     let earlier = Box::pin(pg_compute_metrics_for_signals_windowed(
         client,
-        &ordered[..mid],
+        &earlier_ids,
         now_str,
-        1,
+        TEMPORAL_DELTA_MIN_QUORUM,
         false,
         authority_filter,
         window,
@@ -358,9 +363,9 @@ async fn pg_compute_temporal_deltas<C: GenericClient + Sync>(
     .await?;
     let recent = Box::pin(pg_compute_metrics_for_signals_windowed(
         client,
-        &ordered[mid..],
+        &recent_ids,
         now_str,
-        1,
+        TEMPORAL_DELTA_MIN_QUORUM,
         false,
         authority_filter,
         window,
@@ -428,19 +433,19 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
 
     let raw_rows = client
         .query(
-            "SELECT id, trust_tier, current_escalation_stage::BIGINT, sla_due_at, updated_at
+            "SELECT id, trust_tier, current_escalation_stage::BIGINT, sla_due_at, updated_at, created_at
              FROM algedonic_signals
              WHERE id = ANY($1)",
             &[&signal_ids],
         )
         .await
         .map_err(|e| pg_err("compute_metrics_signals", e))?;
-    let rows: Vec<(String, String, i64, Option<String>, String)> = raw_rows
+    let rows: Vec<(String, String, i64, Option<String>, String, String)> = raw_rows
         .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
         .collect();
 
-    let (_, eligible_ids) = aggregate_reputation_inputs(
+    let (_, eligible_ids) = aggregate_reputation_inputs_with_created(
         &rows,
         &[],
         now_str,
@@ -484,8 +489,14 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
         TemporalDeltas::default()
     };
 
-    let (rep_input, _) =
-        aggregate_reputation_inputs(&rows, &event_rows, now_str, window, min_quorum, deltas);
+    let (rep_input, _) = aggregate_reputation_inputs_with_created(
+        &rows,
+        &event_rows,
+        now_str,
+        window,
+        min_quorum,
+        deltas,
+    );
     Ok(compute_anti_shadow_reputation(rep_input))
 }
 
@@ -567,23 +578,56 @@ pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
     let ref_tid = mun_tid.as_deref().unwrap_or(tid);
     let fy_row = client
         .query_opt(
-            "SELECT MAX(fiscal_year)::BIGINT FROM budget_execution_loa WHERE territory_id = $1",
+            "SELECT fiscal_year::BIGINT
+             FROM budget_execution_loa
+             WHERE territory_id = $1
+             GROUP BY fiscal_year
+             ORDER BY
+                CASE WHEN MAX(COALESCE(is_provisional, 0)) = 0
+                      AND (COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0)
+                     THEN 0 ELSE 1 END ASC,
+                CASE WHEN COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0
+                     THEN 0 ELSE 1 END ASC,
+                fiscal_year DESC
+             LIMIT 1",
             &[&ref_tid],
         )
         .await
         .map_err(|e| pg_err("structural_load_max_fy", e))?;
-    let latest_fy: Option<i64> = fy_row.and_then(|r| r.get(0));
+    let latest_fy: Option<i64> = fy_row.map(|r| r.get(0));
     let loa_totals = if let Some(fy) = latest_fy {
         let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
         let lr = client
-            .query_one(
-                "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT, COALESCE(SUM(paid_cents), 0)::BIGINT
+            .query(
+                "SELECT COALESCE(authorized_cents, 0)::BIGINT, COALESCE(paid_cents, 0)::BIGINT,
+                        COALESCE(liquidated_cents, 0)::BIGINT, COALESCE(budget_basis, 'dca_committed'),
+                        COALESCE(is_provisional, 0)::BIGINT
                  FROM budget_execution_loa WHERE territory_id = $1 AND fiscal_year = $2",
                 &[&ref_tid, &fy_i32],
             )
             .await
             .map_err(|e| pg_err("structural_load_loa", e))?;
-        Some((lr.get(0), lr.get(1)))
+        let mut tot_auth = 0_i64;
+        let mut tot_paid = 0_i64;
+        let mut any_prov = false;
+        let mut any_loa = false;
+        for row in lr {
+            let auth_c: i64 = row.get(0);
+            let paid_c: i64 = row.get(1);
+            let liq_c: i64 = row.get(2);
+            let basis: String = row.get(3);
+            let is_prov = row.get::<_, i64>(4) != 0;
+            let (eff_p, eff_b) = effective_loa_row_execution(&basis, paid_c, liq_c);
+            tot_auth = tot_auth.saturating_add(auth_c.max(0));
+            tot_paid = tot_paid.saturating_add(eff_p.max(0));
+            any_prov |= is_prov;
+            any_loa |= eff_b != "dca_committed";
+        }
+        if any_prov || tot_auth <= 0 || (any_loa && tot_paid <= 0) {
+            None
+        } else {
+            Some((tot_auth, tot_paid))
+        }
     } else {
         None
     };
@@ -683,71 +727,54 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
 
     let latest_fy: Option<i64> = client
         .query_opt(
-            "SELECT MAX(fiscal_year)::BIGINT FROM budget_execution_loa WHERE territory_id = $1",
+            "SELECT fiscal_year::BIGINT
+             FROM budget_execution_loa
+             WHERE territory_id = $1
+             GROUP BY fiscal_year
+             ORDER BY
+                CASE WHEN MAX(COALESCE(is_provisional, 0)) = 0
+                      AND (COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0)
+                     THEN 0 ELSE 1 END ASC,
+                CASE WHEN COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0
+                     THEN 0 ELSE 1 END ASC,
+                fiscal_year DESC
+             LIMIT 1",
             &[&prov_and_loa_tid],
         )
         .await
         .map_err(|e| pg_err("outcome_loa_fy", e))?
-        .and_then(|r| r.get(0));
+        .map(|r| r.get(0));
     let loa = if let Some(fy) = latest_fy {
         let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
         let lr = client
             .query(
                 "SELECT loa_function_code,
-                        COALESCE(SUM(authorized_cents), 0)::BIGINT,
-                        COALESCE(SUM(paid_cents), 0)::BIGINT,
-                        CASE
-                            WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
-                             AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
-                            THEN 'loa_authorized'
-                            ELSE 'dca_committed'
-                        END,
-                        MAX(COALESCE(is_provisional, 0))::BIGINT
+                        COALESCE(authorized_cents, 0)::BIGINT,
+                        COALESCE(paid_cents, 0)::BIGINT,
+                        COALESCE(liquidated_cents, 0)::BIGINT,
+                        COALESCE(budget_basis, 'dca_committed'),
+                        COALESCE(is_provisional, 0)::BIGINT
                  FROM budget_execution_loa
                  WHERE territory_id = $1 AND fiscal_year = $2
-                 GROUP BY loa_function_code
-                 ORDER BY COALESCE(SUM(authorized_cents), 0) DESC, loa_function_code ASC",
+                 ORDER BY authorized_cents DESC, loa_function_code ASC",
                 &[&prov_and_loa_tid, &fy_i32],
             )
             .await
             .map_err(|e| pg_err("outcome_loa_sum", e))?;
-        let mut total_auth = 0_i64;
-        let mut total_paid = 0_i64;
-        let mut all_loa_authorized = !lr.is_empty();
-        let mut any_provisional = false;
-        let mut functions = Vec::with_capacity(lr.len());
-        for row in lr {
-            let code: String = row.get(0);
-            let auth_c: i64 = row.get(1);
-            let paid_c: i64 = row.get(2);
-            let basis: String = row.get(3);
-            let is_prov = row.get::<_, i64>(4) != 0;
-            total_auth = total_auth.saturating_add(auth_c);
-            total_paid = total_paid.saturating_add(paid_c);
-            if basis != "loa_authorized" {
-                all_loa_authorized = false;
-            }
-            any_provisional |= is_prov;
-            functions.push((code, auth_c, paid_c, basis));
-        }
-        let exec_ppm = if total_auth > 0 {
-            Some(total_paid.saturating_mul(SCALE) / total_auth)
-        } else {
-            None
-        };
-        LatestLoaSummary {
-            fiscal_year: Some(fy),
-            authorized_brl: Some(cents_to_brl(total_auth)),
-            paid_brl: Some(cents_to_brl(total_paid)),
-            total_execution_ppm: exec_ppm,
-            budget_basis: Some(String::from(if all_loa_authorized {
-                "loa_authorized"
-            } else {
-                "dca_committed"
-            })),
-            is_provisional: any_provisional,
-            functions,
-        }
+        let rows: Vec<(String, i64, i64, i64, String, bool)> = lr
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get(0),
+                    row.get(1),
+                    row.get(2),
+                    row.get(3),
+                    row.get(4),
+                    row.get::<_, i64>(5) != 0,
+                )
+            })
+            .collect();
+        summarize_loa_execution_rows(fy, rows)
     } else {
         LatestLoaSummary::default()
     };
@@ -2795,6 +2822,12 @@ impl TerritoryStorePort for PostgresCivicStore {
                     i64::from(bundle.index.ingested_sources),
                     i64::from(bundle.index.measured_zero_sources),
                 );
+                let (
+                    population_total,
+                    population_size_tier,
+                    loa_paid_per_capita_brl,
+                    indicator_vintages,
+                ) = build_comparison_scale_controls(&bundle.index, bundle.loa_paid_brl);
                 out.push(MunicipalityComparisonItem {
                     id,
                     name,
@@ -2827,6 +2860,10 @@ impl TerritoryStorePort for PostgresCivicStore {
                     source_statuses: bundle.source_statuses,
                     epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
                     official_outcome_index: bundle.index,
+                    population_total,
+                    population_size_tier,
+                    loa_paid_per_capita_brl,
+                    indicator_vintages,
                 });
             }
             Ok(out)
@@ -2912,12 +2949,12 @@ impl TerritoryStorePort for PostgresCivicStore {
                 }
             }
 
-            let ind_rows: Vec<(String, String, String, String, i64)> = client
+            let ind_rows: Vec<(String, String, String, String, i64, Option<i64>)> = client
                 .query(
-                    "SELECT m.parent_id, m.id, m.name, latest.metric_key, latest.metric_value_x10000
+                    "SELECT m.parent_id, m.id, m.name, latest.metric_key, latest.metric_value_x10000, latest.reference_year::BIGINT
                      FROM (
                          SELECT DISTINCT ON (territory_id, metric_key)
-                                territory_id, metric_key, metric_value_x10000
+                                territory_id, metric_key, metric_value_x10000, reference_year
                          FROM territory_indicators
                          WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
                          ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
@@ -2929,9 +2966,10 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("states_overview_avg", e))?
                 .into_iter()
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
                 .collect();
-            let (ideb_summaries, renda_summaries) = build_state_metric_summaries(&ind_rows);
+            let (ideb_summaries, renda_summaries) =
+                build_state_metric_summaries_with_years(&ind_rows);
 
             let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
             let mut zero_by_state: HashMap<String, i64> = HashMap::new();

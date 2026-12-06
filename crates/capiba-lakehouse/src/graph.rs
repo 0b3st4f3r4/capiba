@@ -530,20 +530,57 @@ fn is_undated_pgfn_future_leak(v: &Value, today_ymd: &str) -> bool {
         }
     }
     if let Some(ref_period) = v.get("ref_period").and_then(Value::as_str)
-        && let Some(today_yr) = today_ymd
+        && let Some(period_start_ymd) = parse_ref_period_start_ymd(ref_period)
+    {
+        if let Some(today_clean) = parse_sanction_date_ymd(today_ymd) {
+            if period_start_ymd > today_clean {
+                return true;
+            }
+        } else if let Some(today_yr) = today_ymd
             .trim()
             .get(..4)
             .filter(|s| s.as_bytes().iter().all(u8::is_ascii_digit))
-    {
-        let trim = ref_period.trim();
-        if trim.len() >= 4
-            && trim.as_bytes()[..4].iter().all(u8::is_ascii_digit)
-            && &trim[..4] > today_yr
+            && &period_start_ymd[..4] > today_yr
         {
             return true;
         }
     }
     false
+}
+
+fn quarter_start_month(q: &str) -> Option<&'static str> {
+    match q {
+        "Q1" | "T1" => Some("01"),
+        "Q2" | "T2" => Some("04"),
+        "Q3" | "T3" => Some("07"),
+        "Q4" | "T4" => Some("10"),
+        _ => None,
+    }
+}
+
+fn parse_ref_period_start_ymd(raw: &str) -> Option<String> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.len() == 4 && up.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(format!("{up}-01-01"));
+    }
+    for sep in ['-', '/', ' '] {
+        if let Some((a, b)) = up.split_once(sep) {
+            let (a, b) = (a.trim(), b.trim());
+            if a.len() == 4
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && let Some(mm) = quarter_start_month(b)
+            {
+                return Some(format!("{a}-{mm}-01"));
+            }
+            if b.len() == 4
+                && b.bytes().all(|c| c.is_ascii_digit())
+                && let Some(mm) = quarter_start_month(a)
+            {
+                return Some(format!("{b}-{mm}-01"));
+            }
+        }
+    }
+    None
 }
 
 fn parse_sanction_date_ymd(raw: &str) -> Option<String> {
@@ -1883,5 +1920,31 @@ mod tests {
         assert!(!has_active_sanction_as_of(&paired_future, "2024-03-10"));
         let _no_panic_utf8 = has_active_sanction_as_of(&paired_future, "€€");
         assert!(has_active_sanction_as_of(&paired_future, "2026-09-01"));
+
+        // Round 3 P2: formato "QN/YYYY" separado de `is_principal == false` para testar cada guarda de forma independente
+        let br_quarter_principal = serde_json::json!({
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 1,
+                "total_consolidado_brl": 50_000.0,
+                "situacoes": ["ATIVA"],
+                "ref_period": "Q3/2026",
+                "is_principal": true
+            }
+        });
+        assert!(!has_active_sanction_as_of(&br_quarter_principal, "2026-06-01"));
+        assert!(has_active_sanction_as_of(&br_quarter_principal, "2026-09-01"));
+
+        let coobligated_non_principal = serde_json::json!({
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 1,
+                "total_consolidado_brl": 50_000.0,
+                "situacoes": ["ATIVA"],
+                "ref_period": "2024-Q1",
+                "is_principal": false
+            }
+        });
+        assert!(!has_active_sanction_as_of(&coobligated_non_principal, "2026-09-01"));
     }
 }

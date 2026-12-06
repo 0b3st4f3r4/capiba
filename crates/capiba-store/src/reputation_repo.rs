@@ -327,19 +327,55 @@ pub fn evaluate_structural_load(
 
     let latest_fy: Option<i64> = conn
         .query_row(
-            "SELECT MAX(fiscal_year) FROM budget_execution_loa WHERE territory_id = ?1",
+            "SELECT fiscal_year
+             FROM budget_execution_loa
+             WHERE territory_id = ?1
+             GROUP BY fiscal_year
+             ORDER BY
+                CASE WHEN MAX(COALESCE(is_provisional, 0)) = 0
+                      AND (COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0)
+                     THEN 0 ELSE 1 END ASC,
+                CASE WHEN COALESCE(SUM(paid_cents), 0) > 0 OR COALESCE(SUM(liquidated_cents), 0) > 0
+                     THEN 0 ELSE 1 END ASC,
+                fiscal_year DESC
+             LIMIT 1",
             [ref_tid],
             |r| r.get(0),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
     let loa_totals: Option<(i64, i64)> = if let Some(fy) = latest_fy {
-        Some(conn.query_row(
-            "SELECT COALESCE(SUM(authorized_cents), 0), COALESCE(SUM(paid_cents), 0)
+        let mut lstmt = conn.prepare(
+            "SELECT COALESCE(authorized_cents, 0), COALESCE(paid_cents, 0), COALESCE(liquidated_cents, 0),
+                    COALESCE(budget_basis, 'dca_committed'), COALESCE(is_provisional, 0)
              FROM budget_execution_loa WHERE territory_id = ?1 AND fiscal_year = ?2",
-            params![ref_tid, fy],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+        )?;
+        let rows = lstmt
+            .query_map(params![ref_tid, fy], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tot_auth = 0_i64;
+        let mut tot_paid = 0_i64;
+        let mut any_prov = false;
+        let mut any_loa = false;
+        for (auth_c, paid_c, liq_c, basis, is_prov) in rows {
+            let (eff_p, eff_b) = crate::official_index::effective_loa_row_execution(&basis, paid_c, liq_c);
+            tot_auth = tot_auth.saturating_add(auth_c.max(0));
+            tot_paid = tot_paid.saturating_add(eff_p.max(0));
+            any_prov |= is_prov;
+            any_loa |= eff_b != "dca_committed";
+        }
+        if any_prov || tot_auth <= 0 || (any_loa && tot_paid <= 0) {
+            None
+        } else {
+            Some((tot_auth, tot_paid))
+        }
     } else {
         None
     };
@@ -719,8 +755,67 @@ pub(crate) struct MetricTimeWindow<'a> {
     pub(crate) end_iso: &'a str,
 }
 
+fn effective_inherited_sla_and_grace(
+    created_at: &str,
+    sla_due: Option<&str>,
+    win_start_dt: Option<chrono::DateTime<chrono::Utc>>,
+) -> (
+    bool,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let sla_dt = sla_due.and_then(|s| parse_utc_instant(s, true));
+    let created_dt = (!created_at.trim().is_empty())
+        .then(|| parse_utc_instant(created_at, false))
+        .flatten();
+    if let (Some(ws), Some(c_dt)) = (win_start_dt, created_dt)
+        && c_dt < ws
+    {
+        let grace_end = ws + chrono::Duration::days(INHERITED_SLA_GRACE_DAYS);
+        let eff_sla = Some(match sla_dt {
+            Some(s) => s.max(grace_end),
+            None => grace_end,
+        });
+        return (true, eff_sla, Some(grace_end));
+    }
+    if let (Some(ws), Some(s)) = (win_start_dt, sla_dt)
+        && s < ws
+    {
+        let grace_end = ws + chrono::Duration::days(INHERITED_SLA_GRACE_DAYS);
+        return (true, Some(grace_end), Some(grace_end));
+    }
+    (false, sla_dt, None)
+}
+
+pub(crate) type ReputationSignalRow = (String, String, i64, Option<String>, String, String);
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn aggregate_reputation_inputs(
     signal_rows: &[(String, String, i64, Option<String>, String)],
+    event_rows: &[(String, String, String)],
+    now_str: &str,
+    window: Option<MetricTimeWindow<'_>>,
+    min_quorum: i64,
+    deltas: TemporalDeltas,
+) -> (ReputationInput, Vec<String>) {
+    let with_created: Vec<ReputationSignalRow> = signal_rows
+        .iter()
+        .map(|(id, tier, stage, sla, upd)| {
+            (
+                id.clone(),
+                tier.clone(),
+                *stage,
+                sla.clone(),
+                upd.clone(),
+                String::new(),
+            )
+        })
+        .collect();
+    aggregate_reputation_inputs_with_created(&with_created, event_rows, now_str, window, min_quorum, deltas)
+}
+
+pub(crate) fn aggregate_reputation_inputs_with_created(
+    signal_rows: &[ReputationSignalRow],
     event_rows: &[(String, String, String)],
     now_str: &str,
     window: Option<MetricTimeWindow<'_>>,
@@ -738,8 +833,8 @@ pub(crate) fn aggregate_reputation_inputs(
     let mut overdue = 0_i64;
     let mut eligible_ids: Vec<String> = Vec::new();
 
-    for (id, tier, stage, sla_due, updated_at) in signal_rows {
-        let upd_dt_opt = if tier == "resolved_confirmed" && win_end_dt.is_some() {
+    for (id, tier, stage, sla_due, updated_at, created_at) in signal_rows {
+        let upd_dt_opt = if win_end_dt.is_some() || (win_start_dt.is_some() && tier != "resolved_confirmed") {
             parse_utc_instant(updated_at, false)
         } else {
             None
@@ -765,13 +860,24 @@ pub(crate) fn aggregate_reputation_inputs(
             if resolved_in_window {
                 confirmed += 1;
             } else if !resolved_upd_unparseable {
-                let is_past_sla = sla_due.as_deref().is_some_and(|s| {
-                    match (parse_utc_instant(s, true), eval_end_dt) {
-                        (Some(sla_dt), Some(end_dt)) => sla_dt < end_dt,
+                let (is_inherited, eff_sla_dt, grace_end_dt) =
+                    effective_inherited_sla_and_grace(created_at, sla_due.as_deref(), win_start_dt);
+                let in_transition_grace = is_inherited
+                    && match (grace_end_dt, eval_end_dt) {
+                        (Some(ge), Some(ed)) => ed <= ge,
                         _ => false,
-                    }
-                });
-                if tier == "escalated" || *stage > 1 || is_past_sla {
+                    };
+                let escalated_in_term = match (win_start_dt, upd_dt_opt) {
+                    (Some(ws), Some(u_dt)) => u_dt >= ws,
+                    _ => false,
+                };
+                let is_past_sla = match (eff_sla_dt, eval_end_dt) {
+                    (Some(eff_sla), Some(end_dt)) => eff_sla < end_dt,
+                    _ => false,
+                };
+                let legacy_escalated_count =
+                    (tier == "escalated" || *stage > 1) && (!in_transition_grace || escalated_in_term);
+                if legacy_escalated_count || is_past_sla {
                     overdue += 1;
                 }
             }
@@ -819,6 +925,48 @@ pub(crate) fn aggregate_reputation_inputs(
     )
 }
 
+pub(crate) const TEMPORAL_DELTA_MIN_QUORUM: i64 = 3;
+pub(crate) const INHERITED_SLA_GRACE_DAYS: i64 = 15;
+
+/// Filtra apenas sinais cujo ciclo legal de SLA já amadureceu antes de `eval_end`
+/// (eliminando viés de censura à direita em relatos recém-abertos ainda dentro do prazo)
+/// e divide em duas metades com quórum mínimo >= 3 (`TEMPORAL_DELTA_MIN_QUORUM`).
+pub(crate) fn partition_matured_delta_ids(
+    rows: &[(String, Option<String>, String)],
+    now_str: &str,
+    window: Option<MetricTimeWindow<'_>>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let win_start_dt = window.and_then(|w| parse_utc_instant(w.start_iso, false));
+    let win_end_dt = window.and_then(|w| parse_utc_instant(w.end_iso, true));
+    let eval_end_dt = win_end_dt.or_else(|| parse_utc_instant(now_str, true));
+    let mut matured: Vec<String> = Vec::with_capacity(rows.len());
+    for (id, sla_due, created_at) in rows {
+        let is_matured = match eval_end_dt {
+            None => true,
+            Some(end_dt) => {
+                let (is_inherited, eff_sla_dt, _) =
+                    effective_inherited_sla_and_grace(created_at, sla_due.as_deref(), win_start_dt);
+                if let Some(sla_dt) = eff_sla_dt {
+                    sla_dt < end_dt
+                } else if !is_inherited && let Some(c_dt) = parse_utc_instant(created_at, false) {
+                    c_dt + chrono::Duration::days(INHERITED_SLA_GRACE_DAYS) <= end_dt
+                } else {
+                    false
+                }
+            }
+        };
+        if is_matured {
+            matured.push(id.clone());
+        }
+    }
+    let min_per_half = TEMPORAL_DELTA_MIN_QUORUM as usize;
+    if matured.len() < min_per_half * 2 {
+        return None;
+    }
+    let mid = matured.len() / 2;
+    Some((matured[..mid].to_vec(), matured[mid..].to_vec()))
+}
+
 fn compute_temporal_deltas(
     conn: &Connection,
     signal_ids: &[String],
@@ -826,12 +974,13 @@ fn compute_temporal_deltas(
     authority_filter: Option<&str>,
     window: Option<MetricTimeWindow<'_>>,
 ) -> StoreResult<TemporalDeltas> {
-    if signal_ids.len() < 4 {
+    let min_total = (TEMPORAL_DELTA_MIN_QUORUM as usize) * 2;
+    if signal_ids.len() < min_total {
         return Ok(TemporalDeltas::default());
     }
     let ep = vec!["?"; ELIGIBLE_TIERS.len()].join(",");
     let sql = format!(
-        "SELECT id FROM algedonic_signals
+        "SELECT id, sla_due_at, created_at FROM algedonic_signals
          WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL}) AND trust_tier IN ({ep})
          ORDER BY created_at ASC, id ASC"
     );
@@ -840,28 +989,29 @@ fn compute_temporal_deltas(
     bind.extend(ELIGIBLE_TIERS.iter().map(|&s| String::from(s)));
 
     let mut stmt = conn.prepare(&sql)?;
-    let ordered: Vec<String> = stmt
-        .query_map(params_from_iter(bind.iter()), |r| r.get(0))?
+    let ordered_rows: Vec<(String, Option<String>, String)> = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    if ordered.len() < 4 {
+    let Some((earlier_ids, recent_ids)) = partition_matured_delta_ids(&ordered_rows, now_str, window) else {
         return Ok(TemporalDeltas::default());
-    }
+    };
 
-    let mid = ordered.len() / 2;
     let earlier = compute_metrics_for_signals_windowed(
         conn,
-        &ordered[..mid],
+        &earlier_ids,
         now_str,
-        1,
+        TEMPORAL_DELTA_MIN_QUORUM,
         false,
         authority_filter,
         window,
     )?;
     let recent = compute_metrics_for_signals_windowed(
         conn,
-        &ordered[mid..],
+        &recent_ids,
         now_str,
-        1,
+        TEMPORAL_DELTA_MIN_QUORUM,
         false,
         authority_filter,
         window,
@@ -929,18 +1079,18 @@ pub(crate) fn compute_metrics_for_signals_windowed(
 
     let sids_json = encode_sql_id_list(signal_ids)?;
     let sql = format!(
-        "SELECT id, trust_tier, current_escalation_stage, sla_due_at, updated_at
+        "SELECT id, trust_tier, current_escalation_stage, sla_due_at, updated_at, created_at
          FROM algedonic_signals
          WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL})"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, String, i64, Option<String>, String)> = stmt
+    let rows: Vec<(String, String, i64, Option<String>, String, String)> = stmt
         .query_map([&sids_json], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (_, eligible_ids) = aggregate_reputation_inputs(
+    let (_, eligible_ids) = aggregate_reputation_inputs_with_created(
         &rows,
         &[],
         now_str,
@@ -975,8 +1125,14 @@ pub(crate) fn compute_metrics_for_signals_windowed(
         TemporalDeltas::default()
     };
 
-    let (rep_input, _) =
-        aggregate_reputation_inputs(&rows, &event_rows, now_str, window, min_quorum, deltas);
+    let (rep_input, _) = aggregate_reputation_inputs_with_created(
+        &rows,
+        &event_rows,
+        now_str,
+        window,
+        min_quorum,
+        deltas,
+    );
     Ok(compute_anti_shadow_reputation(rep_input))
 }
 
@@ -2563,5 +2719,83 @@ mod tests {
             ids,
             vec!["auth-c", "auth-b", "auth-q", "auth-a", "auth-z", "auth-0"]
         );
+    }
+
+    #[test]
+    fn recent_signals_within_sla_do_not_trigger_right_censored_rapid_degradation() {
+        let rows = vec![
+            (String::from("s1"), Some(String::from("2026-01-15T00:00:00Z")), String::from("2026-01-01T00:00:00Z")),
+            (String::from("s2"), Some(String::from("2026-02-15T00:00:00Z")), String::from("2026-02-01T00:00:00Z")),
+            (String::from("s3"), Some(String::from("2026-03-15T00:00:00Z")), String::from("2026-03-01T00:00:00Z")),
+            (String::from("s4"), Some(String::from("2026-04-15T00:00:00Z")), String::from("2026-04-01T00:00:00Z")),
+            (String::from("s5"), Some(String::from("2026-12-20T00:00:00Z")), String::from("2026-12-01T00:00:00Z")),
+            (String::from("s6"), Some(String::from("2026-12-22T00:00:00Z")), String::from("2026-12-02T00:00:00Z")),
+        ];
+        // Apenas 4 sinais amadurecidos (< 6 necessários para quórum 3+3): censura à direita suprimida!
+        assert!(partition_matured_delta_ids(&rows, "2026-12-06T00:00:00Z", None).is_none());
+
+        // Em 2027-01-01 todos os 6 sinais amadureceram -> particiona 3 vs 3
+        let (early, late) = partition_matured_delta_ids(&rows, "2027-01-01T00:00:00Z", None)
+            .expect("all 6 matured");
+        assert_eq!(early.len(), 3);
+        assert_eq!(late.len(), 3);
+    }
+
+    #[test]
+    fn inherited_pre_term_signal_receives_transition_grace_on_day_one() {
+        let rows = vec![
+            (
+                String::from("sig-old-escalated"),
+                String::from("escalated"),
+                2_i64,
+                Some(String::from("2024-06-01T00:00:00Z")),
+                String::from("2024-06-02T00:00:00Z"),
+                String::from("2024-05-01T00:00:00Z"),
+            ),
+            (
+                String::from("sig-late-dec-open"),
+                String::from("alert_ready"),
+                1_i64,
+                Some(String::from("2025-01-02T00:00:00Z")),
+                String::from("2024-12-18T00:00:00Z"),
+                String::from("2024-12-18T00:00:00Z"),
+            ),
+        ];
+        let win_day5 = Some(MetricTimeWindow {
+            start_iso: "2025-01-01",
+            end_iso: "2025-01-05",
+        });
+        let (day5, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &[],
+            "2025-01-05T12:00:00Z",
+            win_day5,
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(day5.overdue_or_escalated, 0);
+
+        let delta_rows = vec![
+            (String::from("s1"), Some(String::from("2024-06-01T00:00:00Z")), String::from("2024-05-01T00:00:00Z")),
+            (String::from("s2"), Some(String::from("2024-07-01T00:00:00Z")), String::from("2024-06-01T00:00:00Z")),
+            (String::from("s3"), Some(String::from("2024-08-01T00:00:00Z")), String::from("2024-07-01T00:00:00Z")),
+            (String::from("s4"), Some(String::from("2024-09-01T00:00:00Z")), String::from("2024-08-01T00:00:00Z")),
+            (String::from("s5"), Some(String::from("2024-10-01T00:00:00Z")), String::from("2024-09-01T00:00:00Z")),
+            (String::from("s6"), Some(String::from("2025-01-02T00:00:00Z")), String::from("2024-12-18T00:00:00Z")),
+        ];
+        assert!(partition_matured_delta_ids(&delta_rows, "2025-01-05T12:00:00Z", win_day5).is_none());
+
+        let (after_grace, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &[],
+            "2025-02-01T12:00:00Z",
+            Some(MetricTimeWindow {
+                start_iso: "2025-01-01",
+                end_iso: "2028-12-31",
+            }),
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(after_grace.overdue_or_escalated, 2);
     }
 }

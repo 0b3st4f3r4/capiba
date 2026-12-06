@@ -1005,7 +1005,7 @@ pub fn build_stochological_system_prompt(
          3. Ausência de fonte ('neither') NÃO é zero. Conflitos ('both') devem ser expostos sem suavização por média.\n\
          4. Nunca dê ordens vinculantes nem peça PII/CPF/GPS.\n\
          5. Responda preferencialmente em JSON válido no formato:\n\
-         {{\"answer\":\"...\",\"claims\":[{{\"text\":\"...\",\"evidentiality\":\"official_record|community_signal|contested_both|archive_gap|deduction\",\"source_refs\":[\"REF_ID\"]}}],\"three_question_filter\":{{\"falsifier\":\"...\",\"downside_asymmetry\":\"...\",\"archive_blind_spots\":\"...\"}},\"reversible_options\":[\"...\"]}}\n\n\
+         {{\"answer\":\"...\",\"claims\":[{{\"text\":\"...\",\"evidentiality\":\"official_record|community_signal|contested_both|archive_gap|deduction\",\"source_refs\":[\"REF_ID\"]}}],\"three_question_filter\":{{\"falsifier\":\"...\"}},\"reversible_options\":[\"...\"]}}\n\n\
          REGISTROS VERIFICADOS DO BANCO:\n{evidence_block}\n\n\
          LACUNAS (NEITHER): {gaps_block}\n\
          CONFLITOS (BOTH): {conflicts_block}",

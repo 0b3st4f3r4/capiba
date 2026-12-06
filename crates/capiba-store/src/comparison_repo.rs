@@ -1,6 +1,6 @@
 //! Inteligência comparativa nacional entre municípios e visão agregada das 27 UFs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::reputation::DEFAULT_MIN_QUORUM;
 use rusqlite::{Connection, OptionalExtension};
@@ -34,11 +34,18 @@ pub struct StateMetricSummaryOut {
     pub unweighted_mean: Option<f64>,
     pub population_weighted_mean: Option<f64>,
     pub population_weighted_n: i64,
+    #[serde(default)]
+    pub min_reference_year: Option<i64>,
+    #[serde(default)]
+    pub max_reference_year: Option<i64>,
+    #[serde(default)]
+    pub mixed_vintages: bool,
 }
 
-/// Calcula mediana, min..max com extremos reais, média simples e média ponderada por população (`DEC-015`).
-pub(crate) fn summarize_state_metric(
+/// Calcula mediana, min..max com extremos reais, safras e média ponderada por população (`DEC-015`).
+pub(crate) fn summarize_state_metric_with_years(
     samples: &[(String, String, f64, Option<f64>)],
+    years: Option<&[i64]>,
 ) -> Option<StateMetricSummaryOut> {
     let mut valid: Vec<(&str, &str, f64, Option<f64>)> = samples
         .iter()
@@ -76,6 +83,14 @@ pub(crate) fn summarize_state_metric(
 
     let worst = valid[0];
     let best = valid[n - 1];
+    let (min_reference_year, max_reference_year, mixed_vintages) = match years {
+        Some(ys) if !ys.is_empty() => {
+            let min_y = ys.iter().copied().min();
+            let max_y = ys.iter().copied().max();
+            (min_y, max_y, min_y != max_y || ys.len() != samples.len())
+        }
+        _ => (None, None, false),
+    };
     Some(StateMetricSummaryOut {
         measured_municipalities: n as i64,
         median: Some(median),
@@ -88,7 +103,44 @@ pub(crate) fn summarize_state_metric(
         unweighted_mean: Some(unweighted_mean),
         population_weighted_mean,
         population_weighted_n: w_n,
+        min_reference_year,
+        max_reference_year,
+        mixed_vintages,
     })
+}
+
+/// Classificação padronizada de porte populacional IBGE e normalização per capita (`Cap. 39`).
+pub(crate) fn classify_population_size_tier(pop: i64) -> &'static str {
+    if pop < 20_000 {
+        "<20k"
+    } else if pop < 100_000 {
+        "20k-100k"
+    } else if pop < 500_000 {
+        "100k-500k"
+    } else {
+        ">500k"
+    }
+}
+
+pub(crate) fn build_comparison_scale_controls(
+    idx: &OfficialOutcomeIndexOut,
+    loa_paid_brl: Option<f64>,
+) -> (Option<i64>, Option<String>, Option<f64>, BTreeMap<String, i64>) {
+    let pop = idx.indicators.population_total.filter(|&p| p > 0);
+    let tier = pop.map(|p| String::from(classify_population_size_tier(p)));
+    let paid_pc = match (loa_paid_brl, pop) {
+        (Some(paid), Some(p)) if p > 0 && idx.indicators.loa_execution_ppm.is_some() => {
+            Some(round_2dp(paid / (p as f64)))
+        }
+        _ => None,
+    };
+    let vintages = idx
+        .indicators
+        .indicator_vintages
+        .iter()
+        .map(|(k, v)| (k.clone(), v.reference_year))
+        .collect();
+    (pop, tier, paid_pc, vintages)
 }
 
 pub(crate) fn state_data_status_label(ingested: i64, measured_zero: i64) -> String {
@@ -99,19 +151,19 @@ pub(crate) fn state_data_status_label(ingested: i64, measured_zero: i64) -> Stri
     }
 }
 
-/// Constrói sumários por UF a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000)`.
+/// Constrói sumários por UF a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000, reference_year)`.
 #[allow(clippy::type_complexity)]
-pub(crate) fn build_state_metric_summaries(
-    rows: &[(String, String, String, String, i64)],
+pub(crate) fn build_state_metric_summaries_with_years(
+    rows: &[(String, String, String, String, i64, Option<i64>)],
 ) -> (
     HashMap<String, StateMetricSummaryOut>,
     HashMap<String, StateMetricSummaryOut>,
 ) {
     let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
-    let mut ideb_raw: HashMap<String, Vec<(String, String, f64)>> = HashMap::new();
-    let mut renda_raw: HashMap<String, Vec<(String, String, f64)>> = HashMap::new();
+    let mut ideb_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
+    let mut renda_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
 
-    for (state_id, mun_id, mun_name, key, val_x10000) in rows {
+    for (state_id, mun_id, mun_name, key, val_x10000, ref_yr) in rows {
         let val = (*val_x10000 as f64) / 10_000.0;
         match key.as_str() {
             "populacao_total" => {
@@ -123,30 +175,32 @@ pub(crate) fn build_state_metric_summaries(
                 ideb_raw
                     .entry(state_id.clone())
                     .or_default()
-                    .push((mun_id.clone(), mun_name.clone(), val));
+                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
             }
             "renda_domiciliar_per_capita_brl" => {
                 renda_raw
                     .entry(state_id.clone())
                     .or_default()
-                    .push((mun_id.clone(), mun_name.clone(), val));
+                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
             }
             _ => {}
         }
     }
 
     let enrich_and_summarize =
-        |raw_map: HashMap<String, Vec<(String, String, f64)>>| -> HashMap<String, StateMetricSummaryOut> {
+        |raw_map: HashMap<String, Vec<(String, String, f64, Option<i64>)>>| -> HashMap<String, StateMetricSummaryOut> {
             let mut out = HashMap::new();
             for (sid, vec) in raw_map {
+                let yrs: Vec<i64> = vec.iter().filter_map(|(_, _, _, y)| *y).collect();
                 let samples: Vec<(String, String, f64, Option<f64>)> = vec
                     .into_iter()
-                    .map(|(mid, mname, v)| {
+                    .map(|(mid, mname, v, _)| {
                         let pop = pop_by_mun.get(&mid).copied();
                         (mid, mname, v, pop)
                     })
                     .collect();
-                if let Some(summary) = summarize_state_metric(&samples) {
+                let yr_slice = (!yrs.is_empty()).then_some(yrs.as_slice());
+                if let Some(summary) = summarize_state_metric_with_years(&samples, yr_slice) {
                     out.insert(sid, summary);
                 }
             }
@@ -211,6 +265,14 @@ pub struct MunicipalityComparisonItem {
     #[serde(default)]
     pub source_statuses: std::collections::BTreeMap<String, String>,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
+    #[serde(default)]
+    pub population_total: Option<i64>,
+    #[serde(default)]
+    pub population_size_tier: Option<String>,
+    #[serde(default)]
+    pub loa_paid_per_capita_brl: Option<f64>,
+    #[serde(default)]
+    pub indicator_vintages: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +406,8 @@ pub fn compare_municipalities(
             i64::from(bundle.index.ingested_sources),
             i64::from(bundle.index.measured_zero_sources),
         );
+        let (population_total, population_size_tier, loa_paid_per_capita_brl, indicator_vintages) =
+            build_comparison_scale_controls(&bundle.index, bundle.loa_paid_brl);
         out.push(MunicipalityComparisonItem {
             id,
             name,
@@ -376,6 +440,10 @@ pub fn compare_municipalities(
             source_statuses: bundle.source_statuses,
             epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
             official_outcome_index: bundle.index,
+            population_total,
+            population_size_tier,
+            loa_paid_per_capita_brl,
+            indicator_vintages,
         });
     }
 
@@ -488,12 +556,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         }
     }
 
-    // 4. Médias, medianas, extremos min..max e média ponderada por população por UF (`DEC-015`)
-    let indicator_rows: Vec<(String, String, String, String, i64)> = {
+    // 4. Médias, medianas, extremos min..max, safras e média ponderada por população por UF (`DEC-015`, `Cap. 39`)
+    let indicator_rows: Vec<(String, String, String, String, i64, Option<i64>)> = {
         let mut s = conn.prepare(
-            "SELECT m.parent_id, m.id, m.name, ranked.metric_key, ranked.metric_value_x10000
+            "SELECT m.parent_id, m.id, m.name, ranked.metric_key, ranked.metric_value_x10000, ranked.reference_year
              FROM (
-                 SELECT territory_id, metric_key, metric_value_x10000,
+                 SELECT territory_id, metric_key, metric_value_x10000, reference_year,
                         ROW_NUMBER() OVER (
                             PARTITION BY territory_id, metric_key
                             ORDER BY reference_year DESC, updated_at DESC, id DESC
@@ -512,12 +580,13 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    let (ideb_summaries, renda_summaries) = build_state_metric_summaries(&indicator_rows);
+    let (ideb_summaries, renda_summaries) = build_state_metric_summaries_with_years(&indicator_rows);
 
     // 5. Proveniência oficial agregada por UF (estado + municípios da UF) sem confundir pendente com 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
@@ -609,4 +678,41 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_summary_and_scale_controls_expose_population_tiers_and_vintages() {
+        assert_eq!(classify_population_size_tier(15_000), "<20k");
+        assert_eq!(classify_population_size_tier(50_000), "20k-100k");
+        assert_eq!(classify_population_size_tier(250_000), "100k-500k");
+        assert_eq!(classify_population_size_tier(1_600_000), ">500k");
+
+        let rows = vec![
+            (
+                String::from("br-pe"),
+                String::from("m1"),
+                String::from("Mun A"),
+                String::from("ideb_anos_iniciais"),
+                52_000,
+                Some(2023),
+            ),
+            (
+                String::from("br-pe"),
+                String::from("m2"),
+                String::from("Mun B"),
+                String::from("ideb_anos_iniciais"),
+                60_000,
+                Some(2021),
+            ),
+        ];
+        let (ideb, _) = build_state_metric_summaries_with_years(&rows);
+        let pe = ideb.get("br-pe").expect("pe summary");
+        assert_eq!(pe.min_reference_year, Some(2021));
+        assert_eq!(pe.max_reference_year, Some(2023));
+        assert!(pe.mixed_vintages);
+    }
 }

@@ -1104,6 +1104,41 @@ mod tests {
             HybridRetrievalOutcome::NoGroundedEvidence { .. }
         ));
 
+        // Round 3 P2: sigla cívica curta específica (`sus`) em subconjunto < 3 docs passa quando aderente
+        let sus_chunk = SanitizedVectorChunk::from_official_public_text(
+            String::from("c-pncp-sus"),
+            String::from("CTR:CT-SUS"),
+            sha256_hex(b"equipamento-sus-upa"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Contrato de insumos para unidade SUS e UPA municipal.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let sus_vec = embedder.embed_batch(&[sus_chunk.text()]).await.unwrap();
+        store
+            .upsert_chunks(VectorCollection::PncpContracts, embedder.spec(), &[sus_chunk], &sus_vec)
+            .await
+            .unwrap();
+        let qv_sus = embedder.embed_batch(&["sus upa"]).await.unwrap();
+        let sus_hit = store
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                "sus upa",
+                &qv_sus[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-recife")),
+                    ..VectorScopeFilter::default()
+                },
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sus_hit, HybridRetrievalOutcome::Hits { .. }));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

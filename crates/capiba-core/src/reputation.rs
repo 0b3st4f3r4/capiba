@@ -516,9 +516,15 @@ pub struct OfficialOutcomeScore {
     pub verdict_code: &'static str,
     pub binding_axis: Option<&'static str>,
     pub binding_axis_inconclusive: bool,
+    /// `true` somente quando os três eixos compartilham calibração OLC ancorada (`Cap. 41 §6`).
+    pub olc_calibrated: bool,
     pub s_vital_ppm: Option<i64>,
     pub s_epi_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
+    /// Déficits nativos não-agregados frente ao piso moderado (`500_000` ppm) por eixo (`Cap. 41 §6`).
+    pub vital_shortfall_ppm: Option<i64>,
+    pub epistemic_shortfall_ppm: Option<i64>,
+    pub governance_shortfall_ppm: Option<i64>,
     pub critical_vital_alert: bool,
 }
 
@@ -698,6 +704,10 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         "not_audited"
     };
 
+    let shortfall_ppm = |axis_opt: Option<i64>| {
+        axis_opt.map(|v| (MODERATE_OUTCOMES_THRESHOLD_PPM - v).max(0))
+    };
+
     OfficialOutcomeScore {
         base_outcome_ppm,
         opacity_penalty_ppm,
@@ -708,9 +718,13 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         verdict_code,
         binding_axis,
         binding_axis_inconclusive,
+        olc_calibrated: false,
         s_vital_ppm,
         s_epi_ppm,
         s_gov_ppm,
+        vital_shortfall_ppm: shortfall_ppm(s_vital_ppm),
+        epistemic_shortfall_ppm: shortfall_ppm(s_epi_ppm),
+        governance_shortfall_ppm: shortfall_ppm(s_gov_ppm),
         critical_vital_alert,
     }
 }
@@ -1345,5 +1359,19 @@ mod tests {
             ..OfficialOutcomeInput::default()
         });
         assert_eq!(exceeded_target.s_epi_ppm, Some(SCALE));
+    }
+
+    #[test]
+    fn official_outcome_discloses_uncalibrated_olc_and_native_shortfalls() {
+        let score = compute_official_outcome_index(&OfficialOutcomeInput {
+            sanitation_pct_x10: Some(350),   // 350_000 -> déficit 150_000
+            literacy_pct_x10: Some(620),     // 620_000 -> déficit 0
+            loa_execution_ppm: Some(410_000), // 410_000 -> déficit 90_000
+            ..OfficialOutcomeInput::default()
+        });
+        assert!(!score.olc_calibrated);
+        assert_eq!(score.vital_shortfall_ppm, Some(150_000));
+        assert_eq!(score.epistemic_shortfall_ppm, Some(0));
+        assert_eq!(score.governance_shortfall_ppm, Some(90_000));
     }
 }

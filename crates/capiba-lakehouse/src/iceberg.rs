@@ -734,7 +734,9 @@ impl FileIcebergCatalog {
                     uf,
                     fiscal_year,
                     authorized_cents,
+                    liquidated_cents,
                     paid_cents,
+                    codd_tag,
                     source_payload_sha256,
                     ..
                 } = r
@@ -743,10 +745,20 @@ impl FileIcebergCatalog {
                     if uf_code == "BR" {
                         uf_code = uf.clone();
                     }
-                    let e = loa_by_year.entry(*fiscal_year).or_insert((0, 0));
-                    e.0 = e.0.saturating_add(*authorized_cents);
-                    e.1 = e.1.saturating_add(*paid_cents);
                     input_hashes.push(source_payload_sha256.clone());
+                    if *codd_tag != 0 {
+                        continue;
+                    }
+                    // Quando RREO Anexo 02 chega sem DCA (`paid_cents = 0, liquidated_cents > 0`), usa o liquidado
+                    // encerrado em `Bitemporal::ex_ante` sem colapsar `s_gov_ppm` para `0%`.
+                    let eff_paid = if *paid_cents > 0 {
+                        *paid_cents
+                    } else {
+                        (*liquidated_cents).max(0)
+                    };
+                    let e = loa_by_year.entry(*fiscal_year).or_insert((0, 0));
+                    e.0 = e.0.saturating_add((*authorized_cents).max(0));
+                    e.1 = e.1.saturating_add(eff_paid.max(0));
                 }
             }
 
@@ -898,19 +910,24 @@ impl FileIcebergCatalog {
             let ruin_step = diag_view.and_then(|d| d.ruin_step);
 
             // Operador III (`governance::Bitemporal`): LOA (ex_ante) x Contrato PNCP (kairos) x S3*/Campo (ex_post)
-            let ex_ante = loa_by_year.get(&latest_year).and_then(|&(auth, paid)| {
-                (auth > 0).then(|| {
-                    i64::try_from(
-                        (i128::from(paid.max(0)) * i128::from(SCALE)) / i128::from(auth),
-                    )
-                    .unwrap_or(SCALE)
-                    .clamp(0, SCALE)
-                })
-            });
+            let ex_ante = loa_by_year
+                .range(..=latest_year)
+                .next_back()
+                .and_then(|(_, &(auth, paid))| {
+                    (auth > 0 && paid > 0).then(|| {
+                        i64::try_from(
+                            (i128::from(paid) * i128::from(SCALE)) / i128::from(auth),
+                        )
+                        .unwrap_or(SCALE)
+                        .clamp(0, SCALE)
+                    })
+                });
+            // `kairos` só entra quando há telemetria real de pagamento (`paid > 0`); PNCP sem coleta
+            // de pagamentos grava `paid_value_cents = 0` (`A-mark`) e não pode derrubar `s_gov_ppm = 0`.
             let kairos = ctr_by_year.get(&latest_year).and_then(|&(tot, paid)| {
-                (tot > 0).then(|| {
+                (tot > 0 && paid > 0).then(|| {
                     i64::try_from(
-                        (i128::from(paid.max(0)) * i128::from(SCALE)) / i128::from(tot),
+                        (i128::from(paid) * i128::from(SCALE)) / i128::from(tot),
                     )
                     .unwrap_or(SCALE)
                     .clamp(0, SCALE)
@@ -1735,6 +1752,228 @@ mod tests {
         assert_eq!(c_abs.regime, RegimeTag::AlgedonicHalt);
         assert!(c_abs.algedonic);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pncp_uncollected_paid_zero_does_not_collapse_kairos_to_zero() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_c2b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2025,
+            &[SilverRow::OfficialIndicator {
+                territory_id: String::from("br-pe-pncp0"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(820_000)),
+                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(860_000)),
+                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                reserve_i64: 100,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: None,
+                population_n: Some(50_000),
+                n_obs: 5,
+                absorbed: false,
+                source_payload_sha256: String::from("h-ind"),
+            }],
+            "prov-c2b-1",
+        )
+        .await
+        .unwrap();
+        cat.append_silver_rows(
+            SilverTable::BudgetLoaSiconfi,
+            "PE",
+            2025,
+            &[SilverRow::BudgetLoa {
+                territory_id: String::from("br-pe-pncp0"),
+                uf: String::from("PE"),
+                fiscal_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                authorized_cents: 1_000_000,
+                committed_cents: 900_000,
+                liquidated_cents: 860_000,
+                paid_cents: 860_000,
+                codd_tag: 0,
+                source_payload_sha256: String::from("h-loa"),
+            }],
+            "prov-c2b-2",
+        )
+        .await
+        .unwrap();
+        cat.append_silver_rows(
+            SilverTable::ContractsPncp,
+            "PE",
+            2025,
+            &[SilverRow::ContractPncp {
+                contract_id: String::from("ct-1"),
+                territory_id: String::from("br-pe-pncp0"),
+                uf: String::from("PE"),
+                signed_year: 2025,
+                recorded_at: String::from("2025-06-01T00:00:00Z"),
+                contractor_cnpj: String::from("11111111000111"),
+                authority_unit_id: String::from("pref"),
+                loa_domain_code: String::from("educacao"),
+                initial_cents: 500_000,
+                amendments_cents: 0,
+                paid_cents: 0, // PNCP sem coleta de pagamentos
+                source_payload_sha256: String::from("h-ct"),
+            }],
+            "prov-c2b-3",
+        )
+        .await
+        .unwrap();
+        cat.append_silver_rows(
+            SilverTable::CivicEventsPublic,
+            "PE",
+            2025,
+            &[SilverRow::CivicEventPublic {
+                event_id: String::from("ev-1"),
+                territory_id: String::from("br-pe-pncp0"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-07-01T00:00:00Z"),
+                favorable_ppm: 900_000,
+                unfavorable_ppm: 50_000,
+                field_delivery_ppm: Some(900_000),
+                source_payload_sha256: String::from("h-ev"),
+            }],
+            "prov-c2b-4",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].bitemporal_ex_ante_ppm, Some(860_000));
+        assert_eq!(gold[0].bitemporal_kairos_ppm, None);
+        assert_eq!(gold[0].bitemporal_responsibility_ppm, None);
+        assert_eq!(gold[0].s_gov_ppm, Some(860_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bitemporal_ex_ante_uses_rreo_liquidated_fallback_and_ignores_provisional_codd() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_3c1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2025,
+            &[SilverRow::OfficialIndicator {
+                territory_id: String::from("br-pe-rreo"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(820_000)),
+                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(860_000)),
+                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                reserve_i64: 100,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: None,
+                population_n: Some(50_000),
+                n_obs: 5,
+                absorbed: false,
+                source_payload_sha256: String::from("h-ind"),
+            }],
+            "prov-3c1-1",
+        )
+        .await
+        .unwrap();
+        // 2025 encerrado RREO (`paid = 0, liquidated = 860k`, `codd_tag = 0`) + linha provisória ignorada (`codd_tag = 1`)
+        cat.append_silver_rows(
+            SilverTable::BudgetLoaSiconfi,
+            "PE",
+            2025,
+            &[
+                SilverRow::BudgetLoa {
+                    territory_id: String::from("br-pe-rreo"),
+                    uf: String::from("PE"),
+                    fiscal_year: 2025,
+                    recorded_at: String::from("2025-12-31T00:00:00Z"),
+                    authorized_cents: 1_000_000,
+                    committed_cents: 900_000,
+                    liquidated_cents: 860_000,
+                    paid_cents: 0,
+                    codd_tag: 0,
+                    source_payload_sha256: String::from("h-loa"),
+                },
+                SilverRow::BudgetLoa {
+                    territory_id: String::from("br-pe-rreo"),
+                    uf: String::from("PE"),
+                    fiscal_year: 2025,
+                    recorded_at: String::from("2025-03-01T00:00:00Z"),
+                    authorized_cents: 1_000_000,
+                    committed_cents: 100_000,
+                    liquidated_cents: 50_000,
+                    paid_cents: 0,
+                    codd_tag: 1,
+                    source_payload_sha256: String::from("h-loa-prov"),
+                },
+            ],
+            "prov-3c1-2",
+        )
+        .await
+        .unwrap();
+        cat.append_silver_rows(
+            SilverTable::ContractsPncp,
+            "PE",
+            2025,
+            &[SilverRow::ContractPncp {
+                contract_id: String::from("ct-paid"),
+                territory_id: String::from("br-pe-rreo"),
+                uf: String::from("PE"),
+                signed_year: 2025,
+                recorded_at: String::from("2025-06-01T00:00:00Z"),
+                contractor_cnpj: String::from("11111111000111"),
+                authority_unit_id: String::from("pref"),
+                loa_domain_code: String::from("educacao"),
+                initial_cents: 500_000,
+                amendments_cents: 0,
+                paid_cents: 430_000,
+                source_payload_sha256: String::from("h-ct"),
+            }],
+            "prov-3c1-3",
+        )
+        .await
+        .unwrap();
+        cat.append_silver_rows(
+            SilverTable::CivicEventsPublic,
+            "PE",
+            2025,
+            &[SilverRow::CivicEventPublic {
+                event_id: String::from("ev-1"),
+                territory_id: String::from("br-pe-rreo"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-07-01T00:00:00Z"),
+                favorable_ppm: 900_000,
+                unfavorable_ppm: 50_000,
+                field_delivery_ppm: Some(900_000),
+                source_payload_sha256: String::from("h-ev"),
+            }],
+            "prov-3c1-4",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].bitemporal_ex_ante_ppm, Some(860_000));
+        assert_eq!(gold[0].bitemporal_kairos_ppm, Some(860_000));
+        assert_eq!(gold[0].bitemporal_ex_post_ppm, Some(900_000));
+        assert_eq!(gold[0].bitemporal_responsibility_ppm, Some(860_000));
+        assert_eq!(gold[0].s_gov_ppm, Some(860_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
