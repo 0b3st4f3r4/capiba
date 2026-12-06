@@ -20,6 +20,7 @@ pub mod sync;
 use axum::Router;
 use axum::middleware;
 use axum::routing::{delete, get, post};
+use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 
 pub use crate::error::{ApiError, ApiResult};
@@ -357,6 +358,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
     }
 
     router
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             role,
             read_replica_guard_middleware,
