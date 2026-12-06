@@ -707,6 +707,125 @@ pub(crate) fn extract_rs_municipality_key_from_orgao(nm_orgao: &str) -> String {
     norm.trim().to_owned()
 }
 
+pub(crate) fn normalize_rs_abbrev(norm: &str) -> String {
+    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut padded = format!(" {collapsed} ");
+    for (abbr, full) in [
+        (" cx sul ", " caxias do sul "),
+        (" cxsul ", " caxias do sul "),
+        (" n hamburgo ", " novo hamburgo "),
+        (" nhamburgo ", " novo hamburgo "),
+        (" p alegre ", " porto alegre "),
+        (" palegre ", " porto alegre "),
+        (" s livramento ", " santana do livramento "),
+        (" slivramento ", " santana do livramento "),
+        (" sta maria ", " santa maria "),
+        (" stamaria ", " santa maria "),
+        (" sta cruz ", " santa cruz do sul "),
+        (" stacruz ", " santa cruz do sul "),
+        (" s leopoldo ", " sao leopoldo "),
+        (" sleopoldo ", " sao leopoldo "),
+        (" p fundo ", " passo fundo "),
+        (" pfundo ", " passo fundo "),
+        (" r grande ", " rio grande "),
+        (" rgrande ", " rio grande "),
+    ] {
+        if padded.contains(abbr) {
+            padded = padded.replace(abbr, full);
+        }
+    }
+    padded.trim().to_owned()
+}
+
+pub(crate) fn is_state_or_consortium_rs_orgao(nm_orgao: &str) -> bool {
+    let norm = normalize_pt_ascii(nm_orgao);
+    [
+        "cons interm",
+        "consorcio",
+        "estado do rio grande",
+        "secretaria da saude do rs",
+        "secretaria de obras publicas",
+        "banrisul",
+        "brigada militar",
+        "policia civil",
+        "assembleia legislativa",
+        "tribunal de",
+        "ministerio publico",
+        "defensoria publica",
+        "corsan",
+        "detran",
+        "ipergs",
+        "procergs",
+        "condesus",
+        "consisa",
+        "cirenor",
+        "comaja",
+        "consim",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw))
+        || norm.starts_with("ses ")
+        || norm.starts_with("bm ")
+        || norm.starts_with("pc ")
+        || norm.starts_with("sop ")
+        || norm.starts_with("ci ")
+        || norm.starts_with("cis ")
+        || norm.starts_with("cisa ")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RsOrgaoResolution<'a> {
+    Municipality(&'a str),
+    StateOrConsortium,
+    Unmapped,
+}
+
+pub(crate) fn resolve_rs_municipality_tid<'a>(
+    nm_orgao: &str,
+    rs_tid_by_norm: &'a HashMap<String, String>,
+    rs_names_sorted_desc: &[String],
+) -> RsOrgaoResolution<'a> {
+    let direct_key = extract_rs_municipality_key_from_orgao(nm_orgao);
+    if let Some(tid) = rs_tid_by_norm.get(&direct_key) {
+        return RsOrgaoResolution::Municipality(tid.as_str());
+    }
+    if is_state_or_consortium_rs_orgao(nm_orgao) {
+        return RsOrgaoResolution::StateOrConsortium;
+    }
+    let norm = normalize_rs_abbrev(&normalize_pt_ascii(nm_orgao));
+    if let Some(tid) = rs_tid_by_norm.get(&norm) {
+        return RsOrgaoResolution::Municipality(tid.as_str());
+    }
+    for sep in [" de ", " do ", " da "] {
+        if let Some(tail) = norm.rsplit(sep).next() {
+            let trimmed = tail.trim();
+            if let Some(tid) = rs_tid_by_norm.get(trimmed) {
+                return RsOrgaoResolution::Municipality(tid.as_str());
+            }
+        }
+    }
+    let has_mun_entity_hint = [
+        "dmae", "dae", "samae", "fasc", "fas", "codeca", "ipasem", "ipam", "iprem", "fsss",
+        "fhste", "fspsce", "funvers", "fund", "fundacao", "fundo", "autarquia", "prev", "rpps",
+        "hospital", "municipal", "mun ", "pref", "camara", "agua", "esgoto", "saneamento",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+    if has_mun_entity_hint {
+        for city_norm in rs_names_sorted_desc {
+            if city_norm.len() < 4 {
+                continue;
+            }
+            if (norm == *city_norm || norm.ends_with(&format!(" {city_norm}")))
+                && let Some(tid) = rs_tid_by_norm.get(city_norm)
+            {
+                return RsOrgaoResolution::Municipality(tid.as_str());
+            }
+        }
+    }
+    RsOrgaoResolution::Unmapped
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TceRsMunAggregate {
     pub count: usize,
@@ -715,6 +834,15 @@ pub(crate) struct TceRsMunAggregate {
 }
 
 type TceRsMunYearAggMap = BTreeMap<(String, i64), TceRsMunAggregate>;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TceRsStreamSummary {
+    pub aggs: TceRsMunYearAggMap,
+    pub total_read: usize,
+    pub mapped_rows: usize,
+    pub state_or_consortium_rows: usize,
+    pub unmapped_non_state_rows: usize,
+}
 
 pub(crate) fn parse_tce_rs_contract_dates(
     start_raw: Option<&str>,
@@ -726,18 +854,36 @@ pub(crate) fn parse_tce_rs_contract_dates(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn stream_tce_rs_contrato_zip(
     zip_path: &Path,
     rs_tid_by_norm: &HashMap<String, String>,
     fallback_year: i64,
 ) -> StoreResult<(TceRsMunYearAggMap, usize)> {
+    let summary = stream_tce_rs_contrato_zip_summary(
+        zip_path,
+        rs_tid_by_norm,
+        &HashMap::new(),
+        fallback_year,
+    )?;
+    Ok((summary.aggs, summary.total_read))
+}
+
+pub(crate) fn stream_tce_rs_contrato_zip_summary(
+    zip_path: &Path,
+    rs_tid_by_norm: &HashMap<String, String>,
+    rs_tid_by_ibge7: &HashMap<String, String>,
+    fallback_year: i64,
+) -> StoreResult<TceRsStreamSummary> {
     let f = File::open(zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
     let mut archive = zip::ZipArchive::new(f)
         .map_err(|e| StoreError::BadRequest(format!("ZIP TCE-RS inválido ({}): {e}", zip_path.display())))?;
 
-    let mut out: TceRsMunYearAggMap = BTreeMap::new();
-    let mut total_read = 0_usize;
+    let mut rs_names_sorted_desc: Vec<String> = rs_tid_by_norm.keys().cloned().collect();
+    rs_names_sorted_desc.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut summary = TceRsStreamSummary::default();
     let mut buf = Vec::with_capacity(2048);
 
     for idx in 0..archive.len() {
@@ -768,13 +914,21 @@ pub(crate) fn stream_tce_rs_contrato_zip(
             .map(|(i, h)| (normalize_header_key(&h), i))
             .collect();
         let i_orgao = headers.get("nm_orgao").copied();
+        let i_cd_ibge = headers
+            .get("cd_municipio_ibge")
+            .or_else(|| headers.get("codigo_ibge"))
+            .copied();
+        let i_nm_mun = headers
+            .get("nm_municipio")
+            .or_else(|| headers.get("municipio"))
+            .copied();
         let i_ano = headers.get("ano_contrato").copied();
         let i_valor = headers.get("vl_contrato").copied();
         let i_dt_ini = headers.get("dt_inicio_vigencia").copied();
         let i_dt_fim = headers.get("dt_final_vigencia").copied();
-        let Some(i_orgao) = i_orgao else {
+        if i_orgao.is_none() && i_cd_ibge.is_none() && i_nm_mun.is_none() {
             continue;
-        };
+        }
 
         loop {
             buf.clear();
@@ -789,12 +943,43 @@ pub(crate) fn stream_tce_rs_contrato_zip(
                 continue;
             }
             let cols = parse_delimited_line(&line, delim);
-            total_read += 1;
-            let nm_orgao = cols.get(i_orgao).map(String::as_str).unwrap_or("");
-            let mun_key = extract_rs_municipality_key_from_orgao(nm_orgao);
-            let Some(tid) = rs_tid_by_norm.get(&mun_key) else {
-                continue;
+            summary.total_read += 1;
+
+            let tid_from_ibge = i_cd_ibge
+                .and_then(|i| cols.get(i))
+                .map(|s| digits_only(s))
+                .filter(|d| d.len() == 7)
+                .and_then(|d| rs_tid_by_ibge7.get(&d).map(String::as_str));
+
+            let tid_from_mun_col = tid_from_ibge.or_else(|| {
+                i_nm_mun
+                    .and_then(|i| cols.get(i))
+                    .map(|s| normalize_pt_ascii(s))
+                    .and_then(|k| rs_tid_by_norm.get(&k).map(String::as_str))
+            });
+
+            let resolved = if let Some(tid) = tid_from_mun_col {
+                RsOrgaoResolution::Municipality(tid)
+            } else {
+                let nm_orgao = i_orgao.and_then(|i| cols.get(i)).map(String::as_str).unwrap_or("");
+                resolve_rs_municipality_tid(nm_orgao, rs_tid_by_norm, &rs_names_sorted_desc)
             };
+
+            let tid = match resolved {
+                RsOrgaoResolution::Municipality(t) => {
+                    summary.mapped_rows += 1;
+                    t
+                }
+                RsOrgaoResolution::StateOrConsortium => {
+                    summary.state_or_consortium_rows += 1;
+                    continue;
+                }
+                RsOrgaoResolution::Unmapped => {
+                    summary.unmapped_non_state_rows += 1;
+                    continue;
+                }
+            };
+
             let year = i_ano
                 .and_then(|i| cols.get(i))
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -808,7 +993,7 @@ pub(crate) fn stream_tce_rs_contrato_zip(
                 i_dt_ini.and_then(|i| cols.get(i)).map(String::as_str),
                 i_dt_fim.and_then(|i| cols.get(i)).map(String::as_str),
             );
-            let agg = out.entry((tid.clone(), year)).or_default();
+            let agg = summary.aggs.entry((tid.to_owned(), year)).or_default();
             agg.count += 1;
             agg.total_cents = agg.total_cents.saturating_add(val_cents);
             if dt_ini.is_some() || dt_fim.is_some() {
@@ -817,12 +1002,31 @@ pub(crate) fn stream_tce_rs_contrato_zip(
         }
     }
 
-    Ok((out, total_read))
+    Ok(summary)
 }
 
+#[cfg(test)]
 pub(crate) fn persist_tce_rs_aggregates_db(
     db: &CivicSqlDb,
     combined_aggs: &TceRsMunYearAggMap,
+    payload_sha: &str,
+    zip_count: usize,
+    current_year: i64,
+    src_url: &str,
+) -> StoreResult<(usize, usize)> {
+    let summary = TceRsStreamSummary {
+        aggs: combined_aggs.clone(),
+        total_read: combined_aggs.values().map(|a| a.count).sum(),
+        mapped_rows: combined_aggs.values().map(|a| a.count).sum(),
+        state_or_consortium_rows: 0,
+        unmapped_non_state_rows: 0,
+    };
+    persist_tce_rs_summary_db(db, &summary, payload_sha, zip_count, current_year, src_url)
+}
+
+pub(crate) fn persist_tce_rs_summary_db(
+    db: &CivicSqlDb,
+    summary: &TceRsStreamSummary,
     payload_sha: &str,
     zip_count: usize,
     current_year: i64,
@@ -833,6 +1037,11 @@ pub(crate) fn persist_tce_rs_aggregates_db(
     let mut touched_muns: HashSet<String> = HashSet::new();
     let mut mun_years: HashMap<String, BTreeMap<i64, (usize, i128)>> = HashMap::new();
     let mut indicators_upserted = 0_usize;
+    let partial_gap = summary.unmapped_non_state_rows > 0
+        && summary.unmapped_non_state_rows * 100 >= summary.mapped_rows.max(1) * 5;
+    let has_br_rs = db
+        .query_opt("SELECT 1 FROM territories WHERE id = 'br-rs'", &[])?
+        .is_some();
 
     let indicator_prov_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
@@ -846,7 +1055,7 @@ pub(crate) fn persist_tce_rs_aggregates_db(
             updated_at = EXCLUDED.updated_at";
 
     db.in_transaction(|tx| {
-        for ((tid, yr), agg) in combined_aggs {
+        for ((tid, yr), agg) in &summary.aggs {
             let yr_str = yr.to_string();
             let is_prov = if *yr >= current_year { 1 } else { 0 };
             if let Some(cnt_scaled) = checked_scale_metric_x10000(agg.count as f64) {
@@ -891,9 +1100,13 @@ pub(crate) fn persist_tce_rs_aggregates_db(
             yr_entry.1 = yr_entry.1.saturating_add(agg.total_cents);
         }
 
+        let mut global_min_yr = i64::MAX;
+        let mut global_max_yr = 0_i64;
         for (tid, by_yr) in &mun_years {
             let min_yr = *by_yr.keys().next().unwrap_or(&current_year);
             let max_yr = *by_yr.keys().next_back().unwrap_or(&current_year);
+            global_min_yr = global_min_yr.min(min_yr);
+            global_max_yr = global_max_yr.max(max_yr);
             let tot_cnt: usize = by_yr.values().map(|(c, _)| *c).sum();
             let period_str = if min_yr == max_yr {
                 format!("{max_yr}")
@@ -906,7 +1119,7 @@ pub(crate) fn persist_tce_rs_aggregates_db(
                 .collect();
             let meta = ProvenanceMeta {
                 source_total_records: Some(tot_cnt as i64),
-                is_truncated: false,
+                is_truncated: partial_gap,
                 reference_period: Some(&period_str),
                 is_provisional: max_yr >= current_year,
                 budget_basis: None,
@@ -923,11 +1136,52 @@ pub(crate) fn persist_tce_rs_aggregates_db(
                 Some(src_url),
                 Some(payload_sha),
                 &format!(
-                    "TCE-RS LicitaCon ({period_str}, {zip_count} ZIPs): {}",
+                    "TCE-RS LicitaCon ({period_str}, {zip_count} ZIPs; lote mapeados={} estaduais/consorcios={} nao_mapeados={}): {}",
+                    summary.mapped_rows,
+                    summary.state_or_consortium_rows,
+                    summary.unmapped_non_state_rows,
                     breakdown.join(", ")
                 ),
                 &now,
                 &meta,
+            )?;
+        }
+
+        if has_br_rs && summary.total_read > 0 {
+            let st_min = if global_min_yr == i64::MAX { current_year } else { global_min_yr };
+            let st_max = if global_max_yr == 0 { current_year } else { global_max_yr };
+            let st_period = if st_min == st_max {
+                format!("{st_max}")
+            } else {
+                format!("{st_min}..{st_max}")
+            };
+            let st_meta = ProvenanceMeta {
+                source_total_records: Some(summary.total_read as i64),
+                is_truncated: partial_gap,
+                reference_period: Some(&st_period),
+                is_provisional: st_max >= current_year,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
+                tx,
+                "br-rs",
+                "A",
+                "tce_rs_contratos",
+                src_name,
+                "ingested",
+                Some(st_max),
+                summary.mapped_rows as i64,
+                Some(src_url),
+                Some(payload_sha),
+                &format!(
+                    "TCE-RS estadual ({st_period}): mapeados={}, estaduais/consorcios={}, nao_mapeados={} de {} contratos.",
+                    summary.mapped_rows,
+                    summary.state_or_consortium_rows,
+                    summary.unmapped_non_state_rows,
+                    summary.total_read
+                ),
+                &now,
+                &st_meta,
             )?;
         }
         Ok(())
@@ -952,14 +1206,20 @@ pub async fn sync_tce_rs_db(
     };
 
     let rs_rows = db.query_rows(
-        "SELECT id, name FROM territories WHERE level = 'municipality' AND parent_id = 'br-rs'",
+        "SELECT id, name, COALESCE(ibge_code, '') FROM territories WHERE level = 'municipality' AND parent_id = 'br-rs'",
         &[],
     )?;
     let mut rs_tid_by_norm: HashMap<String, String> = HashMap::new();
+    let mut rs_tid_by_ibge7: HashMap<String, String> = HashMap::new();
     for r in rs_rows {
         let tid = r.get_string(0)?;
         let name = r.get_string(1)?;
-        rs_tid_by_norm.insert(normalize_pt_ascii(&name), tid);
+        let ibge = r.get_string(2)?;
+        rs_tid_by_norm.insert(normalize_pt_ascii(&name), tid.clone());
+        let d = digits_only(&ibge);
+        if d.len() == 7 {
+            rs_tid_by_ibge7.insert(d, tid);
+        }
     }
 
     if rs_tid_by_norm.is_empty() {
@@ -984,9 +1244,8 @@ pub async fn sync_tce_rs_db(
         None
     };
 
-    let mut combined_aggs: TceRsMunYearAggMap = BTreeMap::new();
+    let mut combined_summary = TceRsStreamSummary::default();
     let mut zip_paths: Vec<PathBuf> = Vec::new();
-    let mut total_records_read = 0_usize;
 
     for &yr in &target_years {
         let dest = cache_dir.join(format!("{yr}.csv.zip"));
@@ -1005,10 +1264,18 @@ pub async fn sync_tce_rs_db(
             }
         }
         zip_paths.push(dest.clone());
-        if let Ok((yr_map, read_cnt)) = stream_tce_rs_contrato_zip(&dest, &rs_tid_by_norm, yr) {
-            total_records_read += read_cnt;
-            for ((tid, rec_yr), agg) in yr_map {
-                let e = combined_aggs.entry((tid, rec_yr)).or_default();
+        if let Ok(yr_sum) = stream_tce_rs_contrato_zip_summary(
+            &dest,
+            &rs_tid_by_norm,
+            &rs_tid_by_ibge7,
+            yr,
+        ) {
+            combined_summary.total_read += yr_sum.total_read;
+            combined_summary.mapped_rows += yr_sum.mapped_rows;
+            combined_summary.state_or_consortium_rows += yr_sum.state_or_consortium_rows;
+            combined_summary.unmapped_non_state_rows += yr_sum.unmapped_non_state_rows;
+            for ((tid, rec_yr), agg) in yr_sum.aggs {
+                let e = combined_summary.aggs.entry((tid, rec_yr)).or_default();
                 e.count += agg.count;
                 e.total_cents = e.total_cents.saturating_add(agg.total_cents);
                 e.valid_iso_dates += agg.valid_iso_dates;
@@ -1033,9 +1300,9 @@ pub async fn sync_tce_rs_db(
         .unwrap_or_else(|_| sha256_hex(b"tce_rs_licitacon"));
     let current_year = i64::from(Utc::now().year());
     let src_url = format!("{TCE_RS_CONTRATO_YEAR_BASE}/2024.csv.zip");
-    let (muns_ingested, indicators_upserted) = persist_tce_rs_aggregates_db(
+    let (muns_ingested, indicators_upserted) = persist_tce_rs_summary_db(
         db,
-        &combined_aggs,
+        &combined_summary,
         &payload_sha,
         zip_paths.len(),
         current_year,
@@ -1049,9 +1316,13 @@ pub async fn sync_tce_rs_db(
         municipalities_checked: rs_tid_by_norm.len(),
         municipalities_ingested: muns_ingested,
         indicators_upserted,
-        total_records_read,
+        total_records_read: combined_summary.total_read,
         detail: format!(
-            "TCE-RS LicitaCon: {muns_ingested} municípios RS ingeridos ({total_records_read} contratos lidos em {} ZIPs).",
+            "TCE-RS LicitaCon: {muns_ingested} municípios RS ingeridos (mapeados={}, estaduais/consorcios={}, nao_mapeados={} de {} contratos em {} ZIPs).",
+            combined_summary.mapped_rows,
+            combined_summary.state_or_consortium_rows,
+            combined_summary.unmapped_non_state_rows,
+            combined_summary.total_read,
             zip_paths.len()
         ),
     })
@@ -1118,6 +1389,10 @@ pub(crate) fn parse_tce_ce_licitacoes(raw_bytes: &[u8]) -> Option<(usize, f64, u
         total_brl += est;
     }
     Some((cnt, total_brl, arr.len()))
+}
+
+pub(crate) fn should_mark_tce_ce_page_truncated(page: usize) -> bool {
+    page > 0
 }
 
 pub async fn sync_tce_ce_db(
@@ -1221,12 +1496,21 @@ pub async fn sync_tce_ce_db(
                 "{TCE_CE_LICITACOES_URL}?codigo_municipio={cod_mun}&data_realizacao_autuacao_licitacao={year}-01-01_{year}-12-31&quantidade={TCE_CE_PAGE_SIZE}&deslocamento={offset}"
             );
             let Ok((code, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
+                if should_mark_tce_ce_page_truncated(page) {
+                    truncated = true;
+                }
                 break;
             };
             if !(200..300).contains(&code) {
+                if should_mark_tce_ce_page_truncated(page) {
+                    truncated = true;
+                }
                 break;
             }
             let Some((cnt, brl, raw_len)) = parse_tce_ce_licitacoes(&bytes) else {
+                if should_mark_tce_ce_page_truncated(page) {
+                    truncated = true;
+                }
                 break;
             };
             any_http_ok = true;
@@ -1795,5 +2079,59 @@ CD_ORGAO,NM_ORGAO,NR_LICITACAO,ANO_LICITACAO,CD_TIPO_MODALIDADE,NR_CONTRATO,ANO_
         .expect("ba emp");
         assert_eq!(ba_emp_cnt, 1);
         assert!((ba_emp_val - 10_494.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tce_rs_resolves_autarquias_fundos_rpps_and_tce_ce_truncates_partial_pages() {
+        let mut rs_map = HashMap::new();
+        rs_map.insert(String::from("porto alegre"), String::from("br-rs-porto-alegre"));
+        rs_map.insert(String::from("caxias do sul"), String::from("br-rs-caxias-do-sul"));
+        rs_map.insert(String::from("novo hamburgo"), String::from("br-rs-novo-hamburgo"));
+        rs_map.insert(String::from("sapucaia do sul"), String::from("br-rs-sapucaia-do-sul"));
+        let mut sorted: Vec<String> = rs_map.keys().cloned().collect();
+        sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        assert_eq!(
+            resolve_rs_municipality_tid(
+                "DMAE - DEP. MUNICIPAL DE ÁGUA E ESGOTOS - PORTO ALEGRE",
+                &rs_map,
+                &sorted,
+            ),
+            RsOrgaoResolution::Municipality("br-rs-porto-alegre")
+        );
+        assert_eq!(
+            resolve_rs_municipality_tid(
+                "SAMAE - SERVIÇO AUTÔN. MUN. DE ÁGUA E ESGOTO - CX.SUL",
+                &rs_map,
+                &sorted,
+            ),
+            RsOrgaoResolution::Municipality("br-rs-caxias-do-sul")
+        );
+        assert_eq!(
+            resolve_rs_municipality_tid(
+                "IPASEM - INST. DE PREV. E ASSIST. DOS SERV. MUNIC. DE N. HAMBURGO",
+                &rs_map,
+                &sorted,
+            ),
+            RsOrgaoResolution::Municipality("br-rs-novo-hamburgo")
+        );
+        assert_eq!(
+            resolve_rs_municipality_tid(
+                "FSSS - FUNDAÇÃO DE SAUDE SAPUCAIA DO SUL",
+                &rs_map,
+                &sorted,
+            ),
+            RsOrgaoResolution::Municipality("br-rs-sapucaia-do-sul")
+        );
+        assert_eq!(
+            resolve_rs_municipality_tid("SES - SECRETARIA DA SAÚDE DO RS", &rs_map, &sorted),
+            RsOrgaoResolution::StateOrConsortium
+        );
+        assert_eq!(
+            resolve_rs_municipality_tid("CI-CS - CONS. INTERM. - CI - CENTRO SUL", &rs_map, &sorted),
+            RsOrgaoResolution::StateOrConsortium
+        );
+        assert!(!should_mark_tce_ce_page_truncated(0));
+        assert!(should_mark_tce_ce_page_truncated(1));
     }
 }

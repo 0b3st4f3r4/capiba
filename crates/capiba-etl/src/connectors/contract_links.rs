@@ -3,16 +3,18 @@
 //! Conector Onda 2A — Vinculação determinística `contract_facilities` (CNES/INEP/nome único)
 //! e enriquecimento de `cnpj_root_8` em `contractors.metadata_json` (Zero Dado Sintético / Zero-PII).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
-use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::common::csv::digits_only;
-use crate::common::{cnpj_root_8, merge_json_objects};
+use crate::common::{checked_cents_to_x10000, cnpj_root_8, merge_json_objects};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContractLinkReport {
@@ -23,6 +25,7 @@ pub struct ContractLinkReport {
     pub name_matches: usize,
     pub ambiguous_skipped: usize,
     pub contractors_cnpj_root8_updated: usize,
+    pub tail_quantile_indicators_upserted: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,9 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
     let mut ambiguous_skipped = 0_usize;
     let mut links_upserted = 0_usize;
     let mut contractors_updated = 0_usize;
+    let mut tail_quantile_indicators_upserted = 0_usize;
+    let now = utc_now_iso();
+    let fallback_year = i64::from(chrono::Utc::now().year());
 
     db.in_transaction(|tx| {
         for (cid, tid, obj) in &contracts {
@@ -344,6 +350,9 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
             contractors_updated += 1;
         }
 
+        tail_quantile_indicators_upserted =
+            compute_contract_tail_quantiles_tx(tx, &terr_map, fallback_year, &now)?;
+
         Ok(())
     })?;
 
@@ -355,7 +364,103 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
         name_matches,
         ambiguous_skipped,
         contractors_cnpj_root8_updated: contractors_updated,
+        tail_quantile_indicators_upserted,
     })
+}
+
+/// Pré-computa mediana, P90, P99 e razão `max / sum` de contratos + aditivos por município em `i128` exato.
+pub(crate) fn compute_contract_tail_quantiles_tx(
+    tx: &impl SqlExec,
+    terr_map: &HashMap<String, (String, Option<String>)>,
+    fallback_year: i64,
+    now: &str,
+) -> StoreResult<usize> {
+    let rows = tx.query_rows(
+        "SELECT territory_id, initial_value_cents, amendments_value_cents, COALESCE(start_date, '')
+         FROM public_contracts",
+        &[],
+    )?;
+    let mut by_mun: BTreeMap<String, (Vec<i128>, i64)> = BTreeMap::new();
+    for r in rows {
+        let tid = r.get_string(0)?;
+        let init_c = i128::from(r.get_i64(1)?);
+        let amend_c = i128::from(r.get_i64(2)?);
+        let start_date = r.get_string(3)?;
+        let tot_c = init_c.saturating_add(amend_c);
+        if tot_c <= 0 {
+            continue;
+        }
+        let mun_tid = resolve_municipality_ancestor(&tid, terr_map);
+        let yr = start_date
+            .get(0..4)
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|y| (2000..=fallback_year + 1).contains(y))
+            .unwrap_or(fallback_year);
+        let entry = by_mun.entry(mun_tid).or_insert_with(|| (Vec::new(), yr));
+        entry.0.push(tot_c);
+        entry.1 = entry.1.max(yr);
+    }
+
+    let ind_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 'https://pncp.gov.br/api/consulta/v1/contratacoes', 0, ?6, ?7)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            reference_period = EXCLUDED.reference_period,
+            updated_at = EXCLUDED.updated_at";
+
+    let mut upserted = 0_usize;
+    for (mun_tid, (mut vals, ref_year)) in by_mun {
+        if vals.is_empty() {
+            continue;
+        }
+        vals.sort_unstable();
+        let n = vals.len();
+        let sum_cents: i128 = vals.iter().copied().fold(0_i128, i128::saturating_add);
+        if sum_cents <= 0 {
+            continue;
+        }
+        let median_cents = if n % 2 == 1 {
+            vals[n / 2]
+        } else {
+            (vals[n / 2 - 1] + vals[n / 2]) / 2
+        };
+        let p90_idx = (n * 90).div_ceil(100).saturating_sub(1).min(n - 1);
+        let p99_idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
+        let p90_cents = vals[p90_idx];
+        let p99_cents = vals[p99_idx];
+        let max_cents = vals[n - 1];
+        let max_share_x10000 = max_cents
+            .checked_mul(1_000_000)
+            .and_then(|num| num.checked_div(sum_cents))
+            .and_then(|v| i64::try_from(v).ok());
+        let yr_str = ref_year.to_string();
+
+        for (key, scaled_opt, unit) in [
+            ("contracts_value_median_brl", checked_cents_to_x10000(median_cents), "BRL"),
+            ("contracts_value_p90_brl", checked_cents_to_x10000(p90_cents), "BRL"),
+            ("contracts_value_p99_brl", checked_cents_to_x10000(p99_cents), "BRL"),
+            ("contracts_max_share_pct", max_share_x10000, "pct"),
+        ] {
+            if let Some(scaled) = scaled_opt {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(&mun_tid),
+                        SqlParam::from(key),
+                        SqlParam::Int(scaled),
+                        SqlParam::from(unit),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now),
+                    ],
+                )?;
+                upserted += 1;
+            }
+        }
+    }
+    Ok(upserted)
 }
 
 #[cfg(test)]
@@ -419,6 +524,23 @@ mod tests {
         assert_eq!(rep.code_matches, 1);
         assert_eq!(rep.name_matches, 1);
         assert_eq!(rep.contractors_cnpj_root8_updated, 1);
+        assert_eq!(rep.tail_quantile_indicators_upserted, 4);
+
+        let get_tail = |key: &str| -> i64 {
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-olinda' AND metric_key = ?1",
+                &[SqlParam::from(key)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        // Contratos em Olinda: 50_000, 100_000, 200_000 (cents) -> R$ 500, R$ 1000, R$ 2000; sum = 350_000 cents
+        assert_eq!(get_tail("contracts_value_median_brl"), 10_000_000); // R$ 1.000,00
+        assert_eq!(get_tail("contracts_value_p90_brl"), 20_000_000); // R$ 2.000,00
+        assert_eq!(get_tail("contracts_value_p99_brl"), 20_000_000); // R$ 2.000,00
+        assert_eq!(get_tail("contracts_max_share_pct"), 571_428); // 200_000 * 1_000_000 / 350_000 = 571_428 (~57.14%)
 
         let links: Vec<(String, String)> = db
             .query_rows("SELECT contract_id, facility_id FROM contract_facilities ORDER BY contract_id", &[])

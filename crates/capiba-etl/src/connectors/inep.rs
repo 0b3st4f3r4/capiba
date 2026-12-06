@@ -139,6 +139,7 @@ fn ingest_inep_csv_stream<R: Read>(
         internet_alunos: usize,
         acessibilidade: usize,
         diferenciadas: usize,
+        matriculas_basica: i64,
         matriculas_creche: i64,
     }
 
@@ -372,6 +373,7 @@ fn ingest_inep_csv_stream<R: Read>(
                 if matches!(dif_code, "1" | "2" | "3" | "8") {
                     agg.diferenciadas += 1;
                 }
+                agg.matriculas_basica += enrollments.unwrap_or(0).max(0);
                 agg.matriculas_creche += mat_creche.max(0);
             }
             "2" => agg.paralisadas += 1,
@@ -431,6 +433,13 @@ fn ingest_inep_csv_stream<R: Read>(
                     "%",
                 ));
             }
+            if i_mat.is_some() {
+                metrics.push((
+                    "inep_matriculas_basica",
+                    agg.matriculas_basica as f64,
+                    "matriculas",
+                ));
+            }
             if i_mat_cre.is_some() {
                 metrics.push((
                     "inep_matriculas_creche_0_3",
@@ -440,18 +449,20 @@ fn ingest_inep_csv_stream<R: Read>(
             }
         }
         for (key, val, unit) in metrics {
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(tid.as_str()),
-                    SqlParam::from(key),
-                    SqlParam::Int(crate::common::scale_metric_x10000(val)),
-                    SqlParam::from(unit),
-                    SqlParam::Int(ref_year),
-                    SqlParam::from(source_url),
-                    SqlParam::from(now),
-                ],
-            )?;
+            if let Some(scaled) = crate::common::checked_scale_metric_x10000(val) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from(key),
+                        SqlParam::Int(scaled),
+                        SqlParam::from(unit),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(source_url),
+                        SqlParam::from(now),
+                    ],
+                )?;
+            }
         }
     }
 
@@ -1009,8 +1020,8 @@ mod tests {
             "NU_ANO_CENSO;CO_MUNICIPIO;CO_ENTIDADE;NO_ENTIDADE;TP_DEPENDENCIA;TP_SITUACAO_FUNCIONAMENTO;TP_LOCALIZACAO;TP_LOCALIZACAO_DIFERENCIADA;IN_AGUA_POTAVEL;IN_ENERGIA_REDE_PUBLICA;IN_ESGOTO_REDE_PUBLICA;IN_INTERNET_ALUNOS;IN_ACESSIBILIDADE_INEXISTENTE;IN_INF_CRE;QT_MAT_BAS;QT_MAT_INF_CRE\n\
              2024;2611606;26001;ESCOLA ATIVA QUILOMBOLA;3;1;2;3;1;1;0;1;0;1;200;45\n\
              2024;2611606;26002;ESCOLA ATIVA URBANA;3;1;1;0;1;1;1;0;1;0;300;0\n\
-             2024;2611606;26003;ESCOLA PARALISADA;3;2;1;0;0;0;0;0;1;0;0;0\n\
-             2024;2611606;26004;ESCOLA EXTINTA;3;3;2;2;0;0;0;0;1;0;0;0\n",
+             2024;2611606;26003;ESCOLA PARALISADA;3;2;1;0;0;0;0;0;1;0;90;0\n\
+             2024;2611606;26004;ESCOLA EXTINTA;3;3;2;2;0;0;0;0;1;0;70;0\n",
         )
         .expect("write csv");
 
@@ -1046,6 +1057,7 @@ mod tests {
         assert_eq!(get_ind("inep_escolas_agua_potavel_pct"), 1_000_000);
         assert_eq!(get_ind("inep_escolas_esgoto_pct"), 500_000);
         assert_eq!(get_ind("inep_escolas_acessibilidade_pct"), 500_000);
+        assert_eq!(get_ind("inep_matriculas_basica"), 5_000_000);
         assert_eq!(get_ind("inep_matriculas_creche_0_3"), 450_000);
 
         let _ = std::fs::remove_dir_all(&base);

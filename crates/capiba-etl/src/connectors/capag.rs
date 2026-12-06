@@ -17,6 +17,7 @@ use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{
     ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
 };
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -764,6 +765,16 @@ pub fn persist_capag_records_with_datalake_db(
         .collect();
 
     let now = utc_now_iso();
+    let detected_yr = i64::from(extract_max_year_in_text(source_url));
+    let capag_ref_year = if (2018..=2050).contains(&detected_yr) {
+        detected_yr
+    } else {
+        i64::from(chrono::Utc::now().year()).max(2026)
+    };
+    let capag_mun_src_name = format!("Tesouro Transparente — CAPAG {capag_ref_year} (Oficial)");
+    let capag_mun_prov_label = format!("Tesouro Transparente — CAPAG Municípios {capag_ref_year}");
+    let capag_est_prov_label = format!("Tesouro Transparente — CAPAG Estados {capag_ref_year}");
+
     let mut mun_ingested = 0_usize;
     let mut mun_measured_zero = 0_usize;
     let mut states_ingested = 0_usize;
@@ -772,7 +783,7 @@ pub fn persist_capag_records_with_datalake_db(
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, 2026, 'Tesouro Transparente — CAPAG 2026 (Oficial)', ?5, ?6)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = excluded.metric_value_x10000,
             updated_at = excluded.updated_at";
@@ -806,6 +817,8 @@ pub fn persist_capag_records_with_datalake_db(
                             SqlParam::from(key),
                             SqlParam::Int(scaled),
                             SqlParam::from("BRL"),
+                            SqlParam::Int(capag_ref_year),
+                            SqlParam::from(&capag_mun_src_name),
                             SqlParam::from(source_url),
                             SqlParam::from(&now),
                         ],
@@ -829,6 +842,8 @@ pub fn persist_capag_records_with_datalake_db(
                             SqlParam::from(key),
                             SqlParam::Int(scaled),
                             SqlParam::from(unit),
+                            SqlParam::Int(capag_ref_year),
+                            SqlParam::from(&capag_mun_src_name),
                             SqlParam::from(source_url),
                             SqlParam::from(&now),
                         ],
@@ -837,6 +852,16 @@ pub fn persist_capag_records_with_datalake_db(
                     indicators_upserted += 1;
                 }
             }
+            let missing_core = [
+                rec.capag_score.is_none(),
+                rec.ind1_endividamento.is_none(),
+                rec.ind2_poupanca.is_none(),
+                rec.ind3_liquidez.is_none(),
+                rec.ranking_cconf.is_none(),
+            ]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
             if cnt > 0 {
                 mun_ingested += 1;
                 upsert_data_provenance_db(
@@ -844,13 +869,16 @@ pub fn persist_capag_records_with_datalake_db(
                     tid,
                     "A",
                     "tesouro_capag_2026",
-                    "Tesouro Transparente — CAPAG Municípios 2026",
+                    &capag_mun_prov_label,
                     "ingested",
-                    Some(2026),
+                    Some(capag_ref_year),
                     cnt as i64,
                     Some(source_url),
                     Some(payload_sha256),
-                    &format!("CAPAG 2026: nota={} ({cnt} indicadores fiscais ingeridos).", rec.capag_grade),
+                    &format!(
+                        "CAPAG {capag_ref_year}: nota={} ({cnt} indicadores presentes, {missing_core} ausentes/n.d.).",
+                        rec.capag_grade
+                    ),
                     &now,
                 )?;
             } else {
@@ -860,19 +888,22 @@ pub fn persist_capag_records_with_datalake_db(
                     tid,
                     "A",
                     "tesouro_capag_2026",
-                    "Tesouro Transparente — CAPAG Municípios 2026",
+                    &capag_mun_prov_label,
                     "measured_zero",
-                    Some(2026),
+                    Some(capag_ref_year),
                     0,
                     Some(source_url),
                     Some(payload_sha256),
-                    &format!("CAPAG 2026 publicado com nota '{}' sem indicadores numéricos.", rec.capag_grade),
+                    &format!(
+                        "CAPAG {capag_ref_year} publicado com nota '{}' sem indicadores numéricos ({missing_core} ausentes/n.d.).",
+                        rec.capag_grade
+                    ),
                     &now,
                 )?;
             }
         }
 
-        let mut datalake_cnt_by_tid: HashMap<String, i64> = HashMap::new();
+        let mut datalake_stats_by_tid: HashMap<String, (i64, i64, i64)> = HashMap::new();
         for dm in datalake_metrics {
             let Some(tid) = mun_by_ibge.get(&dm.ibge7) else {
                 continue;
@@ -881,7 +912,7 @@ pub fn persist_capag_records_with_datalake_db(
                 continue;
             };
             let yr_str = dm.reference_year.to_string();
-            let is_prov = if dm.reference_year >= 2025 { 1 } else { 0 };
+            let is_prov = if dm.reference_year >= capag_ref_year - 1 { 1 } else { 0 };
             tx.execute(
                 datalake_sql,
                 &[
@@ -896,14 +927,24 @@ pub fn persist_capag_records_with_datalake_db(
                 ],
             )?;
             indicators_upserted += 1;
-            *datalake_cnt_by_tid.entry(tid.clone()).or_insert(0) += 1;
+            let entry = datalake_stats_by_tid
+                .entry(tid.clone())
+                .or_insert((dm.reference_year, dm.reference_year, 0));
+            entry.0 = entry.0.min(dm.reference_year);
+            entry.1 = entry.1.max(dm.reference_year);
+            entry.2 += 1;
         }
-        for (tid, cnt) in &datalake_cnt_by_tid {
+        for (tid, (min_yr, max_yr, cnt)) in &datalake_stats_by_tid {
+            let period_str = if min_yr == max_yr {
+                max_yr.to_string()
+            } else {
+                format!("{min_yr}..{max_yr}")
+            };
             let meta = ProvenanceMeta {
                 source_total_records: Some(*cnt),
                 is_truncated: false,
-                reference_period: Some("2021..2025"),
-                is_provisional: true,
+                reference_period: Some(&period_str),
+                is_provisional: *max_yr >= capag_ref_year - 1,
                 budget_basis: None,
             };
             upsert_data_provenance_with_meta_db(
@@ -913,11 +954,11 @@ pub fn persist_capag_records_with_datalake_db(
                 "tesouro_capag_datalake",
                 "Tesouro Transparente — CAPAG Datalake (Oficial)",
                 "ingested",
-                Some(2025),
+                Some(*max_yr),
                 *cnt,
                 Some(source_url),
                 Some(payload_sha256),
-                &format!("CAPAG Datalake 2021..2025: {cnt} estoques e fluxos fiscais em centavos exatos."),
+                &format!("CAPAG Datalake {period_str}: {cnt} estoques e fluxos fiscais em centavos exatos."),
                 &now,
                 &meta,
             )?;
@@ -940,6 +981,8 @@ pub fn persist_capag_records_with_datalake_db(
                             SqlParam::from(key),
                             SqlParam::Int(scaled),
                             SqlParam::from(unit),
+                            SqlParam::Int(capag_ref_year),
+                            SqlParam::from(&capag_mun_src_name),
                             SqlParam::from(CAPAG_ESTADOS_FALLBACK_URL),
                             SqlParam::from(&now),
                         ],
@@ -955,13 +998,13 @@ pub fn persist_capag_records_with_datalake_db(
                     &st_tid,
                     "A",
                     "tesouro_capag_2026",
-                    "Tesouro Transparente — CAPAG Estados 2026",
+                    &capag_est_prov_label,
                     "ingested",
-                    Some(2026),
+                    Some(capag_ref_year),
                     cnt as i64,
                     Some(CAPAG_ESTADOS_FALLBACK_URL),
                     Some(payload_sha256),
-                    &format!("CAPAG Estadual 2026: nota={}.", st.capag_grade),
+                    &format!("CAPAG Estadual {capag_ref_year}: nota={}.", st.capag_grade),
                     &now,
                 )?;
             }
@@ -1211,5 +1254,48 @@ mod tests {
         assert_eq!(find(2024, "capag_restos_a_pagar_nao_proc_brl"), Some(30_000));
         assert_eq!(find(2024, "capag_demais_obrigacoes_fin_brl"), None);
         assert_eq!(find(2025, "capag_divida_consolidada_brl"), None);
+
+        // Verifica ano dinâmico (2027) e distinção de lacunas parciais na proveniência
+        let partial_recs = vec![CapagRecord {
+            ibge_or_uf: String::from("3550308"),
+            capag_grade: String::from("B"),
+            capag_score: Some(3.0),
+            divida_consolidada_cents: None,
+            rcl_cents: None,
+            ind1_endividamento: Some(0.15),
+            ind2_poupanca: None,
+            ind3_liquidez: None,
+            ranking_cconf: None,
+        }];
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-sp', 'br', 'state', 'São Paulo', '35', '2026-01-01T00:00:00Z'),
+                        ('br-sp-sao-paulo', 'br-sp', 'municipality', 'São Paulo', '3550308', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        persist_capag_records_with_datalake_db(
+            &db,
+            &partial_recs,
+            &[],
+            &parsed,
+            "sha2027",
+            "https://www.tesourotransparente.gov.br/capag-municipios-2027.xlsx",
+        )
+        .expect("persist 2027");
+        let prov = db
+            .query_rows(
+                "SELECT reference_year, detail FROM territory_data_provenance WHERE territory_id = 'br-sp-sao-paulo' AND source_code = 'tesouro_capag_2026'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(prov[0].get_i64(0).unwrap(), 2027);
+        assert!(prov[0].get_string(1).unwrap().contains("3 ausentes/n.d."));
     }
 }

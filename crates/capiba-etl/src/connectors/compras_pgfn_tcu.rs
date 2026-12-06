@@ -631,10 +631,81 @@ pub async fn sync_compras_gov_14133_db(
 
 #[derive(Debug, Clone, Default)]
 pub struct PgfnContractorAgg {
-    pub inscricoes_count: usize,
-    pub total_consolidado_cents: i128,
+    pub principal_inscricoes_count: usize,
+    pub principal_consolidado_cents: i128,
+    pub corresponsavel_inscricoes_count: usize,
+    pub corresponsavel_consolidado_cents: i128,
+    pub matched_cnpjs: BTreeSet<String>,
+    pub seen_principal: HashSet<(String, String)>,
+    pub corresp_dedup: HashMap<(String, String), i128>,
     pub situacoes: BTreeSet<String>,
     pub sample_inscricoes: Vec<String>,
+}
+
+impl PgfnContractorAgg {
+    pub fn effective_inscricoes_count(&self) -> usize {
+        if self.principal_inscricoes_count > 0 {
+            self.principal_inscricoes_count
+        } else {
+            self.corresponsavel_inscricoes_count
+        }
+    }
+
+    pub fn effective_consolidado_cents(&self) -> i128 {
+        if self.principal_inscricoes_count > 0 {
+            self.principal_consolidado_cents
+        } else {
+            self.corresponsavel_consolidado_cents
+        }
+    }
+
+    pub fn debt_role(&self) -> &'static str {
+        if self.principal_inscricoes_count > 0 {
+            "principal"
+        } else {
+            "corresponsavel_only"
+        }
+    }
+}
+
+pub(crate) fn parse_pgfn_vintage(source_url: &str, cache_path: &Path) -> (i64, String) {
+    let candidates = [cache_path.to_string_lossy().into_owned(), source_url.to_owned()];
+    for src in candidates {
+        let lower = src.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        for i in 0..bytes.len() {
+            if i + 4 <= bytes.len()
+                && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+                && let Ok(yr) = lower[i..i + 4].parse::<i64>()
+                && (2015..=2050).contains(&yr)
+            {
+                let rest = &lower[i + 4..];
+                if let Some(q_tail) = rest.strip_prefix("_trimestre_")
+                    && let Some(q) = q_tail
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|q| (1..=4).contains(q))
+                {
+                    return (yr, format!("{yr}-Q{q}"));
+                }
+                if (rest.starts_with("-q") || rest.starts_with("_q"))
+                    && let Some(q) = rest[2..]
+                        .chars()
+                        .next()
+                        .and_then(|c| c.to_digit(10))
+                        .map(|d| d as u8)
+                        .filter(|q| (1..=4).contains(q))
+                {
+                    return (yr, format!("{yr}-Q{q}"));
+                }
+            }
+        }
+    }
+    let yr = i64::from(Utc::now().year());
+    (yr, yr.to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -717,10 +788,44 @@ fn accumulate_pgfn_contractor_hit(
     entry: &mut PgfnContractorAgg,
     cols: &[String],
     cmap: PgfnColMap,
+    cnpj14: &str,
+    is_principal: bool,
     valor_cents: i128,
+    row_seq: usize,
 ) {
-    entry.inscricoes_count += 1;
-    entry.total_consolidado_cents = entry.total_consolidado_cents.saturating_add(valor_cents);
+    let insc_raw = cmap
+        .i_inscricao
+        .and_then(|i| cols.get(i))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let dedup_insc = insc_raw
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("__row_{row_seq}"));
+    let dedup_key = (cnpj14.to_owned(), dedup_insc);
+
+    entry.matched_cnpjs.insert(cnpj14.to_owned());
+
+    if is_principal {
+        if entry.seen_principal.insert(dedup_key.clone()) {
+            entry.principal_inscricoes_count += 1;
+            entry.principal_consolidado_cents =
+                entry.principal_consolidado_cents.saturating_add(valor_cents);
+        }
+        if let Some(prev_corresp) = entry.corresp_dedup.remove(&dedup_key) {
+            entry.corresponsavel_inscricoes_count =
+                entry.corresponsavel_inscricoes_count.saturating_sub(1);
+            entry.corresponsavel_consolidado_cents =
+                entry.corresponsavel_consolidado_cents.saturating_sub(prev_corresp);
+        }
+    } else if !entry.seen_principal.contains(&dedup_key)
+        && !entry.corresp_dedup.contains_key(&dedup_key)
+    {
+        entry.corresp_dedup.insert(dedup_key, valor_cents);
+        entry.corresponsavel_inscricoes_count += 1;
+        entry.corresponsavel_consolidado_cents =
+            entry.corresponsavel_consolidado_cents.saturating_add(valor_cents);
+    }
+
     if let Some(sit) = cmap
         .i_situacao
         .and_then(|i| cols.get(i))
@@ -730,11 +835,7 @@ fn accumulate_pgfn_contractor_hit(
     {
         entry.situacoes.insert(sit.to_owned());
     }
-    if let Some(insc) = cmap
-        .i_inscricao
-        .and_then(|i| cols.get(i))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    if let Some(insc) = insc_raw
         && entry.sample_inscricoes.len() < 10
         && !entry.sample_inscricoes.iter().any(|x| x == insc)
     {
@@ -806,15 +907,32 @@ pub(crate) fn process_pgfn_csv_line_with_roots(
             .saturating_add(valor_cents);
     }
 
+    let row_seq = stats.total_rows_scanned;
     if known_cnpjs.contains(&cnpj14) {
         let entry = stats.by_contractor_cnpj.entry(cnpj14.clone()).or_default();
-        accumulate_pgfn_contractor_hit(entry, &cols, cmap, valor_cents);
+        accumulate_pgfn_contractor_hit(
+            entry,
+            &cols,
+            cmap,
+            &cnpj14,
+            is_principal,
+            valor_cents,
+            row_seq,
+        );
     }
     if let Some(root8) = cnpj_root_8(&cnpj14)
         && known_roots.contains(&root8)
     {
         let entry = stats.by_contractor_root8.entry(root8).or_default();
-        accumulate_pgfn_contractor_hit(entry, &cols, cmap, valor_cents);
+        accumulate_pgfn_contractor_hit(
+            entry,
+            &cols,
+            cmap,
+            &cnpj14,
+            is_principal,
+            valor_cents,
+            row_seq,
+        );
     }
 
     if is_principal
@@ -951,8 +1069,7 @@ pub fn persist_pgfn_stats_db(
     }
 
     let now = utc_now_iso();
-    let ref_year = i64::from(Utc::now().year());
-    let ref_period = format!("{ref_year}-Q3");
+    let (ref_year, ref_period) = parse_pgfn_vintage(source_url, cache_path);
     let src_name = "PGFN — Dívida Ativa da União (Sistema SIDA PJ-only)";
 
     let mut matched_contractors = 0_usize;
@@ -989,7 +1106,12 @@ pub fn persist_pgfn_stats_db(
                 continue;
             };
             matched_contractors += 1;
-            let debt_cents = i64::try_from(hit.total_consolidado_cents).unwrap_or(i64::MAX);
+            let eff_cents_i128 = hit.effective_consolidado_cents();
+            let eff_cnt = hit.effective_inscricoes_count();
+            let debt_cents = i64::try_from(eff_cents_i128).unwrap_or(i64::MAX);
+            let principal_cents_i64 = i64::try_from(hit.principal_consolidado_cents).unwrap_or(i64::MAX);
+            let corresp_cents_i64 = i64::try_from(hit.corresponsavel_consolidado_cents).unwrap_or(i64::MAX);
+            let debt_role = hit.debt_role();
             let sit_vec: Vec<&str> = hit.situacoes.iter().map(String::as_str).collect();
             let first_code = hit
                 .sample_inscricoes
@@ -1000,7 +1122,14 @@ pub fn persist_pgfn_stats_db(
             let overlay = json!({
                 "cnpj_root_8": root8_opt,
                 "pgfn_divida_ativa": {
-                    "inscricoes_count": hit.inscricoes_count,
+                    "inscricoes_count": eff_cnt,
+                    "principal_inscricoes_count": hit.principal_inscricoes_count,
+                    "principal_consolidado_cents": principal_cents_i64,
+                    "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                    "corresponsavel_consolidado_cents": corresp_cents_i64,
+                    "debt_role": debt_role,
+                    "matched_cnpjs_count": hit.matched_cnpjs.len(),
+                    "vintage_period": ref_period,
                     "total_consolidado_brl": total_brl_approx,
                     "total_consolidado_cents": debt_cents,
                     "cnpj_root_8": root8_opt,
@@ -1014,8 +1143,15 @@ pub fn persist_pgfn_stats_db(
                     "issuer": "PGFN",
                     "registry": "SIDA",
                     "code": first_code,
-                    "category": format!("Dívida Ativa SIDA ({} inscrições PJ, {match_scope})", hit.inscricoes_count),
+                    "category": format!("Dívida Ativa SIDA ({eff_cnt} inscrições PJ, {debt_role}, {match_scope})"),
                     "fine_cents": debt_cents,
+                    "principal_inscricoes_count": hit.principal_inscricoes_count,
+                    "principal_consolidado_cents": principal_cents_i64,
+                    "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                    "corresponsavel_consolidado_cents": corresp_cents_i64,
+                    "debt_role": debt_role,
+                    "matched_cnpjs_count": hit.matched_cnpjs.len(),
+                    "vintage_period": ref_period,
                     "cnpj_root_8": root8_opt,
                     "match_scope": match_scope,
                 }],
@@ -1045,10 +1181,16 @@ pub fn persist_pgfn_stats_db(
                 continue;
             };
             matched_osc += 1;
-            let debt_cents = i64::try_from(hit.total_consolidado_cents).unwrap_or(i64::MAX);
+            let debt_cents = i64::try_from(hit.effective_consolidado_cents()).unwrap_or(i64::MAX);
             let overlay = json!({
                 "pgfn_divida_ativa": {
-                    "inscricoes_count": hit.inscricoes_count,
+                    "inscricoes_count": hit.effective_inscricoes_count(),
+                    "principal_inscricoes_count": hit.principal_inscricoes_count,
+                    "principal_consolidado_cents": i64::try_from(hit.principal_consolidado_cents).unwrap_or(i64::MAX),
+                    "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                    "corresponsavel_consolidado_cents": i64::try_from(hit.corresponsavel_consolidado_cents).unwrap_or(i64::MAX),
+                    "debt_role": hit.debt_role(),
+                    "vintage_period": ref_period,
                     "total_consolidado_cents": debt_cents,
                     "total_consolidado_brl": (debt_cents as f64) / 100.0,
                     "cnpj_root_8": cnpj_root_8(&cnpj14),
@@ -2025,7 +2167,11 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert_eq!(stats.pj_total_consolidado_cents, 2_000_050);
 
         let ctr_hit = stats.by_contractor_cnpj.get("12345678000199").expect("semi-join");
-        assert_eq!(ctr_hit.inscricoes_count, 2);
+        assert_eq!(ctr_hit.principal_inscricoes_count, 1);
+        assert_eq!(ctr_hit.corresponsavel_inscricoes_count, 0);
+        assert_eq!(ctr_hit.principal_consolidado_cents, 1_500_050);
+        assert_eq!(ctr_hit.effective_consolidado_cents(), 1_500_050);
+        assert_eq!(ctr_hit.debt_role(), "principal");
         assert!(!stats.by_contractor_cnpj.contains_key("98765432000110"));
 
         let mun_agg = stats
@@ -2186,5 +2332,57 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
             .unwrap();
         assert!(meta.contains("\"cnpj_root_8\":\"12345678\""));
         assert!(meta.contains("\"match_scope\":\"cnpj_root_8\""));
+    }
+
+    #[test]
+    fn pgfn_vintage_parser_and_corresponsavel_only_segregation_work() {
+        assert_eq!(
+            parse_pgfn_vintage(
+                "https://dadosabertos.pgfn.gov.br/2025_trimestre_02/Dados_abertos_Sistema_SIDA.zip",
+                Path::new("/tmp/Dados_abertos_Sistema_SIDA.zip")
+            ),
+            (2025, String::from("2025-Q2"))
+        );
+        assert_eq!(
+            parse_pgfn_vintage(
+                "https://dadosabertos.pgfn.gov.br/Dados.zip",
+                Path::new("data/raw/pgfn/2026_trimestre_03/Dados_abertos_Sistema_SIDA.zip")
+            ),
+            (2026, String::from("2026-Q3"))
+        );
+
+        let cmap = build_pgfn_col_map(
+            "CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUMERO_INSCRICAO;SITUACAO_INSCRICAO;VALOR_CONSOLIDADO",
+        )
+        .expect("cmap");
+        let known_cnpjs: HashSet<String> = [String::from("55555555000155")].into_iter().collect();
+        let known_roots: HashSet<String> = known_cnpjs
+            .iter()
+            .filter_map(|c| cnpj_root_8(c))
+            .collect();
+        let mut stats = PgfnStreamStats::default();
+        // Linha corresponsável repetida não soma em dobro
+        process_pgfn_csv_line_with_roots(
+            "55.555.555/0001-55;J;Corresponsável;PE;RECIFE;7777;ATIVA;9000.00",
+            cmap,
+            &known_cnpjs,
+            &known_roots,
+            &mut stats,
+        );
+        process_pgfn_csv_line_with_roots(
+            "55.555.555/0001-55;J;Corresponsável;PE;RECIFE;7777;ATIVA;9000.00",
+            cmap,
+            &known_cnpjs,
+            &known_roots,
+            &mut stats,
+        );
+        let hit = stats
+            .by_contractor_cnpj
+            .get("55555555000155")
+            .expect("corresp");
+        assert_eq!(hit.principal_inscricoes_count, 0);
+        assert_eq!(hit.corresponsavel_inscricoes_count, 1);
+        assert_eq!(hit.corresponsavel_consolidado_cents, 900_000);
+        assert_eq!(hit.debt_role(), "corresponsavel_only");
     }
 }

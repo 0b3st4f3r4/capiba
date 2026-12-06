@@ -22,9 +22,9 @@ const IBGE_IDEB_2023_BASE: &str =
 const IBGE_IDEB_HIST_BASE: &str =
     "https://servicodados.ibge.gov.br/api/v1/pesquisas/40/periodos/2017|2019|2021|2023/indicadores/78187|78192/resultados";
 const IBGE_SIM_2022_BASE: &str =
-    "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2022/indicadores/30279/resultados";
+    "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2022/indicadores/30279|78159|78160/resultados";
 const IBGE_SIM_HIST_BASE: &str =
-    "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2019|2020|2021|2022/indicadores/30279/resultados";
+    "https://servicodados.ibge.gov.br/api/v1/pesquisas/39/periodos/2019|2020|2021|2022/indicadores/30279|78159|78160/resultados";
 const IBGE_PIB_2021_BASE: &str =
     "https://servicodados.ibge.gov.br/api/v1/pesquisas/38/periodos/2021/indicadores/47001/resultados";
 const IBGE_RENDA_2022_ALL_URL: &str =
@@ -38,6 +38,10 @@ pub struct CityOutcomeMetrics {
     pub ideb_anos_iniciais: Option<f64>,
     pub ideb_anos_finais: Option<f64>,
     pub taxa_mortalidade_infantil: Option<f64>,
+    #[serde(default)]
+    pub sinasc_nascidos_vivos: Option<f64>,
+    #[serde(default)]
+    pub sim_obitos_infantis: Option<f64>,
     pub pib_per_capita_brl: Option<f64>,
 }
 
@@ -47,6 +51,8 @@ impl CityOutcomeMetrics {
             self.ideb_anos_iniciais.is_some(),
             self.ideb_anos_finais.is_some(),
             self.taxa_mortalidade_infantil.is_some(),
+            self.sinasc_nascidos_vivos.is_some(),
+            self.sim_obitos_infantis.is_some(),
             self.pib_per_capita_brl.is_some(),
         ]
         .into_iter()
@@ -177,6 +183,8 @@ pub(crate) fn classify_city_outcomes_payloads(
         combined.extend_from_slice(b);
         let m = parse_ibge_pesquisa_map(b, "2022");
         metrics.taxa_mortalidade_infantil = m.get(&(30279, ibge6.to_owned())).copied();
+        metrics.sinasc_nascidos_vivos = m.get(&(78159, ibge6.to_owned())).copied();
+        metrics.sim_obitos_infantis = m.get(&(78160, ibge6.to_owned())).copied();
     }
     if let Some(b) = b_pib {
         combined.extend_from_slice(b);
@@ -231,13 +239,15 @@ pub fn persist_city_outcomes_db(
             metric_value_x10000 = excluded.metric_value_x10000,
             updated_at = excluded.updated_at";
     let mut cnt = 0_usize;
-    if let Some(v) = m.ideb_anos_iniciais {
+    if let Some(v) = m.ideb_anos_iniciais
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
         tx.execute(
             sql,
             &[
                 SqlParam::from(mun_tid),
                 SqlParam::from("ideb_anos_iniciais"),
-                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from(scaled),
                 SqlParam::from("nota_0_10"),
                 SqlParam::from(2023_i64),
                 SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
@@ -247,13 +257,15 @@ pub fn persist_city_outcomes_db(
         )?;
         cnt += 1;
     }
-    if let Some(v) = m.ideb_anos_finais {
+    if let Some(v) = m.ideb_anos_finais
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
         tx.execute(
             sql,
             &[
                 SqlParam::from(mun_tid),
                 SqlParam::from("ideb_anos_finais"),
-                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from(scaled),
                 SqlParam::from("nota_0_10"),
                 SqlParam::from(2023_i64),
                 SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública 2023 (Oficial)"),
@@ -263,13 +275,15 @@ pub fn persist_city_outcomes_db(
         )?;
         cnt += 1;
     }
-    if let Some(v) = m.taxa_mortalidade_infantil {
+    if let Some(v) = m.taxa_mortalidade_infantil
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
         tx.execute(
             sql,
             &[
                 SqlParam::from(mun_tid),
                 SqlParam::from("taxa_mortalidade_infantil"),
-                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from(scaled),
                 SqlParam::from("obitos_por_1000_nv"),
                 SqlParam::from(2022_i64),
                 SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil 2022 (Oficial)"),
@@ -279,13 +293,51 @@ pub fn persist_city_outcomes_db(
         )?;
         cnt += 1;
     }
-    if let Some(v) = m.pib_per_capita_brl {
+    if let Some(v) = m.sinasc_nascidos_vivos
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("sinasc_nascidos_vivos"),
+                SqlParam::from(scaled),
+                SqlParam::from("nascidos_vivos"),
+                SqlParam::from(2022_i64),
+                SqlParam::from("DataSUS SINASC / IBGE Pesquisas — Nascidos Vivos (Oficial)"),
+                SqlParam::from(IBGE_SIM_2022_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
+        cnt += 1;
+    }
+    if let Some(v) = m.sim_obitos_infantis
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
+        tx.execute(
+            sql,
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from("sim_obitos_infantis"),
+                SqlParam::from(scaled),
+                SqlParam::from("obitos"),
+                SqlParam::from(2022_i64),
+                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)"),
+                SqlParam::from(IBGE_SIM_2022_BASE),
+                SqlParam::from(now),
+            ],
+        )?;
+        cnt += 1;
+    }
+    if let Some(v) = m.pib_per_capita_brl
+        && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+    {
         tx.execute(
             sql,
             &[
                 SqlParam::from(mun_tid),
                 SqlParam::from("pib_per_capita_brl"),
-                SqlParam::from(crate::common::scale_metric_x10000(v)),
+                SqlParam::from(scaled),
                 SqlParam::from("BRL"),
                 SqlParam::from(2021_i64),
                 SqlParam::from("IBGE Contas Municipais — PIB per capita 2021 (Oficial)"),
@@ -622,18 +674,22 @@ pub async fn sync_outcomes_batch_db(
                     ideb_anos_iniciais: m_ideb_hist.get(&(78187, ibge6.to_owned(), 2023)).copied(),
                     ideb_anos_finais: m_ideb_hist.get(&(78192, ibge6.to_owned(), 2023)).copied(),
                     taxa_mortalidade_infantil: m_sim_hist.get(&(30279, ibge6.to_owned(), 2022)).copied(),
+                    sinasc_nascidos_vivos: m_sim_hist.get(&(78159, ibge6.to_owned(), 2022)).copied(),
+                    sim_obitos_infantis: m_sim_hist.get(&(78160, ibge6.to_owned(), 2022)).copied(),
                     pib_per_capita_brl: m_pib.get(&(47001, ibge6.to_owned())).copied(),
                 };
                 let mut n = persist_city_outcomes_db(tx, tid, &m, &now)?;
                 for yr in [2017_i64, 2019, 2021] {
                     for (ind_id, key) in [(78187_i64, "ideb_anos_iniciais"), (78192, "ideb_anos_finais")] {
-                        if let Some(&v) = m_ideb_hist.get(&(ind_id, ibge6.to_owned(), yr)) {
+                        if let Some(&v) = m_ideb_hist.get(&(ind_id, ibge6.to_owned(), yr))
+                            && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+                        {
                             tx.execute(
                                 hist_ind_sql,
                                 &[
                                     SqlParam::from(tid),
                                     SqlParam::from(key),
-                                    SqlParam::Int(crate::common::scale_metric_x10000(v)),
+                                    SqlParam::Int(scaled),
                                     SqlParam::from("nota_0_10"),
                                     SqlParam::Int(yr),
                                     SqlParam::from("INEP / IBGE Pesquisas — IDEB Rede Pública (Oficial)"),
@@ -646,23 +702,47 @@ pub async fn sync_outcomes_batch_db(
                     }
                 }
                 for yr in [2019_i64, 2020, 2021] {
-                    if let Some(&v) = m_sim_hist.get(&(30279, ibge6.to_owned(), yr)) {
-                        tx.execute(
-                            hist_ind_sql,
-                            &[
-                                SqlParam::from(tid),
-                                SqlParam::from("taxa_mortalidade_infantil"),
-                                SqlParam::Int(crate::common::scale_metric_x10000(v)),
-                                SqlParam::from("obitos_por_1000_nv"),
-                                SqlParam::Int(yr),
-                                SqlParam::from("DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)"),
-                                SqlParam::from(IBGE_SIM_HIST_BASE),
-                                SqlParam::from(&now),
-                            ],
-                        )?;
-                        n += 1;
+                    for (ind_id, key, unit, src) in [
+                        (
+                            30279_i64,
+                            "taxa_mortalidade_infantil",
+                            "obitos_por_1000_nv",
+                            "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)",
+                        ),
+                        (
+                            78159_i64,
+                            "sinasc_nascidos_vivos",
+                            "nascidos_vivos",
+                            "DataSUS SINASC / IBGE Pesquisas — Nascidos Vivos (Oficial)",
+                        ),
+                        (
+                            78160_i64,
+                            "sim_obitos_infantis",
+                            "obitos",
+                            "DataSUS SIM / IBGE Pesquisas — Mortalidade Infantil (Oficial)",
+                        ),
+                    ] {
+                        if let Some(&v) = m_sim_hist.get(&(ind_id, ibge6.to_owned(), yr))
+                            && let Some(scaled) = crate::common::checked_scale_metric_x10000(v)
+                        {
+                            tx.execute(
+                                hist_ind_sql,
+                                &[
+                                    SqlParam::from(tid),
+                                    SqlParam::from(key),
+                                    SqlParam::Int(scaled),
+                                    SqlParam::from(unit),
+                                    SqlParam::Int(yr),
+                                    SqlParam::from(src),
+                                    SqlParam::from(IBGE_SIM_HIST_BASE),
+                                    SqlParam::from(&now),
+                                ],
+                            )?;
+                            n += 1;
+                        }
                     }
                 }
+                let vintage_tag = &chunk_hash[..chunk_hash.len().min(12)];
                 if n > 0 {
                     with_outcomes += 1;
                     indicators_inserted += n;
@@ -671,13 +751,13 @@ pub async fn sync_outcomes_batch_db(
                         tid,
                         "C",
                         "inep_ideb_snis_sim",
-                        "Resultados Reais — IDEB (2017–2023), Mortalidade Infantil (2019–2022) e PIB per capita",
+                        "Resultados Reais — IDEB (2017–2023), SINASC/SIM (2019–2022) e PIB per capita",
                         "ingested",
                         Some(2023),
                         n as i64,
                         Some(IBGE_IDEB_HIST_BASE),
                         Some(&chunk_hash),
-                        &format!("{n} indicadores reais de resultado (série multi-ano IBGE/INEP/SIM) ingeridos."),
+                        &format!("{n} indicadores reais (IBGE/INEP/SINASC/SIM); vintage_sha256={vintage_tag}; ingested_at={now}."),
                         &now,
                     )?;
                 } else {
@@ -752,6 +832,19 @@ mod tests {
         assert_eq!(parsed.get(&(78187, String::from("261160"), 2023)), Some(&5.6));
         assert_eq!(parsed.get(&(78192, String::from("261160"), 2019)), None);
         assert_eq!(parsed.get(&(78192, String::from("261160"), 2021)), Some(&4.7));
+
+        let sim_raw = br#"[
+            {"id": 30279, "res": [{"localidade": "261160", "res": {"2022": "11.5"}}]},
+            {"id": 78159, "res": [{"localidade": "261160", "res": {"2022": "18250"}}]},
+            {"id": 78160, "res": [{"localidade": "261160", "res": {"2022": "210"}}]}
+        ]"#;
+        let sim_out = classify_city_outcomes_payloads(None, Some(sim_raw), None, "261160", IBGE_SIM_2022_BASE);
+        let OfficialFetchOutcome::Ingested { items, .. } = sim_out else {
+            panic!("esperado Ingested para SINASC/SIM");
+        };
+        assert_eq!(items.taxa_mortalidade_infantil, Some(11.5));
+        assert_eq!(items.sinasc_nascidos_vivos, Some(18250.0));
+        assert_eq!(items.sim_obitos_infantis, Some(210.0));
     }
 }
 

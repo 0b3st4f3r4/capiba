@@ -17,6 +17,7 @@ use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::common::csv::{
@@ -61,14 +62,19 @@ pub struct AnatelMovelStats {
     pub lte_5g_by_ibge: HashMap<String, i64>,
 }
 
+fn max_allowed_anatel_year() -> u32 {
+    (chrono::Utc::now().year() + 1).max(2026) as u32
+}
+
 fn extract_year_sem_rank(name: &str) -> (u32, u32) {
+    let max_yr = max_allowed_anatel_year();
     let bytes = name.as_bytes();
     let mut best_yr = 0_u32;
     for w in bytes.windows(4) {
         if w.iter().all(u8::is_ascii_digit)
             && let Ok(s) = std::str::from_utf8(w)
             && let Ok(yr) = s.parse::<u32>()
-            && (2015..=2035).contains(&yr)
+            && (1990..=max_yr).contains(&yr)
             && yr > best_yr
         {
             best_yr = yr;
@@ -117,6 +123,7 @@ pub(crate) fn select_latest_anatel_zip_entry(
 }
 
 fn find_latest_ym_column(hdr_cols: &[String]) -> Option<(usize, i64, String)> {
+    let max_yr = i64::from(max_allowed_anatel_year());
     let mut best: Option<(String, usize, i64)> = None;
     for (idx, raw) in hdr_cols.iter().enumerate() {
         let t = raw.trim().trim_start_matches('\u{feff}');
@@ -125,7 +132,7 @@ fn find_latest_ym_column(hdr_cols: &[String]) -> Option<(usize, i64, String)> {
             && parts[0].len() == 4
             && parts[1].len() == 2
             && let (Ok(yr), Ok(m)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>())
-            && (2015..=2035).contains(&yr)
+            && (1990..=max_yr).contains(&yr)
             && (1..=12).contains(&m)
         {
             let key = format!("{yr:04}-{m:02}");
@@ -222,10 +229,14 @@ pub(crate) fn stream_parse_anatel_fixa<R: BufRead>(reader: &mut R) -> StoreResul
         if ibge.len() != 7 {
             continue;
         }
-        let yr = i_ano
+        let max_yr = i64::from(max_allowed_anatel_year());
+        let Some(yr) = i_ano
             .and_then(|i| cols.get(i))
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(2026);
+            .filter(|y| (1990..=max_yr).contains(y))
+        else {
+            continue;
+        };
         let mes = i_mes
             .and_then(|i| cols.get(i))
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -348,10 +359,14 @@ pub(crate) fn stream_parse_anatel_movel<R: BufRead>(reader: &mut R) -> StoreResu
         if ibge.len() != 7 {
             continue;
         }
-        let yr = i_ano
+        let max_yr = i64::from(max_allowed_anatel_year());
+        let Some(yr) = i_ano
             .and_then(|i| cols.get(i))
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(2026);
+            .filter(|y| (1990..=max_yr).contains(y))
+        else {
+            continue;
+        };
         let mes = i_mes
             .and_then(|i| cols.get(i))
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -507,7 +522,12 @@ pub async fn sync_anatel_db(
         }
     }
 
-    let ref_year = fixa_stats.year.max(movel_stats.year).max(2026);
+    let detected_year = fixa_stats.year.max(movel_stats.year);
+    let ref_year = if detected_year > 0 {
+        detected_year
+    } else {
+        i64::from(chrono::Utc::now().year())
+    };
     let ref_period = if !fixa_stats.period.is_empty() {
         fixa_stats.period.clone()
     } else {
@@ -891,6 +911,58 @@ mod tests {
             )
             .unwrap();
         assert!(omitted.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn anatel_preserves_2025_and_accepts_dynamic_next_year_without_forcing_2026() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("capiba-anatel-yr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache = tmp.join("anatel");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+
+        let make_zip = |path: &std::path::Path, entry: &str, content: &str| {
+            let f = std::fs::File::create(path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(content.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+        make_zip(
+            &cache.join("acessos_banda_larga_fixa.zip"),
+            "Acessos_Banda_Larga_Fixa_2025_Colunas.csv",
+            "Ano;Código IBGE Município;2025-12\n2025;2611606;1000\n",
+        );
+        make_zip(
+            &cache.join("acessos_telefonia_movel.zip"),
+            "Acessos_Telefonia_Movel_2025_2S_Colunas.csv",
+            "Ano;Código IBGE Município;Tecnologia Geração;2025-12\n2025;2611606;5G;2000\n",
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rep = rt.block_on(sync_anatel_db(&db, &tmp, false, false)).expect("sync");
+        assert_eq!(rep.reference_year, Some(2025));
+
+        let next_yr = max_allowed_anatel_year();
+        let next_hdr = format!("{next_yr}-03");
+        let parsed_col = find_latest_ym_column(&[String::from("Código IBGE Município"), next_hdr.clone()]);
+        assert_eq!(parsed_col.map(|(_, y, _)| y), Some(i64::from(next_yr)));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
