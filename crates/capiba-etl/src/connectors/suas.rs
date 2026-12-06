@@ -7,7 +7,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::ProvenanceMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -20,7 +20,9 @@ use crate::common::csv::{
 };
 use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir};
-use crate::common::provenance::AxisBSyncReport;
+use crate::common::provenance::{
+    AxisBSyncReport, OfficialFetchOutcome, record_outcome_provenance_with_meta_db,
+};
 
 pub const CADSUAS_FORM_URL: &str =
     "http://aplicacoes.mds.gov.br/cadsuas/visualizarConsultaExterna.html";
@@ -32,6 +34,33 @@ pub const CADSUAS_DETAIL_URL: &str =
 /// Limite de consultas detalhadas de endereço CadSUAS (`aba=endereco_contatos`) por UF em
 /// municípios ativos para manter o tempo de sincronização rápido e respeitoso ao servidor MDS.
 const MAX_CADSUAS_DETAIL_ENRICH_PER_UF: usize = 80;
+/// Teto defensivo de páginas DisplayTag por tipo de equipamento em uma UF.
+const MAX_CADSUAS_PAGES_PER_KIND: usize = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CachedCadsuasUfResult {
+    units: Vec<SuasUnitRecord>,
+    #[serde(default)]
+    is_truncated: bool,
+    #[serde(default)]
+    truncation_reasons: Vec<String>,
+}
+
+fn decode_cached_cadsuas_uf(raw: &[u8]) -> Option<CachedCadsuasUfResult> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(res) = serde_json::from_slice::<CachedCadsuasUfResult>(raw) {
+        return Some(res);
+    }
+    serde_json::from_slice::<Vec<SuasUnitRecord>>(raw)
+        .ok()
+        .map(|units| CachedCadsuasUfResult {
+            units,
+            is_truncated: false,
+            truncation_reasons: Vec::new(),
+        })
+}
 
 // =========================================================================
 // 1. SAGI / MDS — CadSUAS / Censo SUAS (CRAS, CREAS, Centro POP)
@@ -377,10 +406,31 @@ async fn fetch_cadsuas_uf_live(
     client: &reqwest::Client,
     uf: &str,
     active_ibge6: &HashSet<String>,
-) -> Result<Vec<SuasUnitRecord>, String> {
+) -> Result<CachedCadsuasUfResult, String> {
+    fetch_cadsuas_uf_live_with_endpoints(
+        client,
+        uf,
+        active_ibge6,
+        CADSUAS_FORM_URL,
+        CADSUAS_SEARCH_URL,
+        CADSUAS_DETAIL_URL,
+        MAX_CADSUAS_PAGES_PER_KIND,
+    )
+    .await
+}
+
+async fn fetch_cadsuas_uf_live_with_endpoints(
+    client: &reqwest::Client,
+    uf: &str,
+    active_ibge6: &HashSet<String>,
+    form_url: &str,
+    search_url: &str,
+    detail_url: &str,
+    max_pages_cap: usize,
+) -> Result<CachedCadsuasUfResult, String> {
     // 1. Inicializa sessão CadSUAS e captura JSESSIONID
     let init_resp = client
-        .get(CADSUAS_FORM_URL)
+        .get(form_url)
         .send()
         .await
         .map_err(|e| format!("Falha ao abrir sessão CadSUAS: {e}"))?;
@@ -398,6 +448,11 @@ async fn fetch_cadsuas_uf_live(
 
     let mut units: Vec<SuasUnitRecord> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut is_truncated = false;
+    let mut truncation_reasons: Vec<String> = Vec::new();
+    let mut any_tipo_page1_ok = false;
+    let mut first_page1_err: Option<String> = None;
+    let mut failed_page1_reasons: Vec<String> = Vec::new();
 
     for &(tipo_code, kind_label) in &[
         ("05", "CRAS"),
@@ -407,9 +462,10 @@ async fn fetch_cadsuas_uf_live(
     ] {
         let mut page = 1_usize;
         let mut max_pages = 1_usize;
-        while page <= max_pages && page <= 120 {
+        let mut hit_fetch_error = false;
+        while page <= max_pages && page <= max_pages_cap {
             let url = format!(
-                "{CADSUAS_SEARCH_URL}?consultaExternaHelper.tipoBusca=ent&consultaExternaHelper.endereco.municipio.uf.sigla={uf}&consultaExternaHelper.endereco.municipio.id=&consultaExternaHelper.tipoEntidade.id={tipo_code}&d-5461696-p={page}"
+                "{search_url}?consultaExternaHelper.tipoBusca=ent&consultaExternaHelper.endereco.municipio.uf.sigla={uf}&consultaExternaHelper.endereco.municipio.id=&consultaExternaHelper.tipoEntidade.id={tipo_code}&d-5461696-p={page}"
             );
             let mut req = client.get(&url);
             if !cookie.is_empty() {
@@ -417,16 +473,66 @@ async fn fetch_cadsuas_uf_live(
             }
             let resp = match req.send().await {
                 Ok(r) if r.status().is_success() => r,
-                Ok(r) => return Err(format!("CadSUAS UF={uf} tipo={tipo_code} p={page} HTTP {}", r.status())),
-                Err(e) => return Err(format!("CadSUAS UF={uf} tipo={tipo_code} p={page} erro: {e}")),
+                Ok(r) => {
+                    let msg = format!("CadSUAS UF={uf} tipo={tipo_code} p={page} HTTP {}", r.status());
+                    if page > 1 {
+                        is_truncated = true;
+                        truncation_reasons.push(format!(
+                            "mid_pagination_error(tipo={tipo_code},page={page},status={})",
+                            r.status()
+                        ));
+                    } else {
+                        if first_page1_err.is_none() {
+                            first_page1_err = Some(msg.clone());
+                        }
+                        failed_page1_reasons.push(format!(
+                            "page1_http_error(tipo={tipo_code},status={})",
+                            r.status()
+                        ));
+                    }
+                    hit_fetch_error = true;
+                    break;
+                }
+                Err(e) => {
+                    let msg = format!("CadSUAS UF={uf} tipo={tipo_code} p={page} erro: {e}");
+                    if page > 1 {
+                        is_truncated = true;
+                        truncation_reasons.push(format!(
+                            "mid_pagination_error(tipo={tipo_code},page={page})"
+                        ));
+                    } else {
+                        if first_page1_err.is_none() {
+                            first_page1_err = Some(msg);
+                        }
+                        failed_page1_reasons.push(format!("page1_fetch_error(tipo={tipo_code})"));
+                    }
+                    hit_fetch_error = true;
+                    break;
+                }
             };
-            let html = resp
-                .text()
-                .await
-                .map_err(|e| format!("Erro leitura HTML CadSUAS: {e}"))?;
+            let html = match resp.text().await {
+                Ok(text) => text,
+                Err(e) => {
+                    let msg = format!("Erro leitura HTML CadSUAS: {e}");
+                    if page > 1 {
+                        is_truncated = true;
+                        truncation_reasons.push(format!(
+                            "mid_pagination_html_error(tipo={tipo_code},page={page})"
+                        ));
+                    } else {
+                        if first_page1_err.is_none() {
+                            first_page1_err = Some(msg);
+                        }
+                        failed_page1_reasons.push(format!("page1_html_error(tipo={tipo_code})"));
+                    }
+                    hit_fetch_error = true;
+                    break;
+                }
+            };
             if page == 1 {
-                max_pages = parse_cadsuas_total_pages(&html);
+                any_tipo_page1_ok = true;
             }
+            max_pages = max_pages.max(parse_cadsuas_total_pages(&html));
             let page_rows = parse_cadsuas_list_html(&html, kind_label);
             if page_rows.is_empty() {
                 break;
@@ -438,10 +544,24 @@ async fn fetch_cadsuas_uf_live(
             }
             page += 1;
         }
+        if !hit_fetch_error && page > max_pages_cap && max_pages > max_pages_cap {
+            is_truncated = true;
+            truncation_reasons.push(format!(
+                "pagination_cap_{max_pages_cap}(tipo={tipo_code},max_pages={max_pages})"
+            ));
+        }
+    }
+
+    if !any_tipo_page1_ok {
+        return Err(first_page1_err.unwrap_or_else(|| format!("CadSUAS UF={uf} sem resposta válida")));
+    }
+    if !failed_page1_reasons.is_empty() {
+        is_truncated = true;
+        truncation_reasons.extend(failed_page1_reasons);
     }
 
     // 2. Enriquece endereço/bairro/CEP/telefone para equipamentos de municípios ativos (lotes de 4)
-    let enrich_indices: Vec<usize> = units
+    let all_enrich_indices: Vec<usize> = units
         .iter()
         .enumerate()
         .filter(|(_, u)| {
@@ -451,17 +571,26 @@ async fn fetch_cadsuas_uf_live(
                     .is_some_and(|c| active_ibge6.contains(c))
         })
         .map(|(i, _)| i)
-        .take(MAX_CADSUAS_DETAIL_ENRICH_PER_UF)
         .collect();
+    if all_enrich_indices.len() > MAX_CADSUAS_DETAIL_ENRICH_PER_UF {
+        is_truncated = true;
+        truncation_reasons.push(format!(
+            "detail_enrich_cap_{MAX_CADSUAS_DETAIL_ENRICH_PER_UF}(eligible={})",
+            all_enrich_indices.len()
+        ));
+    }
+    let enrich_indices =
+        &all_enrich_indices[..all_enrich_indices.len().min(MAX_CADSUAS_DETAIL_ENRICH_PER_UF)];
 
     for chunk in enrich_indices.chunks(4) {
         let fetch_one = |idx: Option<usize>| {
             let c = client.clone();
             let ck = cookie.clone();
             let codigo = idx.and_then(|i| units[i].cadsuas_codigo.clone());
+            let base = detail_url.to_owned();
             async move {
                 let code = codigo?;
-                let url = format!("{CADSUAS_DETAIL_URL}?aba=endereco_contatos&codigo={code}");
+                let url = format!("{base}?aba=endereco_contatos&codigo={code}");
                 let mut req = c.get(&url);
                 if !ck.is_empty() {
                     req = req.header(reqwest::header::COOKIE, &ck);
@@ -490,7 +619,11 @@ async fn fetch_cadsuas_uf_live(
         }
     }
 
-    Ok(units)
+    Ok(CachedCadsuasUfResult {
+        units,
+        is_truncated,
+        truncation_reasons,
+    })
 }
 
 /// Sincroniza equipamentos públicos reais do SUAS (CRAS, CREAS, CREAS Regional e Centro POP)
@@ -532,6 +665,7 @@ pub async fn sync_suas_mds_db(
     let mut all_units: Vec<SuasUnitRecord> = Vec::new();
     let mut payload_hashes: Vec<String> = Vec::new();
     let mut ufs_ok: HashSet<String> = HashSet::new();
+    let mut uf_truncations: HashMap<String, Vec<String>> = HashMap::new();
     let mut ufs_failed: Vec<String> = Vec::new();
     let mut used_cache_path: Option<String> = None;
 
@@ -584,11 +718,13 @@ pub async fn sync_suas_mds_db(
             let uf_file = cache_dir.join(format!("cadsuas_{}.json", uf.to_lowercase()));
             if uf_file.exists()
                 && let Ok(raw) = std::fs::read(&uf_file)
-                && let Ok(cached_units) = serde_json::from_slice::<Vec<SuasUnitRecord>>(&raw)
-                && !raw.is_empty()
+                && let Some(cached) = decode_cached_cadsuas_uf(&raw)
             {
                 payload_hashes.push(sha256_hex(&raw));
-                all_units.extend(cached_units);
+                if cached.is_truncated {
+                    uf_truncations.insert(uf.clone(), cached.truncation_reasons);
+                }
+                all_units.extend(cached.units);
                 ufs_ok.insert(uf.clone());
                 used_cache_path = Some(uf_file.display().to_string());
                 continue;
@@ -607,7 +743,10 @@ pub async fn sync_suas_mds_db(
                             StoreError::BadRequest(format!("Erro ao renomear cache CadSUAS: {e}"))
                         })?;
                         payload_hashes.push(sha256_hex(&json_bytes));
-                        all_units.extend(fetched);
+                        if fetched.is_truncated {
+                            uf_truncations.insert(uf.clone(), fetched.truncation_reasons);
+                        }
+                        all_units.extend(fetched.units);
                         ufs_ok.insert(uf.clone());
                         used_cache_path = Some(uf_file.display().to_string());
                     }
@@ -731,55 +870,95 @@ pub async fn sync_suas_mds_db(
 
         for m in &targets.list {
             let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
+            let trunc_reasons = uf_truncations.get(&m.uf);
+            let is_uf_truncated = trunc_reasons.is_some();
+            let uf_complete = ufs_ok.contains(&m.uf) && !is_uf_truncated;
+            let meta = ProvenanceMeta {
+                source_total_records: (cnt > 0 || uf_complete).then_some(cnt as i64),
+                is_truncated: is_uf_truncated,
+                reference_period: (cnt > 0 || uf_complete).then_some("2026"),
+                is_provisional: false,
+                budget_basis: None,
+            };
             if cnt > 0 {
                 muns_ingested += 1;
-                upsert_data_provenance_db(
-                    tx,
-                    &m.id,
-                    "B",
-                    "censo_suas_mds",
-                    source_label,
-                    "ingested",
-                    Some(2026),
-                    cnt as i64,
-                    Some(CADSUAS_FORM_URL),
-                    combined_hash.as_deref(),
-                    &format!(
+                let detail = if let Some(reasons) = trunc_reasons {
+                    format!(
+                        "{cnt} equipamentos reais do SUAS (CRAS/CREAS/Centro POP) ingeridos via CadSUAS/MDS (coleta UF {} truncada: {}).",
+                        m.uf,
+                        reasons.join("; ")
+                    )
+                } else {
+                    format!(
                         "{cnt} equipamentos reais do SUAS (CRAS/CREAS/Centro POP) ingeridos via CadSUAS/MDS."
-                    ),
-                    &now,
-                )?;
-            } else if ufs_ok.contains(&m.uf) {
-                muns_measured_zero += 1;
-                upsert_data_provenance_db(
+                    )
+                };
+                let outcome = OfficialFetchOutcome::Ingested {
+                    items: cnt,
+                    reference_year: Some(2026),
+                    source_url: String::from(CADSUAS_FORM_URL),
+                    payload_sha256: combined_hash.clone().unwrap_or_default(),
+                    detail,
+                };
+                record_outcome_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
                     "censo_suas_mds",
                     source_label,
-                    "measured_zero",
-                    Some(2026),
-                    0,
-                    Some(CADSUAS_FORM_URL),
-                    combined_hash.as_deref(),
-                    "Consulta oficial ao CadSUAS/MDS concluída (HTTP 200) com 0 unidades CRAS/CREAS/Centro POP registradas para este município (zero medido).",
+                    &outcome,
+                    |&n| n as i64,
                     &now,
+                    &meta,
+                )?;
+            } else if uf_complete {
+                muns_measured_zero += 1;
+                let outcome: OfficialFetchOutcome<usize> = OfficialFetchOutcome::MeasuredZero {
+                    reference_year: Some(2026),
+                    source_url: String::from(CADSUAS_FORM_URL),
+                    payload_sha256: combined_hash.clone().unwrap_or_default(),
+                    detail: String::from(
+                        "Consulta oficial ao CadSUAS/MDS concluída (HTTP 200) com 0 unidades CRAS/CREAS/Centro POP registradas para este município (zero medido).",
+                    ),
+                };
+                record_outcome_provenance_with_meta_db(
+                    tx,
+                    &m.id,
+                    "B",
+                    "censo_suas_mds",
+                    source_label,
+                    &outcome,
+                    |_| 0,
+                    &now,
+                    &meta,
                 )?;
             } else {
                 muns_unavail += 1;
-                upsert_data_provenance_db(
+                let detail = if let Some(reasons) = trunc_reasons {
+                    format!(
+                        "Coleta CadSUAS/MDS para UF {} foi truncada ({}); 0 unidades localizadas para este município, não sendo possível certificar zero medido.",
+                        m.uf,
+                        reasons.join("; ")
+                    )
+                } else {
+                    String::from(
+                        "Modo offline sem cache local em data/raw/suas/ ou indisponibilidade temporária do CadSUAS/MDS.",
+                    )
+                };
+                let outcome: OfficialFetchOutcome<usize> = OfficialFetchOutcome::SourceUnavailable {
+                    source_url: String::from(CADSUAS_FORM_URL),
+                    detail,
+                };
+                record_outcome_provenance_with_meta_db(
                     tx,
                     &m.id,
                     "B",
                     "censo_suas_mds",
                     source_label,
-                    "source_unavailable",
-                    None,
-                    0,
-                    Some(CADSUAS_FORM_URL),
-                    None,
-                    "Modo offline sem cache local em data/raw/suas/ ou indisponibilidade temporária do CadSUAS/MDS.",
+                    &outcome,
+                    |_| 0,
                     &now,
+                    &meta,
                 )?;
             }
         }
@@ -802,9 +981,23 @@ pub async fn sync_suas_mds_db(
     };
 
     let detail = if status == "source_unavailable" {
+        let mut trunc_desc: Vec<String> = uf_truncations
+            .iter()
+            .map(|(uf, r)| format!("{uf} ({})", r.join("; ")))
+            .collect();
+        trunc_desc.sort();
         format!(
-            "Nenhum dado SUAS obtido (UFs indisponíveis: {}; verifique conectividade ou coloque CSV oficial em {}).",
-            ufs_failed.join(", "),
+            "Nenhum dado SUAS obtido (UFs indisponíveis: {}; UFs truncadas: {}; verifique conectividade ou coloque CSV oficial em {}).",
+            if ufs_failed.is_empty() {
+                String::from("nenhuma")
+            } else {
+                ufs_failed.join(", ")
+            },
+            if trunc_desc.is_empty() {
+                String::from("nenhuma")
+            } else {
+                trunc_desc.join(", ")
+            },
             cache_dir.display()
         )
     } else {
@@ -988,6 +1181,218 @@ mod tests {
         assert_eq!(sp_prov, "measured_zero");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sync_suas_mds_truncated_cache_never_emits_measured_zero() {
+        let (base, db) = setup_axis_b_test_db("suas_truncated");
+        let raw_dir = base.join("raw");
+        let suas_dir = raw_dir.join("suas");
+        std::fs::create_dir_all(&suas_dir).expect("mkdir suas");
+
+        // Cache PE truncado contendo apenas 1 unidade em Recife e nenhuma em outros municípios da UF
+        let cached_pe = json!({
+            "units": [
+                {
+                    "identificador": "26116004478",
+                    "cadsuas_codigo": "136224",
+                    "name": "CRAS Campina do Barreto",
+                    "suas_kind": "CRAS",
+                    "uf": "PE",
+                    "municipio": "RECIFE",
+                    "ibge_code": "261160",
+                    "address": null,
+                    "bairro": "Campina do Barreto",
+                    "cep": null,
+                    "phone": null,
+                    "lat": null,
+                    "lon": null
+                }
+            ],
+            "is_truncated": true,
+            "truncation_reasons": ["pagination_cap_120(tipo=05,max_pages=135)"]
+        });
+        std::fs::write(
+            suas_dir.join("cadsuas_pe.json"),
+            serde_json::to_vec_pretty(&cached_pe).expect("json"),
+        )
+        .expect("write pe cache");
+
+        // Cache SP truncado e vazio -> Jamais deve emitir MeasuredZero!
+        let cached_sp = json!({
+            "units": [],
+            "is_truncated": true,
+            "truncation_reasons": ["mid_pagination_error(tipo=05,page=2,status=500)"]
+        });
+        std::fs::write(
+            suas_dir.join("cadsuas_sp.json"),
+            serde_json::to_vec_pretty(&cached_sp).expect("json"),
+        )
+        .expect("write sp cache");
+
+        let rep_pe = sync_suas_mds(&db, &raw_dir, Some("PE"), false)
+            .await
+            .expect("sync pe");
+        assert_eq!(rep_pe.status, "ingested");
+        assert_eq!(rep_pe.municipalities_measured_zero, 0);
+
+        let conn = open_connection(&db).expect("open");
+        let (pe_status, pe_trunc, pe_detail): (String, i64, String) = conn
+            .query_row(
+                "SELECT status, is_truncated, detail FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'censo_suas_mds'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("pe prov");
+        assert_eq!(pe_status, "ingested");
+        assert_eq!(pe_trunc, 1);
+        assert!(pe_detail.contains("pagination_cap_120"));
+
+        let rep_sp = sync_suas_mds(&db, &raw_dir, Some("SP"), false)
+            .await
+            .expect("sync sp");
+        assert_eq!(rep_sp.status, "source_unavailable");
+        assert_eq!(rep_sp.municipalities_measured_zero, 0);
+        assert_eq!(rep_sp.municipalities_unavailable, 1);
+
+        let (sp_status, sp_trunc, sp_detail): (String, i64, String) = conn
+            .query_row(
+                "SELECT status, is_truncated, detail FROM territory_data_provenance
+                 WHERE territory_id = 'br-sp-campinas' AND source_code = 'censo_suas_mds'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("sp prov");
+        assert_eq!(sp_status, "source_unavailable");
+        assert_eq!(sp_trunc, 1);
+        assert!(sp_detail.contains("mid_pagination_error"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_cadsuas_uf_live_tracks_pagination_mid_error_and_enrich_truncation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_server(
+            handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handler = std::sync::Arc::new(handler);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, body) = h(path);
+                        let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("no_proxy client");
+        let mut active = HashSet::new();
+        active.insert(String::from("261160"));
+
+        // 1) Hitting page cap + MAX_CADSUAS_DETAIL_ENRICH_PER_UF (80) cap
+        let base_cap = spawn_mock_server(|path| {
+            if path.starts_with("/form") {
+                return (200, String::from("<html>ok</html>"));
+            }
+            if path.starts_with("/detail") {
+                return (200, String::from("<div>Endereço: Rua A, 1, Centro, CEP: 50000-000, RECIFE/PE</div>"));
+            }
+            if path.contains("tipoEntidade.id=05") {
+                let mut rows = String::new();
+                for i in 0..85 {
+                    let id = format!("261160{:05}", i + 1);
+                    let code = 1000 + i;
+                    rows.push_str(&format!(
+                        "<tr><td></td><td><a href=\"?codigo={code}\">CRAS {i}</a></td><td>{id}</td><td>PE</td><td>RECIFE</td></tr>"
+                    ));
+                }
+                return (
+                    200,
+                    format!(
+                        "<a href=\"?d-5461696-p=5\">5</a><table id=\"entidadeList\"><tbody>{rows}</tbody></table>"
+                    ),
+                );
+            }
+            (200, String::from("<table id=\"entidadeList\"><tbody></tbody></table>"))
+        })
+        .await;
+
+        let res_cap = fetch_cadsuas_uf_live_with_endpoints(
+            &client,
+            "PE",
+            &active,
+            &format!("{base_cap}/form"),
+            &format!("{base_cap}/search"),
+            &format!("{base_cap}/detail"),
+            2, // simula cap de paginação com max_pages=5
+        )
+        .await
+        .expect("cap fetch");
+        assert!(res_cap.is_truncated);
+        assert!(res_cap.truncation_reasons.iter().any(|r| r.contains("pagination_cap_2")));
+        assert!(res_cap.truncation_reasons.iter().any(|r| r.contains("detail_enrich_cap_80")));
+
+        // 2) Mid-pagination HTTP 500 error after page 1
+        let base_err = spawn_mock_server(|path| {
+            if path.starts_with("/form") {
+                return (200, String::from("<html>ok</html>"));
+            }
+            if path.contains("tipoEntidade.id=05") && path.contains("d-5461696-p=1") {
+                return (
+                    200,
+                    String::from("<a href=\"?d-5461696-p=2\">2</a><table id=\"entidadeList\"><tbody><tr><td></td><td><a href=\"?codigo=555\">CRAS P1</a></td><td>26116000001</td><td>PE</td><td>RECIFE</td></tr></tbody></table>"),
+                );
+            }
+            if path.contains("tipoEntidade.id=05") && path.contains("d-5461696-p=2") {
+                return (500, String::from("server error"));
+            }
+            (200, String::from("<table id=\"entidadeList\"><tbody></tbody></table>"))
+        })
+        .await;
+
+        let res_err = fetch_cadsuas_uf_live_with_endpoints(
+            &client,
+            "PE",
+            &HashSet::new(),
+            &format!("{base_err}/form"),
+            &format!("{base_err}/search"),
+            &format!("{base_err}/detail"),
+            120,
+        )
+        .await
+        .expect("mid err fetch");
+        assert!(res_err.is_truncated);
+        assert_eq!(res_err.units.len(), 1);
+        assert!(res_err.truncation_reasons.iter().any(|r| r.contains("mid_pagination_error")));
     }
 
 }

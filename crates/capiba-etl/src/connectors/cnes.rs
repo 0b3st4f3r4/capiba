@@ -975,7 +975,8 @@ fn ingest_cnes_bulk_zip_db(
     let estab_idx = find_cnes_zip_entry(&mut archive, "tbEstabelecimento").ok_or_else(|| {
         StoreError::BadRequest(String::from("Arquivo tbEstabelecimento*.csv ausente no ZIP CNES."))
     })?;
-    let leito_idx = find_cnes_zip_entry(&mut archive, "rlEstabLeito");
+    let leito_idx = find_cnes_zip_entry(&mut archive, "rlEstabComplementar")
+        .or_else(|| find_cnes_zip_entry(&mut archive, "rlEstabLeito"));
     let carga_idx = find_cnes_zip_entry(&mut archive, "tbCargaHorariaSus");
     let equipe_idx = find_cnes_zip_entry(&mut archive, "tbEquipe")
         .or_else(|| find_cnes_zip_entry(&mut archive, "rlEstabEquipe"));
@@ -989,7 +990,11 @@ fn ingest_cnes_bulk_zip_db(
     if let Some(idx) = leito_idx {
         let entry = archive
             .by_index(idx)
-            .map_err(|e| StoreError::BadRequest(format!("Erro pré-varredura rlEstabLeito: {e}")))?;
+            .map_err(|e| {
+                StoreError::BadRequest(format!(
+                    "Erro pré-varredura rlEstabComplementar/rlEstabLeito: {e}"
+                ))
+            })?;
         let _ = stream_csv_lines(entry, |hdr, cols| {
             let get = |name: &str| -> &str {
                 hdr.get(name)
@@ -1129,9 +1134,9 @@ fn ingest_cnes_bulk_zip_db(
     let mut rows_read_leitos = 0_usize;
     let mut has_typed_uti_cols = false;
     if let Some(idx) = leito_idx {
-        let entry = archive
-            .by_index(idx)
-            .map_err(|e| StoreError::BadRequest(format!("Erro rlEstabLeito: {e}")))?;
+        let entry = archive.by_index(idx).map_err(|e| {
+            StoreError::BadRequest(format!("Erro rlEstabComplementar/rlEstabLeito: {e}"))
+        })?;
         rows_read_leitos = stream_csv_lines(entry, |hdr, cols| {
             if !has_typed_uti_cols
                 && (hdr.contains_key("co_leito")
@@ -1153,9 +1158,14 @@ fn ingest_cnes_bulk_zip_db(
             let qt_exist = get("qt_exist").parse::<i64>().unwrap_or(0).max(0);
             let qt_sus = get("qt_sus").parse::<i64>().unwrap_or(0).max(0);
             let tp_leito = {
-                let t = get("tp_leito");
-                if t.is_empty() { get("co_tipo_leito") } else { t }
-            };
+                let t = get("co_tipo_leito");
+                if t.is_empty() {
+                    get("tp_leito")
+                } else {
+                    t
+                }
+            }
+            .trim();
             let co_leito = get("co_leito");
             let ds_leito = {
                 let d = get("ds_leito");
@@ -2045,6 +2055,81 @@ mod tests {
         assert_eq!(get_metric("cnes_equipamentos_respiradores_sus"), 100_000); // 10 (IND_SUS=0 excluded)
         assert_eq!(get_metric("cnes_equipamentos_tomografos_sus"), 20_000);
         assert_eq!(get_metric("cnes_equipamentos_dialise_sus"), 60_000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cnes_bulk_parses_rl_estab_complementar_with_trimmed_co_tipo_leito_and_3xxx_prescan() {
+        use std::io::Write;
+        use crate::connectors::test_helpers::setup_axis_b_test_db;
+        use capiba_store::db::open_connection;
+
+        let (base, db_path) = setup_axis_b_test_db("cnes_bulk_complementar");
+        let raw_dir = base.join("raw");
+        let cnes_dir = raw_dir.join("cnes");
+        std::fs::create_dir_all(&cnes_dir).expect("mkdir");
+
+        let zip_path = cnes_dir.join("BASE_DE_DADOS_CNES_202610.ZIP");
+        {
+            let f = File::create(&zip_path).expect("zip");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+
+            zw.start_file("tbEstabelecimento202610.csv", opts).unwrap();
+            zw.write_all(
+                b"\"CO_UNIDADE\";\"CO_CNES\";\"CO_MUNICIPIO_GESTOR\";\"NO_FANTASIA\";\"NO_RAZAO_SOCIAL\";\"NO_LOGRADOURO\";\"NU_ENDERECO\";\"NO_BAIRRO\";\"TP_UNIDADE\";\"CO_NATUREZA_JUR\";\"CO_ESFERA_ADMINISTRATIVA\";\"TP_GESTAO\";\"NU_LATITUDE\";\"NU_LONGITUDE\";\"CO_MOTIVO_DESAB\"\n\
+                  \"2611600001\";\"0001111\";\"261160\";\"HOSPITAL PUBLICO\";\"SECRETARIA ESTADUAL\";\"AV A\";\"10\";\"DERBY\";\"05\";\"1023\";\"2\";\"E\";\"-8.05\";\"-34.89\";\"\"\n\
+                  \"2611600002\";\"0002222\";\"261160\";\"SANTA CASA COMPLEMENTAR\";\"ASSOCIACAO FILANTROPICA\";\"AV B\";\"20\";\"COELHOS\";\"05\";\"3999\";\"4\";\"M\";\"-8.06\";\"-34.88\";\"\"\n\
+                  \"2611600003\";\"0003333\";\"261160\";\"PRIVADA SEM SUS\";\"EMPRESA LTDA\";\"AV C\";\"30\";\"CENTRO\";\"05\";\"2062\";\"4\";\"M\";\"\";\"\";\"\"\n",
+            )
+            .unwrap();
+
+            // Layout real do CNES 202610: rlEstabComplementar202610.csv com CO_TIPO_LEITO="3 "
+            zw.start_file("rlEstabComplementar202610.csv", opts).unwrap();
+            zw.write_all(
+                b"\"CO_UNIDADE\";\"CO_LEITO\";\"CO_TIPO_LEITO\";\"TP_LEITO\";\"QT_EXIST\";\"QT_CONTR\";\"QT_SUS\"\n\
+                  \"2611600001\";\"01\";\"1 \";\"\";\"40\";\"0\";\"40\"\n\
+                  \"2611600001\";\"74\";\"3 \";\"\";\"16\";\"0\";\"10\"\n\
+                  \"2611600002\";\"77\";\"3 \";\"\";\"12\";\"0\";\"8\"\n\
+                  \"2611600002\";\"80\";\"3 \";\"\";\"10\";\"0\";\"6\"\n\
+                  \"2611600002\";\"99\";\"3 \";\"\";\"5\";\"0\";\"4\"\n\
+                  \"2611600003\";\"74\";\"3 \";\"\";\"20\";\"0\";\"2\"\n",
+            )
+            .unwrap();
+
+            zw.finish().unwrap();
+        }
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        let rep = sync_cnes_bulk_db(&db, &raw_dir, Some("PE"), false)
+            .await
+            .expect("sync bulk");
+        assert_eq!(rep.facilities_upserted, 2);
+        // 40 + 10 + 8 + 6 + 4 = 68 SUS beds; 10 + 8 + 6 + 4 = 28 UTI SUS beds; 16 + 12 + 10 + 5 = 43 UTI total
+        assert_eq!(rep.total_leitos_sus, 68);
+        assert_eq!(rep.total_leitos_uti_sus, 28);
+        assert_eq!(rep.total_leitos_uti_total, 43);
+        assert_eq!(rep.total_leitos_uti, 28);
+        assert!(rep.total_leitos_uti_sus <= rep.total_leitos_sus);
+
+        let conn = open_connection(&db_path).expect("conn");
+        let get_metric = |k: &str| -> i64 {
+            conn.query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = ?1",
+                [k],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing metric {k}: {e}"))
+        };
+        assert_eq!(get_metric("cnes_leitos_total"), 830_000); // 40+16+12+10+5 = 83
+        assert_eq!(get_metric("cnes_leitos_sus"), 680_000);
+        assert_eq!(get_metric("cnes_leitos_uti_sus"), 280_000);
+        assert_eq!(get_metric("cnes_leitos_uti_total"), 430_000);
+        assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 100_000);
+        assert_eq!(get_metric("cnes_leitos_uti_pediatrico_sus"), 80_000);
+        assert_eq!(get_metric("cnes_leitos_uti_neonatal_sus"), 60_000);
 
         let _ = std::fs::remove_dir_all(&base);
     }

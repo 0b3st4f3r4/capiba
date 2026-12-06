@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{
+    ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
+};
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -281,10 +283,46 @@ pub fn persist_ipea_series_db(
     Ok((touched.len(), upserted))
 }
 
+fn infer_period_from_inpe_source_url(ref_year: i64, source_url: &str) -> String {
+    if let Some(pos) = source_url.rfind("focos_mensal_br_") {
+        let rest = &source_url[pos + "focos_mensal_br_".len()..];
+        let digits: String = rest.chars().take(6).collect();
+        if digits.len() == 6
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(y), Ok(m)) = (digits[..4].parse::<i64>(), digits[4..6].parse::<u32>())
+            && (1..=12).contains(&m)
+        {
+            return format!("{y}-{m:02}");
+        }
+    }
+    ref_year.to_string()
+}
+
 pub fn persist_inpe_queimadas_db(
     db: &CivicSqlDb,
     agg: &HashMap<String, InpeMunAgg>,
     ref_year: i64,
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<(usize, usize)> {
+    let ref_period = infer_period_from_inpe_source_url(ref_year, source_url);
+    persist_inpe_queimadas_with_period_db(
+        db,
+        agg,
+        ref_year,
+        &ref_period,
+        false,
+        payload_sha256,
+        source_url,
+    )
+}
+
+pub fn persist_inpe_queimadas_with_period_db(
+    db: &CivicSqlDb,
+    agg: &HashMap<String, InpeMunAgg>,
+    ref_year: i64,
+    ref_period: &str,
+    is_full_year: bool,
     payload_sha256: &str,
     source_url: &str,
 ) -> StoreResult<(usize, usize)> {
@@ -298,16 +336,33 @@ pub fn persist_inpe_queimadas_db(
         .collect::<StoreResult<HashMap<_, _>>>()?;
 
     let now = utc_now_iso();
+    let is_prov_flag = i64::from(!is_full_year);
     let mut touched = 0_usize;
     let mut upserted = 0_usize;
 
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
-            source_name, source_url, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'INPE — BDQueimadas / Programa Queimadas (Oficial)', ?6, ?7)
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'INPE — BDQueimadas / Programa Queimadas (Oficial)', ?6, ?7, ?8, ?9)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = excluded.metric_value_x10000,
+            is_provisional = excluded.is_provisional,
+            reference_period = excluded.reference_period,
             updated_at = excluded.updated_at";
+
+    let peak_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, 'focos_queimadas_pico_mensal', ?2, 'focos', ?3, 'INPE — BDQueimadas / Programa Queimadas (Oficial)', ?4, ?5, ?6, ?7)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = MAX(territory_indicators.metric_value_x10000, excluded.metric_value_x10000),
+            is_provisional = excluded.is_provisional,
+            updated_at = excluded.updated_at,
+            reference_period = CASE
+                WHEN excluded.metric_value_x10000 >= territory_indicators.metric_value_x10000
+                THEN excluded.reference_period
+                ELSE territory_indicators.reference_period
+            END";
 
     db.in_transaction(|tx| {
         for (ibge7, tid) in &mun_by_ibge {
@@ -346,11 +401,36 @@ pub fn persist_inpe_queimadas_db(
                         SqlParam::from(unit),
                         SqlParam::Int(ref_year),
                         SqlParam::from(source_url),
+                        SqlParam::Int(is_prov_flag),
+                        SqlParam::from(ref_period),
                         SqlParam::from(&now),
                     ],
                 )?;
                 upserted += 1;
             }
+
+            // Preserva o pico sazonal anual no exercício sem sobrescrita destrutiva por meses chuvosos.
+            tx.execute(
+                peak_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::Int(crate::common::scale_metric_x10000(focos_aqua as f64)),
+                    SqlParam::Int(ref_year),
+                    SqlParam::from(source_url),
+                    SqlParam::Int(is_prov_flag),
+                    SqlParam::from(ref_period),
+                    SqlParam::from(&now),
+                ],
+            )?;
+            upserted += 1;
+
+            let prov_meta = ProvenanceMeta {
+                source_total_records: Some(if focos_aqua > 0 { focos_aqua as i64 } else { 0 }),
+                is_truncated: false,
+                reference_period: Some(ref_period),
+                is_provisional: !is_full_year,
+                budget_basis: None,
+            };
 
             if let Some(m) = m_opt
                 && m.focos_count > 0
@@ -363,7 +443,7 @@ pub fn persist_inpe_queimadas_db(
                 } else {
                     String::from("risco n/d (-999 omitido)")
                 };
-                upsert_data_provenance_db(
+                upsert_data_provenance_with_meta_db(
                     tx,
                     tid,
                     "C",
@@ -379,6 +459,7 @@ pub fn persist_inpe_queimadas_db(
                         m.focos_count, m.multisat_focos_count, m.total_frp
                     ),
                     &now,
+                    &prov_meta,
                 )?;
             } else {
                 let detail = if focos_multisat > 0 {
@@ -390,7 +471,7 @@ pub fn persist_inpe_queimadas_db(
                         "0 focos de calor INPE detectados no mês na base nacional (zero medido).",
                     )
                 };
-                upsert_data_provenance_db(
+                upsert_data_provenance_with_meta_db(
                     tx,
                     tid,
                     "C",
@@ -403,6 +484,7 @@ pub fn persist_inpe_queimadas_db(
                     Some(payload_sha256),
                     &detail,
                     &now,
+                    &prov_meta,
                 )?;
             }
         }
@@ -412,13 +494,13 @@ pub fn persist_inpe_queimadas_db(
     Ok((touched, upserted))
 }
 
-fn candidate_inpe_year_months() -> Vec<(i64, String)> {
+fn candidate_inpe_year_months() -> Vec<(i64, u32, String)> {
     let now = Utc::now().date_naive();
     let mut y = now.year();
     let mut m = now.month() as i32;
     let mut out = Vec::new();
     for _ in 0..3 {
-        out.push((i64::from(y), format!("{y}{m:02}")));
+        out.push((i64::from(y), m as u32, format!("{y}{m:02}")));
         m -= 1;
         if m == 0 {
             m = 12;
@@ -541,30 +623,39 @@ pub async fn sync_ipea_inpe_db(
         std::fs::create_dir_all(&inpe_dir)
             .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache INPE: {e}")))?;
 
-        let mut chosen: Option<(i64, String, PathBuf, String)> = None;
-        for (yr, ym) in candidate_inpe_year_months() {
+        let mut chosen: Option<(i64, u32, String, PathBuf, String)> = None;
+        for (yr, month, ym) in candidate_inpe_year_months() {
             let p = inpe_dir.join(format!("focos_mensal_br_{ym}.csv"));
             let url = format!("{INPE_QUEIMADAS_MENSAL_BASE}/focos_mensal_br_{ym}.csv");
             if p.is_file() && p.metadata().map(|m| m.len() > 100).unwrap_or(false) {
-                chosen = Some((yr, ym, p, url));
+                chosen = Some((yr, month, ym, p, url));
                 break;
             }
             if online {
                 let client = build_http_client(120)
                     .map_err(|e| StoreError::BadRequest(format!("Erro HTTP INPE: {e}")))?;
                 if let Ok((u, _)) = stream_download_to_cache(&client, &[url.as_str()], &p).await {
-                    chosen = Some((yr, ym, p, u));
+                    chosen = Some((yr, month, ym, p, u));
                     break;
                 }
             }
         }
 
-        if let Some((yr, ym, csv_path, used_url)) = chosen {
+        if let Some((yr, month, ym, csv_path, used_url)) = chosen {
             let hash = sha256_file(&csv_path)?;
             let bytes = std::fs::read(&csv_path)
                 .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV INPE: {e}")))?;
             let (rows_read, agg) = parse_inpe_queimadas_csv(&bytes);
-            let (touched, upserted) = persist_inpe_queimadas_db(db, &agg, yr, &hash, &used_url)?;
+            let ref_period = format!("{yr}-{month:02}");
+            let (touched, upserted) = persist_inpe_queimadas_with_period_db(
+                db,
+                &agg,
+                yr,
+                &ref_period,
+                false,
+                &hash,
+                &used_url,
+            )?;
             rep.inpe_year_month = Some(ym);
             rep.inpe_rows_read = rows_read;
             rep.inpe_municipalities_touched = touched;
@@ -644,7 +735,7 @@ lat,lon,data_pas,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
             INPE_QUEIMADAS_MENSAL_BASE,
         )
         .expect("persist inpe");
-        assert_eq!((qt, qu), (1, 5));
+        assert_eq!((qt, qu), (1, 6));
     }
 
     #[test]
@@ -729,5 +820,106 @@ lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,fr
             .unwrap();
         assert_eq!(olinda_prov.get_string(0).unwrap(), "measured_zero");
         assert_eq!(olinda_prov.get_i64(1).unwrap(), 0);
+    }
+
+    #[test]
+    fn inpe_preserves_dry_season_peak_and_marks_isolated_months_provisional() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        // 1) Estação seca (2025-08): 3 focos AQUA_M-T
+        let dry_csv = "\
+lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
+-8.05,-34.90,2025-08-10,AQUA_M-T,2611606,Mata Atlantica,20,0.90,30.0
+-8.06,-34.91,2025-08-11,AQUA_M-T,2611606,Mata Atlantica,21,0.92,35.0
+-8.07,-34.92,2025-08-12,AQUA_M-T,2611606,Mata Atlantica,22,0.95,40.0
+";
+        let (_, dry_agg) = parse_inpe_queimadas_csv(dry_csv.as_bytes());
+        persist_inpe_queimadas_with_period_db(
+            &db,
+            &dry_agg,
+            2025,
+            "2025-08",
+            false,
+            &sha256_hex(dry_csv.as_bytes()),
+            INPE_QUEIMADAS_MENSAL_BASE,
+        )
+        .expect("dry persist");
+
+        // 2) Estação chuvosa posterior (2025-12): apenas 1 foco AQUA_M-T
+        let wet_csv = "\
+lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
+-8.05,-34.90,2025-12-10,AQUA_M-T,2611606,Mata Atlantica,1,0.10,5.0
+";
+        let (_, wet_agg) = parse_inpe_queimadas_csv(wet_csv.as_bytes());
+        persist_inpe_queimadas_with_period_db(
+            &db,
+            &wet_agg,
+            2025,
+            "2025-12",
+            false,
+            &sha256_hex(wet_csv.as_bytes()),
+            INPE_QUEIMADAS_MENSAL_BASE,
+        )
+        .expect("wet persist");
+
+        // Pico anual deve permanecer em 3 focos (2025-08), com is_provisional = 1!
+        let (peak_val, peak_prov, peak_period, peak_unit): (i64, i64, Option<String>, String) = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional, reference_period, unit
+                 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'focos_queimadas_pico_mensal' AND reference_year = 2025",
+                &[],
+            )
+            .unwrap()
+            .map(|r| {
+                (
+                    r.get_i64(0).unwrap(),
+                    r.get_i64(1).unwrap(),
+                    r.get_opt_string(2).unwrap(),
+                    r.get_string(3).unwrap(),
+                )
+            })
+            .expect("peak row");
+        assert_eq!(peak_val, 30_000);
+        assert_eq!(peak_prov, 1);
+        assert_eq!(peak_period.as_deref(), Some("2025-08"));
+        assert_eq!(peak_unit, "focos");
+
+        // Métrica mensal reflete o último mês ingerido (2025-12) e is_provisional = 1 (nunca selada como definitiva!)
+        let (mes_val, mes_prov, mes_period): (i64, i64, Option<String>) = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional, reference_period
+                 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'focos_queimadas_mes' AND reference_year = 2025",
+                &[],
+            )
+            .unwrap()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_i64(1).unwrap(), r.get_opt_string(2).unwrap()))
+            .expect("mes row");
+        assert_eq!(mes_val, 10_000);
+        assert_eq!(mes_prov, 1);
+        assert_eq!(mes_period.as_deref(), Some("2025-12"));
+
+        let (prov_flag, prov_period): (i64, Option<String>) = db
+            .query_opt(
+                "SELECT is_provisional, reference_period FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'inpe_bdqueimadas'",
+                &[],
+            )
+            .unwrap()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_opt_string(1).unwrap()))
+            .expect("prov row");
+        assert_eq!(prov_flag, 1);
+        assert_eq!(prov_period.as_deref(), Some("2025-12"));
     }
 }

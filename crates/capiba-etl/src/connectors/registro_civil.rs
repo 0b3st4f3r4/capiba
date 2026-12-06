@@ -8,7 +8,7 @@
 //! - Denominador natural bruto (`registro_civil_nascidos_vivos`) + taxa derivada (`registro_civil_mortalidade_infantil_1k`),
 //!   marcando `is_provisional = 1` para o ano de 2024 (safra preliminar IBGE).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use capiba_store::error::StoreResult;
@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::common::hash::{hash_multiple_files, sha256_hex};
 use crate::common::http::{build_http_client, get_bytes_with_retry, source_cache_dir};
-use crate::common::scale_metric_x10000;
+use crate::common::{checked_scale_metric_x10000, scale_metric_x10000};
 use crate::national::orchestrator::{BRAZIL_STATES, find_state_by_uf};
 
 pub const SIDRA_2609_BASE: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/2609/periodos";
@@ -268,6 +268,36 @@ pub async fn sync_registro_civil_db(
         .filter_map(|r| Some((r.get_string(1).ok()?, r.get_string(0).ok()?)))
         .collect();
 
+    let (municipalities_updated, indicators_upserted) = persist_registro_civil_db(
+        db,
+        &mun_by_ibge,
+        &nascidos,
+        &obitos_inf,
+        &obitos_ext,
+        &payload_sha256,
+    )?;
+
+    Ok(RegistroCivilBatchReport {
+        status: String::from("ingested"),
+        years_requested: target_years,
+        uf_filter: normalized_uf,
+        municipalities_updated,
+        indicators_upserted,
+        payload_sha256: Some(payload_sha256),
+        detail: format!(
+            "Registro Civil IBGE (2609/2684): {indicators_upserted} indicadores em {municipalities_updated} municípios."
+        ),
+    })
+}
+
+pub(crate) fn persist_registro_civil_db(
+    db: &CivicSqlDb,
+    mun_by_ibge: &HashMap<String, String>,
+    nascidos: &HashMap<(String, i64), f64>,
+    obitos_inf: &HashMap<(String, i64), f64>,
+    obitos_ext: &HashMap<(String, i64), f64>,
+    payload_sha256: &str,
+) -> StoreResult<(usize, usize)> {
     let mut all_keys: BTreeSet<(String, i64)> = BTreeSet::new();
     all_keys.extend(nascidos.keys().cloned());
     all_keys.extend(obitos_inf.keys().cloned());
@@ -291,6 +321,7 @@ pub async fn sync_registro_civil_db(
     let mut indicators_upserted = 0_usize;
     let max_yr_observed = all_keys.iter().map(|(_, yr)| *yr).max().unwrap_or(0);
     let current_year = i64::from(Utc::now().year());
+    let target_tids: HashSet<&str> = mun_by_ibge.values().map(String::as_str).collect();
 
     db.in_transaction(|tx| {
         for (ibge7, yr) in &all_keys {
@@ -392,27 +423,70 @@ pub async fn sync_registro_civil_db(
                 Some(*max_yr),
                 *cnt as i64,
                 Some(src_url),
-                Some(&payload_sha256),
+                Some(payload_sha256),
                 &detail,
                 &now,
                 &meta,
             )?;
         }
+
+        // Cruzamento captura-recaptura vital (Registro Civil × SINASC, DEC-082):
+        // verifica cobertura do Registro Civil frente a `sinasc_nascidos_vivos > 0` para o mesmo `(territory_id, reference_year)`.
+        let cov_rows = tx.query_rows(
+            "SELECT rc.territory_id,
+                    rc.reference_year,
+                    rc.metric_value_x10000,
+                    MAX(sinasc.metric_value_x10000),
+                    rc.is_provisional
+             FROM territory_indicators rc
+             JOIN territory_indicators sinasc
+               ON sinasc.territory_id = rc.territory_id
+              AND sinasc.reference_year = rc.reference_year
+             WHERE rc.metric_key = 'registro_civil_nascidos_vivos'
+               AND rc.source_name = ?1
+               AND rc.metric_value_x10000 >= 0
+               AND sinasc.metric_key = 'sinasc_nascidos_vivos'
+               AND sinasc.metric_value_x10000 > 0
+             GROUP BY rc.territory_id, rc.reference_year, rc.metric_value_x10000, rc.is_provisional",
+            &[SqlParam::from(src_name)],
+        )?;
+        for r in cov_rows {
+            let tid = r.get_string(0)?;
+            if !target_tids.contains(tid.as_str()) {
+                continue;
+            }
+            let yr = r.get_i64(1)?;
+            let rc_x10000 = r.get_i64(2)?;
+            let sinasc_x10000 = r.get_i64(3)?;
+            let rc_is_prov = r.get_i64(4)?;
+            if sinasc_x10000 <= 0 {
+                continue;
+            }
+            let cobertura_pct = (rc_x10000 as f64 / sinasc_x10000 as f64) * 100.0;
+            if let Some(scaled) = checked_scale_metric_x10000(cobertura_pct) {
+                let ref_period = yr.to_string();
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("registro_civil_cobertura_nascidos_pct"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("%"),
+                        SqlParam::Int(yr),
+                        SqlParam::from(src_name),
+                        SqlParam::from(src_url),
+                        SqlParam::Int(rc_is_prov),
+                        SqlParam::from(&ref_period),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+        }
         Ok(())
     })?;
 
-    Ok(RegistroCivilBatchReport {
-        status: String::from("ingested"),
-        years_requested: target_years,
-        uf_filter: normalized_uf,
-        municipalities_updated: touched.len(),
-        indicators_upserted,
-        payload_sha256: Some(payload_sha256),
-        detail: format!(
-            "Registro Civil IBGE (2609/2684): {indicators_upserted} indicadores em {} municípios.",
-            touched.len()
-        ),
-    })
+    Ok((touched.len(), indicators_upserted))
 }
 
 #[cfg(test)]
@@ -540,6 +614,69 @@ mod tests {
             .unwrap();
         assert_eq!(prov.get_i64(0).unwrap(), 0);
         assert!(prov.get_string(1).unwrap().contains("low_stability_denominator"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn registro_civil_computes_coverage_vs_sinasc_nascidos_vivos() {
+        let tmp = std::env::temp_dir().join(format!("capiba-regcivil-cov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let raw_dir = tmp.join("raw");
+        let cache_dir = raw_dir.join("registro_civil");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        let db_path = tmp.join("test.db");
+        let stat_path = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat_path).expect("seed fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        // Seed sinasc_nascidos_vivos > 0 em 2023 (20000) e == 0 em 2022 (guarda > 0)
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territory_indicators (
+                    territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                    source_name, source_url, updated_at
+                 ) VALUES
+                    ('br-pe-recife', 'sinasc_nascidos_vivos', 200000000, 'nascidos_vivos', 2023, 'DataSUS SINASC', 'https://datasus.gov.br', '2026-01-01T00:00:00Z'),
+                    ('br-pe-recife', 'sinasc_nascidos_vivos', 0, 'nascidos_vivos', 2022, 'DataSUS SINASC', 'https://datasus.gov.br', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed sinasc");
+
+        let j2609_22 = r#"[{"id":"217","resultados":[{"series":[{"localidade":{"id":"2611606"},"serie":{"2022":"15000"}}]}]}]"#;
+        let j2609_23 = r#"[{"id":"217","resultados":[{"series":[{"localidade":{"id":"2611606"},"serie":{"2023":"16000"}}]}]}]"#;
+        std::fs::write(cache_dir.join("sidra_2609_2022_PE.json"), j2609_22).unwrap();
+        std::fs::write(cache_dir.join("sidra_2609_2023_PE.json"), j2609_23).unwrap();
+
+        let rep = sync_registro_civil_db(&db, &raw_dir, false, Some("PE"), &[2022, 2023])
+            .await
+            .expect("sync");
+        assert_eq!(rep.status, "ingested");
+        // 2 anos * registro_civil_nascidos_vivos + 1 cobertura (2023)
+        assert_eq!(rep.indicators_upserted, 3);
+
+        let cov_23 = db
+            .query_opt(
+                "SELECT metric_value_x10000, unit FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'registro_civil_cobertura_nascidos_pct' AND reference_year = 2023",
+                &[],
+            )
+            .unwrap()
+            .expect("cov 2023");
+        // (16000 / 20000) * 100 = 80.0% -> 800_000
+        assert_eq!(cov_23.get_i64(0).unwrap(), 800_000);
+        assert_eq!(cov_23.get_string(1).unwrap(), "%");
+
+        let cov_22 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'registro_civil_cobertura_nascidos_pct' AND reference_year = 2022",
+                &[],
+            )
+            .unwrap();
+        assert!(cov_22.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

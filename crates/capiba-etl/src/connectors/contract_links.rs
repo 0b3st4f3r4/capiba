@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use capiba_core::capital::MIN_CONTRACTS_FOR_CONCENTRATION;
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
@@ -464,19 +465,57 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
     })
 }
 
-/// Pré-computa mediana, P90, P99 e razão `max / sum` de contratos + aditivos por município em `i128` exato.
+fn extract_contract_fiscal_year(start_date: &str, fallback_year: i64) -> i64 {
+    let trimmed = start_date.trim();
+    let max_year = fallback_year + 1;
+    if let Some(yr) = trimmed
+        .get(0..4)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|y| (2000..=max_year).contains(y))
+    {
+        return yr;
+    }
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[2] == b'/'
+        && trimmed.as_bytes()[5] == b'/'
+        && let Some(yr) = trimmed
+            .get(6..10)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|y| (2000..=max_year).contains(y))
+    {
+        return yr;
+    }
+    fallback_year
+}
+
+/// Pré-computa mediana (`n >= 1`), P90, P99 e razão `max / sum` (`n >= MIN_CONTRACTS_FOR_CONCENTRATION = 5`)
+/// de contratos + aditivos estritamente por `(município, exercício)` em `i128` exato, propagando
+/// `is_provisional = 1` quando `pncp_contracts` estiver truncado (`is_truncated = 1`).
 pub(crate) fn compute_contract_tail_quantiles_tx(
     tx: &impl SqlExec,
     terr_map: &HashMap<String, (String, Option<String>)>,
     fallback_year: i64,
     now: &str,
 ) -> StoreResult<usize> {
+    let truncated_pncp_muns: HashSet<String> = tx
+        .query_rows(
+            "SELECT territory_id
+             FROM territory_data_provenance
+             WHERE source_code = 'pncp_contracts' AND is_truncated = 1",
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_string(0).ok())
+        .collect();
+
     let rows = tx.query_rows(
         "SELECT territory_id, initial_value_cents, amendments_value_cents, COALESCE(start_date, '')
          FROM public_contracts",
         &[],
     )?;
-    let mut by_mun: BTreeMap<String, (Vec<i128>, i64)> = BTreeMap::new();
+    let mut by_mun_year: BTreeMap<(String, i64), Vec<i128>> = BTreeMap::new();
     for r in rows {
         let tid = r.get_string(0)?;
         let init_c = i128::from(r.get_i64(1)?);
@@ -487,27 +526,22 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
             continue;
         }
         let mun_tid = resolve_municipality_ancestor(&tid, terr_map);
-        let yr = start_date
-            .get(0..4)
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|y| (2000..=fallback_year + 1).contains(y))
-            .unwrap_or(fallback_year);
-        let entry = by_mun.entry(mun_tid).or_insert_with(|| (Vec::new(), yr));
-        entry.0.push(tot_c);
-        entry.1 = entry.1.max(yr);
+        let yr = extract_contract_fiscal_year(&start_date, fallback_year);
+        by_mun_year.entry((mun_tid, yr)).or_default().push(tot_c);
     }
 
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, is_provisional, reference_period, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 'https://pncp.gov.br/api/consulta/v1/contratacoes', 0, ?6, ?7)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 'https://pncp.gov.br/api/consulta/v1/contratacoes', ?6, ?7, ?8)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = EXCLUDED.metric_value_x10000,
+            is_provisional = EXCLUDED.is_provisional,
             reference_period = EXCLUDED.reference_period,
             updated_at = EXCLUDED.updated_at";
 
     let mut upserted = 0_usize;
-    for (mun_tid, (mut vals, ref_year)) in by_mun {
+    for ((mun_tid, ref_year), mut vals) in by_mun_year {
         if vals.is_empty() {
             continue;
         }
@@ -517,28 +551,46 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
         if sum_cents <= 0 {
             continue;
         }
+        let is_prov = i64::from(truncated_pncp_muns.contains(&mun_tid));
+        let yr_str = ref_year.to_string();
+
+        // Mediana robusta pode ser emitida para `n >= 1`, enquanto métricas de cauda e
+        // concentração (`P90`, `P99`, `max_share_pct`) exigem `n >= MIN_CONTRACTS_FOR_CONCENTRATION` (5).
         let median_cents = if n % 2 == 1 {
             vals[n / 2]
         } else {
             (vals[n / 2 - 1] + vals[n / 2]) / 2
         };
-        let p90_idx = (n * 90).div_ceil(100).saturating_sub(1).min(n - 1);
-        let p99_idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
-        let p90_cents = vals[p90_idx];
-        let p99_cents = vals[p99_idx];
-        let max_cents = vals[n - 1];
-        let max_share_x10000 = max_cents
-            .checked_mul(1_000_000)
-            .and_then(|num| num.checked_div(sum_cents))
-            .and_then(|v| i64::try_from(v).ok());
-        let yr_str = ref_year.to_string();
+        let mut metrics: Vec<(&str, Option<i64>, &str)> = vec![(
+            "contracts_value_median_brl",
+            checked_cents_to_x10000(median_cents),
+            "BRL",
+        )];
 
-        for (key, scaled_opt, unit) in [
-            ("contracts_value_median_brl", checked_cents_to_x10000(median_cents), "BRL"),
-            ("contracts_value_p90_brl", checked_cents_to_x10000(p90_cents), "BRL"),
-            ("contracts_value_p99_brl", checked_cents_to_x10000(p99_cents), "BRL"),
-            ("contracts_max_share_pct", max_share_x10000, "pct"),
-        ] {
+        if n >= MIN_CONTRACTS_FOR_CONCENTRATION {
+            let p90_idx = (n * 90).div_ceil(100).saturating_sub(1).min(n - 1);
+            let p99_idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
+            let p90_cents = vals[p90_idx];
+            let p99_cents = vals[p99_idx];
+            let max_cents = vals[n - 1];
+            let max_share_x10000 = max_cents
+                .checked_mul(1_000_000)
+                .and_then(|num| num.checked_div(sum_cents))
+                .and_then(|v| i64::try_from(v).ok());
+            metrics.push((
+                "contracts_value_p90_brl",
+                checked_cents_to_x10000(p90_cents),
+                "BRL",
+            ));
+            metrics.push((
+                "contracts_value_p99_brl",
+                checked_cents_to_x10000(p99_cents),
+                "BRL",
+            ));
+            metrics.push(("contracts_max_share_pct", max_share_x10000, "pct"));
+        }
+
+        for (key, scaled_opt, unit) in metrics {
             if let Some(scaled) = scaled_opt {
                 tx.execute(
                     ind_sql,
@@ -548,6 +600,7 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
                         SqlParam::Int(scaled),
                         SqlParam::from(unit),
                         SqlParam::Int(ref_year),
+                        SqlParam::Int(is_prov),
                         SqlParam::from(&yr_str),
                         SqlParam::from(now),
                     ],
@@ -621,7 +674,7 @@ mod tests {
         assert_eq!(rep.name_matches, 1);
         assert_eq!(rep.unlinked_contracts, 1);
         assert_eq!(rep.contractors_cnpj_root8_updated, 1);
-        assert_eq!(rep.tail_quantile_indicators_upserted, 4);
+        assert_eq!(rep.tail_quantile_indicators_upserted, 1); // n=3 < 5: apenas mediana emitida
 
         for expected_tid in ["br", "br-pe-olinda"] {
             let prov = db
@@ -646,21 +699,19 @@ mod tests {
             assert!(detail.contains("unlinked_contracts=1"));
         }
 
-        let get_tail = |key: &str| -> i64 {
+        let get_tail_opt = |key: &str| -> Option<i64> {
             db.query_opt(
                 "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-olinda' AND metric_key = ?1",
                 &[SqlParam::from(key)],
             )
             .unwrap()
-            .unwrap()
-            .get_i64(0)
-            .unwrap()
+            .map(|r| r.get_i64(0).unwrap())
         };
-        // Contratos em Olinda: 50_000, 100_000, 200_000 (cents) -> R$ 500, R$ 1000, R$ 2000; sum = 350_000 cents
-        assert_eq!(get_tail("contracts_value_median_brl"), 10_000_000); // R$ 1.000,00
-        assert_eq!(get_tail("contracts_value_p90_brl"), 20_000_000); // R$ 2.000,00
-        assert_eq!(get_tail("contracts_value_p99_brl"), 20_000_000); // R$ 2.000,00
-        assert_eq!(get_tail("contracts_max_share_pct"), 571_428); // 200_000 * 1_000_000 / 350_000 = 571_428 (~57.14%)
+        // Contratos em Olinda (n=3 < 5): 50_000, 100_000, 200_000 -> mediana R$ 1.000,00; P90/P99/max_share suprimidos pelo quórum
+        assert_eq!(get_tail_opt("contracts_value_median_brl"), Some(10_000_000));
+        assert_eq!(get_tail_opt("contracts_value_p90_brl"), None);
+        assert_eq!(get_tail_opt("contracts_value_p99_brl"), None);
+        assert_eq!(get_tail_opt("contracts_max_share_pct"), None);
 
         let links: Vec<(String, String)> = db
             .query_rows("SELECT contract_id, facility_id FROM contract_facilities ORDER BY contract_id", &[])
@@ -683,5 +734,100 @@ mod tests {
             .get_string(0)
             .unwrap();
         assert!(meta.contains("\"cnpj_root_8\":\"10404184\""));
+    }
+
+    #[test]
+    fn tail_quantiles_split_by_year_enforce_quorum_and_propagate_pncp_truncation() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code, pilot_priority)
+                 VALUES ('saude', 'Saúde', '10', 1) ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-olinda', 'Prefeitura de Olinda', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z'),
+                        ('pref-recife', 'Prefeitura do Recife', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-1', '10.404.184/0001-09', 'Construtora X LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Olinda tem pncp_contracts truncado (is_truncated = 1); Recife tem completo (is_truncated = 0)
+            tx.execute(
+                "INSERT INTO territory_data_provenance (
+                    territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, is_truncated, detail, checked_at
+                 ) VALUES
+                    ('br-pe-olinda', 'A', 'pncp_contracts', 'PNCP', 'ingested', 2025, 7, 1, 'truncated', '2026-01-01T00:00:00Z'),
+                    ('br-pe-recife', 'A', 'pncp_contracts', 'PNCP', 'ingested', 2025, 5, 0, 'complete', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Olinda: 2 contratos em 2024 (< 5 -> só mediana) + 5 contratos em 2025 (>= 5 -> mediana + p90 + p99 + max_share)
+            // Recife: 5 contratos em 2025 (não truncado -> is_provisional = 0)
+            tx.execute(
+                "INSERT INTO public_contracts (
+                    id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                    object_summary, initial_value_cents, amendments_value_cents, start_date, source_name, updated_at
+                 ) VALUES
+                    ('ol-24-1', '01/2024', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C1', 500000, 0, '2024-03-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-24-2', '02/2024', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C2', 900000, 0, '2024-06-15', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-25-1', '01/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C3', 100000, 0, '2025-01-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-25-2', '02/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C4', 200000, 0, '2025-02-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-25-3', '03/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C5', 300000, 0, '2025-03-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-25-4', '04/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C6', 400000, 0, '2025-04-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('ol-25-5', '05/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'C7', 1000000, 0, '2025-05-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('rc-25-1', '11/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'R1', 100000, 0, '2025-01-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('rc-25-2', '12/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'R2', 100000, 0, '2025-02-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('rc-25-3', '13/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'R3', 100000, 0, '2025-03-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('rc-25-4', '14/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'R4', 100000, 0, '2025-04-10', 'PNCP', '2026-01-01T00:00:00Z'),
+                    ('rc-25-5', '15/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'R5', 600000, 0, '2025-05-10', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = sync_contract_facility_links_db(&db).expect("sync");
+        // Olinda 2024 (1: median) + Olinda 2025 (4) + Recife 2025 (4) = 9
+        assert_eq!(rep.tail_quantile_indicators_upserted, 9);
+
+        let get_row = |tid: &str, key: &str, yr: i64| -> Option<(i64, i64)> {
+            db.query_opt(
+                "SELECT metric_value_x10000, is_provisional FROM territory_indicators
+                 WHERE territory_id = ?1 AND metric_key = ?2 AND reference_year = ?3",
+                &[SqlParam::from(tid), SqlParam::from(key), SqlParam::Int(yr)],
+            )
+            .unwrap()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_i64(1).unwrap()))
+        };
+
+        // 2024 em Olinda: não misturado com 2025; apenas mediana emitida (n=2 < 5) e is_provisional=1
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_median_brl", 2024), Some((70_000_000, 1)));
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p90_brl", 2024), None);
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p99_brl", 2024), None);
+        assert_eq!(get_row("br-pe-olinda", "contracts_max_share_pct", 2024), None);
+
+        // 2025 em Olinda: [100k, 200k, 300k, 400k, 1000k], sum = 2000k -> med=300k, p90=1000k, max_share=50%
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_median_brl", 2025), Some((30_000_000, 1)));
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p90_brl", 2025), Some((100_000_000, 1)));
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p99_brl", 2025), Some((100_000_000, 1)));
+        assert_eq!(get_row("br-pe-olinda", "contracts_max_share_pct", 2025), Some((500_000, 1)));
+
+        // 2025 em Recife (PNCP não truncado): is_provisional = 0
+        assert_eq!(get_row("br-pe-recife", "contracts_value_max_share_pct", 2025), None);
+        assert_eq!(get_row("br-pe-recife", "contracts_max_share_pct", 2025), Some((600_000, 0)));
     }
 }
