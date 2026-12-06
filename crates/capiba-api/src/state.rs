@@ -469,20 +469,28 @@ impl FederationRuntime {
         let ed_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
         let pqc_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
 
+        let metrics = Arc::new(LockFreeMetrics::new());
         let custody_ledger = CustodyLedger::open_with_key(custody_path, custody_mac_key)
             .map_err(|e| StoreError::Crypto(format!("Falha ao abrir CustodyLedger: {e}")))?;
         let overlay = HyParViewOverlay::new(16, 64)
             .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar HyParView: {e}")))?;
-        let solar_watchdog = SolarWatchdogEngine::new(SolarWatchdogConfig::default_calibrated())
-            .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar SolarWatchdog: {e}")))?;
+        let solar_watchdog = SolarWatchdogEngine::new_hydrated_from_custody(
+            SolarWatchdogConfig::default_calibrated(),
+            &custody_ledger,
+            &metrics,
+        )
+        .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar SolarWatchdog: {e}")))?;
+        let care_ledger = AllostaticCareLedger::load_from_custody(&custody_ledger, "default")
+            .map_err(|e| StoreError::Crypto(format!("Falha ao hidratar AllostaticCareLedger: {e}")))?
+            .unwrap_or_else(|| AllostaticCareLedger::new(1_000_000));
 
         Ok(Self {
             overlay,
             nonce_store: SingleUseNonceStore::new(),
             solar_watchdog,
             custody_ledger,
-            care_ledger: AllostaticCareLedger::new(1_000_000),
-            metrics: Arc::new(LockFreeMetrics::new()),
+            care_ledger,
+            metrics,
             frost_threshold: 3,
             frost_total_signers: 5,
             peers: BTreeMap::new(),

@@ -183,22 +183,47 @@ export function renderSelectedUfDetail(uf, info) {
       </div>`
     : `<p class="item-meta" style="margin:0.35rem 0 0;">Nenhuma cidade ativa nesta UF ainda.</p>`;
 
-  const fmtSummaryLine = (title, summary, fallbackAvg, fmtFn) => {
+  const totalMunicipalities = Number.isFinite(Number(info?.total_municipalities))
+    ? Number(info.total_municipalities)
+    : null;
+
+  const fmtSummaryLine = (title, summary, fallbackAvg, fmtFn, totalMun) => {
     if (summary && summary.median !== null && summary.median !== undefined) {
       const rangeStr = `${fmtFn(summary.min)}..${fmtFn(summary.max)}`;
+      const quantilesStr =
+        summary.p05 !== null &&
+        summary.p05 !== undefined &&
+        summary.p95 !== null &&
+        summary.p95 !== undefined
+          ? ` · P05–P95 ${fmtFn(summary.p05)}..${fmtFn(summary.p95)}`
+          : "";
       const worstStr = summary.worst_municipality_name
         ? ` (pior: ${escapeHtml(summary.worst_municipality_name)})`
         : "";
-      const weightedStr =
-        summary.population_weighted_mean !== null && summary.population_weighted_mean !== undefined
-          ? `${fmtFn(summary.population_weighted_mean)} (n=${escapeHtml(summary.population_weighted_n ?? 0)})`
-          : "Não ingerido";
+      const coverageStr =
+        totalMun !== null && totalMun > 0
+          ? `n=${escapeHtml(summary.measured_municipalities ?? 0)}/${escapeHtml(totalMun)}`
+          : `n=${escapeHtml(summary.measured_municipalities ?? 0)}`;
+      let weightedStr = "Não ingerido";
+      if (summary.population_weighted_mean !== null && summary.population_weighted_mean !== undefined) {
+        const deffParts = [];
+        if (summary.kish_effective_n !== null && summary.kish_effective_n !== undefined) {
+          deffParts.push(`n_eff=${summary.kish_effective_n}`);
+        }
+        if (summary.kish_deff_ppm !== null && summary.kish_deff_ppm !== undefined) {
+          const deffX = (Number(summary.kish_deff_ppm) / 1_000_000).toFixed(2);
+          const concNote = Number(summary.kish_deff_ppm) >= 2_000_000 ? " · concentrado" : "";
+          deffParts.push(`deff=${deffX}×${concNote}`);
+        }
+        const kishSuffix = deffParts.length > 0 ? `, ${deffParts.join(" · ")}` : "";
+        weightedStr = `${fmtFn(summary.population_weighted_mean)} (n=${escapeHtml(summary.population_weighted_n ?? 0)}${kishSuffix})`;
+      }
       return `
         <div class="item-meta">
           <strong>${escapeHtml(title)}:</strong>
           Mediana <strong>${escapeHtml(fmtFn(summary.median))}</strong> ·
-          Faixa ${escapeHtml(rangeStr)}${worstStr} ·
-          n=${escapeHtml(summary.measured_municipalities ?? 0)} ·
+          Faixa ${escapeHtml(rangeStr)}${worstStr}${escapeHtml(quantilesStr)} ·
+          ${coverageStr} ·
           Média ponderada por pop.: ${escapeHtml(weightedStr)}
         </div>
       `;
@@ -213,13 +238,15 @@ export function renderSelectedUfDetail(uf, info) {
     "IDEB AI estadual",
     info?.ideb_iniciais_summary,
     info?.avg_ideb_iniciais,
-    (v) => formatNumber(v)
+    (v) => formatNumber(v),
+    totalMunicipalities
   );
   const rendaSummaryHtml = fmtSummaryLine(
     "Renda per capita estadual",
     info?.renda_per_capita_summary,
     info?.avg_renda_per_capita_brl,
-    (v) => formatBrl(v)
+    (v) => formatBrl(v),
+    totalMunicipalities
   );
 
   detailEl.innerHTML = `

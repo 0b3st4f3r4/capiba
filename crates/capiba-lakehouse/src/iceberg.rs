@@ -270,6 +270,12 @@ pub struct GoldTerritorySnapshot {
     pub population_n: Option<i64>,
     #[serde(default)]
     pub n_obs: Option<i64>,
+    #[serde(default)]
+    pub reserve_brl: Option<i64>,
+    #[serde(default)]
+    pub fiscal_liquidity_deficit: bool,
+    #[serde(default)]
+    pub liquidity_tail_ruin_risk: bool,
     pub inputs_sha256_hex: String,
 }
 
@@ -921,7 +927,7 @@ impl FileIcebergCatalog {
                         to_score(*s_gov_ppm),
                         to_score(*theta_basin_ppm),
                         *absorbed,
-                        (*reserve_i64).max(0),
+                        *reserve_i64,
                     ));
                 }
             }
@@ -947,13 +953,15 @@ impl FileIcebergCatalog {
             };
 
             // Os eixos do snapshot corrente refletem o passo `latest_year` (sem envenenamento por `Score::Missing` de anos anteriores na dobra longitudinal).
-            let (mut s_epi_ppm, mut s_vital_ppm, mut s_gov_base, theta_basin_ppm, mut snapshot_is_provisional, snapshot_pop_n, snapshot_n_obs) =
+            let (mut s_epi_ppm, mut s_vital_ppm, mut s_gov_base, theta_basin_ppm, mut snapshot_is_provisional, snapshot_pop_n, snapshot_n_obs, latest_reserve_brl) =
                 match ind_by_year.get(&latest_year) {
                     Some(SilverRow::OfficialIndicator {
                         s_epi_ppm,
                         s_vital_ppm,
                         s_gov_ppm,
                         theta_basin_ppm,
+                        reserve_i64,
+                        reserve_known,
                         is_provisional,
                         population_n,
                         n_obs,
@@ -966,6 +974,7 @@ impl FileIcebergCatalog {
                         *is_provisional,
                         *population_n,
                         Some(*n_obs),
+                        (*reserve_known).then_some(*reserve_i64),
                     ),
                     _ => (
                         diag_view.and_then(|d| score_opt(d.s_epi)),
@@ -975,8 +984,43 @@ impl FileIcebergCatalog {
                         false,
                         None,
                         None,
+                        None,
                     ),
                 };
+            let fiscal_liquidity_deficit = latest_reserve_brl.is_some_and(|r| r < 0);
+            let known_reserves: Vec<(i32, i64)> = ind_by_year
+                .range(..=latest_year)
+                .filter_map(|(&yr, row)| match row {
+                    SilverRow::OfficialIndicator {
+                        reserve_i64,
+                        reserve_known: true,
+                        ..
+                    } => Some((yr, *reserve_i64)),
+                    _ => None,
+                })
+                .collect();
+            let liquidity_tail_ruin_risk = match (known_reserves.len() >= 2, latest_reserve_brl) {
+                (true, Some(latest_res)) => {
+                    let max_yoy_drop = known_reserves
+                        .windows(2)
+                        .filter(|w| w[0].0 + 1 == w[1].0 && w[0].1 > w[1].1)
+                        .map(|w| w[0].1.saturating_sub(w[1].1))
+                        .max()
+                        .unwrap_or(0);
+                    if max_yoy_drop > 0 {
+                        capiba_stoch::math::vital::ReserveDynamics::new(0, 0, max_yoy_drop)
+                            .ok()
+                            .and_then(|dyn_model| {
+                                capiba_stoch::math::vital::ruined_by_tail(dyn_model, latest_res, 1)
+                                    .ok()
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
             // Guarda `45:251`: se safra preliminar mais nova que a selada acusar colapso (< 500k), preserva o pior piso sem otimismo automático.
             for (&yr, row) in ind_by_year.range((latest_year + 1)..) {
                 let _ = yr;
@@ -1160,6 +1204,9 @@ impl FileIcebergCatalog {
                 is_provisional: snapshot_is_provisional,
                 population_n: snapshot_pop_n,
                 n_obs: snapshot_n_obs,
+                reserve_brl: latest_reserve_brl,
+                fiscal_liquidity_deficit,
+                liquidity_tail_ruin_risk,
                 inputs_sha256_hex,
             });
         }
@@ -1336,7 +1383,7 @@ impl FileIcebergCatalog {
                     to_s(p.s_gov_ppm),
                     to_s(p.theta_basin_ppm),
                     p.absorbed,
-                    p.reserve_i64.max(0),
+                    p.reserve_i64,
                 )
             })
             .collect();
@@ -2235,6 +2282,169 @@ mod tests {
             "prov-dec-ct",
         );
         assert!(dec_contract_ok.is_ok());
+
+        // `CAP-47-2` + `DEC-088`: liquidez negativa preservada (sem `.max(0)`) e risco diagnóstico de cauda sem AlgedonicHalt
+        cat.overwrite_silver_partitions_sync(
+            SilverTable::OfficialIndicators,
+            &[
+                (
+                    (String::from("PE"), 2020),
+                    vec![SilverRow::OfficialIndicator {
+                        territory_id: String::from("br-pe-gap"),
+                        uf: String::from("PE"),
+                        valid_year: 2020,
+                        recorded_at: String::from("2021-02-01T00:00:00Z"),
+                        s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        reserve_i64: 1_000_000,
+                        reserve_known: true,
+                        is_provisional: false,
+                        reference_period: None,
+                        population_n: Some(25_000),
+                        n_obs: 3,
+                        absorbed: false,
+                        source_payload_sha256: String::from("h-gap-20"),
+                    }],
+                ),
+                (
+                    (String::from("PE"), 2022),
+                    vec![SilverRow::OfficialIndicator {
+                        territory_id: String::from("br-pe-tail"),
+                        uf: String::from("PE"),
+                        valid_year: 2022,
+                        recorded_at: String::from("2023-02-01T00:00:00Z"),
+                        s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        reserve_i64: 1_000_000,
+                        reserve_known: true,
+                        is_provisional: false,
+                        reference_period: None,
+                        population_n: Some(30_000),
+                        n_obs: 3,
+                        absorbed: false,
+                        source_payload_sha256: String::from("h-tail-22"),
+                    }],
+                ),
+                (
+                    (String::from("PE"), 2023),
+                    vec![SilverRow::OfficialIndicator {
+                        territory_id: String::from("br-pe-tail"),
+                        uf: String::from("PE"),
+                        valid_year: 2023,
+                        recorded_at: String::from("2024-02-01T00:00:00Z"),
+                        s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                        reserve_i64: 400_000,
+                        reserve_known: true,
+                        is_provisional: false,
+                        reference_period: None,
+                        population_n: Some(30_000),
+                        n_obs: 3,
+                        absorbed: false,
+                        source_payload_sha256: String::from("h-tail-23"),
+                    }],
+                ),
+                (
+                    (String::from("PE"), 2024),
+                    vec![
+                        SilverRow::OfficialIndicator {
+                            territory_id: String::from("br-pe-tail"),
+                            uf: String::from("PE"),
+                            valid_year: 2024,
+                            recorded_at: String::from("2025-02-01T00:00:00Z"),
+                            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            reserve_i64: 500_000,
+                            reserve_known: true,
+                            is_provisional: false,
+                            reference_period: None,
+                            population_n: Some(30_000),
+                            n_obs: 3,
+                            absorbed: false,
+                            source_payload_sha256: String::from("h-tail-24"),
+                        },
+                        SilverRow::OfficialIndicator {
+                            territory_id: String::from("br-pe-neg"),
+                            uf: String::from("PE"),
+                            valid_year: 2024,
+                            recorded_at: String::from("2025-02-01T00:00:00Z"),
+                            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            reserve_i64: -500,
+                            reserve_known: true,
+                            is_provisional: false,
+                            reference_period: None,
+                            population_n: Some(25_000),
+                            n_obs: 3,
+                            absorbed: false,
+                            source_payload_sha256: String::from("h-neg-24"),
+                        },
+                        SilverRow::OfficialIndicator {
+                            territory_id: String::from("br-pe-gap"),
+                            uf: String::from("PE"),
+                            valid_year: 2024,
+                            recorded_at: String::from("2025-02-01T00:00:00Z"),
+                            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                            reserve_i64: 400_000,
+                            reserve_known: true,
+                            is_provisional: false,
+                            reference_period: None,
+                            population_n: Some(25_000),
+                            n_obs: 3,
+                            absorbed: false,
+                            source_payload_sha256: String::from("h-gap-24"),
+                        },
+                    ],
+                ),
+            ],
+            "prov-tail-neg",
+        )
+        .unwrap();
+        let gold_tail = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        let t_risk = gold_tail
+            .iter()
+            .find(|r| r.territory_id == "br-pe-tail")
+            .expect("tail gold");
+        assert_eq!(t_risk.reserve_brl, Some(500_000));
+        assert!(!t_risk.fiscal_liquidity_deficit);
+        assert!(t_risk.liquidity_tail_ruin_risk);
+        assert!(!t_risk.trajectory_absorbed);
+
+        let t_neg = gold_tail
+            .iter()
+            .find(|r| r.territory_id == "br-pe-neg")
+            .expect("neg gold");
+        assert_eq!(t_neg.reserve_brl, Some(-500));
+        assert!(t_neg.fiscal_liquidity_deficit);
+        assert!(!t_neg.liquidity_tail_ruin_risk);
+        assert!(!t_neg.trajectory_absorbed);
+        let neg_traj = cat
+            .load_territory_trajectory_sync("br-pe-neg", 2024, 2024)
+            .expect("neg traj");
+        assert_eq!(neg_traj.terminal_reserve_i64, Some(-500));
+        assert!(!neg_traj.absorbed);
+
+        // Hiato plurianual 2020 -> 2024 sem exercício intermediário não vira max_yoy_drop (`P2-4B2`)
+        let t_gap = gold_tail
+            .iter()
+            .find(|r| r.territory_id == "br-pe-gap")
+            .expect("gap gold");
+        assert_eq!(t_gap.reserve_brl, Some(400_000));
+        assert!(!t_gap.liquidity_tail_ruin_risk);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,10 @@ pub(crate) fn round_2dp(v: f64) -> f64 {
 pub struct StateMetricSummaryOut {
     pub measured_municipalities: i64,
     pub median: Option<f64>,
+    #[serde(default)]
+    pub p05: Option<f64>,
+    #[serde(default)]
+    pub p95: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub worst_municipality_id: Option<String>,
@@ -67,6 +71,16 @@ pub(crate) fn summarize_state_metric_with_years(
         round_2dp(valid[n / 2].2)
     } else {
         round_2dp((valid[n / 2 - 1].2 + valid[n / 2].2) / 2.0)
+    };
+    let (p05, p95) = if n >= 20 {
+        let idx_p05 = ((n * 5).div_ceil(100)).saturating_sub(1).min(n - 1);
+        let idx_p95 = ((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1);
+        (
+            Some(round_2dp(valid[idx_p05].2)),
+            Some(round_2dp(valid[idx_p95].2)),
+        )
+    } else {
+        (None, None)
     };
     let sum: f64 = valid.iter().map(|r| r.2).sum();
     let unweighted_mean = round_2dp(sum / (n as f64));
@@ -112,6 +126,8 @@ pub(crate) fn summarize_state_metric_with_years(
     Some(StateMetricSummaryOut {
         measured_municipalities: n as i64,
         median: Some(median),
+        p05,
+        p95,
         min: Some(round_2dp(worst.2)),
         max: Some(round_2dp(best.2)),
         worst_municipality_id: Some(String::from(worst.0)),
@@ -746,5 +762,30 @@ mod tests {
         assert_eq!(summary.population_weighted_n, 4);
         assert!(summary.kish_deff_ppm.is_some_and(|d| d > 3_000_000));
         assert_eq!(summary.kish_effective_n, Some(1));
+        assert_eq!(summary.p05, None);
+        assert_eq!(summary.p95, None);
+
+        // P05/P95 ficam suprimidos para n < 20 (ex.: RR=15, AP=16) e expostos para n >= 20 (`CAP-46-1`)
+        let small_uf: Vec<(String, String, f64, Option<f64>)> = (1..=19)
+            .map(|i| (format!("m{i}"), format!("Mun {i}"), i as f64, Some(10_000.0)))
+            .collect();
+        let small_summary =
+            summarize_state_metric_with_years(&small_uf, None).expect("small uf summary");
+        assert_eq!(small_summary.measured_municipalities, 19);
+        assert_eq!(small_summary.p05, None);
+        assert_eq!(small_summary.p95, None);
+
+        let full_uf: Vec<(String, String, f64, Option<f64>)> = (1..=100)
+            .map(|i| (format!("m{i}"), format!("Mun {i}"), i as f64, Some(10_000.0)))
+            .collect();
+        let full_summary =
+            summarize_state_metric_with_years(&full_uf, None).expect("full uf summary");
+        assert_eq!(full_summary.measured_municipalities, 100);
+        assert_eq!(full_summary.p05, Some(5.0));
+        assert_eq!(full_summary.p95, Some(95.0));
+        assert!(full_summary.min.unwrap() <= full_summary.p05.unwrap());
+        assert!(full_summary.p05.unwrap() <= full_summary.median.unwrap());
+        assert!(full_summary.median.unwrap() <= full_summary.p95.unwrap());
+        assert!(full_summary.p95.unwrap() <= full_summary.max.unwrap());
     }
 }

@@ -148,11 +148,30 @@ async function insertRaw(record) {
   });
 }
 
+async function updatePendingSignal(record) {
+  if (!hasIndexedDb()) {
+    const idx = memoryFallbackQueue.findIndex((item) => item.id === record.id);
+    if (idx >= 0) {
+      memoryFallbackQueue[idx] = { ...record };
+    }
+    return { ...record };
+  }
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.put(record);
+    req.onsuccess = () => resolve({ ...record });
+    req.onerror = () =>
+      reject(req.error || new Error(`Falha ao atualizar ${getSignalTerm().singular} offline.`));
+    tx.oncomplete = () => db.close();
+  });
+}
+
 function selectVitalQueueVictim(existingItems, incomingRecord) {
   const incomingVital = isVitalSignal(incomingRecord);
   const incomingSeverity = Number(incomingRecord.payload?.severity ?? 3);
 
-  const nonVital = existingItems.filter((item) => !isVitalSignal(item));
   // Ordena vítimas candidatas da menor prioridade para a maior (menor severidade primeiro, depois mais antiga)
   const sortVictimAsc = (a, b) => {
     const aSev = Number(a?.payload?.severity ?? 3);
@@ -163,6 +182,15 @@ function selectVitalQueueVictim(existingItems, incomingRecord) {
     if (aTime !== bTime) return aTime - bTime;
     return Number(a?.id || 0) - Number(b?.id || 0);
   };
+
+  // Envelopes expirados cedem espaço primeiro antes de descartar sinais não-expirados (`CAP-47-5`)
+  const expired = existingItems.filter((item) => Boolean(item?.envelope_expired));
+  if (expired.length > 0) {
+    expired.sort(sortVictimAsc);
+    return { shedIncoming: false, victim: expired[0] };
+  }
+
+  const nonVital = existingItems.filter((item) => !isVitalSignal(item));
 
   if (nonVital.length > 0) {
     nonVital.sort(sortVictimAsc);
@@ -318,16 +346,45 @@ export async function syncPendingSignals(submitFn) {
 
   const t = getSignalTerm();
   for (const item of pending) {
+    if (item?.envelope_expired) {
+      result.blocked += 1;
+      result.errors.push(
+        `${t.Singular} #${item.id}: envelope assinado expirado ou revogado (preservado sem reassinatura).`
+      );
+      continue;
+    }
     try {
       await submitFn(item.payload, item);
       await removePendingSignal(item.id);
       result.synced += 1;
     } catch (err) {
-      // Erros permanentes de privacidade (422) removem com aviso claro
-      if (err && err.status === 422) {
+      // 409 Conflict = entrega idempotente já consolidada por outro nó/mula DTN (`CAP-47-5`)
+      if (err && err.status === 409) {
+        await removePendingSignal(item.id);
+        result.synced += 1;
+      } else if (err && err.status === 422) {
+        // Erros permanentes de privacidade (422) removem com aviso claro
         await removePendingSignal(item.id);
         result.blocked += 1;
         result.errors.push(`${t.Singular} #${item.id} ${t.bloqueado} por ECA/LGPD: ${err.message}`);
+      } else if (err && (err.status === 401 || err.status === 403)) {
+        // Nunca apagar item nem limpar `signed_envelope` (protege cidadão deslogado e origem de terceiros em mula DTN)
+        if (item.signed_envelope) {
+          await updatePendingSignal({
+            ...item,
+            envelope_expired: true,
+            last_error: err.message || "envelope_auth_rejected"
+          });
+          result.blocked += 1;
+          result.errors.push(
+            `${t.Singular} #${item.id}: envelope assinado rejeitado (${err.status}); preservado sem reassinatura.`
+          );
+        } else {
+          result.failed += 1;
+          result.errors.push(
+            `${t.Singular} #${item.id}: autenticação necessária (${err.status}); mantido na fila offline.`
+          );
+        }
       } else {
         result.failed += 1;
         result.errors.push(`${t.Singular} #${item.id}: ${err?.message || "falha de rede"}`);

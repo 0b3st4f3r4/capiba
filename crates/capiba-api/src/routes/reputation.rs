@@ -227,6 +227,7 @@ mod tests {
                 olc_calibrated: false,
                 tied_or_overlapping_axes: Vec::new(),
                 independently_breached_axes: Vec::new(),
+                threshold_penumbra_axes: Vec::new(),
                 truncated_sources: Vec::new(),
                 fiscal_solvency: None,
                 s_vital_ppm: Some(if critical_vital { 350_000 } else { 800_000 }),

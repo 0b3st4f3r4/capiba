@@ -144,6 +144,44 @@ impl SolarWatchdogEngine {
         })
     }
 
+    /// Hydrates a watchdog engine from the latest custody contingency record (`CAP-47-3`).
+    ///
+    /// If the active contingency tape holds a pre-LVD checkpoint whose smoothed EMA vital floor
+    /// remains below `config.lvd_recover`, boots directly into [`SolarState::PreLvdShutdown`]
+    /// with `solar_kappa_scale_millionths = 0` so hysteresis recovery (`B_wake > B_cut`) survives
+    /// process restarts.
+    pub fn new_hydrated_from_custody(
+        config: SolarWatchdogConfig,
+        ledger: &CustodyLedger,
+        metrics: &LockFreeMetrics,
+    ) -> Result<Self, FederationError> {
+        let mut engine = Self::new(config)?;
+        let heads = ledger.heads()?;
+        if heads.contingency_active_seq > 0 {
+            let rec = ledger.read_contingency(heads.contingency_active_seq)?;
+            if rec.payload.len() == 16
+                && let Some(raw_bytes) = rec.payload.get(0..8)
+                && let Ok(arr) = <[u8; 8]>::try_from(raw_bytes)
+            {
+                let ema = i64::from_le_bytes(arr);
+                if ema < config.lvd_recover {
+                    engine.state = SolarState::PreLvdShutdown;
+                    engine.ema_floor = Some(ema);
+                    engine.consecutive_lvd_raw_readings = 0;
+                    metrics
+                        .solar_kappa_scale_millionths
+                        .store(0, Ordering::Release);
+                    return Ok(engine);
+                }
+            }
+        }
+        metrics.solar_kappa_scale_millionths.store(
+            u64::try_from(engine.state.energy_kappa_scale_millionths().max(0)).unwrap_or(0),
+            Ordering::Release,
+        );
+        Ok(engine)
+    }
+
     /// Current Schmitt-trigger conservation state.
     #[must_use]
     pub const fn state(&self) -> SolarState {
@@ -219,17 +257,21 @@ impl SolarWatchdogEngine {
         let kappa = self.state.energy_kappa_scale_millionths();
         metrics.solar_kappa_scale_millionths.store(
             u64::try_from(kappa.max(0)).unwrap_or(0),
-            Ordering::Relaxed,
+            Ordering::Release,
         );
 
+        let entering_pre_lvd =
+            self.state == SolarState::PreLvdShutdown && prev_state != SolarState::PreLvdShutdown;
+        let exiting_pre_lvd =
+            prev_state == SolarState::PreLvdShutdown && self.state != SolarState::PreLvdShutdown;
         let mut checkpoint_written = false;
-        if self.state == SolarState::PreLvdShutdown && prev_state != SolarState::PreLvdShutdown {
+        if entering_pre_lvd || exiting_pre_lvd {
             let mut payload = [0_u8; 16];
             payload[0..8].copy_from_slice(&ema.to_le_bytes());
             payload[8..16].copy_from_slice(&soc.to_le_bytes());
             ledger.append_contingency(valid_ts, tx_ts, &payload)?;
             metrics.redb_checkpoints_total.fetch_add(1, Ordering::Relaxed);
-            checkpoint_written = true;
+            checkpoint_written = entering_pre_lvd;
         }
 
         Ok(WatchdogStepOutcome {
@@ -408,6 +450,71 @@ mod tests {
             )
             .expect("hysteresis hold");
         assert_eq!(hold.state, SolarState::PreLvdShutdown);
+
+        // Cold restart hydration (`CAP-47-3`): boots in PreLvdShutdown with kappa=0 and enforces B_wake > B_cut
+        let metrics_reboot = LockFreeMetrics::new();
+        let mut rebooted = SolarWatchdogEngine::new_hydrated_from_custody(
+            SolarWatchdogConfig::default_calibrated(),
+            &ledger,
+            &metrics_reboot,
+        )
+        .expect("hydrate");
+        assert_eq!(rebooted.state(), SolarState::PreLvdShutdown);
+        assert_eq!(
+            metrics_reboot
+                .solar_kappa_scale_millionths
+                .load(Ordering::Relaxed),
+            0
+        );
+        // Reading inside [lvd_enter, lvd_recover) stays halted
+        let post_boot_hold = rebooted
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 180_000,
+                    soc_scaled: 800_000,
+                    bus_powered: true,
+                },
+                7,
+                7,
+                &ledger,
+                &metrics_reboot,
+            )
+            .expect("post boot hold");
+        assert_eq!(post_boot_hold.state, SolarState::PreLvdShutdown);
+
+        // Sustained reading >= lvd_recover leaves PreLvdShutdown
+        for ts in 8..=12 {
+            let _ = rebooted
+                .step_reading(
+                    SolarReading {
+                        voltage_scaled: 500_000,
+                        soc_scaled: 800_000,
+                        bus_powered: true,
+                    },
+                    ts,
+                    ts,
+                    &ledger,
+                    &metrics_reboot,
+                )
+                .expect("recovery tick");
+        }
+        assert_ne!(rebooted.state(), SolarState::PreLvdShutdown);
+
+        // 2nd cold restart AFTER recovery must boot nominal (`kappa > 0`), never latched forever (`P1-4B1`)
+        let metrics_post_recover = LockFreeMetrics::new();
+        let rebooted_nominal = SolarWatchdogEngine::new_hydrated_from_custody(
+            SolarWatchdogConfig::default_calibrated(),
+            &ledger,
+            &metrics_post_recover,
+        )
+        .expect("hydrate after recovery");
+        assert_ne!(rebooted_nominal.state(), SolarState::PreLvdShutdown);
+        assert!(
+            metrics_post_recover
+                .solar_kappa_scale_millionths
+                .load(Ordering::Acquire)
+                > 0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

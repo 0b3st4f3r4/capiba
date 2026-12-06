@@ -685,6 +685,7 @@ fn spawn_frost_orchestrator_job_with_store(
     };
     let interval_secs = ctx.client_cfg.ceremony_interval_secs;
     let client_cfg = ctx.client_cfg.clone();
+    let metrics = Arc::clone(&ctx.metrics);
     tracing::info!(
         interval_secs,
         epoch = client_cfg.frost_epoch,
@@ -700,6 +701,16 @@ fn spawn_frost_orchestrator_job_with_store(
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            if metrics
+                .solar_kappa_scale_millionths
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                tracing::warn!(
+                    "Orquestrador FROST periódico pausado por PreLvdShutdown solar (kappa=0)"
+                );
+                continue;
+            }
             match run_distributed_frost_ceremony_once_store(
                 &client,
                 oltp.as_ref(),

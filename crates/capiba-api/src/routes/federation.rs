@@ -1345,11 +1345,15 @@ pub struct CareLedgerApiReq {
     pub r0_care: Option<u64>,
     #[serde(default)]
     pub psi_t: u64,
+    #[serde(default)]
+    pub recovery_units: Option<u64>,
     pub floor_threshold: Option<u64>,
+    pub wake_threshold: Option<u64>,
 }
 
 /// `POST /api/federation/care-ledger` (protegida por mTLS):
 /// acumula desgaste alostático (`AllostaticCareLedger::record_shift_wear_and_persist`)
+/// ou registra recuperação/descanso auditado (`record_rest_recovery_and_persist`, `CAP-47-3`)
 /// e retorna avaliação de violação de piso vital (`vital_floor_breached`).
 pub async fn care_ledger_handler(
     State(state): State<AppState>,
@@ -1357,6 +1361,11 @@ pub async fn care_ledger_handler(
     Json(req): Json<CareLedgerApiReq>,
 ) -> ApiResult<Json<Value>> {
     let peer = require_mtls_for_p3(&state, &headers)?;
+    if req.psi_t > 0 && req.recovery_units.is_some_and(|r| r > 0) {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "Informe psi_t ou recovery_units separadamente.",
+        ))));
+    }
     let federation = Arc::clone(&state.federation);
 
     let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
@@ -1376,9 +1385,24 @@ pub async fn care_ledger_handler(
         let mut ledger =
             AllostaticCareLedger::load_or_init_from_custody(&rt.custody_ledger, &key, default_r0)
                 .map_err(ApiError::from)?;
-        let eval = ledger
-            .record_shift_wear_and_persist(&rt.custody_ledger, &key, req.psi_t, floor_threshold)
-            .map_err(ApiError::from)?;
+        let eval = if let Some(recovery_units) = req.recovery_units.filter(|&r| r > 0) {
+            let wake_threshold = req
+                .wake_threshold
+                .unwrap_or_else(|| floor_threshold.saturating_add(100_000));
+            ledger
+                .record_rest_recovery_and_persist(
+                    &rt.custody_ledger,
+                    &key,
+                    recovery_units,
+                    floor_threshold,
+                    wake_threshold,
+                )
+                .map_err(ApiError::from)?
+        } else {
+            ledger
+                .record_shift_wear_and_persist(&rt.custody_ledger, &key, req.psi_t, floor_threshold)
+                .map_err(ApiError::from)?
+        };
         if key == "default" {
             rt.care_ledger = ledger;
         }

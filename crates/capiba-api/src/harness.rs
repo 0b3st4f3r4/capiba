@@ -142,6 +142,10 @@ pub struct SurvivalClockAssessment {
     pub censored_ratio_ppm: Option<i64>,
     pub corroborated_backlog_max_secs: Option<i64>,
     pub backlog_age_alert: bool,
+    #[serde(default)]
+    pub ttr_source: String,
+    #[serde(default)]
+    pub ttr_censored_underestimate_warning: bool,
     pub halt_triggered: bool,
 }
 
@@ -182,15 +186,23 @@ fn evaluate_survival_clock_inputs(
         (None, None, None)
     };
 
-    let ttr_seconds = if let Some(v) = ttr_from_latencies {
-        Some(v)
+    let (ttr_seconds, ttr_source) = if let Some(v) = ttr_from_latencies {
+        let src = if ttr_sample_n >= 5 {
+            "empirical_p90"
+        } else {
+            "empirical_median_low_n"
+        };
+        (Some(v), String::from(src))
     } else {
         let mut sla_days_list = inputs.active_sla_days;
         if sla_days_list.is_empty() {
-            None
+            (None, String::from("none"))
         } else {
             sla_days_list.sort_unstable();
-            Some(sla_days_list[sla_days_list.len() / 2].max(1) * 86_400)
+            (
+                Some(sla_days_list[sla_days_list.len() / 2].max(1) * 86_400),
+                String::from("sla_nominal_fallback"),
+            )
         }
     };
 
@@ -214,6 +226,8 @@ fn evaluate_survival_clock_inputs(
         }
     }
     let backlog_age_alert = corroborated_backlog_max_secs.is_some_and(|age| age > BACKLOG_ALERT_SECS);
+    let ttr_censored_underestimate_warning =
+        censored_ratio_ppm.is_some_and(|r| r >= 500_000) && backlog_age_alert;
 
     // 2. TTS (janela crítica de sobrevivência dos sinais abertos)
     let mut worst_tts: Option<(i64, i64, String)> = None;
@@ -284,6 +298,8 @@ fn evaluate_survival_clock_inputs(
         censored_ratio_ppm,
         corroborated_backlog_max_secs,
         backlog_age_alert,
+        ttr_source,
+        ttr_censored_underestimate_warning,
         halt_triggered,
     }
 }
@@ -1544,6 +1560,8 @@ mod tests {
         // 1. Empty inputs -> ttr_seconds is None (never synthetic 15d!)
         let empty = evaluate_survival_clock_inputs(SurvivalClockInputs::default(), now);
         assert_eq!(empty.ttr_seconds, None);
+        assert_eq!(empty.ttr_source, "none");
+        assert!(!empty.ttr_censored_underestimate_warning);
         assert_eq!(empty.ttr_sample_n, 0);
         assert!(!empty.halt_triggered);
 
@@ -1562,6 +1580,7 @@ mod tests {
             now,
         );
         assert_eq!(small.ttr_sample_n, 3);
+        assert_eq!(small.ttr_source, "empirical_median_low_n");
         assert_eq!(small.ttr_p90_seconds, None);
         assert_eq!(small.ttr_median_seconds, Some(10 * 86_400));
         assert!(!small.halt_triggered);
@@ -1589,9 +1608,11 @@ mod tests {
             now,
         );
         assert_eq!(full.ttr_sample_n, 10);
+        assert_eq!(full.ttr_source, "empirical_p90");
         assert_eq!(full.ttr_p90_seconds, Some(20 * 86_400));
         assert_eq!(full.censored_ratio_ppm, Some(300_000));
         assert!(full.backlog_age_alert);
+        assert!(!full.ttr_censored_underestimate_warning);
         assert!(!full.halt_triggered);
 
         // 4. Expired SLA on routine signal (sev = 2) must not collapse TTS to 0 or trigger AlgedonicHalt;
@@ -1632,6 +1653,21 @@ mod tests {
         );
         assert_eq!(saude_sev4.tts_seconds, 21_600);
         assert!(saude_sev4.halt_triggered);
+
+        // 6. `CAP-47-5`: sla_nominal_fallback e alerta de subestimação por censura >= 50% + backlog antigo
+        let censored_fallback = evaluate_survival_clock_inputs(
+            SurvivalClockInputs {
+                active_sla_days: vec![7],
+                contested_or_unanswered_count: 5,
+                total_responded_or_open_count: 10,
+                corroborated_open_created_at: vec![(now - chrono::Duration::days(40)).to_rfc3339()],
+                ..SurvivalClockInputs::default()
+            },
+            now,
+        );
+        assert_eq!(censored_fallback.ttr_source, "sla_nominal_fallback");
+        assert_eq!(censored_fallback.ttr_seconds, Some(7 * 86_400));
+        assert!(censored_fallback.ttr_censored_underestimate_warning);
     }
 
     #[test]

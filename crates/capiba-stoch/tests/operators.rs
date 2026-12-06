@@ -164,6 +164,14 @@ fn volatility_drag_and_recovery_time_hold() {
     assert_eq!(vital::reserve_after_tail(dynamics, 3 * UNIT, 2).unwrap(), -UNIT);
     assert!(vital::ruined_by_tail(dynamics, 3 * UNIT, 2).unwrap());
     assert!(!vital::ruined_by_tail(dynamics, 3 * UNIT, 1).unwrap());
+    // Boundary R <= 0 (`DEC-087` / Cap. 47)
+    assert_eq!(vital::reserve_after_tail(dynamics, 2 * UNIT, 1).unwrap(), 0);
+    assert!(vital::ruined_by_tail(dynamics, 2 * UNIT, 1).unwrap());
+
+    assert!(vital::survival_condition(5, 5));
+    assert!(!vital::survival_condition(-1, -5));
+    assert!(!vital::survival_condition(5, -1));
+    assert!(!vital::survival_condition(-1, 5));
 
     let recovery_dyn = vital::ReserveDynamics::new(120, 100, 0).unwrap();
     assert_eq!(vital::recovery_time(recovery_dyn, 0, 100, 10).unwrap(), Some(5));

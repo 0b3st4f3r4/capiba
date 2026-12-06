@@ -115,6 +115,9 @@ fn gold_snapshots_schema() -> Arc<Schema> {
         Field::new("is_provisional", DataType::Boolean, false),
         Field::new("population_n", DataType::Int64, true),
         Field::new("n_obs", DataType::Int64, true),
+        Field::new("reserve_brl", DataType::Int64, true),
+        Field::new("fiscal_liquidity_deficit", DataType::Boolean, false),
+        Field::new("liquidity_tail_ruin_risk", DataType::Boolean, false),
         Field::new("inputs_sha256_hex", DataType::Utf8, false),
     ]))
 }
@@ -533,6 +536,9 @@ pub fn write_gold_snapshots_parquet(
     let mut is_provisional = BooleanBuilder::new();
     let mut population_n = Int64Builder::new();
     let mut n_obs = Int64Builder::new();
+    let mut reserve_brl = Int64Builder::new();
+    let mut fiscal_liquidity_deficit = BooleanBuilder::new();
+    let mut liquidity_tail_ruin_risk = BooleanBuilder::new();
     let mut sha = StringBuilder::new();
 
     for r in rows {
@@ -562,6 +568,9 @@ pub fn write_gold_snapshots_parquet(
         is_provisional.append_value(r.is_provisional);
         push_opt_i64(&mut population_n, r.population_n);
         push_opt_i64(&mut n_obs, r.n_obs);
+        push_opt_i64(&mut reserve_brl, r.reserve_brl);
+        fiscal_liquidity_deficit.append_value(r.fiscal_liquidity_deficit);
+        liquidity_tail_ruin_risk.append_value(r.liquidity_tail_ruin_risk);
         sha.append_value(&r.inputs_sha256_hex);
     }
 
@@ -589,6 +598,9 @@ pub fn write_gold_snapshots_parquet(
         Arc::new(is_provisional.finish()),
         Arc::new(population_n.finish()),
         Arc::new(n_obs.finish()),
+        Arc::new(reserve_brl.finish()),
+        Arc::new(fiscal_liquidity_deficit.finish()),
+        Arc::new(liquidity_tail_ruin_risk.finish()),
         Arc::new(sha.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("gold_batch", e))?;
@@ -641,6 +653,21 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
             .ok()
             .map(|idx| down_i64(&batch, idx))
             .transpose()?;
+        let res_brl = schema
+            .index_of("reserve_brl")
+            .ok()
+            .map(|idx| down_i64(&batch, idx))
+            .transpose()?;
+        let fiscal_def = schema
+            .index_of("fiscal_liquidity_deficit")
+            .ok()
+            .map(|idx| down_bool(&batch, idx))
+            .transpose()?;
+        let tail_ruin = schema
+            .index_of("liquidity_tail_ruin_risk")
+            .ok()
+            .map(|idx| down_bool(&batch, idx))
+            .transpose()?;
         let sha_idx = schema.index_of("inputs_sha256_hex").unwrap_or(20);
         let sha = down_str(&batch, sha_idx)?;
 
@@ -669,6 +696,11 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
                 is_provisional: is_prov.is_some_and(|arr| arr.is_valid(i) && arr.value(i)),
                 population_n: pop_n.and_then(|arr| arr.is_valid(i).then(|| arr.value(i))),
                 n_obs: n_obs.and_then(|arr| arr.is_valid(i).then(|| arr.value(i))),
+                reserve_brl: res_brl.and_then(|arr| arr.is_valid(i).then(|| arr.value(i))),
+                fiscal_liquidity_deficit: fiscal_def
+                    .is_some_and(|arr| arr.is_valid(i) && arr.value(i)),
+                liquidity_tail_ruin_risk: tail_ruin
+                    .is_some_and(|arr| arr.is_valid(i) && arr.value(i)),
                 inputs_sha256_hex: sha.value(i).to_owned(),
             });
         }
@@ -1283,6 +1315,9 @@ mod tests {
             is_provisional: false,
             population_n: Some(1_490_000),
             n_obs: Some(6),
+            reserve_brl: Some(-120_000),
+            fiscal_liquidity_deficit: true,
+            liquidity_tail_ruin_risk: true,
             inputs_sha256_hex: String::from("b").repeat(64),
         }];
         let gold_path = dir.join("gold.parquet");
@@ -1293,6 +1328,32 @@ mod tests {
 
         let bad_schema = Schema::new(vec![Field::new("bad_score", DataType::Float64, false)]);
         assert!(verify_zero_float_schema(&bad_schema).is_err());
+
+        // Retrocompatibilidade Parquet: schema legado de 24 colunas lê com reserve_brl=None / bools=false
+        let batch_full = ParquetRecordBatchReaderBuilder::try_new(File::open(&gold_path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let full_schema = batch_full.schema();
+        let legacy_indices: Vec<usize> = (0..batch_full.num_columns())
+            .filter(|&i| {
+                let name = full_schema.field(i).name().as_str();
+                name != "reserve_brl"
+                    && name != "fiscal_liquidity_deficit"
+                    && name != "liquidity_tail_ruin_risk"
+            })
+            .collect();
+        let legacy_batch = batch_full.project(&legacy_indices).unwrap();
+        let legacy_gold_path = dir.join("gold_legacy24.parquet");
+        write_batch_parquet(&legacy_batch, &legacy_gold_path).unwrap();
+        let decoded_legacy = read_gold_snapshots_parquet(&legacy_gold_path).unwrap();
+        assert_eq!(decoded_legacy.len(), 1);
+        assert_eq!(decoded_legacy[0].reserve_brl, None);
+        assert!(!decoded_legacy[0].fiscal_liquidity_deficit);
+        assert!(!decoded_legacy[0].liquidity_tail_ruin_risk);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

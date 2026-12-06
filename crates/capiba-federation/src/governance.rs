@@ -398,6 +398,8 @@ impl ContestationRecord {
 pub struct AllostaticCareLedger {
     r0_care: u64,
     w_allostatic: u64,
+    #[serde(default)]
+    breached_latch: bool,
 }
 
 /// Evaluation snapshot of caregiver allostatic load and vital-floor status.
@@ -422,6 +424,7 @@ impl AllostaticCareLedger {
         Self {
             r0_care,
             w_allostatic: 0,
+            breached_latch: false,
         }
     }
 
@@ -448,11 +451,11 @@ impl AllostaticCareLedger {
         self.r0_care.saturating_sub(self.w_allostatic)
     }
 
-    /// Returns `true` when remaining care endurance falls below `floor_threshold`, signalling
-    /// `capiba_stoch::core::Params.vital_floor_breached`.
+    /// Returns `true` when remaining care endurance falls below `floor_threshold` (or the
+    /// asymmetric hysteresis latch remains active until rest crosses `wake_threshold`).
     #[must_use]
     pub const fn vital_floor_breached(&self, floor_threshold: u64) -> bool {
-        self.s_vital_care() < floor_threshold
+        self.s_vital_care() < floor_threshold || self.breached_latch
     }
 
     /// Computes a [`CareEvaluation`] snapshot against `floor_threshold`.
@@ -464,7 +467,7 @@ impl AllostaticCareLedger {
             w_allostatic: self.w_allostatic,
             s_vital_care,
             floor_threshold,
-            vital_floor_breached: s_vital_care < floor_threshold,
+            vital_floor_breached: s_vital_care < floor_threshold || self.breached_latch,
         }
     }
 
@@ -511,7 +514,7 @@ impl AllostaticCareLedger {
     }
 
     /// Accumulates `psi_t`, persists the updated ledger to `custody_ledger`, and returns the
-    /// resulting [`CareEvaluation`].
+    /// resulting [`CareEvaluation`]. Mutates `self` only after custody persistence succeeds.
     pub fn record_shift_wear_and_persist(
         &mut self,
         ledger: &CustodyLedger,
@@ -519,9 +522,57 @@ impl AllostaticCareLedger {
         psi_t: u64,
         floor_threshold: u64,
     ) -> Result<CareEvaluation, FederationError> {
-        self.record_shift_wear(psi_t);
-        self.save_to_custody(ledger, ledger_key)?;
+        let mut next = *self;
+        next.record_shift_wear(psi_t);
+        if next.s_vital_care() < floor_threshold {
+            next.breached_latch = true;
+        }
+        next.save_to_custody(ledger, ledger_key)?;
+        *self = next;
         Ok(self.evaluate(floor_threshold))
+    }
+
+    /// Applies bounded caregiver rest/recovery (`W_{t+1} = max(0, W_t - recovery_units)`)
+    /// under asymmetric Schmitt hysteresis (`wake_threshold > floor_threshold`, Cap. 47).
+    pub fn record_rest_recovery(
+        &mut self,
+        recovery_units: u64,
+        floor_threshold: u64,
+        wake_threshold: u64,
+    ) -> Result<CareEvaluation, FederationError> {
+        if wake_threshold <= floor_threshold {
+            return Err(FederationError::InvalidConfiguration(
+                "wake_threshold must exceed floor_threshold",
+            ));
+        }
+        let was_breached = self.breached_latch || self.s_vital_care() < floor_threshold;
+        self.w_allostatic = self.w_allostatic.saturating_sub(recovery_units);
+        let s_vital_care = self.s_vital_care();
+        self.breached_latch = if s_vital_care < floor_threshold {
+            true
+        } else if was_breached {
+            s_vital_care < wake_threshold
+        } else {
+            false
+        };
+        Ok(self.evaluate(floor_threshold))
+    }
+
+    /// Applies audited caregiver rest/recovery, persists to `custody_ledger`, and returns the
+    /// updated [`CareEvaluation`]. Mutates `self` only after custody persistence succeeds.
+    pub fn record_rest_recovery_and_persist(
+        &mut self,
+        ledger: &CustodyLedger,
+        ledger_key: &str,
+        recovery_units: u64,
+        floor_threshold: u64,
+        wake_threshold: u64,
+    ) -> Result<CareEvaluation, FederationError> {
+        let mut next = *self;
+        let eval = next.record_rest_recovery(recovery_units, floor_threshold, wake_threshold)?;
+        next.save_to_custody(ledger, ledger_key)?;
+        *self = next;
+        Ok(eval)
     }
 }
 
@@ -553,5 +604,55 @@ impl ForkLocalLineage {
         threshold: usize,
     ) -> bool {
         total_peers.saturating_sub(abstained_peers) >= threshold
+    }
+}
+
+#[cfg(test)]
+mod care_ledger_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn care_ledger_rest_recovery_enforces_hysteresis_and_persists() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_care_hyst_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x33_u8; 32]).expect("open custody");
+
+        let mut care = AllostaticCareLedger::load_or_init_from_custody(&ledger, "op-1", 1_000_000)
+            .expect("init");
+        // Validation guard: wake_threshold <= floor_threshold rejected
+        assert!(care.record_rest_recovery(50_000, 200_000, 200_000).is_err());
+
+        // Push below floor (200_000): s_vital_care = 150_000 -> breached_latch = true
+        let ev1 = care
+            .record_shift_wear_and_persist(&ledger, "op-1", 850_000, 200_000)
+            .expect("wear");
+        assert!(ev1.vital_floor_breached);
+        assert_eq!(ev1.s_vital_care, 150_000);
+
+        // Rest lifts endurance above floor (220_000) but below wake_threshold (300_000): latch stays true
+        let ev2 = care
+            .record_rest_recovery_and_persist(&ledger, "op-1", 70_000, 200_000, 300_000)
+            .expect("partial rest");
+        assert_eq!(ev2.s_vital_care, 220_000);
+        assert!(ev2.vital_floor_breached);
+
+        // Reload from custody confirms hysteresis latch survived restart
+        let mut reloaded = AllostaticCareLedger::load_from_custody(&ledger, "op-1")
+            .expect("reload")
+            .expect("present");
+        assert!(reloaded.vital_floor_breached(200_000));
+
+        // Additional rest crosses wake_threshold (320_000 >= 300_000): latch clears
+        let ev3 = reloaded
+            .record_rest_recovery_and_persist(&ledger, "op-1", 100_000, 200_000, 300_000)
+            .expect("full rest");
+        assert_eq!(ev3.s_vital_care, 320_000);
+        assert!(!ev3.vital_floor_breached);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

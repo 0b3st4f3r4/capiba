@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use capiba_core::reputation::{
     AxisBand, LoaFunctionExecution, MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput,
     OfficialOutcomeScore, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
-    SCALE, compute_loa_material_floor, compute_official_outcome_index, evaluate_triad_bands,
+    SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, compute_loa_material_floor,
+    compute_official_outcome_index, evaluate_triad_bands,
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -220,6 +221,12 @@ pub struct OfficialOutcomeIndexOut {
     pub tied_or_overlapping_axes: Vec<String>,
     #[serde(default)]
     pub independently_breached_axes: Vec<String>,
+    /// Banda diagnóstica puramente informativa (`±50_000 ppm`) ao redor dos cortes
+    /// administrativos `MODERATE_OUTCOMES_THRESHOLD_PPM` (`500_000`) e
+    /// `STRONG_OUTCOMES_THRESHOLD_PPM` (`750_000`). Nunca sobrescreve veredictos nem
+    /// dispara paradas automáticas (`CAP-46-3`).
+    #[serde(default)]
+    pub threshold_penumbra_axes: Vec<String>,
     #[serde(default)]
     pub truncated_sources: Vec<String>,
     #[serde(default)]
@@ -1090,6 +1097,11 @@ pub(crate) fn assemble_official_outcome_bundle(
         .into_iter()
         .map(String::from)
         .collect();
+    let threshold_penumbra_axes = collect_threshold_penumbra_axes(
+        score.s_vital_ppm,
+        score.s_epi_ppm,
+        score.s_gov_ppm,
+    );
 
     let indicator_vintages: BTreeMap<String, IndicatorVintageOut> = raw
         .iter()
@@ -1135,6 +1147,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         olc_calibrated: score.olc_calibrated,
         tied_or_overlapping_axes,
         independently_breached_axes,
+        threshold_penumbra_axes,
         truncated_sources,
         fiscal_solvency,
         s_vital_ppm: score.s_vital_ppm,
@@ -1200,6 +1213,33 @@ pub(crate) fn assemble_official_outcome_bundle(
         loa_paid_brl: inputs.loa.paid_brl,
         source_statuses,
     }
+}
+
+/// Diagnóstico puramente informativo da proximidade (`±50_000 ppm`) aos cortes administrativos
+/// `500_000` e `750_000` (`CAP-46-3`); nunca altera `verdict_code` nem dispara `AlgedonicHalt`.
+fn collect_threshold_penumbra_axes(
+    s_vital_ppm: Option<i64>,
+    s_epi_ppm: Option<i64>,
+    s_gov_ppm: Option<i64>,
+) -> Vec<String> {
+    const THRESHOLD_PENUMBRA_HALF_WIDTH_PPM: i64 = 50_000;
+    let mut out = Vec::new();
+    for (axis, val_opt) in [
+        ("vital", s_vital_ppm),
+        ("epistemic", s_epi_ppm),
+        ("governance", s_gov_ppm),
+    ] {
+        let Some(v) = val_opt else {
+            continue;
+        };
+        if (v - MODERATE_OUTCOMES_THRESHOLD_PPM).abs() <= THRESHOLD_PENUMBRA_HALF_WIDTH_PPM {
+            out.push(format!("{axis}:moderate_500k"));
+        }
+        if (v - STRONG_OUTCOMES_THRESHOLD_PPM).abs() <= THRESHOLD_PENUMBRA_HALF_WIDTH_PPM {
+            out.push(format!("{axis}:strong_750k"));
+        }
+    }
+    out
 }
 
 pub(crate) fn compute_official_outcome_bundle(
@@ -1417,5 +1457,17 @@ mod tests {
         assert_eq!(bs.official_vulnerability_markers, 3);
         assert_eq!(bs.structural_vulnerability_lower_bound, 3);
         assert_eq!(bs.chao2_total_lower_bound, 3);
+
+        // `CAP-46-3`: penumbra diagnóstica ±50_000 ppm em volta de 500k e 750k (sem alterar veredicto)
+        let penumbra = collect_threshold_penumbra_axes(Some(490_000), Some(900_000), Some(760_000));
+        assert_eq!(
+            penumbra,
+            vec![
+                String::from("vital:moderate_500k"),
+                String::from("governance:strong_750k"),
+            ]
+        );
+        let far = collect_threshold_penumbra_axes(Some(200_000), Some(900_000), Some(620_000));
+        assert!(far.is_empty());
     }
 }

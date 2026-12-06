@@ -285,6 +285,7 @@ pub struct S2SyncCycleStats {
     pub total_active_peers: usize,
     pub healthy_peers: usize,
     pub unreachable_peers_ratio_ppm: i64,
+    pub throttled_by_solar: bool,
     pub peer_concentration_alert: Option<PeerConcentrationAlert>,
 }
 
@@ -483,8 +484,18 @@ pub async fn run_s2_sync_cycle_with_store(
         std::sync::atomic::Ordering::Relaxed,
     );
 
+    let solar_kappa = metrics
+        .solar_kappa_scale_millionths
+        .load(std::sync::atomic::Ordering::Acquire);
+    let pre_lvd_shutdown = solar_kappa == 0;
+    let conserve_solar = !pre_lvd_shutdown && solar_kappa <= 350_000;
+    let throttled_by_solar = pre_lvd_shutdown || conserve_solar;
+
     if active_peers.is_empty() {
-        return Ok(S2SyncCycleStats::default());
+        return Ok(S2SyncCycleStats {
+            throttled_by_solar,
+            ..S2SyncCycleStats::default()
+        });
     }
 
     let client = build_federation_http_client(mtls_cfg)?;
@@ -504,20 +515,25 @@ pub async fn run_s2_sync_cycle_with_store(
 
     let mut stats = S2SyncCycleStats {
         total_active_peers: active_peers.len(),
+        throttled_by_solar,
         peer_concentration_alert: compute_peer_host_concentration_alert(&active_peers),
         ..S2SyncCycleStats::default()
     };
     let mut healthy_count: u64 = 0;
+    let pull_limit: usize = if conserve_solar { 50 } else { 200 };
+    let push_batch_cap: usize = if throttled_by_solar { 8 } else { 32 };
 
-    // 1. Pull incremental de cada par ativo
-    for peer in &active_peers {
-        let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
+    // 1. Pull incremental de cada par ativo (suspenso em PreLvdShutdown solar para poupar energia)
+    if !pre_lvd_shutdown {
+        for peer in &active_peers {
+            let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
 
-        let url = format!(
-            "{}/api/federation/events?since_seq={}&limit=200",
-            peer.base_url.trim_end_matches('/'),
-            since_seq
-        );
+            let url = format!(
+                "{}/api/federation/events?since_seq={}&limit={}",
+                peer.base_url.trim_end_matches('/'),
+                since_seq,
+                pull_limit
+            );
         let Ok(resp) = client.get(&url).send().await else {
             continue;
         };
@@ -586,28 +602,31 @@ pub async fn run_s2_sync_cycle_with_store(
             .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
         };
 
-        stats.pulled_events += applied;
-        stats.equivocations_detected += eqs;
+            stats.pulled_events += applied;
+            stats.equivocations_detected += eqs;
+        }
+
+        // Só atualiza telemetria de alcance dos pares quando a sondagem pull de fato rodou
+        // (`Não sondado != Inacessível`, Codd / `P1-4B2` — evita falso colapso `s_epi = 0` durante `PreLvdShutdown`).
+        metrics
+            .anchors_active
+            .store(healthy_count, std::sync::atomic::Ordering::Relaxed);
+        let healthy_usize = usize::try_from(healthy_count).unwrap_or(active_peers.len());
+        stats.healthy_peers = healthy_usize.min(active_peers.len());
+        if !active_peers.is_empty() {
+            let unreachable = active_peers.len().saturating_sub(stats.healthy_peers);
+            stats.unreachable_peers_ratio_ppm = i64::try_from(
+                (unreachable as u128 * 1_000_000) / (active_peers.len() as u128),
+            )
+            .unwrap_or(1_000_000);
+        }
     }
 
-    metrics
-        .anchors_active
-        .store(healthy_count, std::sync::atomic::Ordering::Relaxed);
-    let healthy_usize = usize::try_from(healthy_count).unwrap_or(active_peers.len());
-    stats.healthy_peers = healthy_usize.min(active_peers.len());
-    if !active_peers.is_empty() {
-        let unreachable = active_peers.len().saturating_sub(stats.healthy_peers);
-        stats.unreachable_peers_ratio_ppm = i64::try_from(
-            (unreachable as u128 * 1_000_000) / (active_peers.len() as u128),
-        )
-        .unwrap_or(1_000_000);
-    }
-
-    // 2. Push urgente da fila DTN StoreCarryQueue
+    // 2. Push urgente da fila DTN StoreCarryQueue (lote reduzido sob restrição solar)
     let mut popped_bundles = Vec::new();
     while let Some(bundle) = dtn_queue.pop_ready(now_epoch) {
         popped_bundles.push(bundle);
-        if popped_bundles.len() >= 32 {
+        if popped_bundles.len() >= push_batch_cap {
             break;
         }
     }
@@ -856,6 +875,35 @@ mod tests {
                 .expect("cursor 3"),
             152
         );
+
+        // Cycle 4 (`CAP-47-4`): kappa=0 (PreLvdShutdown) marca throttled_by_solar=true e pula pull rotineiro,
+        // preservando escoamento urgente na fila DTN.
+        metrics
+            .solar_kappa_scale_millionths
+            .store(0, Ordering::Relaxed);
+        db.execute(
+            "INSERT INTO federation_outbox_events (
+                origin_node_id, origin_seq, event_id, event_type, entity_id,
+                natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
+             ) VALUES ('node-a', 153, 'ev-153', 'signal', 'ent-153', 'nk-153', '{}', '{}', 1, '2026-01-01T00:00:00+00:00', '')",
+            &[],
+        )
+        .expect("insert outbox 153");
+        let stats_solar = run_s2_sync_cycle_db(
+            &db,
+            "node-a",
+            [7_u8; 32],
+            &MtlsConfig::default(),
+            &metrics,
+            &mut dtn_queue,
+        )
+        .await
+        .expect("cycle 4 solar pre-lvd");
+        assert!(stats_solar.throttled_by_solar);
+        assert_eq!(stats_solar.pulled_events, 0);
+        assert_eq!(stats_solar.pushed_events, 1);
+        assert_eq!(stats_solar.unreachable_peers_ratio_ppm, 0);
+        assert_eq!(metrics.anchors_active.load(Ordering::Relaxed), 1);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);

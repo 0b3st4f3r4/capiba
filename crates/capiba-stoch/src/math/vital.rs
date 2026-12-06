@@ -5,8 +5,8 @@
 
 use crate::math::{narrow_op, OperatorError, UNIT};
 
-/// The reserve dynamics of one trajectory: periodic inflow, periodic outflow,
-/// and heavy-tail scale in operator units.
+/// The reserve dynamics of one trajectory under finite-variance noise (`alpha > 2`):
+/// periodic inflow, periodic outflow, and tail dispersion scale in operator units.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReserveDynamics {
     inflow: i64,
@@ -50,7 +50,8 @@ impl ReserveDynamics {
     }
 }
 
-/// Second-order volatility drag of a multiplicative reserve: `sigma^2 / (2 * UNIT)`.
+/// Second-order volatility drag of a multiplicative reserve under finite variance
+/// (`alpha > 2`, Cap. 47): `sigma^2 / (2 * UNIT)`.
 pub fn volatility_drag(tail_scale: i64) -> Result<i64, OperatorError> {
     if tail_scale < 0 {
         return Err(OperatorError::OutOfRange("negative tail scale"));
@@ -102,13 +103,14 @@ pub fn reserve_after_tail(
     narrow_op(i128::from(reserve) - shock)
 }
 
-/// Returns `true` iff a tail draw of `sigmas` drives the reserve below zero.
+/// Returns `true` iff a tail draw of `sigmas` drives the reserve to or below the
+/// absorbing zero boundary (`R <= 0`, Caps. 42 & 47).
 pub fn ruined_by_tail(
     dynamics: ReserveDynamics,
     reserve: i64,
     sigmas: i64,
 ) -> Result<bool, OperatorError> {
-    Ok(reserve_after_tail(dynamics, reserve, sigmas)? < 0)
+    Ok(reserve_after_tail(dynamics, reserve, sigmas)? <= 0)
 }
 
 /// Least period `t <= horizon` with `reserve_at(dynamics, initial, t) >= target`,
@@ -141,9 +143,9 @@ pub fn recovery_time(
     Ok(Some(low))
 }
 
-/// Survival comparison `tts_survival >= ttr_recovery`.
+/// Survival comparison `tts_survival >= 0 && ttr_recovery >= 0 && tts_survival >= ttr_recovery`.
 pub const fn survival_condition(tts_survival: i64, ttr_recovery: i64) -> bool {
-    tts_survival >= ttr_recovery
+    tts_survival >= 0 && ttr_recovery >= 0 && tts_survival >= ttr_recovery
 }
 
 /// Three mutually exclusive survival outcomes.
