@@ -176,3 +176,57 @@ Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-stor
 ### Lente 5 — Handoff ETL (`DEC-086`) & Próximos passos
 - Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com os 4 bugs inéditos em conectores (§9: `ibge_munic_sinisa_s2id.rs` MUNIC Stevens/Recusa + `"Inexistente"->1.0`, SALIC `max_items=500`/erro silencioso/`null->0.0` + nota S2iD, `contract_links.rs:372-464`, `ipea_inpe.rs:289-325, 480-509`), oportunidade **CEMADEN × ANA HIDROWEB/SNIRH** (§10) e adendo de cauda `P50/P90/P99` no SIH/SUS (§2).
 - Avançar para o **Cap. 47 (`47-irreversible-time-vital-margin.md`)**.
+
+---
+
+## 7. Cap. 47 — Irreversible Time, Viability, and the Vital Margin (`47-irreversible-time-vital-margin.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#219`) × `@capiba-architect` (`#220`) × `@cross-verifier` Claude (`#221`) × DeepSeek (`parte4_cap47_deepseek.md`).  
+**Decisões `/grill-me` aprovadas:** `DEC-087` (`CAP-47-1..5` + execução imediata da **Wave 4B** consolidando Filter II: Cap. 46 `DEC-083` + Cap. 47), `DEC-088` (opção **A2** diagnóstica `liquidity_tail_ruin_risk` em `iceberg.rs` sem disparo automático de `AlgedonicHalt`), `DEC-089` (lote editorial `stochology`: `vital.rs` fecha `DEC-022` + `47:267`), `DEC-090` (handoff ETL §§11–12: `siconfi.rs`, `ipca.rs`, ANEEL `DEC`/`FEC`).
+
+### Lente 1 — O que ressoa no Capiba
+- **Não-ergodicidade & crescimento em tempo real:** `capiba-stoch/src/math/vital.rs` já formaliza `volatility_drag`, `time_growth`, `non_ergodic_gap`, `recovery_time` por bisseção monótona e a tricotomia `SurvivalOutcome` (`RecoversInTime` / `CrossesAfterRuin` / `NoCrossingWithinHorizon`) alinhada a `47:135-171`.
+- **Margem vital energética e alostática desacoplada:** `SolarWatchdogEngine` (`solar.rs`, histerese de Schmitt + debounce de 2 leituras `DEC-020` + mapeamento Codd de barramento sem tensão) e `AllostaticCareLedger` (`governance.rs`) implementam a fronteira entre sobrevivência física e fraude bizantina.
+- **Fila DTN vital & relógio de sobrevivência:** `offline-queue.js` ordena e protege sinais vitais em fila finita (`MAX_QUEUE_ITEMS = 64`), enquanto `harness.rs` separa `backlog_age_alert` de `TTS < TTR` sem fallback sintético de 15 dias (`DEC-016`, `DEC-019`).
+
+### Lente 2 — O que não cabe (`PODA`)
+- **Sem expansão especulativa em tempo contínuo:** não adicionar equações diferenciais estocásticas (SDEs), fórmula de Feynman–Kac contínua, ou modelos de crédito estrutural de Merton para municípios (`capiba-stoch/src/math/vital.rs` permanece inteiro/ponto-fixo e determinístico).
+- **`DEC-040(a)` preservado sobre reservas fiscais:** déficit de caixa (`reserve_brl < 0`) e fragilidade de cauda histórica (`liquidity_tail_ruin_risk`) no Gold/Lakehouse são sempre sinais diagnósticos — **jamais** promovem `absorbed = true` ou `RegimeTag::AlgedonicHalt` automático em série fiscal retrospectiva (`DEC-088`).
+
+### Lente 3 — O que avançamos na **Wave 4B** (`DEC-087`, `DEC-088`)
+1. **`CAP-47-1` (`crates/capiba-stoch/src/math/vital.rs` + `tests/operators.rs`):** corrigido `ruined_by_tail` de `< 0` para `<= 0` (fronteira absorvente em $R \le 0$), restringido `survival_condition` a `tts >= 0 && ttr >= 0 && tts >= ttr`, e documentada a premissa de variância finita ($\alpha > 2$) em `ReserveDynamics`/`volatility_drag`.
+2. **`CAP-47-2` + `DEC-088` (`crates/capiba-lakehouse/src/iceberg.rs` + `iceberg_parquet.rs`):** removido o clamp `.max(0)` em `reserve_i64` ao construir passos e trajetórias; adicionados em `GoldTerritorySnapshot` (e no schema Arrow/Parquet com leitor retrocompatível para arquivos de 24 colunas) os campos diagnósticos `reserve_brl: Option<i64>`, `fiscal_liquidity_deficit: bool` e `liquidity_tail_ruin_risk: bool` (`max YoY drop` apenas em exercícios consecutivos `w[0].0 + 1 == w[1].0` avaliado com `vital::ruined_by_tail`, **sem** `AlgedonicHalt`).
+3. **`CAP-47-3` (`governance.rs` + `solar.rs` + `state.rs` + `routes/federation.rs`):** adicionados `breached_latch` persistente e `record_rest_recovery[_and_persist]` sob histerese assimétrica (`wake_threshold > floor_threshold`) em `AllostaticCareLedger` (com mutação atômica pós-persistência em `custody_ledger` e suporte opcional na rota `POST /api/federation/care-ledger`); adicionado `SolarWatchdogEngine::new_hydrated_from_custody` em `solar.rs` + registro de saída de 16 bytes na `CONTINGENCY_TAPE` ao sair de `PreLvdShutdown` (`P1-4B1`) e hidratação no boot em `state.rs`.
+4. **`CAP-47-4` (`sync.rs` + `scheduler.rs`):** adicionado `throttled_by_solar` e contenção energética em `S2` (`PreLvdShutdown` suspende pull rotineiro preservando `anchors_active` anterior e `unreachable_peers_ratio_ppm = 0` via `P1-4B2` — `Não sondado != Inacessível` — enquanto mantém escoamento urgente na fila DTN em lotes de 8; `Conserve` reduz pull `limit=50`/push `8`); orquestrador FROST periódico em `scheduler.rs` pausa quando `kappa == 0` (`Acquire`/`Release`).
+5. **`CAP-47-5` (`harness.rs` + `web/offline-queue.js`):** expostos `ttr_source` (`empirical_p90` / `empirical_median_low_n` / `sla_nominal_fallback` / `none`) e `ttr_censored_underestimate_warning` (`censored_ratio_ppm >= 500_000 && backlog_age_alert`) em `SurvivalClockAssessment`; em `web/offline-queue.js`, respostas `409 Conflict` são consolidadas como entrega idempotente DTN, erros `401/403` nunca apagam o item nem removem/reassinam `signed_envelope` de terceiros (marcando `envelope_expired = true`), e a política de despejo descarta envelopes expirados antes de descartar sinais válidos.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-089` — consolidar ao fim da Parte IV)
+`check_style_and_citations.py` passou (`0 Blocking / 1 ADVISORY` em `47:267` `'Furthermore,'`):
+1. **`crates/stoch-math/src/vital.rs` (fechamento de `DEC-022`):** replicar correções `ruined_by_tail <= 0`, `survival_condition` não-negativa e docstring de variância finita ($\alpha > 2$).
+2. **`book-src/47-irreversible-time-vital-margin.md:267`:** remover `'Furthermore,'` (`ADVISORY`) e precisar `'shapes remain unbounded'` -> `'shapes remain unspecified inside [0, x_max]'`.
+
+### Lente 5 — Handoff ETL (`DEC-090`)
+- Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§11–12 os conectores `siconfi.rs:850, 859-915` (`[P1]`), `ipca.rs:144-169, 222-265` (`[P2]`) e a oportunidade **ANEEL `DEC`/`FEC`** para calibração empírica de interrupção elétrica municipal.
+
+---
+
+## 8. Wave 4B — Recebimento e Recibo de Verificação (Filter II: Caps. 46–47)
+
+**Commit local de código:** `996faae` (`fix(audit): Wave 4B — Parte IV Filter II Caps. 46-47 (DEC-083, DEC-087..088)`, `16` arquivos limpos, ZERO `git push`, `0` vazamentos de isolamento de branch / dirty files).  
+**Revisão Tri-Família (DeepSeek + `@cross-verifier` Round 1 `#222` -> Round 2 `#224`):**
+- DeepSeek (`task-7188`) validou os invariantes principais e motivou hardening adicional (persistência atômica pré-mutação em `governance.rs`, `Acquire`/`Release` em `solar_kappa_scale_millionths`, e teste retrocompatível Parquet de 24 colunas em `iceberg_parquet.rs`).
+- `@cross-verifier` Claude Round 1 (`#222`) apontou `2× P1 + 2× P2` reais (`P1-4B1` latch eterno na `CONTINGENCY_TAPE` pós-recuperação solar; `P1-4B2` sobrescrita falsa `anchors_active = 0` / `s_epi = 0` durante `PreLvdShutdown`; `P2-4B1` exposição opcional de recuperação em `routes/federation.rs`; `P2-4B2` filtro `w[0].0 + 1 == w[1].0` contra hiatos plurianuais em `iceberg.rs`). Após todas as correções, o Round 2 (`#224`) assinou **`NO_P0_P1` — `[PASS]`**.
+
+### Evidências Verificadas em Worktree Limpo (`/tmp/capiba-wave4b-verify`, pós-edição final, sob caps brandos `DEC-007`)
+- Controles de máquina aplicados: `CARGO_BUILD_JOBS=2`, `nice -n 15 ionice -c 3`, `-- --test-threads=1`, container PG16 limitado a `--memory=512m --cpus=1`.
+- `node --check web/js/map-br.js web/offline-queue.js`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo clippy -p capiba-store --features postgres --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo clippy -p capiba-lakehouse --features iceberg-arrow --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo check -p capiba-wasm --target wasm32-unknown-unknown`: **PASS**
+- `cargo test --workspace -- --test-threads=1`: **48 suites · 502 passed · 0 failed · 2 ignored**
+- `cargo test -p capiba-lakehouse --features iceberg-arrow -- --test-threads=1`: **2 suites · 22 passed · 0 failed · 0 ignored**
+- PostgreSQL 16 efêmero (`capiba-pg-4b`, `capiba-store` + `capiba-lakehouse` + `capiba-etl` + `capiba-api --test postgres_infra_e2e`, `-- --test-threads=1`): **8 suites · 209 passed · 0 failed · 0 ignored** (`store`: `50/50`, `lakehouse`: `21/21`, `etl`: `132/132 + 4/4`, `api postgres_infra_e2e`: `2/2`)
+
+### Próximo Passo
+- Avançar para o **Filter III** iniciando pelo **Cap. 48 (`48-reactive-worlds-performativity-goodhart.md`)**.

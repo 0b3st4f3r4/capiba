@@ -124,3 +124,27 @@
 
 1. **CEMADEN (Alertas Geo-Hidrológicos Municipais) × ANA HIDROWEB / SNIRH (Cotas Fluviométricas e Eventos Extremos):**
    - **Objetivo estocológico (Cap. 46 §5.4–5.6):** Medir eventos hidrológicos extremos de cauda pesada ($\alpha \le 2$) diretamente na fonte hidrometeorológica, sem depender exclusivamente de decretação/homologação política tardia no S2iD.
+
+---
+
+## 11. Bugs Verificados em Conectores — Bloco Cap. 47 (`DEC-090`)
+
+### 11.1 `[P1/ETL-BUG INÉDITO]` SICONFI DCA (`siconfi.rs:850, 859-915`): mistura de `"Saldo do Exercício Anterior"` e truncamento de valores grandes no parser JSON
+- **Onde:** [siconfi.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L850) (`json_value_to_cents`) e [siconfi.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L859-L915) (`sync_siconfi_dca_i_ab_db`).
+- **Problemas (Cap. 47 — distinção entre reserva líquida real $R_t$ e saldo contábil anterior / parsing sem perda):**
+  1. `sync_siconfi_dca_i_ab_db` aceita linhas de Ativo Financeiro sem rejeitar `"Saldo do Exercício Anterior"` na descrição de conta/cod_conta, podendo contaminar `reserve_i64` corrente com saldo defasado de exercício encerrado (especialmente onde DCA traz linhas de abertura/restos históricos).
+  2. `json_value_to_cents` (`:850`) avalia `v.as_f64()` antes de formatar string decimal em JSON numérico grande, expondo perda de precisão / arredondamento IEEE-754 antes de converter para centavos inteiros.
+- **Ação esperada:** Filtrar explicitamente `"saldo do exercicio anterior"` (normalizado sem acento/caixa) em `sync_siconfi_dca_i_ab_db` e priorizar representação textual exata (`v.as_str()` / `v.to_string()` em inteiros/decimais exatos antes de `as_f64()`) em `json_value_to_cents` com testes unitários cobrindo centavos e grandes ordens municipais.
+
+### 11.2 `[P2/ETL-BUG INÉDITO]` IPCA BCB/SIDRA (`ipca.rs:144-169, 222-265`): rollover de janeiro (`chosen_m < 12`) e transição pré-Real (1994)
+- **Onde:** [ipca.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ipca.rs#L144-L169) e [ipca.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ipca.rs#L222-L265).
+- **Problemas (Cap. 47 — indexação temporal real vs. nominal):**
+  1. Na troca de ano em janeiro (`chosen_m < 12`), a ancoragem pode tomar o índice parcial sem ajustar o encerramento de dezembro do exercício anterior quando a série mais recente ainda não fechou `m == 12`.
+  2. Documentar e bloquear deflação automática pré-julho/1994 sem conversão monetária explícita (URV/Cruzeiro Real -> Real).
+
+---
+
+## 12. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 47 — `DEC-090`)
+
+1. **ANEEL Dados Abertos (`DEC` & `FEC` por Município / Conjunto Elétrico):**
+   - **Objetivo estocológico (Cap. 47 — margem vital energética e tempo de recuperação empírico $\mathrm{TTR}_{\mathrm{elec}}$ em campo):** Capturar Duração Equivalente de Interrupção (`DEC`) e Frequência Equivalente de Interrupção (`FEC`) oficiais da ANEEL para parametrizar empiricamente o custo de indisponibilidade/corte de carga (`c_imp` e risco de *brownout* no `SolarWatchdogEngine` / resiliência territorial) sem recorrer a constantes nominais arbitradas.
