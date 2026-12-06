@@ -10,25 +10,74 @@ use serde_json::json;
 
 use crate::common::merge_json_objects;
 
+const OFFICIAL_BRAZILIAN_SUFFIXES: [&str; 6] =
+    [".gov.br", ".leg.br", ".mp.br", ".jus.br", ".def.br", ".tc.br"];
+
+fn host_matches_official_suffix(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('.') || lower.contains("..") {
+        return false;
+    }
+    OFFICIAL_BRAZILIAN_SUFFIXES
+        .iter()
+        .any(|suf| lower.len() > suf.len() && lower.ends_with(suf))
+}
+
 /// Validador estrito do Eixo F: aceita exclusivamente domínios governamentais/institucionais oficiais.
 pub fn is_official_brazilian_domain(url_or_email: &str) -> bool {
-    let raw = url_or_email.trim().to_lowercase();
-    let host = if let Some(after_at) = raw.rsplit('@').next()
-        && raw.contains('@')
-        && !raw.contains("://")
-    {
-        after_at
-    } else {
-        let stripped = raw
-            .strip_prefix("https://")
-            .or_else(|| raw.strip_prefix("http://"))
-            .unwrap_or(&raw);
-        stripped.split('/').next().unwrap_or("")
+    let raw = url_or_email.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.contains("://") {
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        return url.host_str().is_some_and(host_matches_official_suffix);
+    }
+    if raw.contains('@') {
+        if raw
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | ':' | '\\') || c.is_whitespace())
+        {
+            return false;
+        }
+        let Some((local, domain)) = raw.split_once('@') else {
+            return false;
+        };
+        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+            return false;
+        }
+        let Ok(url) = reqwest::Url::parse(&format!("https://{domain}")) else {
+            return false;
+        };
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return false;
+        }
+        return url.host_str().is_some_and(host_matches_official_suffix);
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("https://{raw}")) else {
+        return false;
     };
-    let host = host.split(':').next().unwrap_or("");
-    [".gov.br", ".leg.br", ".mp.br", ".jus.br", ".def.br", ".tc.br"]
-        .iter()
-        .any(|suf| host.ends_with(suf))
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    url.host_str().is_some_and(host_matches_official_suffix)
 }
 
 /// Semeia canais oficiais federais validados por domínio estrito (`.gov.br`, `.mp.br`, `.def.br`, `.tc.br`).
@@ -87,22 +136,25 @@ pub fn seed_verified_federal_channels_db(db: &impl SqlExec) -> StoreResult<usize
         }
     }
 
-    upsert_data_provenance_db(
-        db,
-        "br",
-        "F",
-        "falabr_cgu_ouvidorias",
-        "CGU / Fala.BR — Rede Nacional de Ouvidorias e Canais Federais",
-        "ingested",
-        Some(2026),
-        updated as i64,
-        Some("https://falabr.cgu.gov.br/"),
-        None,
-        &format!(
-            "{updated} canais oficiais federais validados contra domínios .gov.br/.mp.br/.def.br/.tc.br."
-        ),
-        &now,
-    )?;
+    let ref_year = now.get(..4).and_then(|s| s.parse::<i64>().ok());
+    if updated > 0 {
+        upsert_data_provenance_db(
+            db,
+            "br",
+            "F",
+            "falabr_cgu_ouvidorias",
+            "CGU / Fala.BR — Rede Nacional de Ouvidorias e Canais Federais",
+            "ingested",
+            ref_year,
+            updated as i64,
+            Some("https://falabr.cgu.gov.br/"),
+            None,
+            &format!(
+                "{updated} canais oficiais federais validados contra domínios .gov.br/.mp.br/.def.br/.tc.br."
+            ),
+            &now,
+        )?;
+    }
 
     Ok(updated)
 }
@@ -152,5 +204,49 @@ mod tests {
         assert_eq!(v["falabr"], "https://falabr.cgu.gov.br/");
         assert_eq!(v["authority_ed25519_pubkey_hex"], "deadbeef");
         assert_eq!(v["verified_by_org"], "org-1");
+    }
+
+    #[test]
+    fn rejects_phishing_urls_bare_suffixes_credentials_and_malformed_emails() {
+        assert!(!is_official_brazilian_domain("https://phishing.com?.gov.br"));
+        assert!(!is_official_brazilian_domain("https://phishing.com#.gov.br"));
+        assert!(!is_official_brazilian_domain("https://phishing.com/.gov.br"));
+        assert!(!is_official_brazilian_domain("https://.gov.br"));
+        assert!(!is_official_brazilian_domain(".gov.br"));
+        assert!(!is_official_brazilian_domain("https://gov.br.evil.com/"));
+        assert!(!is_official_brazilian_domain("https://user@cgu.gov.br/"));
+        assert!(!is_official_brazilian_domain("https://user:pass@cgu.gov.br/"));
+        assert!(!is_official_brazilian_domain("ftp://cgu.gov.br/"));
+        assert!(!is_official_brazilian_domain("phishing@evil.com?.gov.br"));
+        assert!(!is_official_brazilian_domain("phishing@evil.com#.gov.br"));
+        assert!(!is_official_brazilian_domain("phishing@evil.com/.gov.br"));
+        assert!(!is_official_brazilian_domain("phishing@evil.com:80.gov.br"));
+        assert!(!is_official_brazilian_domain("a@b@cgu.gov.br"));
+        assert!(!is_official_brazilian_domain("@cgu.gov.br"));
+        assert!(is_official_brazilian_domain("atendimento@dpu.def.br"));
+        assert!(is_official_brazilian_domain("ouvidoria@tce.pe.tc.br"));
+        assert!(is_official_brazilian_domain("https://cgu.gov.br:8443/api"));
+    }
+
+    #[test]
+    fn seed_verified_federal_channels_skips_ingested_provenance_when_zero_updated() {
+        let conn = capiba_store::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        capiba_store::db::init_schema(&conn).expect("schema");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, created_at)
+             VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00+00:00');",
+        )
+        .expect("seed br");
+
+        let n = seed_verified_federal_channels(&conn).expect("seed 0");
+        assert_eq!(n, 0);
+        let prov_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM territory_data_provenance WHERE source_code = 'falabr_cgu_ouvidorias'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(prov_cnt, 0, "must not record ingested provenance when updated == 0");
     }
 }

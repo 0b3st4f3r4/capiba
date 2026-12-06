@@ -33,7 +33,7 @@ use crate::common::http::{
     build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
 };
 use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_with_meta_db};
-use crate::common::{merge_json_objects, scale_metric_x10000};
+use crate::common::{checked_scale_metric_x10000, merge_json_objects};
 use crate::connectors::channels::is_official_brazilian_domain;
 
 pub const FALABR_OUVIDORIA_ZIP_URL: &str =
@@ -476,12 +476,15 @@ pub(crate) fn persist_falabr_aggregations_with_scope_db(
                 }
 
                 for (key, val, unit) in metrics {
+                    let Some(scaled) = checked_scale_metric_x10000(val) else {
+                        continue;
+                    };
                     tx.execute(
                         INDICATOR_UPSERT_SQL,
                         &[
                             SqlParam::from(tid),
                             SqlParam::from(key),
-                            SqlParam::Int(scale_metric_x10000(val)),
+                            SqlParam::Int(scaled),
                             SqlParam::from(unit),
                             SqlParam::Int(*yr),
                             SqlParam::from(src_name),
@@ -810,7 +813,10 @@ pub(crate) fn persist_querido_diario_db(
     }
 
     let now = utc_now_iso();
-    let ref_year = 2026_i64;
+    let current_year = now
+        .get(..4)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(2026);
     let src_name = "Querido Diário / Open Knowledge Brasil";
 
     let mut muns_updated = 0_usize;
@@ -824,6 +830,15 @@ pub(crate) fn persist_querido_diario_db(
                 continue;
             };
             muns_updated += 1;
+
+            let ref_year = city
+                .availability_date
+                .as_deref()
+                .and_then(|d| d.get(..4))
+                .and_then(|y| y.parse::<i64>().ok())
+                .filter(|&y| (2000..=2100).contains(&y))
+                .unwrap_or(current_year);
+            let ref_year_str = ref_year.to_string();
 
             let metrics = [
                 ("querido_diario_nivel_cobertura", f64::from(city.level), "nivel"),
@@ -839,18 +854,21 @@ pub(crate) fn persist_querido_diario_db(
                 ),
             ];
             for (key, val, unit) in metrics {
+                let Some(scaled) = checked_scale_metric_x10000(val) else {
+                    continue;
+                };
                 tx.execute(
                     INDICATOR_UPSERT_SQL,
                     &[
                         SqlParam::from(tid),
                         SqlParam::from(key),
-                        SqlParam::Int(scale_metric_x10000(val)),
+                        SqlParam::Int(scaled),
                         SqlParam::from(unit),
                         SqlParam::Int(ref_year),
                         SqlParam::from(src_name),
                         SqlParam::from(QUERIDO_DIARIO_CITIES_URL),
                         SqlParam::Int(0),
-                        SqlParam::from("2026"),
+                        SqlParam::from(&ref_year_str),
                         SqlParam::from(&now),
                     ],
                 )?;
@@ -860,7 +878,7 @@ pub(crate) fn persist_querido_diario_db(
             let meta = ProvenanceMeta {
                 source_total_records: Some(city.total_urls as i64),
                 is_truncated: false,
-                reference_period: city.availability_date.as_deref().or(Some("2026")),
+                reference_period: city.availability_date.as_deref().or(Some(&ref_year_str)),
                 is_provisional: false,
                 budget_basis: None,
             };
@@ -868,7 +886,7 @@ pub(crate) fn persist_querido_diario_db(
             let qd_status = if city.level > 0 || city.total_urls > 0 {
                 "ingested"
             } else {
-                "measured_zero"
+                "connector_pending"
             };
             upsert_data_provenance_with_meta_db(
                 tx,
@@ -1315,5 +1333,55 @@ data registro;município do Órgão;uf do Órgão;dias para resolução;dias de 
             .expect("recife");
         assert_eq!(prov_recife[0].get_string(0).unwrap(), "inapplicable");
         assert_eq!(prov_recife[0].get_i64(1).unwrap(), 0);
+    }
+
+    #[test]
+    fn querido_diario_marks_unscraped_cities_connector_pending_and_uses_dynamic_year() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                 ('br', NULL, 'country', 'Brasil', NULL, ?1),
+                 ('br-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+                 ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', ?1)",
+                &[SqlParam::from(&now)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let cities = vec![QueridoDiarioCity {
+            ibge7: String::from("2609600"),
+            level: 0,
+            official_urls: Vec::new(),
+            total_urls: 0,
+            availability_date: Some(String::from("2025-11-15")),
+        }];
+        persist_querido_diario_db(&db, &cities, "sha-qd-pending", None).expect("persist");
+
+        let prov = db
+            .query_opt(
+                "SELECT status, reference_year, reference_period FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-olinda' AND source_code = 'querido_diario_municipios'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prov.get_string(0).unwrap(), "connector_pending");
+        assert_eq!(prov.get_i64(1).unwrap(), 2025);
+        assert_eq!(prov.get_string(2).unwrap(), "2025-11-15");
+
+        let inicio_cnt: i64 = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territory_indicators WHERE metric_key = 'querido_diario_inicio_acervo_ano'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(inicio_cnt, 0);
     }
 }

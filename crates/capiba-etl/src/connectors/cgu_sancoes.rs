@@ -297,6 +297,11 @@ pub fn persist_cgu_ceaf_summary_db(
     source_url: &str,
 ) -> StoreResult<usize> {
     let now = utc_now_iso();
+    let ref_year = now
+        .get(..4)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(2026);
+    let ref_year_str = ref_year.to_string();
     let known_terrs: HashSet<String> = db
         .query_rows("SELECT id FROM territories WHERE level IN ('country', 'state')", &[])?
         .into_iter()
@@ -315,7 +320,7 @@ pub fn persist_cgu_ceaf_summary_db(
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, updated_at
-         ) VALUES (?1, ?2, ?3, 'expulsoes', 2026, 'CGU / Portal da Transparência — CEAF (Zero-PII Agregado)', ?4, ?5)
+         ) VALUES (?1, ?2, ?3, 'expulsoes', ?4, 'CGU / Portal da Transparência — CEAF (Zero-PII Agregado)', ?5, ?6)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = excluded.metric_value_x10000,
             updated_at = excluded.updated_at";
@@ -327,16 +332,19 @@ pub fn persist_cgu_ceaf_summary_db(
                 ("cgu_ceaf_expulsoes_total", summary.total),
                 ("cgu_ceaf_expulsoes_federal_total", summary.federal_total),
             ] {
-                tx.execute(
-                    ind_sql,
-                    &[
-                        SqlParam::from("br"),
-                        SqlParam::from(k),
-                        SqlParam::Int(crate::common::scale_metric_x10000(v as f64)),
-                        SqlParam::from(source_url),
-                        SqlParam::from(&now),
-                    ],
-                )?;
+                if let Some(scaled) = crate::common::checked_scale_metric_x10000(v as f64) {
+                    tx.execute(
+                        ind_sql,
+                        &[
+                            SqlParam::from("br"),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(source_url),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                }
             }
             let detail = if top_organs_str.is_empty() {
                 format!(
@@ -352,7 +360,7 @@ pub fn persist_cgu_ceaf_summary_db(
             let br_meta = ProvenanceMeta {
                 source_total_records: Some(summary.total as i64),
                 is_truncated: false,
-                reference_period: Some("2026"),
+                reference_period: Some(&ref_year_str),
                 is_provisional: false,
                 budget_basis: None,
             };
@@ -363,7 +371,7 @@ pub fn persist_cgu_ceaf_summary_db(
                 "cgu_ceaf_expulsoes",
                 "CGU / Portal da Transparência — CEAF (Expulsões Agregadas Zero-PII)",
                 if summary.total > 0 { "ingested" } else { "measured_zero" },
-                Some(2026),
+                Some(ref_year),
                 summary.total as i64,
                 Some(source_url),
                 Some(payload_sha256),
@@ -378,20 +386,23 @@ pub fn persist_cgu_ceaf_summary_db(
                 continue;
             }
             ufs_touched += 1;
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(&tid),
-                    SqlParam::from("cgu_ceaf_expulsoes_uf_total"),
-                    SqlParam::Int(crate::common::scale_metric_x10000(cnt as f64)),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&now),
-                ],
-            )?;
+            if let Some(scaled) = crate::common::checked_scale_metric_x10000(cnt as f64) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("cgu_ceaf_expulsoes_uf_total"),
+                        SqlParam::Int(scaled),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(source_url),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+            }
             let uf_meta = ProvenanceMeta {
                 source_total_records: Some(cnt as i64),
                 is_truncated: false,
-                reference_period: Some("2026"),
+                reference_period: Some(&ref_year_str),
                 is_provisional: false,
                 budget_basis: None,
             };
@@ -402,7 +413,7 @@ pub fn persist_cgu_ceaf_summary_db(
                 "cgu_ceaf_expulsoes",
                 "CGU / Portal da Transparência — CEAF (Expulsões Agregadas Zero-PII)",
                 "ingested",
-                Some(2026),
+                Some(ref_year),
                 cnt as i64,
                 Some(source_url),
                 Some(payload_sha256),
@@ -706,10 +717,15 @@ pub fn persist_cgu_sanctions_as_of_db(
             }
         }
 
+        let ref_year = today_ymd
+            .get(..4)
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| now.get(..4).and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or(2026);
         let ind_sql = "INSERT INTO territory_indicators (
                 territory_id, metric_key, metric_value_x10000, unit, reference_year,
                 source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 2026, 'CGU / Portal da Transparência — CEIS/CNEP/CEPIM', ?5, ?6)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'CGU / Portal da Transparência — CEIS/CNEP/CEPIM', ?6, ?7)
              ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
                 metric_value_x10000 = excluded.metric_value_x10000,
                 updated_at = excluded.updated_at";
@@ -719,17 +735,20 @@ pub fn persist_cgu_sanctions_as_of_db(
             ("cgu_cnep_pj_total", cnep_cnt as f64),
             ("cgu_cepim_total", cepim_cnt as f64),
         ] {
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from("br"),
-                    SqlParam::from(key),
-                    SqlParam::Int(crate::common::scale_metric_x10000(val)),
-                    SqlParam::from("entidades"),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&now),
-                ],
-            )?;
+            if let Some(scaled) = crate::common::checked_scale_metric_x10000(val) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from("br"),
+                        SqlParam::from(key),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("entidades"),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(source_url),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+            }
         }
 
         upsert_data_provenance_db(
@@ -739,7 +758,7 @@ pub fn persist_cgu_sanctions_as_of_db(
             "cgu_ceis_cnep_cepim",
             "CGU / Portal da Transparência — CEIS, CNEP e CEPIM (PJ Antifraude)",
             "ingested",
-            Some(2026),
+            Some(ref_year),
             records.len() as i64,
             Some(source_url),
             Some(payload_sha256),
@@ -755,17 +774,20 @@ pub fn persist_cgu_sanctions_as_of_db(
         }
         for tid in &all_checked_terrs {
             let hits = sanctioned_count_by_terr.get(tid).map_or(0, HashSet::len);
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(tid),
-                    SqlParam::from("contratadas_sancionadas_cgu_count"),
-                    SqlParam::Int(crate::common::scale_metric_x10000(hits as f64)),
-                    SqlParam::from("entidades"),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&now),
-                ],
-            )?;
+            if let Some(scaled) = crate::common::checked_scale_metric_x10000(hits as f64) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("contratadas_sancionadas_cgu_count"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("entidades"),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(source_url),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+            }
             let status = if hits > 0 { "ingested" } else { "measured_zero" };
             upsert_data_provenance_db(
                 tx,
@@ -774,7 +796,7 @@ pub fn persist_cgu_sanctions_as_of_db(
                 "cgu_ceis_cnep_cepim",
                 "CGU / Portal da Transparência — CEIS, CNEP e CEPIM (PJ Antifraude)",
                 status,
-                Some(2026),
+                Some(ref_year),
                 hits as i64,
                 Some(source_url),
                 Some(payload_sha256),
@@ -1121,5 +1143,40 @@ mod tests {
             .unwrap();
         // Apenas ctr-mixed tem sanção ativa -> 1 entidade (10_000)
         assert_eq!(terr_flagged_cnt, 10_000);
+    }
+
+    #[test]
+    fn ceaf_uses_dynamic_reference_year_from_runtime_clock() {
+        let ceaf_csv = "\
+\"CADASTRO\";\"CÓDIGO DA SANÇÃO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME DO SANCIONADO\";\"CATEGORIA DA SANÇÃO\";\"CARGO EFETIVO\";\"ÓRGÃO DE LOTAÇÃO\";\"ÓRGÃO SANCIONADOR\";\"UF ÓRGÃO SANCIONADOR\";\"ESFERA ÓRGÃO SANCIONADOR\"
+\"CEAF\";\"9001\";\"F\";\"***.433.393-**\";\"FULANO\";\"DEMISSAO\";\"AUDITOR\";\"MINISTERIO X\";\"CGU\";\"PE\";\"Federal\"
+";
+        let sum = parse_cgu_ceaf_csv_aggregated(ceaf_csv.as_bytes());
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        persist_cgu_ceaf_summary_db(&db, &sum, "sha-dyn", "https://portaldatransparencia.gov.br/download-de-dados/ceaf")
+            .expect("persist ceaf");
+        let expected_year = utc_now_iso()[..4].parse::<i64>().unwrap();
+        let stored_year: i64 = db
+            .query_opt(
+                "SELECT reference_year FROM territory_indicators WHERE territory_id = 'br' AND metric_key = 'cgu_ceaf_expulsoes_total'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(stored_year, expected_year);
     }
 }

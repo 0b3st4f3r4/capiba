@@ -27,6 +27,57 @@ pub const IBGE_IPCA_1737_BASE_URL: &str =
 pub const BCB_SGS_433_URL: &str =
     "https://api.bcb.gov.br/dados/serie/bcdata.sgs.433/dados?formato=json&dataInicial=01/01/1994";
 pub const IPCA_MIN_YEAR: i64 = 1994;
+/// Primeiro mês de vigência do Real (julho/1994 — Plano Real). Deflação automática pré-julho/1994
+/// sem conversão monetária explícita (Cruzeiro Real / URV -> BRL) é recusada.
+pub const IPCA_REAL_START_YEAR: i64 = 1994;
+pub const IPCA_REAL_START_MONTH: u32 = 7;
+
+/// Recusa deflação automática pré-julho/1994 (Cruzeiro Real / URV sem conversão explícita para BRL).
+pub fn ensure_post_real_ipca_period(year: i64, month: u32) -> Result<(), String> {
+    if !(1..=12).contains(&month) {
+        return Err(format!("Mês IPCA inválido: {month}."));
+    }
+    if year < IPCA_REAL_START_YEAR
+        || (year == IPCA_REAL_START_YEAR && month < IPCA_REAL_START_MONTH)
+    {
+        return Err(format!(
+            "Deflação automática pré-julho/1994 recusada ({year:04}-{month:02}): exige conversão monetária explícita (Cruzeiro Real/URV -> Real BRL)."
+        ));
+    }
+    Ok(())
+}
+
+/// Seleciona a âncora anual fechada de IPCA: quando o ano mais recente ainda não fechou dezembro
+/// (`max_month < 12` / `is_provisional`), ancora no encerramento de dezembro de exercício anterior.
+pub fn select_closed_ipca_anchor(points: &[IpcaAnnualPoint]) -> Option<&IpcaAnnualPoint> {
+    points
+        .iter()
+        .filter(|p| !p.is_provisional && p.max_month == 12 && p.indice_numero.is_some())
+        .max_by_key(|p| p.year)
+}
+
+/// Deflaciona/atualiza valor em BRL de `(from_year, from_month)` para a âncora fechada de dezembro
+/// mais recente, recusando automaticamente períodos pré-julho/1994 (não-Real).
+pub fn deflate_brl_by_ipca(
+    amount_brl: f64,
+    from_year: i64,
+    from_month: u32,
+    from_index: f64,
+    points: &[IpcaAnnualPoint],
+) -> Result<f64, String> {
+    ensure_post_real_ipca_period(from_year, from_month)?;
+    if !amount_brl.is_finite() || !from_index.is_finite() || from_index <= 0.0 {
+        return Err(String::from("Valor ou índice IPCA de origem inválido/não-finito."));
+    }
+    let anchor = select_closed_ipca_anchor(points).ok_or_else(|| {
+        String::from("Nenhuma âncora IPCA fechada de dezembro disponível para deflação.")
+    })?;
+    let anchor_idx = anchor
+        .indice_numero
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| String::from("Índice IPCA da âncora fechado inválido."))?;
+    Ok(amount_brl * (anchor_idx / from_index))
+}
 
 pub fn ibge_ipca_1737_url_through(year: i64, month: u32) -> String {
     let m = month.clamp(1, 12);
@@ -151,6 +202,13 @@ pub fn parse_ibge_sidra_1737_ipca(
             let cur = idx?;
             let prev = if yr == IPCA_MIN_YEAR && chosen_m == 12 {
                 100.0
+            } else if chosen_m < 12 {
+                // Rollover / ano parcial sem dezembro fechado: ancora preferencialmente no dezembro
+                // fechado do exercício anterior antes de recorrer ao mesmo mês do ano anterior.
+                idx_by_ym
+                    .get(&(yr - 1, 12))
+                    .or_else(|| idx_by_ym.get(&(yr - 1, chosen_m)))
+                    .copied()?
             } else {
                 idx_by_ym.get(&(yr - 1, chosen_m)).copied()?
             };
@@ -159,7 +217,8 @@ pub fn parse_ibge_sidra_1737_ipca(
         if idx.is_none() && var_pct.is_none() {
             continue;
         }
-        let is_provisional = yr == current_year && chosen_m < 12;
+        let is_provisional = chosen_m < 12;
+        let _ = current_year;
         out.push(IpcaAnnualPoint {
             year: yr,
             max_month: chosen_m,
@@ -247,6 +306,15 @@ pub fn parse_bcb_sgs_433_ipca(
         };
         let var_pct = if yr == IPCA_MIN_YEAR && chosen_m == 12 && chained_idx.contains_key(&(1994, 1)) {
             Some(((idx / 100.0) - 1.0) * 100.0)
+        } else if chosen_m < 12 {
+            // Rollover / ano parcial: ancora preferencialmente no encerramento de dezembro do
+            // exercício anterior quando disponível.
+            chained_idx
+                .get(&(yr - 1, 12))
+                .or_else(|| chained_idx.get(&(yr - 1, chosen_m)))
+                .copied()
+                .filter(|&prev| prev > 0.0)
+                .map(|prev| ((idx / prev) - 1.0) * 100.0)
         } else {
             chained_idx
                 .get(&(yr - 1, chosen_m))
@@ -254,7 +322,8 @@ pub fn parse_bcb_sgs_433_ipca(
                 .filter(|&prev| prev > 0.0)
                 .map(|prev| ((idx / prev) - 1.0) * 100.0)
         };
-        let is_provisional = yr == current_year && chosen_m < 12;
+        let is_provisional = chosen_m < 12;
+        let _ = current_year;
         out.push(IpcaAnnualPoint {
             year: yr,
             max_month: chosen_m,
@@ -715,5 +784,55 @@ mod tests {
         assert_eq!(cached_rep.years_persisted, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ipca_handles_january_rollover_december_anchor_and_blocks_pre_real_deflation() {
+        let sidra_rollover = br#"[
+            {
+                "id": "2266",
+                "resultados": [{
+                    "series": [{
+                        "localidade": {"id": "1"},
+                        "serie": {
+                            "202412": "7100.0000",
+                            "202511": "7400.0000",
+                            "202601": "7450.0000"
+                        }
+                    }]
+                }]
+            }
+        ]"#;
+        // Em janeiro de 2026, 2025 ainda não fechou dezembro (`max_m == 11 < 12`) e 2026 está em `m == 1`.
+        let pts = parse_ibge_sidra_1737_ipca(sidra_rollover, 2026).expect("rollover");
+        assert_eq!(pts.len(), 3);
+        assert!(!pts[0].is_provisional && pts[0].year == 2024 && pts[0].max_month == 12);
+        assert!(pts[1].is_provisional && pts[1].year == 2025 && pts[1].max_month == 11);
+        assert!(pts[2].is_provisional && pts[2].year == 2026 && pts[2].max_month == 1);
+
+        // Âncora fechada deve recuar para dezembro de 2024, nunca usar parcial de 2025/2026.
+        let anchor = select_closed_ipca_anchor(&pts).expect("closed anchor");
+        assert_eq!(anchor.year, 2024);
+        assert_eq!(anchor.max_month, 12);
+
+        // Deflação pré-julho/1994 (Cruzeiro Real / URV) deve ser explicitamente recusada.
+        assert!(ensure_post_real_ipca_period(1994, 6).is_err());
+        assert!(ensure_post_real_ipca_period(1993, 12).is_err());
+        assert!(deflate_brl_by_ipca(1000.0, 1994, 6, 100.0, &pts).is_err());
+        assert!(ensure_post_real_ipca_period(1994, 7).is_ok());
+        let deflated = deflate_brl_by_ipca(1000.0, 1994, 7, 1000.0, &pts).expect("post-real");
+        assert!((deflated - 7100.0).abs() < 1e-6);
+
+        // BCB SGS 433 com rollover de janeiro: 2026-01 ancora em 2025-12 fechado.
+        let bcb_rollover = br#"[
+            {"data":"01/12/2025","valor":"0.50"},
+            {"data":"01/01/2026","valor":"1.00"}
+        ]"#;
+        let bcb_pts = parse_bcb_sgs_433_ipca(bcb_rollover, 2026).expect("bcb rollover");
+        assert_eq!(bcb_pts[0].year, 2025);
+        assert!(!bcb_pts[0].is_provisional);
+        assert_eq!(bcb_pts[1].year, 2026);
+        assert!(bcb_pts[1].is_provisional);
+        assert!((bcb_pts[1].variacao_anual_pct.unwrap() - 1.0).abs() < 1e-6);
     }
 }

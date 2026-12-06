@@ -177,6 +177,59 @@ pub(crate) fn parse_cgu_emendas_csv(raw_bytes: &[u8]) -> Vec<CguEmendaRow> {
     out
 }
 
+pub(crate) fn is_cgu_transf_especial(tipo_emenda: &str) -> bool {
+    let norm = normalize_pt_ascii(tipo_emenda);
+    norm.contains("transferencia especial")
+        || norm.contains("transferencias especiais")
+        || norm.contains("emenda pix")
+        || norm.contains("emendas pix")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_cgu_agg_metrics(
+    tx: &impl capiba_store::sql_db::SqlExec,
+    ind_sql: &str,
+    tid: &str,
+    fiscal_year: i64,
+    agg: &CguMunYearAgg,
+    prefix: &str,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let ref_period = fiscal_year.to_string();
+    let count_x10000 = i64::try_from(agg.count)
+        .ok()
+        .and_then(|c| c.checked_mul(10_000));
+    let emp_key = format!("{prefix}_empenhado_brl");
+    let pag_key = format!("{prefix}_pago_brl");
+    let cnt_key = format!("{prefix}_count");
+    let mut written = 0_usize;
+    for (key, val_x10000_opt, unit) in [
+        (emp_key.as_str(), checked_cents_to_x10000(agg.empenhado_cents), "BRL"),
+        (pag_key.as_str(), checked_cents_to_x10000(agg.pago_cents), "BRL"),
+        (cnt_key.as_str(), count_x10000, "emendas"),
+    ] {
+        let Some(val_x10000) = val_x10000_opt else {
+            continue;
+        };
+        tx.execute(
+            ind_sql,
+            &[
+                SqlParam::from(tid),
+                SqlParam::from(key),
+                SqlParam::Int(val_x10000),
+                SqlParam::from(unit),
+                SqlParam::Int(fiscal_year),
+                SqlParam::from(source_url),
+                SqlParam::from(&ref_period),
+                SqlParam::from(now),
+            ],
+        )?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 #[derive(Default)]
 struct CguMunYearAgg {
     empenhado_cents: i128,
@@ -243,6 +296,7 @@ pub fn persist_cgu_emendas_db(
     let now = utc_now_iso();
     let ref_date_ymd = Utc::now().format("%Y-%m-%d").to_string();
     let mut agg_by_tid_year: BTreeMap<(String, i64), CguMunYearAgg> = BTreeMap::new();
+    let mut transf_esp_by_tid_year: BTreeMap<(String, i64), CguMunYearAgg> = BTreeMap::new();
     let mut agg_by_tid_total: BTreeMap<String, CguMunTotalAgg> = BTreeMap::new();
     let mut amendments_upserted = 0_usize;
     let mut indicators_upserted = 0_usize;
@@ -276,6 +330,19 @@ pub fn persist_cgu_emendas_db(
                 .pago_cents
                 .saturating_add(i128::from(r.pago_cents));
             y_entry.count += 1;
+
+            if is_cgu_transf_especial(&r.tipo_emenda) {
+                let te_entry = transf_esp_by_tid_year
+                    .entry((mun_tid.clone(), r.ano))
+                    .or_default();
+                te_entry.empenhado_cents = te_entry
+                    .empenhado_cents
+                    .saturating_add(i128::from(r.empenhado_cents));
+                te_entry.pago_cents = te_entry
+                    .pago_cents
+                    .saturating_add(i128::from(r.pago_cents));
+                te_entry.count += 1;
+            }
 
             let t_entry = agg_by_tid_total
                 .entry(mun_tid.clone())
@@ -408,42 +475,29 @@ pub fn persist_cgu_emendas_db(
                 updated_at = excluded.updated_at";
 
         for ((tid, fiscal_year), agg) in &agg_by_tid_year {
-            let ref_period = fiscal_year.to_string();
-            let count_x10000 = i64::try_from(agg.count)
-                .ok()
-                .and_then(|c| c.checked_mul(10_000));
-            let metrics: [(&str, Option<i64>, &str); 3] = [
-                (
-                    "emendas_cgu_empenhado_brl",
-                    checked_cents_to_x10000(agg.empenhado_cents),
-                    "BRL",
-                ),
-                (
-                    "emendas_cgu_pago_brl",
-                    checked_cents_to_x10000(agg.pago_cents),
-                    "BRL",
-                ),
-                ("emendas_cgu_count", count_x10000, "emendas"),
-            ];
-            for (key, val_x10000_opt, unit) in metrics {
-                let Some(val_x10000) = val_x10000_opt else {
-                    continue;
-                };
-                tx.execute(
-                    ind_sql,
-                    &[
-                        SqlParam::from(tid),
-                        SqlParam::from(key),
-                        SqlParam::Int(val_x10000),
-                        SqlParam::from(unit),
-                        SqlParam::Int(*fiscal_year),
-                        SqlParam::from(source_url),
-                        SqlParam::from(&ref_period),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
-            }
+            indicators_upserted += persist_cgu_agg_metrics(
+                tx,
+                ind_sql,
+                tid,
+                *fiscal_year,
+                agg,
+                "emendas_cgu",
+                source_url,
+                &now,
+            )?;
+        }
+
+        for ((tid, fiscal_year), agg) in &transf_esp_by_tid_year {
+            indicators_upserted += persist_cgu_agg_metrics(
+                tx,
+                ind_sql,
+                tid,
+                *fiscal_year,
+                agg,
+                "emendas_cgu_transf_especial",
+                source_url,
+                &now,
+            )?;
         }
 
         for (tid, tot) in &agg_by_tid_total {
@@ -699,5 +753,56 @@ mod tests {
         assert_eq!(prov[0].get_i64(0).unwrap(), 2024);
         assert_eq!(prov[0].get_string(1).unwrap(), "2018..2024");
         assert_eq!(prov[0].get_i64(2).unwrap(), 3);
+    }
+
+    #[test]
+    fn cgu_emendas_segregates_transferencias_especiais_alongside_totals() {
+        let csv = "\
+\"Código da Emenda\";\"Ano da Emenda\";\"Tipo de Emenda\";\"Código do Autor da Emenda\";\"Nome do Autor da Emenda\";\"Código Município IBGE\";\"Código Função\";\"Nome Função\";\"Valor Empenhado\";\"Valor Liquidado\";\"Valor Pago\"
+\"202430110001\";\"2024\";\"Emenda Individual - Transferências Especiais\";\"3011\";\"DEP PIX\";\"2611606\";\"04\";\"Administração\";\"200.000,00\";\"200.000,00\";\"150.000,00\"
+\"202430110002\";\"2024\";\"Emenda Individual\";\"3012\";\"DEP NORMAL\";\"2611606\";\"10\";\"Saúde\";\"300.000,00\";\"300.000,00\";\"100.000,00\"
+";
+        let rows = parse_cgu_emendas_csv(csv.as_bytes());
+        assert_eq!(rows.len(), 2);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('saude', 'Saude', '10'), ('orcamento_integridade_administracao', 'Adm', '04')
+                 ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_cgu_emendas_db(&db, &rows, "sha-pix", CGU_EMENDAS_ZIP_URL).expect("persist");
+        assert_eq!(rep.indicators_upserted, 6);
+
+        let fetch_val = |key: &str| -> i64 {
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND reference_year = 2024 AND metric_key = ?1",
+                &[SqlParam::from(key)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        assert_eq!(fetch_val("emendas_cgu_empenhado_brl"), 5_000_000_000);
+        assert_eq!(fetch_val("emendas_cgu_count"), 20_000);
+        assert_eq!(fetch_val("emendas_cgu_transf_especial_empenhado_brl"), 2_000_000_000);
+        assert_eq!(fetch_val("emendas_cgu_transf_especial_pago_brl"), 1_500_000_000);
+        assert_eq!(fetch_val("emendas_cgu_transf_especial_count"), 10_000);
     }
 }

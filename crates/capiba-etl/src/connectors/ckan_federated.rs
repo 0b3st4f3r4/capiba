@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, get_bytes_with_retry, source_cache_dir};
-use crate::common::scale_metric_x10000;
+use crate::common::checked_scale_metric_x10000;
 
 const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
         territory_id, metric_key, metric_value_x10000, unit, reference_year,
@@ -247,25 +247,65 @@ pub(crate) fn parse_ckan_action_response(raw_bytes: &[u8]) -> Option<ParsedCkanM
     None
 }
 
+pub(crate) fn ckan_endpoint_cache_spec(slug: &str, url: &str) -> (&'static str, String) {
+    if url.contains("package_list") {
+        ("/api/3/action/package_list", format!("{slug}_package_list.json"))
+    } else if url.contains("status_show") {
+        ("/api/3/action/status_show", format!("{slug}_status_show.json"))
+    } else {
+        (
+            "/api/3/action/package_search?rows=0",
+            format!("{slug}_package_search.json"),
+        )
+    }
+}
+
+pub(crate) fn load_ckan_cached_portal(
+    portal: &CkanPortalSpec,
+    cache_dir: &Path,
+    online: bool,
+) -> Option<(ParsedCkanMeta, String, String, String)> {
+    let base_trim = portal.base_urls[0].trim_end_matches('/');
+    let specs: [(&str, String); 3] = [
+        (
+            "/api/3/action/package_search?rows=0",
+            format!("{}_package_search.json", portal.slug),
+        ),
+        (
+            "/api/3/action/package_list",
+            format!("{}_package_list.json", portal.slug),
+        ),
+        (
+            "/api/3/action/status_show",
+            format!("{}_status_show.json", portal.slug),
+        ),
+    ];
+    for (suffix, filename) in specs {
+        let cache_path = cache_dir.join(filename);
+        if cache_path.is_file()
+            && let Ok(bytes) = std::fs::read(&cache_path)
+            && let Some(meta) = parse_ckan_action_response(&bytes)
+        {
+            // Quando online, não curto-circuitar com cache apenas de status_show sem contagem de datasets.
+            if online && meta.datasets_count.is_none() {
+                continue;
+            }
+            let sha = sha256_hex(&bytes);
+            let url = format!("{base_trim}{suffix}");
+            return Some((meta, url, sha, String::from("Carregado de cache local.")));
+        }
+    }
+    None
+}
+
 async fn probe_single_portal(
     client: Option<&reqwest::Client>,
     portal: &CkanPortalSpec,
     cache_dir: &Path,
     online: bool,
 ) -> (Option<ParsedCkanMeta>, Option<String>, Option<String>, String) {
-    let cache_path = cache_dir.join(format!("{}_package_search.json", portal.slug));
-    if cache_path.is_file()
-        && let Ok(bytes) = std::fs::read(&cache_path)
-        && let Some(meta) = parse_ckan_action_response(&bytes)
-    {
-        let sha = sha256_hex(&bytes);
-        let url = format!("{}/api/3/action/package_search?rows=0", portal.base_urls[0]);
-        return (
-            Some(meta),
-            Some(url),
-            Some(sha),
-            String::from("Carregado de cache local."),
-        );
+    if let Some((meta, url, sha, msg)) = load_ckan_cached_portal(portal, cache_dir, online) {
+        return (Some(meta), Some(url), Some(sha), msg);
     }
 
     if !online {
@@ -302,6 +342,8 @@ async fn probe_single_portal(
                 Ok((status, bytes)) if (200..300).contains(&status) && !bytes.is_empty() => {
                     if let Some(meta) = parse_ckan_action_response(&bytes) {
                         let _ = std::fs::create_dir_all(cache_dir);
+                        let (_, filename) = ckan_endpoint_cache_spec(portal.slug, &url);
+                        let cache_path = cache_dir.join(filename);
                         let tmp = cache_path.with_extension("json.part");
                         if std::fs::write(&tmp, &bytes).is_ok() {
                             let _ = std::fs::rename(&tmp, &cache_path);
@@ -368,24 +410,25 @@ pub(crate) fn persist_ckan_outcomes_db(
             let source_label = format!("CKAN Federado — {}", o.label);
             let url_ref = o.endpoint_used.as_deref();
 
-            if o.status == "ingested" {
+            if o.status == "ingested"
+                && let Some(cnt) = o.datasets_count
+            {
                 ingested += 1;
-                let cnt = o.datasets_count.unwrap_or(0);
                 total_datasets = total_datasets.saturating_add(cnt);
                 *per_territory_counts.entry(o.territory_id.clone()).or_insert(0) += cnt;
 
-                if o.datasets_count.is_some() {
-                    let metric_key = if matches!(o.slug.as_str(), "aneel" | "capes" | "seade_sp") {
-                        format!("ckan_datasets_count_{}", o.slug)
-                    } else {
-                        String::from("ckan_datasets_count")
-                    };
+                let metric_key = if matches!(o.slug.as_str(), "aneel" | "capes" | "seade_sp") {
+                    format!("ckan_datasets_count_{}", o.slug)
+                } else {
+                    String::from("ckan_datasets_count")
+                };
+                if let Some(scaled) = checked_scale_metric_x10000(cnt as f64) {
                     tx.execute(
                         INDICATOR_UPSERT_SQL,
                         &[
                             SqlParam::from(&o.territory_id),
                             SqlParam::from(&metric_key),
-                            SqlParam::Int(scale_metric_x10000(cnt as f64)),
+                            SqlParam::Int(scaled),
                             SqlParam::from("datasets"),
                             SqlParam::Int(ref_year),
                             SqlParam::from(&source_label),
@@ -450,22 +493,24 @@ pub(crate) fn persist_ckan_outcomes_db(
                 ("ckan_portais_ativos_qtd", ingested as f64, "portais"),
                 ("ckan_datasets_federados_total", total_datasets as f64, "datasets"),
             ] {
-                tx.execute(
-                    INDICATOR_UPSERT_SQL,
-                    &[
-                        SqlParam::from("br"),
-                        SqlParam::from(k),
-                        SqlParam::Int(scale_metric_x10000(v)),
-                        SqlParam::from(u),
-                        SqlParam::Int(ref_year),
-                        SqlParam::from("CKAN Federado Brasil (17 Portais)"),
-                        SqlParam::from("https://dadosabertos.aneel.gov.br"),
-                        SqlParam::Int(0),
-                        SqlParam::from(&ref_period),
-                        SqlParam::from(&now),
-                    ],
-                )?;
-                indicators_upserted += 1;
+                if let Some(scaled) = checked_scale_metric_x10000(v) {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from("br"),
+                            SqlParam::from(k),
+                            SqlParam::Int(scaled),
+                            SqlParam::from(u),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from("CKAN Federado Brasil (17 Portais)"),
+                            SqlParam::from("https://dadosabertos.aneel.gov.br"),
+                            SqlParam::Int(0),
+                            SqlParam::from(&ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
             }
             let agg_status = if ingested > 0 {
                 "ingested"
@@ -548,19 +593,30 @@ pub async fn sync_ckan_catalog_db(
             probe_single_portal(client.as_ref(), portal, &cache_dir, online).await;
 
         let outcome = if let Some(meta) = meta_opt {
-            CkanPortalOutcome {
-                slug: String::from(portal.slug),
-                label: String::from(portal.label),
-                territory_id: tid,
-                status: String::from("ingested"),
-                datasets_count: meta.datasets_count,
-                endpoint_used: endpoint_opt.or_else(|| Some(String::from(portal.base_urls[0]))),
-                ckan_version: meta.ckan_version,
-                payload_sha256: sha_opt,
-                detail: match meta.datasets_count {
-                    Some(cnt) => format!("{detail} ({cnt} datasets)"),
-                    None => detail,
-                },
+            if let Some(cnt) = meta.datasets_count {
+                CkanPortalOutcome {
+                    slug: String::from(portal.slug),
+                    label: String::from(portal.label),
+                    territory_id: tid,
+                    status: String::from("ingested"),
+                    datasets_count: Some(cnt),
+                    endpoint_used: endpoint_opt.or_else(|| Some(String::from(portal.base_urls[0]))),
+                    ckan_version: meta.ckan_version,
+                    payload_sha256: sha_opt,
+                    detail: format!("{detail} ({cnt} datasets)"),
+                }
+            } else {
+                CkanPortalOutcome {
+                    slug: String::from(portal.slug),
+                    label: String::from(portal.label),
+                    territory_id: tid,
+                    status: String::from("source_unavailable"),
+                    datasets_count: None,
+                    endpoint_used: endpoint_opt.or_else(|| Some(String::from(portal.base_urls[0]))),
+                    ckan_version: meta.ckan_version,
+                    payload_sha256: sha_opt,
+                    detail: format!("{detail} (apenas status_show sem contagem de datasets)"),
+                }
             }
         } else {
             CkanPortalOutcome {
@@ -705,5 +761,78 @@ mod tests {
             )
             .expect("query");
         assert_eq!(prov_rows.len(), 4);
+    }
+
+    #[test]
+    fn ckan_blocks_ingested_zero_on_status_show_and_separates_endpoint_caches() {
+        let tmp = std::env::temp_dir().join(format!("capiba-ckan-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. Nomes de cache separados por endpoint
+        let (_, f_search) = ckan_endpoint_cache_spec(
+            "recife",
+            "https://dados.recife.pe.gov.br/api/3/action/package_search?rows=0",
+        );
+        let (_, f_list) = ckan_endpoint_cache_spec(
+            "recife",
+            "https://dados.recife.pe.gov.br/api/3/action/package_list",
+        );
+        let (_, f_status) = ckan_endpoint_cache_spec(
+            "recife",
+            "https://dados.recife.pe.gov.br/api/3/action/status_show",
+        );
+        assert_eq!(f_search, "recife_package_search.json");
+        assert_eq!(f_list, "recife_package_list.json");
+        assert_eq!(f_status, "recife_status_show.json");
+
+        std::fs::write(
+            tmp.join(&f_list),
+            br#"{"success":true,"result":["ds-1","ds-2"]}"#,
+        )
+        .unwrap();
+        let portal = VERIFIED_CKAN_PORTALS.iter().find(|p| p.slug == "recife").unwrap();
+        let (meta, url, _, _) = load_ckan_cached_portal(portal, &tmp, true).expect("load package_list");
+        assert_eq!(meta.datasets_count, Some(2));
+        assert!(url.ends_with("/api/3/action/package_list"));
+
+        // 2. status_show (datasets_count == None) nunca grava "ingested" com records_count = 0
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}');"
+        ))
+        .unwrap();
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        let outcomes = vec![CkanPortalOutcome {
+            slug: String::from("aneel"),
+            label: String::from("ANEEL"),
+            territory_id: String::from("br"),
+            status: String::from("ingested"),
+            datasets_count: None,
+            endpoint_used: Some(String::from("https://dadosabertos.aneel.gov.br/api/3/action/status_show")),
+            ckan_version: Some(String::from("2.9")),
+            payload_sha256: Some(String::from("sha")),
+            detail: String::from("status_show only"),
+        }];
+        let (ing, unavail, total_ds, _) = persist_ckan_outcomes_db(&db, &outcomes, 2026).expect("persist");
+        assert_eq!(ing, 0);
+        assert_eq!(unavail, 1);
+        assert_eq!(total_ds, 0);
+
+        let prov_status: String = db
+            .query_opt(
+                "SELECT status FROM territory_data_provenance WHERE source_code = 'ckan_portal_aneel'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(prov_status, "source_unavailable");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

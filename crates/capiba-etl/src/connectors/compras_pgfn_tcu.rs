@@ -147,6 +147,17 @@ pub struct ComprasGovItem {
     pub supplier_name: Option<String>,
 }
 
+/// Classifica dispensa de licitação no PNCP 14.133:
+/// prioriza `modalidade_nome` normalizado quando não vazio; fallback para código PNCP `8` (Dispensa),
+/// nunca `6` (Pregão Eletrônico).
+pub(crate) fn is_compras_gov_dispensa(item: &ComprasGovItem) -> bool {
+    let nome_norm = normalize_pt_ascii(&item.modalidade_nome);
+    if !nome_norm.is_empty() {
+        return nome_norm.contains("dispensa");
+    }
+    item.codigo_modalidade == Some(8)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ComprasGovPageParsed {
     pub items: Vec<ComprasGovItem>,
@@ -468,10 +479,7 @@ pub async fn sync_compras_gov_14133_db(
         let total_qtd = mun_items.len();
         let dispensas_qtd = mun_items
             .iter()
-            .filter(|i| {
-                i.codigo_modalidade == Some(6)
-                    || normalize_pt_ascii(&i.modalidade_nome).contains("dispensa")
-            })
+            .filter(|i| is_compras_gov_dispensa(i))
             .count();
         let sum_est: f64 = mun_items.iter().map(|i| i.valor_estimado_brl).sum();
         let sum_hom: f64 = mun_items.iter().map(|i| i.valor_homologado_brl).sum();
@@ -2817,5 +2825,30 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         .unwrap();
         assert_eq!(pncp_row_meta["valor_global_cents"].as_i64(), Some(500_000));
         assert_eq!(pncp_row_meta["contract_stage"].as_str(), Some("signed_contract"));
+    }
+
+    #[test]
+    fn pncp_14133_dispensa_classifier_rejects_pregao_6_and_uses_pncp_8_fallback() {
+        let mk = |codigo: Option<i64>, nome: &str| ComprasGovItem {
+            numero_controle_pncp: String::from("1-1-1/2025"),
+            unidade_ibge: Some(String::from("2611606")),
+            codigo_modalidade: codigo,
+            modalidade_nome: String::from(nome),
+            objeto_compra: String::from("Objeto"),
+            valor_estimado_brl: 100.0,
+            valor_homologado_brl: 100.0,
+            valor_homologado_cents: None,
+            data_publicacao: String::from("2025-01-10"),
+            year: 2025,
+            orgao_cnpj: String::from("10565000000192"),
+            supplier_cnpj: None,
+            supplier_name: None,
+        };
+        assert!(!is_compras_gov_dispensa(&mk(Some(6), "Pregão - Eletrônico")));
+        assert!(!is_compras_gov_dispensa(&mk(Some(6), "")));
+        assert!(is_compras_gov_dispensa(&mk(Some(8), "")));
+        assert!(is_compras_gov_dispensa(&mk(Some(8), "Dispensa de Licitação")));
+        assert!(is_compras_gov_dispensa(&mk(None, "Dispensa")));
+        assert!(!is_compras_gov_dispensa(&mk(Some(9), "Inexigibilidade")));
     }
 }

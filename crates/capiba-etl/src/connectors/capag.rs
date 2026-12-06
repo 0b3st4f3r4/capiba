@@ -76,17 +76,22 @@ pub struct CapagSyncReport {
 }
 
 pub fn capag_grade_to_score(grade: &str) -> Option<f64> {
-    let g = grade.trim().to_ascii_uppercase();
-    if g.starts_with('A') {
-        Some(4.0)
-    } else if g.starts_with('B') {
-        Some(3.0)
-    } else if g.starts_with('C') {
-        Some(2.0)
-    } else if g.starts_with('D') {
-        Some(1.0)
-    } else {
-        None
+    match grade.trim().to_ascii_uppercase().as_str() {
+        "A+" | "A" => Some(4.0),
+        "B+" | "B" => Some(3.0),
+        "C" => Some(2.0),
+        "D" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Retorna `1.0` para graus CAPAG+ (`A+`, `B+`), `0.0` para graus regulares (`A`, `B`, `C`, `D`)
+/// e `None` para tokens ausentes/inválidos (`"Ausente"`, `"Cancelado"`, `"Desclassificado"`, `"n.d."`).
+pub fn capag_grade_plus_flag(grade: &str) -> Option<f64> {
+    match grade.trim().to_ascii_uppercase().as_str() {
+        "A+" | "B+" => Some(1.0),
+        "A" | "B" | "C" | "D" => Some(0.0),
+        _ => None,
     }
 }
 
@@ -776,7 +781,7 @@ pub fn persist_capag_records_with_datalake_db(
     let capag_est_prov_label = format!("Tesouro Transparente — CAPAG Estados {capag_ref_year}");
 
     let mut mun_ingested = 0_usize;
-    let mut mun_measured_zero = 0_usize;
+    let mun_measured_zero = 0_usize;
     let mut states_ingested = 0_usize;
     let mut indicators_upserted = 0_usize;
 
@@ -827,8 +832,10 @@ pub fn persist_capag_records_with_datalake_db(
                     indicators_upserted += 1;
                 }
             }
+            let plus_flag = capag_grade_plus_flag(&rec.capag_grade);
             for (key, val_opt, unit) in [
                 ("capag_nota_score", rec.capag_score, "nota_1_4"),
+                ("capag_plus_flag", plus_flag, "flag"),
                 ("capag_indicador_1_endividamento", rec.ind1_endividamento, "ratio"),
                 ("capag_indicador_2_poupanca", rec.ind2_poupanca, "ratio"),
                 ("capag_indicador_3_liquidez", rec.ind3_liquidez, "ratio"),
@@ -882,14 +889,13 @@ pub fn persist_capag_records_with_datalake_db(
                     &now,
                 )?;
             } else {
-                mun_measured_zero += 1;
                 upsert_data_provenance_db(
                     tx,
                     tid,
                     "A",
                     "tesouro_capag_2026",
                     &capag_mun_prov_label,
-                    "measured_zero",
+                    "source_unavailable",
                     Some(capag_ref_year),
                     0,
                     Some(source_url),
@@ -967,8 +973,10 @@ pub fn persist_capag_records_with_datalake_db(
         for st in state_records {
             let st_tid = format!("br-{}", st.ibge_or_uf.to_lowercase());
             let mut cnt = 0_usize;
+            let st_plus_flag = capag_grade_plus_flag(&st.capag_grade);
             for (key, val_opt, unit) in [
                 ("capag_nota_score", st.capag_score, "nota_1_4"),
+                ("capag_plus_flag", st_plus_flag, "flag"),
                 ("capag_indicador_1_endividamento", st.ind1_endividamento, "ratio"),
                 ("capag_indicador_2_poupanca", st.ind2_poupanca, "ratio"),
                 ("capag_indicador_3_liquidez", st.ind3_liquidez, "ratio"),
@@ -1171,7 +1179,7 @@ mod tests {
         .expect("persist");
         assert_eq!(rep.municipalities_ingested, 1);
         assert_eq!(rep.states_ingested, 1);
-        assert_eq!(rep.indicators_upserted, 11);
+        assert_eq!(rep.indicators_upserted, 13);
     }
 
     #[test]
@@ -1297,5 +1305,89 @@ mod tests {
             .unwrap();
         assert_eq!(prov[0].get_i64(0).unwrap(), 2027);
         assert!(prov[0].get_string(1).unwrap().contains("3 ausentes/n.d."));
+    }
+
+    #[test]
+    fn capag_grade_rejects_ausente_cancelado_preserves_plus_flag_and_marks_nd_unavailable() {
+        assert_eq!(capag_grade_to_score("A+"), Some(4.0));
+        assert_eq!(capag_grade_to_score("A"), Some(4.0));
+        assert_eq!(capag_grade_to_score("B+"), Some(3.0));
+        assert_eq!(capag_grade_to_score("B"), Some(3.0));
+        assert_eq!(capag_grade_to_score("C"), Some(2.0));
+        assert_eq!(capag_grade_to_score("D"), Some(1.0));
+        assert_eq!(capag_grade_to_score("Ausente"), None);
+        assert_eq!(capag_grade_to_score("Cancelado"), None);
+        assert_eq!(capag_grade_to_score("Desclassificado"), None);
+        assert_eq!(capag_grade_to_score("n.d."), None);
+
+        assert_eq!(capag_grade_plus_flag("A+"), Some(1.0));
+        assert_eq!(capag_grade_plus_flag("B+"), Some(1.0));
+        assert_eq!(capag_grade_plus_flag("A"), Some(0.0));
+        assert_eq!(capag_grade_plus_flag("C"), Some(0.0));
+        assert_eq!(capag_grade_plus_flag("Ausente"), None);
+
+        let xlsx_rows = vec![
+            vec![
+                String::from("Código Município Completo"),
+                String::from("CAPAG"),
+            ],
+            vec![String::from("2611606"), String::from("A+")],
+            vec![String::from("2609600"), String::from("Ausente")],
+        ];
+        let mun_recs = parse_capag_municipios_rows(&xlsx_rows);
+        assert_eq!(mun_recs[0].capag_score, Some(4.0));
+        assert_eq!(mun_recs[1].capag_score, None);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_capag_records_db(&db, &mun_recs, &[], "sha-capag-plus", CAPAG_MUN_FALLBACK_URL)
+            .expect("persist");
+        assert_eq!(rep.municipalities_ingested, 1);
+        assert_eq!(rep.municipalities_measured_zero, 0);
+
+        let recife_score: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'capag_nota_score'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        let recife_plus: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'capag_plus_flag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(recife_score, 40_000);
+        assert_eq!(recife_plus, 10_000);
+
+        let olinda_status: String = db
+            .query_opt(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = 'br-pe-olinda' AND source_code = 'tesouro_capag_2026'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(olinda_status, "source_unavailable");
     }
 }

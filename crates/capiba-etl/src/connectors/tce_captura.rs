@@ -254,6 +254,30 @@ const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
         reference_period = EXCLUDED.reference_period,
         updated_at = EXCLUDED.updated_at";
 
+/// Classifica status de proveniência do TCE-PE sem certificar truncamento como `measured_zero`.
+pub(crate) fn tce_pe_provenance_status(agg: &MunAggregate) -> &'static str {
+    if agg.count > 0 {
+        "ingested"
+    } else if agg.truncated {
+        "source_unavailable"
+    } else {
+        "measured_zero"
+    }
+}
+
+/// Classifica status de proveniência e truncamento das 16 fatias (12 meses + 4 trimestres) do TCM-BA.
+pub(crate) fn tcm_ba_slice_status(mun_total_recs: usize, failed_slices: usize) -> (&'static str, bool) {
+    let is_truncated = failed_slices > 0;
+    let status = if mun_total_recs > 0 {
+        "ingested"
+    } else if is_truncated {
+        "source_unavailable"
+    } else {
+        "measured_zero"
+    };
+    (status, is_truncated)
+}
+
 /// Sincroniza contratos municipais do TCE-PE (para captura-recaptura PNCP vs TCE-PE).
 pub async fn sync_tce_pe_db(
     db: &CivicSqlDb,
@@ -318,9 +342,10 @@ pub async fn sync_tce_pe_db(
     let mut total_records_read = 0_usize;
 
     // Quando sem limite, consulta lote anual único (`AnoContrato={year}`); se truncar em 100k ou houver `--limit`,
-    // consulta individualmente por `Municipio`.
+    // consulta individualmente por `Municipio`. Exige `pe_names_by_ibge.contains_key(ibge) && !truncated` no modo bulk.
+    let mut fallback_targets: Vec<&(String, String, String)> = Vec::new();
     let mut used_bulk_ok = false;
-    if limit.is_none() {
+    if limit.is_none() && !pe_names_by_ibge.is_empty() {
         let bulk_url = format!("{TCE_PE_CONTRATOS_BASE}?AnoContrato={year}");
         if let Ok((st, bytes)) = get_bytes_with_retry(&client, &bulk_url, &[], 2).await
             && (200..300).contains(&st)
@@ -330,41 +355,51 @@ pub async fn sync_tce_pe_db(
                 used_bulk_ok = true;
                 total_records_read = raw_len;
                 let hash = sha256_hex(&bytes);
-                for (tid, ibge, name) in &targets {
-                    let official_name = pe_names_by_ibge.get(ibge).unwrap_or(name);
-                    let agg = by_mun
-                        .get(&normalize_pt_ascii(official_name))
-                        .cloned()
-                        .unwrap_or_default();
-                    per_tid.insert(tid.clone(), (agg, bulk_url.clone(), hash.clone()));
+                for target in &targets {
+                    let (tid, ibge, _) = target;
+                    if let Some(official_name) = pe_names_by_ibge.get(ibge) {
+                        let agg = by_mun
+                            .get(&normalize_pt_ascii(official_name))
+                            .cloned()
+                            .unwrap_or_default();
+                        per_tid.insert(tid.clone(), (agg, bulk_url.clone(), hash.clone()));
+                    } else {
+                        fallback_targets.push(target);
+                    }
                 }
             }
         }
     }
 
     if !used_bulk_ok {
-        for (tid, ibge, name) in &targets {
-            let official_name = pe_names_by_ibge.get(ibge).unwrap_or(name);
-            let url = format!(
-                "{TCE_PE_CONTRATOS_BASE}?AnoContrato={year}&Municipio={}",
-                percent_encode_query(official_name)
-            );
-            if let Ok((st, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await
-                && (200..300).contains(&st)
-            {
-                let (by_mun, raw_len, _trunc) = parse_tce_pe_contracts_by_mun(&bytes, year);
-                total_records_read += raw_len;
-                let agg = by_mun
-                    .into_values()
-                    .reduce(|mut a, b| {
-                        a.count += b.count;
-                        a.total_brl += b.total_brl;
-                        a.truncated |= b.truncated;
-                        a
-                    })
-                    .unwrap_or_default();
-                per_tid.insert(tid.clone(), (agg, url, sha256_hex(&bytes)));
+        fallback_targets = targets.iter().collect();
+    }
+
+    for &(tid, ibge, name) in &fallback_targets {
+        let official_name = pe_names_by_ibge.get(ibge).unwrap_or(name);
+        let url = format!(
+            "{TCE_PE_CONTRATOS_BASE}?AnoContrato={year}&Municipio={}",
+            percent_encode_query(official_name)
+        );
+        if let Ok((st, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await
+            && (200..300).contains(&st)
+        {
+            let (by_mun, raw_len, trunc) = parse_tce_pe_contracts_by_mun(&bytes, year);
+            total_records_read += raw_len;
+            let mut agg = by_mun
+                .into_values()
+                .reduce(|mut a, b| {
+                    a.count += b.count;
+                    a.total_brl += b.total_brl;
+                    a.truncated |= b.truncated;
+                    a
+                })
+                .unwrap_or_default();
+            agg.truncated |= trunc;
+            if !pe_names_by_ibge.contains_key(ibge) && agg.count == 0 {
+                agg.truncated = true;
             }
+            per_tid.insert(tid.clone(), (agg, url, sha256_hex(&bytes)));
         }
     }
 
@@ -389,29 +424,31 @@ pub async fn sync_tce_pe_db(
 
     db.in_transaction(|tx| {
         for (tid, (agg, url, hash)) in &per_tid {
-            for (k, val, unit) in [
-                ("tce_pe_contratos_qtd", agg.count as f64, "contratos"),
-                ("tce_pe_contratos_valor_brl", agg.total_brl, "BRL"),
-            ] {
-                if let Some(scaled) = checked_scale_metric_x10000(val) {
-                    tx.execute(
-                        INDICATOR_UPSERT_SQL,
-                        &[
-                            SqlParam::from(tid),
-                            SqlParam::from(k),
-                            SqlParam::Int(scaled),
-                            SqlParam::from(unit),
-                            SqlParam::Int(year),
-                            SqlParam::from(src_name),
-                            SqlParam::from(url),
-                            SqlParam::from(&yr_str),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    indicators_upserted += 1;
+            let status = tce_pe_provenance_status(agg);
+            if agg.count > 0 || !agg.truncated {
+                for (k, val, unit) in [
+                    ("tce_pe_contratos_qtd", agg.count as f64, "contratos"),
+                    ("tce_pe_contratos_valor_brl", agg.total_brl, "BRL"),
+                ] {
+                    if let Some(scaled) = checked_scale_metric_x10000(val) {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(k),
+                                SqlParam::Int(scaled),
+                                SqlParam::from(unit),
+                                SqlParam::Int(year),
+                                SqlParam::from(src_name),
+                                SqlParam::from(url),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
                 }
             }
-            let status = if agg.count > 0 { "ingested" } else { "measured_zero" };
             let meta = ProvenanceMeta {
                 source_total_records: Some(agg.count as i64),
                 is_truncated: agg.truncated,
@@ -437,7 +474,9 @@ pub async fn sync_tce_pe_db(
                 &now,
                 &meta,
             )?;
-            muns_ingested += 1;
+            if status != "source_unavailable" {
+                muns_ingested += 1;
+            }
         }
         Ok(())
     })?;
@@ -445,7 +484,11 @@ pub async fn sync_tce_pe_db(
     Ok(TceCapturaBatchReport {
         tribunal: String::from("TCE-PE"),
         year,
-        status: String::from("ingested"),
+        status: if muns_ingested > 0 {
+            String::from("ingested")
+        } else {
+            String::from("source_unavailable")
+        },
         municipalities_checked: targets.len(),
         municipalities_ingested: muns_ingested,
         indicators_upserted,
@@ -1791,10 +1834,11 @@ pub async fn sync_tcm_ba_db(
         let mut emp_cnt = 0_usize;
         let mut emp_brl = 0.0_f64;
         let mut any_http_ok = false;
+        let mut failed_slices = 0_usize;
         let mut hash_input = Vec::new();
         let ref_url = format!("{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes=01");
 
-        // 1. Licitações por mês (tolerante a erros individuais / timeouts)
+        // 1. Licitações por mês (contabilizando fatias com falha para sinalizar truncamento)
         for chunk in [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].chunks(4) {
             let mut futs = Vec::with_capacity(chunk.len());
             for &m in chunk {
@@ -1819,6 +1863,8 @@ pub async fn sync_tcm_ba_db(
                         lic_cnt += c;
                         lic_brl += v;
                         hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
+                    } else {
+                        failed_slices += 1;
                     }
                 }
             }
@@ -1839,6 +1885,8 @@ pub async fn sync_tcm_ba_db(
                 emp_cnt += c;
                 emp_brl += v;
                 hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
+            } else {
+                failed_slices += 1;
             }
         }
 
@@ -1846,37 +1894,40 @@ pub async fn sync_tcm_ba_db(
             continue;
         }
         let mun_total_recs = lic_cnt + emp_cnt;
+        let (prov_status, is_truncated) = tcm_ba_slice_status(mun_total_recs, failed_slices);
         total_records_read += mun_total_recs;
         let hash = sha256_hex(&hash_input);
 
         db.in_transaction(|tx| {
-            for (k, val, unit) in [
-                ("tcm_ba_licitacoes_qtd", lic_cnt as f64, "licitacoes"),
-                ("tcm_ba_licitacoes_valor_brl", lic_brl, "BRL"),
-                ("tcm_ba_empenhos_qtd", emp_cnt as f64, "empenhos"),
-                ("tcm_ba_empenhos_valor_brl", emp_brl, "BRL"),
-            ] {
-                if let Some(scaled) = checked_scale_metric_x10000(val) {
-                    tx.execute(
-                        INDICATOR_UPSERT_SQL,
-                        &[
-                            SqlParam::from(tid),
-                            SqlParam::from(k),
-                            SqlParam::Int(scaled),
-                            SqlParam::from(unit),
-                            SqlParam::Int(year),
-                            SqlParam::from(src_name),
-                            SqlParam::from(&ref_url),
-                            SqlParam::from(&yr_str),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    indicators_upserted += 1;
+            if mun_total_recs > 0 || !is_truncated {
+                for (k, val, unit) in [
+                    ("tcm_ba_licitacoes_qtd", lic_cnt as f64, "licitacoes"),
+                    ("tcm_ba_licitacoes_valor_brl", lic_brl, "BRL"),
+                    ("tcm_ba_empenhos_qtd", emp_cnt as f64, "empenhos"),
+                    ("tcm_ba_empenhos_valor_brl", emp_brl, "BRL"),
+                ] {
+                    if let Some(scaled) = checked_scale_metric_x10000(val) {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(k),
+                                SqlParam::Int(scaled),
+                                SqlParam::from(unit),
+                                SqlParam::Int(year),
+                                SqlParam::from(src_name),
+                                SqlParam::from(&ref_url),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
                 }
             }
             let meta = ProvenanceMeta {
                 source_total_records: Some(mun_total_recs as i64),
-                is_truncated: false,
+                is_truncated,
                 reference_period: Some(&yr_str),
                 is_provisional: false,
                 budget_basis: None,
@@ -1887,20 +1938,22 @@ pub async fn sync_tcm_ba_db(
                 "A",
                 "tcm_ba_captura",
                 src_name,
-                if mun_total_recs > 0 { "ingested" } else { "measured_zero" },
+                prov_status,
                 Some(year),
                 mun_total_recs as i64,
                 Some(&ref_url),
                 Some(&hash),
                 &format!(
-                    "TCM-BA ({year}): {lic_cnt} licitações (R$ {lic_brl:.2}) e {emp_cnt} empenhos (R$ {emp_brl:.2})."
+                    "TCM-BA ({year}): {lic_cnt} licitações (R$ {lic_brl:.2}) e {emp_cnt} empenhos (R$ {emp_brl:.2}); fatias_falhas={failed_slices}."
                 ),
                 &now,
                 &meta,
             )?;
             Ok(())
         })?;
-        muns_ingested += 1;
+        if prov_status != "source_unavailable" {
+            muns_ingested += 1;
+        }
     }
 
     Ok(TceCapturaBatchReport {
@@ -2133,5 +2186,32 @@ CD_ORGAO,NM_ORGAO,NR_LICITACAO,ANO_LICITACAO,CD_TIPO_MODALIDADE,NR_CONTRATO,ANO_
         );
         assert!(!should_mark_tce_ce_page_truncated(0));
         assert!(should_mark_tce_ce_page_truncated(1));
+    }
+
+    #[test]
+    fn tce_pe_and_tcm_ba_block_measured_zero_when_truncated_and_keep_empty_ano_contrato() {
+        // TCE-PE mantém aceitação de AnoContrato vazio e propaga truncamento
+        let pe_payload = br#"{"resposta":{"conteudo":[{"Municipio":"SAO CAITANO","Valor":"1500,50"}]}}"#;
+        let (by_mun, raw_len, trunc) = parse_tce_pe_contracts_by_mun(pe_payload, 2025);
+        assert_eq!(raw_len, 1);
+        assert!(!trunc);
+        assert_eq!(by_mun.get("sao caitano").map(|a| a.count), Some(1));
+
+        let trunc_zero = MunAggregate {
+            count: 0,
+            total_brl: 0.0,
+            truncated: true,
+        };
+        assert_eq!(tce_pe_provenance_status(&trunc_zero), "source_unavailable");
+        assert_eq!(
+            tce_pe_provenance_status(&MunAggregate::default()),
+            "measured_zero"
+        );
+
+        // TCM-BA: se qualquer fatia mensal/trimestral falhar (`failed_slices > 0`), `is_truncated = true`
+        // e `mun_total_recs == 0` é bloqueado de emitir `measured_zero`.
+        assert_eq!(tcm_ba_slice_status(0, 15), ("source_unavailable", true));
+        assert_eq!(tcm_ba_slice_status(4, 3), ("ingested", true));
+        assert_eq!(tcm_ba_slice_status(0, 0), ("measured_zero", false));
     }
 }

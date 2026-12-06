@@ -10,7 +10,7 @@ use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -128,145 +128,177 @@ pub async fn sync_camara_deputies_2022_db(
     })?;
 
     let cache_path = raw_cache_dir.join("camara_deputados_leg57.json");
-    let raw_bytes: Vec<u8> = if cache_path.is_file()
+    let cached_payload = if cache_path.is_file()
         && let Ok(bytes) = fs::read(&cache_path)
-        && serde_json::from_slice::<Vec<Value>>(&bytes)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
     {
-        bytes
-    } else if !online {
-        return Ok(CamaraDeputiesReport {
-            source_url: String::from(CAMARA_DEPUTIES_LEG57_URL),
-            cache_path: None,
-            payload_sha256: None,
-            status: String::from("connector_pending"),
-            deputies_upserted: 0,
-            states_covered: 0,
-            verified_emails_count: 0,
-            detail: String::from(
-                "Modo offline sem cache local camara_deputados_leg57.json.",
-            ),
-        });
-    } else {
-        let client = match build_http_client(20) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(CamaraDeputiesReport {
-                    source_url: String::from(CAMARA_DEPUTIES_LEG57_URL),
-                    cache_path: None,
-                    payload_sha256: None,
-                    status: String::from("source_unavailable"),
-                    deputies_upserted: 0,
-                    states_covered: 0,
-                    verified_emails_count: 0,
-                    detail: format!("Erro HTTP Câmara dos Deputados: {e}"),
-                });
-            }
-        };
-
-        let mut all_deputies: Vec<Value> = Vec::new();
-        let mut page = 1_usize;
-        loop {
-            let page_url = format!("{CAMARA_DEPUTIES_LEG57_URL}&pagina={page}");
-            let resp = match client
-                .get(&page_url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    return Ok(CamaraDeputiesReport {
-                        source_url: page_url,
-                        cache_path: None,
-                        payload_sha256: None,
-                        status: String::from("source_unavailable"),
-                        deputies_upserted: 0,
-                        states_covered: 0,
-                        verified_emails_count: 0,
-                        detail: format!(
-                            "API Câmara dos Deputados respondeu HTTP {} na página {page}.",
-                            r.status()
-                        ),
-                    });
-                }
-                Err(e) => {
-                    return Ok(CamaraDeputiesReport {
-                        source_url: page_url,
-                        cache_path: None,
-                        payload_sha256: None,
-                        status: String::from("source_unavailable"),
-                        deputies_upserted: 0,
-                        states_covered: 0,
-                        verified_emails_count: 0,
-                        detail: format!("Erro de rede na API Câmara dos Deputados: {e}"),
-                    });
-                }
-            };
-            let val: Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(CamaraDeputiesReport {
-                        source_url: page_url,
-                        cache_path: None,
-                        payload_sha256: None,
-                        status: String::from("source_unavailable"),
-                        deputies_upserted: 0,
-                        states_covered: 0,
-                        verified_emails_count: 0,
-                        detail: format!("JSON inválido retornado pela Câmara dos Deputados: {e}"),
-                    });
-                }
-            };
-            let items = val
-                .get("dados")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if items.is_empty() {
-                break;
-            }
-            let has_next = val
-                .get("links")
-                .and_then(Value::as_array)
-                .map(|links| {
-                    links
-                        .iter()
-                        .any(|l| l.get("rel").and_then(Value::as_str) == Some("next"))
-                })
+        if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes)
+            && !arr.is_empty()
+        {
+            Some((bytes, arr, false))
+        } else if let Ok(obj) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(arr) = obj.get("dados").and_then(Value::as_array).cloned()
+            && !arr.is_empty()
+        {
+            let trunc = obj
+                .get("is_truncated")
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
-            all_deputies.extend(items);
-            if !has_next || page >= 20 {
-                break;
-            }
-            page += 1;
+            Some((bytes, arr, trunc))
+        } else {
+            None
         }
-
-        let serialized = serde_json::to_vec(&all_deputies).map_err(|e| {
-            StoreError::BadRequest(format!("Erro ao serializar cache Câmara dos Deputados: {e}"))
-        })?;
-        let part = raw_cache_dir.join("camara_deputados_leg57.json.part");
-        fs::write(&part, &serialized).map_err(|e| {
-            StoreError::BadRequest(format!("Erro ao gravar {}: {e}", part.display()))
-        })?;
-        fs::rename(&part, &cache_path).map_err(|e| {
-            let _ = fs::remove_file(&part);
-            StoreError::BadRequest(format!("Erro ao salvar {}: {e}", cache_path.display()))
-        })?;
-        serialized
+    } else {
+        None
     };
+
+    let (raw_bytes, deputies, is_truncated): (Vec<u8>, Vec<Value>, bool) =
+        if let Some((bytes, arr, trunc)) = cached_payload {
+            (bytes, arr, trunc)
+        } else if !online {
+            return Ok(CamaraDeputiesReport {
+                source_url: String::from(CAMARA_DEPUTIES_LEG57_URL),
+                cache_path: None,
+                payload_sha256: None,
+                status: String::from("connector_pending"),
+                deputies_upserted: 0,
+                states_covered: 0,
+                verified_emails_count: 0,
+                detail: String::from(
+                    "Modo offline sem cache local camara_deputados_leg57.json.",
+                ),
+            });
+        } else {
+            let client = match build_http_client(20) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(CamaraDeputiesReport {
+                        source_url: String::from(CAMARA_DEPUTIES_LEG57_URL),
+                        cache_path: None,
+                        payload_sha256: None,
+                        status: String::from("source_unavailable"),
+                        deputies_upserted: 0,
+                        states_covered: 0,
+                        verified_emails_count: 0,
+                        detail: format!("Erro HTTP Câmara dos Deputados: {e}"),
+                    });
+                }
+            };
+
+            let mut all_deputies: Vec<Value> = Vec::new();
+            let mut page = 1_usize;
+            let mut is_truncated = false;
+            loop {
+                let page_url = format!("{CAMARA_DEPUTIES_LEG57_URL}&pagina={page}");
+                let resp = match client
+                    .get(&page_url)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        return Ok(CamaraDeputiesReport {
+                            source_url: page_url,
+                            cache_path: None,
+                            payload_sha256: None,
+                            status: String::from("source_unavailable"),
+                            deputies_upserted: 0,
+                            states_covered: 0,
+                            verified_emails_count: 0,
+                            detail: format!(
+                                "API Câmara dos Deputados respondeu HTTP {} na página {page}.",
+                                r.status()
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        return Ok(CamaraDeputiesReport {
+                            source_url: page_url,
+                            cache_path: None,
+                            payload_sha256: None,
+                            status: String::from("source_unavailable"),
+                            deputies_upserted: 0,
+                            states_covered: 0,
+                            verified_emails_count: 0,
+                            detail: format!("Erro de rede na API Câmara dos Deputados: {e}"),
+                        });
+                    }
+                };
+                let val: Value = match resp.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(CamaraDeputiesReport {
+                            source_url: page_url,
+                            cache_path: None,
+                            payload_sha256: None,
+                            status: String::from("source_unavailable"),
+                            deputies_upserted: 0,
+                            states_covered: 0,
+                            verified_emails_count: 0,
+                            detail: format!("JSON inválido retornado pela Câmara dos Deputados: {e}"),
+                        });
+                    }
+                };
+                let items = val
+                    .get("dados")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    break;
+                }
+                let has_next = val
+                    .get("links")
+                    .and_then(Value::as_array)
+                    .map(|links| {
+                        links
+                            .iter()
+                            .any(|l| l.get("rel").and_then(Value::as_str) == Some("next"))
+                    })
+                    .unwrap_or(false);
+                all_deputies.extend(items);
+                if has_next && page >= 20 {
+                    is_truncated = true;
+                    break;
+                }
+                if !has_next {
+                    break;
+                }
+                page += 1;
+            }
+
+            let serialized = if is_truncated {
+                serde_json::to_vec(&json!({
+                    "dados": all_deputies,
+                    "is_truncated": true,
+                }))
+            } else {
+                serde_json::to_vec(&all_deputies)
+            }
+            .map_err(|e| {
+                StoreError::BadRequest(format!("Erro ao serializar cache Câmara dos Deputados: {e}"))
+            })?;
+            let part = raw_cache_dir.join("camara_deputados_leg57.json.part");
+            fs::write(&part, &serialized).map_err(|e| {
+                StoreError::BadRequest(format!("Erro ao gravar {}: {e}", part.display()))
+            })?;
+            fs::rename(&part, &cache_path).map_err(|e| {
+                let _ = fs::remove_file(&part);
+                StoreError::BadRequest(format!("Erro ao salvar {}: {e}", cache_path.display()))
+            })?;
+            (serialized, all_deputies, is_truncated)
+        };
 
     let mut hasher = Sha256::new();
     hasher.update(&raw_bytes);
     let payload_hash = hex_encode(&hasher.finalize());
 
-    let deputies: Vec<Value> = serde_json::from_slice(&raw_bytes).map_err(|e| {
-        StoreError::BadRequest(format!("Cache camara_deputados_leg57.json inválido: {e}"))
-    })?;
-
     let uf_filter_up = uf_filter.map(|s| s.trim().to_ascii_uppercase());
     let ref_date = current_reference_date_ymd();
+    let ref_year = ref_date
+        .get(..4)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(2026);
     let cycle = classify_mandate_cycle(2022, "DEPUTADO FEDERAL", &ref_date);
     let now = utc_now_iso();
 
@@ -296,6 +328,7 @@ pub async fn sync_camara_deputies_2022_db(
 
         // Deduplica por id de deputado (API pode retornar múltiplas entradas se houver licença/retorno)
         let mut seen_ids: HashSet<i64> = HashSet::new();
+        let mut active_mandate_ids: HashSet<String> = HashSet::new();
         for dep in &deputies {
             let Some(dep_id) = dep.get("id").and_then(Value::as_i64) else {
                 continue;
@@ -405,6 +438,7 @@ pub async fn sync_camara_deputies_2022_db(
                 ],
             )?;
 
+            active_mandate_ids.insert(mand_id);
             deputies_upserted += 1;
             *per_state_counts.entry(state_tid.clone()).or_insert(0) += 1;
             if email.is_some() {
@@ -413,12 +447,63 @@ pub async fn sync_camara_deputies_2022_db(
             }
         }
 
+        // Desativa gabinetes e mandatos da 57ª legislatura ausentes da lista ativa
+        // exclusivamente quando !is_truncated e estritamente escopado ao uf_filter ativo.
+        if !is_truncated && !active_mandate_ids.is_empty() {
+            let existing_rows = if let Some(ref target_uf) = uf_filter_up {
+                let target_tid = format!("br-{}", target_uf.to_ascii_lowercase());
+                tx.query_rows(
+                    "SELECT m.id, m.authority_unit_id
+                     FROM mandates m
+                     JOIN authority_territories at ON at.authority_unit_id = m.authority_unit_id
+                     JOIN authority_units au ON au.id = m.authority_unit_id
+                     WHERE m.legislative_house_id = 'camara-deputados-br'
+                       AND m.id LIKE 'mand-camara-57-%'
+                       AND at.territory_id = ?1
+                       AND (m.status != 'ended' OR au.active = 1)",
+                    &[SqlParam::from(&target_tid)],
+                )?
+            } else {
+                tx.query_rows(
+                    "SELECT m.id, m.authority_unit_id
+                     FROM mandates m
+                     JOIN authority_units au ON au.id = m.authority_unit_id
+                     WHERE m.legislative_house_id = 'camara-deputados-br'
+                       AND m.id LIKE 'mand-camara-57-%'
+                       AND (m.status != 'ended' OR au.active = 1)",
+                    &[],
+                )?
+            };
+            for row in existing_rows {
+                let mid = row.get_string(0)?;
+                let gid = row.get_string(1)?;
+                if !active_mandate_ids.contains(&mid) {
+                    tx.execute(
+                        "UPDATE mandates SET status = 'ended', term_status = 'ended' WHERE id = ?1",
+                        &[SqlParam::from(&mid)],
+                    )?;
+                    tx.execute(
+                        "UPDATE authority_units SET active = 0 WHERE id = ?1",
+                        &[SqlParam::from(&gid)],
+                    )?;
+                }
+            }
+        }
+
+        let ref_year_str = ref_year.to_string();
         for st in BRAZIL_STATES {
             let state_tid = format!("br-{}", st.uf.to_ascii_lowercase());
             let Some(&cnt) = per_state_counts.get(&state_tid) else {
                 continue;
             };
-            upsert_data_provenance_db(
+            let mand_meta = ProvenanceMeta {
+                source_total_records: Some(cnt as i64),
+                is_truncated,
+                reference_period: Some("2022"),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            upsert_data_provenance_with_meta_db(
                 tx,
                 &state_tid,
                 "D",
@@ -433,6 +518,7 @@ pub async fn sync_camara_deputies_2022_db(
                     "{cnt} deputados federais reais ingeridos via API Oficial da Câmara dos Deputados."
                 ),
                 &now,
+                &mand_meta,
             )?;
             let email_cnt = per_state_emails.get(&state_tid).copied().unwrap_or(0);
             if email_cnt > 0 {
@@ -445,14 +531,21 @@ pub async fn sync_camara_deputies_2022_db(
                     .and_then(|r| r.get_i64(0).ok())
                     .unwrap_or(0);
                 let total_verified = prev_verified.max(email_cnt as i64);
-                upsert_data_provenance_db(
+                let email_meta = ProvenanceMeta {
+                    source_total_records: Some(total_verified),
+                    is_truncated,
+                    reference_period: Some(&ref_year_str),
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
                     tx,
                     &state_tid,
                     "F",
                     "canais_institucionais_verificados",
                     "Canais Oficiais Validados (.gov.br / .leg.br / .mp.br / .jus.br)",
                     "ingested",
-                    Some(2026),
+                    Some(ref_year),
                     total_verified,
                     Some(CAMARA_DEPUTIES_LEG57_URL),
                     Some(&payload_hash),
@@ -460,6 +553,7 @@ pub async fn sync_camara_deputies_2022_db(
                         "{email_cnt} e-mails oficiais .camara.leg.br validados (além da bancada do Senado)."
                     ),
                     &now,
+                    &email_meta,
                 )?;
             }
         }
@@ -503,6 +597,15 @@ mod tests {
         let db = tmp.join("test.db");
         let stat = tmp.join("static");
         crate::run_offline_fixture(&db, &stat).expect("seed fixture");
+        {
+            let conn = open_connection(&db).expect("open db seed");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-sp', 'br', 'state', 'São Paulo', '35', '2026-01-01T00:00:00Z')
+                 ON CONFLICT DO NOTHING;",
+            )
+            .expect("seed br-sp");
+        }
 
         let sample_json = json!([
             {
@@ -551,4 +654,98 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn camara_deactivates_absent_deputies_scoped_by_uf_and_skips_when_truncated() {
+        let tmp = std::env::temp_dir().join(format!("capiba-camara-deact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("raw/tse");
+        fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        let db = tmp.join("test.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db, &stat).expect("seed fixture");
+        {
+            let conn = open_connection(&db).expect("open db seed");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-sp', 'br', 'state', 'São Paulo', '35', '2026-01-01T00:00:00Z')
+                 ON CONFLICT DO NOTHING;",
+            )
+            .expect("seed br-sp");
+        }
+
+        // 1. Seed inicial com 2 deputados PE (220601, 220602) e 1 deputado SP (220701)
+        let initial_json = json!([
+            {"id": 220601, "nome": "Dep PE Fica", "siglaPartido": "PSB", "siglaUf": "PE", "idLegislatura": 57, "email": "fica@camara.leg.br"},
+            {"id": 220602, "nome": "Dep PE Sai", "siglaPartido": "PL", "siglaUf": "PE", "idLegislatura": 57, "email": "sai@camara.leg.br"},
+            {"id": 220701, "nome": "Dep SP Intacto", "siglaPartido": "PT", "siglaUf": "SP", "idLegislatura": 57, "email": "sp@camara.leg.br"}
+        ]);
+        fs::write(
+            cache_dir.join("camara_deputados_leg57.json"),
+            serde_json::to_vec(&initial_json).unwrap(),
+        )
+        .unwrap();
+        sync_camara_deputies_2022(&db, &cache_dir, None, false)
+            .await
+            .expect("sync initial");
+
+        // 2. Re-sync com cache truncado (`is_truncated: true`) contendo apenas 220601: NÃO pode desativar 220602
+        let trunc_json = json!({
+            "dados": [
+                {"id": 220601, "nome": "Dep PE Fica", "siglaPartido": "PSB", "siglaUf": "PE", "idLegislatura": 57, "email": "fica@camara.leg.br"}
+            ],
+            "is_truncated": true
+        });
+        fs::write(
+            cache_dir.join("camara_deputados_leg57.json"),
+            serde_json::to_vec(&trunc_json).unwrap(),
+        )
+        .unwrap();
+        sync_camara_deputies_2022(&db, &cache_dir, Some("PE"), false)
+            .await
+            .expect("sync truncated");
+        let conn = open_connection(&db).expect("open db");
+        let status_trunc: String = conn
+            .query_row("SELECT status FROM mandates WHERE id = 'mand-camara-57-220602'", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(status_trunc, "ended", "truncated sync must not deactivate mandates");
+
+        // 3. Re-sync completo (`!is_truncated`) escopado a PE sem 220602: desativa 220602 mas preserva SP (220701)
+        let pe_only_json = json!([
+            {"id": 220601, "nome": "Dep PE Fica", "siglaPartido": "PSB", "siglaUf": "PE", "idLegislatura": 57, "email": "fica@camara.leg.br"}
+        ]);
+        fs::write(
+            cache_dir.join("camara_deputados_leg57.json"),
+            serde_json::to_vec(&pe_only_json).unwrap(),
+        )
+        .unwrap();
+        sync_camara_deputies_2022(&db, &cache_dir, Some("PE"), false)
+            .await
+            .expect("sync pe scoped");
+
+        let (m2_status, g2_active): (String, i64) = conn
+            .query_row(
+                "SELECT m.status, au.active FROM mandates m
+                 JOIN authority_units au ON au.id = m.authority_unit_id
+                 WHERE m.id = 'mand-camara-57-220602'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(m2_status, "ended");
+        assert_eq!(g2_active, 0);
+
+        let (sp_status, sp_active): (String, i64) = conn
+            .query_row(
+                "SELECT m.status, au.active FROM mandates m
+                 JOIN authority_units au ON au.id = m.authority_unit_id
+                 WHERE m.id = 'mand-camara-57-220701'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(sp_status, "ended");
+        assert_eq!(sp_active, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

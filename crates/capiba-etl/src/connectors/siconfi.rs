@@ -11,7 +11,7 @@ use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
-use chrono::Datelike;
+use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -102,11 +102,15 @@ pub(crate) fn parse_siconfi_dca_rows(raw_bytes: &[u8], year: i64) -> Result<Vec<
     for it in items {
         let conta = it.get("conta").and_then(Value::as_str).unwrap_or("");
         let coluna = it.get("coluna").and_then(Value::as_str).unwrap_or("");
-        let valor_reais = it.get("valor").and_then(Value::as_f64).unwrap_or(0.0);
-        if valor_reais <= 0.0 {
+        let Some(cents_128) = json_value_to_cents(it.get("valor")) else {
+            continue;
+        };
+        if cents_128 <= 0 {
             continue;
         }
-        let cents = (valor_reais * 100.0).round() as i64;
+        let Ok(cents) = i64::try_from(cents_128) else {
+            continue;
+        };
         for &(prefix, _rreo_name, _dom, code) in LOA_FUNCTION_MAPPING {
             if conta.starts_with(prefix) {
                 let e = by_fn.entry(code).or_insert((0, 0, 0));
@@ -694,6 +698,24 @@ pub(crate) fn parse_siconfi_rreo_01_summary(
     };
 
     for it in items {
+        if let Some(co_poder) = it
+            .get("co_poder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !co_poder.eq_ignore_ascii_case("E")
+        {
+            continue;
+        }
+        if let Some(inst) = it
+            .get("instituicao")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_executive_siconfi_institution(inst)
+        {
+            continue;
+        }
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
         let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
         let Some(v) = it.get("valor").and_then(Value::as_f64) else {
@@ -753,6 +775,24 @@ pub(crate) fn parse_siconfi_rgf_metrics(
     let mut rcl_divida_adj: Option<f64> = None;
 
     for it in items {
+        if let Some(co_poder) = it
+            .get("co_poder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !co_poder.eq_ignore_ascii_case("E")
+        {
+            continue;
+        }
+        if let Some(inst) = it
+            .get("instituicao")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_executive_siconfi_institution(inst)
+        {
+            continue;
+        }
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
         let col_raw = it.get("coluna").and_then(Value::as_str).unwrap_or("");
         let col_norm = normalize_pt_ascii(col_raw);
@@ -829,6 +869,9 @@ pub struct SiconfiExtratoSummary {
     pub latest_rreo_period: Option<i64>,
     pub latest_rgf_period: Option<(String, i64)>,
     pub latest_published_at: Option<String>,
+    pub executive_deliveries_count: usize,
+    pub retificacoes_count: usize,
+    pub max_atraso_entrega_dias: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -846,6 +889,15 @@ fn json_value_to_cents(val: Option<&Value>) -> Option<i128> {
     }
     if let Some(n) = v.as_i64() {
         return i128::from(n).checked_mul(100);
+    }
+    if let Some(n) = v.as_u64() {
+        return i128::from(n).checked_mul(100);
+    }
+    if v.is_number() {
+        let raw = v.to_string();
+        if let Some(cents) = parse_decimal_to_cents(&raw) {
+            return Some(cents);
+        }
     }
     if let Some(f) = v.as_f64()
         && f.is_finite()
@@ -875,8 +927,18 @@ pub(crate) fn parse_siconfi_dca_ab_metrics(
 
     for it in items {
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("").trim();
+        let cod_norm = normalize_pt_ascii(cod);
         let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
         let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let rotulo_norm = normalize_pt_ascii(it.get("rotulo").and_then(Value::as_str).unwrap_or(""));
+        if conta_norm.contains("saldo do exercicio anterior")
+            || cod_norm.contains("saldo do exercicio anterior")
+            || col_norm.contains("saldo do exercicio anterior")
+            || rotulo_norm.contains("saldo do exercicio anterior")
+            || col_norm.contains("exercicio anterior")
+        {
+            continue;
+        }
         if !col_norm.is_empty() && !col_norm.contains("saldo") && !col_norm.contains("exercicio") && col_norm != "valor" {
             continue;
         }
@@ -936,6 +998,42 @@ fn is_executive_siconfi_institution(instituicao: &str) -> bool {
         || norm.contains("administracao direta")
 }
 
+fn end_of_month_date(year: i32, month: u32) -> Option<NaiveDate> {
+    if month == 12 {
+        NaiveDate::from_ymd_opt(year, 12, 31)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)?.checked_sub_days(Days::new(1))
+    }
+}
+
+fn siconfi_legal_deadline(ent_key: &str, periodicidade: &str, periodo: i64, exercicio: i64) -> Option<NaiveDate> {
+    let yr = i32::try_from(exercicio).ok()?;
+    match ent_key {
+        "dca" => NaiveDate::from_ymd_opt(yr.checked_add(1)?, 4, 30),
+        "rreo" if (1..=6).contains(&periodo) => {
+            let end_m = u32::try_from(periodo * 2).ok()?;
+            end_of_month_date(yr, end_m)?.checked_add_days(Days::new(30))
+        }
+        "rgf" if periodicidade == "S" && (1..=2).contains(&periodo) => {
+            let end_m = u32::try_from(periodo * 6).ok()?;
+            end_of_month_date(yr, end_m)?.checked_add_days(Days::new(30))
+        }
+        "rgf" if periodicidade == "Q" && (1..=3).contains(&periodo) => {
+            let end_m = u32::try_from(periodo * 4).ok()?;
+            end_of_month_date(yr, end_m)?.checked_add_days(Days::new(30))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ExtratoGroupAcc {
+    count: usize,
+    explicit_re: usize,
+    first_date: Option<NaiveDate>,
+    deadline: Option<NaiveDate>,
+}
+
 /// Faz parsing de `/tt/extrato_entregas?id_ente={ibge}&an_referencia={ano}`,
 /// filtrando exclusivamente entregas do Poder Executivo (excluindo Câmara de Vereadores/RPPS).
 pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<SiconfiExtratoSummary, String> {
@@ -947,6 +1045,7 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
 
     let mut summary = SiconfiExtratoSummary::default();
     let mut best_rgf_rank: Option<(i64, bool)> = None;
+    let mut groups: HashMap<(String, String, i64), ExtratoGroupAcc> = HashMap::new();
 
     for it in items {
         let inst = it
@@ -956,16 +1055,30 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
         if !is_executive_siconfi_institution(inst) {
             continue;
         }
-        if let Some(iso_dt) = it
+        let status_norm = normalize_pt_ascii(
+            it.get("status_relatorio")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        if matches!(
+            status_norm.as_str(),
+            "ed" | "em edicao" | "ex" | "excluido" | "excluida" | "de" | "deshomologado" | "ca" | "cancelado"
+        ) {
+            continue;
+        }
+        let is_retificado = status_norm == "re" || status_norm.contains("retificad");
+
+        let parsed_iso_dt = it
             .get("data_status")
             .and_then(Value::as_str)
-            .and_then(normalize_iso_date)
+            .and_then(normalize_iso_date);
+        if let Some(ref iso_dt) = parsed_iso_dt
             && summary
                 .latest_published_at
                 .as_deref()
                 .is_none_or(|cur| iso_dt.as_str() > cur)
         {
-            summary.latest_published_at = Some(iso_dt);
+            summary.latest_published_at = Some(iso_dt.clone());
         }
         let ent = normalize_pt_ascii(it.get("entregavel").and_then(Value::as_str).unwrap_or(""));
         let per_str = it
@@ -975,9 +1088,13 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
             .trim()
             .to_ascii_uppercase();
         let periodo = it.get("periodo").and_then(Value::as_i64).unwrap_or(0);
+        let exercicio = it.get("exercicio").and_then(Value::as_i64);
 
-        if ent.contains("dca") || ent.contains("balanco anual") {
+        summary.executive_deliveries_count += 1;
+
+        let (ent_key, norm_per): (&str, String) = if ent.contains("dca") || ent.contains("balanco anual") {
             summary.has_dca = true;
+            ("dca", if per_str.is_empty() { String::from("A") } else { per_str })
         } else if (ent.contains("rreo") || ent.contains("resumido de execucao orcamentaria"))
             && (1..=6).contains(&periodo)
         {
@@ -986,6 +1103,7 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
                     .latest_rreo_period
                     .map_or(periodo, |cur| cur.max(periodo)),
             );
+            ("rreo", if per_str.is_empty() { String::from("B") } else { per_str })
         } else if (ent.contains("rgf") || ent.contains("gestao fiscal")) && periodo >= 1 {
             let norm_per = if per_str == "S" { "S" } else { "Q" };
             let end_month = if norm_per == "S" {
@@ -998,8 +1116,43 @@ pub(crate) fn parse_siconfi_extrato_entregas(raw_bytes: &[u8]) -> Result<Siconfi
                 best_rgf_rank = Some(rank);
                 summary.latest_rgf_period = Some((String::from(norm_per), periodo));
             }
+            ("rgf", String::from(norm_per))
+        } else {
+            (ent.as_str(), per_str)
+        };
+
+        let grp = groups
+            .entry((String::from(ent_key), norm_per.clone(), periodo))
+            .or_default();
+        grp.count += 1;
+        if is_retificado {
+            grp.explicit_re += 1;
+        }
+        if let Some(ref iso_dt) = parsed_iso_dt
+            && let Ok(dt) = NaiveDate::parse_from_str(iso_dt, "%Y-%m-%d")
+            && grp.first_date.is_none_or(|cur| dt < cur)
+        {
+            grp.first_date = Some(dt);
+        }
+        if grp.deadline.is_none()
+            && let Some(yr) = exercicio
+        {
+            grp.deadline = siconfi_legal_deadline(ent_key, &norm_per, periodo, yr);
         }
     }
+
+    summary.retificacoes_count = groups
+        .values()
+        .map(|g| g.count.saturating_sub(1).max(g.explicit_re))
+        .sum();
+    summary.max_atraso_entrega_dias = groups
+        .values()
+        .filter_map(|g| match (g.first_date, g.deadline) {
+            (Some(dt), Some(dl)) => Some((dt - dl).num_days().max(0)),
+            _ => None,
+        })
+        .max();
+
     Ok(summary)
 }
 
@@ -1029,10 +1182,12 @@ pub struct RreoYearBundle {
     pub is_provisional: bool,
 }
 
+type ExtratoYearTuple = (i64, SiconfiExtratoSummary, String);
 type RreoWithDcaPayload = (
     Vec<RreoYearBundle>,
     Vec<(SiconfiDcaAbMetrics, String)>,
     Vec<(Vec<SiconfiLoaRow>, String)>,
+    Vec<ExtratoYearTuple>,
 );
 
 async fn fetch_siconfi_rreo_year_with_client(
@@ -1463,6 +1618,55 @@ pub fn persist_siconfi_rgf_indicators_db(
             )?;
             cnt += 1;
         }
+    }
+    Ok(cnt)
+}
+
+/// Persiste métricas laterais de entrega SICONFI (`siconfi_retificacoes_count` e `siconfi_atraso_entrega_dias`),
+/// mantidas estritamente fora de `s_gov_ppm`.
+pub fn persist_siconfi_extrato_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    fiscal_year: i64,
+    ext: &SiconfiExtratoSummary,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    if ext.executive_deliveries_count == 0 {
+        return Ok(0);
+    }
+    let src = "Tesouro Nacional — SICONFI (Extrato de Entregas)";
+    let yr_str = fiscal_year.to_string();
+    let mut cnt = 0_usize;
+    upsert_indicator_with_meta_db(
+        tx,
+        mun_tid,
+        "siconfi_retificacoes_count",
+        ext.retificacoes_count as f64,
+        "retificacoes",
+        fiscal_year,
+        src,
+        source_url,
+        false,
+        &yr_str,
+        now,
+    )?;
+    cnt += 1;
+    if let Some(atraso_dias) = ext.max_atraso_entrega_dias {
+        upsert_indicator_with_meta_db(
+            tx,
+            mun_tid,
+            "siconfi_atraso_entrega_dias",
+            atraso_dias as f64,
+            "dias",
+            fiscal_year,
+            src,
+            source_url,
+            false,
+            &yr_str,
+            now,
+        )?;
+        cnt += 1;
     }
     Ok(cnt)
 }
@@ -2263,11 +2467,15 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                 let mut rgf_empty: Option<(i64, String, String)> = None;
                 let mut dca_ab_list: Vec<(SiconfiDcaAbMetrics, String)> = Vec::new();
                 let mut dca_ie_list: Vec<(Vec<SiconfiLoaRow>, String)> = Vec::new();
+                let mut extrato_list: Vec<ExtratoYearTuple> = Vec::new();
                 let mut latest_pub_at: Option<String> = None;
 
                 for yr in years_c {
                     let extrato = fetch_siconfi_extrato_entregas(c, &ibge_c, yr).await;
-                    if let Some((ref ext, _, _)) = extrato {
+                    if let Some((ref ext, ref ext_url, _)) = extrato {
+                        if ext.executive_deliveries_count > 0 {
+                            extrato_list.push((yr, ext.clone(), ext_url.clone()));
+                        }
                         if let Some(ref pub_dt) = ext.latest_published_at
                             && latest_pub_at.as_deref().is_none_or(|cur| pub_dt.as_str() > cur)
                         {
@@ -2338,7 +2546,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                             rreo_bundles.len(),
                             latest.reference_period
                         ),
-                        items: (rreo_bundles, dca_ab_list, dca_ie_list),
+                        items: (rreo_bundles, dca_ab_list, dca_ie_list, extrato_list),
                     }
                 } else if let Some((yr, url, hash)) = rreo_empty {
                     OfficialFetchOutcome::EntityOmissionVerified {
@@ -2419,7 +2627,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
             for (tid, rreo_out, rgf_out) in &batch_outcomes {
                 let (rreo_ref_p, rreo_prov) = match rreo_out {
                     OfficialFetchOutcome::Ingested {
-                        items: (items, dca_ab_items, dca_ie_items),
+                        items: (items, dca_ab_items, dca_ie_items, extrato_items),
                         ..
                     } => {
                         for b in items {
@@ -2442,6 +2650,10 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         for (ab, ab_url) in dca_ab_items {
                             report.rreo_01_indicators_upserted +=
                                 persist_siconfi_dca_ab_indicators_db(tx, tid, ab, ab_url, &now)?;
+                        }
+                        for (ext_yr, ext_sum, ext_url) in extrato_items {
+                            report.rreo_01_indicators_upserted +=
+                                persist_siconfi_extrato_indicators_db(tx, tid, *ext_yr, ext_sum, ext_url, &now)?;
                         }
                         report.rreo_municipalities_ingested += 1;
                         let latest = items.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
@@ -2475,7 +2687,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                     "siconfi_rreo",
                     "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
                     rreo_out,
-                    |(bundles, _, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
+                    |(bundles, _, _, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
                     &now,
                     &rreo_meta,
                 )?;
@@ -2954,6 +3166,107 @@ mod tests {
         assert_eq!(rreo01_paid, 85_000_000_000);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn siconfi_dca_rejects_prior_balance_preserves_exact_cents_rgf_filters_exec_and_extrato_tracks_rectifications() {
+        // 1. json_value_to_cents prioriza string/inteiro exato antes de f64, e parse_siconfi_dca_rows adota json_value_to_cents
+        assert_eq!(
+            json_value_to_cents(Some(&serde_json::json!("999999999999.99"))),
+            Some(99_999_999_999_999)
+        );
+        assert_eq!(
+            json_value_to_cents(Some(&serde_json::json!(999_999_999_999_i64))),
+            Some(99_999_999_999_900)
+        );
+        let dca_rows = parse_siconfi_dca_rows(
+            br#"{"items":[{"conta":"12 - Educacao","coluna":"Despesas Empenhadas","valor":"123456789012.34"}]}"#,
+            2024,
+        )
+        .expect("dca string valor");
+        assert_eq!(dca_rows.len(), 1);
+        assert_eq!(dca_rows[0].committed_cents, 12_345_678_901_234);
+
+        // 2. parse_siconfi_dca_ab_metrics rejeita "Saldo do Exercício Anterior" em conta/cod_conta/coluna/rotulo
+        let dca_ab = r#"{
+            "items": [
+                {"cod_conta":"1.1.1.0.00.00.00","conta":"Caixa e Equivalentes de Caixa","coluna":"Saldo do Exercício Anterior","valor":999999999.00},
+                {"cod_conta":"1.1.1.0.00.00.00","conta":"Saldo do Exercício Anterior - Caixa e Equivalentes","coluna":"Saldo do Exercício","valor":888888888.00},
+                {"cod_conta":"1.1.1.0.00.00.00","conta":"Caixa e Equivalentes de Caixa","coluna":"Saldo do Exercício","valor":"500000.25"}
+            ]
+        }"#
+        .as_bytes();
+        let ab = parse_siconfi_dca_ab_metrics(dca_ab, 2024)
+            .expect("ab ok")
+            .expect("ab some");
+        assert_eq!(ab.caixa_equivalentes_cents, Some(50_000_025));
+
+        // 3. parse_siconfi_rgf_metrics rejeita co_poder != "E" e instituição não-executiva quando preenchidos,
+        //    mas mantém aceitação quando campos vêm ausentes em fixtures sintéticas.
+        let rgf_mixed = r#"{
+            "items": [
+                {"co_poder":"L","instituicao":"Câmara Municipal","cod_conta":"DespesaComPessoalTotal","coluna":"% sobre a RCL Ajustada","valor":4.5},
+                {"co_poder":"E","instituicao":"Instituto de Previdência Municipal (RPPS)","cod_conta":"DividaConsolidadaLiquidaDemonstrativoSimplificado","coluna":"% SOBRE A RCL AJUSTADA","valor":99.0},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Recife - PE","cod_conta":"DespesaComPessoalTotal","coluna":"% sobre a RCL Ajustada","valor":44.2}
+            ]
+        }"#
+        .as_bytes();
+        let m_rgf = parse_siconfi_rgf_metrics(rgf_mixed, 2024, 3, "Q", 2026)
+            .expect("rgf ok")
+            .expect("rgf some");
+        assert_eq!(m_rgf.despesa_pessoal_rcl_pct, Some(44.2));
+        assert_eq!(m_rgf.dcl_rcl_pct, None);
+
+        // 4. parse_siconfi_extrato_entregas detecta retificações via status_relatorio ("RE"/"Retificado") e múltiplas entregas
+        let ext_payload = br#"{
+            "items": [
+                {"exercicio":2024,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"RREO","periodo":6,"periodicidade":"B","tipo_relatorio":"P","status_relatorio":"HO","data_status":"2025-02-05"},
+                {"exercicio":2024,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"RREO","periodo":6,"periodicidade":"B","tipo_relatorio":"P","status_relatorio":"RE","data_status":"2025-02-15"},
+                {"exercicio":2024,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"RGF","periodo":3,"periodicidade":"Q","tipo_relatorio":"S","status_relatorio":"HO","data_status":"2025-01-25"},
+                {"exercicio":2024,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"RGF","periodo":3,"periodicidade":"Q","tipo_relatorio":"S","status_relatorio":"HO","data_status":"2025-01-29"},
+                {"exercicio":2024,"instituicao":"Prefeitura Municipal de Recife - PE","entregavel":"DCA","periodo":1,"periodicidade":"A","status_relatorio":"Retificado","data_status":"2025-05-10"}
+            ]
+        }"#;
+        let ext = parse_siconfi_extrato_entregas(ext_payload).expect("ext");
+        assert_eq!(ext.retificacoes_count, 3); // 1 RREO-B6 + 1 RGF-Q3 + 1 DCA
+        // DCA 2024 prazo legal = 2025-04-30; entrega em 2025-05-10 -> 10 dias (RREO B6 prazo 2025-01-30, entrega 2025-02-05 -> 6 dias; RGF Q3 em dia)
+        assert_eq!(ext.max_atraso_entrega_dias, Some(10));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            persist_siconfi_extrato_indicators_db(tx, "br-pe-recife", 2024, &ext, SICONFI_EXTRATO_ENTREGAS_URL, "2026-01-01T00:00:00Z")?;
+            Ok(())
+        })
+        .expect("persist ext");
+
+        let ret_val: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'siconfi_retificacoes_count'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        let atr_val: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'siconfi_atraso_entrega_dias'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(ret_val, 30_000);
+        assert_eq!(atr_val, 100_000);
     }
 }
 
