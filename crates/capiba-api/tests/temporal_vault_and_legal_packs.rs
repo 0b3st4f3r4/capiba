@@ -335,7 +335,13 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     .await;
     assert_eq!(st, StatusCode::OK, "reputation failed: {rep_rec}");
     let d1 = &rep_rec["disclosure_level1"];
-    assert_eq!(d1["regime"], "algedonic_halt");
+    // DEC-040(a) / P1-3B1: retrospective census critical_vital_alert triggers InwardAction (non-algedonic), not AlgedonicHalt
+    assert_eq!(d1["regime"], "inward_action");
+    let cue_unpacked = capiba_stoch::disclosure::Level1Cue::unpack(
+        u8::try_from(d1["packed_byte"].as_u64().unwrap()).unwrap(),
+    )
+    .expect("valid packed_byte");
+    assert!(!cue_unpacked.algedonic);
     assert!(d1["regime_label"].as_str().is_some());
     assert_eq!(d1["binding_axis"], "vital");
     assert_eq!(d1["vital_alert"], true);

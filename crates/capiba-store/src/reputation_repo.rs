@@ -1089,8 +1089,8 @@ pub fn compute_level1_cue_from_profile(
         .is_some_and(|b| b.warning);
 
     // DEC-040(a): Parada algedônica (`algedonic_halt`) reservada exclusivamente a violação
-    // física/vital ou de canal crítico, nunca para colapso retrospectivo de reputação.
-    let algedonic = vital_alert;
+    // física/vital em tempo real ou canal crítico, nunca para indicadores censitários/reputação retrospectiva.
+    let algedonic = false;
 
     let codd_status = if (reputation.verdict == "insufficient_data"
         && reputation.total_signals == 0
@@ -1104,25 +1104,47 @@ pub fn compute_level1_cue_from_profile(
         CoddStatusTag::Known
     };
 
-    // P0-3: prioriza o eixo limitante real sem permitir que `reputation.binding_axis.is_some()`
-    // sombreie `BindingAxisTag::Epistemic`.
-    let binding_axis =
-        if vital_alert || oi.and_then(|o| o.binding_axis.as_deref()) == Some("vital") {
-            BindingAxisTag::Vital
-        } else if (reputation.eligible_signals > 0 && reputation.verdict == "collapse")
-            || opacity_alert
-            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("governance")
-        {
-            BindingAxisTag::Governance
-        } else if blind_spot_warning
-            || oi.and_then(|o| o.binding_axis.as_deref()) == Some("epistemic")
-        {
-            BindingAxisTag::Epistemic
-        } else if reputation.binding_axis.is_some() {
-            BindingAxisTag::Governance
-        } else {
-            BindingAxisTag::None
-        };
+    // P1-3B1: Verdadeiro `argmin` sobre eixos numéricos presentes de `oi`:
+    // colapsos oficiais (< 500k) decidem pelo menor eixo; apenas fronteiras (500k..750k) não
+    // podem sombrear um colapso de governança (`reputation.verdict == "collapse"` / `opacity_alert`).
+    let min_oi_pair = oi.and_then(|o| {
+        [
+            (BindingAxisTag::Vital, o.s_vital_ppm),
+            (BindingAxisTag::Governance, o.s_gov_ppm),
+            (BindingAxisTag::Epistemic, o.s_epi_ppm),
+        ]
+        .into_iter()
+        .filter_map(|(tag, val)| val.map(|v| (tag, v)))
+        .min_by_key(|&(_, v)| v)
+    });
+    let gov_collapse =
+        (reputation.eligible_signals > 0 && reputation.verdict == "collapse") || opacity_alert;
+
+    let binding_axis = if let Some((min_tag, min_val)) = min_oi_pair
+        && min_val < 500_000
+    {
+        min_tag
+    } else if gov_collapse {
+        BindingAxisTag::Governance
+    } else if vital_alert {
+        BindingAxisTag::Vital
+    } else if let Some((min_tag, min_val)) = min_oi_pair
+        && min_val < 750_000
+    {
+        min_tag
+    } else if oi.and_then(|o| o.binding_axis.as_deref()) == Some("vital") {
+        BindingAxisTag::Vital
+    } else if oi.and_then(|o| o.binding_axis.as_deref()) == Some("governance") {
+        BindingAxisTag::Governance
+    } else if blind_spot_warning
+        || oi.and_then(|o| o.binding_axis.as_deref()) == Some("epistemic")
+    {
+        BindingAxisTag::Epistemic
+    } else if reputation.binding_axis.is_some() {
+        BindingAxisTag::Governance
+    } else {
+        BindingAxisTag::None
+    };
 
     let is_no_action = reputation.total_signals == 0 && oi.is_none();
     let is_incomplete = (reputation.verdict == "insufficient_data" && blind_spot_warning)
@@ -1131,13 +1153,11 @@ pub fn compute_level1_cue_from_profile(
     let gov_floor_breached =
         opacity_alert || reputation.verdict == "collapse" || reputation.rapid_degradation_alert;
 
-    let regime_tag = if vital_alert {
-        RegimeTag::AlgedonicHalt
-    } else if is_no_action {
+    let regime_tag = if is_no_action {
         RegimeTag::NoAction
     } else if is_incomplete {
         RegimeTag::Quarantine
-    } else if gov_floor_breached {
+    } else if vital_alert || gov_floor_breached {
         RegimeTag::InwardAction
     } else if reputation.verdict == "boundary"
         || oi.is_some_and(|o| o.verdict_code == "moderate_outcomes")

@@ -488,8 +488,62 @@ fn is_inactive_sanction_status(raw: &str) -> bool {
             || up.contains("EXTINT")
             || up.contains("CANCELAD")
             || up.contains("ENCERRAD")
+            || up.contains("PARCELAD")
+            || up.contains("NEGOCIAC")
+            || up.contains("BAIXAD")
+            || up.contains("QUITAD")
             || up == "INATIVA"
             || up == "INATIVO")
+}
+
+fn is_group_root8_scope(v: &Value) -> bool {
+    v.get("match_scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cnpj_root_8"))
+        || v.get("is_principal").and_then(Value::as_bool) == Some(false)
+}
+
+fn is_undated_pgfn_future_leak(v: &Value, today_ymd: &str) -> bool {
+    let has_start = [
+        "start_date",
+        "data_inicio",
+        "data_inicio_sancao",
+        "inicio_sancao",
+        "data_inscricao",
+    ]
+    .iter()
+    .any(|k| {
+        v.get(*k)
+            .and_then(Value::as_str)
+            .and_then(parse_sanction_date_ymd)
+            .is_some()
+    });
+    if has_start {
+        return false;
+    }
+    for ts_key in ["checked_at", "updated_at"] {
+        if let Some(raw) = v.get(ts_key).and_then(Value::as_str)
+            && let Some(ymd) = parse_sanction_date_ymd(raw)
+            && ymd.as_str() > today_ymd
+        {
+            return true;
+        }
+    }
+    if let Some(ref_period) = v.get("ref_period").and_then(Value::as_str)
+        && let Some(today_yr) = today_ymd
+            .trim()
+            .get(..4)
+            .filter(|s| s.as_bytes().iter().all(u8::is_ascii_digit))
+    {
+        let trim = ref_period.trim();
+        if trim.len() >= 4
+            && trim.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && &trim[..4] > today_yr
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_sanction_date_ymd(raw: &str) -> Option<String> {
@@ -534,7 +588,13 @@ pub fn is_sanction_expired_or_inactive(s: &Value, today_ymd: &str) -> bool {
     {
         return true;
     }
-    for key in ["start_date", "data_inicio", "data_inicio_sancao", "inicio_sancao"] {
+    for key in [
+        "start_date",
+        "data_inicio",
+        "data_inicio_sancao",
+        "inicio_sancao",
+        "data_inscricao",
+    ] {
         if let Some(raw) = s.get(key).and_then(Value::as_str)
             && let Some(start_ymd) = parse_sanction_date_ymd(raw)
             && start_ymd.as_str() > today_ymd
@@ -579,10 +639,58 @@ pub fn extract_multi_issuer_sanctions_as_of(
         ("pgfn_sanctions", "PGFN"),
     ];
 
+    let pgfn_parent_obj = meta.get("pgfn_divida_ativa").and_then(Value::as_object);
+    let pgfn_parent_val = pgfn_parent_obj.map(|obj| Value::Object(obj.clone()));
+    let pgfn_parent_all_inactive = pgfn_parent_obj.is_some_and(|obj| {
+        obj.get("situacoes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(is_inactive_sanction_status))
+            })
+    });
+    let pgfn_parent_root8 = pgfn_parent_val.as_ref().is_some_and(is_group_root8_scope);
+    let pgfn_parent_expired = pgfn_parent_val
+        .as_ref()
+        .is_some_and(|v| is_sanction_expired_or_inactive(v, today_ymd));
+    let pgfn_parent_future_leak = pgfn_parent_val
+        .as_ref()
+        .is_some_and(|v| is_undated_pgfn_future_leak(v, today_ymd));
+
     for &(key, default_issuer) in array_sources {
         if let Some(arr) = meta.get(key).and_then(Value::as_array) {
             for s in arr {
-                if is_sanction_expired_or_inactive(s, today_ymd) {
+                let s_has_own_status = s
+                    .get("situacao")
+                    .or_else(|| s.get("status"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty());
+                let s_has_own_start = [
+                    "start_date",
+                    "data_inicio",
+                    "data_inicio_sancao",
+                    "inicio_sancao",
+                    "data_inscricao",
+                ]
+                .iter()
+                .any(|k| {
+                    s.get(*k)
+                        .and_then(Value::as_str)
+                        .and_then(parse_sanction_date_ymd)
+                        .is_some()
+                });
+                let inherited_pgfn_skip = key == "pgfn_sanctions"
+                    && (pgfn_parent_root8
+                        || pgfn_parent_expired
+                        || (!s_has_own_status && pgfn_parent_all_inactive)
+                        || (!s_has_own_start && pgfn_parent_future_leak));
+                if inherited_pgfn_skip
+                    || is_group_root8_scope(s)
+                    || is_sanction_expired_or_inactive(s, today_ymd)
+                    || (key == "pgfn_sanctions" && is_undated_pgfn_future_leak(s, today_ymd))
+                {
                     continue;
                 }
                 let issuer_raw = s
@@ -665,7 +773,12 @@ pub fn extract_multi_issuer_sanctions_as_of(
         }
     }
 
-    if let Some(pgfn_obj) = meta.get("pgfn_divida_ativa").and_then(Value::as_object) {
+    if let Some(pgfn_obj) = pgfn_parent_obj
+        && !(pgfn_parent_root8
+            || pgfn_parent_expired
+            || pgfn_parent_all_inactive
+            || pgfn_parent_future_leak)
+    {
         let cnt = pgfn_obj
             .get("inscricoes_count")
             .and_then(Value::as_u64)
@@ -1667,5 +1780,108 @@ mod tests {
             3,
             "when end_date is malformed (UTF-8), fallback keeps non-future entries while FUTURE-1 is active on 2026-12-05"
         );
+
+        // P1-3B2 Gatecrasher: match_scope == "cnpj_root_8", situacoes suspensas/parceladas e vazamento futuro sem start_date
+        let root8_group = serde_json::json!({
+            "pgfn_sanctions": [{
+                "registry": "SIDA",
+                "code": "INS-FILIAL",
+                "match_scope": "cnpj_root_8",
+                "situacao": "ATIVA"
+            }],
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj_root_8",
+                "inscricoes_count": 3,
+                "total_consolidado_brl": 900_000.0,
+                "situacoes": ["EM COBRANCA"]
+            }
+        });
+        assert!(extract_multi_issuer_sanctions_as_of(&root8_group, "12345678000199", "2026-12-05").is_empty());
+        assert!(!has_active_sanction_as_of(&root8_group, "2026-12-05"));
+
+        let inactive_pgfn = serde_json::json!({
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 2,
+                "total_consolidado_brl": 120_000.0,
+                "situacoes": ["SUSPENSA", "PARCELADA"],
+                "ref_period": "2024-Q1"
+            }
+        });
+        assert!(!has_active_sanction_as_of(&inactive_pgfn, "2026-12-05"));
+
+        let future_pgfn = serde_json::json!({
+            "pgfn_sanctions": [{
+                "registry": "SIDA",
+                "code": "INS-2026",
+                "match_scope": "cnpj14_exact",
+                "situacao": "ATIVA",
+                "ref_period": "2026-Q3",
+                "checked_at": "2026-08-01T00:00:00Z"
+            }],
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 1,
+                "total_consolidado_brl": 50_000.0,
+                "situacoes": ["ATIVA"],
+                "ref_period": "2026-Q3"
+            }
+        });
+        assert!(!has_active_sanction_as_of(&future_pgfn, "2024-03-10"));
+        assert!(has_active_sanction_as_of(&future_pgfn, "2026-09-01"));
+
+        let dated_pgfn = serde_json::json!({
+            "pgfn_sanctions": [{
+                "registry": "SIDA",
+                "code": "INS-OLD",
+                "match_scope": "cnpj14_exact",
+                "situacao": "ATIVA",
+                "data_inscricao": "2023-05-01"
+            }]
+        });
+        assert!(has_active_sanction_as_of(&dated_pgfn, "2024-03-10"));
+
+        // P1-A / P1-B: formato exato pareado de compras_pgfn_tcu.rs (situacoes/checked_at apenas no pai) + today_ymd UTF-8
+        let paired_inactive = serde_json::json!({
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 2,
+                "total_consolidado_brl": 120_000.0,
+                "situacoes": ["SUSPENSA", "PARCELADA"],
+                "ref_period": "2024-Q1",
+                "checked_at": "2024-06-01T00:00:00Z"
+            },
+            "pgfn_sanctions": [{
+                "issuer": "PGFN",
+                "registry": "PGFN-SIDA",
+                "code": "PGFN-SIDA",
+                "category": "Divida Ativa SIDA",
+                "fine_cents": 12_000_000,
+                "match_scope": "cnpj14_exact"
+            }]
+        });
+        assert!(!has_active_sanction_as_of(&paired_inactive, "2026-12-05"));
+
+        let paired_future = serde_json::json!({
+            "pgfn_divida_ativa": {
+                "match_scope": "cnpj14_exact",
+                "inscricoes_count": 1,
+                "total_consolidado_brl": 90_000.0,
+                "situacoes": ["ATIVA"],
+                "ref_period": "2026-Q3",
+                "checked_at": "2026-08-01T00:00:00Z"
+            },
+            "pgfn_sanctions": [{
+                "issuer": "PGFN",
+                "registry": "PGFN-SIDA",
+                "code": "PGFN-SIDA",
+                "category": "Divida Ativa SIDA",
+                "fine_cents": 9_000_000,
+                "match_scope": "cnpj14_exact"
+            }]
+        });
+        assert!(!has_active_sanction_as_of(&paired_future, "2024-03-10"));
+        let _no_panic_utf8 = has_active_sanction_as_of(&paired_future, "€€");
+        assert!(has_active_sanction_as_of(&paired_future, "2026-09-01"));
     }
 }

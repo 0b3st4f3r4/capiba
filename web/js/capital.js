@@ -353,8 +353,9 @@ export async function loadSilentHighValueAuditQueue() {
           ? `${(Number(bunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo na banda [80%..120%] (${bunch.just_below_n}/${bunch.evaluated_band_n})${bunch.single_entity_concentration_warning ? " · 1 único fornecedor" : ""}`
           : `Quórum Codd insuficiente na banda [80%..120%] (${bunch.evaluated_band_n}/${bunch.min_quorum})`
         : "Indisponível";
+      const fmtBrierPct = (ppm) => `${(Number(ppm ?? 0) / 10_000).toFixed(1)}%`;
       const brierStr = brier
-        ? `BS=${escapeHtml(brier.brier_ppm)} · REL=${escapeHtml(brier.reliability_ppm)} · RES=${escapeHtml(brier.resolution_ppm)} · UNC=${escapeHtml(brier.uncertainty_ppm)} ppm (n=${escapeHtml(brier.sample_n)}${brier.binary_alert_regime ? ", regime binário ex-ante" : ""}${brier.low_sample_warning ? ", amostra < 10" : ""})`
+        ? `BS=${escapeHtml(fmtBrierPct(brier.brier_ppm))} · REL=${escapeHtml(fmtBrierPct(brier.reliability_ppm))} · RES=${escapeHtml(fmtBrierPct(brier.resolution_ppm))} · UNC=${escapeHtml(fmtBrierPct(brier.uncertainty_ppm))} (${escapeHtml(brier.positive_n ?? "?")}/${escapeHtml(brier.sample_n)} irregularidades${brier.binary_alert_regime ? ", regime binário ex-ante" : ""}${brier.low_sample_warning ? ", amostra < 10" : ""}${brier.verification_bias_warning ? ", amostra com viés de seleção direcionada" : ""}${brier.lookahead_excluded_n > 0 ? `, ${escapeHtml(brier.lookahead_excluded_n)} excluída(s) por atualização pós-vistoria` : ""})`
         : "Sem vistorias S3* concluídas para Murphy Brier";
       const splitsListHtml = scopedSplits.length
         ? `<div class="item-meta" style="margin-top:0.25rem;">Fracionamento (Lei 14.133): ${scopedSplits

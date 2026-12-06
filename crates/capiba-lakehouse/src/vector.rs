@@ -7,7 +7,7 @@
 //! 3. Similaridade pertence a `ScaleKind::Ordinal` (`rank_ordinal`, nunca entra no Leontief);
 //! 4. Versionamento estrito de `EmbeddingSpec` impedindo mistura silenciosa de modelos.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -697,8 +697,8 @@ impl LocalHybridVectorStore {
         }
 
         let all_records = self.load_records(collection)?;
-        let filtered: Vec<StoredVectorRecord> = all_records
-            .into_iter()
+        let filtered: Vec<&StoredVectorRecord> = all_records
+            .iter()
             .filter(|rec| {
                 let c = &rec.chunk;
                 if let Some(ref tid) = filter.territory_id
@@ -737,8 +737,20 @@ impl LocalHybridVectorStore {
             });
         }
 
-        // BM25 leve sobre tokens PT-ASCII
-        let query_tokens = tokenize_pt_ascii(query_text);
+        // BM25 leve sobre tokens PT-ASCII com IDF global da coleção e guarda anti-vazamento em subconjunto pequeno (`P2-3B1`)
+        let raw_query_tokens = tokenize_pt_ascii(query_text);
+        let mut query_tokens: Vec<String> = Vec::with_capacity(raw_query_tokens.len());
+        let mut seen_q: HashSet<String> = HashSet::new();
+        for t in raw_query_tokens {
+            if seen_q.insert(t.clone()) {
+                query_tokens.push(t);
+            }
+        }
+        let all_doc_tokens: Vec<Vec<String>> = all_records
+            .iter()
+            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .collect();
+        let corpus_count = (all_doc_tokens.len() as f32).max(1.0);
         let doc_count = filtered.len() as f32;
         let doc_tokens: Vec<Vec<String>> = filtered
             .iter()
@@ -747,15 +759,39 @@ impl LocalHybridVectorStore {
         let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
         let mut df: HashMap<&str, usize> = HashMap::new();
         for qt in &query_tokens {
-            let count = doc_tokens
+            let count = all_doc_tokens
                 .iter()
                 .filter(|dt| dt.iter().any(|t| t == qt))
                 .count();
             df.insert(qt.as_str(), count);
         }
 
+        let is_generic_civic_token = |tok: &str| -> bool {
+            tok.len() < 3
+                || (tok.len() == 3
+                    && !matches!(tok, "sus" | "pix" | "upa" | "ubs" | "cgu" | "tcu"))
+                || matches!(
+                    tok,
+                    "contrato"
+                        | "contratos"
+                        | "prefeitura"
+                        | "municipio"
+                        | "municipios"
+                        | "municipal"
+                        | "municipais"
+                        | "governo"
+                        | "publico"
+                        | "publica"
+                        | "publicos"
+                        | "publicas"
+                        | "relatorio"
+                        | "dados"
+                )
+        };
+
         let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
         let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
+        let mut specific_match: Vec<bool> = vec![false; filtered.len()];
 
         for (i, rec) in filtered.iter().enumerate() {
             let cos: f32 = rec
@@ -771,8 +807,11 @@ impl LocalHybridVectorStore {
             for qt in &query_tokens {
                 let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
                 if tf > 0.0 {
+                    if !is_generic_civic_token(qt) {
+                        specific_match[i] = true;
+                    }
                     let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
-                    let idf = ((doc_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
+                    let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
                     let k1 = 1.5_f32;
                     let b = 0.75_f32;
                     bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
@@ -785,6 +824,7 @@ impl LocalHybridVectorStore {
         bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         // Corte anti-alucinação: exige evidência vetorial mínima OU correspondência lexical BM25 > 0
+        // (em subconjuntos diminutos < 3 docs, termo cívico genérico sozinho não fura o corte de cosseno).
         let mut rrf_scores: Vec<(usize, f32)> = vec![(0, 0.0); filtered.len()];
         for (i, slot) in rrf_scores.iter_mut().enumerate() {
             slot.0 = i;
@@ -797,7 +837,8 @@ impl LocalHybridVectorStore {
             }
         }
         for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
-            if bm25 > 0.0 {
+            let allow_bm25 = filtered.len() >= 3 || specific_match[idx];
+            if bm25 > 0.0 && allow_bm25 {
                 qualified[idx] = true;
                 rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
             }
@@ -1038,6 +1079,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(spec_err, LakehouseError::EmbeddingSpecMismatch(_)));
+
+        // 5. Subconjunto pequeno (<3 docs): termo cívico genérico ("contrato prefeitura") não fura corte de cosseno
+        let qv_generic = embedder
+            .embed_batch(&["contrato prefeitura zzzzqwkjhf"])
+            .await
+            .unwrap();
+        let generic_miss = store
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                "contrato prefeitura zzzzqwkjhf",
+                &qv_generic[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-recife")),
+                    ..VectorScopeFilter::default()
+                },
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            generic_miss,
+            HybridRetrievalOutcome::NoGroundedEvidence { .. }
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

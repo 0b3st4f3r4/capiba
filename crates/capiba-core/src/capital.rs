@@ -190,7 +190,7 @@ pub fn evaluate_contract_audit_with_threshold(
         ));
     }
 
-    if input.field_audit_irregularities > 0 && paid_ratio_ppm >= HIGH_PAID_RATIO_PPM {
+    if input.field_audit_irregularities > 0 {
         reasons.push(format!(
             "Vistoria comunitária Sistema 3* apontou {} irregularidade(s)/bloqueio(s) em contrato com {} já pago.",
             input.field_audit_irregularities,
@@ -336,5 +336,24 @@ mod tests {
             DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM,
         );
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn field_audit_irregularity_triggers_divergence_regardless_of_low_paid_ratio() {
+        let low_paid_irreg = evaluate_contract_audit(ContractAuditInput {
+            initial_value_cents: 1_000_000_000,
+            amendments_value_cents: 0,
+            paid_value_cents: 200_000_000, // 20% < 60%
+            total_signals: 0,
+            corroborated_signals: 0,
+            affected_facilities: 0,
+            field_audits_count: 1,
+            field_audit_irregularities: 1,
+        });
+        assert!(low_paid_irreg.capital_divergence_alert);
+        assert_eq!(
+            low_paid_irreg.observability_status,
+            ObservabilityStatus::DivergenceAlert
+        );
     }
 }

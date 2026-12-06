@@ -14,11 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::{
-    self as stoch_core, Axis as StochAxis, Bounds as StochBounds, Capacity as StochCapacity,
-    ControlTape as StochControlTape, Guards as StochGuards, Instrument as StochInstrument,
-    MissingSlot as StochMissingSlot, Params as StochParams, SCALE, Score as StochScore,
-    SevenReadings as StochSevenReadings, State as StochState, StepReading as StochStepReading,
-    Thresholds as StochThresholds, Trajectory as StochTrajectory,
+    self as stoch_core, Axis as StochAxis, SCALE, Score as StochScore,
+    StepReading as StochStepReading, Trajectory as StochTrajectory,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 use capiba_stoch::math::CoddValue;
@@ -933,27 +930,52 @@ impl FileIcebergCatalog {
                 (None, None) => None,
             };
 
-            // Deriva Level1Cue via `capiba_stoch::core::step`
-            let vital_alert = s_vital_ppm.is_some_and(|v| v < 500_000) || trajectory_absorbed;
+            // Deriva Level1Cue conforme `DEC-040(a)` (sem AlgedonicHalt retrospectivo) e `DEC-056` (sem clonagem 3->7).
+            let vital_floor_breached = s_vital_ppm.is_some_and(|v| v < 500_000);
             let gov_alert = s_gov_ppm.is_some_and(|v| v < 500_000) || lpa.is_overdetermined();
             let missing_any = s_epi_ppm.is_none() || s_vital_ppm.is_none() || s_gov_ppm.is_none();
 
-            let binding_axis = if vital_alert
-                || diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Vital)
-                || s_vital_ppm.is_some_and(|v| v < 750_000)
-            {
+            let diag_axis_tag = diag_view.and_then(|d| d.binding_axis).map(|a| match a {
+                StochAxis::Vital => BindingAxisTag::Vital,
+                StochAxis::Governance => BindingAxisTag::Governance,
+                StochAxis::Epistemic => BindingAxisTag::Epistemic,
+            });
+            let present_axes = [
+                (BindingAxisTag::Vital, s_vital_ppm),
+                (BindingAxisTag::Governance, s_gov_ppm),
+                (BindingAxisTag::Epistemic, s_epi_ppm),
+            ];
+            let min_present = present_axes.iter().filter_map(|&(_, v)| v).min();
+            let min_axis = min_present.and_then(|m| {
+                let tied: Vec<BindingAxisTag> = present_axes
+                    .iter()
+                    .filter_map(|&(tag, v)| (v == Some(m)).then_some(tag))
+                    .collect();
+                if let Some(d_tag) = diag_axis_tag
+                    && tied.contains(&d_tag)
+                {
+                    return Some(d_tag);
+                }
+                if gov_alert && tied.contains(&BindingAxisTag::Governance) {
+                    return Some(BindingAxisTag::Governance);
+                }
+                tied.into_iter().next()
+            });
+
+            let binding_axis = if trajectory_absorbed {
                 BindingAxisTag::Vital
-            } else if gov_alert
-                || diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Governance)
-                || s_gov_ppm.is_some_and(|v| v < 750_000)
+            } else if let Some(m) = min_present
+                && (m < 750_000 || vital_floor_breached || gov_alert)
             {
+                if gov_alert && s_gov_ppm.is_none() {
+                    BindingAxisTag::Governance
+                } else {
+                    min_axis.unwrap_or(BindingAxisTag::None)
+                }
+            } else if gov_alert {
                 BindingAxisTag::Governance
-            } else if diag_view.and_then(|d| d.binding_axis) == Some(StochAxis::Epistemic)
-                || s_epi_ppm.is_some_and(|v| v < 750_000)
-            {
-                BindingAxisTag::Epistemic
             } else {
-                BindingAxisTag::None
+                diag_axis_tag.unwrap_or(BindingAxisTag::None)
             };
 
             let codd_status = if missing_any {
@@ -962,55 +984,22 @@ impl FileIcebergCatalog {
                 CoddStatusTag::Known
             };
 
-            let min_present = [s_epi_ppm, s_vital_ppm, s_gov_ppm]
-                .into_iter()
-                .flatten()
-                .min();
-            let max_present = [s_epi_ppm, s_vital_ppm, s_gov_ppm]
-                .into_iter()
-                .flatten()
-                .max();
-            let (lo_b, hi_b) = match (min_present, max_present) {
-                (Some(lo), Some(hi)) => (lo, hi),
-                _ => (450_000, 800_000),
-            };
-            let inst = if missing_any {
-                StochInstrument::Incomplete(StochMissingSlot::new(3).expect("T3"))
+            let regime_tag = if trajectory_absorbed {
+                RegimeTag::AlgedonicHalt
+            } else if missing_any {
+                RegimeTag::Quarantine
+            } else if vital_floor_breached || gov_alert {
+                RegimeTag::InwardAction
+            } else if min_present.is_some_and(|m| m < 750_000) {
+                RegimeTag::ReversibleFractionalProbe
             } else {
-                StochInstrument::Sealed(StochSevenReadings::new([
-                    s_epi_ppm.unwrap_or(750_000),
-                    s_epi_ppm.unwrap_or(750_000),
-                    s_epi_ppm.unwrap_or(750_000),
-                    s_vital_ppm.unwrap_or(750_000),
-                    s_vital_ppm.unwrap_or(750_000),
-                    s_gov_ppm.unwrap_or(750_000),
-                    s_gov_ppm.unwrap_or(750_000),
-                ]))
+                RegimeTag::BufferedAction
             };
-            let (tts_ms, ttr_ms) = if vital_alert { (0, 1) } else { (1_000, 100) };
-            let regime_tag = StochState::seal(
-                StochControlTape::Attested,
-                StochBounds::new(lo_b, hi_b, SCALE, 0),
-                StochCapacity::new(750_000, 0, SCALE),
-                StochGuards::new(inst),
-                StochParams::new(
-                    tts_ms,
-                    ttr_ms,
-                    true,
-                    vital_alert,
-                    gov_alert,
-                    false,
-                    StochThresholds::new(450_000, 300_000),
-                ),
-            )
-            .and_then(|s| stoch_core::step(&s))
-            .map(|r| RegimeTag::from_regime(&r))
-            .unwrap_or(RegimeTag::Quarantine);
 
             let cue = Level1Cue {
                 regime: regime_tag,
                 binding_axis,
-                algedonic: vital_alert,
+                algedonic: trajectory_absorbed,
                 codd_status,
             };
 
@@ -1682,6 +1671,69 @@ mod tests {
         assert_eq!(traj.points.len(), 2);
         assert!(!traj.points[1].reserve_known);
         assert_eq!(traj.terminal_reserve_i64, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gold_argmin_binding_axis_and_dec040a_no_retrospective_algedonic_halt() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_3b1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        let mk_ind = |tid: &str, epi: i64, vital: i64, gov: i64, absorbed: bool| SilverRow::OfficialIndicator {
+            territory_id: tid.to_owned(),
+            uf: String::from("PE"),
+            valid_year: 2026,
+            recorded_at: String::from("2026-06-01T00:00:00Z"),
+            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(epi)),
+            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(vital)),
+            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(gov)),
+            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+            reserve_i64: 100,
+            reserve_known: true,
+            is_provisional: false,
+            reference_period: None,
+            population_n: Some(40_000),
+            n_obs: 5,
+            absorbed,
+            source_payload_sha256: format!("hash-{tid}"),
+        };
+
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2026,
+            &[
+                mk_ind("br-pe-argmin", 800_000, 740_000, 200_000, false),
+                mk_ind("br-pe-vital-retro", 800_000, 400_000, 780_000, false),
+                mk_ind("br-pe-absorbed", 800_000, 400_000, 780_000, true),
+            ],
+            "prov-3b1",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 3);
+
+        let g_argmin = gold.iter().find(|g| g.territory_id == "br-pe-argmin").unwrap();
+        let c_argmin = Level1Cue::unpack(g_argmin.level1_packed_byte).unwrap();
+        assert_eq!(c_argmin.binding_axis, BindingAxisTag::Governance);
+        assert_eq!(c_argmin.regime, RegimeTag::InwardAction);
+        assert!(!c_argmin.algedonic);
+
+        let g_retro = gold.iter().find(|g| g.territory_id == "br-pe-vital-retro").unwrap();
+        let c_retro = Level1Cue::unpack(g_retro.level1_packed_byte).unwrap();
+        assert_eq!(c_retro.binding_axis, BindingAxisTag::Vital);
+        assert_eq!(c_retro.regime, RegimeTag::InwardAction);
+        assert!(!c_retro.algedonic, "DEC-040(a): retrospective vital collapse must not trigger AlgedonicHalt");
+
+        let g_abs = gold.iter().find(|g| g.territory_id == "br-pe-absorbed").unwrap();
+        let c_abs = Level1Cue::unpack(g_abs.level1_packed_byte).unwrap();
+        assert_eq!(c_abs.binding_axis, BindingAxisTag::Vital);
+        assert_eq!(c_abs.regime, RegimeTag::AlgedonicHalt);
+        assert!(c_abs.algedonic);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

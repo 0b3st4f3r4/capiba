@@ -28,7 +28,7 @@ use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
 use capiba_lakehouse::diagnostics::{
     BinaryCalibrationSample, ContractDiagnosticInput, DEFAULT_SPOT_CHECK_RATE_PPM,
-    build_gold_diagnostics_report, save_gold_diagnostics_report,
+    build_gold_diagnostics_report_with_excluded, save_gold_diagnostics_report,
 };
 use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
@@ -2503,7 +2503,9 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                          WHERE s.facility_id IN (SELECT cf.facility_id FROM contract_facilities cf WHERE cf.contract_id = pc.id)
                            AND s.trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'response_under_review', 'escalated')
                            AND s.created_at <= f.created_at),
-                        f.created_at
+                        f.created_at,
+                        pc.id,
+                        COALESCE(pc.updated_at, '')
                  FROM field_audits_s3star f
                  JOIN public_contracts pc ON pc.id = f.contract_id
                  JOIN contractors c ON c.id = pc.contractor_id
@@ -2515,6 +2517,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let cal_today_iso = utc_now_iso();
         let cal_today_ymd = cal_today_iso.get(..10).filter(|s| s.is_ascii()).unwrap_or("2026-01-01");
         let mut cal_samples: Vec<BinaryCalibrationSample> = Vec::with_capacity(cal_rows.len());
+        let mut lookahead_excluded_n = 0usize;
         for r in &cal_rows {
             let status = r.get_string(0)?;
             let initial_cents = r.get_i64(1)?;
@@ -2526,6 +2529,18 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let corroborated_signals = r.get_i64(7)?;
             let affected_facilities = r.get_i64(8)?;
             let audit_created_at = r.get_string(9)?;
+            let contract_id = r.get_string(10)?;
+            let pc_updated_at = r.get_string(11)?;
+            // P1-3B3: Exclui contratos alterados após `f.created_at` para evitar vazamento financeiro retroativo no Brier S3*.
+            let pc_norm = pc_updated_at.trim().get(..19).unwrap_or(pc_updated_at.trim());
+            let audit_norm = audit_created_at
+                .trim()
+                .get(..19)
+                .unwrap_or(audit_created_at.trim());
+            if !pc_norm.is_empty() && !audit_norm.is_empty() && pc_norm > audit_norm {
+                lookahead_excluded_n += 1;
+                continue;
+            }
             let audit_ymd = audit_created_at
                 .trim()
                 .get(..10)
@@ -2551,6 +2566,15 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 ex_ante.observability_status,
                 ObservabilityStatus::DivergenceAlert | ObservabilityStatus::UnverifiedHighValueSilence
             ) || has_active_sanction_as_of(&cmeta_val, audit_ymd);
+            let is_spot_check = ex_ante.total_value_cents > 0
+                && ex_ante.total_value_cents < thr
+                && !ex_ante_alert
+                && capiba_core::capital::is_s3star_random_spot_check(
+                    &contract_id,
+                    &tid,
+                    audit_ymd,
+                    DEFAULT_SPOT_CHECK_RATE_PPM,
+                );
             cal_samples.push(BinaryCalibrationSample {
                 forecast_ppm: if ex_ante_alert {
                     capiba_core::reputation::SCALE
@@ -2561,14 +2585,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     status.as_str(),
                     "irregularity_found" | "access_denied"
                 ),
+                is_spot_check,
             });
         }
         let epoch_key = now.get(..10).unwrap_or("2026-01-01");
-        let rep = build_gold_diagnostics_report(
+        let rep = build_gold_diagnostics_report_with_excluded(
             &diag_contracts,
             epoch_key,
             DEFAULT_SPOT_CHECK_RATE_PPM,
             &cal_samples,
+            lookahead_excluded_n,
         );
         save_gold_diagnostics_report(lakehouse_dir, &rep).map_err(map_lk_err)?;
         rep
@@ -3279,7 +3305,7 @@ mod tests {
                 &[capiba_store::sql_db::SqlParam::from(expired_meta)],
             )?;
             tx.execute(
-                "UPDATE public_contracts SET initial_value_cents = 500_000, amendments_value_cents = 0, paid_value_cents = 500_000",
+                "UPDATE public_contracts SET initial_value_cents = 500_000, amendments_value_cents = 0, paid_value_cents = 500_000, updated_at = '2026-01-10T00:00:00Z'",
                 &[],
             )?;
             tx.execute(
@@ -3343,6 +3369,50 @@ mod tests {
             Some(1),
             "expected 1 sample in s3star_brier: {diag_val}"
         );
+        assert_eq!(brier["verification_bias_warning"].as_bool(), Some(true));
+        assert_eq!(brier["lookahead_excluded_n"].as_u64(), Some(0));
+
+        // P1-3B3: Contrato atualizado APÓS a auditoria S3* deve ser excluído (`lookahead_excluded_n >= 1`)
+        // e PGFN root8/futuro não pode vazar como alerta ex-ante em auditoria de 2024.
+        db.in_transaction(|tx| {
+            tx.execute(
+                "UPDATE public_contracts SET updated_at = '2026-06-01T00:00:00Z'
+                 WHERE id = (SELECT contract_id FROM field_audits_s3star WHERE id = 's3-exp-test')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-pgfn-2024', '98765432000188', 'Empresa Hist 2024', 'PNCP',
+                         '{\"pgfn_divida_ativa\":{\"match_scope\":\"cnpj_root_8\",\"inscricoes_count\":2,\"total_consolidado_brl\":250000.0,\"ref_period\":\"2026-Q3\"}}',
+                         '2024-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES ('pc-hist-2024', 'CT-2024-01', 'ctr-pgfn-2024', (SELECT id FROM authority_units LIMIT 1), 'br-pe-recife', 'educacao', 'Obra 2024', 500000, 0, 500000, '2024-02-01', 'active', 'PNCP', '2024-03-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at, evidence_hash)
+                 VALUES ('s3-hist-2024', 'br-pe-recife', 'pc-hist-2024', 'regular_verified', 'Obra regular em 2024', '2024-04-01T00:00:00Z', ?1)",
+                &[capiba_store::sql_db::SqlParam::from("e".repeat(64))],
+            )?;
+            Ok(())
+        })
+        .expect("seed lookahead and pgfn root8");
+
+        let rep2 = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync_lakehouse 2");
+        let gold_diag2 = std::fs::read_to_string(
+            PathBuf::from(&rep2.lakehouse_dir).join("warehouse/capiba/gold_diagnostics/latest.json"),
+        )
+        .expect("gold diagnostics 2");
+        let diag_val2: Value = serde_json::from_str(&gold_diag2).expect("parse gold diag 2");
+        let brier2 = &diag_val2["s3star_brier"];
+        assert_eq!(brier2["lookahead_excluded_n"].as_u64(), Some(1));
+        assert_eq!(brier2["sample_n"].as_u64(), Some(1));
+        assert_eq!(brier2["brier_ppm"].as_i64(), Some(0), "root8 PGFN 2026 must not false-trigger ex-ante alert on 2024 audit");
         // Verified regular S3* contract with ONLY expired sanction must NOT trigger false ex_ante_alert (Brier should be 0)
         assert_eq!(brier["brier_ppm"].as_i64(), Some(0));
 

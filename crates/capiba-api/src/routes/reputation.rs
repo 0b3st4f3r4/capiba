@@ -31,7 +31,11 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         ),
         RegimeTag::InwardAction => (
             "inward_action",
-            "Ação Interna de Recuperação (Governança / Opacidade)",
+            if cue.binding_axis == BindingAxisTag::Vital {
+                "Ação Interna de Recuperação (Piso Vital / Indicadores)"
+            } else {
+                "Ação Interna de Recuperação (Governança / Opacidade)"
+            },
         ),
         RegimeTag::ReversibleFractionalProbe => {
             ("reversible_fractional_probe", "Sondagem Reversível (Em Alerta)")
@@ -221,10 +225,10 @@ mod tests {
                 independently_breached_axes: Vec::new(),
                 truncated_sources: Vec::new(),
                 fiscal_solvency: None,
-                s_vital_ppm: Some(800_000),
+                s_vital_ppm: Some(if critical_vital { 350_000 } else { 800_000 }),
                 s_epi_ppm: Some(600_000),
                 s_gov_ppm: Some(850_000),
-                s_vital_pct: Some(80.0),
+                s_vital_pct: Some(if critical_vital { 35.0 } else { 80.0 }),
                 s_epi_pct: Some(60.0),
                 s_gov_pct: Some(85.0),
                 critical_vital_alert: critical_vital,
@@ -251,7 +255,22 @@ mod tests {
         let vital_prof = sample_profile("interior", Some("vital"), true);
         let dv = build_level1_disclosure(&vital_prof);
         assert_eq!(dv["binding_axis"], "vital");
-        assert_eq!(dv["regime"], "algedonic_halt");
+        assert_eq!(dv["regime"], "inward_action");
+        let unpacked_v = Level1Cue::unpack(u8::try_from(dv["packed_byte"].as_u64().unwrap()).unwrap()).unwrap();
+        assert!(!unpacked_v.algedonic);
+
+        // P1-3B1: Quando governança está abaixo de vital (0 vs 450k), argmin elege Governance mesmo com critical_vital_alert
+        let mut mixed_prof = sample_profile("collapse", Some("vital"), true);
+        if let Some(ref mut oi) = mixed_prof.official_outcome_index {
+            oi.s_vital_ppm = Some(450_000);
+            oi.s_gov_ppm = Some(0);
+            oi.opacity_alert = true;
+        }
+        let dm = build_level1_disclosure(&mixed_prof);
+        assert_eq!(dm["binding_axis"], "governance");
+        assert_eq!(dm["regime"], "inward_action");
+        let unpacked_m = Level1Cue::unpack(u8::try_from(dm["packed_byte"].as_u64().unwrap()).unwrap()).unwrap();
+        assert!(!unpacked_m.algedonic);
 
         // DEC-040(a): colapso retrospectivo sem violação vital -> InwardAction (não AlgedonicHalt)
         let collapse_prof = sample_profile("collapse", Some("governance"), false);

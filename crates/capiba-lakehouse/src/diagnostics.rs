@@ -81,6 +81,8 @@ pub struct ThresholdBunchingReport {
 pub struct BinaryCalibrationSample {
     pub forecast_ppm: i64,
     pub observed_positive: bool,
+    #[serde(default)]
+    pub is_spot_check: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +100,16 @@ pub struct MurphyBrierReport {
     /// Metadado puramente descritivo (não altera a fórmula de Murphy): `true` quando todas as previsões observadas pertencem a `{0, SCALE}`.
     #[serde(default)]
     pub binary_alert_regime: bool,
+    #[serde(default)]
+    pub positive_n: usize,
+    #[serde(default)]
+    pub spot_check_n: usize,
+    #[serde(default)]
+    pub targeted_n: usize,
+    #[serde(default)]
+    pub verification_bias_warning: bool,
+    #[serde(default)]
+    pub lookahead_excluded_n: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +320,15 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
 /// Decomposição de Murphy (1973) do Brier Score quantizado em decís (`BS = REL - RES + UNC`), em aritmética inteira exata ppm (`DEC-037(c)`).
 #[must_use]
 pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<MurphyBrierReport> {
+    compute_murphy_brier_with_excluded(samples, 0)
+}
+
+/// Variante com registro explícito de vistorias excluídas por *lookahead* contratual (`P1-3B3`).
+#[must_use]
+pub fn compute_murphy_brier_with_excluded(
+    samples: &[BinaryCalibrationSample],
+    lookahead_excluded_n: usize,
+) -> Option<MurphyBrierReport> {
     if samples.is_empty() {
         return None;
     }
@@ -317,11 +338,18 @@ pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<Murph
     let mut obs_total = 0_i128;
     let mut brier_sum = 0_i128;
     let mut binary_alert_regime = true;
+    let mut spot_check_n = 0usize;
+    let mut targeted_n = 0usize;
 
     for s in samples {
         let clamped = s.forecast_ppm.clamp(0, SCALE);
         if clamped != 0 && clamped != SCALE {
             binary_alert_regime = false;
+        }
+        if s.is_spot_check {
+            spot_check_n += 1;
+        } else {
+            targeted_n += 1;
         }
         let bin_f = ((clamped + 50_000) / 100_000) * 100_000;
         let y_ppm = if s.observed_positive { scale } else { 0 };
@@ -359,6 +387,7 @@ pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<Murph
     let reliability_ppm = div_round_nonneg(rel_num_accum, n * scale);
     let resolution_ppm = div_round_nonneg(res_num_accum, n * n * n);
     let rounding_residual_ppm = brier_ppm - (reliability_ppm - resolution_ppm + uncertainty_ppm);
+    let positive_n = usize::try_from(obs_total).unwrap_or(samples.len());
 
     Some(MurphyBrierReport {
         sample_n: samples.len(),
@@ -371,6 +400,11 @@ pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<Murph
         rounding_residual_ppm,
         low_sample_warning: samples.len() < 10,
         binary_alert_regime,
+        positive_n,
+        spot_check_n,
+        targeted_n,
+        verification_bias_warning: targeted_n > 0,
+        lookahead_excluded_n,
     })
 }
 
@@ -381,6 +415,23 @@ pub fn build_gold_diagnostics_report(
     spot_check_rate_ppm: i64,
     calibration_samples: &[BinaryCalibrationSample],
 ) -> GoldDiagnosticsReport {
+    build_gold_diagnostics_report_with_excluded(
+        contracts,
+        epoch_key,
+        spot_check_rate_ppm,
+        calibration_samples,
+        0,
+    )
+}
+
+#[must_use]
+pub fn build_gold_diagnostics_report_with_excluded(
+    contracts: &[ContractDiagnosticInput],
+    epoch_key: &str,
+    spot_check_rate_ppm: i64,
+    calibration_samples: &[BinaryCalibrationSample],
+    lookahead_excluded_n: usize,
+) -> GoldDiagnosticsReport {
     GoldDiagnosticsReport {
         generated_at: utc_now_iso(),
         epoch_key: String::from(epoch_key),
@@ -388,7 +439,7 @@ pub fn build_gold_diagnostics_report(
         spot_checks: select_below_threshold_spot_checks(contracts, epoch_key, spot_check_rate_ppm),
         splitting_clusters: detect_contract_splitting(contracts),
         threshold_bunching: compute_threshold_bunching(contracts),
-        s3star_brier: compute_murphy_brier(calibration_samples),
+        s3star_brier: compute_murphy_brier_with_excluded(calibration_samples, lookahead_excluded_n),
     }
 }
 
@@ -564,14 +615,21 @@ mod tests {
             samples.push(BinaryCalibrationSample {
                 forecast_ppm: 800_000,
                 observed_positive: i < 4,
+                is_spot_check: i == 0,
             });
             samples.push(BinaryCalibrationSample {
                 forecast_ppm: 200_000,
                 observed_positive: i == 0,
+                is_spot_check: true,
             });
         }
-        let rep = compute_murphy_brier(&samples).expect("brier");
+        let rep = compute_murphy_brier_with_excluded(&samples, 2).expect("brier");
         assert_eq!(rep.sample_n, 10);
+        assert_eq!(rep.positive_n, 5);
+        assert_eq!(rep.spot_check_n, 6);
+        assert_eq!(rep.targeted_n, 4);
+        assert!(rep.verification_bias_warning);
+        assert_eq!(rep.lookahead_excluded_n, 2);
         assert!(!rep.low_sample_warning);
         assert_eq!(rep.base_rate_ppm, 500_000);
         assert_eq!(rep.reliability_ppm, 0);
@@ -583,9 +641,9 @@ mod tests {
 
         // Contraexemplo N=3 (@cross-verifier P1-5): res_diff = -1 em n_1 = 2 não deve truncar resolution_ppm
         let n3_samples = vec![
-            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 1_000_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 1_000_000, observed_positive: true, is_spot_check: false },
         ];
         let r3 = compute_murphy_brier(&n3_samples).expect("brier n=3");
         assert_eq!(r3.resolution_ppm, 55_556);
@@ -593,13 +651,13 @@ mod tests {
 
         // N=7 primo com bins coprimos (n_k = 2, 3, 2)
         let n7_samples = vec![
-            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true, is_spot_check: false },
         ];
         let r7 = compute_murphy_brier(&n7_samples).expect("brier n=7");
         assert!(!r7.binary_alert_regime);
@@ -607,13 +665,13 @@ mod tests {
 
         // N=7 assimétrico e desbalanceado (n_k = 1, 4, 2): valida base_rate, UNC, REL>0, RES>0 e identidade
         let n7_asym = vec![
-            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 900_000, observed_positive: false, is_spot_check: false },
         ];
         let r7a = compute_murphy_brier(&n7_asym).expect("brier n=7 asym");
         assert!(!r7a.binary_alert_regime);
@@ -625,11 +683,11 @@ mod tests {
 
         // Alertas binários determinísticos {0, SCALE}: binary_alert_regime = true, BS = taxa de erro (2/5 = 400k)
         let hard_binary = vec![
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false, is_spot_check: true },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true, is_spot_check: true },
         ];
         let rb = compute_murphy_brier(&hard_binary).expect("binary regime");
         assert!(rb.binary_alert_regime);
@@ -640,9 +698,9 @@ mod tests {
 
         // FP-only isolado (`forecast = SCALE` constante): REL = 444_444, RES = 0, UNC = 222_222, BS = 666_667
         let fp_only = vec![
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: false, is_spot_check: false },
         ];
         let r_fp = compute_murphy_brier(&fp_only).expect("fp_only");
         assert!(r_fp.binary_alert_regime);
@@ -654,9 +712,9 @@ mod tests {
 
         // FN-only isolado (`forecast = 0` constante): REL = 444_444, RES = 0, UNC = 222_222, BS = 666_667
         let fn_only = vec![
-            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false },
-            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
-            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: false, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true, is_spot_check: false },
+            BinaryCalibrationSample { forecast_ppm: 0, observed_positive: true, is_spot_check: false },
         ];
         let r_fn = compute_murphy_brier(&fn_only).expect("fn_only");
         assert!(r_fn.binary_alert_regime);
@@ -671,10 +729,12 @@ mod tests {
             .map(|i| BinaryCalibrationSample {
                 forecast_ppm: 400_000,
                 observed_positive: i < 2,
+                is_spot_check: true,
             })
             .collect();
         let crep = compute_murphy_brier(&clima).expect("clima");
         assert!(crep.low_sample_warning);
+        assert!(!crep.verification_bias_warning);
         assert_eq!(crep.resolution_ppm, 0);
         assert_eq!(crep.reliability_ppm, 0);
         assert_eq!(crep.brier_ppm, crep.uncertainty_ppm);

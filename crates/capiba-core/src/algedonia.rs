@@ -10,7 +10,7 @@ const ALGEDONIC_SLA_CAP: i64 = 499;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
     pub citizen_corroboration_threshold: i64,
-    pub alert_score_x100_threshold: i64, // 302_000 == banda severidade >= 3 com OSC ou severidade >= 4 corroborado
+    pub alert_score_x100_threshold: i64, // 301_500 == banda severidade >= 3 com >= 3 cidadãos ou OSC, ou severidade >= 4 corroborado (`DEC-060`)
     pub burst_window_minutes: i64,
     pub burst_max_unverified_signals: i64,
     pub citizen_score_cap: i64,
@@ -20,7 +20,7 @@ impl Default for AlgedoniaConfig {
     fn default() -> Self {
         Self {
             citizen_corroboration_threshold: 3,
-            alert_score_x100_threshold: 302_000,
+            alert_score_x100_threshold: 301_500,
             burst_window_minutes: 60,
             burst_max_unverified_signals: 5,
             citizen_score_cap: 10,
@@ -258,6 +258,20 @@ mod tests {
             evaluate_next_trust_tier("flagged_anomaly", 2, 0, score, cfg),
             "flagged_anomaly"
         );
+
+        // DEC-060: quórum cidadão independente (>= 3 em sev=3) atinge alert_ready mesmo sem OSC
+        let sev3_3cit = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(sev3_3cit, 301_500);
+        assert_eq!(
+            evaluate_next_trust_tier("logged", 3, 0, sev3_3cit, cfg),
+            "alert_ready"
+        );
+        let sev3_2cit = compute_algedonic_score_x100(3, 2, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(sev3_2cit, 301_000);
+        assert_eq!(
+            evaluate_next_trust_tier("logged", 2, 0, sev3_2cit, cfg),
+            "logged"
+        );
         // Quórum cidadão distinto (>= threshold) também pode limpar flagged_anomaly sem monopólio de OSC.
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 5, 0, score, cfg),
@@ -278,14 +292,15 @@ mod tests {
             low_sev_swarm < sev2_base,
             "severity 1 swarm ({low_sev_swarm}) must never overtake severity 2 ({sev2_base})"
         );
+        // DEC-060: 3 cidadãos independentes em sev=3 atingem 301_500 -> alert_ready sem monopólio de OSC
         let sev3_citizens = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
         assert_eq!(
             evaluate_next_trust_tier("logged", 3, 0, sev3_citizens, cfg),
-            "corroborated"
+            "alert_ready"
         );
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 3, 0, sev3_citizens, cfg),
-            "corroborated"
+            "alert_ready"
         );
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 2, 0, sev3_citizens, cfg),
