@@ -505,8 +505,12 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
     drop(id_client);
 
     // 1. ETL completo em Postgres (zero SQLite): offline fixture + fundação nacional
-    let etl_rep = capiba_etl::run_offline_fixture_db(&pg_db, &static_dir)
-        .expect("run_offline_fixture_db pg");
+    let etl_rep = capiba_etl::run_offline_fixture_db_with_seed(
+        &pg_db,
+        &static_dir,
+        "pg-zero-sqlite-seed-v1",
+    )
+    .expect("run_offline_fixture_db_with_seed pg");
     assert!(etl_rep.territories_count > 0);
     assert!(etl_rep.authorities_count > 0);
     assert!(etl_rep.ledger_valid);
