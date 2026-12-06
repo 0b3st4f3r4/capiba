@@ -2706,7 +2706,7 @@ P95;Recife;PE;10/05/1995;09/05/1995;2611606;Reconhecido;Climatológico;14110;0;5
         assert!(rj24.feminicidio.is_none());
         assert_eq!(rj24.hom_doloso, Some(120.0));
         let (_, isp_ins, _) = persist_isp_rj_agg_db(&db, &isp_agg, "sha-isp-24").expect("p isp 24");
-        assert_eq!(isp_ins, 5); // only the 5 populated metrics, NOT 8
+        assert_eq!(isp_ins, 4); // only the 4 populated metrics (estupro="-", cvli="...", and empty cells are omitted), NOT 8
         let cvli_row = db
             .query_opt(
                 "SELECT metric_value_x10000 FROM territory_indicators

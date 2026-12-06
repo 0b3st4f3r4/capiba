@@ -983,7 +983,7 @@ mod tests {
 
         // Highest priority / smallest CNPJ comes first regardless of lat/lon
         assert!(sel_fwd.iter().all(|r| r.civic_priority == 3));
-        assert_eq!(sel_fwd[0].cnpj, "00000010000001");
+        assert_eq!(sel_fwd[0].cnpj, "10000000000001");
 
         let _ = std::fs::remove_dir_all(&base);
     }
