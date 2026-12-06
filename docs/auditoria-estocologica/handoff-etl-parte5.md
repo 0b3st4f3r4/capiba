@@ -88,3 +88,37 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
 #### 2.5 `[DADO | L09]` IBGE — PNAD Contínua Trimestral (SIDRA v3 com CV oficial) + Pesquisa de Pós-Enumeração do Censo 2022
 - **Fonte:** IBGE SIDRA v3 (`PNAD Contínua` com erro-padrão e CV publicado por estrato) + dados públicos da Pesquisa de Pós-Enumeração / cobertura do Censo Demográfico 2022.
 - **Trava geográfica anti-falácia ecológica (obrigatória no schema):** Como a PNAD Contínua **não possui desagregação para os 5.570 municípios** (apenas Brasil, Grandes Regiões, UFs, Regiões Metropolitanas e Capitais), exigir campo explícito `geo_level` (`br | macroregion | uf | metropolitan_region | capital_municipality | municipality`) com **proibição estrita de join ou propagação de CV da PNAD-C para municípios do interior**. Para cobertura nos 5.570 municípios, apoiar-se em registros censitários/administrativos (Censo 2022 universo, Pós-Enumeração como alerta macro de subcobertura, CadÚnico e RAIS).
+
+---
+
+## 3. Estrato III (`L11`–`L15`) — CNES/S2iD (Fase 5A) & Vigilância/Bacias/Biomas (Fase 5B, `DEC-114`)
+
+### Fase 5A — Correções de Regressão em Conectores Existentes
+
+#### 3.1 `[P1/ETL-BUG | L14]` CNES (`cnes.rs:80-109, 202-212, 317, 699, 747-757, 1052-1059, 1532`): deslocamento metropolitano por `co_municipio_gestor`, exclusão de `s_vital_ppm` e truncamento silencioso
+- **Onde:** [cnes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cnes.rs#L80-L109), `:317, 699`, `:747-757`, `:1052-1059`, `:1532` (afeta diretamente `s_vital_ppm` / `cnes_per_100k` em `official_index.rs:708`, `postgres_adapter/territory.rs:854` e `lakehouse_sync.rs:885`, que filtram estritamente `facility_type IN ('ubs', 'caps', 'hospital_or_upa')`).
+- **Problemas:**
+  1. **Deslocamento para a capital (`:1052-1059`):** O bulk prioriza `co_municipio_gestor` antes de `co_municipio`, atribuindo hospitais estaduais/regionais localizados no interior ao código IBGE da capital gestora. **Trava obrigatória:** priorizar `co_municipio` / `codufmun` quando presente, **mantendo `co_municipio_gestor` como fallback** (pois layouts reais como `tbEstabelecimento202610.csv` nos testes `:1951, 2081` omitem `CO_MUNICIPIO`), e registrar flag de divergência quando `lat/lon` divergir do município gestor sob `tp_gestao == 'E'`.
+  2. **Truncamento silencioso na API online (`:202-212, 317, 699`):** `public_ids.truncate(250)` deixa unidades acima de 250 com `detail_val = None` (`unit_code = 0`) descartadas em `:211`, enquanto `:699` grava `is_truncated: false`. Gravar `is_truncated = public_candidates_len > 250` e `source_total_records` real.
+  3. **Saúde Indígena & categorias vitais (`:80-109, 747-757`):** Alinhar API online (`:82`) ao bulk mapeando tipos `71`, `72` (Saúde Indígena) e `74` para `"ubs"`, mapear `61` (Centro de Parto Normal) e `62` (Hospital-Dia) para `"hospital_or_upa"` (em vez de `"other"` ignorado por `s_vital_ppm`), e trocar `scale_metric_x10000` em `:1532` por `checked_`.
+
+#### 3.2 `[P2/ETL-BUG | L14+L15]` S2iD (`ibge_munic_sinisa_s2id.rs:1016-1063, 1285-1365`)
+- **Onde:** [ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L1016-L1063) e `:1285-1365`.
+- **Ação esperada:** Emitir contador `s2id_cobrade_nao_classificado_registros` ($R_{\mathrm{inc}}$ explícito em vez de `None` silencioso), registrar métrica diagnóstica de atraso `data_registro - data_evento`, e corrigir `:1345, 1360` para não gravar `latest_yr` antigo na proveniência quando o registro for de `closed_ref_year` posterior com zero medido.
+
+---
+
+### Fase 5B — Novas Fontes Bitemporais, de Bacia & Biomas (`L13`–`L15`) com Travas Obrigatórias
+
+#### 3.3 `[DADO | L15]` ANA / SNIRH — Ottobacias Estáticas × Hidroweb Dinâmico (Propagação real de $\Theta_{\mathrm{basin}}$)
+- **Separação estrutural obrigatória:**
+  1. **Ottobacias estáticas (nível 4/5, GeoPackage/CKAN aberto sem chave):** construir tabela topológica `ibge7 -> (ottobacia_id, downstream_ibge7s)` sem dependência de estações em campo, permitindo propagação a jusante de eventos `SNISB/SIGBM`, `S2iD` e `INPE` em `theta_basin_ppm` inclusive através de divisas estaduais (fechando a armadilha tipo Brumadinho/Paraopeba).
+  2. **Hidroweb / Fluviometria dinâmica:** ingerir somente com checagem prévia de termos de redistribuição/cache, `station_status` explícito (não inferir de estação desativada), e regra de raio máximo / `nearest_station_km` equivalente ao INMET (nunca gerar $\Theta_{\mathrm{basin}}$ sobre estação morta).
+
+#### 3.4 `[DADO | L13+L15]` DATASUS / OpenDataSUS — SINAN (`DT_SIN_PRI` × `DT_NOTIFIC`)
+- **Fonte:** Microdados agregáveis sem PII do OpenDataSUS (`SINAN` — arboviroses, intoxicação exógena, violência).
+- **Travas bitemporais anti-regressão obrigatórias:** Exigir versão explícita do arquivo + janela provisória por atraso de digitação/revisão retroativa (`DT_SIN_PRI` sintoma × `DT_NOTIFIC` notificação × data do corte do arquivo, evitando reescrita silenciosa do passado) e acompanhar de nota de subnotificação correlacionada à capacidade municipal ($\rho_{R,Y} \ne 0$).
+
+#### 3.5 `[DADO | L14+L15]` IBGE Biomas Municipais + INPE TerraBrasilis (`PRODES` × `DETER-B`)
+- **Fonte:** Malha oficial de Biomas por `ibge7` (IBGE) + INPE TerraBrasilis (`PRODES` e `DETER-B`, aberto sem chave).
+- **Travas obrigatórias:** Usar Biomas IBGE por `ibge7` para eliminar inferência aproximada por coordenada de capital em `city_wiki.rs`; manter **`PRODES`** (estoque consolidado anual, uso estrutural) **estritamente separado** de **`DETER-B`** (alerta operacional com nuvens/falsos positivos, `data_provenance` provisória com `alert_status`), jamais misturando os dois sob o mesmo indicador.
