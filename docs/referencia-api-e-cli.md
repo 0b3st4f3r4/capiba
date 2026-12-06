@@ -54,6 +54,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/authorities/{authority_id}/official-channels` | Curadoria auditada de canal oficial por OSC verificada (somente `.gov.br`, `.leg.br`, `.mp.br`, `.jus.br`, `.def.br`, `.tc.br`). |
 | `GET /api/community-orgs` | Organizações da sociedade civil (OSCs) verificadas ou pré-cadastradas. |
 | `GET /api/community-orgs/{org_id}/rehab` | Estado CRDT (`RehabLattice`) de reabilitação/elegibilidade da OSC. |
+| `POST /api/community-orgs/{org_id}/quarantine-vote` · `rehab-vote` | Voto comunitário auditado com nulificador anti-Sybil (`osc_rehab_vote_nullifiers`) para quarentena ou reabilitação de OSC. |
 
 ### 1.4 Sinais Algedônicos, Matriz 3D/RACI & Anti-Maquiagem
 | Método & Rota | Descrição |
@@ -93,7 +94,10 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/ledger/checkpoints` | Gera novo checkpoint Merkle assinado em `ed25519+ml-dsa-65`. |
 | `GET /api/ledger/anchors` | Lista âncoras Merkle PQC publicadas em `data/merkle_anchors.jsonl`. |
 | `GET /api/lakehouse/manifest` | **Manifesto de Fork Pacífico** do Lakehouse (`Bronze CAS`, tabelas `Iceberg/Parquet`, coleções vetoriais, SHA-256). |
-| `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas`). |
+| `GET /api/lakehouse/snapshots` | Consulta bitemporal (*time-travel*) dos snapshots Ouro Pure-TCB (`?as_of_snapshot_id=...&uf=...`). |
+| `GET /api/lakehouse/trajectories/{territory_id}` | Trajetória multi-ano das 3 Superfícies (`S_vital`, `S_epi`, `S_gov`) no Lakehouse (`?from_year=...&to_year=...`). |
+| `GET /api/lakehouse/diagnostics` | Relatório `GoldDiagnosticsReport`: spot-checks `S3*`, clusters de fracionamento, *threshold bunching* e Brier/Murphy. |
+| `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas × Sanções CGU/TCU/PGFN`). |
 | `GET /api/tiles/br.pmtiles` | Arquivo vetorial `PMTiles v3` servido com suporte a `HTTP 206 Range Requests`. |
 | `GET /api/federation/status` · `metrics` · `cue` · `audit-drilldown` | Estado da federação (`HyParView`, `Level1Cue <= 10 bits/s`, métricas lock-free e drill-down Nível 2). |
 | `POST /api/federation/peers/announce` | Anúncio/ingresso de par na topologia `HyParView`. |
@@ -118,41 +122,79 @@ Execute via `cargo run -p capiba-etl -- <opções>` (ou diretamente com o binár
 | `--sync-catalog` | Sincroniza apenas o catálogo nacional IBGE dos 5.571 municípios. |
 | `--activate-above-pop [N]` | Ativa municípios com população acima de `N` (padrão `100000`). |
 | `--city <Nome> --uf <UF>` ou `--ibge <Código>` | Ativa e enriquece um município específico sob demanda (ex.: `--city Caruaru --uf PE` ou `--ibge 3543402`). |
+| `--all-municipalities` | Expande os conectores SICONFI (`--sync-siconfi`, `--sync-siconfi-rreo`) dos municípios ativos para todos os **5.571 municípios** do catálogo. |
 | `--db-path <caminho>` / `--static-dir <dir>` | Sobrescreve os caminhos do banco SQLite e dos arquivos GeoJSON estáticos. |
 
 ### 2.2 Sincronização Modular por Eixo / Fonte Oficial
 | Flag | Fonte / Escopo | Filtros opcionais |
 | :--- | :--- | :--- |
-| `--sync-pncp` | Contratos reais PNCP (janelas `<= 365d`) + QSA automático | `--uf <UF>` |
-| `--sync-qsa` | Quadro societário (Receita Federal) para até 50 CNPJs contratados | — |
-| `--sync-tse` | Eleições TSE (ciclos `2022`, `2024`, `2026`) + Câmara Leg. 57 | `--uf <UF>`, `--years 2022,2024,2026` |
-| `--sync-senado` | 81 Senadores reais + canais oficiais `.senado.leg.br` | — |
+| `--sync-pncp` | Contratos reais PNCP (janelas `<= 365d`, sem teto silencioso de 5 págs, Codd A-mark/I-mark) + QSA automático | `--uf <UF>`, `--limit <N>` |
+| `--sync-compras-gov` | Compras.gov.br — Dados Abertos PNCP Lei 14.133/2021 (`1_consultarContratacoes_PNCP_14133`, com `is_truncated=1` acima de `1.000` itens) | `--uf <UF>`, `--limit <N>`, `--years <ano>` |
+| `--sync-qsa` | Quadro societário (Receita Federal BrasilAPI/Minha Receita) para até 50 CNPJs contratados | — |
+| `--sync-qsa-bulk` | Streaming WebDAV oficial RFB (`2026-11/`, `Empresas*.zip`/`Estabelecimentos*.zip`/`Socios*.zip`) em semi-join com CNPJs de contratos, emendas e OSCs | — |
+| `--sync-siconfi` | Execução LOA SICONFI (`DCA-Anexo I-E` `2022–2024` + `/tt/extrato_entregas`) | `--uf <UF>`, `--limit <N>`, `--all-municipalities` |
+| `--sync-siconfi-rreo` | SICONFI multi-ano `2019–2025`: `RREO-Anexo 01/02` (`authorized_cents` real, `budget_basis`, `is_provisional`) + `RGF` (`despesa_pessoal`, `dcl/rcl`) + `/tt/extrato_entregas` + transferências | `--uf <UF>`, `--limit <N>`, `--years <y1,y2,...>`, `--all-municipalities` |
+| `--sync-tesouro-transferencias` | Tesouro Transparente CKAN: `fundeb-por-municipio.csv`, `fpm-por-municipio.csv` e transferências mensais via `tabmun.csv` | `--uf <UF>`, `--years <y1,y2,...>` |
+| `--sync-capag` | Tesouro Transparente CAPAG (Municípios XLSX + Estados CSV + Datalake `2021–2025`): nota CAPAG, Indicadores 1–3 e 9 estoques fiscais históricos | — |
+| `--sync-amendments` | Emendas parlamentares reais TransfereGov/MGI (paginação em lote `limit=1000` cruzada via SICONFI `/tt/entes`, com escopo e valores de pagamento tratados honestamente) | `--uf <UF>` |
+| `--sync-transferegov-extra` | TransfereGov / MGI — Programas Fundo-a-Fundo (`/fundoafundo/programa`) e beneficiários TED (`/ted/programa_beneficiario`) | `--limit <N>` |
+| `--sync-cgu-emendas` | CGU Portal da Transparência — ZIP nacional `EmendasParlamentares.zip` (`2014–2026`: Individuais, Bancada, Comissão e Relator; série anual por exercício sem colapso em 2026) | — |
+| `--sync-cgu-sancoes` | CGU Portal da Transparência — Sanções `CEIS` + `CNEP` + `CEPIM` (`TIPO DE PESSOA == "J"`, zero PII, distinguindo `has_active_sanction` vs histórico expirado) + `CEAF` agregado por órgão/UF/esfera | — |
+| `--sync-tcu-certidoes` | TCU — Certidões Consolidadas APF (`TCU/CNJ/CEIS/CNEP`, pausa `400ms`) para CNPJs de contratadas/sócios PJ | `--limit <N>` |
+| `--sync-pgfn-divida` | PGFN — Dívida Ativa da União (streaming ZIP SIDA `PJ-only`, aritmética `i128`, descarta CPF/PF, `data_inscricao` ISO, separa `principal`/`corresponsavel` e cruza `cnpj_exact` + `cnpj_root_8` em `pgfn_group_root8_exposure`) | — |
+| `--sync-tce-pe` | TCE-PE Dados Abertos (`Municipios!json` + `Contratos!json` — captura-recaptura Eixo A) | `--limit <N>`, `--years <ano>` |
+| `--sync-tce-sp` | TCE-SP Transparência (`municipios` + `/despesas/{slug}/{ano}/{mes}` — captura-recaptura Eixo A) | `--limit <N>`, `--years <ano>` |
+| `--sync-tce-rs` | TCE-RS LicitaCon — Contratos municipais em CSVs anuais (`2024,2025,2026` — captura-recaptura Eixo A) | `--years <y1,y2,...>` |
+| `--sync-tce-ce` | TCE-CE SIM — Licitações municipais (`api.tce.ce.gov.br`, com `is_truncated=1` acima de `30` págs × `100`) | `--limit <N>`, `--years <ano>` |
+| `--sync-tcm-ba` | TCM-BA — Licitações e empenhos municipais (`portaltcm-api.tcm.ba.gov.br` — captura-recaptura Eixo A) | `--limit <N>`, `--years <ano>` |
+| `--sync-cnes` | Estabelecimentos públicos SUS via `cnes.datasus.gov.br/services/` (primário) + `apidadosabertos` (fallback) | `--uf <UF>`, `--limit <N>` |
+| `--sync-cnes-bulk` | FTP Bulk DataSUS (`BASE_DE_DADOS_CNES_AAAAMM.ZIP`): `tbEstabelecimento` (públicos e filantrópicos/Santas Casas `3xxx` SUS, sem teto de 60), `rlEstabComplementar`/`rlEstabLeito` (leitos SUS/UTI adulto, pediátrico e neonatal), `tbCargaHorariaSus` (`cnes_carga_horaria_amb_h`/ESF) e `rlEstabEquipamento` (`dialise`/`respiradores`/`tomografos`) | `--uf <UF>` |
 | `--sync-suas` | CRAS, CREAS e Centro Pop (SAGI/MDS CadSUAS) | `--uf <UF>` |
-| `--sync-inep` | Escolas e creches públicas (INEP Censo Escolar) | `--uf <UF>` |
+| `--sync-inep` | Escolas e creches públicas (INEP Censo Escolar 2024 — Anti-Wald: ativas/paralisadas/extintas, infra, creche `0–3` e agregado `inep_matriculas_basica`) | `--uf <UF>` |
 | `--sync-oscs` | Organizações da Sociedade Civil (Mapa das OSCs / IPEA) | `--uf <UF>` |
-| `--sync-sipia` | Conselhos Tutelares (SIPIA / MDHC) | `--uf <UF>` |
-| `--sync-mapas-culturais` | Espaços culturais e esportivos (Rede Mapas Culturais / MinC) | `--uf <UF>`, `--limit <N>` |
-| `--sync-outcomes` | IDEB 2023 + Mortalidade Infantil SIM 2022 + PIB/Renda IBGE (cidades ativas) | — |
-| `--sync-outcomes-all` | IDEB 2023 + SIM + PIB/Renda IBGE para todos os 5.570 municípios | — |
+| `--sync-sipia` | Conselhos Tutelares (SIPIA / MDHC, com `source_unavailable` honesto sob HTTP 502/401 sem dado sintético) | `--uf <UF>` |
+| `--sync-mapas-culturais` | Espaços culturais e esportivos (`mapa.cultura.gov.br/api/space/find`, paginação por UF e Codd A-mark) | `--uf <UF>`, `--limit <N>` |
+| `--sync-ibge-9514` | IBGE Censo 2022 Tabela `9514` em lote nacional `N6[all]` (`populacao_0_17` e `populacao_0_3` para os 5.570 municípios) | — |
+| `--sync-ibge-extras` | IBGE Censo 2022 SIDRA `N6[all]`: água (`6803`), esgoto (`6805`), lixo (`6892`), alfabetização (`9543`), quilombolas (`9578`), indígenas (`9718`) e favelas (`9883`) | — |
+| `--sync-ipca` | IBGE SIDRA Agregado `1737` (variáveis `2266` e `2265`, escopo `br`, `1994–2026`): `ipca_indice_numero` e `ipca_variacao_anual_pct` | — |
+| `--sync-outcomes` | IDEB multi-ano (`2017/2019/2021/2023`) + Mortalidade Infantil SIM/SINASC (`2019–2022`: `sinasc_nascidos_vivos`, `sim_obitos_infantis`) + PIB/Renda IBGE (cidades ativas) | — |
+| `--sync-outcomes-all` | IDEB multi-ano (`2017–2023`) + SIM/SINASC (`2019–2022`) + PIB/Renda IBGE com `vintage_sha256` para todos os 5.571 territórios | — |
+| `--sync-registro-civil` | IBGE SIDRA Registro Civil (`2609` nascidos vivos `N6[all]` + `2684` óbitos `<1 ano` e causas externas por UF, `2019–2024`) + cruzamento Registro Civil × SINASC (`registro_civil_cobertura_nascidos_pct`, `2019–2022`) | `--uf <UF>`, `--years <y1,y2,...>` |
+| `--sync-ipea` / `--sync-inpe` / `--sync-ipea-inpe` | IPEA Data OData multi-ano (`ADH_IDHM`, `ADH_GINI`, `AVIOL12_THOMIC`) e/ou INPE BDQueimadas mensal (Superfície Vital: `focos_queimadas_mes`, `focos_queimadas_multisat_mes`, `focos_queimadas_pico_mensal`, com `measured_zero` e omissão de sentinela `-999`) | — |
+| `--sync-anatel` | ANATEL Dados Abertos (streaming ZIP): banda larga fixa, telefonia móvel 4G/5G e indicador `anatel_sombra_digital_flag` | `--anatel-fixa-only` |
+| `--sync-ibge-munic` | IBGE MUNIC 2023/2024 (`Base_MUNIC_2023.xlsx` + `Base_MUNIC_2024_20251107.xlsx`, `37` métricas de capacidade institucional incluindo `munic_itens_{atendidos,respondidos,em_elaboracao}` e `munic_capacidade_*_pct` com filtro de quórum) | `--uf <UF>` |
+| `--sync-atlas-s2id` | MDR / Defesa Civil — Atlas Digital S2iD (`BD_Atlas_1991_2025_v1.1_2026.08.06_Consolidado.csv`, séries `1991–2025`: `s2id_prejuizo_economico_pre_real_nominal` `1991–1994`, `s2id_maior_evento_brl`, `s2id_obitos` e `4` métricas `s2id_cobrade_*`) | `--uf <UF>` |
+| `--sync-sinisa` | Ministério das Cidades — SINISA 2023 (`SINISA_Resultados_Ref2023.zip`, esgoto e gestão municipal via GET) | `--uf <UF>` |
+| `--sync-salic` | MinC — SALIC API v1 (Lei Rouanet, agregado municipal Zero-PII; marca `is_truncated=1` quando `--limit` é menor que `70.035`) | `--uf <UF>`, `--limit <N>` |
+| `--sync-isp-rj` | ISP-RJ — Segurança Pública (`BaseMunicipioMensal.csv`, séries `2014–2026` + parciais `isp_rj_*_ytd` para `2026` nos `92` municípios do RJ) | — |
+| `--sync-falabr-ouvidorias` | CGU Fala.BR e-Ouv (streaming ZIP `manifestacoes-ouvidoria.zip`, `esfera == "Municipal"`, Zero-PII, `2017–2026`, incluindo `falabr_taxa_censura_pct` e `falabr_manifestacoes_abertas`) | `--uf <UF>`, `--years <y1,y2,...>` |
+| `--sync-querido-diario` | Open Knowledge Brasil — Querido Diário (`api.queridodiario.org.br/cities`, cobertura e validação de domínios oficiais) | `--uf <UF>` |
+| `--sync-ckan-catalog` | Catálogo Federado CKAN Brasil (`17` portais federais, estaduais e municipais via API v3) | — |
+| `--sync-tse` | Eleições TSE (ciclos `2020`, `2022`, `2024`, `2026` — `elected_transition_2027` como `suspended` antes de `term_start`, com `source_unavailable` honesto sob Akamai 403) + Câmara Leg. 57 | `--uf <UF>`, `--years 2020,2022,2024,2026` |
+| `--sync-senado` | 81 Senadores reais (`54` `2019–2027` + `27` `2023–2031`, máximo `3` ativos/UF) + canais oficiais `.senado.leg.br` | — |
 | `--sync-bairros` | Bairros oficiais do IBGE Censo 2022 (tabela territorial) | — |
 | `--sync-bairros-geojson` | Malhas GeoJSON oficiais de bairros do IBGE | — |
 | `--sync-setores-rurais` | Distritos e setores censitários urbanos/rurais em lote | `--uf <UF>`, `--limit <N>` |
+| `--sync-facility-geo` | Reatribuição sub-municipal por *Point-in-Polygon* puro-Rust (`public_facilities` -> bairro/RPA/setor via GeoJSON/GPKG) | `--uf <UF>`, `--download-missing` |
+| `--link-contract-facilities` | Vincula contratos (`public_contracts`) a equipamentos (`public_facilities` em `contract_facilities` + proveniência `contract_facility_links`), preenche `cnpj_root_8` em contratadas e computa quantis de cauda por ano (`contracts_value_{median,p90,p99}_brl`, `contracts_max_share_pct`, quórum `n >= 5` e propagação de `is_provisional` em `pncp_contracts`) em `i128` | — |
 
 ### 2.3 Importadores Manuais, Lakehouse & Corpus Bundle
 | Flag / Subcomando | Uso |
 | :--- | :--- |
-| `--import-tse-cand <arquivo.csv>` | Importa candidatos eleitos reais a partir de CSV oficial do TSE. |
+| `--import-tse-cand <arquivo.csv>` | Importa candidatos eleitos/suplentes reais a partir de CSV oficial do TSE. |
+| `--import-tse-accounts <arquivo.csv>` | Importa prestação de contas eleitorais (doadores/fornecedores PJ/mascarados Zero-PII) para cruzamento com `contractors`/`public_contracts` (`--years`, `--uf` opcionais). |
 | `--import-inep <arquivo.csv>` | Importa escolas e creches públicas a partir de CSV oficial do INEP. |
 | `--import-mapas-culturais <arquivo.json>` | Importa espaços culturais a partir de export JSON do Mapas Culturais (`--uf <UF>` opcional). |
-| `sync-tse-dump --db <path> --cand-zip <zip> [--votes-zip <zip>] --year <2022\|2024\|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>] [--uf <UF>]` | Ingestão offline verificada por SHA-256 a partir de arquivos ZIP oficiais do TSE. |
-| `--sync-lakehouse [--lakehouse-dir <dir>]` | Materializa Bronze CAS, tabelas Prata/Ouro Arrow/Parquet, `PMTiles v3`, grafo CSR e índice vetorial híbrido a partir do banco e malhas locais. |
+| `sync-tse-dump --db <path> [--cand-zip <zip>] [--votes-zip <zip>] [--accounts-zip <zip>] --year <2020\|2022\|2024\|2026> [--expected-cand-sha256 <hex>] [--expected-votes-sha256 <hex>] [--expected-accounts-sha256 <hex>] [--uf <UF>]` | Ingestão offline verificada por SHA-256 a partir de ZIPs oficiais do TSE (candidatos, votação nominal e prestação de contas). |
+| `--sync-lakehouse [--lakehouse-dir <dir>]` | Materializa Bronze CAS, tabelas Prata/Ouro Arrow/Parquet (`silver_official_indicators` multi-ano, `silver_territory_indicators`, `silver_parliamentary_amendments`, `gold_territory_stoch_snapshots`), `gold_diagnostics/latest.json`, `PMTiles v3`, grafo CSR (`QSA × PNCP × TSE × Emendas × Sanções CGU/TCU/PGFN`) e índice vetorial híbrido (`vector_parquet/*/v9.parquet`). |
 | `--export-corpus-bundle <dir> [--signing-seed <seed>]` | Exporta pacote portátil e assinado (`corpus-bundle`) de dados públicos e GeoJSON para réplicas ou *forks*. |
 | `--apply-corpus-bundle <dir>` | Aplica um pacote `corpus-bundle` verificado em um banco/diretório estático local. |
 
-### 2.4 Subcomandos de Manutenção & Ativos
+### 2.4 Subcomandos de Manutenção, Higiene & Ativos
 | Subcomando | Uso |
 | :--- | :--- |
 | `purge-synthetic --db <path>` | Audita e remove registros legados com marcadores sintéticos em bancos antigos. |
+| `dedupe-indicators --db <path> [--dry-run]` | Deduplica `(territory_id, metric_key, reference_year)` em `territory_indicators`, preservando a fonte oficial canônica sobre caches/variantes legadas. |
 | `migrate-identity --db <public_db> --identity-db <identity_db>` | Separa tabelas de identidade cidadã para o cofre LGPD isolado (`capiba_identity.db`). |
 | `re-enrich-offline --db <path> --static-dir <dir> [--limit <N>] [--online] [--dry-run]` | Reenriquece e normaliza metadados territoriais em lote. |
 | `sync-hero-bank [--output <dir>]` | Sincroniza o banco curado de imagens hero das capitais em `web/assets/hero`. |

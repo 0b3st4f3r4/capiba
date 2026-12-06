@@ -38,13 +38,13 @@ flowchart TD
 
 Ao abrir o Capiba, o aplicativo pode detectar sua cidade automaticamente pela localização do dispositivo (**processada 100% na memória RAM e descartada em seguida — o servidor nunca grava sua latitude/longitude**), ou você pode buscar e abrir qualquer um dos **5.571 municípios brasileiros** no seletor do topo.
 
-![Tela Território mostrando o cabeçalho de Recife/PE, tema da bandeira estadual, ciclo solar e resumo territorial](assets/01-territorio-hero.png)
+![Tela Território mostrando o cabeçalho de Recife/PE, saudação solar, resumo em 30s, tema da bandeira estadual e botão ? de ajuda](assets/01-territorio-hero.png)
 
-A interface adapta automaticamente suas cores à **bandeira da Unidade Federativa** ativa (27 temas estaduais) e até expressões locais nos botões de ação, mantendo contraste acessível (WCAG AA/AAA) nos modos claro e escuro e responsividade mobile completa:
+A interface adapta automaticamente suas cores à **bandeira da Unidade Federativa** ativa (27 temas estaduais) e até expressões locais nos botões de ação (`Voz regional`), mantendo contraste acessível (WCAG AA/AAA) nos modos claro e escuro, **Modo Eco** (economia de dados/energia) e responsividade mobile completa. No canto inferior esquerdo há sempre um botão **`?`** (*Como ler esta tela* + glossário em Linguagem Simples) e, ao rolar a página, um botão **Voltar ao topo** no canto inferior direito:
 
 ![Adaptação automática às bandeiras estaduais, modo escuro e versão mobile](assets/temas-uf-e-mobile.gif)
 
-Logo abaixo do cabeçalho territorial, você encontra duas ferramentas centrais:
+Logo abaixo do cabeçalho territorial e da faixa **Resumo em 30 segundos & Meus Lugares** (salvos apenas no navegador), você encontra duas ferramentas centrais:
 
 1. **Mapa Multicamada Oficial (`RPAs / Distritos / Bairros / Zona Rural`)**: construído apenas com malhas oficiais do IBGE Censo 2022 e divisões municipais reais — nunca com grades retangulares inventadas.
 2. **Enciclopédia Viva do Território (3 Superfícies Não-Compensáveis)**: organiza os fatos da cidade em três planos separados para que um não esconda o outro:
@@ -60,9 +60,9 @@ Logo abaixo do cabeçalho territorial, você encontra duas ferramentas centrais:
 
 ---
 
-### Jornada 2 — Diagnosticar sem cair na armadilha de rankings (Aba `Reputação`)
+### Jornada 2 — Diagnosticar sem cair na armadilha de rankings (Aba `Diagnóstico`)
 
-Na aba **Reputação → Diagnóstico 4D**, o Capiba adota uma regra estrita contra a **Lei de Goodhart** (decisão `DEC-003`): **não há placar percentual competitivo** na vitrine principal para transformar municípios ou serviços públicos em um "campeonato de notas".
+Na aba **Diagnóstico → Diagnóstico 4D**, o Capiba adota uma regra estrita contra a **Lei de Goodhart** (decisão `DEC-003`): **não há placar percentual competitivo** na vitrine principal para transformar municípios ou serviços públicos em um "campeonato de notas" (sem troféus nem pódios).
 
 Em vez disso, cada secretaria, equipamento público, território ou mandato é diagnosticado com transparência total:
 
@@ -106,7 +106,7 @@ O fluxo protege tanto quem relata quanto a seriedade do sistema:
 
 ### Jornada 4 — Seguir o dinheiro público e auditar o silêncio (`Dinheiro Público` e `Sistema 3*`)
 
-Na aba **Reputação → Dinheiro Público** (e **Sistema 3\***), você acompanha o dinheiro público real em centavos exatos (`i64`, zero arredondamento de ponto flutuante):
+Na aba **Diagnóstico → Dinheiro Público** (e **Sistema 3\***), você acompanha o dinheiro público real em centavos exatos (`i64`, zero arredondamento de ponto flutuante):
 
 ![Rastreabilidade de contratos públicos reais do PNCP em Olinda/PE com classificação Sistema 3*](assets/04-dinheiro-publico.png)
 
@@ -133,7 +133,7 @@ Em **Curadoria → Federação & Lakehouse**, qualquer pessoa pode auditar no pr
 ![Painel de Federação HyParView/FROST, verificação WASM local e Manifesto de Fork Pacífico do Lakehouse](assets/08-federacao-lakehouse.png)
 
 #### 3. Busca Unificada e Assistente IA Estocológico (`Alt+K`)
-O botão **Buscar (`Alt+K`)** abre a **Omnibox** com três modos: busca instantânea na página, busca web (via proxy DuckDuckGo no backend para preservar a política estrita de segurança do navegador) e **Assistente IA conectado ao Harness Estocológico**. Diferente de um chatbot comum, a IA só pode responder com base nas evidências reais do município e devolve citações rastreáveis, estado lógico (`FdeState`) e recibo `SHA-256`; se não houver evidência no arquivo, declara explicitamente a lacuna em vez de inventar resposta.
+O botão **Buscar (`Alt+K`)** abre a **Omnibox** com três modos: busca instantânea na página (incluindo verbetes do **Glossário em Linguagem Simples** 100% offline), busca web (via proxy DuckDuckGo no backend para preservar a política estrita de segurança do navegador) e **Assistente IA conectado ao Harness Estocológico**. Diferente de um chatbot comum, a IA só pode responder com base nas evidências reais do município e devolve citações rastreáveis, estado lógico (`FdeState`) e recibo `SHA-256`; se não houver evidência no arquivo, declara explicitamente a lacuna em vez de inventar resposta.
 
 ![Modal Omnibox aberto com busca na página, busca Web e Assistente IA multi-provedor](assets/09-omnibox-busca-ia.png)
 
