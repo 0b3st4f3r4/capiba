@@ -460,18 +460,27 @@ pub fn import_mapas_culturais_json_db(
         let Some(ref m_name) = rec.municipality else {
             continue;
         };
-        if let Some(ref uf) = rec.uf
-            && let Some(m) = targets.get_by_uf_name(uf, m_name)
-            && let Some(idx) = targets.by_ibge7.get(&m.ibge7).copied()
-        {
-            by_mun_idx.entry(idx).or_default().push(rec);
+        if let Some(ref uf) = rec.uf {
+            if let Some(m) = targets.get_by_uf_name(uf, m_name)
+                && let Some(idx) = targets.by_ibge7.get(&m.ibge7).copied()
+            {
+                by_mun_idx.entry(idx).or_default().push(rec);
+            }
         } else {
+            // DEC-074: quando UF falta, aceita apenas correspondência única entre os municípios alvo
             let norm_m = normalize_pt_ascii(m_name);
-            for (idx, m) in targets.list.iter().enumerate() {
-                if normalize_pt_ascii(&m.name) == norm_m {
-                    by_mun_idx.entry(idx).or_default().push(rec.clone());
-                    break;
-                }
+            let matching_indices: Vec<usize> = targets
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| normalize_pt_ascii(&m.name) == norm_m)
+                .map(|(idx, _)| idx)
+                .collect();
+            if matching_indices.len() == 1 {
+                by_mun_idx
+                    .entry(matching_indices[0])
+                    .or_default()
+                    .push(rec);
             }
         }
     }
@@ -820,6 +829,61 @@ mod tests {
             .expect("sel prov");
         assert_eq!(prov_st, "ingested");
         assert_eq!(prov_cnt, 3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skips_ambiguous_homonyms_without_uf_and_accepts_unique_match() {
+        let (base, db) = setup_axis_b_test_db("mapas_homonyms");
+        let conn = open_connection(&db).expect("open");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br-mg', 'br', 'state', 'Minas Gerais', '31', '2026-01-01T00:00:00Z'),
+             ('br-pb', 'br', 'state', 'Paraíba', '25', '2026-01-01T00:00:00Z'),
+             ('br-mg-santa-luzia', 'br-mg', 'municipality', 'Santa Luzia', '3157807', '2026-01-01T00:00:00Z'),
+             ('br-pb-santa-luzia', 'br-pb', 'municipality', 'Santa Luzia', '2513406', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed homonyms");
+        drop(conn);
+
+        let fixture_path = base.join("mapas_homonyms.json");
+        let payload = json!([
+            {
+                "id": 9201,
+                "name": "Casa de Cultura Homônima",
+                "En_Municipio": "Santa Luzia"
+            },
+            {
+                "id": 9202,
+                "name": "Centro Cultural Único",
+                "En_Municipio": "Campinas"
+            }
+        ]);
+        std::fs::write(&fixture_path, payload.to_string()).expect("write");
+
+        let rep = import_mapas_culturais_json(&db, &fixture_path, None).expect("import");
+        assert_eq!(rep.municipalities_ingested, 1);
+        assert_eq!(rep.facilities_upserted, 1);
+
+        let conn = open_connection(&db).expect("open");
+        let homonym_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM public_facilities WHERE external_id = '9201'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(homonym_cnt, 0);
+
+        let unique_tid: String = conn
+            .query_row(
+                "SELECT territory_id FROM public_facilities WHERE external_id = '9202'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unique_tid, "br-sp-campinas");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -456,7 +456,7 @@ pub async fn sync_sipia_cts_db(
         facilities_upserted,
         bairro_matches,
         muns_ingested,
-        muns_measured_zero,
+        muns_unavailable,
     ) = db.in_transaction(|tx| {
         let mut authorities_upserted = 0_usize;
         let mut facilities_upserted = 0_usize;
@@ -608,7 +608,7 @@ pub async fn sync_sipia_cts_db(
         }
 
         let mut muns_ingested = 0_usize;
-        let mut muns_measured_zero = 0_usize;
+        let mut muns_unavailable = 0_usize;
 
         for m in &targets.list {
             let cnt = count_by_mun.get(&m.id).copied().unwrap_or(0);
@@ -631,19 +631,20 @@ pub async fn sync_sipia_cts_db(
                     &now,
                 )?;
             } else {
-                muns_measured_zero += 1;
+                // DEC-062: Codd A-mark (ECA art. 132 exige Conselho Tutelar em todo município; ausência no dump é sub-registro cadastral)
+                muns_unavailable += 1;
                 upsert_data_provenance_db(
                     tx,
                     &m.id,
                     "B",
                     "sipia_conselhos_tutelares",
                     source_label,
-                    "measured_zero",
-                    Some(2026),
+                    "source_unavailable",
+                    None,
                     0,
                     Some(&used_url),
                     payload_hash.as_deref(),
-                    "Base oficial SIPIA/MDHC processada com 0 registros de Conselho Tutelar para este município (zero medido).",
+                    "Codd A-mark (applicable_unknown): município sem registro na base SIPIA/MDHC (ECA art. 132 prevê Conselho Tutelar em cada município; sub-registro cadastral, não zero medido).",
                     &now,
                 )?;
             }
@@ -654,14 +655,14 @@ pub async fn sync_sipia_cts_db(
             facilities_upserted,
             bairro_matches,
             muns_ingested,
-            muns_measured_zero,
+            muns_unavailable,
         ))
     })?;
 
     let status = if muns_ingested > 0 {
         "ingested"
     } else {
-        "measured_zero"
+        "source_unavailable"
     };
 
     Ok(AxisBSyncReport {
@@ -679,10 +680,10 @@ pub async fn sync_sipia_cts_db(
         community_orgs_upserted: 0,
         bairro_matches,
         municipalities_ingested: muns_ingested,
-        municipalities_measured_zero: muns_measured_zero,
+        municipalities_measured_zero: 0,
         municipalities_inapplicable: 0,
         municipalities_omission_verified: 0,
-        municipalities_unavailable: 0,
+        municipalities_unavailable: muns_unavailable,
         detail: format!(
             "{facilities_upserted} sedes e {authorities_upserted} autoridades de Conselhos Tutelares reais sincronizadas em {muns_ingested} municípios ({bairro_matches} vinculadas a bairros oficiais IBGE)."
         ),
@@ -750,12 +751,13 @@ mod tests {
         assert_eq!(tid, "br-sp-campinas-ibgeb-3509502001");
         assert_eq!(auth_fk.as_deref(), Some("ct-sipia-350950201"));
 
-        // Execução nacional com dump sem CT para Recife -> measured_zero para Recife (jamais entity_omission_verified)
+        // Execução nacional com dump sem CT para Recife -> source_unavailable (Codd A-mark, ECA art. 132)
         let rep_all = sync_sipia_cts(&db, &raw_dir, None, false)
             .await
             .expect("sipia all");
         assert_eq!(rep_all.municipalities_ingested, 1);
-        assert_eq!(rep_all.municipalities_measured_zero, 1);
+        assert_eq!(rep_all.municipalities_measured_zero, 0);
+        assert_eq!(rep_all.municipalities_unavailable, 1);
         assert_eq!(rep_all.municipalities_omission_verified, 0);
         let rec_status: String = conn
             .query_row(
@@ -764,7 +766,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("rec sipia status");
-        assert_eq!(rec_status, "measured_zero");
+        assert_eq!(rec_status, "source_unavailable");
 
         let _ = std::fs::remove_dir_all(&base);
     }

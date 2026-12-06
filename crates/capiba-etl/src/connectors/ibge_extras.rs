@@ -54,6 +54,21 @@ pub struct IbgeExtrasSyncReport {
     pub payload_sha256: Option<String>,
 }
 
+/// Faz parsing de célula SIDRA: `"-"` é zero medido (`0.0`); `".."`, `"..."`, `"X"` são ausências (`None`).
+fn parse_sidra_cell(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t == "-" {
+        return Some(0.0);
+    }
+    if t.is_empty() || matches!(t, ".." | "..." | "X" | "x") {
+        return None;
+    }
+    t.replace(',', ".")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 /// Faz o parsing de resposta JSON do IBGE Agregados v3 (`N6[all]`) mapeando `(var_id -> metric_key, unit)`.
 pub(crate) fn parse_ibge_sidra_vars_payload(
     raw_bytes: &[u8],
@@ -90,20 +105,18 @@ pub(crate) fn parse_ibge_sidra_vars_payload(
             let Some(val) = s
                 .pointer("/serie/2022")
                 .and_then(Value::as_str)
-                .and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok())
+                .and_then(parse_sidra_cell)
             else {
                 continue;
             };
-            if val.is_finite() && val >= 0.0 {
-                out.push(ExtraMetricPoint {
-                    ibge7: ibge7.to_owned(),
-                    metric_key,
-                    value: val,
-                    unit,
-                    source_name,
-                    source_url,
-                });
-            }
+            out.push(ExtraMetricPoint {
+                ibge7: ibge7.to_owned(),
+                metric_key,
+                value: val,
+                unit,
+                source_name,
+                source_url,
+            });
         }
     }
     out
@@ -126,6 +139,7 @@ pub fn persist_ibge_extras_points_db(
     let now = utc_now_iso();
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut counts_by_tid: HashMap<String, i64> = HashMap::new();
+    let mut urls_by_tid: HashMap<String, BTreeSet<&'static str>> = HashMap::new();
     let mut upserted = 0_usize;
 
     let ind_sql = "INSERT INTO territory_indicators (
@@ -156,9 +170,17 @@ pub fn persist_ibge_extras_points_db(
             upserted += 1;
             touched.insert(tid.clone());
             *counts_by_tid.entry(tid.clone()).or_insert(0) += 1;
+            urls_by_tid
+                .entry(tid.clone())
+                .or_default()
+                .insert(pt.source_url);
         }
 
         for (tid, cnt) in &counts_by_tid {
+            let actual_urls = urls_by_tid
+                .get(tid)
+                .map(|urls| urls.iter().copied().collect::<Vec<_>>().join(" | "))
+                .filter(|s| !s.is_empty());
             upsert_data_provenance_db(
                 tx,
                 tid,
@@ -168,9 +190,12 @@ pub fn persist_ibge_extras_points_db(
                 "ingested",
                 Some(2022),
                 *cnt,
-                Some(IBGE_AGUA_6803_URL),
+                actual_urls.as_deref(),
                 Some(payload_sha256),
-                &format!("{cnt} métricas territoriais extras do Censo 2022 ingeridas em lote N6[all]."),
+                &format!(
+                    "{cnt} métricas territoriais extras do Censo 2022 ingeridas em lote N6[all] ({}).",
+                    actual_urls.as_deref().unwrap_or("SIDRA")
+                ),
                 &now,
             )?;
         }
@@ -291,7 +316,9 @@ mod tests {
                 "resultados": [{
                     "series": [
                         {"localidade": {"id": "2611606"}, "serie": {"2022": "1234"}},
-                        {"localidade": {"id": "3550308"}, "serie": {"2022": "-"}}
+                        {"localidade": {"id": "3550308"}, "serie": {"2022": "-"}},
+                        {"localidade": {"id": "3304557"}, "serie": {"2022": "..."}},
+                        {"localidade": {"id": "2927408"}, "serie": {"2022": "X"}}
                     ]
                 }]
             },
@@ -299,7 +326,8 @@ mod tests {
                 "id": "1004709",
                 "resultados": [{
                     "series": [
-                        {"localidade": {"id": "2611606"}, "serie": {"2022": "0.08"}}
+                        {"localidade": {"id": "2611606"}, "serie": {"2022": "0.08"}},
+                        {"localidade": {"id": "3550308"}, "serie": {"2022": ".."}}
                     ]
                 }]
             }
@@ -313,14 +341,18 @@ mod tests {
             "IBGE Quilombola 9578",
             IBGE_QUILOMBOLA_9578_URL,
         );
-        assert_eq!(pts.len(), 2);
+        // "-" is measured 0.0; "..", "...", "X" are omitted
+        assert_eq!(pts.len(), 3);
+        let sp_zero = pts.iter().find(|p| p.ibge7 == "3550308").expect("sp zero");
+        assert!((sp_zero.value - 0.0).abs() < 1e-9);
 
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
         db.init_schema().expect("schema");
         db.in_transaction(|tx| {
             tx.execute(
-                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
-                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                 ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                 ('br-sp-sao-paulo', NULL, 'municipality', 'São Paulo', '3550308', '2026-01-01T00:00:00Z')",
                 &[],
             )?;
             Ok(())
@@ -328,7 +360,31 @@ mod tests {
         .expect("seed");
 
         let rep = persist_ibge_extras_points_db(&db, &pts, &sha256_hex(fixture)).expect("persist");
-        assert_eq!(rep.municipalities_touched, 1);
-        assert_eq!(rep.indicators_upserted, 2);
+        assert_eq!(rep.municipalities_touched, 2);
+        assert_eq!(rep.indicators_upserted, 3);
+
+        let sp_val = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-sp-sao-paulo' AND metric_key = 'populacao_quilombola'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(sp_val, 0);
+
+        let prov_url = db
+            .query_opt(
+                "SELECT source_url FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'ibge_censo2022_extras'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(prov_url, IBGE_QUILOMBOLA_9578_URL);
     }
 }

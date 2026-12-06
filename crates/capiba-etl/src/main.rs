@@ -31,6 +31,7 @@ use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
     sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
+use capiba_etl::connectors::ipca::sync_ipca_db;
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
 use capiba_etl::connectors::mapas_culturais::{
     import_mapas_culturais_json_db, sync_mapas_culturais_db,
@@ -503,6 +504,7 @@ async fn main() {
     let mut sync_salic = false;
     let mut sync_isp_rj = false;
     let mut sync_ckan_catalog = false;
+    let mut sync_ipca = false;
     let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
@@ -595,6 +597,7 @@ async fn main() {
             "--sync-salic" => sync_salic = true,
             "--sync-isp-rj" => sync_isp_rj = true,
             "--sync-ckan-catalog" => sync_ckan_catalog = true,
+            "--sync-ipca" => sync_ipca = true,
             "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
@@ -1328,6 +1331,19 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar Catálogo Federado CKAN: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ipca {
+        match sync_ipca_db(&db, std::path::Path::new("data/raw"), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar série IPCA oficial: {err}");
                 std::process::exit(1);
             }
         }

@@ -9,6 +9,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,8 +25,20 @@ pub struct ContractLinkReport {
     pub code_matches: usize,
     pub name_matches: usize,
     pub ambiguous_skipped: usize,
+    #[serde(default)]
+    pub unlinked_contracts: usize,
     pub contractors_cnpj_root8_updated: usize,
     pub tail_quantile_indicators_upserted: usize,
+}
+
+#[derive(Default)]
+struct MunLinkStats {
+    contracts_scanned: usize,
+    links_upserted: usize,
+    linked_contracts: usize,
+    code_matches: usize,
+    name_matches: usize,
+    ambiguous_skipped: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +251,8 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
     let mut name_matches = 0_usize;
     let mut ambiguous_skipped = 0_usize;
     let mut links_upserted = 0_usize;
+    let mut contracts_linked = 0_usize;
+    let mut per_mun: BTreeMap<String, MunLinkStats> = BTreeMap::new();
     let mut contractors_updated = 0_usize;
     let mut tail_quantile_indicators_upserted = 0_usize;
     let now = utc_now_iso();
@@ -246,6 +261,8 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
     db.in_transaction(|tx| {
         for (cid, tid, obj) in &contracts {
             let mun_tid = resolve_municipality_ancestor(tid, &terr_map);
+            let mun_stats = per_mun.entry(mun_tid.clone()).or_default();
+            mun_stats.contracts_scanned += 1;
             let Some(facs) = facilities_by_mun.get(&mun_tid) else {
                 continue;
             };
@@ -264,8 +281,10 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
                     .collect();
                 if hits.len() == 1 && matched_ids.insert(hits[0].id.clone()) {
                     code_matches += 1;
+                    mun_stats.code_matches += 1;
                 } else if hits.len() > 1 {
                     ambiguous_skipped += 1;
+                    mun_stats.ambiguous_skipped += 1;
                 }
             }
             for code in inep_codes {
@@ -278,8 +297,10 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
                     .collect();
                 if hits.len() == 1 && matched_ids.insert(hits[0].id.clone()) {
                     code_matches += 1;
+                    mun_stats.code_matches += 1;
                 } else if hits.len() > 1 {
                     ambiguous_skipped += 1;
+                    mun_stats.ambiguous_skipped += 1;
                 }
             }
 
@@ -312,11 +333,18 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
                     if exact_hits.len() == 1 {
                         if matched_ids.insert(exact_hits[0].id.clone()) {
                             name_matches += 1;
+                            mun_stats.name_matches += 1;
                         }
                     } else if exact_hits.len() > 1 {
                         ambiguous_skipped += 1;
+                        mun_stats.ambiguous_skipped += 1;
                     }
                 }
+            }
+
+            if !matched_ids.is_empty() {
+                contracts_linked += 1;
+                mun_stats.linked_contracts += 1;
             }
 
             for fid in matched_ids {
@@ -326,7 +354,74 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
                      ON CONFLICT(contract_id, facility_id) DO NOTHING",
                     &[SqlParam::from(cid), SqlParam::from(&fid)],
                 )?;
-                links_upserted += changed as usize;
+                let ch = changed as usize;
+                links_upserted += ch;
+                mun_stats.links_upserted += ch;
+            }
+        }
+
+        let yr_str = fallback_year.to_string();
+        let upsert_link_prov = |tid: &str, stats: &MunLinkStats| -> StoreResult<()> {
+            let unlinked = stats.contracts_scanned.saturating_sub(stats.linked_contracts);
+            let status = if stats.contracts_scanned == 0
+                || (stats.links_upserted == 0 && stats.linked_contracts == 0)
+            {
+                "measured_zero"
+            } else {
+                "ingested"
+            };
+            let rec_cnt = if stats.links_upserted > 0 {
+                stats.links_upserted as i64
+            } else {
+                stats.linked_contracts as i64
+            };
+            let meta = ProvenanceMeta {
+                source_total_records: Some(stats.contracts_scanned as i64),
+                is_truncated: false,
+                reference_period: Some(&yr_str),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            let detail = format!(
+                "links_upserted={}; contracts_scanned={}; code_matches={}; name_matches={}; ambiguous_skipped={}; unlinked_contracts={}",
+                stats.links_upserted,
+                stats.contracts_scanned,
+                stats.code_matches,
+                stats.name_matches,
+                stats.ambiguous_skipped,
+                unlinked,
+            );
+            upsert_data_provenance_with_meta_db(
+                tx,
+                tid,
+                "A",
+                "contract_facility_links",
+                "Capiba — Vinculação Determinística Contrato–Equipamento (CNES/INEP/Nome)",
+                status,
+                Some(fallback_year),
+                rec_cnt,
+                None,
+                None,
+                &detail,
+                &now,
+                &meta,
+            )
+        };
+
+        if terr_map.contains_key("br") {
+            let global_stats = MunLinkStats {
+                contracts_scanned: contracts.len(),
+                links_upserted,
+                linked_contracts: contracts_linked,
+                code_matches,
+                name_matches,
+                ambiguous_skipped,
+            };
+            upsert_link_prov("br", &global_stats)?;
+        }
+        for (mun_tid, stats) in &per_mun {
+            if mun_tid != "br" && terr_map.contains_key(mun_tid) {
+                upsert_link_prov(mun_tid, stats)?;
             }
         }
 
@@ -363,6 +458,7 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
         code_matches,
         name_matches,
         ambiguous_skipped,
+        unlinked_contracts: contracts.len().saturating_sub(contracts_linked),
         contractors_cnpj_root8_updated: contractors_updated,
         tail_quantile_indicators_upserted,
     })
@@ -523,8 +619,32 @@ mod tests {
         assert_eq!(rep.links_upserted, 2);
         assert_eq!(rep.code_matches, 1);
         assert_eq!(rep.name_matches, 1);
+        assert_eq!(rep.unlinked_contracts, 1);
         assert_eq!(rep.contractors_cnpj_root8_updated, 1);
         assert_eq!(rep.tail_quantile_indicators_upserted, 4);
+
+        for expected_tid in ["br", "br-pe-olinda"] {
+            let prov = db
+                .query_opt(
+                    "SELECT axis_code, status, records_count, source_total_records, detail
+                     FROM territory_data_provenance
+                     WHERE territory_id = ?1 AND source_code = 'contract_facility_links'",
+                    &[SqlParam::from(expected_tid)],
+                )
+                .unwrap()
+                .expect("provenance row");
+            assert_eq!(prov.get_string(0).unwrap(), "A");
+            assert_eq!(prov.get_string(1).unwrap(), "ingested");
+            assert_eq!(prov.get_i64(2).unwrap(), 2);
+            assert_eq!(prov.get_opt_i64(3).unwrap(), Some(3));
+            let detail = prov.get_string(4).unwrap();
+            assert!(detail.contains("links_upserted=2"));
+            assert!(detail.contains("contracts_scanned=3"));
+            assert!(detail.contains("code_matches=1"));
+            assert!(detail.contains("name_matches=1"));
+            assert!(detail.contains("ambiguous_skipped=0"));
+            assert!(detail.contains("unlinked_contracts=1"));
+        }
 
         let get_tail = |key: &str| -> i64 {
             db.query_opt(

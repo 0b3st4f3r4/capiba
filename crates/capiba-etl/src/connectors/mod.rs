@@ -20,6 +20,7 @@ pub mod ibge_extras;
 pub mod ibge_malhas_bairros;
 pub mod ibge_munic_sinisa_s2id;
 pub mod inep;
+pub mod ipca;
 pub mod ipea_inpe;
 pub mod mapas_culturais;
 pub mod oscs;

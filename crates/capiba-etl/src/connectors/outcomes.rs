@@ -156,6 +156,58 @@ pub async fn fetch_city_outcomes(
     )
 }
 
+fn payload_has_unavailable_cells(raw: &[u8], ibge6: &str, periods: &[i64]) -> bool {
+    let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    for ind in arr {
+        let Some(res_arr) = ind.get("res").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in res_arr {
+            if item.get("localidade").and_then(Value::as_str) != Some(ibge6) {
+                continue;
+            }
+            for &yr in periods {
+                let ptr = format!("/res/{yr}");
+                if let Some(s) = item.pointer(&ptr).and_then(Value::as_str) {
+                    let t = s.trim();
+                    if matches!(t, "..." | ".." | "X" | "x") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn derive_outcomes_reference_year(
+    m: &CityOutcomeMetrics,
+    has_ideb: bool,
+    has_sim: bool,
+    has_pib: bool,
+) -> Option<i64> {
+    if m.ideb_anos_iniciais.is_some() || m.ideb_anos_finais.is_some() {
+        Some(2023)
+    } else if m.taxa_mortalidade_infantil.is_some()
+        || m.sinasc_nascidos_vivos.is_some()
+        || m.sim_obitos_infantis.is_some()
+    {
+        Some(2022)
+    } else if m.pib_per_capita_brl.is_some() {
+        Some(2021)
+    } else if has_ideb {
+        Some(2023)
+    } else if has_sim {
+        Some(2022)
+    } else if has_pib {
+        Some(2021)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn classify_city_outcomes_payloads(
     b_ideb: Option<&[u8]>,
     b_sim: Option<&[u8]>,
@@ -194,9 +246,29 @@ pub(crate) fn classify_city_outcomes_payloads(
 
     let hash = sha256_hex(&combined);
     let cnt = metrics.populated_count();
+    let ref_year = derive_outcomes_reference_year(
+        &metrics,
+        b_ideb.is_some(),
+        b_sim.is_some(),
+        b_pib.is_some(),
+    );
+
     if cnt == 0 {
+        let partial_http_failure = b_ideb.is_none() || b_sim.is_none() || b_pib.is_none();
+        let has_unavailable_marker = b_ideb
+            .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2023]))
+            || b_sim.is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2022]))
+            || b_pib.is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2021]));
+        if partial_http_failure || has_unavailable_marker {
+            return OfficialFetchOutcome::SourceUnavailable {
+                source_url: summary_url.to_owned(),
+                detail: String::from(
+                    "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas (IDEB/SIM/PIB); não é zero medido.",
+                ),
+            };
+        }
         return OfficialFetchOutcome::MeasuredZero {
-            reference_year: Some(2023),
+            reference_year: ref_year,
             source_url: summary_url.to_owned(),
             payload_sha256: hash,
             detail: String::from(
@@ -207,7 +279,7 @@ pub(crate) fn classify_city_outcomes_payloads(
 
     OfficialFetchOutcome::Ingested {
         items: metrics,
-        reference_year: Some(2023),
+        reference_year: ref_year,
         source_url: summary_url.to_owned(),
         payload_sha256: hash,
         detail: format!(
@@ -678,6 +750,7 @@ pub async fn sync_outcomes_batch_db(
                     sim_obitos_infantis: m_sim_hist.get(&(78160, ibge6.to_owned(), 2022)).copied(),
                     pib_per_capita_brl: m_pib.get(&(47001, ibge6.to_owned())).copied(),
                 };
+                let mut max_ingested_yr: Option<i64> = derive_outcomes_reference_year(&m, false, false, false);
                 let mut n = persist_city_outcomes_db(tx, tid, &m, &now)?;
                 for yr in [2017_i64, 2019, 2021] {
                     for (ind_id, key) in [(78187_i64, "ideb_anos_iniciais"), (78192, "ideb_anos_finais")] {
@@ -698,6 +771,7 @@ pub async fn sync_outcomes_batch_db(
                                 ],
                             )?;
                             n += 1;
+                            max_ingested_yr = Some(max_ingested_yr.map_or(yr, |prev| prev.max(yr)));
                         }
                     }
                 }
@@ -739,6 +813,7 @@ pub async fn sync_outcomes_batch_db(
                                 ],
                             )?;
                             n += 1;
+                            max_ingested_yr = Some(max_ingested_yr.map_or(yr, |prev| prev.max(yr)));
                         }
                     }
                 }
@@ -753,7 +828,7 @@ pub async fn sync_outcomes_batch_db(
                         "inep_ideb_snis_sim",
                         "Resultados Reais — IDEB (2017–2023), SINASC/SIM (2019–2022) e PIB per capita",
                         "ingested",
-                        Some(2023),
+                        max_ingested_yr,
                         n as i64,
                         Some(IBGE_IDEB_HIST_BASE),
                         Some(&chunk_hash),
@@ -761,20 +836,53 @@ pub async fn sync_outcomes_batch_db(
                         &now,
                     )?;
                 } else {
-                    upsert_data_provenance_db(
-                        tx,
-                        tid,
-                        "C",
-                        "inep_ideb_snis_sim",
-                        "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
-                        "measured_zero",
-                        Some(2023),
-                        0,
-                        Some(IBGE_IDEB_2023_BASE),
-                        Some(&chunk_hash),
-                        "Consulta IBGE Pesquisas v1 (IDEB 2023/SIM 2022/PIB 2021) retornou HTTP 200 sem valores publicados (zero medido).",
-                        &now,
-                    )?;
+                    let partial_http_failure = b_ideb.is_none() || b_sim.is_none() || b_pib.is_none();
+                    let has_unavail_marker = b_ideb
+                        .as_deref()
+                        .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2017, 2019, 2021, 2023]))
+                        || b_sim
+                            .as_deref()
+                            .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2019, 2020, 2021, 2022]))
+                        || b_pib
+                            .as_deref()
+                            .is_some_and(|b| payload_has_unavailable_cells(b, ibge6, &[2021]));
+                    if partial_http_failure || has_unavail_marker {
+                        upsert_data_provenance_db(
+                            tx,
+                            tid,
+                            "C",
+                            "inep_ideb_snis_sim",
+                            "Resultados Reais — IDEB (INEP), Mortalidade Infantil (SIM) e PIB per capita (IBGE)",
+                            "source_unavailable",
+                            None,
+                            0,
+                            Some(IBGE_IDEB_HIST_BASE),
+                            Some(&chunk_hash),
+                            "Codd A-mark: falha HTTP parcial ou células '...'/'X' em IBGE Pesquisas v1 (não classificado como zero medido).",
+                            &now,
+                        )?;
+                    } else {
+                        let dyn_yr = derive_outcomes_reference_year(
+                            &m,
+                            b_ideb.is_some(),
+                            b_sim.is_some(),
+                            b_pib.is_some(),
+                        );
+                        upsert_data_provenance_db(
+                            tx,
+                            tid,
+                            "C",
+                            "inep_ideb_snis_sim",
+                            "Resultados Reais — IDEB 2023 (INEP), Mortalidade Infantil 2022 (SIM) e PIB per capita (IBGE)",
+                            "measured_zero",
+                            dyn_yr,
+                            0,
+                            Some(IBGE_IDEB_2023_BASE),
+                            Some(&chunk_hash),
+                            "Consulta IBGE Pesquisas v1 (IDEB/SIM/PIB) retornou HTTP 200 sem valores publicados (zero medido).",
+                            &now,
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -839,12 +947,54 @@ mod tests {
             {"id": 78160, "res": [{"localidade": "261160", "res": {"2022": "210"}}]}
         ]"#;
         let sim_out = classify_city_outcomes_payloads(None, Some(sim_raw), None, "261160", IBGE_SIM_2022_BASE);
-        let OfficialFetchOutcome::Ingested { items, .. } = sim_out else {
+        let OfficialFetchOutcome::Ingested { items, reference_year, .. } = sim_out else {
             panic!("esperado Ingested para SINASC/SIM");
         };
+        assert_eq!(reference_year, Some(2022));
         assert_eq!(items.taxa_mortalidade_infantil, Some(11.5));
         assert_eq!(items.sinasc_nascidos_vivos, Some(18250.0));
         assert_eq!(items.sim_obitos_infantis, Some(210.0));
+    }
+
+    #[test]
+    fn partial_http_failure_with_unavailable_cells_returns_source_unavailable() {
+        let suppressed = br#"[
+            {"id": 78187, "res": [{"localidade": "261160", "res": {"2023": "..."}}]},
+            {"id": 78192, "res": [{"localidade": "261160", "res": {"2023": "X"}}]}
+        ]"#;
+        let out_partial = classify_city_outcomes_payloads(
+            Some(suppressed),
+            None,
+            None,
+            "261160",
+            IBGE_IDEB_2023_BASE,
+        );
+        assert!(matches!(out_partial, OfficialFetchOutcome::SourceUnavailable { .. }));
+
+        let out_suppressed_all = classify_city_outcomes_payloads(
+            Some(suppressed),
+            Some(b"[]"),
+            Some(b"[]"),
+            "261160",
+            IBGE_IDEB_2023_BASE,
+        );
+        assert!(matches!(out_suppressed_all, OfficialFetchOutcome::SourceUnavailable { .. }));
+
+        let pib_only = br#"[{"id": 47001, "res": [{"localidade": "261160", "res": {"2021": "35420.50"}}]}]"#;
+        let out_pib = classify_city_outcomes_payloads(
+            None,
+            None,
+            Some(pib_only),
+            "261160",
+            IBGE_PIB_2021_BASE,
+        );
+        match out_pib {
+            OfficialFetchOutcome::Ingested { reference_year, items, .. } => {
+                assert_eq!(reference_year, Some(2021));
+                assert_eq!(items.pib_per_capita_brl, Some(35420.50));
+            }
+            other => panic!("esperado Ingested PIB 2021, obtido {other:?}"),
+        }
     }
 }
 

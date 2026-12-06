@@ -292,9 +292,6 @@ fn parse_mapa_osc_csv_streaming(
         if a_educ || a_saude || a_cult {
             priority += 2;
         }
-        if lat.is_some() && lon.is_some() {
-            priority += 1;
-        }
         if bairro_raw.is_some() {
             priority += 1;
         }
@@ -302,26 +299,11 @@ fn parse_mapa_osc_csv_streaming(
             priority = 0;
         }
 
-        let bucket = selected_by_mun.entry(mun.id.clone()).or_default();
-        if bucket.len() >= MAX_OSCS_PER_MUNICIPALITY {
-            // Substitui apenas se a nova OSC tiver prioridade cívica estritamente maior que a menor do bucket
-            if let Some((min_idx, min_prio)) = bucket
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (i, r.civic_priority))
-                .min_by_key(|&(_, p)| p)
-                && priority > min_prio
-            {
-                bucket.swap_remove(min_idx);
-            } else {
-                continue;
-            }
-        }
-
         let fantasia = i_fantasia
             .and_then(|i| cols.get(i))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let bucket = selected_by_mun.entry(mun.id.clone()).or_default();
         bucket.push(OscRecord {
             cnpj,
             razao_social: razao.to_owned(),
@@ -352,6 +334,14 @@ fn parse_mapa_osc_csv_streaming(
             areas,
             civic_priority: priority,
         });
+        if bucket.len() >= MAX_OSCS_PER_MUNICIPALITY * 2 {
+            bucket.sort_by(|a, b| {
+                b.civic_priority
+                    .cmp(&a.civic_priority)
+                    .then_with(|| a.cnpj.cmp(&b.cnpj))
+            });
+            bucket.truncate(MAX_OSCS_PER_MUNICIPALITY);
+        }
     }
 
     for bucket in selected_by_mun.values_mut() {
@@ -360,6 +350,7 @@ fn parse_mapa_osc_csv_streaming(
                 .cmp(&a.civic_priority)
                 .then_with(|| a.cnpj.cmp(&b.cnpj))
         });
+        bucket.truncate(MAX_OSCS_PER_MUNICIPALITY);
     }
 
     Ok(ParsedOscCsv {
@@ -951,4 +942,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn osc_priority_omits_lat_lon_bonus_and_cap_is_row_order_independent() {
+        let (base, db_path) = setup_axis_b_test_db("oscs_det");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        let targets = resolve_target_municipalities_db(&db, Some("PE")).expect("targets");
+
+        let header = "cnpj;tx_razao_social_osc;situacao_cadastral;removida_do_mosc;cd_municipio;longitude;latitude;Area_Assistencia_social;Area_Desenvolvimento_e_defesa_de_direitos_e_interesses\n";
+        let mut rows = Vec::new();
+        // 250 OSCs: geocoded and non-geocoded have identical civic_priority (no +1 lat/lon bonus)
+        for i in 1..=250_u64 {
+            let cnpj = format!("{:014}", 10_000_000_000_000_u64 + (251 - i));
+            let (lon, lat) = if i % 2 == 0 {
+                ("-34,88", "-8,06")
+            } else {
+                ("", "")
+            };
+            rows.push(format!(
+                "{cnpj};OSC {i};Ativa;não;2611606;{lon};{lat};1;0\n"
+            ));
+        }
+
+        let csv_fwd_path = base.join("oscs_fwd.csv");
+        let csv_rev_path = base.join("oscs_rev.csv");
+        std::fs::write(&csv_fwd_path, format!("{header}{}", rows.join(""))).expect("write fwd");
+        rows.reverse();
+        std::fs::write(&csv_rev_path, format!("{header}{}", rows.join(""))).expect("write rev");
+
+        let parsed_fwd = parse_mapa_osc_csv_streaming(&csv_fwd_path, &targets).expect("parse fwd");
+        let parsed_rev = parse_mapa_osc_csv_streaming(&csv_rev_path, &targets).expect("parse rev");
+
+        let sel_fwd = parsed_fwd.selected_by_mun.get("br-pe-recife").unwrap();
+        let sel_rev = parsed_rev.selected_by_mun.get("br-pe-recife").unwrap();
+        assert_eq!(sel_fwd.len(), MAX_OSCS_PER_MUNICIPALITY);
+        assert_eq!(sel_rev.len(), MAX_OSCS_PER_MUNICIPALITY);
+
+        let cnpjs_fwd: Vec<&str> = sel_fwd.iter().map(|r| r.cnpj.as_str()).collect();
+        let cnpjs_rev: Vec<&str> = sel_rev.iter().map(|r| r.cnpj.as_str()).collect();
+        assert_eq!(cnpjs_fwd, cnpjs_rev);
+
+        // Highest priority / smallest CNPJ comes first regardless of lat/lon
+        assert!(sel_fwd.iter().all(|r| r.civic_priority == 3));
+        assert_eq!(sel_fwd[0].cnpj, "00000010000001");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

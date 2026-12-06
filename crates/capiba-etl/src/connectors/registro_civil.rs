@@ -15,6 +15,7 @@ use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,6 +27,8 @@ use crate::national::orchestrator::{BRAZIL_STATES, find_state_by_uf};
 pub const SIDRA_2609_BASE: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/2609/periodos";
 pub const SIDRA_2684_BASE: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/2684/periodos";
 pub const DEFAULT_REGISTRO_CIVIL_YEARS: &[i64] = &[2019, 2020, 2021, 2022, 2023, 2024];
+/// Denominador mínimo de nascidos vivos anuais para emitir taxa pontual estável (`TMI / 1k NV`, DEC-062).
+pub const MIN_BIRTHS_FOR_STABLE_TMI: f64 = 100.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistroCivilBatchReport {
@@ -284,17 +287,20 @@ pub async fn sync_registro_civil_db(
             reference_period = EXCLUDED.reference_period,
             updated_at = EXCLUDED.updated_at";
 
-    let mut touched: HashMap<String, (usize, i64, bool)> = HashMap::new();
+    let mut touched: HashMap<String, (usize, i64, bool, Vec<i64>)> = HashMap::new();
     let mut indicators_upserted = 0_usize;
+    let max_yr_observed = all_keys.iter().map(|(_, yr)| *yr).max().unwrap_or(0);
+    let current_year = i64::from(Utc::now().year());
 
     db.in_transaction(|tx| {
         for (ibge7, yr) in &all_keys {
             let Some(tid) = mun_by_ibge.get(ibge7) else {
                 continue;
             };
-            let is_prov = *yr >= 2024;
+            let is_prov = *yr >= max_yr_observed && max_yr_observed >= current_year - 2;
             let ref_period = yr.to_string();
             let mut local_cnt = 0_usize;
+            let mut low_stability = false;
 
             let nv = nascidos.get(&(ibge7.clone(), *yr)).copied();
             let oi = obitos_inf.get(&(ibge7.clone(), *yr)).copied();
@@ -310,14 +316,16 @@ pub async fn sync_registro_civil_db(
             if let Some(v) = oe {
                 pairs.push(("registro_civil_obitos_causas_externas", v, "obitos"));
             }
-            if let (Some(deaths), Some(births)) = (oi, nv)
-                && births > 0.0
-            {
-                pairs.push((
-                    "registro_civil_mortalidade_infantil_1k",
-                    (deaths / births) * 1000.0,
-                    "por_mil_nascidos_vivos",
-                ));
+            if let (Some(deaths), Some(births)) = (oi, nv) {
+                if births >= MIN_BIRTHS_FOR_STABLE_TMI {
+                    pairs.push((
+                        "registro_civil_mortalidade_infantil_1k",
+                        (deaths / births) * 1000.0,
+                        "por_mil_nascidos_vivos",
+                    ));
+                } else if births > 0.0 {
+                    low_stability = true;
+                }
             }
 
             for (key, val, unit) in pairs {
@@ -341,16 +349,21 @@ pub async fn sync_registro_civil_db(
             }
 
             if local_cnt > 0 {
-                let entry = touched.entry(tid.clone()).or_insert((0, *yr, is_prov));
+                let entry = touched
+                    .entry(tid.clone())
+                    .or_insert_with(|| (0, *yr, is_prov, Vec::new()));
                 entry.0 += local_cnt;
                 if *yr >= entry.1 {
                     entry.1 = *yr;
                     entry.2 = is_prov;
                 }
+                if low_stability {
+                    entry.3.push(*yr);
+                }
             }
         }
 
-        for (tid, (cnt, max_yr, is_prov)) in &touched {
+        for (tid, (cnt, max_yr, is_prov, low_stab_yrs)) in &touched {
             let ref_p = max_yr.to_string();
             let meta = ProvenanceMeta {
                 source_total_records: Some(*cnt as i64),
@@ -358,6 +371,16 @@ pub async fn sync_registro_civil_db(
                 reference_period: Some(&ref_p),
                 is_provisional: *is_prov,
                 budget_basis: None,
+            };
+            let detail = if low_stab_yrs.is_empty() {
+                format!(
+                    "{cnt} indicadores vitais (nascidos vivos, óbitos <1 ano, causas externas e TMI/1k) ingeridos."
+                )
+            } else {
+                format!(
+                    "{cnt} indicadores vitais ingeridos; low_stability_denominator (nascidos_vivos < 100 em {:?}: TMI/1k omitida preservando numerador/denominador brutos).",
+                    low_stab_yrs
+                )
             };
             upsert_data_provenance_with_meta_db(
                 tx,
@@ -370,9 +393,7 @@ pub async fn sync_registro_civil_db(
                 *cnt as i64,
                 Some(src_url),
                 Some(&payload_sha256),
-                &format!(
-                    "{cnt} indicadores vitais (nascidos vivos, óbitos <1 ano, causas externas e TMI/1k) ingeridos."
-                ),
+                &detail,
                 &now,
                 &meta,
             )?;
@@ -462,6 +483,63 @@ mod tests {
             .unwrap();
         assert_eq!(prov.get_string(0).unwrap(), "ingested");
         assert_eq!(prov.get_i64(1).unwrap(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn registro_civil_guards_small_denominator_and_dynamic_provisional() {
+        let tmp = std::env::temp_dir().join(format!("capiba-regcivil-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let raw_dir = tmp.join("raw");
+        let cache_dir = raw_dir.join("registro_civil");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        let db_path = tmp.join("test.db");
+        let stat_path = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat_path).expect("seed fixture");
+
+        // Ano fechado antigo (2020) e pequeno denominador (45 nascidos < 100)
+        let j2609_20 = r#"[{"id":"217","resultados":[{"series":[{"localidade":{"id":"2611606"},"serie":{"2020":"45"}}]}]}]"#;
+        std::fs::write(cache_dir.join("sidra_2609_2020_PE.json"), j2609_20).unwrap();
+        let j2684_inf = r#"[{"id":"223","resultados":[{"series":[{"localidade":{"id":"2611606"},"serie":{"2020":"1"}}]}]}]"#;
+        std::fs::write(cache_dir.join("sidra_2684_inf_PE_2020.json"), j2684_inf).unwrap();
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        let rep = sync_registro_civil_db(&db, &raw_dir, false, Some("PE"), &[2020])
+            .await
+            .expect("sync");
+        assert_eq!(rep.indicators_upserted, 2); // nascidos_vivos + obitos_menores_1ano (sem TMI/1k)
+
+        let tmi = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'registro_civil_mortalidade_infantil_1k' AND reference_year = 2020",
+                &[],
+            )
+            .unwrap();
+        assert!(tmi.is_none());
+
+        let nv = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'registro_civil_nascidos_vivos' AND reference_year = 2020",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(nv.get_i64(0).unwrap(), 450_000);
+        assert_eq!(nv.get_i64(1).unwrap(), 0); // 2020 < Utc::now().year() - 2
+
+        let prov = db
+            .query_opt(
+                "SELECT is_provisional, detail FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'ibge_registro_civil_vital'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prov.get_i64(0).unwrap(), 0);
+        assert!(prov.get_string(1).unwrap().contains("low_stability_denominator"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

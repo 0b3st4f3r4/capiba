@@ -914,7 +914,59 @@ pub(crate) struct S2idMunYearAgg {
     pub registros: usize,
     pub reconhecidos: usize,
     pub danos_humanos_diretos: f64,
+    pub obitos: f64,
+    pub obitos_observed: bool,
     pub prejuizo_economico_brl: f64,
+    pub cobrade_grupos: BTreeMap<String, usize>,
+}
+
+fn classify_cobrade_group(grupo_raw: Option<&str>, cobrade_raw: Option<&str>) -> Option<&'static str> {
+    if let Some(raw) = grupo_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = normalize_pt_ascii(raw);
+        if norm.contains("hidrol") {
+            return Some("hidrologico");
+        }
+        if norm.contains("climat") {
+            return Some("climatologico");
+        }
+        if norm.contains("meteor") {
+            return Some("meteorologico");
+        }
+        if norm.contains("geol") {
+            return Some("geologico");
+        }
+        if norm.contains("biol") {
+            return Some("biologico");
+        }
+        if norm.contains("tecnol") {
+            return Some("tecnologico");
+        }
+        if norm == "outros" || norm == "outro" {
+            return Some("outros");
+        }
+    }
+    if let Some(raw) = cobrade_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let d = digits_only(raw);
+        if d.starts_with("11") {
+            return Some("geologico");
+        }
+        if d.starts_with("12") {
+            return Some("hidrologico");
+        }
+        if d.starts_with("13") {
+            return Some("meteorologico");
+        }
+        if d.starts_with("14") {
+            return Some("climatologico");
+        }
+        if d.starts_with("15") {
+            return Some("biologico");
+        }
+        if d.starts_with('2') {
+            return Some("tecnologico");
+        }
+    }
+    None
 }
 
 fn extract_year_br_date(raw: &str) -> Option<i64> {
@@ -967,6 +1019,12 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
     let i_data_reg = headers.get("data_registro").copied();
     let i_status = headers.get("status").copied();
     let i_dh = headers.get("dh_total_danos_humanos_diretos").copied();
+    let i_dh_mortos = headers.get("dh_mortos").copied();
+    let i_grupo = headers
+        .get("grupo_de_desastre")
+        .or_else(|| headers.get("grupo_desastre"))
+        .copied();
+    let i_cobrade = headers.get("cobrade").copied();
     let i_dm_val = headers.get("dm_total_danos_materiais").copied();
     let i_pe_total = headers.get("pe_plepr").copied();
 
@@ -1018,6 +1076,15 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
         {
             entry.danos_humanos_diretos += dh;
         }
+        if let Some(mortos) = get(i_dh_mortos).and_then(parse_br_float)
+            && mortos >= 0.0
+        {
+            entry.obitos += mortos;
+            entry.obitos_observed = true;
+        }
+        if let Some(grp) = classify_cobrade_group(get(i_grupo), get(i_cobrade)) {
+            *entry.cobrade_grupos.entry(grp.to_owned()).or_insert(0) += 1;
+        }
         let dm = get(i_dm_val)
             .and_then(parse_br_float)
             .filter(|v| *v >= 0.0)
@@ -1040,6 +1107,11 @@ pub(crate) fn persist_s2id_agg_db(
 ) -> StoreResult<(usize, usize, Option<i64>)> {
     let (mun_by_ibge, _) = load_mun_maps(db, uf_filter)?;
     let max_year = agg.keys().map(|(_, yr)| *yr).max();
+    let closed_ref_year = agg
+        .keys()
+        .map(|(_, yr)| *yr)
+        .filter(|yr| !max_year.is_some_and(|my| *yr == my && my >= 2025))
+        .max();
     let now = utc_now_iso();
     let src_name = "MDR / Defesa Civil — Atlas Digital S2iD (1991–2025)";
 
@@ -1050,70 +1122,185 @@ pub(crate) fn persist_s2id_agg_db(
         }
     }
 
+    let mut all_tids: BTreeSet<String> = mun_by_ibge.values().cloned().collect();
+    for tid in by_tid.keys() {
+        all_tids.insert(tid.clone());
+    }
+
     let mut indicators_upserted = 0_usize;
     db.in_transaction(|tx| {
-        for (tid, series) in &by_tid {
-            let mut total_recs = 0_i64;
-            let mut latest_yr = 0_i64;
-            let mut has_provisional = false;
-            for (yr, st) in series {
-                latest_yr = latest_yr.max(*yr);
-                total_recs = total_recs.saturating_add(st.registros as i64);
-                let is_prov = max_year.is_some_and(|my| *yr == my && my >= 2025);
-                has_provisional |= is_prov;
-                let yr_str = yr.to_string();
+        for tid in &all_tids {
+            if let Some(series) = by_tid.get(tid) {
+                let mut total_recs = 0_i64;
+                let mut latest_yr = 0_i64;
+                let mut has_provisional = false;
+                let mut saw_closed_ref = false;
 
-                for (key, val, unit) in [
-                    ("s2id_desastres_registros", st.registros as f64, "ocorrencias"),
-                    ("s2id_desastres_reconhecidos", st.reconhecidos as f64, "decretos"),
-                    ("s2id_danos_humanos_diretos", st.danos_humanos_diretos, "pessoas"),
-                    ("s2id_prejuizo_economico_brl", st.prejuizo_economico_brl, "BRL"),
-                ] {
-                    tx.execute(
-                        INDICATOR_UPSERT_SQL,
-                        &[
-                            SqlParam::from(tid),
-                            SqlParam::from(key),
-                            SqlParam::Int(scale_metric_x10000(val)),
-                            SqlParam::from(unit),
-                            SqlParam::Int(*yr),
-                            SqlParam::from(src_name),
-                            SqlParam::from(S2ID_ATLAS_CSV_URL),
-                            SqlParam::Int(i64::from(is_prov)),
-                            SqlParam::from(&yr_str),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    indicators_upserted += 1;
+                for (yr, st) in series {
+                    latest_yr = latest_yr.max(*yr);
+                    if closed_ref_year == Some(*yr) {
+                        saw_closed_ref = true;
+                    }
+                    total_recs = total_recs.saturating_add(st.registros as i64);
+                    let is_prov = max_year.is_some_and(|my| *yr == my && my >= 2025);
+                    has_provisional |= is_prov;
+                    let yr_str = yr.to_string();
+
+                    let mut metrics: Vec<(String, f64, &'static str)> = vec![
+                        (String::from("s2id_desastres_registros"), st.registros as f64, "ocorrencias"),
+                        (String::from("s2id_desastres_reconhecidos"), st.reconhecidos as f64, "decretos"),
+                        (String::from("s2id_danos_humanos_diretos"), st.danos_humanos_diretos, "pessoas"),
+                    ];
+                    if st.obitos_observed {
+                        metrics.push((String::from("s2id_obitos"), st.obitos, "obitos"));
+                    }
+                    // DEC-066: Plano Real (1995+) em BRL vs 1991-1994 segregado em moeda pré-Real
+                    if *yr >= 1995 {
+                        metrics.push((
+                            String::from("s2id_prejuizo_economico_brl"),
+                            st.prejuizo_economico_brl,
+                            "BRL",
+                        ));
+                    } else if (1991..=1994).contains(yr) {
+                        metrics.push((
+                            String::from("s2id_prejuizo_economico_pre_real_nominal"),
+                            st.prejuizo_economico_brl,
+                            "moeda_pre_real",
+                        ));
+                    }
+                    for (grupo, cnt) in &st.cobrade_grupos {
+                        if *cnt > 0 {
+                            metrics.push((
+                                format!("s2id_cobrade_{grupo}_registros"),
+                                *cnt as f64,
+                                "ocorrencias",
+                            ));
+                        }
+                    }
+
+                    for (key, val, unit) in &metrics {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(key.as_str()),
+                                SqlParam::Int(scale_metric_x10000(*val)),
+                                SqlParam::from(*unit),
+                                SqlParam::Int(*yr),
+                                SqlParam::from(src_name),
+                                SqlParam::from(S2ID_ATLAS_CSV_URL),
+                                SqlParam::Int(i64::from(is_prov)),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
                 }
-            }
 
-            let period = latest_yr.to_string();
-            let meta = ProvenanceMeta {
-                source_total_records: Some(total_recs),
-                is_truncated: false,
-                reference_period: Some(&period),
-                is_provisional: has_provisional,
-                budget_basis: None,
-            };
-            upsert_data_provenance_with_meta_db(
-                tx,
-                tid,
-                "C",
-                "s2id_atlas_desastres",
-                "MDR — Atlas Digital de Desastres S2iD (1991–2025)",
-                "ingested",
-                Some(latest_yr),
-                total_recs,
-                Some(S2ID_ATLAS_CSV_URL),
-                Some(payload_sha256),
-                &format!(
-                    "{total_recs} registros S2iD agregados em {} ano(s).",
-                    series.len()
-                ),
-                &now,
-                &meta,
-            )?;
+                if let Some(closed_yr) = closed_ref_year
+                    && !saw_closed_ref
+                {
+                    let yr_str = closed_yr.to_string();
+                    for (key, unit) in [
+                        ("s2id_desastres_registros", "ocorrencias"),
+                        ("s2id_desastres_reconhecidos", "decretos"),
+                    ] {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(key),
+                                SqlParam::Int(0),
+                                SqlParam::from(unit),
+                                SqlParam::Int(closed_yr),
+                                SqlParam::from(src_name),
+                                SqlParam::from(S2ID_ATLAS_CSV_URL),
+                                SqlParam::Int(0),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
+                }
+
+                let period = latest_yr.to_string();
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(total_recs),
+                    is_truncated: false,
+                    reference_period: Some(&period),
+                    is_provisional: has_provisional,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    "s2id_atlas_desastres",
+                    "MDR — Atlas Digital de Desastres S2iD (1991–2025)",
+                    "ingested",
+                    Some(latest_yr),
+                    total_recs,
+                    Some(S2ID_ATLAS_CSV_URL),
+                    Some(payload_sha256),
+                    &format!(
+                        "{total_recs} registros S2iD agregados em {} ano(s).",
+                        series.len()
+                    ),
+                    &now,
+                    &meta,
+                )?;
+            } else if !agg.is_empty() {
+                if let Some(closed_yr) = closed_ref_year {
+                    let yr_str = closed_yr.to_string();
+                    for (key, unit) in [
+                        ("s2id_desastres_registros", "ocorrencias"),
+                        ("s2id_desastres_reconhecidos", "decretos"),
+                    ] {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(key),
+                                SqlParam::Int(0),
+                                SqlParam::from(unit),
+                                SqlParam::Int(closed_yr),
+                                SqlParam::from(src_name),
+                                SqlParam::from(S2ID_ATLAS_CSV_URL),
+                                SqlParam::Int(0),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
+                }
+                let prov_yr = closed_ref_year.or(max_year);
+                let period_str = prov_yr.map(|y| y.to_string());
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(0),
+                    is_truncated: false,
+                    reference_period: period_str.as_deref(),
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    "s2id_atlas_desastres",
+                    "MDR — Atlas Digital de Desastres S2iD (1991–2025)",
+                    "measured_zero",
+                    prov_yr,
+                    0,
+                    Some(S2ID_ATLAS_CSV_URL),
+                    Some(payload_sha256),
+                    "Base oficial Atlas Digital S2iD sem ocorrências registradas até o último exercício fechado (zero medido).",
+                    &now,
+                    &meta,
+                )?;
+            }
         }
         Ok(())
     })?;
@@ -1478,7 +1665,7 @@ pub async fn sync_sinisa_2023_db(
         let sheets = read_inner_xlsx_from_zip(
             &path,
             "SINISA_AGUA_Indicadores_Base Municipal_2023.xlsx",
-            &["Atendimento", "Estruturais e Operacionais"],
+            &["Atendimento", "Estruturais e Operacionais", "Qualidade"],
         )?;
         if let Some(rows) = sheets.get("Atendimento") {
             all_points.extend(parse_sinisa_numeric_sheet(
@@ -1492,12 +1679,28 @@ pub async fn sync_sinisa_2023_db(
                 SINISA_RESULTADOS_ZIP_URL,
             ));
         }
-        if let Some(rows) = sheets.get("Estruturais e Operacionais") {
-            all_points.extend(parse_sinisa_numeric_sheet(
-                rows,
-                &[("iag1003", "sinisa_agua_hidrometracao_pct", "%")],
-                SINISA_RESULTADOS_ZIP_URL,
-            ));
+        for op_sheet in ["Estruturais e Operacionais", "Qualidade"] {
+            if let Some(rows) = sheets.get(op_sheet) {
+                all_points.extend(parse_sinisa_numeric_sheet(
+                    rows,
+                    &[
+                        ("iag1003", "sinisa_agua_hidrometracao_pct", "%"),
+                        ("iag2013", "sinisa_agua_perdas_distribuicao_pct", "%"),
+                        ("iag2014", "sinisa_agua_perdas_lineares_m3_km_dia", "m3/km/dia"),
+                        (
+                            "iag3001",
+                            "sinisa_agua_intermitencia_paralisacoes_economias",
+                            "economias/paralisacao",
+                        ),
+                        (
+                            "iag3002",
+                            "sinisa_agua_intermitencia_interrupcoes_economias",
+                            "economias/interrupcao",
+                        ),
+                    ],
+                    SINISA_RESULTADOS_ZIP_URL,
+                ));
+            }
         }
         files_loaded.push(String::from("SINISA_Resultados_Ref2023.zip"));
         used_files.push(path);
@@ -1509,7 +1712,7 @@ pub async fn sync_sinisa_2023_db(
         let sheets = read_inner_xlsx_from_zip(
             &path,
             "SINISA_ESGOTO_Indicadores_Base Municipal_2023",
-            &["Atendimento"],
+            &["Atendimento", "Estruturais e Operacionais", "Qualidade"],
         )?;
         if let Some(rows) = sheets.get("Atendimento") {
             all_points.extend(parse_sinisa_numeric_sheet(
@@ -1521,6 +1724,19 @@ pub async fn sync_sinisa_2023_db(
                 ],
                 SINISA_ESGOTO_ZIP_URL,
             ));
+        }
+        for op_sheet in ["Estruturais e Operacionais", "Qualidade"] {
+            if let Some(rows) = sheets.get(op_sheet) {
+                all_points.extend(parse_sinisa_numeric_sheet(
+                    rows,
+                    &[
+                        ("ies1007", "sinisa_esgoto_coletado_agua_consumida_pct", "%"),
+                        ("ies1008", "sinisa_esgoto_tratado_agua_consumida_pct", "%"),
+                        ("ies1009", "sinisa_esgoto_tratado_coletado_pct", "%"),
+                    ],
+                    SINISA_ESGOTO_ZIP_URL,
+                ));
+            }
         }
         files_loaded.push(String::from("SINISA_ESGOTO_Planilhas_2023_v2.zip"));
         used_files.push(path);
@@ -1904,14 +2120,20 @@ pub async fn sync_salic_db(
 #[derive(Debug, Default, Clone)]
 pub(crate) struct IspRjMunYearAgg {
     pub months_seen: BTreeSet<i64>,
-    pub hom_doloso: f64,
-    pub cvli: f64,
-    pub letalidade_violenta: f64,
-    pub feminicidio: f64,
-    pub estupro: f64,
-    pub total_roubos: f64,
-    pub total_furtos: f64,
-    pub registro_ocorrencias: f64,
+    pub hom_doloso: Option<f64>,
+    pub cvli: Option<f64>,
+    pub letalidade_violenta: Option<f64>,
+    pub feminicidio: Option<f64>,
+    pub estupro: Option<f64>,
+    pub total_roubos: Option<f64>,
+    pub total_furtos: Option<f64>,
+    pub registro_ocorrencias: Option<f64>,
+}
+
+fn add_opt_f64(acc: &mut Option<f64>, val: Option<f64>) {
+    if let Some(v) = val {
+        *acc = Some(acc.unwrap_or(0.0) + v);
+    }
 }
 
 pub(crate) fn stream_parse_isp_rj_csv<R: BufRead>(
@@ -1989,20 +2211,19 @@ pub(crate) fn stream_parse_isp_rj_csv<R: BufRead>(
         if let Some(m) = mes {
             entry.months_seen.insert(m);
         }
-        let num = |idx: Option<usize>| {
+        let num = |idx: Option<usize>| -> Option<f64> {
             get(idx)
                 .and_then(parse_br_float)
                 .filter(|v| *v >= 0.0)
-                .unwrap_or(0.0)
         };
-        entry.hom_doloso += num(i_hom);
-        entry.cvli += num(i_cvli);
-        entry.letalidade_violenta += num(i_let);
-        entry.feminicidio += num(i_fem);
-        entry.estupro += num(i_est);
-        entry.total_roubos += num(i_roubos);
-        entry.total_furtos += num(i_furtos);
-        entry.registro_ocorrencias += num(i_reg);
+        add_opt_f64(&mut entry.hom_doloso, num(i_hom));
+        add_opt_f64(&mut entry.cvli, num(i_cvli));
+        add_opt_f64(&mut entry.letalidade_violenta, num(i_let));
+        add_opt_f64(&mut entry.feminicidio, num(i_fem));
+        add_opt_f64(&mut entry.estupro, num(i_est));
+        add_opt_f64(&mut entry.total_roubos, num(i_roubos));
+        add_opt_f64(&mut entry.total_furtos, num(i_furtos));
+        add_opt_f64(&mut entry.registro_ocorrencias, num(i_reg));
     }
 
     Ok((rows_read, agg))
@@ -2049,16 +2270,20 @@ pub(crate) fn persist_isp_rj_agg_db(
                     latest_period = period.clone();
                 }
 
-                for (key, val) in [
-                    ("isp_rj_hom_doloso", st.hom_doloso),
-                    ("isp_rj_cvli", st.cvli),
-                    ("isp_rj_letalidade_violenta", st.letalidade_violenta),
-                    ("isp_rj_feminicidio", st.feminicidio),
-                    ("isp_rj_estupro", st.estupro),
-                    ("isp_rj_total_roubos", st.total_roubos),
-                    ("isp_rj_total_furtos", st.total_furtos),
-                    ("isp_rj_registro_ocorrencias", st.registro_ocorrencias),
+                for (annual_key, ytd_key, val_opt) in [
+                    ("isp_rj_hom_doloso", "isp_rj_hom_doloso_ytd", st.hom_doloso),
+                    ("isp_rj_cvli", "isp_rj_cvli_ytd", st.cvli),
+                    ("isp_rj_letalidade_violenta", "isp_rj_letalidade_violenta_ytd", st.letalidade_violenta),
+                    ("isp_rj_feminicidio", "isp_rj_feminicidio_ytd", st.feminicidio),
+                    ("isp_rj_estupro", "isp_rj_estupro_ytd", st.estupro),
+                    ("isp_rj_total_roubos", "isp_rj_total_roubos_ytd", st.total_roubos),
+                    ("isp_rj_total_furtos", "isp_rj_total_furtos_ytd", st.total_furtos),
+                    ("isp_rj_registro_ocorrencias", "isp_rj_registro_ocorrencias_ytd", st.registro_ocorrencias),
                 ] {
+                    let Some(val) = val_opt else {
+                        continue;
+                    };
+                    let key = if is_prov { ytd_key } else { annual_key };
                     tx.execute(
                         INDICATOR_UPSERT_SQL,
                         &[
@@ -2318,7 +2543,7 @@ P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
         assert_eq!(i_rows, 2);
         let rj25 = i_agg.get(&(String::from("3304557"), 2025)).unwrap();
         assert_eq!(rj25.months_seen.len(), 2);
-        assert!((rj25.hom_doloso - 90.0).abs() < 1e-6);
+        assert!((rj25.hom_doloso.unwrap() - 90.0).abs() < 1e-6);
 
         let conn = open_connection(Path::new(":memory:")).expect("mem");
         init_schema(&conn).expect("schema");
@@ -2335,8 +2560,19 @@ P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
         let db = CivicSqlDb::from_sqlite_connection(conn);
         let (sm, si, my) = persist_s2id_agg_db(&db, &s_agg, "sha-s2id", None).expect("p s2id");
         assert_eq!(sm, 1);
-        assert_eq!(si, 8);
+        assert_eq!(si, 10); // 8 for Recife (2024+2025) + 2 MeasuredZero (2024) for Rio de Janeiro
         assert_eq!(my, Some(2025));
+
+        let rj_prov = db
+            .query_opt(
+                "SELECT status, records_count FROM territory_data_provenance
+                 WHERE territory_id = 'br-rj-rio-de-janeiro' AND source_code = 's2id_atlas_desastres'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rj_prov.get_string(0).unwrap(), "measured_zero");
+        assert_eq!(rj_prov.get_i64(1).unwrap(), 0);
 
         let prov_rows = db
             .query_rows(
@@ -2355,6 +2591,170 @@ P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
         assert_eq!(im, 1);
         assert_eq!(ii, 8);
         assert_eq!(yrs, vec![2025]);
+
+        let ytd_hom = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional FROM territory_indicators
+                 WHERE territory_id = 'br-rj-rio-de-janeiro' AND metric_key = 'isp_rj_hom_doloso_ytd' AND reference_year = 2025",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ytd_hom.get_i64(0).unwrap(), 900_000);
+        assert_eq!(ytd_hom.get_i64(1).unwrap(), 1);
+    }
+
+    #[test]
+    fn s2id_segregates_pre_real_extracts_obitos_cobrade_and_isp_omits_missing_and_sinisa_ops() {
+        let s2id_csv = "\
+Protocolo_S2iD;Nome_Municipio;Sigla_UF;Data_Registro;Data_Evento;Cod_IBGE_Mun;Status;Grupo_de_Desastre;COBRADE;DH_MORTOS;DH_total_danos_humanos_diretos;DM_total_danos_materiais;PE_PLePR
+P93;Recife;PE;10/05/1993;09/05/1993;2611606;Reconhecido;Hidrológico;12100;2;100;500000;100000
+P95;Recife;PE;10/05/1995;09/05/1995;2611606;Reconhecido;Climatológico;14110;0;50;2000;500
+";
+        let (rows_read, s_agg) =
+            stream_parse_s2id_csv(&mut Cursor::new(s2id_csv.as_bytes())).expect("s2id");
+        assert_eq!(rows_read, 2);
+        let a93 = s_agg.get(&(String::from("2611606"), 1993)).unwrap();
+        assert!(a93.obitos_observed);
+        assert!((a93.obitos - 2.0).abs() < 1e-6);
+        assert_eq!(a93.cobrade_grupos.get("hidrologico"), Some(&1));
+
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}'),
+             ('br-rj', 'br', 'state', 'Rio de Janeiro', '33', '{now}'),
+             ('br-rj-rio-de-janeiro', 'br-rj', 'municipality', 'Rio de Janeiro', '3304557', '{now}');"
+        ))
+        .expect("seed");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        persist_s2id_agg_db(&db, &s_agg, "sha-s2id-pr", Some("PE")).expect("persist s2id");
+
+        // 1993 must go ONLY to s2id_prejuizo_economico_pre_real_nominal (moeda_pre_real), never s2id_prejuizo_economico_brl
+        let brl_93 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_prejuizo_economico_brl' AND reference_year = 1993",
+                &[],
+            )
+            .unwrap();
+        assert!(brl_93.is_none());
+        let pre_real_93 = db
+            .query_opt(
+                "SELECT metric_value_x10000, unit FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_prejuizo_economico_pre_real_nominal' AND reference_year = 1993",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre_real_93.get_i64(0).unwrap(), 6_000_000_000);
+        assert_eq!(pre_real_93.get_string(1).unwrap(), "moeda_pre_real");
+
+        let brl_95 = db
+            .query_opt(
+                "SELECT metric_value_x10000, unit FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_prejuizo_economico_brl' AND reference_year = 1995",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(brl_95.get_i64(0).unwrap(), 25_000_000);
+        assert_eq!(brl_95.get_string(1).unwrap(), "BRL");
+
+        let obitos_93 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_obitos' AND reference_year = 1993",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(obitos_93, 20_000);
+
+        let cobrade_93 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 's2id_cobrade_hidrologico_registros' AND reference_year = 1993",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(cobrade_93, 10_000);
+
+        // ISP-RJ: missing cells ("..." / empty) must be omitted (not 0.0), and 12 months -> annual key (not _ytd)
+        let mut isp_lines = String::from(
+            "\"fmun_cod\";\"fmun\";\"ano\";\"mes\";\"hom_doloso\";\"cvli\";\"letalidade_violenta\";\"feminicidio\";\"estupro\";\"total_roubos\";\"total_furtos\";\"registro_ocorrencias\"\n",
+        );
+        for m in 1..=12 {
+            isp_lines.push_str(&format!(
+                "3304557;\"Rio de Janeiro\";2024;{m};10;...;;;-;100;200;1000\n"
+            ));
+        }
+        let (_, isp_agg) =
+            stream_parse_isp_rj_csv(&mut Cursor::new(isp_lines.as_bytes())).expect("isp full");
+        let rj24 = isp_agg.get(&(String::from("3304557"), 2024)).unwrap();
+        assert_eq!(rj24.months_seen.len(), 12);
+        assert!(rj24.cvli.is_none());
+        assert!(rj24.feminicidio.is_none());
+        assert_eq!(rj24.hom_doloso, Some(120.0));
+        let (_, isp_ins, _) = persist_isp_rj_agg_db(&db, &isp_agg, "sha-isp-24").expect("p isp 24");
+        assert_eq!(isp_ins, 5); // only the 5 populated metrics, NOT 8
+        let cvli_row = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-rj-rio-de-janeiro' AND metric_key = 'isp_rj_cvli' AND reference_year = 2024",
+                &[],
+            )
+            .unwrap();
+        assert!(cvli_row.is_none());
+        let hom_24 = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional FROM territory_indicators
+                 WHERE territory_id = 'br-rj-rio-de-janeiro' AND metric_key = 'isp_rj_hom_doloso' AND reference_year = 2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hom_24.get_i64(0).unwrap(), 1_200_000);
+        assert_eq!(hom_24.get_i64(1).unwrap(), 0);
+
+        // SINISA 2023 operational metrics (perdas, intermitência, esgoto tratado)
+        let sinisa_op_bytes = build_multi_sheet_xlsx(
+            &[
+                (
+                    "Estruturais e Operacionais",
+                    r#"<worksheet><sheetData>
+                        <row r="1"><c r="A1" t="inlineStr"><is><t>cod_IBGE</t></is></c><c r="B1" t="inlineStr"><is><t>IAG2013</t></is></c><c r="C1" t="inlineStr"><is><t>IAG3001</t></is></c><c r="D1" t="inlineStr"><is><t>IES1008</t></is></c><c r="E1" t="inlineStr"><is><t>IES1009</t></is></c></row>
+                        <row r="2"><c r="A2"><v>2611606</v></c><c r="B2"><v>42.5</v></c><c r="C2"><v>150</v></c><c r="D2"><v>55.2</v></c><c r="E2"><v>88.4</v></c></row>
+                    </sheetData></worksheet>"#,
+                ),
+            ],
+            &[],
+        );
+        let s_op = read_xlsx_named_sheets_from_bytes(&sinisa_op_bytes, &["Estruturais e Operacionais"]).expect("sinisa op");
+        let pts = parse_sinisa_numeric_sheet(
+            s_op.get("Estruturais e Operacionais").unwrap(),
+            &[
+                ("iag2013", "sinisa_agua_perdas_distribuicao_pct", "%"),
+                ("iag3001", "sinisa_agua_intermitencia_paralisacoes_economias", "economias/paralisacao"),
+                ("ies1008", "sinisa_esgoto_tratado_agua_consumida_pct", "%"),
+                ("ies1009", "sinisa_esgoto_tratado_coletado_pct", "%"),
+            ],
+            SINISA_RESULTADOS_ZIP_URL,
+        );
+        assert_eq!(pts.len(), 4);
+        assert!(pts.iter().any(|p| p.metric_key == "sinisa_agua_perdas_distribuicao_pct" && (p.value - 42.5).abs() < 1e-6));
+        assert!(pts.iter().any(|p| p.metric_key == "sinisa_agua_intermitencia_paralisacoes_economias" && (p.value - 150.0).abs() < 1e-6));
+        assert!(pts.iter().any(|p| p.metric_key == "sinisa_esgoto_tratado_agua_consumida_pct" && (p.value - 55.2).abs() < 1e-6));
+        assert!(pts.iter().any(|p| p.metric_key == "sinisa_esgoto_tratado_coletado_pct" && (p.value - 88.4).abs() < 1e-6));
     }
 
     #[test]
