@@ -63,19 +63,23 @@ pub async fn seal_vault_handler(
         "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
         receipt.seal_id, receipt.evidence_sha256, receipt.receipt_sha256, receipt.ledger_seq,
     );
-    let custody_rec = {
-        let rt = state
-            .federation
-            .lock()
-            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-        rt.custody_ledger
-            .append_control(eff_valid_ts, now_ts, custody_payload.as_bytes())
-            .map_err(|e| {
-                StoreError::Crypto(format!(
-                    "Falha ao espelhar recibo do cofre no CustodyLedger: {e}"
-                ))
-            })?
-    };
+    let custody = Arc::clone(&state.custody_ledger);
+    let seal_id_owned = receipt.seal_id.clone();
+    let custody_rec = tokio::task::spawn_blocking(move || {
+        custody.append_control_indexed_vault_seal(
+            &seal_id_owned,
+            eff_valid_ts,
+            now_ts,
+            custody_payload.as_bytes(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Falha de tarefa Custódia: {e}"))))?
+    .map_err(|e| {
+        ApiError(StoreError::Crypto(format!(
+            "Falha ao espelhar recibo do cofre no CustodyLedger: {e}"
+        )))
+    })?;
 
     let mut out = serde_json::to_value(&receipt)
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao serializar recibo: {e}"))))?;
@@ -100,26 +104,35 @@ pub async fn verify_vault_handler(
         .verify_temporal_vault_seal(kp, &seal_id)
         .await?;
 
-    let prefix = format!("capiba:vault-custody:v1|seal_id={}|", verification.seal_id);
-    let custody_match = {
-        let rt = state
-            .federation
-            .lock()
-            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-        let mut matched: Option<(u64, u64, u64)> = None;
-        if let Ok(heads) = rt.custody_ledger.heads() {
-            for seq in (1..=heads.control_active_seq).rev() {
-                if let Ok(rec) = rt.custody_ledger.read_control(seq)
-                    && let Ok(text) = std::str::from_utf8(&rec.payload)
-                    && text.starts_with(&prefix)
+    let expected_payload = format!(
+        "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
+        verification.seal_id,
+        verification.evidence_sha256,
+        verification.receipt_sha256,
+        verification.ledger_seq,
+    );
+    let custody = Arc::clone(&state.custody_ledger);
+    let seal_id_owned = verification.seal_id.clone();
+    let custody_match = tokio::task::spawn_blocking(move || -> Option<(u64, u64, u64)> {
+        if let Ok(Some(rec)) = custody.lookup_vault_seal_record(&seal_id_owned)
+            && rec.payload == expected_payload.as_bytes()
+        {
+            return Some((rec.seq, rec.valid_ts, rec.tx_ts));
+        }
+        if let Ok(heads) = custody.heads() {
+            let start = heads.control_active_seq.saturating_sub(2047).max(1);
+            for seq in (start..=heads.control_active_seq).rev() {
+                if let Ok(rec) = custody.read_control(seq)
+                    && rec.payload == expected_payload.as_bytes()
                 {
-                    matched = Some((rec.seq, rec.valid_ts, rec.tx_ts));
-                    break;
+                    return Some((rec.seq, rec.valid_ts, rec.tx_ts));
                 }
             }
         }
-        matched
-    };
+        None
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Falha de tarefa Custódia: {e}"))))?;
 
     let mut out = serde_json::to_value(&verification)
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao serializar verificação: {e}"))))?;

@@ -3,13 +3,14 @@
 //! Camada de sincronização S2 entre nós Capiba: emissão assinada no outbox dual-SQL (SQLite/Postgres),
 //! pull periódico (`GET /api/federation/events`) e push urgente via `StoreCarryQueue` (DTN).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capiba_core::sha256::sha256_hex;
 use capiba_federation::LockFreeMetrics;
-use capiba_stoch::crdt::{StoreCarryBundle, StoreCarryQueue};
+use capiba_stoch::crdt::{CrdtError, StoreCarryBundle, StoreCarryQueue};
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::{
@@ -454,16 +455,41 @@ async fn advance_peer_cursor_db(
     Ok(())
 }
 
-/// Executa um ciclo completo de pull S2 de pares configurados e push urgente via `StoreCarryQueue`
-/// sobre [`CivicSqlDb`] e (opcionalmente) [`CivicOltpStore`].
-pub async fn run_s2_sync_cycle_with_store(
+const MAX_DTN_PUSH_RETRIES: u32 = 6;
+const MAX_DTN_BACKOFF_SECS: u64 = 300;
+
+/// Estado de retentativa e backoff por sequência `FederationOutboxEvent.seq` na fila DTN S2.
+#[derive(Clone, Debug, Default)]
+pub struct DtnRetryTracker {
+    entries: HashMap<i64, (u32, u64)>,
+}
+
+impl DtnRetryTracker {
+    #[must_use]
+    pub fn failure_count(&self, seq: i64) -> u32 {
+        self.entries.get(&seq).map(|(c, _)| *c).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_ready(&self, seq: i64, now_epoch: u64) -> bool {
+        self.entries
+            .get(&seq)
+            .is_none_or(|(_, next_epoch)| now_epoch >= *next_epoch)
+    }
+}
+
+/// Executa um ciclo completo de pull S2 e push urgente DTN reutilizando cliente HTTP mTLS
+/// já construído e aplicando orçamento de retentativas + `dtn_shed_total`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_s2_sync_cycle_with_client_and_retries(
     db: &CivicSqlDb,
     oltp: Option<&dyn CivicOltpStore>,
     node_id: &str,
     ed_seed: [u8; 32],
-    mtls_cfg: &MtlsConfig,
+    client: &reqwest::Client,
     metrics: &Arc<LockFreeMetrics>,
     dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
+    mut retry_tracker: Option<&mut DtnRetryTracker>,
 ) -> StoreResult<S2SyncCycleStats> {
     let urgent_since_seq = get_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY).await?;
     let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db, urgent_since_seq).await?;
@@ -498,18 +524,22 @@ pub async fn run_s2_sync_cycle_with_store(
         });
     }
 
-    let client = build_federation_http_client(mtls_cfg)?;
     let now_epoch = now_epoch_secs();
     for ev in outbox_events {
         if ev.urgent && !dtn_queue.any(|queued| queued.seq == ev.seq) {
-            let _ = dtn_queue.enqueue(
+            if let Err(err) = dtn_queue.enqueue(
                 StoreCarryBundle {
                     payload: ev,
                     expiry_epoch: now_epoch.saturating_add(3600),
                     urgent: true,
                 },
                 now_epoch,
-            );
+            ) && matches!(err, CrdtError::CapacityFull)
+            {
+                metrics
+                    .dtn_shed_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -622,12 +652,34 @@ pub async fn run_s2_sync_cycle_with_store(
         }
     }
 
-    // 2. Push urgente da fila DTN StoreCarryQueue (lote reduzido sob restrição solar)
+    // 2. Push urgente da fila DTN StoreCarryQueue (lote reduzido sob restrição solar,
+    // respeitando janela de backoff e orçamento de retentativas)
     let mut popped_bundles = Vec::new();
-    while let Some(bundle) = dtn_queue.pop_ready(now_epoch) {
-        popped_bundles.push(bundle);
+    let mut deferred_bundles = Vec::new();
+    let max_scan = dtn_queue.len();
+    for _ in 0..max_scan {
         if popped_bundles.len() >= push_batch_cap {
             break;
+        }
+        let Some(bundle) = dtn_queue.pop_ready(now_epoch) else {
+            break;
+        };
+        let ready = retry_tracker
+            .as_deref()
+            .is_none_or(|rt| rt.is_ready(bundle.payload.seq, now_epoch));
+        if ready {
+            popped_bundles.push(bundle);
+        } else {
+            deferred_bundles.push(bundle);
+        }
+    }
+    for bundle in deferred_bundles {
+        if let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
+            && matches!(err, CrdtError::CapacityFull)
+        {
+            metrics
+                .dtn_shed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if !popped_bundles.is_empty() {
@@ -652,20 +704,96 @@ pub async fn run_s2_sync_cycle_with_store(
         // um par isolado/inoperante não bloqueia a fila urgente dos pares saudáveis, e pares
         // desconectados recuperam integralmente os eventos via pull incremental na reconexão.
         if delivered_to_any_peer {
-            let max_delivered_seq = popped_bundles
-                .iter()
-                .map(|b| b.payload.seq)
-                .max()
-                .unwrap_or(0);
+            let mut max_delivered_seq = 0_i64;
+            for b in &popped_bundles {
+                max_delivered_seq = max_delivered_seq.max(b.payload.seq);
+                if let Some(rt) = retry_tracker.as_deref_mut() {
+                    rt.entries.remove(&b.payload.seq);
+                }
+            }
             advance_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY, max_delivered_seq).await?;
         } else {
+            let mut max_shed_seq: Option<i64> = None;
             for bundle in popped_bundles {
-                let _ = dtn_queue.enqueue(bundle, now_epoch);
+                let seq = bundle.payload.seq;
+                if now_epoch >= bundle.expiry_epoch {
+                    if let Some(rt) = retry_tracker.as_deref_mut() {
+                        rt.entries.remove(&seq);
+                    }
+                    metrics
+                        .dtn_shed_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    max_shed_seq = Some(max_shed_seq.map_or(seq, |m| m.max(seq)));
+                    continue;
+                }
+                let exhausted = if let Some(rt) = retry_tracker.as_deref_mut() {
+                    let count = rt.entries.get(&seq).map(|(c, _)| *c).unwrap_or(0) + 1;
+                    if count >= MAX_DTN_PUSH_RETRIES {
+                        rt.entries.remove(&seq);
+                        true
+                    } else {
+                        let shift = count.saturating_sub(1).min(5);
+                        let backoff_secs = (15_u64 << shift).min(MAX_DTN_BACKOFF_SECS);
+                        rt.entries.insert(seq, (count, now_epoch.saturating_add(backoff_secs)));
+                        false
+                    }
+                } else {
+                    false
+                };
+                if exhausted {
+                    metrics
+                        .dtn_shed_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    max_shed_seq = Some(max_shed_seq.map_or(seq, |m| m.max(seq)));
+                } else if let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
+                    && matches!(err, CrdtError::CapacityFull)
+                {
+                    metrics
+                        .dtn_shed_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if let Some(shed_seq) = max_shed_seq {
+                advance_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY, shed_seq).await?;
             }
         }
     }
 
     Ok(stats)
+}
+
+/// Wrapper que reutiliza um `reqwest::Client` já construído sem rastreamento explícito de backoff DTN.
+pub async fn run_s2_sync_cycle_with_client(
+    db: &CivicSqlDb,
+    oltp: Option<&dyn CivicOltpStore>,
+    node_id: &str,
+    ed_seed: [u8; 32],
+    client: &reqwest::Client,
+    metrics: &Arc<LockFreeMetrics>,
+    dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
+) -> StoreResult<S2SyncCycleStats> {
+    run_s2_sync_cycle_with_client_and_retries(
+        db, oltp, node_id, ed_seed, client, metrics, dtn_queue, None,
+    )
+    .await
+}
+
+/// Executa um ciclo completo de pull S2 de pares configurados e push urgente via `StoreCarryQueue`
+/// sobre [`CivicSqlDb`] e (opcionalmente) [`CivicOltpStore`].
+pub async fn run_s2_sync_cycle_with_store(
+    db: &CivicSqlDb,
+    oltp: Option<&dyn CivicOltpStore>,
+    node_id: &str,
+    ed_seed: [u8; 32],
+    mtls_cfg: &MtlsConfig,
+    metrics: &Arc<LockFreeMetrics>,
+    dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
+) -> StoreResult<S2SyncCycleStats> {
+    let client = build_federation_http_client(mtls_cfg)?;
+    run_s2_sync_cycle_with_client_and_retries(
+        db, oltp, node_id, ed_seed, &client, metrics, dtn_queue, None,
+    )
+    .await
 }
 
 /// Executa um ciclo S2 usando apenas [`CivicSqlDb`] (SQLite ou PostgreSQL).
@@ -904,6 +1032,132 @@ mod tests {
         assert_eq!(stats_solar.pushed_events, 1);
         assert_eq!(stats_solar.unreachable_peers_ratio_ppm, 0);
         assert_eq!(metrics.anchors_active.load(Ordering::Relaxed), 1);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn s2_two_peer_pull_convergence_and_dtn_retry_budget_shed() {
+        use axum::{Router, routing::{get, post}};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("capiba_s2_conv_shed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("node_a.db");
+        {
+            let conn = capiba_store::db::open_connection(&db_path).expect("open sqlite");
+            capiba_store::db::init_schema(&conn).expect("schema");
+        }
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("db");
+
+        let peer_seed = [0x22_u8; 32];
+        let peer_sk = SigningKey::from_bytes(&peer_seed);
+        let peer_pk_hex = hex::encode(peer_sk.verifying_key().to_bytes());
+        let peer_event_db_tmp = tmp.join("peer_b.db");
+        let peer_ev = {
+            let conn = capiba_store::db::open_connection(&peer_event_db_tmp).expect("peer db");
+            capiba_store::db::init_schema(&conn).expect("peer schema");
+            emit_outbox_event(
+                &conn,
+                "peer-b",
+                &peer_seed,
+                "municipality_activated",
+                "br-pe-olinda",
+                "nk-conv-1",
+                &json!({"territory_id": "br-pe-olinda", "name": "Olinda"}),
+                false,
+            )
+            .expect("peer outbox")
+        };
+        let peer_ev_clone = peer_ev.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/federation/events",
+                get(move || {
+                    let ev = peer_ev_clone.clone();
+                    async move { axum::Json(serde_json::json!({ "events": [ev] })) }
+                }),
+            )
+            .route(
+                "/api/federation/events/push",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({ "detail": "down" })),
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        db.execute_async(
+            "INSERT INTO federation_peers (node_id, base_url, role, ed25519_pubkey_hex, status, last_seen_at)
+             VALUES ('peer-b', ?1, 'guardian', ?2, 'active', '2026-01-01T00:00:00+00:00')",
+            &[
+                SqlParam::Text(format!("http://{addr}")),
+                SqlParam::Text(peer_pk_hex),
+            ],
+        )
+        .await
+        .expect("insert peer");
+        db.execute_async(
+            "INSERT INTO federation_outbox_events (
+                origin_node_id, origin_seq, event_id, event_type, entity_id,
+                natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
+             ) VALUES ('node-a', 1, 'ev-urg-1', 'signal', 'ent-1', 'nk-1', '{}', '{}', 1, '2026-01-01T00:00:00+00:00', '')",
+            &[],
+        )
+        .await
+        .expect("insert urgent");
+
+        let client = build_federation_http_client(&MtlsConfig::default()).expect("client");
+        let metrics = Arc::new(LockFreeMetrics::new());
+        let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(16, 12).expect("queue");
+        let mut tracker = DtnRetryTracker::default();
+
+        // Fail 1 records failure_count == 1 and schedules backoff in tracker; pull fetches peer-b's event cursor!
+        let st1 = run_s2_sync_cycle_with_client_and_retries(
+            &db,
+            None,
+            "node-a",
+            [7_u8; 32],
+            &client,
+            &metrics,
+            &mut dtn_queue,
+            Some(&mut tracker),
+        )
+        .await
+        .expect("cycle 1");
+        assert_eq!(st1.pulled_events, 1);
+        assert_eq!(st1.equivocations_detected, 0);
+        assert_eq!(get_peer_cursor_db(&db, "peer-b").await.expect("peer cursor"), peer_ev.seq);
+        assert_eq!(tracker.failure_count(1), 1);
+
+        // Expire retry window manually to drive budget exhaustion -> sheds bundle and increments dtn_shed_total.
+        for _ in 1..MAX_DTN_PUSH_RETRIES {
+            tracker.entries.insert(1, (tracker.failure_count(1), 0));
+            let _ = run_s2_sync_cycle_with_client_and_retries(
+                &db,
+                None,
+                "node-a",
+                [7_u8; 32],
+                &client,
+                &metrics,
+                &mut dtn_queue,
+                Some(&mut tracker),
+            )
+            .await
+            .expect("retry cycle");
+        }
+        assert_eq!(dtn_queue.len(), 0);
+        assert_eq!(metrics.dtn_shed_total.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);

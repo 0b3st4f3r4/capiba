@@ -13,6 +13,35 @@ use serde_json::{Value, json};
 
 use crate::security::ValidatedLlmEndpoint;
 
+/// Lê resposta HTTP JSON em streaming com teto estrito de bytes (`max_bytes`) antes de desserializar.
+pub(crate) async fn read_json_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("payload exceeded {max_bytes} bytes limit ({len} bytes)"));
+    }
+    let cap_hint = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap_hint);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("chunk read error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("payload exceeded {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("json parse error: {e}"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProtocol {
@@ -585,9 +614,11 @@ pub async fn invoke_llm(req: &LlmCallRequest) -> StoreResult<LlmCallResponse> {
         return Err(map_upstream_status(req.provider, status));
     }
 
-    let raw_json: Value = resp.json().await.map_err(|_| {
-        StoreError::BadRequest(format!("Resposta inválida recebida da API {label}."))
-    })?;
+    let raw_json: Value = read_json_response_capped(resp, 512 * 1024)
+        .await
+        .map_err(|_| {
+            StoreError::BadRequest(format!("Resposta inválida ou excedida da API {label}."))
+        })?;
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
 
     let content = match protocol {

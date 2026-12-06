@@ -30,9 +30,9 @@ use crate::federation_client::{
     DistributedFrostCeremonyInput, DistributedFrostCeremonyOutcome, FederationClientConfig,
     FederationHttpClient,
 };
-use crate::mtls::MtlsConfig;
+use crate::mtls::{MtlsConfig, build_federation_http_client};
 use crate::state::FederationRuntime;
-use crate::sync::run_s2_sync_cycle_with_store;
+use crate::sync::{DtnRetryTracker, run_s2_sync_cycle_with_client_and_retries};
 
 pub const DEFAULT_MERKLE_ANCHOR_PATH: &str = "data/merkle_anchors.jsonl";
 
@@ -524,35 +524,59 @@ pub fn spawn_background_jobs_with_store(
             "Sincronizador periódico S2 (pull + StoreCarryQueue push) habilitado"
         );
         handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
+            let client = match build_federation_http_client(&ctx.mtls) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Falha ao construir cliente mTLS único do sincronizador S2");
+                    return;
+                }
+            };
             let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
                 StoreCarryQueue::new(256, 192).expect("valid StoreCarryQueue bounds");
+            let mut retry_tracker = DtnRetryTracker::default();
+            let node_hash = sha256_hex(ctx.node_id.as_bytes());
+            let node_seed_byte = node_hash.as_bytes().first().copied().unwrap_or(0);
+            let mut consecutive_failures: u32 = 0;
+            let mut tick_idx: u64 = 0;
             loop {
-                ticker.tick().await;
-                match run_s2_sync_cycle_with_store(
+                let jitter_ms = (u64::from(node_seed_byte)
+                    .wrapping_mul(17)
+                    .wrapping_add(tick_idx.wrapping_mul(37)))
+                    % (interval_secs.clamp(1, 15) * 200);
+                let backoff_mult = 1_u64 << consecutive_failures.min(2);
+                let wait_secs = interval_secs.saturating_mul(backoff_mult).min(300);
+                tokio::time::sleep(Duration::from_secs(wait_secs) + Duration::from_millis(jitter_ms)).await;
+                tick_idx = tick_idx.wrapping_add(1);
+                match run_s2_sync_cycle_with_client_and_retries(
                     &db_s2,
                     Some(oltp_s2.as_ref()),
                     &ctx.node_id,
                     ctx.ed_seed,
-                    &ctx.mtls,
+                    &client,
                     &ctx.metrics,
                     &mut dtn_queue,
+                    Some(&mut retry_tracker),
                 )
                 .await
                 {
-                    Ok(stats) if stats.pulled_events > 0 || stats.pushed_events > 0 => {
-                        tracing::info!(
-                            pulled = stats.pulled_events,
-                            pushed = stats.pushed_events,
-                            equivocations = stats.equivocations_detected,
-                            "Ciclo S2 concluído"
-                        );
+                    Ok(stats) => {
+                        consecutive_failures = 0;
+                        if stats.pulled_events > 0 || stats.pushed_events > 0 {
+                            tracing::info!(
+                                pulled = stats.pulled_events,
+                                pushed = stats.pushed_events,
+                                equivocations = stats.equivocations_detected,
+                                "Ciclo S2 concluído"
+                            );
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
-                        tracing::warn!(error = %e, "Erro no ciclo de sincronização S2");
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        tracing::warn!(
+                            error = %e,
+                            consecutive_failures,
+                            "Erro no ciclo de sincronização S2"
+                        );
                     }
                 }
             }

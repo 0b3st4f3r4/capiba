@@ -7,7 +7,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use capiba_store::ledger_repo::{CheckpointProofBundle, LedgerCheckpointOut};
+use capiba_store::ledger_repo::{
+    CheckpointProofBundle, LedgerCheckpointOut, verify_checkpoint_hybrid_sig,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,6 +30,9 @@ pub async fn ledger_verify_handler(
 ) -> ApiResult<Json<Value>> {
     let cp = state.oltp.latest_checkpoint().await?;
     let proof_url = cp.as_ref().map(|c| format!("/api/ledger/proof/{}", c.id));
+    let sig_valid = cp
+        .as_ref()
+        .and_then(|c| verify_checkpoint_hybrid_sig(c, &state.keypair));
     if q.full == Some(true) {
         let res = state.oltp.verify_full_chain().await?;
         Ok(Json(json!({
@@ -37,22 +42,54 @@ pub async fn ledger_verify_handler(
             "verify_mode": "full",
             "last_entry_hash": res.last_entry_hash,
             "error": res.error,
+            "checkpoint_signature_valid": sig_valid,
             "latest_checkpoint": cp,
             "latest_checkpoint_proof_url": proof_url,
         })))
     } else {
-        let res = state.oltp.verify_incremental_from_checkpoint().await?;
-        Ok(Json(json!({
-            "valid": res.valid,
-            "checked_entries": res.checked_entries,
-            "delta_checked_entries": res.delta_checked_entries,
-            "verify_mode": res.verify_mode,
-            "checkpoint_seq_end": res.checkpoint_seq_end,
-            "last_entry_hash": res.last_entry_hash,
-            "error": res.error,
-            "latest_checkpoint": cp,
-            "latest_checkpoint_proof_url": proof_url,
-        })))
+        match (&cp, sig_valid) {
+            (_, Some(false)) => Ok(Json(json!({
+                "valid": false,
+                "checked_entries": 0,
+                "delta_checked_entries": 0,
+                "verify_mode": "incremental_checkpoint_rejected",
+                "checkpoint_seq_end": cp.as_ref().map(|c| c.seq_end),
+                "last_entry_hash": Value::Null,
+                "error": "Assinatura híbrida PQC do checkpoint inválida.",
+                "checkpoint_signature_valid": false,
+                "latest_checkpoint": cp,
+                "latest_checkpoint_proof_url": proof_url,
+            }))),
+            (Some(_), Some(true)) => {
+                let res = state.oltp.verify_incremental_from_checkpoint().await?;
+                Ok(Json(json!({
+                    "valid": res.valid,
+                    "checked_entries": res.checked_entries,
+                    "delta_checked_entries": res.delta_checked_entries,
+                    "verify_mode": res.verify_mode,
+                    "checkpoint_seq_end": res.checkpoint_seq_end,
+                    "last_entry_hash": res.last_entry_hash,
+                    "error": res.error,
+                    "checkpoint_signature_valid": true,
+                    "latest_checkpoint": cp,
+                    "latest_checkpoint_proof_url": proof_url,
+                })))
+            }
+            _ => {
+                let res = state.oltp.verify_full_chain().await?;
+                Ok(Json(json!({
+                    "valid": res.valid,
+                    "checked_entries": res.checked_entries,
+                    "delta_checked_entries": res.checked_entries,
+                    "verify_mode": "full_fallback_unsigned_or_missing_checkpoint",
+                    "last_entry_hash": res.last_entry_hash,
+                    "error": res.error,
+                    "checkpoint_signature_valid": sig_valid,
+                    "latest_checkpoint": cp,
+                    "latest_checkpoint_proof_url": proof_url,
+                })))
+            }
+        }
     }
 }
 

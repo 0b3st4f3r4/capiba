@@ -368,7 +368,7 @@ pub struct FederationRuntime {
     pub overlay: HyParViewOverlay,
     pub nonce_store: SingleUseNonceStore,
     pub solar_watchdog: SolarWatchdogEngine,
-    pub custody_ledger: CustodyLedger,
+    pub custody_ledger: Arc<CustodyLedger>,
     pub care_ledger: AllostaticCareLedger,
     pub metrics: Arc<LockFreeMetrics>,
     pub frost_threshold: u16,
@@ -470,17 +470,19 @@ impl FederationRuntime {
         let pqc_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
 
         let metrics = Arc::new(LockFreeMetrics::new());
-        let custody_ledger = CustodyLedger::open_with_key(custody_path, custody_mac_key)
-            .map_err(|e| StoreError::Crypto(format!("Falha ao abrir CustodyLedger: {e}")))?;
+        let custody_ledger = Arc::new(
+            CustodyLedger::open_with_key(custody_path, custody_mac_key)
+                .map_err(|e| StoreError::Crypto(format!("Falha ao abrir CustodyLedger: {e}")))?,
+        );
         let overlay = HyParViewOverlay::new(16, 64)
             .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar HyParView: {e}")))?;
         let solar_watchdog = SolarWatchdogEngine::new_hydrated_from_custody(
             SolarWatchdogConfig::default_calibrated(),
-            &custody_ledger,
+            custody_ledger.as_ref(),
             &metrics,
         )
         .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar SolarWatchdog: {e}")))?;
-        let care_ledger = AllostaticCareLedger::load_from_custody(&custody_ledger, "default")
+        let care_ledger = AllostaticCareLedger::load_from_custody(custody_ledger.as_ref(), "default")
             .map_err(|e| StoreError::Crypto(format!("Falha ao hidratar AllostaticCareLedger: {e}")))?
             .unwrap_or_else(|| AllostaticCareLedger::new(1_000_000));
 
@@ -530,6 +532,7 @@ pub struct AppState {
     pub keypair: Arc<HybridKeypair>,
     pub ed_signing_seed_bytes: [u8; 32],
     pub metrics: Arc<LockFreeMetrics>,
+    pub custody_ledger: Arc<CustodyLedger>,
     pub federation: Arc<Mutex<FederationRuntime>>,
     pub oltp: Arc<dyn CivicOltpStore>,
     pub identity_store: Option<Arc<dyn IdentityVaultStore>>,
@@ -864,11 +867,11 @@ impl AppState {
             &keypair.public_key_info().key_fingerprint_sha256[..12]
         );
         let federation = FederationRuntime::open_shared(&custody_path, signing_seed)?;
-        let metrics = {
+        let (metrics, custody_ledger) = {
             let rt = federation
                 .lock()
                 .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-            Arc::clone(&rt.metrics)
+            (Arc::clone(&rt.metrics), Arc::clone(&rt.custody_ledger))
         };
         let oltp: Arc<dyn CivicOltpStore> =
             Arc::new(SqliteCivicStore::new(db_path.clone(), role.is_read_replica()));
@@ -903,6 +906,7 @@ impl AppState {
             keypair,
             ed_signing_seed_bytes,
             metrics,
+            custody_ledger,
             federation,
             oltp,
             identity_store,

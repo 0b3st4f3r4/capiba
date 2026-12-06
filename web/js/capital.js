@@ -373,10 +373,13 @@ export async function loadSilentHighValueAuditQueue() {
         : Boolean(bunch?.bunching_alert);
       const brier = diag.s3star_brier || null;
       const ratePct = ((Number(diag.spot_check_rate_ppm ?? 50_000)) / 10_000).toFixed(1);
+      const multWarn = bunch?.multiplicity_warning
+        ? ` · multiplicidade (${escapeHtml(bunch.alerted_territories_n ?? 0)}/${escapeHtml(bunch.quorum_territories_n ?? 0)} municípios em alerta)`
+        : "";
       const bunchStr = bunch
         ? bunch.just_below_share_ppm != null
-          ? `${(Number(bunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo na banda [80%..120%] (${bunch.just_below_n}/${bunch.evaluated_band_n})${bunch.single_entity_concentration_warning ? " · 1 único fornecedor" : ""}`
-          : `Quórum Codd insuficiente na banda [80%..120%] (${bunch.evaluated_band_n}/${bunch.min_quorum})`
+          ? `${(Number(bunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo na banda [80%..120%] (${bunch.just_below_n}/${bunch.evaluated_band_n})${bunch.single_entity_concentration_warning ? " · 1 único fornecedor" : ""}${multWarn}`
+          : `Quórum Codd insuficiente na banda [80%..120%] (${bunch.evaluated_band_n}/${bunch.min_quorum})${multWarn}`
         : "Indisponível";
       const localBunchSuffix = activeTid
         ? localBunch
@@ -393,11 +396,18 @@ export async function loadSilentHighValueAuditQueue() {
             )
             .join(" · ")}</div>`
         : "";
+      const spotCheckNote = brier?.spot_check_brier_ppm != null
+        ? ` · BS spot-check=${escapeHtml(fmtBrierPct(brier.spot_check_brier_ppm))}`
+        : brier?.spot_check_zero_event_upper_ppm != null
+          ? ` · BS spot-check suprimido (zero-eventos · teto 95% <= ${escapeHtml(fmtBrierPct(brier.spot_check_zero_event_upper_ppm))})`
+          : brier?.spot_check_low_sample_warning
+            ? " · BS spot-check suprimido (amostra < 10)"
+            : "";
       const brierNat = brier
-        ? `${escapeHtml(brier.positive_n ?? 0)} irregularidade(s) em ${escapeHtml(brier.sample_n ?? 0)} vistoria(s) · ${escapeHtml(brier.spot_check_n ?? 0)} spot-checks / ${escapeHtml(brier.targeted_n ?? 0)} direcionadas · ${brier.beats_climatology ? "supera climatologia" : "não supera climatologia"}${brier.spot_check_brier_ppm != null ? ` · BS spot-check=${escapeHtml(fmtBrierPct(brier.spot_check_brier_ppm))}` : ""}`
+        ? `${escapeHtml(brier.positive_n ?? 0)} irregularidade(s) em ${escapeHtml(brier.sample_n ?? 0)} vistoria(s) · ${escapeHtml(brier.spot_check_n ?? 0)} spot-checks / ${escapeHtml(brier.targeted_n ?? 0)} direcionadas · ${brier.beats_climatology ? "supera climatologia" : "não supera climatologia"}${spotCheckNote}`
         : "";
       const brierStr = brier
-        ? `${brierNat} · BS=${escapeHtml(fmtBrierPct(brier.brier_ppm))} · REL=${escapeHtml(fmtBrierPct(brier.reliability_ppm))} · RES=${escapeHtml(fmtBrierPct(brier.resolution_ppm))} · UNC=${escapeHtml(fmtBrierPct(brier.uncertainty_ppm))}${brier.binary_alert_regime ? " · regime binário ex-ante" : ""}${brier.low_sample_warning ? " · amostra < 10" : ""}${brier.verification_bias_warning ? " · viés de seleção direcionada" : ""}${brier.lookahead_excluded_n > 0 ? ` · ${escapeHtml(brier.lookahead_excluded_n)} excluída(s) pós-vistoria` : ""}`
+        ? `${brierNat} · BS=${escapeHtml(fmtBrierPct(brier.brier_ppm))} · REL=${escapeHtml(fmtBrierPct(brier.reliability_ppm))} · RES=${escapeHtml(fmtBrierPct(brier.resolution_ppm))} · UNC=${escapeHtml(fmtBrierPct(brier.uncertainty_ppm))}${brier.binary_alert_regime ? " · regime binário ex-ante" : ""}${brier.low_sample_warning ? " · amostra < 10" : ""}${brier.spot_check_low_sample_warning ? " · spot-check n < 10" : ""}${brier.spot_check_reconstructed_ex_post ? " · reconstruído ex-post" : ""}${brier.verification_bias_warning ? " · viés de seleção direcionada" : ""}${brier.lookahead_excluded_n > 0 ? ` · ${escapeHtml(brier.lookahead_excluded_n)} excluída(s) pós-vistoria` : ""}`
         : "Sem vistorias S3* concluídas para Murphy Brier";
       const splitsListHtml = scopedSplits.length
         ? `<div class="item-meta" style="margin-top:0.25rem;">Fracionamento (Lei 14.133): ${scopedSplits

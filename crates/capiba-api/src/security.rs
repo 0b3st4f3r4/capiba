@@ -47,6 +47,61 @@ pub const DEFAULT_ALLOWED_ORIGINS: [&str; 4] = [
     "https://www.capiba.org",
 ];
 
+pub const DEFAULT_TRUSTED_PROXIES: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpCidr {
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((ip_s, pfx_s)) = trimmed.split_once('/') {
+            let addr = ip_s.trim().parse::<IpAddr>().ok()?;
+            let prefix_len = pfx_s.trim().parse::<u8>().ok()?;
+            let max_bits = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            (prefix_len <= max_bits).then_some(Self { addr, prefix_len })
+        } else {
+            let addr = trimmed.parse::<IpAddr>().ok()?;
+            let prefix_len = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Some(Self { addr, prefix_len })
+        }
+    }
+
+    pub fn contains(&self, candidate: IpAddr) -> bool {
+        match (self.addr, candidate) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix_len == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - self.prefix_len)
+                };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix_len == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - self.prefix_len)
+                };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
 const WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 2048;
 
@@ -54,10 +109,13 @@ const MAX_TRACKED_KEYS: usize = 2048;
 pub struct SecurityConfig {
     pub hsts_enabled: bool,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpCidr>,
     pub rate_limit_write_per_min: u32,
     pub rate_limit_read_per_min: u32,
     pub rate_limit_static_per_min: u32,
     pub rate_limit_federation_per_min: u32,
+    pub rate_limit_assistant_per_min: u32,
+    pub rate_limit_web_search_per_min: u32,
     pub allowed_origins: Vec<String>,
 }
 
@@ -66,10 +124,16 @@ impl Default for SecurityConfig {
         Self {
             hsts_enabled: false,
             trust_proxy: false,
+            trusted_proxies: DEFAULT_TRUSTED_PROXIES
+                .iter()
+                .filter_map(|s| IpCidr::parse(s))
+                .collect(),
             rate_limit_write_per_min: 60,
             rate_limit_read_per_min: 600,
             rate_limit_static_per_min: 2400,
             rate_limit_federation_per_min: 600,
+            rate_limit_assistant_per_min: 12,
+            rate_limit_web_search_per_min: 30,
             allowed_origins: DEFAULT_ALLOWED_ORIGINS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -79,6 +143,10 @@ impl Default for SecurityConfig {
 }
 
 impl SecurityConfig {
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+    }
+
     pub fn from_env_source(env: &EnvSource) -> Self {
         let allowed_origins: Vec<String> = env
             .get("CAPIBA_ALLOWED_ORIGINS")
@@ -96,13 +164,30 @@ impl SecurityConfig {
                     .map(|s| (*s).to_owned())
                     .collect()
             });
+        let trusted_proxies: Vec<IpCidr> = env
+            .get("CAPIBA_TRUSTED_PROXIES")
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(IpCidr::parse)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                DEFAULT_TRUSTED_PROXIES
+                    .iter()
+                    .filter_map(|s| IpCidr::parse(s))
+                    .collect()
+            });
         Self {
             hsts_enabled: env.get_bool("CAPIBA_HSTS_ENABLED", false),
             trust_proxy: env.get_bool("CAPIBA_TRUST_PROXY", false),
+            trusted_proxies,
             rate_limit_write_per_min: env.get_u32("CAPIBA_RATE_LIMIT_WRITE_PER_MIN", 60),
             rate_limit_read_per_min: env.get_u32("CAPIBA_RATE_LIMIT_READ_PER_MIN", 600),
             rate_limit_static_per_min: env.get_u32("CAPIBA_RATE_LIMIT_STATIC_PER_MIN", 2400),
             rate_limit_federation_per_min: env.get_u32("CAPIBA_RATE_LIMIT_FEDERATION_PER_MIN", 600),
+            rate_limit_assistant_per_min: env.get_u32("CAPIBA_RATE_LIMIT_ASSISTANT_PER_MIN", 12),
+            rate_limit_web_search_per_min: env.get_u32("CAPIBA_RATE_LIMIT_WEB_SEARCH_PER_MIN", 30),
             allowed_origins,
         }
     }
@@ -164,7 +249,11 @@ type RateBuckets = HashMap<(String, &'static str), BucketEntry>;
 /// `ServeDir` (tiles PMTiles/PWA) ou tráfego federado mTLS compartilhe cota com cidadãos.
 #[must_use]
 pub fn classify_rate_limit_category(method: &Method, path: &str) -> &'static str {
-    if path.starts_with("/api/federation/") {
+    if path == "/api/assistant/ask" {
+        "assistant"
+    } else if path == "/api/search/web" || path == "/api/web-search" {
+        "web_search"
+    } else if path.starts_with("/api/federation/") {
         "federation"
     } else if !path.starts_with("/api/")
         && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -202,6 +291,8 @@ impl RateLimiter {
             "read" => self.config.rate_limit_read_per_min,
             "static" => self.config.rate_limit_static_per_min,
             "federation" => self.config.rate_limit_federation_per_min,
+            "assistant" => self.config.rate_limit_assistant_per_min,
+            "web_search" => self.config.rate_limit_web_search_per_min,
             _ => self.config.rate_limit_write_per_min,
         }
     }
@@ -279,18 +370,33 @@ impl RateLimiter {
     }
 
     fn extract_client_ip(&self, req: &Request) -> String {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
         if self.config.trust_proxy
+            && peer_ip.is_none_or(|ip| self.config.is_trusted_proxy(ip))
             && let Some(xff) = req
                 .headers()
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next().map(str::trim)
-            && !first.is_empty()
         {
-            return first.to_owned();
+            let hops: Vec<IpAddr> = xff
+                .split(',')
+                .rev()
+                .filter_map(|raw| raw.trim().parse::<IpAddr>().ok())
+                .collect();
+            for hop in &hops {
+                if !self.config.is_trusted_proxy(*hop) {
+                    return hop.to_string();
+                }
+            }
+            if let Some(first_hop) = hops.last() {
+                return first_hop.to_string();
+            }
         }
-        if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            return addr.ip().to_string();
+        if let Some(ip) = peer_ip {
+            return ip.to_string();
         }
         String::from("local")
     }
@@ -361,6 +467,35 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
     }
 
     if problems.is_empty() {
+        let federation_active = env.get_u64("CAPIBA_S2_SYNC_INTERVAL_SECS", 0) > 0
+            || env.get_u64("CAPIBA_FEDERATION_CEREMONY_INTERVAL_SECS", 0) > 0
+            || env.get_u64("CAPIBA_SOLAR_POLL_INTERVAL_SECS", 0) > 0
+            || env
+                .get("CAPIBA_FEDERATION_PEERS")
+                .is_some_and(|s| !s.trim().is_empty())
+            || env
+                .get("CAPIBA_FEDERATION_COORDINATOR_URL")
+                .is_some_and(|s| !s.trim().is_empty())
+            || env.get_bool("CAPIBA_MTLS_REQUIRED", false);
+        if federation_active {
+            let mtls_cfg = crate::mtls::MtlsConfig::from_env_source(env);
+            let mut fed_problems: Vec<&'static str> = Vec::new();
+            if !mtls_cfg.mtls_required {
+                fed_problems.push("CAPIBA_MTLS_REQUIRED=true");
+            }
+            if !trust_proxy {
+                fed_problems.push("CAPIBA_TRUST_PROXY=true");
+            }
+            if mtls_cfg.allowed_fingerprints.is_empty() {
+                fed_problems.push("CAPIBA_MTLS_ALLOWED_FINGERPRINTS");
+            }
+            if !fed_problems.is_empty() {
+                return Err(format!(
+                    "Federação ativa em nó exposto ({trimmed}) exige mTLS estrito e proxy confiável (fail-closed): {}.",
+                    fed_problems.join(", ")
+                ));
+            }
+        }
         Ok(())
     } else {
         let exposure = if is_loopback {
@@ -1191,5 +1326,59 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(tiny_map.len(), 1);
+    }
+
+    #[test]
+    fn ip_cidr_xff_right_to_left_buckets_and_federation_posture() {
+        let cfg = SecurityConfig {
+            trust_proxy: true,
+            ..SecurityConfig::default()
+        };
+        let limiter = RateLimiter::new(cfg);
+
+        // XFF spoofing protection: right-to-left skips trusted proxy hops (`127.0.0.1`)
+        // and picks the first untrusted hop (`198.51.100.42`), ignoring forged left-most IP.
+        let mut req_xff = Request::builder().uri("/api/signals").body(axum::body::Body::empty()).unwrap();
+        req_xff.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 198.51.100.42, 127.0.0.1"),
+        );
+        req_xff.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        assert_eq!(limiter.extract_client_ip(&req_xff), "198.51.100.42");
+
+        // Direct untrusted peer cannot spoof XFF
+        let mut req_untrusted = Request::builder().uri("/api/signals").body(axum::body::Body::empty()).unwrap();
+        req_untrusted.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1"),
+        );
+        req_untrusted.extensions_mut().insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 50000))));
+        assert_eq!(limiter.extract_client_ip(&req_untrusted), "203.0.113.9");
+
+        assert_eq!(
+            classify_rate_limit_category(&Method::POST, "/api/assistant/ask"),
+            "assistant"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::GET, "/api/search/web"),
+            "web_search"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::GET, "/api/web-search"),
+            "web_search"
+        );
+
+        let missing_mtls = EnvSource::parse(&format!(
+            "CAPIBA_TRUST_PROXY=true\nCAPIBA_S2_SYNC_INTERVAL_SECS=30\n{}",
+            strong_secrets_prefix()
+        ));
+        assert!(validate_startup_secrets("0.0.0.0:8080", &missing_mtls).is_err());
+
+        let valid_fed = EnvSource::parse(&format!(
+            "CAPIBA_TRUST_PROXY=true\nCAPIBA_S2_SYNC_INTERVAL_SECS=30\nCAPIBA_MTLS_REQUIRED=true\nCAPIBA_MTLS_ALLOWED_FINGERPRINTS={}\n{}",
+            "aa".repeat(32),
+            strong_secrets_prefix()
+        ));
+        assert!(validate_startup_secrets("0.0.0.0:8080", &valid_fed).is_ok());
     }
 }

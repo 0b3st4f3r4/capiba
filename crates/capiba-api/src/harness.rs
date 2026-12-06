@@ -415,16 +415,25 @@ pub async fn build_territory_evidence_bundle(
                 for sig in dossier.signals.iter().take(5) {
                     let sref = format!("SIG:{}", sig.protocol_code);
                     valid_ref_ids.insert(sref.clone());
+                    let is_corroborated = sig.trust_tier != "logged"
+                        && (sig.citizen_corroborations > 0 || sig.org_corroborations > 0);
+                    let sig_fde = if is_corroborated {
+                        fde_summary.true_count += 1;
+                        FdeState::True
+                    } else {
+                        fde_summary.neither_gaps += 1;
+                        FdeState::Neither
+                    };
                     sources_consulted.push(EvidenceSourceRef {
                         ref_id: sref.clone(),
                         label: format!("Sinal comunitário {}", sig.protocol_code),
-                        fde: String::from(FdeState::True.as_str()),
+                        fde: String::from(sig_fde.as_str()),
                         sha256: None,
                     });
-                    fde_summary.true_count += 1;
                     context_lines.push(format!(
-                        "[{sref}] tier={}, estágio={}, corroborações={}c/{}osc: {}",
+                        "[{sref}] tier={}, fde={}, estágio={}, corroborações={}c/{}osc: {}",
                         sig.trust_tier,
+                        sig_fde.as_str(),
                         sig.current_escalation_stage,
                         sig.citizen_corroborations,
                         sig.org_corroborations,
@@ -1042,11 +1051,30 @@ pub async fn enrich_bundle_with_vector_lakehouse(
                 for hit in hits {
                     let ref_id = format!("VEC:{}", hit.ref_id);
                     bundle.valid_ref_ids.insert(ref_id.clone());
-                    let fde = match hit.provenance {
+                    let base_fde = match hit.provenance {
                         EvidenceProvenanceClass::OfficialPrimary
                         | EvidenceProvenanceClass::CorroboratedField => FdeState::True,
                         EvidenceProvenanceClass::UnverifiedLead => FdeState::Neither,
                     };
+                    let canon = canonical_evidence_ref_id(&ref_id);
+                    let mut fde = base_fde;
+                    for existing in &bundle.sources_consulted {
+                        if canonical_evidence_ref_id(&existing.ref_id) == canon {
+                            match existing.fde.as_str() {
+                                "both" => {
+                                    fde = FdeState::Both;
+                                    break;
+                                }
+                                "false" if !matches!(fde, FdeState::Both) => {
+                                    fde = FdeState::False;
+                                }
+                                "neither" if matches!(fde, FdeState::True) => {
+                                    fde = FdeState::Neither;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     bundle.sources_consulted.push(EvidenceSourceRef {
                         ref_id: ref_id.clone(),
                         label: format!("{} (#{}, v{})", col.as_str(), hit.rank_ordinal, dataset_version),
@@ -1058,10 +1086,11 @@ pub async fn enrich_bundle_with_vector_lakehouse(
                         "vec:v{dataset_version}:{embedding_spec_sha256}:{}",
                         hit.source_sha256_hex
                     ));
-                    if matches!(hit.provenance, EvidenceProvenanceClass::UnverifiedLead) {
-                        bundle.fde_summary.neither_gaps += 1;
-                    } else {
-                        bundle.fde_summary.true_count += 1;
+                    match fde {
+                        FdeState::Both => bundle.fde_summary.both_conflicts += 1,
+                        FdeState::False => bundle.fde_summary.false_count += 1,
+                        FdeState::Neither => bundle.fde_summary.neither_gaps += 1,
+                        FdeState::True => bundle.fde_summary.true_count += 1,
                     }
                 }
             }
@@ -1264,17 +1293,44 @@ pub fn verify_llm_output(
                 verified = false;
                 unverified_citations_blocked += 1;
             }
-            let evid = match c.evidentiality.as_deref() {
+            let mut evid = match c.evidentiality.as_deref() {
+                Some("web_external") => {
+                    verified = false;
+                    unverified_citations_blocked += 1;
+                    String::from("unverified")
+                }
                 Some(
                     "official_record"
                     | "community_signal"
                     | "contested_both"
                     | "archive_gap"
-                    | "deduction"
-                    | "web_external",
+                    | "deduction",
                 ) => c.evidentiality.unwrap_or_else(|| String::from("deduction")),
                 _ => String::from("deduction"),
             };
+            if verified && matches!(evid.as_str(), "official_record" | "community_signal") {
+                let mut has_conflict_or_false = false;
+                for r in &kept_refs {
+                    let canon = canonical_evidence_ref_id(r);
+                    if bundle.sources_consulted.iter().any(|s| {
+                        canonical_evidence_ref_id(&s.ref_id) == canon
+                            && matches!(s.fde.as_str(), "both" | "false")
+                    }) {
+                        has_conflict_or_false = true;
+                        break;
+                    }
+                }
+                if has_conflict_or_false {
+                    evid = String::from("contested_both");
+                } else if evid == "official_record"
+                    && !kept_refs.is_empty()
+                    && kept_refs
+                        .iter()
+                        .all(|r| canonical_evidence_ref_id(r).starts_with("SIG:"))
+                {
+                    evid = String::from("community_signal");
+                }
+            }
             evidential_claims.push(EvidentialClaim {
                 text: c.text,
                 evidentiality: if verified {
@@ -1322,16 +1378,20 @@ pub fn verify_llm_output(
     let skeleton_ok =
         !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
 
-    let both_ref_ids: HashSet<&str> = bundle
+    let both_ref_ids: HashSet<String> = bundle
         .sources_consulted
         .iter()
         .filter(|s| s.fde == FdeState::Both.as_str())
-        .map(|s| s.ref_id.as_str())
+        .map(|s| canonical_evidence_ref_id(&s.ref_id))
         .collect();
-    let cited_verified_refs: HashSet<&str> = evidential_claims
+    let cited_verified_refs: HashSet<String> = evidential_claims
         .iter()
         .filter(|c| c.verified)
-        .flat_map(|c| c.source_refs.iter().map(String::as_str))
+        .flat_map(|c| {
+            c.source_refs
+                .iter()
+                .map(|r| canonical_evidence_ref_id(r))
+        })
         .collect();
     let has_verified_both_coverage = if !both_ref_ids.is_empty() {
         both_ref_ids.iter().all(|r| cited_verified_refs.contains(r))
@@ -1464,7 +1524,7 @@ fn build_harness_report_from_bundle(
         &hash_refs,
     );
 
-    let mut distinct_verified_refs: HashSet<&str> = HashSet::new();
+    let mut distinct_verified_refs: HashSet<String> = HashSet::new();
     let mut echo_claims_count = 0usize;
     for claim in &evidential_claims {
         if !claim.verified || claim.source_refs.is_empty() {
@@ -1472,7 +1532,7 @@ fn build_harness_report_from_bundle(
         }
         let mut gained_new = false;
         for r in &claim.source_refs {
-            if distinct_verified_refs.insert(r.as_str()) {
+            if distinct_verified_refs.insert(canonical_evidence_ref_id(r)) {
                 gained_new = true;
             }
         }
@@ -2068,4 +2128,135 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn canonical_refs_dedup_aliases_and_enforce_evidentiality_ceiling() {
+        assert_eq!(canonical_evidence_ref_id("VEC:CTR:c-10"), "CONTRACT:c-10");
+        assert_eq!(canonical_evidence_ref_id("CTR:c-10"), "CONTRACT:c-10");
+        assert_eq!(canonical_evidence_ref_id("CONTRACT:c-10"), "CONTRACT:c-10");
+        assert_eq!(canonical_evidence_ref_id("VEC:PROV:br-pe-recife:siconfi"), "PROV:siconfi");
+        assert_eq!(canonical_evidence_ref_id("PROV:br-pe-recife:siconfi"), "PROV:siconfi");
+
+        let mut bundle = EvidenceBundle {
+            territory_id: Some(String::from("br-pe-recife")),
+            territory_label: String::from("Recife"),
+            context_lines: Vec::new(),
+            valid_ref_ids: [
+                "CONTRACT:c-10",
+                "VEC:CTR:c-10",
+                "SIG:CAP-001",
+                "DOSSIER:br-pe-recife",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            sources_consulted: vec![
+                EvidenceSourceRef {
+                    ref_id: String::from("CONTRACT:c-10"),
+                    label: String::from("Contrato c-10"),
+                    fde: String::from("both"),
+                    sha256: None,
+                },
+                EvidenceSourceRef {
+                    ref_id: String::from("VEC:CTR:c-10"),
+                    label: String::from("Vetor c-10"),
+                    fde: String::from("both"),
+                    sha256: None,
+                },
+                EvidenceSourceRef {
+                    ref_id: String::from("SIG:CAP-001"),
+                    label: String::from("Sinal não corroborado"),
+                    fde: String::from("neither"),
+                    sha256: None,
+                },
+                EvidenceSourceRef {
+                    ref_id: String::from("DOSSIER:br-pe-recife"),
+                    label: String::from("Dossiê Recife"),
+                    fde: String::from("true"),
+                    sha256: None,
+                },
+            ],
+            fde_summary: FdeSummary {
+                true_count: 1,
+                false_count: 0,
+                neither_gaps: 1,
+                both_conflicts: 1,
+            },
+            fde_conflicts: vec![String::from("Conflito em c-10")],
+            archive_gaps: Vec::new(),
+            site_scores: [
+                Score::Missing,
+                Score::Missing,
+                Score::Present(800_000),
+                Score::Missing,
+                Score::Present(800_000),
+                Score::Present(800_000),
+                Score::Missing,
+            ],
+            instrument: Instrument::Incomplete(GuardSite::T1Framing),
+            bounds: Bounds {
+                lower_ppm: 800_000,
+                upper_ppm: 800_000,
+                capacity_ppm: DEFAULT_ACCEPT_PPM,
+            },
+            gov_channel_ok: true,
+            tools_used: 2,
+            max_tools: DEFAULT_MAX_TOOLS,
+            evidence_hashes: Vec::new(),
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            vital_halt_triggered: false,
+            survival_clock: SurvivalClockAssessment {
+                tts_seconds: 100,
+                ttr_seconds: Some(20),
+                ..SurvivalClockAssessment::default()
+            },
+            epistemic_blind_spot: None,
+            equivocation_certificates: Vec::new(),
+            seal_error: None,
+            regime: Regime::Quarantine(GuardSite::T1Framing),
+        };
+        seal_evidence_bundle(&mut bundle, false);
+
+        let llm_json = r#"{
+            "answer":"Contrato em conflito e sinal comunitário analisados.",
+            "claims":[
+                {"text":"Contrato c-10 pago vs campo.","evidentiality":"official_record","source_refs":["CONTRACT:c-10"]},
+                {"text":"Mesmo contrato via índice vetorial.","evidentiality":"official_record","source_refs":["VEC:CTR:c-10"]},
+                {"text":"Sinal cidadão rotulado incorretamente como registro oficial.","evidentiality":"official_record","source_refs":["SIG:CAP-001"]},
+                {"text":"Lacuna preservada.","evidentiality":"archive_gap","source_refs":["SIG:CAP-001"]}
+            ]
+        }"#;
+        let (_ans, rep) = verify_llm_output("Pergunta", llm_json, 15, &bundle);
+        assert_eq!(rep.distinct_verified_refs_count, 2, "CONTRACT:c-10 == VEC:CTR:c-10");
+        assert_eq!(rep.echo_claims_count, 2, "VEC:CTR:c-10 and duplicate SIG:CAP-001 are echoes");
+        assert_eq!(rep.evidential_claims[0].evidentiality, "contested_both");
+        assert_eq!(rep.evidential_claims[2].evidentiality, "community_signal");
+        assert_eq!(rep.evidential_claims[3].evidentiality, "archive_gap");
+        assert!(!rep.fde_conflict_omission_appended);
+
+        // `web_external` must be blocked as unverified!
+        let bad_web_json = r#"{
+            "answer":"Fonte externa.",
+            "claims":[{"text":"Web externa","evidentiality":"web_external","source_refs":["DOSSIER:br-pe-recife"]}]
+        }"#;
+        let (_ans_w, rep_w) = verify_llm_output("Pergunta", bad_web_json, 10, &bundle);
+        assert_eq!(rep_w.unverified_citations_blocked, 1);
+        assert!(!rep_w.evidential_claims[0].verified);
+    }
+}
+
+/// Normaliza IDs de referência para deduplicação canônica sem alterar o valor exibido em `claim.source_refs`.
+pub fn canonical_evidence_ref_id(ref_id: &str) -> String {
+    let trimmed = ref_id.trim();
+    let core = trimmed.strip_prefix("VEC:").unwrap_or(trimmed);
+    if let Some(rest) = core.strip_prefix("CTR:") {
+        return format!("CONTRACT:{rest}");
+    }
+    if let Some(rest) = core.strip_prefix("PROV:")
+        && let Some((_tid, src)) = rest.split_once(':')
+    {
+        return format!("PROV:{src}");
+    }
+    core.to_owned()
 }

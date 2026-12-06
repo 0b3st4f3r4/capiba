@@ -241,6 +241,13 @@ export function renderSelectedUfDetail(uf, info) {
     (v) => formatNumber(v),
     totalMunicipalities
   );
+  const idebFinaisSummaryHtml = fmtSummaryLine(
+    "IDEB AF estadual",
+    info?.ideb_finais_summary,
+    info?.avg_ideb_finais,
+    (v) => formatNumber(v),
+    totalMunicipalities
+  );
   const rendaSummaryHtml = fmtSummaryLine(
     "Renda per capita estadual",
     info?.renda_per_capita_summary,
@@ -256,6 +263,7 @@ export function renderSelectedUfDetail(uf, info) {
         <span class="badge badge-primary">${escapeHtml(info?.active_municipalities ?? activeInUf.length)} / ${escapeHtml(info?.total_municipalities ?? "—")} municípios ativos</span>
       </div>
       ${idebSummaryHtml}
+      ${idebFinaisSummaryHtml}
       ${rendaSummaryHtml}
       <div class="item-meta">
         Equipamentos: <strong>${escapeHtml(formatNumber(info?.facilities_count ?? 0))}</strong> ·

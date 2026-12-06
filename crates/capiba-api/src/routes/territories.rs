@@ -803,9 +803,28 @@ pub async fn community_org_rehab_vote_handler(
         "osc-rehab",
     )
     .await?;
+    let cur = state.oltp.get_osc_rehab_state(&oid).await?;
+    let server_vigil_ticks = if cur.phase == "pharmacovigilance" {
+        let tick_secs = std::env::var("CAPIBA_OSC_VIGIL_TICK_SECS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(86_400);
+        cur.pharmacovigilance_entered_at
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|entered| {
+                let elapsed = (chrono::Utc::now().timestamp() - entered.timestamp()).max(0);
+                (elapsed / tick_secs) as u64
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let _client_vigil_ticks_ignored = body.vigil_ticks;
     let rehab = state
         .oltp
-        .vote_osc_rehab_advance(&oid, &vid, body.vigil_ticks, action_nullifier.as_deref())
+        .vote_osc_rehab_advance(&oid, &vid, server_vigil_ticks, action_nullifier.as_deref())
         .await?;
     Ok(Json(rehab))
 }

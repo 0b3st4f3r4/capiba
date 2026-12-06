@@ -64,7 +64,7 @@ async fn oltp_ports_incremental_ledger_merkle_proof_and_rehab_route_work() {
 
     let cp_id = {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
-        let kp = HybridKeypair::from_seed_material("oltp-test-seed").expect("kp");
+        let kp = HybridKeypair::from_seed_material("oltp-seed").expect("kp");
         append_event(&conn, "test_before_cp", "e1", &json!({"step": 1}), None).expect("ev1");
         append_event(&conn, "test_before_cp", "e2", &json!({"step": 2}), None).expect("ev2");
         let cp = create_signed_checkpoint(&conn, Some("oltp-anchor"), Some(&kp), None).expect("cp");
@@ -74,8 +74,8 @@ async fn oltp_ports_incremental_ledger_merkle_proof_and_rehab_route_work() {
 
     let state = AppState::new(
         db_path.clone(),
-        static_dir,
-        web_dir,
+        static_dir.clone(),
+        web_dir.clone(),
         String::from("oltp-salt"),
         "oltp-seed",
     )
@@ -98,12 +98,28 @@ async fn oltp_ports_incremental_ledger_merkle_proof_and_rehab_route_work() {
     let (st, ver_inc) = send(&app, Method::GET, "/api/ledger/verify", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ver_inc["valid"], true);
+    assert_eq!(ver_inc["checkpoint_signature_valid"], true);
     assert_eq!(ver_inc["verify_mode"], "incremental");
     assert_eq!(ver_inc["delta_checked_entries"], 1);
     assert_eq!(
         ver_inc["latest_checkpoint_proof_url"],
         format!("/api/ledger/proof/{cp_id}")
     );
+
+    let wrong_state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("oltp-salt"),
+        "oltp-wrong-seed",
+    )
+    .expect("wrong state");
+    let wrong_app = create_router(wrong_state);
+    let (st_wrong, ver_wrong) = send(&wrong_app, Method::GET, "/api/ledger/verify", None).await;
+    assert_eq!(st_wrong, StatusCode::OK);
+    assert_eq!(ver_wrong["valid"], false);
+    assert_eq!(ver_wrong["checkpoint_signature_valid"], false);
+    assert_eq!(ver_wrong["verify_mode"], "incremental_checkpoint_rejected");
 
     let (st, ver_full) = send(&app, Method::GET, "/api/ledger/verify?full=true", None).await;
     assert_eq!(st, StatusCode::OK);

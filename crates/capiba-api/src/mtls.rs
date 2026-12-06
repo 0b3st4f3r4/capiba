@@ -179,6 +179,15 @@ pub fn verify_inbound_mtls(
         return Ok(None);
     }
 
+    if cfg.mtls_required && cfg.allowed_fingerprints.is_empty() {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Nenhuma impressão digital autorizada configurada em CAPIBA_MTLS_ALLOWED_FINGERPRINTS (fail-closed).",
+            ),
+        });
+    }
+
     let raw_fp = header_str(headers, HEADER_MTLS_FINGERPRINT);
     let raw_subj = header_str(headers, HEADER_MTLS_SUBJECT);
 

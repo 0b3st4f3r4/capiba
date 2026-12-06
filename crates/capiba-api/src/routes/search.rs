@@ -237,11 +237,11 @@ pub async fn web_search_handler(
         ))));
     }
 
-    let body: Value = match resp.json().await {
+    let body: Value = match crate::llm::read_json_response_capped(resp, 512 * 1024).await {
         Ok(v) => v,
         Err(_) => {
             return Ok(Json(fallback(String::from(
-                "Resposta instantânea sem resumo estruturado. Abra a busca completa no DuckDuckGo.",
+                "Resposta instantânea inválida ou excedida. Abra a busca completa no DuckDuckGo.",
             ))));
         }
     };

@@ -149,6 +149,10 @@ pub struct SurfaceVitalWiki {
     pub score_pct: Option<f64>,
     pub is_binding: bool,
     pub critical_vital_alert: bool,
+    #[serde(default)]
+    pub coordinates_fallback: bool,
+    #[serde(default)]
+    pub coordinates_source: String,
     pub biome_key: String,
     pub biome_name: String,
     pub koppen_code: String,
@@ -1996,11 +2000,19 @@ async fn load_or_fetch_external_wiki(
     };
 
     let ibge = info.ibge_code.as_deref().unwrap_or("");
-    let (ibge_res, wd_res, gbif_res) = tokio::join!(
-        fetch_ibge_regional_hierarchy(&client, ibge),
-        fetch_wikidata_city_facts(&client, ibge),
-        fetch_gbif_species_near(&client, info.lat, info.lon),
-    );
+    let (ibge_res, wd_res, gbif_res) = if info.is_capital_fallback {
+        let (ibge_res, wd_res) = tokio::join!(
+            fetch_ibge_regional_hierarchy(&client, ibge),
+            fetch_wikidata_city_facts(&client, ibge),
+        );
+        (ibge_res, wd_res, None)
+    } else {
+        tokio::join!(
+            fetch_ibge_regional_hierarchy(&client, ibge),
+            fetch_wikidata_city_facts(&client, ibge),
+            fetch_gbif_species_near(&client, info.lat, info.lon),
+        )
+    };
 
     let ptwiki_title = wd_res
         .as_ref()
@@ -2208,9 +2220,11 @@ pub async fn territory_wiki_handler(
     // Monta catálogo combinado de espécies (GBIF local real + espécies-chave científicas do bioma)
     let mut species: Vec<SpeciesEntry> = Vec::new();
     let mut seen_sci: HashSet<String> = HashSet::new();
-    for sp in &ext.gbif_species {
-        if seen_sci.insert(sp.scientific_name.to_ascii_lowercase()) {
-            species.push(sp.clone());
+    if !info.is_capital_fallback {
+        for sp in &ext.gbif_species {
+            if seen_sci.insert(sp.scientific_name.to_ascii_lowercase()) {
+                species.push(sp.clone());
+            }
         }
     }
     for (sci, common, group, kingdom, role, status) in biome_prof.species {
@@ -2232,7 +2246,12 @@ pub async fn territory_wiki_handler(
         }
     }
 
-    let species_source_note = if ext.gbif_live {
+    let species_source_note = if info.is_capital_fallback {
+        format!(
+            "Catálogo de referência do bioma {} (ICMBio/MMA). Ocorrências pontuais do GBIF foram omitidas porque este município usa coordenadas aproximadas da capital da UF ({}).",
+            biome_prof.name, info.coordinates_source
+        )
+    } else if ext.gbif_live {
         format!(
             "Combina {} espécie(s) com ocorrência georreferenciada no entorno da cidade (GBIF) com espécies-chave de referência do bioma {} (ICMBio/MMA).",
             ext.gbif_species.len(),
@@ -2376,6 +2395,8 @@ pub async fn territory_wiki_handler(
         source_url: ext.wikipedia_url.clone(),
         provenance_tier: if ext.section_climate.is_some() {
             String::from("community_wiki")
+        } else if info.is_capital_fallback {
+            String::from("uf_capital_fallback_approximate")
         } else {
             String::from("biome_reference")
         },
@@ -2400,6 +2421,8 @@ pub async fn territory_wiki_handler(
         source_url: ext.wikipedia_url.clone(),
         provenance_tier: if ext.section_vegetation.is_some() {
             String::from("community_wiki")
+        } else if info.is_capital_fallback {
+            String::from("uf_capital_fallback_approximate")
         } else {
             String::from("biome_reference")
         },
@@ -2427,6 +2450,8 @@ pub async fn territory_wiki_handler(
         source_url: ext.wikipedia_url.clone(),
         provenance_tier: if ext.section_hydrography.is_some() {
             String::from("community_wiki")
+        } else if info.is_capital_fallback {
+            String::from("uf_capital_fallback_approximate")
         } else {
             String::from("biome_reference")
         },
@@ -2451,6 +2476,8 @@ pub async fn territory_wiki_handler(
         source_url: ext.wikipedia_url.clone(),
         provenance_tier: if ext.section_geology.is_some() {
             String::from("community_wiki")
+        } else if info.is_capital_fallback {
+            String::from("uf_capital_fallback_approximate")
         } else {
             String::from("biome_reference")
         },
@@ -2626,7 +2653,7 @@ pub async fn territory_wiki_handler(
     };
 
     // Sínteses explícitas de como a Enciclopédia define cada uma das 3 Superfícies
-    let vital_implications = vec![
+    let mut vital_implications = vec![
         format!(
             "Bioma {} e clima {} definem a carga ambiental basal (estresse térmico, chuvas extremas ou estiagem) sobre saúde e infraestrutura.",
             biome_prof.name, koppen_code
@@ -2640,6 +2667,12 @@ pub async fn territory_wiki_handler(
             solar.day_length_label, solar.sunrise_local, solar.sunset_local
         ),
     ];
+    if info.is_capital_fallback {
+        vital_implications.push(format!(
+            "Aviso de granularidade territorial: coordenadas usam o centroide aproximado da capital da UF ({}); clima, hidrografia, relevo e efemérides solares têm natureza regional aproximada (`uf_capital_fallback_approximate`), e ocorrências pontuais GBIF foram omitidas.",
+            info.coordinates_source
+        ));
+    }
 
     let epistemic_implications = vec![
         format!(
@@ -2762,6 +2795,8 @@ pub async fn territory_wiki_handler(
                 score_pct: oi_opt.as_ref().and_then(|o| o.s_vital_pct),
                 is_binding: binding_axis == Some("vital"),
                 critical_vital_alert: oi_opt.as_ref().is_some_and(|o| o.critical_vital_alert),
+                coordinates_fallback: info.is_capital_fallback,
+                coordinates_source: String::from(info.coordinates_source),
                 biome_key: String::from(biome_prof.key),
                 biome_name: String::from(biome_prof.name),
                 koppen_code,

@@ -843,6 +843,14 @@ fn require_mtls_for_p3(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<MtlsPeerIdentity>, ApiError> {
+    if !state.mtls.mtls_required && (state.security.trust_proxy || state.security.hsts_enabled) {
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Federação P3-P11 atrás de proxy/HTTPS exige CAPIBA_MTLS_REQUIRED=true (fail-closed).",
+            ),
+        }));
+    }
     verify_inbound_mtls(&state.mtls, state.security.trust_proxy, headers).map_err(ApiError)
 }
 
@@ -900,7 +908,7 @@ pub async fn frost_dkg_init_handler(
             Some(h) if !h.trim().is_empty() => Some(decode_hex_32_store(h, "deterministic_seed_hex")?),
             _ => None,
         };
-        let persist_ledger = req.local_guardian_id.map(|_| &rt.custody_ledger);
+        let persist_ledger = req.local_guardian_id.map(|_| rt.custody_ledger.as_ref());
         let result = run_distributed_dkg_epoch(
             epoch,
             threshold,
@@ -1071,7 +1079,7 @@ pub async fn frost_super_checkpoint_handler(
                 &epoch_state,
                 &signing_package,
                 &req.round2_responses,
-                Some(&rt.custody_ledger),
+                Some(rt.custody_ledger.as_ref()),
             )
             .map_err(ApiError::from)?;
             rt.metrics
@@ -1287,7 +1295,7 @@ pub async fn emergency_lease_handler(
                     }),
                 ))
             }
-            _ => {
+            "issue" => {
                 let signed = req.signed_lease.ok_or_else(|| {
                     ApiError(StoreError::BadRequest(String::from(
                         "signed_lease obrigatório para emissão.",
@@ -1296,8 +1304,13 @@ pub async fn emergency_lease_handler(
                 signed.verify(Some(now_epoch)).map_err(ApiError::from)?;
                 signed
                     .lease
-                    .save_to_custody(&rt.custody_ledger)
-                    .map_err(ApiError::from)?;
+                    .issue_to_custody(&rt.custody_ledger)
+                    .map_err(|e| match e {
+                        FederationError::LeaseViolation(
+                            "emergency lease already exists in custody",
+                        ) => ApiError(StoreError::Conflict(e.to_string())),
+                        other => ApiError::from(other),
+                    })?;
                 Ok((
                     StatusCode::CREATED,
                     json!({
@@ -1308,6 +1321,9 @@ pub async fn emergency_lease_handler(
                     }),
                 ))
             }
+            other => Err(ApiError(StoreError::BadRequest(format!(
+                "Ação emergency-lease inválida '{other}'; esperado: issue | renew | list."
+            )))),
         }
     })
     .await
@@ -1426,6 +1442,21 @@ pub async fn solar_reading_handler(
         let now_ts = unix_now_secs();
         let valid_ts = req.valid_ts.unwrap_or(now_ts);
         let tx_ts = req.tx_ts.unwrap_or(now_ts);
+        if req.voltage_scaled < 0
+            || req.voltage_scaled > SCALE
+            || req.soc_scaled < 0
+            || req.soc_scaled > SCALE
+        {
+            return Err(ApiError(StoreError::BadRequest(format!(
+                "Telemetria solar fora da faixa [0, {SCALE}]: voltage_scaled={}, soc_scaled={}.",
+                req.voltage_scaled, req.soc_scaled
+            ))));
+        }
+        if valid_ts > tx_ts {
+            return Err(ApiError(StoreError::BadRequest(format!(
+                "Timestamps bitemporais invertidos na leitura solar: valid_ts ({valid_ts}) > tx_ts ({tx_ts})."
+            ))));
+        }
         let reading = SolarReading {
             voltage_scaled: req.voltage_scaled,
             soc_scaled: req.soc_scaled,
@@ -1600,12 +1631,27 @@ pub async fn s3star_reconcile_handler(
         Some(h) if !h.trim().is_empty() => decode_hex_32_store(h, "subject_id_hex")?,
         _ => [0_u8; 32],
     };
-    let policy = RehabPolicy::new(
-        req.q_fraud.unwrap_or(2),
-        req.q_rehab.unwrap_or(3),
-        req.t_base_ticks.unwrap_or(10),
-    )
-    .map_err(|e| ApiError(StoreError::BadRequest(format!("RehabPolicy inválida: {e:?}"))))?;
+    let q_fraud = req.q_fraud.unwrap_or(2);
+    let q_rehab = req.q_rehab.unwrap_or(3);
+    let t_base_ticks = req.t_base_ticks.unwrap_or(10);
+    if q_fraud < 2 {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "q_fraud mínimo permitido na reconciliação S3* é 2.",
+        ))));
+    }
+    if q_rehab <= q_fraud {
+        return Err(ApiError(StoreError::BadRequest(format!(
+            "q_rehab ({q_rehab}) deve ser estritamente maior que q_fraud ({q_fraud})."
+        ))));
+    }
+    if t_base_ticks < 10 {
+        return Err(ApiError(StoreError::BadRequest(String::from(
+            "t_base_ticks mínimo permitido na reconciliação S3* é 10.",
+        ))));
+    }
+    let policy = RehabPolicy::new(q_fraud, q_rehab, t_base_ticks)
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("RehabPolicy inválida: {e:?}"))))?
+        .with_max_generations(Some(3));
     let vigil_ticks = req.observed_vigil_ticks.unwrap_or(0);
 
     let mut merged_rehab = RehabLattice::new_active_for(subject_id);
