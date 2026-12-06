@@ -1180,7 +1180,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
                     demand_nature, federative_sphere, primary_authority_unit_id,
                     current_escalation_stage::BIGINT, severity::BIGINT, summary,
                     external_protocol_channel, external_protocol_code,
-                    location_verification_status, reporter_pseudonym_hash,
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = $1",
@@ -1209,13 +1209,14 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
         external_protocol_code: sr.get(12),
         location_verification_status: sr.get(13),
         reporter_pseudonym_hash: sr.get(14),
-        author_corroborate_nullifier: sr.get(15),
-        author_attest_nullifier: sr.get(16),
-        trust_tier: sr.get(17),
-        algedonic_score_x100: sr.get(18),
-        created_at: sr.get(19),
-        updated_at: sr.get(20),
-        sla_due_at: sr.get(21),
+        reporter_pep_declared: sr.get::<_, i32>(15) != 0,
+        author_corroborate_nullifier: sr.get(16),
+        author_attest_nullifier: sr.get(17),
+        trust_tier: sr.get(18),
+        algedonic_score_x100: sr.get(19),
+        created_at: sr.get(20),
+        updated_at: sr.get(21),
+        sla_due_at: sr.get(22),
     };
 
     let targets: Vec<FederatedSignalTargetRecord> = client
@@ -1247,7 +1248,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
 
     let corroborations: Vec<FederatedCorroborationRecord> = client
         .query(
-            "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, action_nullifier, created_at
+            "SELECT corroborator_type, corroborator_ref_hash, community_org_id, note, actor_pep_declared, action_nullifier, created_at
              FROM signal_corroborations
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1261,8 +1262,9 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
             corroborator_ref_hash: r.get(1),
             community_org_id: r.get(2),
             note: r.get(3),
-            action_nullifier: r.get(4),
-            created_at: r.get(5),
+            actor_pep_declared: r.get::<_, i32>(4) != 0,
+            action_nullifier: r.get(5),
+            created_at: r.get(6),
         })
         .collect();
 
@@ -1295,7 +1297,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
     let community_attestations: Vec<FederatedCommunityAttestationRecord> = client
         .query(
             "SELECT id, action_kind, contested_authority_id, actor_pubkey_hex,
-                    actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
+                    actor_signature_hex, summary, evidence_hash, actor_pep_declared, action_nullifier, created_at
              FROM signal_community_attestations
              WHERE signal_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -1312,8 +1314,9 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
             actor_signature_hex: r.get(4),
             summary: r.get(5),
             evidence_hash: r.get(6),
-            action_nullifier: r.get(7),
-            created_at: r.get(8),
+            actor_pep_declared: r.get::<_, i32>(7) != 0,
+            action_nullifier: r.get(8),
+            created_at: r.get(9),
         })
         .collect();
 
@@ -1743,6 +1746,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let rep_pep_i32 = i32::from(sig_in.reporter_pep_declared);
         client
             .execute(
                 "INSERT INTO algedonic_signals (
@@ -1750,10 +1754,10 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     demand_nature, federative_sphere, primary_authority_unit_id,
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
-                    location_verification_status, reporter_pseudonym_hash,
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
                  ON CONFLICT(id) DO NOTHING",
                 &[
                     &sig_in.id,
@@ -1771,6 +1775,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &sig_in.external_protocol_code,
                     &sig_in.location_verification_status,
                     &sig_in.reporter_pseudonym_hash,
+                    &rep_pep_i32,
                     &auth_corr_n,
                     &auth_att_n,
                     &sig_in.trust_tier,
@@ -1863,12 +1868,14 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
         if !matches!(corr.corroborator_type.as_str(), "citizen" | "community_org") {
             continue;
         }
+        let corr_pep_i32 =
+            i32::from(corr.corroborator_type == "citizen" && corr.actor_pep_declared);
         client
             .execute(
                 "INSERT INTO signal_corroborations (
                     signal_id, corroborator_type, corroborator_ref_hash,
-                    community_org_id, note, action_nullifier, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    community_org_id, note, actor_pep_declared, action_nullifier, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                  ON CONFLICT DO NOTHING",
                 &[
                     &signal_id,
@@ -1876,6 +1883,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &corr.corroborator_ref_hash,
                     &corr.community_org_id,
                     &corr.note,
+                    &corr_pep_i32,
                     &corr_nullif,
                     &corr.created_at,
                 ],
@@ -1954,12 +1962,13 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
         {
             continue;
         }
+        let att_pep_i32 = i32::from(att.actor_pep_declared);
         client
             .execute(
                 "INSERT INTO signal_community_attestations (
                     id, signal_id, action_kind, contested_authority_id,
-                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, action_nullifier, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash, actor_pep_declared, action_nullifier, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT DO NOTHING",
                 &[
                     &att.id,
@@ -1970,6 +1979,7 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &norm_sig,
                     &att.summary,
                     &att.evidence_hash,
+                    &att_pep_i32,
                     &att_nullif,
                     &att.created_at,
                 ],
