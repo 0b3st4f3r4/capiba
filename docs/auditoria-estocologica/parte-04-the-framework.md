@@ -35,3 +35,35 @@ Todos os oráculos CI estão **`PASS`** (`0 Blocking, 0 Advisory` em `part-iv-in
 ### Lente 5 — Handoff ETL (`DEC-070`) & Próximos passos
 - Aberto [handoff-etl-parte4.md](handoff-etl-parte4.md) com o **`P1/ETL-BUG` inédito** em `cnes.rs:111-119, 745-753, 936-942, 984` (exclusão de Santas Casas / entidades `nat_jur 3xxx` na API e no Bulk ZIP) + oportunidade **DATASUS SIH/SUS × `cnes_leitos_sus`** (utilização $\rho_t$, com guarda de defasagem ~2 meses).
 - Avançar para o **Cap. 43 (`43-inquiry-openness-multiverse.md`)**.
+
+---
+
+## 2. Cap. 43 — Inquiry Openness, Guard $T_1$ & Multiverse (`43-inquiry-openness-multiverse.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#198`) × `@capiba-architect` (`#199`) × `@cross-verifier` Claude (`#201`) × DeepSeek (`parte4_cap43_deepseek.md`).  
+**Decisões `/grill-me` aprovadas:** `DEC-071` (`CAP-43-1..3` na Wave 4A), `DEC-072` (PODA + limites explícitos de conformidade), `DEC-073` (fila editorial do `stochology`), `DEC-074` (handoff ETL Cap. 43).
+
+### Lente 1 — O que ressoa no Capiba
+- `capiba-stoch/src/core/{step.rs:170-174, accept.rs:141-164, 333-346}` implementa `MissingSlot::T1`, `reopen_sealed` e `UnparsableReason::CounterInductiveReopen`, e `math/paraconsistent.rs` preserva `CoddValue::NotAskable` como aniquilador em `merge_claim`.
+- `official_index.rs:1132-1147` (`DEC-064`) já expõe `olc_calibrated = false`, `binding_axis_inconclusive` e déficits nativos não agregados.
+
+### Lente 2 — O que não cabe (`PODA` e limites explícitos de conformidade — `DEC-072`)
+- **PODA de engines sintéticas:** não implementar motor genérico de `e-BH`, curva de especificação/multiverso, DRO (Wasserstein/$f$-divergência), `SEV` de Mayo, índice `C_prem` nem fabricação de `|p*_inst - p*_affected|`.
+- **Conformidade mínima explícita (`DEC-056`, `DEC-072`):** o `harness.rs:725-730` mantém deliberadamente `T1/T2/T4/T7` sem constantes sintéticas (operando $T_1$ em quarentena explícita quando ausente), sem ocultar esse limite de escopo nem substituir $e$-BH por score sintético.
+
+### Lente 3 — Candidatos enfileirados para Wave 4A no `capiba` (`DEC-071` — `0 P0 / 1 P1 / 3 P2`)
+1. **`CAP-43-1` (`[P1]`, `crates/capiba-api/src/harness.rs:369, 425-448, 472`):**
+   - **(a) Semântica Codd (`:427-448`):** mapear `"measured_zero"` -> `FdeState::True` (sem entrada em `archive_gaps`) e tratar `"inapplicable"` (Codd *I-mark*) em ramo próprio sem inflar `neither_gaps`/`archive_gaps`.
+   - **(b) Truncamentos (`:369, :425, :472`):** remover `.take(12)` de `prov.sources` (evitando cortar os Eixos D/E/F ou esconder `"entity_omission_verified"` além da 12ª fonte); em `contracts.iter().take(6)`, ordenar `capital_divergence_alert == true` (`Both`) primeiro e registrar explicitamente `exibindo K de N` para contratos e indicadores (respeitando `DEC-056` e `DEC-067`).
+2. **`CAP-43-2` (`[P2]`, `crates/capiba-core/src/civic_stoch.rs:656-662, 909-911`):** adicionar `UnparsableReason::CounterInductiveReopen` preservando a variante vinda de `core::accept` sem criar fluxo artificial de reabertura.
+3. **`CAP-43-3` (`[P2]`, `crates/capiba-lakehouse/src/diagnostics.rs:21-22` + `crates/capiba-api/src/routes/reputation.rs:75-87`):** elevar `BUNCHING_MIN_QUORUM` (ex.: `5` → `20`, reduzindo falso positivo sob $H_0$ simétrico de $18{,}75\%$ para $5{,}77\%$ sem engine pesada de `e-BH`) e propagar `olc_calibrated` + `binding_axis_inconclusive` em `build_level1_disclosure`.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-073` — consolidar ao fim da Parte IV)
+`check_style_and_citations.py` passou (`0 Blocking`, `1 ADVISORY`), com álgebra 100% consistente (`43:282` ↔ `41:281`). Ficam enfileirados 3 micro-ajustes em `book-src/43-inquiry-openness-multiverse.md`:
+1. `:290` e `:254`: reescrever abertura `ADVISORY` `"Moreover, specification-curve bounds..."` (`:290`) e `"Consequently, budget pruning..."` (`:254`).
+2. `:156` / `:295`: explicitar em 1 frase que a reabertura abdutiva atestada de Peirce ($\mathcal{F}_t \subsetneq \mathcal{F}_{t+1}^\ast$) re-ancora/re-normaliza os limites de Cromwell $\varepsilon_{\mathrm{floor}}$ sobre a nova partição.
+3. `:282`: acrescentar breve parêntese remetendo `[L_t, U_t]` à escala de perda evitável definida em `41:281` (distinta da demanda do Cap. 42).
+
+### Lente 5 — Handoff ETL (`DEC-074`) & Próximos passos
+- Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com **`senado.rs:172-215`** (`P1/ETL-BUG` inédito: mandatos `'2023..2031'` hardcoded nos 54 senadores `2019–2027` + `DO UPDATE` sem datas + suplentes/licenciados), **`mapas_culturais.rs:468-476`** (`P2`: homônimos sem UF), **`oscs.rs:295-319`** (`P2`: bônus `lat/lon` + ordem CSV; `is_truncated = 1` já existe na `:734-745`), mais oportunidade **CadÚnico/Vis Data + população em Favelas/Comunidades Urbanas (Censo 2022)** para estratos *Not askable* ($T_1 \leftrightarrow T_3$).
+- Avançar para o **Cap. 44 (`44-underdetermination-partial-identification.md`)**.

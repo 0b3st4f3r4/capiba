@@ -22,3 +22,29 @@
 1. **DATASUS SIH/SUS (internações mensais AIH por município) × `cnes_leitos_sus`:**
    - **Objetivo estocológico (Cap. 42 §1.4):** Estimar utilização hospitalar empírica $\rho_t = \mathbb{E}[S_t]/C_t$ (parede hiperbólica de Kingman $\rho_t \to 1^-$).
    - **Guarda de uso:** O SIH/SUS apresenta defasagem oficial de publicação de ~2 meses; deve entrar como sinal estrutural/retrospectivo de saturação de rede, jamais como telemetria sub-minuto de corte imediato.
+
+---
+
+## 3. Bugs Verificados em Conectores — Bloco Cap. 43 (`DEC-074`)
+
+### 3.1 `[P1/ETL-BUG INÉDITO]` Senado Federal (`senado.rs:172-215`): mandatos `'2023-02-01'..'2031-01-31'` fixos + `DO UPDATE` sem datas + acúmulo de suplentes
+- **Onde:** [senado.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/senado.rs#L172-L215).
+- **Problema (Caps. 38, 43 — horizonte temporal e enquadramento):**
+  1. `:178` grava `'2023-02-01'` e `'2031-01-31'` para **todos os 81 senadores**, corrompendo os **54 senadores (`2/3`) eleitos em 2018** (`2019-02-01`..`2027-01-31`): descarta sinais `2019–2022` como pré-posse em `classify_mandate_signals` (`reputation_repo.rs:579`) e manterá ex-senadores ativos até 2031 após fev/2027. A API (`lista/atual.json`) já entrega `Mandato.PrimeiraLegislaturaDoMandato.DataInicio` e `Mandato.SegundaLegislaturaDoMandato.DataFim`.
+  2. `:179-183` (`ON CONFLICT(id) DO UPDATE SET`) omite `term_start = excluded.term_start, term_end = excluded.term_end`, impedindo atualização de bancos existentes ou reeleições.
+  3. `:183, 210` não desativa mandatos de titulares licenciados ou suplentes substituídos em `legislative_house_id = 'senado-br'`, acumulando `> 3` senadores `'active'` por UF enquanto `:210` grava `3` fixo na proveniência.
+
+### 3.2 `[P2/ETL-BUG INÉDITO]` Mapas Culturais (`mapas_culturais.rs:468-476`): homônimos sem UF
+- **Onde:** [mapas_culturais.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/mapas_culturais.rs#L468-L476).
+- **Problema:** Quando `rec.uf` falta ou falha, o loop linear casa o 1º município com `normalize_pt_ascii(&m.name) == norm_m` (`break`), atribuindo espaços culturais de municípios homônimos ("Bom Jesus", "Santa Luzia", "São José") ao primeiro estado da lista. Deve exigir unicidade (`matches == 1`) ou descartar como ambíguo.
+
+### 3.3 `[P2/ETL-BUG INÉDITO]` Mapa das OSCs (`oscs.rs:295-319, 690-745`): bônus `lat/lon` contra periferia + ordem de CSV
+- **Onde:** [oscs.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/oscs.rs#L295-L319) (`:734-745` já grava corretamente `is_truncated = 1` e `source_total_records`).
+- **Problema (Cap. 43 §2.2, §2.5):** `:295-296` soma `+1` em `civic_priority` para `lat/lon` preenchidos e combina com `swap_remove` (`:315`) na capacidade de `200` por município (`:306`) e pré-cadastro em `:690`, favorecendo OSCs centrais geocodificadas sobre associações comunitárias periféricas/rurais. Remover o bônus `lat/lon` e ordenar deterministicamente por `(civic_priority DESC, cnpj ASC)`.
+
+---
+
+## 4. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 43 — `DEC-074`)
+
+1. **SAGI/MDS CadÚnico / Vis Data (famílias em extrema pobreza e cobertura Bolsa Família por município) + IBGE Censo 2022 — População residente em Favelas e Comunidades Urbanas:**
+   - **Objetivo estocológico (Cap. 43 §2.5 — trava $T_1 \leftrightarrow T_3$):** Ancorar empiricamente os estratos periféricos em que a probabilidade de registro cívico ($\pi_i$) tende a zero (*Not askable*, complementando a contagem de aglomerados da Tabela `9883`) sem recorrer a imputação heurística.
