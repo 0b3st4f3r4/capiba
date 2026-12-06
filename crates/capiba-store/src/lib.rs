@@ -2630,4 +2630,50 @@ mod tests {
         assert!(dossier.signals.iter().any(|s| s.id == "sig-legit"));
         assert!(dossier.signals.iter().all(|s| s.trust_tier != "flagged_anomaly"));
     }
+
+    #[test]
+    fn official_index_resolves_real_connector_metric_keys_and_small_births_guard() {
+        use crate::official_index::evaluate_official_outcome_index;
+        let conn = setup_mini_recife();
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', '76', '{}', '2026-01-01T00:00:00Z'),
+                ('br-pe', 'br', 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'br-pe', 'municipality', 'Jataúba', '2608008', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, reference_period, updated_at) VALUES
+                ('br-pe-jatauba', 'populacao_total', 150000000, 'hab', 2022, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'registro_civil_nascidos_vivos', 800000, 'nascidos', 2024, 'IBGE Registro Civil', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'taxa_mortalidade_infantil', 250000, 'obitos_por_mil', 2024, 'IBGE', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'saneamento_adequado_pct', 820000, '%', 2022, 'SNIS', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'cnes_equipes_esf', 70000, 'equipes', 2025, 'CNES', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'inep_matriculas_basica', 28000000, 'matriculas', 2024, 'INEP', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'capag_nota_score', 40000, 'nota_1_4', 2026, 'STN CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'capag_rcl_brl', 500000000000, 'BRL', 2026, 'STN CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'capag_indicador_1_endividamento', 240000, 'pct', 2026, 'STN CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'capag_indicador_2_poupanca', 810000, 'pct', 2026, 'STN CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'capag_indicador_3_liquidez', 1500000, 'pct', 2026, 'STN CAPAG', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'tesouro_fpm_transferido_brl', 120000000000, 'BRL', 2025, 'Tesouro', 0, NULL, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'tesouro_fundeb_transferido_brl', 80000000000, 'BRL', 2025, 'Tesouro', 0, NULL, '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                ('br-pe-jatauba', 'A', 'pncp_contracts', 'PNCP', 'ingested', 1, 0, '2026-01-01T00:00:00Z'),
+                ('br-pe-jatauba', 'C', 'mapas_culturais', 'Mapas', 'ingested', 1, 0, '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed real connector keys");
+
+        let oi = evaluate_official_outcome_index(&conn, Some("br-pe-jatauba"))
+            .expect("eval")
+            .expect("some");
+        assert_eq!(oi.indicators.live_births_n, Some(80));
+        assert_eq!(oi.indicators.esf_teams_n, Some(7));
+        assert_eq!(oi.indicators.enrolled_students_basic_n, Some(2800));
+        assert!(oi.indicators.low_stability_flags.iter().any(|f| f == "small_live_births_lt_100"));
+        assert!(!oi.critical_vital_alert, "small_live_births_lt_100 must suppress false critical_vital_alert");
+        assert_eq!(oi.s_gov_ppm, None, "pncp/mapas_culturais without LOA must not fabricate s_gov_ppm");
+
+        let solv = oi.fiscal_solvency.expect("fiscal solvency");
+        assert_eq!(solv.capag_ind1_endividamento, Some(24.0));
+        assert_eq!(solv.capag_ind2_poupanca, Some(81.0));
+        assert_eq!(solv.capag_ind3_liquidez, Some(150.0));
+        assert!(solv.soft_budget_dependency_alert, "(12M + 8M) / 50M = 40% >= 30%");
+    }
 }

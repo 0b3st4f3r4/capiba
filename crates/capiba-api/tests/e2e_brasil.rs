@@ -2113,7 +2113,19 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     assert_eq!(ok_res["harness"]["unverified_citations_blocked"], 0);
     assert!(!ok_res["harness"]["sources_consulted"].as_array().unwrap().is_empty());
     assert_eq!(ok_res["harness"]["evidential_claims"][0]["verified"], true);
-    assert_ne!(ok_res["harness"]["verdict"], "unparsable");
+    assert_eq!(ok_res["answer"], "Síntese territorial fundamentada para Recife.");
+    assert_eq!(ok_res["harness"]["verdict"], "unparsable");
+    assert_eq!(ok_res["harness"]["unparsable_reason"], "margin_missing");
+    assert!(ok_res["harness"]["leontief_fold_pct"].is_null());
+    // DEC-055 P1-3A3: LLM cannot overwrite deterministic downside_asymmetry / archive_blind_spots
+    assert_ne!(
+        ok_res["harness"]["three_question_filter"]["downside_asymmetry"],
+        "O erro atinge diretamente usuários do SUS e escolas locais."
+    );
+    assert_ne!(
+        ok_res["harness"]["three_question_filter"]["archive_blind_spots"],
+        "Qualidade cotidiana do atendimento não aparece nos indicadores."
+    );
     assert!(ok_res["harness"]["tts_seconds"].as_i64().unwrap() > 0);
     assert!(ok_res["harness"]["ttr_seconds"].as_i64().unwrap() > 0);
     assert_eq!(ok_res["harness"]["receipt_sha256"].as_str().unwrap().len(), 64);

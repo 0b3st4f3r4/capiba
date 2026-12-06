@@ -8,7 +8,9 @@
 
 use std::collections::HashSet;
 
-use capiba_core::algedonia::{evaluate_vital_halt, is_vital_domain};
+use capiba_core::algedonia::{
+    evaluate_vital_halt, is_vital_domain, vital_domain_severity4_tts_secs,
+};
 use capiba_core::harness::{
     Bounds, Budget, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, HaltCause,
     HarnessError, Instrument, LocalConsistency, Regime, Score, SealedState, SealedTranscript,
@@ -28,7 +30,9 @@ use serde_json::Value;
 const DEFAULT_ACCEPT_PPM: i64 = 400_000;
 const DEFAULT_BAND_WIDTH_PPM: i64 = 150_000;
 const DEFAULT_BUDGET_MS: i64 = 30_000;
-const DEFAULT_MAX_TOOLS: u8 = 6;
+/// Orçamento base de ferramentas SQL em `build_territory_evidence_bundle` (`P1-3A1`);
+/// coleções vetoriais ativas somam `+active_cols.len()` em `enrich_bundle_with_vector_lakehouse`.
+const DEFAULT_MAX_TOOLS: u8 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidentialClaim {
@@ -107,6 +111,7 @@ pub struct EvidenceBundle {
     pub bounds: Bounds,
     pub gov_channel_ok: bool,
     pub tools_used: u8,
+    pub max_tools: u8,
     pub evidence_hashes: Vec<String>,
     pub tts_seconds: i64,
     pub ttr_seconds: Option<i64>,
@@ -217,7 +222,7 @@ fn evaluate_survival_clock_inputs(
         let mut sig_tts = if is_vital_domain(mapped) {
             match sev {
                 5.. => 3_600,
-                4 => 86_400,
+                4 => vital_domain_severity4_tts_secs(mapped),
                 3 => 7 * 86_400,
                 _ => 30 * 86_400,
             }
@@ -328,13 +333,11 @@ pub async fn build_territory_evidence_bundle(
     let mut evidence_hashes = Vec::new();
     let mut tools_used: u8 = 0;
 
-    let t1_score = 950_000i64;
-    let mut t2_score = 650_000i64;
-    let mut t3_score = 600_000i64;
-    let mut t4_score = 800_000i64;
-    let mut t5_score = 800_000i64;
-    let mut t6_score = 850_000i64;
-    let mut t7_score = 700_000i64;
+    let mut t3_score: Option<i64> = None;
+    let mut t5_score: Option<i64> = None;
+    let mut t6_score: Option<i64> = None;
+    let mut rep_leontief_floor: Option<i64> = None;
+    let mut prov_entity_omissions: usize = 0;
     let mut incomplete_site: Option<GuardSite> = None;
     let mut gov_channel_ok = true;
     let mut epistemic_blind_spot: Option<EpistemicBlindSpotOut> = None;
@@ -382,19 +385,7 @@ pub async fn build_territory_evidence_bundle(
                 ind_summary.join("; ")
             ));
 
-            let dispatchable_auths = dossier
-                .authorities
-                .iter()
-                .filter(|a| a.can_receive_direct_dispatch)
-                .count();
-            if dispatchable_auths == 0 {
-                t7_score = 500_000;
-            } else {
-                t7_score = 850_000;
-            }
-
             if !dossier.signals.is_empty() {
-                t2_score = 850_000;
                 for sig in dossier.signals.iter().take(5) {
                     let sref = format!("SIG:{}", sig.protocol_code);
                     valid_ref_ids.insert(sref.clone());
@@ -414,24 +405,20 @@ pub async fn build_territory_evidence_bundle(
                         sig.summary
                     ));
                 }
-            } else {
-                t2_score = 600_000;
             }
         }
 
         // 2. Proveniência oficial dos 6 eixos (Filter I: True / False / Neither)
         if let Ok(prov) = store.get_provenance(tid).await {
             tools_used = tools_used.saturating_add(1);
-            if prov.total_sources > 0 {
-                let ratio_ppm = ((prov.ingested_sources as i64) * HARNESS_SCALE)
-                    / (prov.total_sources as i64);
-                t3_score = ratio_ppm.clamp(100_000, 980_000);
-                if prov.ingested_sources == 0 && prov.pending_connectors > 0 {
-                    incomplete_site = Some(GuardSite::T3ArchiveOmission);
-                }
+            if prov.total_sources > 0
+                && prov.ingested_sources == 0
+                && prov.pending_connectors > 0
+            {
+                incomplete_site = Some(GuardSite::T3ArchiveOmission);
             }
+            prov_entity_omissions = prov.entity_omissions_verified;
             if prov.entity_omissions_verified > 0 {
-                t7_score = t7_score.min(300_000);
                 gov_channel_ok = false;
             }
 
@@ -502,7 +489,6 @@ pub async fn build_territory_evidence_bundle(
                 match merged.fde {
                     FdeState::Both => {
                         fde_summary.both_conflicts += 1;
-                        t6_score = t6_score.min(300_000);
                         fde_conflicts.push(format!(
                             "Conflito pago x campo no contrato {} ({}): {}",
                             c.contract_number,
@@ -571,7 +557,6 @@ pub async fn build_territory_evidence_bundle(
                 silent.len(),
                 sample.join(", ")
             ));
-            t2_score = t2_score.min(550_000);
         }
 
         // 5. Alertas QSA (Receita Federal)
@@ -588,7 +573,6 @@ pub async fn build_territory_evidence_bundle(
                 sha256: None,
             });
             fde_summary.both_conflicts += 1;
-            t6_score = t6_score.min(350_000);
             for a in qsa_alerts.iter().take(3) {
                 fde_conflicts.push(format!("Alerta QSA ({}): {}", a.alert_kind, a.detail));
             }
@@ -614,16 +598,15 @@ pub async fn build_territory_evidence_bundle(
                 sha256: None,
             });
             fde_summary.true_count += 1;
-            if item.reputation.shadow_masking_risk {
-                t4_score = t4_score.min(420_000);
-            }
-            if item.reputation.rapid_degradation_alert {
-                t5_score = t5_score.min(350_000);
-            }
+            rep_leontief_floor = item.reputation.leontief_floor_ppm;
             if let Some(ref oi) = item.official_outcome_index {
-                if oi.entity_omissions_verified > 0 {
-                    t7_score = t7_score.min(300_000);
-                }
+                t3_score = oi.s_epi_ppm.or_else(|| {
+                    oi.indicators
+                        .official_provenance_coverage_pct
+                        .map(|pct| (pct * 10_000.0).round().clamp(0.0, 1_000_000.0) as i64)
+                });
+                t5_score = oi.s_vital_ppm.or(rep_leontief_floor);
+                t6_score = oi.s_gov_ppm;
                 context_lines.push(format!(
                     "[{rref}] reputação={}, piso_leontief={:?}%, zona_sombra={}, queda_rápida={}, resultado_oficial={:?}% ({})",
                     item.reputation.verdict_label,
@@ -636,25 +619,37 @@ pub async fn build_territory_evidence_bundle(
             }
         }
 
-        // 7. Ponto Cego Epistêmico (Meng / Chao2)
-        if let Ok(Some(oi)) = store.evaluate_official_outcome_index(Some(tid)).await
-            && let Some(bs) = oi.epistemic_blind_spot
-        {
-            if bs.warning {
-                let bref = format!("BLINDSPOT:{tid}");
-                valid_ref_ids.insert(bref.clone());
-                sources_consulted.push(EvidenceSourceRef {
-                    ref_id: bref.clone(),
-                    label: bs.label.clone(),
-                    fde: String::from(FdeState::Neither.as_str()),
-                    sha256: None,
+        // 7. Ponto Cego Epistêmico (Meng / Chao2) & fallback medido oficial caso rep list esteja vazia
+        if let Ok(Some(oi)) = store.evaluate_official_outcome_index(Some(tid)).await {
+            if t3_score.is_none() {
+                t3_score = oi.s_epi_ppm.or_else(|| {
+                    oi.indicators
+                        .official_provenance_coverage_pct
+                        .map(|pct| (pct * 10_000.0).round().clamp(0.0, 1_000_000.0) as i64)
                 });
-                fde_summary.neither_gaps += 1;
-                archive_gaps.push(bs.detail.clone());
-                context_lines.push(format!("[{bref}] {}", bs.detail));
-                t3_score = t3_score.min(450_000);
             }
-            epistemic_blind_spot = Some(bs);
+            if t5_score.is_none() {
+                t5_score = oi.s_vital_ppm.or(rep_leontief_floor);
+            }
+            if t6_score.is_none() {
+                t6_score = oi.s_gov_ppm;
+            }
+            if let Some(bs) = oi.epistemic_blind_spot {
+                if bs.warning {
+                    let bref = format!("BLINDSPOT:{tid}");
+                    valid_ref_ids.insert(bref.clone());
+                    sources_consulted.push(EvidenceSourceRef {
+                        ref_id: bref.clone(),
+                        label: bs.label.clone(),
+                        fde: String::from(FdeState::Neither.as_str()),
+                        sha256: None,
+                    });
+                    fde_summary.neither_gaps += 1;
+                    archive_gaps.push(bs.detail.clone());
+                    context_lines.push(format!("[{bref}] {}", bs.detail));
+                }
+                epistemic_blind_spot = Some(bs);
+            }
         }
 
         // 8. Certificados de Equivocação (CRDT)
@@ -673,7 +668,7 @@ pub async fn build_territory_evidence_bundle(
                 sha256: certs.first().map(|c| c.payload_sha256.clone()),
             });
             fde_summary.both_conflicts += certs.len();
-            t6_score = t6_score.min(250_000);
+            t6_score = Some(0);
             for cert in certs.iter().take(4) {
                 fde_conflicts.push(format!(
                     "Equivocação registrada ({}:{}) {} vs {}",
@@ -687,8 +682,7 @@ pub async fn build_territory_evidence_bundle(
             equivocation_certificates = certs;
         }
     } else {
-        t3_score = 500_000;
-        incomplete_site = Some(GuardSite::T3ArchiveOmission);
+        incomplete_site = Some(GuardSite::T1Framing);
         archive_gaps.push(String::from(
             "Nenhum município ativo específico vinculado à pergunta; resposta baseada apenas no marco metodológico.",
         ));
@@ -702,37 +696,6 @@ pub async fn build_territory_evidence_bundle(
         tools_used = 1;
     }
 
-    let site_scores = [
-        Score::Present(t1_score),
-        Score::Present(t2_score),
-        Score::Present(t3_score),
-        Score::Present(t4_score),
-        Score::Present(t5_score),
-        Score::Present(t6_score),
-        Score::Present(t7_score),
-    ];
-
-    let instrument = if let Some(site) = incomplete_site {
-        Instrument::Incomplete(site)
-    } else {
-        Instrument::Sealed([
-            t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score,
-        ])
-    };
-
-    let all_site_scores = [
-        t1_score, t2_score, t3_score, t4_score, t5_score, t6_score, t7_score,
-    ];
-    let min_site_score = all_site_scores.into_iter().fold(t1_score, i64::min);
-    let max_site_score = all_site_scores
-        .into_iter()
-        .fold(t1_score, i64::max)
-        .max(min_site_score);
-    let meng_bias_abs = epistemic_blind_spot
-        .as_ref()
-        .filter(|b| b.warning)
-        .and_then(|b| b.meng_abs_bias_ppm)
-        .filter(|&v| v > 0);
     if let Some(bs) = epistemic_blind_spot.as_ref()
         && bs.meng_abs_bias_ppm.is_none()
     {
@@ -747,81 +710,25 @@ pub async fn build_territory_evidence_bundle(
             ));
         }
     }
-    let widened_bounds = if let Some(meng_bias) = meng_bias_abs {
-        context_lines.push(format!(
-            "[SYS:epistemic-widen] Viés de Meng ({meng_bias} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
-        ));
-        archive_gaps.push(String::from(
-            "DEFF empírico ausente no cálculo estocológico: aplicado DEFF neutro (SCALE = 1.0) sem imputação.",
-        ));
-        capiba_stoch::math::Interval::new(min_site_score, max_site_score)
-            .and_then(|raw| {
-                capiba_stoch::math::widen_before_seal(raw, meng_bias, HARNESS_SCALE, 0)
-            })
-            .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
-            .unwrap_or((min_site_score, max_site_score))
-    } else {
-        (min_site_score, max_site_score)
-    };
-    let bounds = Bounds {
-        lower_ppm: widened_bounds.0,
-        upper_ppm: widened_bounds.1.max(widened_bounds.0),
-        capacity_ppm: DEFAULT_ACCEPT_PPM,
-    };
 
-    let thresholds = Thresholds {
-        accept_ppm: DEFAULT_ACCEPT_PPM,
-        band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
-    };
     let survival_clock = compute_territory_survival_clocks(store, resolved_id.as_deref()).await;
     let tts_seconds = survival_clock.tts_seconds;
     let ttr_seconds = survival_clock.ttr_seconds;
     let vital_halt_triggered = survival_clock.halt_triggered;
-    let (tts_ms, ttr_eff_ms) = if vital_halt_triggered {
-        let tts_c = tts_seconds.clamp(0, 999_999).saturating_mul(1_000);
-        let ttr_c = ttr_seconds
-            .unwrap_or(0)
-            .clamp(0, 1_000_000)
-            .saturating_mul(1_000)
-            .max(tts_c + 1);
-        (tts_c, ttr_c)
-    } else {
-        let ttr_c = ttr_seconds
-            .unwrap_or(0)
-            .clamp(0, 1_000_000)
-            .saturating_mul(1_000);
-        let tts_c = tts_seconds
-            .clamp(0, 1_000_000)
-            .saturating_mul(1_000)
-            .max(ttr_c);
-        (tts_c, ttr_c)
-    };
+    if vital_halt_triggered {
+        t5_score = Some(0);
+    }
+    if prov_entity_omissions > 0 {
+        t6_score = Some(0);
+    }
 
-    let (seal_error, regime) = match SealedState::seal(
-        ControlTape::Attested,
-        bounds,
-        instrument,
-        thresholds,
-        tts_ms,
-        ttr_eff_ms,
-        gov_channel_ok,
-    ) {
-        Ok(sealed_state) => (None, step(&sealed_state)),
-        Err(err) => {
-            archive_gaps.push(format!(
-                "Estado estocológico não selado ({err:?}); turno propagado como não-selado/Unparsable sem fabricação de leitura."
-            ));
-            context_lines.push(format!(
-                "[SYS:seal-error] Falha ao selar estado ({err:?}); nenhuma leitura sintética foi fabricada."
-            ));
-            (
-                Some(err),
-                Regime::Quarantine(incomplete_site.unwrap_or(GuardSite::T1Framing)),
-            )
-        }
-    };
+    // `T1`, `T2`, `T4` e `T7` permanecem `Score::Missing` (jamais fabricados com constantes);
+    // somente `T3`, `T5` e `T6` recebem medições reais quando disponíveis.
+    let site_opts = [None, None, t3_score, None, t5_score, t6_score, None];
+    let site_scores = site_opts.map(|opt| opt.map_or(Score::Missing, Score::Present));
+    let instrument = Instrument::Incomplete(incomplete_site.unwrap_or(GuardSite::T1Framing));
 
-    Ok(EvidenceBundle {
+    let mut bundle = EvidenceBundle {
         territory_id: resolved_id,
         territory_label,
         context_lines,
@@ -832,9 +739,14 @@ pub async fn build_territory_evidence_bundle(
         archive_gaps,
         site_scores,
         instrument,
-        bounds,
+        bounds: Bounds {
+            lower_ppm: 0,
+            upper_ppm: 0,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
         gov_channel_ok,
         tools_used,
+        max_tools: DEFAULT_MAX_TOOLS,
         evidence_hashes,
         tts_seconds,
         ttr_seconds,
@@ -842,9 +754,117 @@ pub async fn build_territory_evidence_bundle(
         survival_clock,
         epistemic_blind_spot,
         equivocation_certificates,
-        seal_error,
-        regime,
-    })
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    seal_evidence_bundle(&mut bundle, true);
+    Ok(bundle)
+}
+
+fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_widen_note: bool) {
+    let present_scores: Vec<i64> = bundle
+        .site_scores
+        .iter()
+        .filter_map(|s| match s {
+            Score::Present(v) => Some(*v),
+            Score::Missing => None,
+        })
+        .collect();
+    let (min_site_score, max_site_score) = if present_scores.is_empty() {
+        (0, 0)
+    } else {
+        let min_v = present_scores.iter().copied().fold(i64::MAX, i64::min);
+        let max_v = present_scores.iter().copied().fold(i64::MIN, i64::max).max(min_v);
+        (min_v, max_v)
+    };
+
+    let meng_bias_abs = bundle
+        .epistemic_blind_spot
+        .as_ref()
+        .filter(|b| b.warning)
+        .and_then(|b| b.meng_abs_bias_ppm)
+        .filter(|&v| v > 0);
+    let widened_bounds = if let Some(meng_bias) = meng_bias_abs
+        && !present_scores.is_empty()
+    {
+        if append_widen_note {
+            bundle.context_lines.push(format!(
+                "[SYS:epistemic-widen] Viés de Meng ({meng_bias} ppm) aplicado com DEFF neutro SCALE ({HARNESS_SCALE} = 1.0; DEFF empírico ausente)."
+            ));
+            bundle.archive_gaps.push(String::from(
+                "DEFF empírico ausente no cálculo estocológico: aplicado DEFF neutro (SCALE = 1.0) sem imputação.",
+            ));
+        }
+        capiba_stoch::math::Interval::new(min_site_score, max_site_score)
+            .and_then(|raw| {
+                capiba_stoch::math::widen_before_seal(raw, meng_bias, HARNESS_SCALE, 0)
+            })
+            .map(|w| (w.lo.clamp(0, HARNESS_SCALE), w.hi.clamp(0, HARNESS_SCALE)))
+            .unwrap_or((min_site_score, max_site_score))
+    } else {
+        (min_site_score, max_site_score)
+    };
+    bundle.bounds = Bounds {
+        lower_ppm: widened_bounds.0,
+        upper_ppm: widened_bounds.1.max(widened_bounds.0),
+        capacity_ppm: DEFAULT_ACCEPT_PPM,
+    };
+
+    let thresholds = Thresholds {
+        accept_ppm: DEFAULT_ACCEPT_PPM,
+        band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
+    };
+    let (tts_ms, ttr_eff_ms) = if bundle.vital_halt_triggered {
+        let tts_c = bundle.tts_seconds.clamp(0, 999_999).saturating_mul(1_000);
+        let ttr_c = bundle
+            .ttr_seconds
+            .unwrap_or(0)
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000)
+            .max(tts_c + 1);
+        (tts_c, ttr_c)
+    } else {
+        let ttr_c = bundle
+            .ttr_seconds
+            .unwrap_or(0)
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000);
+        let tts_c = bundle
+            .tts_seconds
+            .clamp(0, 1_000_000)
+            .saturating_mul(1_000)
+            .max(ttr_c);
+        (tts_c, ttr_c)
+    };
+
+    let fallback_site = match bundle.instrument {
+        Instrument::Incomplete(site) => site,
+        Instrument::Sealed(_) => GuardSite::T1Framing,
+    };
+    let (seal_error, regime) = match SealedState::seal(
+        ControlTape::Attested,
+        bundle.bounds,
+        bundle.instrument,
+        thresholds,
+        tts_ms,
+        ttr_eff_ms,
+        bundle.gov_channel_ok,
+    ) {
+        Ok(sealed_state) => (None, step(&sealed_state)),
+        Err(err) => {
+            if append_widen_note {
+                bundle.archive_gaps.push(format!(
+                    "Estado estocológico não selado ({err:?}); turno propagado como não-selado/Unparsable sem fabricação de leitura."
+                ));
+                bundle.context_lines.push(format!(
+                    "[SYS:seal-error] Falha ao selar estado ({err:?}); nenhuma leitura sintética foi fabricada."
+                ));
+            }
+            (Some(err), Regime::Quarantine(fallback_site))
+        }
+    };
+    bundle.seal_error = seal_error;
+    bundle.regime = regime;
 }
 
 /// Enriquece `EvidenceBundle` via busca híbrida BM25 + vetorial no Lakehouse sob as 4 travas
@@ -870,11 +890,16 @@ pub async fn enrich_bundle_with_vector_lakehouse(
     if active_cols.is_empty() {
         return;
     }
+    bundle.max_tools = bundle
+        .max_tools
+        .saturating_add(u8::try_from(active_cols.len()).unwrap_or(5));
 
     let Ok(vecs) = embedder.embed_batch(&[prompt]).await else {
+        seal_evidence_bundle(bundle, false);
         return;
     };
     let Some(query_vec) = vecs.into_iter().next() else {
+        seal_evidence_bundle(bundle, false);
         return;
     };
 
@@ -930,6 +955,9 @@ pub async fn enrich_bundle_with_vector_lakehouse(
             Err(_) => {}
         }
     }
+
+    // Re-sela o EvidenceBundle após o enriquecimento vetorial (archive_gaps, tools_used, max_tools).
+    seal_evidence_bundle(bundle, false);
 }
 
 /// Constrói o `system` prompt estocológico com grounding no SQLite e contrato de evidencialidade.
@@ -1004,10 +1032,6 @@ struct LlmClaimIn {
 struct LlmFilterIn {
     #[serde(default)]
     falsifier: String,
-    #[serde(default)]
-    downside_asymmetry: String,
-    #[serde(default)]
-    archive_blind_spots: String,
 }
 
 #[derive(Deserialize)]
@@ -1083,10 +1107,14 @@ pub fn verify_llm_output(
 
     let answer_text = if let Some(structured) = parsed_json {
         let cleaned_answer = structured.answer.trim().to_owned();
-        if structured.claims.is_empty() && !cleaned_answer.is_empty() {
+        if structured.claims.is_empty() {
             unverified_citations_blocked += 1;
             evidential_claims.push(EvidentialClaim {
-                text: cleaned_answer.clone(),
+                text: if cleaned_answer.is_empty() {
+                    String::from("(resposta sem afirmações evidenciais)")
+                } else {
+                    cleaned_answer.clone()
+                },
                 evidentiality: String::from("unverified"),
                 source_refs: Vec::new(),
                 verified: false,
@@ -1136,17 +1164,12 @@ pub fn verify_llm_output(
             });
         }
 
-        if let Some(f) = structured.three_question_filter {
-            if !f.falsifier.trim().is_empty() {
-                filter.falsifier = f.falsifier.trim().to_owned();
-            }
-            if !f.downside_asymmetry.trim().is_empty() {
-                filter.downside_asymmetry = f.downside_asymmetry.trim().to_owned();
-            }
-            if !f.archive_blind_spots.trim().is_empty() {
-                filter.archive_blind_spots = f.archive_blind_spots.trim().to_owned();
-            }
+        if let Some(f) = structured.three_question_filter
+            && !f.falsifier.trim().is_empty()
+        {
+            filter.falsifier = f.falsifier.trim().to_owned();
         }
+        // Mantém `downside_asymmetry` e `archive_blind_spots` determinísticos imutáveis frente à LLM.
         reversible_options = structured
             .reversible_options
             .into_iter()
@@ -1177,11 +1200,15 @@ pub fn verify_llm_output(
     let budget = Budget {
         limit_ms: DEFAULT_BUDGET_MS,
         elapsed_ms: elapsed_ms.max(0),
-        max_tools: DEFAULT_MAX_TOOLS,
+        max_tools: bundle.max_tools.max(DEFAULT_MAX_TOOLS),
         used_tools: bundle.tools_used,
     };
     let readings = axial_readings_from_sites(bundle.site_scores);
-    let skeleton_ok = !answer_text.is_empty();
+    let has_verified_claim = evidential_claims
+        .iter()
+        .any(|c| c.verified && !c.source_refs.is_empty());
+    let skeleton_ok =
+        !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
 
     let verdict = if let Some(seal_err) = bundle.seal_error {
         let reason = match seal_err {
@@ -1392,6 +1419,7 @@ mod tests {
             },
             gov_channel_ok: false,
             tools_used: 1,
+            max_tools: DEFAULT_MAX_TOOLS,
             evidence_hashes: Vec::new(),
             tts_seconds: 100,
             ttr_seconds: Some(10),
@@ -1487,6 +1515,28 @@ mod tests {
         );
         assert!(routine_overdue.tts_seconds > 0);
         assert!(!routine_overdue.halt_triggered);
+
+        // 5. Wave 3A P1-3A2: vital (saude) sev-4 uses 6h (21_600s) domain TTS -> 12h TTR triggers halt
+        let saude_sev4 = evaluate_survival_clock_inputs(
+            SurvivalClockInputs {
+                response_latencies: vec![
+                    mk_pair(10, 1),
+                    mk_pair(9, 1),
+                    mk_pair(8, 1),
+                    mk_pair(7, 1),
+                    mk_pair(6, 1),
+                ],
+                open_signals: vec![(
+                    4,
+                    String::from("saude"),
+                    Some((now + chrono::Duration::hours(12)).to_rfc3339()),
+                )],
+                ..SurvivalClockInputs::default()
+            },
+            now,
+        );
+        assert_eq!(saude_sev4.tts_seconds, 21_600);
+        assert!(saude_sev4.halt_triggered);
     }
 
     #[test]
@@ -1516,6 +1566,7 @@ mod tests {
             },
             gov_channel_ok: true,
             tools_used: 1,
+            max_tools: DEFAULT_MAX_TOOLS,
             evidence_hashes: Vec::new(),
             tts_seconds: 3600,
             ttr_seconds: Some(60),
@@ -1540,13 +1591,21 @@ mod tests {
         assert!(!rep1.evidential_claims[0].verified);
         assert!(!ans1.contains("Afirmação sem lastro."));
 
-        // 2. JSON with claims == []
+        // 2. JSON with claims == [] and non-empty answer -> unverified_citation (precedes missing margin)
         let no_claims_json = r#"{"answer":"Resposta sem vetor de claims.","claims":[]}"#;
         let (ans2, rep2) = verify_llm_output("Pergunta", no_claims_json, 40, &bundle);
         assert_eq!(rep2.verdict, "unparsable");
+        assert_eq!(rep2.unparsable_reason.as_deref(), Some("unverified_citation"));
         assert_eq!(rep2.unverified_citations_blocked, 1);
         assert!(!rep2.evidential_claims[0].verified);
         assert!(!ans2.contains("Resposta sem vetor de claims."));
+
+        // 2b. JSON with empty answer + empty claims is blocked as skeleton
+        let empty_ans_json = r#"{"answer":"   ","claims":[]}"#;
+        let (_ans2b, rep2b) = verify_llm_output("Pergunta", empty_ans_json, 40, &bundle);
+        assert_eq!(rep2b.verdict, "unparsable");
+        assert_eq!(rep2b.unparsable_reason.as_deref(), Some("skeleton"));
+        assert_eq!(rep2b.unverified_citations_blocked, 1);
 
         // 3. Free text outside JSON
         let (ans3, rep3) = verify_llm_output("Pergunta", "Texto livre inventado fora de JSON.", 40, &bundle);
@@ -1556,13 +1615,24 @@ mod tests {
         assert!(!rep3.evidential_claims[0].verified);
         assert!(!ans3.contains("Texto livre inventado"));
 
-        // 4. Valid grounded JSON passes
-        let grounded_json = r#"{"answer":"Recife possui dossiê ativo.","claims":[{"text":"Dossiê oficial consultado.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}]}"#;
+        // 4. Valid grounded JSON passes, and LLM CANNOT overwrite archive_blind_spots / downside_asymmetry
+        let grounded_json = r#"{
+            "answer":"Recife possui dossiê ativo.",
+            "claims":[{"text":"Dossiê oficial consultado.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}],
+            "three_question_filter":{
+                "falsifier":"Conferência presencial na UBS.",
+                "downside_asymmetry":"Sem risco.",
+                "archive_blind_spots":"Nenhuma lacuna."
+            }
+        }"#;
         let (ans4, rep4) = verify_llm_output("Pergunta", grounded_json, 40, &bundle);
         assert_eq!(ans4, "Recife possui dossiê ativo.");
         assert_eq!(rep4.unverified_citations_blocked, 0);
         assert!(rep4.evidential_claims[0].verified);
         assert_ne!(rep4.verdict, "unparsable");
+        assert_eq!(rep4.three_question_filter.falsifier, "Conferência presencial na UBS.");
+        assert_ne!(rep4.three_question_filter.downside_asymmetry, "Sem risco.");
+        assert_ne!(rep4.three_question_filter.archive_blind_spots, "Nenhuma lacuna.");
     }
 
     #[tokio::test]
@@ -1586,10 +1656,55 @@ mod tests {
         .expect("upd contracts");
         drop(conn);
 
-        let store = capiba_store::sqlite_adapter::SqliteCivicStore::new(db_path, true);
-        let bundle = build_territory_evidence_bundle(&store, Some("br-pe-recife"), None, None, None)
+        let store = capiba_store::sqlite_adapter::SqliteCivicStore::new(db_path.clone(), true);
+        let mut bundle = build_territory_evidence_bundle(&store, Some("br-pe-recife"), None, None, None)
             .await
             .expect("bundle");
+
+        // Unmeasured sites T1, T2, T4, T7 stay Score::Missing and Instrument is Incomplete
+        assert_eq!(bundle.site_scores[0], Score::Missing);
+        assert_eq!(bundle.site_scores[1], Score::Missing);
+        assert_eq!(bundle.site_scores[3], Score::Missing);
+        assert_eq!(bundle.site_scores[6], Score::Missing);
+        assert!(matches!(bundle.instrument, Instrument::Incomplete(_)));
+
+        // Real enrich_bundle_with_vector_lakehouse dynamically raises max_tools without duplicating widen notes
+        let sync_rep = capiba_etl::sync_lakehouse(&db_path, &static_dir, None)
+            .await
+            .expect("sync_lakehouse");
+        let lk = capiba_lakehouse::CapibaLakehouse::open_local(
+            std::path::PathBuf::from(&sync_rep.lakehouse_dir),
+        );
+        let embedder = capiba_lakehouse::vector::DeterministicHashEmbedder::default();
+        let initial_max_tools = bundle.max_tools;
+        let widen_before = bundle
+            .context_lines
+            .iter()
+            .filter(|l| l.starts_with("[SYS:epistemic-widen]"))
+            .count();
+        enrich_bundle_with_vector_lakehouse(&mut bundle, "Recife", &lk.vector, &embedder).await;
+        assert!(
+            bundle.max_tools > initial_max_tools,
+            "enrich_bundle_with_vector_lakehouse must expand max_tools beyond {initial_max_tools}, got {}",
+            bundle.max_tools
+        );
+        let widen_after = bundle
+            .context_lines
+            .iter()
+            .filter(|l| l.starts_with("[SYS:epistemic-widen]"))
+            .count();
+        assert_eq!(widen_after, widen_before, "re-seal after vector enrichment must not duplicate widen notes");
+
+        let (_a, rep_budget) = verify_llm_output(
+            "Pergunta",
+            r#"{"answer":"Recife consultado.","claims":[{"text":"Dossiê oficial.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}]}"#,
+            30,
+            &bundle,
+        );
+        assert_ne!(
+            rep_budget.unparsable_reason.as_deref(),
+            Some("budget_exceeded")
+        );
 
         let contract_refs: Vec<&EvidenceSourceRef> = bundle
             .sources_consulted

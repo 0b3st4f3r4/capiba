@@ -29,18 +29,25 @@ pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "populacao_0_17",
     "nascidos_vivos",
     "sinasc_nascidos_vivos",
+    "registro_civil_nascidos_vivos",
     "inep_matriculas_basica",
     "qt_mat_bas",
     "cnes_leitos_sus",
     "leitos_sus",
+    "cnes_equipes_esf",
     "esf_equipes",
     "equipes_esf",
     "capag_nota_score",
     "capag_rcl_brl",
+    "capag_indicador_1_endividamento",
+    "capag_indicador_2_poupanca",
+    "capag_indicador_3_liquidez",
     "capag_ind1_endividamento",
     "capag_ind2_poupanca",
     "capag_ind3_liquidez",
     "transferencias_correntes_brl",
+    "tesouro_fpm_transferido_brl",
+    "tesouro_fundeb_transferido_brl",
 ];
 
 pub(crate) fn cents_to_brl(cents: i64) -> f64 {
@@ -52,7 +59,7 @@ fn round_2dp(v: f64) -> f64 {
 }
 
 /// Verifica se o código de função orçamentária da Portaria MOG 42/1999 corresponde a área vital (`DEC-014`).
-pub(crate) fn is_vital_loa_function(code: &str) -> bool {
+pub fn is_vital_loa_function(code: &str) -> bool {
     let prefix = code
         .trim()
         .split(['-', ' ', '_'])
@@ -615,17 +622,34 @@ fn build_fiscal_solvency(
         .get("capag_rcl_brl")
         .map(|r| x10000_to_f64(r.value_x10000));
     let capag_ind1 = raw_indicators
-        .get("capag_ind1_endividamento")
+        .get("capag_indicador_1_endividamento")
+        .or_else(|| raw_indicators.get("capag_ind1_endividamento"))
         .map(|r| x10000_to_f64(r.value_x10000));
     let capag_ind2 = raw_indicators
-        .get("capag_ind2_poupanca")
+        .get("capag_indicador_2_poupanca")
+        .or_else(|| raw_indicators.get("capag_ind2_poupanca"))
         .map(|r| x10000_to_f64(r.value_x10000));
     let capag_ind3 = raw_indicators
-        .get("capag_ind3_liquidez")
+        .get("capag_indicador_3_liquidez")
+        .or_else(|| raw_indicators.get("capag_ind3_liquidez"))
         .map(|r| x10000_to_f64(r.value_x10000));
     let transfers_brl = raw_indicators
         .get("transferencias_correntes_brl")
-        .map(|r| x10000_to_f64(r.value_x10000));
+        .map(|r| x10000_to_f64(r.value_x10000))
+        .or_else(|| {
+            let fpm = raw_indicators
+                .get("tesouro_fpm_transferido_brl")
+                .map(|r| x10000_to_f64(r.value_x10000));
+            let fundeb = raw_indicators
+                .get("tesouro_fundeb_transferido_brl")
+                .map(|r| x10000_to_f64(r.value_x10000));
+            match (fpm, fundeb) {
+                (Some(a), Some(b)) => Some(round_2dp(a + b)),
+                (Some(a), None) => Some(round_2dp(a)),
+                (None, Some(b)) => Some(round_2dp(b)),
+                (None, None) => None,
+            }
+        });
     let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
 
     let has_any = capag_grade.is_some()
@@ -708,8 +732,9 @@ pub(crate) fn assemble_official_outcome_bundle(
     let pop_youth = raw_val("populacao_0_17")
         .map(|v| (v + 5_000) / 10_000)
         .filter(|&p| p >= 100);
-    let live_births_n = raw_val("nascidos_vivos")
-        .or_else(|| raw_val("sinasc_nascidos_vivos"))
+    let live_births_n = raw_val("sinasc_nascidos_vivos")
+        .or_else(|| raw_val("nascidos_vivos"))
+        .or_else(|| raw_val("registro_civil_nascidos_vivos"))
         .map(|v| (v + 5_000) / 10_000)
         .filter(|&n| n >= 0);
     let enrolled_students_basic_n = raw_val("inep_matriculas_basica")
@@ -720,7 +745,8 @@ pub(crate) fn assemble_official_outcome_bundle(
         .or_else(|| raw_val("leitos_sus"))
         .map(|v| (v + 5_000) / 10_000)
         .filter(|&n| n >= 0);
-    let esf_teams_n = raw_val("esf_equipes")
+    let esf_teams_n = raw_val("cnes_equipes_esf")
+        .or_else(|| raw_val("esf_equipes"))
         .or_else(|| raw_val("equipes_esf"))
         .map(|v| (v + 5_000) / 10_000)
         .filter(|&n| n >= 0);
@@ -837,6 +863,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         ideb_anos_iniciais_target_x10: Some(ideb_ai_target_x10),
         ideb_anos_finais_target_x10: Some(ideb_af_target_x10),
         infant_mortality_x100: mort_inf_x10000.map(|v| div_round(v, 100)),
+        small_live_births_lt_100: live_births_n.is_some_and(|b| b < 100),
         sanitation_pct_x10: san_pct_x10000.map(|v| div_round(v, 1_000)),
         literacy_pct_x10: lit_pct_x10000.map(|v| div_round(v, 1_000)),
         loa_execution_ppm: effective_loa_ppm,

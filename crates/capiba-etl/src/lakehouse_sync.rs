@@ -21,8 +21,8 @@ use capiba_core::capital::{
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::reputation::{
-    OfficialOutcomeInput, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
-    compute_official_outcome_index,
+    LoaFunctionExecution, OfficialOutcomeInput, PNE_IDEB_ANOS_FINAIS_TARGET_X10,
+    PNE_IDEB_ANOS_INICIAIS_TARGET_X10, compute_loa_material_floor, compute_official_outcome_index,
 };
 use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
@@ -32,7 +32,7 @@ use capiba_lakehouse::diagnostics::{
 };
 use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
-    CivicGraphPort, has_active_sanction_as_of, is_sanction_expired_or_inactive,
+    CivicGraphPort, extract_multi_issuer_sanctions_as_of, has_active_sanction_as_of,
 };
 use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
@@ -704,7 +704,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         .query_rows_async(
             "SELECT b.territory_id, t.parent_id, t.metadata_json, b.fiscal_year, b.updated_at,
                     b.authorized_cents, b.committed_cents, b.liquidated_cents, b.paid_cents,
-                    COALESCE(b.budget_basis, 'dca_committed')
+                    COALESCE(b.budget_basis, 'dca_committed'), COALESCE(b.loa_function_code, b.policy_domain_code)
              FROM budget_execution_loa b
              JOIN territories t ON t.id = b.territory_id
              ORDER BY b.territory_id ASC, b.fiscal_year ASC, b.policy_domain_code ASC",
@@ -714,6 +714,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     // `(auth_total, comm_total, paid_total, loa_auth_only, loa_comm_only, has_loa_authorized_basis)`
     type LoaYearAgg = (i64, i64, i64, i64, i64, bool);
     let mut loa_by_tid_year: BTreeMap<(String, i32), LoaYearAgg> = BTreeMap::new();
+    let mut loa_funcs_by_tid_year: BTreeMap<(String, i32), Vec<LoaFunctionExecution>> =
+        BTreeMap::new();
     let mut latest_loa_auth_by_tid: BTreeMap<String, (i32, i64)> = BTreeMap::new();
     for r in &loa_raw_rows {
         let tid = r.get_string(0)?;
@@ -722,6 +724,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let comm = r.get_i64(6)?;
         let paid = r.get_i64(8)?;
         let basis = r.get_string(9)?;
+        let fn_code = r.get_string(10)?;
         let e = loa_by_tid_year
             .entry((tid.clone(), yr))
             .or_insert((0, 0, 0, 0, 0, false));
@@ -733,6 +736,15 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             e.4 = e.4.saturating_add(comm.max(0));
             e.5 = true;
         }
+        loa_funcs_by_tid_year
+            .entry((tid.clone(), yr))
+            .or_default()
+            .push(LoaFunctionExecution {
+                is_vital: capiba_store::official_index::is_vital_loa_function(&fn_code),
+                code: fn_code,
+                authorized_cents: auth.max(0),
+                paid_cents: paid.max(0),
+            });
     }
     for ((tid, yr), &(auth, _, _, _, _, _)) in &loa_by_tid_year {
         latest_loa_auth_by_tid
@@ -988,15 +1000,28 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
                 .next_back()
                 .filter(|((t, _), _)| t == tid)
-                .and_then(|(_, &(auth, _, paid, _, _, _))| {
-                    (auth > 0).then(|| {
+                .and_then(|((t, loa_yr), &(auth, _, paid, _, _, _))| {
+                    let tot = (auth > 0).then(|| {
                         i64::try_from(
                             (i128::from(paid.max(0)) * 1_000_000) / i128::from(auth),
                         )
                         .unwrap_or(1_000_000)
                         .clamp(0, 1_000_000)
-                    })
+                    });
+                    let mv = loa_funcs_by_tid_year
+                        .get(&(t.clone(), *loa_yr))
+                        .and_then(|fns| compute_loa_material_floor(fns).material_vital_floor_ppm);
+                    match (tot, mv) {
+                        (Some(t_ppm), Some(mv_ppm)) => Some(t_ppm.min(mv_ppm)),
+                        (t_opt, _) => t_opt,
+                    }
                 });
+            let live_births_n = latest_by_key
+                .get("sinasc_nascidos_vivos")
+                .or_else(|| latest_by_key.get("nascidos_vivos"))
+                .or_else(|| latest_by_key.get("registro_civil_nascidos_vivos"))
+                .map(|(v, _, _)| (v + 5_000) / 10_000)
+                .filter(|&n| n >= 0);
             let pop_n = latest_by_key
                 .get("populacao_total")
                 .filter(|&&(v, _, _)| v > 0)
@@ -1097,6 +1122,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 ideb_anos_iniciais_target_x10: target_ai,
                 ideb_anos_finais_target_x10: target_af,
                 infant_mortality_x100: get_cent("taxa_mortalidade_infantil"),
+                small_live_births_lt_100: live_births_n.is_some_and(|b| b < 100),
                 sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
                 literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
                 loa_execution_ppm: loa_exec_ppm,
@@ -1549,13 +1575,17 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         bronze_written += 1;
     }
 
-    // Bronze CAS: Sanções CGU cruzadas (Zero-PII PJ), Rede Física agregada e Mandatos
+    // Bronze CAS: Sanções multi-emissor (CGU, PGFN-SIDA, TCU) cruzadas (Zero-PII PJ), Rede Física agregada e Mandatos
     {
         let sanc_rows = db
             .query_rows_async(
                 "SELECT id, cnpj, legal_name, COALESCE(metadata_json, '{}')
                  FROM contractors
                  WHERE COALESCE(metadata_json, '{}') LIKE '%cgu_sanctioned%'
+                    OR COALESCE(metadata_json, '{}') LIKE '%pgfn_sanctions%'
+                    OR COALESCE(metadata_json, '{}') LIKE '%pgfn_divida_ativa%'
+                    OR COALESCE(metadata_json, '{}') LIKE '%tcu_sanctions%'
+                    OR COALESCE(metadata_json, '{}') LIKE '%tcu_certidoes%'
                  ORDER BY id ASC",
                 &[],
             )
@@ -2171,16 +2201,20 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
     }
 
-    // 4g. Enriquecimento Vetorial: Alertas CGU Sanções (CEIS/CNEP/CEPIM PJ) -> PncpContracts
+    // 4g. Enriquecimento Vetorial: Alertas de Sanções Multi-Emissor (CGU, PGFN-SIDA, TCU) -> PncpContracts
     {
         let raw_rows = db
             .query_rows_async(
                 "SELECT DISTINCT c.id, c.legal_name, c.metadata_json, pc.territory_id,
-                        t.name, t.parent_id, t.metadata_json
+                        t.name, t.parent_id, t.metadata_json, c.cnpj
                  FROM contractors c
                  JOIN public_contracts pc ON pc.contractor_id = c.id
                  JOIN territories t ON t.id = pc.territory_id
                  WHERE COALESCE(c.metadata_json, '{}') LIKE '%cgu_sanctioned%'
+                    OR COALESCE(c.metadata_json, '{}') LIKE '%pgfn_sanctions%'
+                    OR COALESCE(c.metadata_json, '{}') LIKE '%pgfn_divida_ativa%'
+                    OR COALESCE(c.metadata_json, '{}') LIKE '%tcu_sanctions%'
+                    OR COALESCE(c.metadata_json, '{}') LIKE '%tcu_certidoes%'
                  ORDER BY c.id ASC, pc.territory_id ASC",
                 &[],
             )
@@ -2195,42 +2229,30 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let tname = r.get_string(4)?;
             let pid = r.get_opt_string(5)?;
             let tmeta = r.get_opt_string(6)?;
+            let cnpj = r.get_string(7)?;
             let meta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
             if !has_active_sanction_as_of(&meta_val, today_ymd) {
                 continue;
             }
             let uf = extract_uf(&tid, pid.as_deref(), None, tmeta.as_deref());
-            let regs: Vec<String> = meta_val
-                .get("cgu_sanctions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| !is_sanction_expired_or_inactive(s, today_ymd))
-                .filter_map(|s| s.get("registry").and_then(Value::as_str).map(str::to_owned))
-                .collect::<std::collections::BTreeSet<String>>()
-                .into_iter()
-                .collect();
-            if meta_val
-                .get("cgu_sanctions")
-                .and_then(Value::as_array)
-                .is_some()
-                && regs.is_empty()
-            {
-                continue;
-            }
-            let reg_txt = if regs.is_empty() {
+            let active_sanctions = extract_multi_issuer_sanctions_as_of(&meta_val, &cnpj, today_ymd);
+            let reg_txt = if active_sanctions.is_empty() {
                 String::from("CEIS/CNEP/CEPIM")
             } else {
-                regs.join("/")
+                active_sanctions
+                    .iter()
+                    .take(3)
+                    .map(|(_, label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
             };
             let raw = format!(
-                "Alerta antifraude CGU ({reg_txt}) para contratada {legal} com contrato em {tname} ({uf})."
+                "Alerta antifraude ({reg_txt}) para contratada {legal} com contrato em {tname} ({uf})."
             );
             let sha = sha256_hex(format!("{cid}|{tid}|{raw}").as_bytes());
             if let Some(chunk) = sanitize_to_chunk(ChunkInput {
                 chunk_id: format!("sanc:{cid}:{tid}"),
-                source_ref_id: format!("CGU-SANC:{cid}"),
+                source_ref_id: format!("SANC:{cid}"),
                 source_sha256_hex: sha,
                 territory_id: Some(tid),
                 uf: Some(uf),
@@ -3034,6 +3056,79 @@ mod tests {
             p2024_om.s_gov_ppm.is_some_and(|v| v < 800_000),
             "entity_omission_verified em 2024 deve reduzir s_gov_ppm em 2024: got {:?}",
             p2024_om.s_gov_ppm
+        );
+
+        // Wave 3A: DEC-014 parity em Gold Parquet (95% LOA total mas 20% em função vital >=5% derruba s_gov_ppm)
+        // + PGFN/TCU sanções incluídas no Bronze e nos chunks vetoriais sem depender de `cgu_sanctioned`.
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, paid_cents, source_name, budget_basis, updated_at)
+                 VALUES
+                    ('br-pe-wave2a-test', 'orcamento_integridade_administracao', 2025, '04', 90000000, 90000000, 'SICONFI', 'loa_authorized', '2025-12-01T00:00:00Z'),
+                    ('br-pe-wave2a-test', 'saude', 2025, '10', 10000000, 2000000, 'SICONFI', 'loa_authorized', '2025-12-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('auth-w3a', 'Prefeitura Teste', 'executive', 'executive_head', 'municipal', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-pgfn-w3a', '12345678000199', 'Fornecedor PGFN Ltda', 'PNCP', '{\"pgfn_sanctions\":[{\"registry\":\"SIDA\",\"code\":\"INS-1\",\"situacao\":\"ATIVA\"}]}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES ('pc-pgfn-w3a', 'CT-PGFN-01', 'ctr-pgfn-w3a', 'auth-w3a', 'br-pe-wave2a-test', 'saude', 'Insumos médicos', 500000, 0, 500000, '2025-02-01', 'active', 'PNCP', '2025-02-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed dec014 & pgfn sanction");
+
+        let rep_w3a = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync w3a");
+        let lk_w3a = CapibaLakehouse::open_local(PathBuf::from(&rep_w3a.lakehouse_dir));
+        let traj_w3a = lk_w3a
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-wave2a-test", 2020, 2030)
+            .expect("load traj w3a");
+        let p2025_w3a = traj_w3a.points.iter().find(|p| p.valid_year == 2025).expect("2025 w3a");
+        assert!(
+            p2025_w3a.s_gov_ppm.is_some_and(|v| v <= 200_000),
+            "DEC-014 vital LOA 20% must cap Gold s_gov_ppm at <=200k even with 95% total execution: got {:?}",
+            p2025_w3a.s_gov_ppm
+        );
+
+        let emb = capiba_lakehouse::vector::DeterministicHashEmbedder::default();
+        let qvecs = capiba_lakehouse::vector::EmbeddingPort::embed_batch(
+            &emb,
+            &["antifraude Fornecedor PGFN Ltda PGFN SIDA"],
+        )
+        .await
+        .expect("embed");
+        let outcome = ParquetVectorStore::new(lk_w3a.root_dir().to_path_buf())
+            .hybrid_search_sync(
+                capiba_lakehouse::vector::VectorCollection::PncpContracts,
+                capiba_lakehouse::vector::EmbeddingPort::spec(&emb),
+                "antifraude Fornecedor PGFN Ltda PGFN SIDA",
+                &qvecs[0],
+                &capiba_lakehouse::vector::VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-wave2a-test")),
+                    ..Default::default()
+                },
+                50,
+            )
+            .expect("search vector");
+        let hits = match outcome {
+            capiba_lakehouse::vector::HybridRetrievalOutcome::Hits { hits, .. } => hits,
+            other => panic!("expected vector hits for PGFN sanction, got {other:?}"),
+        };
+        assert!(
+            hits.iter().any(|c| c.ref_id == "SANC:ctr-pgfn-w3a"),
+            "PGFN-only contractor must emit sanction vector chunk without cgu_sanctioned: {hits:?}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -842,9 +842,10 @@ async function runWebSearch(rawQuery) {
   }
 }
 
-function verdictBadgeStyle(verdict) {
+function verdictBadgeStyle(verdict, unparsableReason) {
   if (verdict === "interior") return "badge-success";
   if (verdict === "boundary") return "badge-gold";
+  if (verdict === "unparsable" && unparsableReason === "margin_missing") return "badge-gold";
   if (verdict === "collapse" || verdict === "unparsable") return "badge-danger";
   return "badge-muted";
 }
@@ -880,8 +881,8 @@ function renderHarnessBlock(h) {
 
   const foldBadge =
     h.leontief_fold_pct !== null && h.leontief_fold_pct !== undefined
-      ? `<span class="badge badge-muted">Dobra Leontief: ${escapeHtml(h.leontief_fold_pct)}%</span>`
-      : "";
+      ? `<span class="badge badge-muted">Piso Leontief (eixos medidos): ${escapeHtml(h.leontief_fold_pct)}%</span>`
+      : `<span class="badge badge-muted">Sítios T1–T7: parcialmente não medidos</span>`;
   const siteBadge = h.weakest_site
     ? `<span class="badge badge-muted">Sítio crítico: ${escapeHtml(h.weakest_site)}</span>`
     : "";
@@ -958,7 +959,7 @@ function renderHarnessBlock(h) {
   return `
     <div class="harness-strip">
       <span class="badge ${regimeBadgeStyle(h.regime)}">Regime: ${escapeHtml(h.regime_label)}</span>
-      <span class="badge ${verdictBadgeStyle(h.verdict)}">Veredito: ${escapeHtml(h.verdict_label)}</span>
+      <span class="badge ${verdictBadgeStyle(h.verdict, h.unparsable_reason)}">Veredito: ${escapeHtml(h.verdict_label)}</span>
       ${foldBadge}
       ${siteBadge}
       ${fdeBadge}

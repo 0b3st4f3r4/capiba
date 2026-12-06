@@ -471,6 +471,9 @@ pub struct OfficialOutcomeInput {
     pub ideb_anos_finais_target_x10: Option<i64>,
     /// Taxa de mortalidade infantil (óbitos/1.000 NV) em centésimos (ex.: 10.93 -> 1093).
     pub infant_mortality_x100: Option<i64>,
+    /// Sinaliza baixa estabilidade amostral (< 100 nascidos vivos), suprimindo alerta crítico
+    /// falso por volatilidade pontual de mortalidade infantil em pequenos municípios.
+    pub small_live_births_lt_100: bool,
     /// Saneamento adequado (%) em décimos (ex.: 79.4% -> 794).
     pub sanitation_pct_x10: Option<i64>,
     /// Taxa de alfabetização (%) em décimos (ex.: 94.5% -> 945).
@@ -576,13 +579,17 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
             None => v.clamp(0, 100).saturating_mul(SCALE / 100),
         }
     });
-    let mort_norm = input.infant_mortality_x100.map(|v| {
-        count = count.saturating_add(1);
-        let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
-        (INFANT_MORTALITY_CRITICAL_X100 - clamped)
-            .saturating_mul(SCALE)
-            / INFANT_MORTALITY_CRITICAL_X100
-    });
+    let mort_norm = if input.small_live_births_lt_100 {
+        None
+    } else {
+        input.infant_mortality_x100.map(|v| {
+            count = count.saturating_add(1);
+            let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
+            (INFANT_MORTALITY_CRITICAL_X100 - clamped)
+                .saturating_mul(SCALE)
+                / INFANT_MORTALITY_CRITICAL_X100
+        })
+    };
     let sanitation_norm = input.sanitation_pct_x10.map(|v| {
         count = count.saturating_add(1);
         v.clamp(0, 1_000).saturating_mul(SCALE / 1_000)
@@ -609,15 +616,11 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         count = count.saturating_add(1);
         v.clamp(0, SCALE)
     });
-    let pncp_norm = input.pncp_transparency_ppm.map(|v| {
-        count = count.saturating_add(1);
-        v.clamp(0, SCALE)
-    });
-    let cultural_norm = input.cultural_sports_per_100k_x100.map(|v| {
-        count = count.saturating_add(1);
-        v.clamp(0, CULTURAL_SPORTS_TARGET_PER_100K_X100)
-            .saturating_mul(SCALE / CULTURAL_SPORTS_TARGET_PER_100K_X100)
-    });
+    // `pncp_transparency_ppm` (binário 1M/None) e `cultural_sports_per_100k_x100` (cadastro
+    // colaborativo esparso `mapas_culturais`) ficam apenas em diagnósticos/proveniência para
+    // não distorcer `s_gov_ppm` nem fabricar 100% de governança quando a LOA está ausente.
+    let _pncp_diag = input.pncp_transparency_ppm;
+    let _cultural_diag = input.cultural_sports_per_100k_x100;
 
     let opacity_penalty_ppm = i64::from(input.entity_omissions_verified)
         .saturating_mul(OPACITY_PENALTY_PER_OMISSION_PPM)
@@ -635,7 +638,7 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         schools_norm,
         provenance_cov_norm,
     ]);
-    let base_gov_ppm = min_present([loa_norm, pncp_norm, cultural_norm]);
+    let base_gov_ppm = loa_norm;
     let s_gov_ppm = base_gov_ppm.map(|gov| gov.saturating_sub(opacity_penalty_ppm).max(0));
 
     let base_outcome_ppm = min_present([s_vital_ppm, s_epi_ppm, base_gov_ppm]);
@@ -1187,20 +1190,53 @@ mod tests {
         assert!(low_cnes_high_sanitation.critical_vital_alert);
         assert_eq!(low_cnes_high_sanitation.binding_axis, Some("vital"));
         assert_eq!(low_cnes_high_sanitation.verdict_code, "critical_outcomes");
-        assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 9);
+        assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 7);
 
-        let low_culture_drags_gov = compute_official_outcome_index(&OfficialOutcomeInput {
+        // Cadastro cultural esparso não derruba s_gov_ppm e PNCP binário sem LOA não fabrica 100%.
+        let low_culture_keeps_loa_gov = compute_official_outcome_index(&OfficialOutcomeInput {
             infant_mortality_x100: Some(800),
             ideb_anos_iniciais_x10: Some(80),
             loa_execution_ppm: Some(900_000),
             pncp_transparency_ppm: Some(1_000_000),
-            cultural_sports_per_100k_x100: Some(550), // 550_000
+            cultural_sports_per_100k_x100: Some(150),
             ..OfficialOutcomeInput::default()
         });
-        assert_eq!(low_culture_drags_gov.s_gov_ppm, Some(550_000));
-        assert_eq!(low_culture_drags_gov.binding_axis, Some("governance"));
-        assert!(!low_culture_drags_gov.binding_axis_inconclusive);
-        assert_eq!(low_culture_drags_gov.verdict_code, "moderate_outcomes");
+        assert_eq!(low_culture_keeps_loa_gov.s_gov_ppm, Some(900_000));
+        assert_eq!(low_culture_keeps_loa_gov.s_vital_ppm, Some(800_000));
+        assert_eq!(low_culture_keeps_loa_gov.s_epi_ppm, Some(800_000));
+        assert_eq!(low_culture_keeps_loa_gov.verdict_code, "strong_outcomes");
+
+        let pncp_without_loa = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(800),
+            ideb_anos_iniciais_x10: Some(80),
+            loa_execution_ppm: None,
+            pncp_transparency_ppm: Some(1_000_000),
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(
+            pncp_without_loa.s_gov_ppm, None,
+            "binary pncp_transparency_ppm without LOA must not fabricate 100% governance"
+        );
+
+        // Baixa estabilidade (<100 nascidos vivos) suprime falso critical_vital_alert por mortalidade
+        let small_births_suppressed = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(3_000), // 30/1k por amostra mínima
+            small_live_births_lt_100: true,
+            sanitation_pct_x10: Some(850),
+            ..OfficialOutcomeInput::default()
+        });
+        assert!(!small_births_suppressed.critical_vital_alert);
+        assert_eq!(small_births_suppressed.s_vital_ppm, Some(850_000));
+
+        // Mesmo com <100 nascidos vivos, saneamento crítico ainda dispara critical_vital_alert
+        let small_births_low_san = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(3_000),
+            small_live_births_lt_100: true,
+            sanitation_pct_x10: Some(300),
+            ..OfficialOutcomeInput::default()
+        });
+        assert!(small_births_low_san.critical_vital_alert);
+        assert_eq!(small_births_low_san.s_vital_ppm, Some(300_000));
     }
 
     #[test]
