@@ -122,3 +122,33 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
 #### 3.5 `[DADO | L14+L15]` IBGE Biomas Municipais + INPE TerraBrasilis (`PRODES` × `DETER-B`)
 - **Fonte:** Malha oficial de Biomas por `ibge7` (IBGE) + INPE TerraBrasilis (`PRODES` e `DETER-B`, aberto sem chave).
 - **Travas obrigatórias:** Usar Biomas IBGE por `ibge7` para eliminar inferência aproximada por coordenada de capital em `city_wiki.rs`; manter **`PRODES`** (estoque consolidado anual, uso estrutural) **estritamente separado** de **`DETER-B`** (alerta operacional com nuvens/falsos positivos, `data_provenance` provisória com `alert_status`), jamais misturando os dois sob o mesmo indicador.
+
+---
+
+## 4. Estrato IV (`L16`–`L20`) — INEP Censo (Fase 5A) & Vigilância/Fluxo Escolar (Fase 5B, `DEC-118`)
+
+### Fase 5A — Correções de Regressão em Conectores Existentes
+
+#### 4.1 `[P1/P2/ETL-BUG | L14+L20]` INEP Censo Escolar (`inep.rs:170-176, 252-254, 353-382, 675-714, 766-895`)
+- **Onde:** [inep.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/inep.rs#L353-L382), `:675-714`, `:766-895` (`import_inep_schools_csv_db`, acionado pela CLI de produção `--import-inep` em [`main.rs:1572-1583`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/main.rs#L1572-L1583)).
+- **Problemas `[P1]`:**
+  1. `import_inep_schools_csv_db` (`:766-895`) empilha 4 regressões vs. streaming (`ingest_inep_csv_stream`): descarta escolas `paralisadas` (`2`) e `extintas` (`3`) em `:818` (violando `DEC-032`), grava `metadata_json = '{}'` fixo (`:861`), fixa `Some(2024)` (`:886`) ignorando `NU_ANO_CENSO`, e grava `rows_imported` (**total nacional!**) como `records_count` de **cada** município (`:887`). **Fix estrutural:** delegar `import_inep_schools_csv_db` para `ingest_inep_csv_stream`.
+  2. No streaming (`:353, 676-694`), `count_by_mun` conta `paralisadas` + `extintas` junto das ativas, gravando `"ingested"` / `"N escolas públicas reais"` mesmo com `active_schools == 0`. Contabilizar e reportar `active_schools` separado de `inactive_schools`.
+- **Problemas `[P2]`:** `:170-176` lê `NU_ANO_CENSO` apenas em `rows_read == 1`; `:376` soma `QT_MAT_BAS` ausente como `0` sem contar escolas sem matrícula informada; proveniência em `:679, 697` usa `upsert_data_provenance_db` sem `ProvenanceMeta`.
+
+---
+
+### Fase 5B — Novas Fontes Bitemporais de Surtos & Fluxo Escolar (`L17` / `L20`)
+
+#### 4.2 `[DADO | L17]` InfoDengue / Fiocruz API (`https://info.dengue.mat.br/api/alertcity`, aberto sem chave, chave `ibge7`)
+- **Objeto estocológico (`67:65-69` — Paradoxo de Zero-Casos & Nowcasting):** Série semanal por município com `casos` observados, `casos_est` e banda `[casos_est_min, casos_est_max]`, `Rt` e nível de alerta `1–4`.
+- **Travas obrigatórias anti-circularidade:**
+  1. Armazenar **`casos` (observado bruto)** estritamente separado de **`casos_est [min, max]` (*nowcasting* modelado)**.
+  2. Marcar obrigatoriamente as **últimas 4 semanas epidemiológicas como `is_provisional = true`** (truncamento à direita SINAN).
+  3. **Proibição expressa:** é proibido alimentar `s_vital_ppm`, `s_epi_ppm` ou calibração Brier com `casos_est` (evita circularidade epistêmica ao calibrar índice contra premissas estacionárias do modelo de atraso SINAN).
+
+#### 4.3 `[DADO | L20]` INEP — Indicadores Educacionais Municipais (Taxas de Rendimento & Distorção Idade-Série `TDI`)
+- **Fonte:** Planilhas públicas anuais do INEP por município (`ibge7`, sem chave em `download.inep.gov.br`): Aprovação, Reprovação, Abandono e `TDI`.
+- **Travas obrigatórias (`70:59-61` anti-Campbell):**
+  1. Exposição **estritamente fora de `s_epi_ppm`**, exclusivamente como selo diagnóstico lateral ao lado de `taxa_participacao_saeb` (`parte4 §14`).
+  2. Registrar flag explícita de ruptura metodológica pré/pós-2020 (mudança do corte etário pela Resolução CNE/CEB 2/2018 alterando `TDI` sem alteração de fluxo real) e nota documental de que `Abandono` no Censo Escolar é **autodeclarado pela escola** (não equivale à evasão medida).
