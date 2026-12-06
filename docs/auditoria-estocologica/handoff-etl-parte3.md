@@ -105,3 +105,48 @@
    - Ingerir a lista oficial de órgãos municipais aderentes ao e-Ouv/Fala.BR para distinguir Codd *I-mark* (`Inapplicable` — ouvidoria própria) de `MeasuredZero` *(nota: CadSUAS ativo/inativo fica podado por ser cadastro administrativo de convênio, não indicador operacional)*.
 3. **Série radiométrica comparável (`INPE satelite=AQUA_M-T`) + `data_inscricao` PGFN + metadados de revisão (`SICONFI`/`SIM`/`SINASC`):**
    - Habilitar séries históricas consistentes e controle *as-of* sem *lookahead* (`Caps. 33, 37`). *(Coeficientes de variação da PNAD Contínua ficam como item opcional secundário por terem granularidade UF/RM e menor retorno na escala municipal).*
+
+---
+
+## 5. Bugs Verificados em Conectores — Bloco C (`Caps. 38–41`, `DEC-066`)
+
+> **Mitigação defensiva nos consumidores (`Wave 3C`, `cbc0876`):** O lado consumidor (`official_index.rs`, `postgres_adapter/territory.rs`, `lakehouse_sync.rs`, `iceberg.rs`) recebeu fallbacks de liquidação RREO, preferência por exercício LOA fechado e isolamento de `loa_authorized` A-mark (`paid <= 0 && liq <= 0`), porém os 5 defeitos produtores abaixo precisam ser corrigidos pelo 2º Swarm de ETL para restaurar integridade na fonte.
+
+### 5.1 `[P1/ETL-BUG]` SICONFI (`siconfi.rs:1251-1322`): RREO Anexo 02 sem DCA grava `paid_cents = 0`
+- **Onde:** [siconfi.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/siconfi.rs#L1251-L1322) (`persist_siconfi_rreo_rows_db`).
+- **Problema (Caps. 38, 41):** Quando RREO Anexo 02 (que não traz coluna *Despesas Pagas* por função) chega sem DCA prévia para o exercício (ex.: `2025` encerrado ou bimestres `2026-B1..B5`), grava `budget_basis = 'loa_authorized'` com `paid_cents = 0` e apenas `liquidated_cents > 0`. Além de exigir `liquidated_cents` nos consumidores (`Wave 3C`), o conector deve complementar *Despesas Pagas* via **RREO Anexo 01** / **DCA-I-E** e distinguir explicitamente na base quando o exercício está em regime provisório (`B1..B5`) vs. encerrado (`B6`/DCA).
+
+### 5.2 `[P1/ETL-BUG]` CGU Emendas (`cgu_emendas.rs:193-201, 228-236, 268, 323-360`): homônimos fora da esfera federal e mistura estoque/fluxo
+- **Onde:** [cgu_emendas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/cgu_emendas.rs#L193-L360).
+- **Problema (Caps. 38–40):**
+  1. Casa autores federais contra `mandates WHERE status = 'active'` **sem filtrar `scope_level = 'federal'`**, causando colisão de homônimos com prefeitos/vereadores.
+  2. Acumula valores nominais de **2014–2026** numa soma única gravada com `reference_year = 2026`, misturando estoque plurianual nominal com fluxo anual.
+  3. Atribui `ano == 2022` à legislatura fixa `2023-02-01..2027-01-31` (legislatura anterior era `2019–2023`).
+- **Ação esperada:** Exigir `scope_level = 'federal'` no match de parlamentares, persistir fluxo por `fiscal_year` individual sem misturar acumulado de 12 anos em `2026`, e mapear a legislatura correta de cada `ano`.
+
+### 5.3 `[P1/ETL-BUG]` RFB QSA (`qsa.rs:182-185, 323-331, 345-379`): sobrescrita de proveniência, descarte de `data_entrada_sociedade` e `reference_year = 2026`
+- **Onde:** [qsa.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/qsa.rs#L182-L379).
+- **Problema (Caps. 38–39):**
+  1. Chama `record_outcome_provenance_db(..., "rfb_qsa", &outcome)` **dentro do loop de CNPJs**, fazendo o último CNPJ (ex.: MEI/ausente) sobrescrever a proveniência inteira do município e apagar um `ingested` válido anterior.
+  2. Descarta `data_entrada_sociedade` antes do `INSERT` e grava `reference_year = 2026` fixo, inviabilizando análise temporal *as-of* (sócio que entra antes vs. depois da posse/licitação).
+  3. Sobrescreve `contractors.source_name`, apagando a origem real (`PNCP`/`TCE`) do fornecedor.
+- **Ação esperada:** Agregar `Outcome` agregado do município antes de gravar `territory_data_provenance` uma única vez, preservar `data_entrada_sociedade` + ano real, e não sobrescrever `contractors.source_name` existente.
+
+### 5.4 `[P1/P2/ETL-BUG]` IBGE/S2iD e ISP-RJ (`ibge_munic_sinisa_s2id.rs:1055-1117, 1992-2060`)
+- **Onde:** [ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L1055-L2060).
+- **Problema:**
+  1. **S2iD (`P1`, `:1055-1117`):** grava valores nominais de **1991–1994** (pré-Plano Real: Cruzeiro / Cruzeiro Real / URV) em `s2id_prejuizo_economico_brl` rotulados como `"BRL"`, misturando moedas incompatíveis em séries históricas, além de omitir `MeasuredZero` para municípios sem ocorrência no exercício fechado.
+  2. **ISP-RJ (`P2`, `:1992-2060`):** `.unwrap_or(0.0)` converte células vazias/sigilo (`:1996`) em zero falso (violação Codd) e grava anos parciais (`months_seen < 12`) na mesma `metric_key` anual de anos completos.
+
+### 5.5 `[P2/ETL-BUG]` TSE (`tse.rs:248-254`): `status = "active"` atribuído antes de `term_start`
+- **Onde:** [tse.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/tse.rs#L248-L254).
+- **Problema (Cap. 38):** `classify_mandate_cycle` marca `status = "active"` mesmo quando `reference_date_ymd < term_start` (ex.: `elected_transition_2027`), contaminando consultas e cruzamentos que filtram mandatos em exercício.
+
+---
+
+## 6. Oportunidades de Expansão de Dados Públicos (Bloco C — `DEC-066`)
+
+1. **Deflator oficial IPCA (IBGE SIDRA tabela `1737` / BCB SGS série `433`):** série macroeconômica leve para deflacionar séries nominais (`SICONFI`, `CGU Emendas`, `S2iD` pós-jul/1994) a reais constantes antes de comparações interanuais.
+2. **Transferegov.br — Emendas Pix (`Transferências Especiais` / Planos de Ação):** separar estruturalmente transferências com finalidade vinculada vs. Emendas Pix sem objeto detalhado prévio em `S_gov`.
+3. **SICONFI `extrato_entregas` (atraso/inadimplência contábil) + `RREO-01` `despesa_paga` por exercício:** aproveitar o endpoint `/tt/extrato_entregas` já consultado em `siconfi.rs` como sinal objetivo de atraso contábil e fechar a lacuna de pagamento no RREO Anexo 02.
+4. **Preservação de `data_entrada_sociedade` (RFB QSA) × `term_start` (`mandates`) × `TSE prestacao_contas`:** habilitar ordenação temporal real (sócio entrante pré/pós-posse e pré/pós-licitação) sem *lookahead* (`Caps. 38–39`).

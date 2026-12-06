@@ -119,3 +119,57 @@ Todas as verificações abaixo rodaram **pós-edição final** em worktree limpo
 | Postgres 16 efêmero (`capiba-pg-3b`, `CAPIBA_REQUIRE_PG_TESTS=1`) | **`7 passed; 0 failed`** | `capiba-store` (`3/3`), `capiba-lakehouse` (`1/1`), `capiba-etl` (`1/1`), `capiba-api --test postgres_infra_e2e` (`2/2`); `docker ps -a` vazio após remoção |
 | Revisão Adversarial Round 2 — Claude/Carbon (`@cross-verifier #177`) | **`[PASS]` (`0 P0 / 0 P1 / 0 P2`)** | Auditoria `read_file`-only após correções `P1-A`/`P1-B` e `P2-1`/`P2-2` |
 | Revisão Adversarial Round 3 — DeepSeek (`deepseek_critic.py`) | **`[PASS]` (`0 P0 / 0 P1`)** | `scratch/wave3b_round3_deepseek.md` (ressalvas `P2` de cobertura enfileiradas para Wave 3C) |
+
+---
+
+## 5. Bloco C — Tempo, Causa, Fatores, Consequências & Síntese (`38`–`41`, `part-iii-conclusion.md`) + `DEC-004`
+
+**Fontes cruzadas (`DEC-006`):** `@stoch-reader` (`#180`) × `@capiba-architect` (`#181`) × `@cross-verifier` Claude (`#183`, `#187`, `#189`) × DeepSeek (`parte3_blocoC_deepseek.md`, `wave3c_round2_deepseek.md`, `wave3c_round3_deepseek.md`).
+**Decisões `/grill-me` aplicadas:** `DEC-063`, `DEC-064`, `DEC-004` (Opção B), `DEC-065`, `DEC-066`.
+
+### Lente 1 — O que ressoa no Capiba
+- Separação constitucional **`step` × `accept` × `diagnose`** em `capiba-stoch` + `capiba-wasm`.
+- Preempção de latência **`TTS < TTR`** em `step.rs` (`T5`) e recorte pré-absorção em `capiba-stoch/src/core/diagnose.rs` (`Cap. 38`, `Cap. 41`).
+- TCB `vital.rs` (`volatility_drag`, `non_ergodic_gap`, `reserve_at`) e alerta `soft_budget_dependency_alert` (Kornai 1986) em `official_index.rs`.
+
+### Lente 2 — O que não cabe (`PODA`)
+- Difusão contínua de Itô / Merton–Kelly ($f^\ast=(\mu-r)/\sigma^2$), algoritmo combinatório completo de **ICP**, cotas experimentais de **Tian–Pearl**, agregador contínuo **CES** ($\rho_{\mathrm{CES}}$) em produção e regressão à média de servidores.
+- Acoplamento sintético de `vital.rs` ou ativação artificial de `differential_sign` (`capiba-stoch/src/math/governance.rs:123`, `PODA-1` mantida enquanto `W_bonded`/cauções PNCP não existirem no esquema ETL), motor ARIMA/EWMA em `compute_temporal_deltas` (`PODA-3`) e econometria DiD/IV em `comparison_repo.rs` (`PODA-2`).
+- Poda formal no Lean: sem teorema vácuo `rfl` em `StepState` (opacidade já garantida por `compile_fail` em `capiba-stoch`).
+
+### Lente 3 — O que avançamos no `capiba` (Wave 3C — commit local `cbc0876`, 12 arquivos)
+1. **`C1` (`lakehouse_sync.rs`):** `SilverRow::OfficialIndicator` retrospectivo anual agora grava `absorbed: false` (`DEC-040(a)`), preservando `s_vital` e `Axis::Vital` no Iceberg Gold sem aprisionamento perpétuo de municípios recuperados.
+2. **`C2a` (`official_index.rs`, `postgres_adapter/territory.rs`, `lakehouse_sync.rs`):** paridade SQLite + Postgres + Lakehouse via `effective_loa_row_execution` e `summarize_loa_execution_rows` (aritmética `i128` contra overflow `> R$ 92 bi`, preferência por exercício encerrado não-provisório sobre bimestres `B1..B5`, fallback `liquidated_cents` em RREO `loa_authorized` sem DCA, exclusão de linhas `A-mark` `paid <= 0 && liq <= 0`, e marcação `"mixed_basis"` quando há mistura intra-função).
+3. **`C2b` (`iceberg.rs`, `lakehouse_sync.rs`):** `SilverRow::BudgetLoa` marca linhas provisórias/sem medição com `codd_tag = 1` (ignoradas pelo rollup Gold), e `Bitemporal::ex_ante` + `kairos` exigem pagamento efetivo (`paid > 0`) e usam `.range(..=latest_year).next_back()`, impedindo que contratos PNCP sem coleta de pagamento colapsem `s_gov_ppm = 0`.
+4. **`C3` (`reputation_repo.rs`, `postgres_adapter/territory.rs`):** proteção contra censura à direita (`partition_matured_delta_ids`), `TEMPORAL_DELTA_MIN_QUORUM = 3` (removendo divisão `2 vs 2` com quórum `1`), e carência de transição de posse `INHERITED_SLA_GRACE_DAYS = 15` (`effective_inherited_sla_and_grace`, `DEC-063`).
+5. **`DEC-064` — Honestidade OLC (`capiba-core/src/reputation.rs`, `official_index.rs`, `routes/reputation.rs`):** exposição explícita de `olc_calibrated = false` e dos três déficits nativos não agregados (`vital_shortfall_ppm`, `epistemic_shortfall_ppm`, `governance_shortfall_ppm`) em `OfficialOutcomeIndexOut`, mantendo compatibilidade de contrato HTTP.
+6. **`DEC-063` (`P2`s aprovados):** campos de vintages fiscais em `FiscalSolvencyOut` (`capag_rcl_reference_year`, `transfers_reference_year`, `mixed_fiscal_vintages`), controles de escala/porte/safra em `comparison_repo.rs` + Postgres (`population_total`, `population_size_tier`, `loa_paid_per_capita_brl` com guarda `loa_execution_ppm.is_some()`, `indicator_vintages`), trimestre PGFN `"Q3/2026"`/`"T3/2026"`/`"2026-Q3"` em `graph.rs`, corte de chave excedente no prompt de `harness.rs:1008` (preservando `LlmFilterIn`, `DEC-055`), e suíte de endurecimento `P2` (`algedonia.rs`, `vector.rs`, `reputation.rs`).
+
+### Lente 4 — O que ajustamos e provamos no `stochology` (`DEC-057`, `DEC-061`, `DEC-004` Opção B, `DEC-065` — commit local `a3f691ec`)
+Lote consolidado da Parte III commitado localmente em `stochology` (`a3f691ec`, `11` arquivos, `+75/-13`, zero `git push`):
+- **Calibração e fontes históricas (`Bloco A` / `DEC-057`):** Rosenblatt (1957) em `28:195` e `appendix-c-sources.md`; precisão textual *palíntonos* em Plutarco (*De Iside et Osiride* `369b` / *De tranquillitate animi* `473f`) + Porfírio (*De antro nympharum* `29`) em `27:138` e `appendix-c`; remoção do travessão longo em `28:230`; 5 entradas em `appendix-d-claim-ledger.md` (`Sosa 2015`, `Howard et al. 2021; Ramdas et al. 2023`, `Wang & Ramdas 2022`, `Peterson 1976`, `Kennedy & O'Hagan 2001`).
+- **Símbolos e estilo (`Bloco B/C` / `DEC-061`, `DEC-065`):** `.agents/scripts/check_symbolic_math.py` (`M05`, `M06` -> `Ch. 34`) e reescrita das 5 aberturas `ADVISORY` (`34:212`, `35:165`, `35:207`, `38:169`, `41:319`).
+- **Fechamento de `DEC-004` (Opção B — zero edição em `AGENTS.md:107`):**
+  - Mantida intacta a regra canônica do Gate 9 (`"not one reading among three"` em `AGENTS.md:107`, `24` ocorrências, `0` banidas).
+  - Acrescentada cláusula de calibração em `book-src/41-the-triad-and-the-minimum.md:224` articulando a camada dinâmica ex-ante ($\gamma_{\mathrm{select}}$ neutralizado em $p_{\mathrm{audit}}q_{\mathrm{claw}} \ge c$) e a dobra retrospectiva ($\min(S_{\mathrm{epi}}, S_{\mathrm{vital}}, S_{\mathrm{gov}})$ com âncora em $\tau_{\mathrm{gov}}$).
+  - Adicionados teoremas substantivos em `formal/lean/StochologyInvariants.lean` + verificados em `CheckAxioms.lean` (`pre_absorption_vital_ignores_absorbed`, `absorbed_never_binds_vital`, `differential_sign_trichotomy` com precondição `inBounds`), passando `lake build && lake env lean CheckAxioms.lean` (`0` warnings, `0` `sorry`, apenas axiomas padrão) além de `check_symbolic_math.py` (`13/13`), `check_crossrefs.py` (`129` arquivos), `check_notation.py` (`129` arquivos, `0` blocking) e `check_style_and_citations.py` (`0 Blocking, 0 Advisory` nos 8 arquivos alterados).
+
+### Lente 5 — O que fica para depois / Backlog não bloqueante (`P2` + 2º Swarm ETL)
+- **Backlog `P2` registrado (não bloqueante após DeepSeek Round 2/3):** documentar que `Bitemporal::ex_ante` retorna a última safra `<= latest_year` disponível; distinguir `paid = 0` explícito vs. não coletado no PNCP (`kairos`); tornar rastreável a restrição `absorbed = false` em `lakehouse_sync.rs` caso surja telemetria irreversível futura; remover leitura não utilizada `_snap_critical`; usar `min/max` explícito no cálculo de `mixed_fiscal_vintages` e `mixed_vintages` quando houver `None`; aceitar formato `"YYYY-Qn-DD"` em `graph.rs`; alinhar contagem de chaves na prosa de `harness.rs:1008`; e checar `chrono::DateTime` RFC-3339 na comparação `updated_at` em `lakehouse_sync.rs`.
+- **2º Swarm ETL (`DEC-066`):** 5 bugs de conectores (`siconfi.rs`, `cgu_emendas.rs`, `qsa.rs`, `ibge_munic_sinisa_s2id.rs`, `tse.rs`) e 4 oportunidades (IPCA, Emendas Pix Transferegov, SICONFI `extrato_entregas` + RREO-01, `data_entrada_sociedade` QSA × posse) documentados em [handoff-etl-parte3.md](handoff-etl-parte3.md).
+
+---
+
+## 6. Recibo de Verificação da Wave 3C (`capiba` commit local `cbc0876`)
+
+Todas as verificações abaixo rodaram **pós-edição final** em worktree limpo (`/tmp/capiba-wave3c-verify` sobre `5bea228`, já removido), `PATCH_BYTES=105822`, `CARGO_BUILD_JOBS=3 nice -n 10` e `0` contaminação com a frente externa:
+
+| Verificação | Resultado | Escopo / Observação |
+| :--- | :--- | :--- |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **`PASS` (`exit 0`, `6,40s`)** | Workspace inteiro, zero warnings |
+| `cargo clippy -p capiba-store --features postgres --all-targets -- -D warnings` | **`PASS` (`exit 0`, `1,74s`)** | Adaptador PostgreSQL estrito sem warnings |
+| `cargo check -p capiba-wasm --target wasm32-unknown-unknown` | **`PASS` (`exit 0`, `0,30s`)** | Fronteira WASM íntegra |
+| `cargo test --workspace -- --test-threads=2` | **`48 suítes: 467 passed; 0 failed; 2 ignored`** | `capiba-store` (`47`), `capiba-stoch`, `capiba-core`, `capiba-lakehouse`, `capiba-etl`, `capiba-api` |
+| Postgres 16 efêmero (`capiba-pg-3c`, `CAPIBA_REQUIRE_PG_TESTS=1`, `CAPIBA_TEST_POSTGRES_URL` + `CAPIBA_TEST_IDENTITY_POSTGRES_URL`) | **`7 passed; 0 failed`** | `capiba-store` (`3/3`), `capiba-lakehouse` (`1/1`), `capiba-etl` (`1/1`), `capiba-api --test postgres_infra_e2e` (`2/2`) |
+| Revisão Adversarial Round 2/3 — Claude (`@cross-verifier #187`, `#189`) | **`[PASS]` (`0 P0 / 0 P1 / 0 P2`)** | Auditoria `read_file`-only na Patch Wave 3C e no delta final pós-Round 2 |
+| Revisão Adversarial Round 3 — DeepSeek (`deepseek_critic.py`, `deepseek-flash`) | **`[PASS]` (`0 P0 / 0 P1`)** | `scratch/wave3c_round3_deepseek.md` confirmando resolução dos 2 P1s da Round 2 + 5 notas `P2` de backlog |
