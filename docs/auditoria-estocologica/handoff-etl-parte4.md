@@ -205,3 +205,31 @@
    - **Objetivo estocológico (Cap. 49 §8.3.1 — responsabilidade corporativa e *clawback* contra exportação de risco trabalhista):** Cruzar por `cnpj_root_8` (ou CPF mascarado/PJ empregador) contra `contractors` do PNCP em `contract_links.rs`, complementando CEIS/CNEP/CEPIM da CGU com **Zero PII de trabalhadores**.
 2. **MDHC — Dados Abertos Disque 100 & Ligue 180 (agregados municipais por `ibge7` e grupo vulnerável, sem chave):**
    - **Objetivo estocológico (Cap. 49 §8.2.2 + `DEC-033` + `privacy.rs:12`):** Contrastar volume agregado municipal (100% Zero-PII) de denúncias nacionais de violação contra crianças/idosos/mulheres frente à capacidade instalada de Conselhos Tutelares (`SIPIA`) e CREAS (`SUAS`), identificando descompassos silenciosos de canal local.
+
+---
+
+## 17. Bugs Verificados em Conectores — Bloco Cap. 50 / Fechamento Parte IV (`DEC-102`)
+
+### 17.1 `[P1/ETL-BUG INÉDITO]` IBGE Contas / Agregados Municipais (`outcomes.rs:325, 361, 415, 545, 575, 617, 629, 645, 703-705, 768, 784`): PIB `2021` dividido por População `2022` e *circuit-breaker* silencioso
+- **Onde:** [outcomes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/outcomes.rs#L545-L784).
+- **Problemas:**
+  1. `source_name` diverge entre o último ano persistido (`:325, 361`) e a série histórica (`:768, 784`), enquanto PIB `2021` é dividido por população `2022` (`:545, 639`) sobrescrevendo o mesmo `source_name` oficial (`:617` vs `:415`).
+  2. `:575, 629, 645` chamam `scale_metric_x10000` sem `checked_scale_metric_x10000`.
+  3. O *circuit breaker* em `:703-705` executa `break` abandonando os chunks restantes sem gravar `"source_unavailable"` nem `is_truncated = true`.
+
+### 17.2 `[P2/ETL-BUG INÉDITO]` Anatel (`anatel.rs:531-536, 579, 601, 627, 648, 668`): `is_provisional` da banda larga fixa copiado para telefonia móvel
+- **Onde:** [anatel.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/anatel.rs#L531-L668).
+- **Problema:** Um único flag `is_prov = !ref_period.ends_with("-12")` calculado a partir de `fixa_stats.period` é gravado nos 3 indicadores de telefonia móvel (`:627, 648, 668`), rotulando erroneamente safra fechada/provisória quando banda larga fixa e telefonia móvel publicam competências distintas.
+
+### 17.3 `[P2/P1 Codd ETL-BUG INÉDITO]` IBGE Censo 2022 Faixas Etárias (`ibge.rs:243-251, 300-321`): lote `N6[all]` grava `0` crianças `0–17` como `"measured_zero"` e bloqueia *fallback* individual
+- **Onde:** [ibge.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge.rs#L243-L321) (`fetch_ibge_censo2022_ages`).
+- **Problema (Freio 1 Codd):** Quando a célula no lote `N6[all]` vem `"..."`/`"X"` ou ausente do `batch_map`, `:248` descarta (`val_num > 0.0`) e `:314` retorna imediatamente `OfficialFetchOutcome::MeasuredZero` (`0` crianças de `0–17` anos no município inteiro — demograficamente impossível!) em vez de cair para o *fallback* HTTP individual da linha `:324` / `"applicable_unknown"`.
+
+---
+
+## 18. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 50 — `DEC-102`)
+
+1. **ATRICON / Tribunais de Contas — Radar Nacional da Transparência Pública (PNTP, `radardatransparencia.atricon.org.br`, aberto sem chave):**
+   - **Objetivo estocológico (Cap. 50 §9.2.2 — *Hoop tests* externos e anti-autocertificação para Eixo F):** Auditoria externa colegiada baseada em critérios essenciais não-compensatórios de transparência ativa em todas as prefeituras e câmaras municipais brasileiras, evitando que `s_gov` dependa apenas de auto-declaração ou scraping parcial.
+2. **FNDE / MEC — SIMEC Obras 2.0 (CSV aberto sem chave, `simec.mec.gov.br` / `dados.gov.br`):**
+   - **Objetivo estocológico (Cap. 50 §9.2 — Dataset canônico de *Process Tracing* — Família 5):** Situação física de creches e escolas (`Paralisada` / `Inacabada` / `Em Execução`), `%` execução física × `%` repasse financeiro e CNPJ da construtora por `ibge7`, conectando ponta a ponta repasse federal -> contrato `PNCP` -> escola `INEP` -> vistoria cidadã `S3*`.

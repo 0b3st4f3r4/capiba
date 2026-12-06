@@ -305,3 +305,35 @@ Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-stor
 ### Lente 5 — Handoff ETL (`DEC-098`) & Próximo Passo
 - Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§15–16 os conectores `camara.rs` (`[P1]` desativação escopada a `!is_truncated` + `uf_filter`), `ckan_federated.rs` (`[P2]`), a nota INEP -> store e as oportunidades **MTE "Lista Suja"** (`cnpj_root_8`, Zero-PII) e **MDHC Disque 100 / Ligue 180** (agregados `ibge7`, Zero-PII).
 - Avançar para o **Cap. 50 (`50-methodological-families-reflexivity.md`)**.
+
+---
+
+## 11. Cap. 50 & Conclusão da Parte IV (`50-methodological-families-reflexivity.md` + `part-iv-conclusion.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#231`) × `@capiba-architect` (`#232`) × DeepSeek (`task-7524`) × `@cross-verifier` Claude (`#233`).  
+**Decisões `/grill-me` aprovadas:** `DEC-099` (`CAP-50-1..3` completos na **Wave 4C** + PODA), `DEC-100` (executar **Wave 4C** Filter III consolidado + **Lote Consolidado da Parte IV no `stochology`** sob limites `DEC-007` antes de abrir a Parte V), `DEC-101` (manter `50` e `part-iv-conclusion.md` intactos e incluir os 4 epônimos `Karush–Kuhn–Tucker`, `Satterthwaite`, `Bonferroni`, `Occam` no `appendix-c-sources.md`), `DEC-102` (`handoff-etl-parte4.md` §§17–18).
+
+### Lente 1 — O que ressoa no Capiba (Família 5, Freios 1–4 & Leontief)
+- **Leontief puro sem ranking (`50:281-308` Freio 4):** `capiba-core/src/reputation.rs:570-752` compõe pelo `min_present` puro (nunca média compensatória) e `reputation_repo.rs:1483-1515, 1991` ordena exclusivamente por `diagnostic_priority_key` (urgência diagnóstica + alfabética, **nunca** por `final_score_ppm`).
+- **`EmergencyLease` constitucional (`governance.rs:66-120`):** já implementa separação de poderes (`custodian_pk != external_forum_pk`) e janela limitada (`issued_epoch < sunset_epoch`).
+
+### Lente 2 — O que não cabe (`PODA` — `DEC-099`)
+- **PODA operacional em runtime:** rejeitar `Brake 2` (`W_welfare(R)` / hoarding ceiling $R^\ast$ — dispensado em auditoria descritiva por `50:400` e inadequado a municípios subfinanciados), cálculo numérico contínuo de decibans $W$ / Keynes $V$ com probabilidades subjetivas $(p_H, p_{\neg H})$, e implementação em runtime dos falsificadores $F_1$–$F_5$ / banda de inversão / prova de Lebesgue (`50:290-375`).
+
+### Lente 3 — Candidatos aprovados para a **Wave 4C** (`DEC-099`, 100% arquivos LIMPOS)
+1. **`[P1]` `CAP-50-1` (`crates/capiba-api/src/harness.rs:510-635, 1150-1262` — LIMPO):**
+   - Deduplicar `kept_refs` por claim ($\Delta K_j = 0$ contra repetição de ecos) e expor `distinct_verified_refs_count` + `echo_claims_count` + `fde_conflict_omission_appended: bool` em `HarnessReport`.
+   - Fechar *cherry-picking* sobre `FDE::Both` (`#232` + DeepSeek `task-7524` + `#233`): quando `unverified_citations_blocked == 0 && !bundle.fde_conflicts.is_empty()` e nenhuma claim verificada cobrir um `ref_id` em conflito / `contested_both`, anexar bloco determinístico com `bundle.fde_conflicts` e marca explícita de omissão na resposta (`fde_conflict_omission_appended = true`), preservando compatibilidade com os fixtures existentes (`verdict` não é forçado a `"unparsable"`).
+2. **`[P1]` `CAP-50-2` (`crates/capiba-federation/src/governance.rs:86-110, 251-260` + `crates/capiba-api/src/routes/federation.rs:1230-1340, 1437-1538` — LIMPOS):**
+   - Manter `renew` / `renew_and_persist` intactos para compatibilidade de `tests/federation_integration.rs` e adicionar `renew_at(now_epoch, new_sunset_epoch, sig)` + `renew_at_and_persist(...)` exigindo `self.ensure_active(now_epoch)?` (`LeaseViolation("emergency lease expired: escalate to Regime III-B")` — Freio 3 `50:278`).
+   - Em `routes/federation.rs:1256`, bloquear relógio forjado no passado (`let server_now = unix_now_secs(); let now_epoch = req.now_epoch.map_or(server_now, |t| t.max(server_now));`), chamar `renew_at_and_persist` em `:1301` e expor contagem/status de `active_emergency_leases` e `expired_emergency_leases` em `audit-drilldown` e `solar_reading_handler`.
+3. **`[P2]` `CAP-50-3` (`reputation_repo.rs:1949-1972` + `postgres_adapter/territory.rs:3635-3669` — LIMPOS):**
+   - Na aba `contractor` (SQLite e Postgres), corrigir filtro `allowed_scope` para verificar **qualquer** contrato na lista (`contracts.iter().find(|c| allowed.contains(&c.territory_id))` em vez de só `.first()`) e substituir `"R$ 0,00 pago"` por `"desembolso não informado (PNCP)"` quando `paid_value_cents == 0` em fonte PNCP.
+   - **Guarda `[P0]` do `@cross-verifier` (`#233`):** manter `EpistemicBlindSpotOut.debiased_level_ppm` (`official_index.rs:628, 648`) intocado (`tests/codd_and_leontief_reputation.rs:367-376` exige `.as_i64().unwrap() == observed` e `meng_abs_bias_ppm: None` já indica ausência de debiasing sintético).
+
+### Lente 4 — Fechamento da Parte IV no `stochology` (`DEC-100`, `DEC-101`)
+- `50-methodological-families-reflexivity.md:1-455` e `part-iv-conclusion.md:1-34` passaram com `0 Blocking / 0 Advisory`, álgebra `100%` exata vs `appendix-a:275-330` e `Gate 9` íntegro. Ambos os arquivos permanecem **100% intactos**; apenas os 4 epônimos sem ano (`Karush–Kuhn–Tucker`, `Satterthwaite`, `Bonferroni`, `Occam`) entram em `book-src/appendix-c-sources.md` junto com o lote consolidado da Parte IV (`DEC-069, 073, 077, 081, 085, 089, 093, 097, 101`).
+
+### Lente 5 — Handoff ETL Final da Parte IV (`DEC-102`) & Execução Imediata
+- Registrados em [handoff-etl-parte4.md](handoff-etl-parte4.md) §§17–18 os conectores `outcomes.rs` (`[P1]`), `anatel.rs` (`[P2]`), `ibge.rs:243-321` (`[P2/P1 Codd]`) e as oportunidades **ATRICON PNTP Radar** e **FNDE SIMEC Obras 2.0**.
+- **Próximo passo (`DEC-100`):** executar agora a **Wave 4C** (Filter III consolidado: Caps. 48 + 49 + 50 + filtro INEP escolas fechadas no store) + o **Lote Consolidado da Parte IV no `stochology`** com verificação completa antes de abrir a Parte V (`51`–`85`).
