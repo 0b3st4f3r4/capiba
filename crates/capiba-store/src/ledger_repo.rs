@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
-use crate::pqc::HybridKeypair;
+use crate::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridSignatureEnvelope};
 use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
 
 const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
@@ -460,6 +460,41 @@ pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLed
     })
 }
 
+/// Verifica a assinatura híbrida pós-quântica (`ed25519+ml-dsa-65`) do último checkpoint Merkle
+/// usando a chave ativa em memória (`None` quando o checkpoint não tem assinatura interna ou usa esquema externo).
+#[must_use]
+pub fn verify_checkpoint_hybrid_sig(
+    cp: &LedgerCheckpointOut,
+    keypair: &HybridKeypair,
+) -> Option<bool> {
+    let (Some(scheme), Some(sig_hex)) = (
+        cp.signature_scheme.as_deref(),
+        cp.signature_hex.as_deref(),
+    ) else {
+        return None;
+    };
+    if scheme != HYBRID_SIGNATURE_SCHEME {
+        return None;
+    }
+    let Ok(combined) = hex::decode(sig_hex.trim()) else {
+        return Some(false);
+    };
+    if combined.len() <= 64 {
+        return Some(false);
+    }
+    let envelope = HybridSignatureEnvelope {
+        signature_scheme: String::from(scheme),
+        ed25519_signature_hex: hex::encode(&combined[..64]),
+        ml_dsa_65_signature_hex: hex::encode(&combined[64..]),
+        combined_signature_hex: String::from(sig_hex.trim()),
+    };
+    let msg = format!(
+        "checkpoint|{}|{}|{}|{}|{}",
+        cp.seq_start, cp.seq_end, cp.merkle_root, cp.last_entry_hash, cp.created_at
+    );
+    Some(keypair.verify(msg.as_bytes(), &envelope))
+}
+
 /// Retorna o pacote completo de prova Merkle + entradas do intervalo de um checkpoint
 /// para verificação client-side zero-trust em `capiba_wasm.wasm`.
 pub fn get_checkpoint_proof(
@@ -589,4 +624,33 @@ pub fn export_public_cdc_since(
         entries.truncate(clamped_limit);
     }
     Ok((entries, has_more))
+}
+
+#[cfg(test)]
+mod checkpoint_sig_tests {
+    use super::*;
+    use crate::db::{init_schema, open_connection};
+    use serde_json::json;
+
+    #[test]
+    fn verify_checkpoint_hybrid_sig_detects_tampering_and_none_for_unsigned() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem db");
+        init_schema(&conn).expect("schema");
+        let kp = HybridKeypair::from_seed_material("test-checkpoint-sig-seed-v1").expect("kp");
+        let tx = crate::sql_db::SqliteConnRef(&conn);
+        append_event_tx(&tx, "test_ev", "br-pe-recife", &json!({"ok": true}), None)
+            .expect("append");
+        let cp = create_signed_checkpoint_tx(&tx, None, Some(&kp), Some("2026-12-01T00:00:00+00:00"))
+            .expect("checkpoint");
+        assert_eq!(verify_checkpoint_hybrid_sig(&cp, &kp), Some(true));
+
+        let mut tampered = cp.clone();
+        tampered.merkle_root = String::from("0").repeat(64);
+        assert_eq!(verify_checkpoint_hybrid_sig(&tampered, &kp), Some(false));
+
+        let mut unsigned = cp;
+        unsigned.signature_scheme = None;
+        unsigned.signature_hex = None;
+        assert_eq!(verify_checkpoint_hybrid_sig(&unsigned, &kp), None);
+    }
 }

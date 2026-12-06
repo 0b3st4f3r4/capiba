@@ -17,8 +17,8 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, build_comparison_scale_controls,
-    build_state_metric_summaries_with_years, parse_uf_from_meta, state_data_status_label,
+    MunicipalityComparisonItem, StateOverviewOut, build_all_state_metric_summaries_with_years,
+    build_comparison_scale_controls, parse_uf_from_meta, state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::geo_repo::{
@@ -48,7 +48,7 @@ use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
     DataProvenanceEntryOut, MunicipalitySummaryOut, PolicyDomainOut, PublicFacilityOut,
     TerritoryDossierOut, TerritoryIndicatorOut, TerritoryOut, TerritoryProvenanceReportOut,
-    TopMandateOut, is_summable_indicator, is_synthetic_community_org,
+    TopMandateOut, is_synthetic_community_org,
 };
 
 use super::capital::{pg_evaluate_qsa_risk_alerts, pg_list_contracts_with_audit};
@@ -633,7 +633,10 @@ pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
     };
 
     let fac_sql = format!(
-        "SELECT COUNT(*)::BIGINT FROM public_facilities WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})"
+        "SELECT COUNT(*)::BIGINT FROM public_facilities
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+           AND (facility_type NOT IN ('school', 'daycare')
+                OR COALESCE(CASE WHEN metadata_json LIKE '{{%' THEN (metadata_json::jsonb ->> 'operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))"
     );
     let raw_facilities_count: i64 = client
         .query_one(&fac_sql, &[&ref_tid])
@@ -2075,13 +2078,27 @@ impl TerritoryStorePort for PostgresCivicStore {
                         source_url: r.get(5),
                         is_provisional: r.get::<_, i64>(6) != 0,
                         reference_period: r.get(7),
+                        aggregated_subdivisions_covered: None,
+                        aggregated_subdivisions_total: None,
+                        coverage_ratio_ppm: None,
                     }
                 })
                 .collect();
 
-            // Aggregate summable descendant indicators when missing at this territory level
+            // Aggregate summable descendant indicators via maximal antichain at single target_year (`DEC-111`)
             let direct_keys: HashSet<String> =
                 indicators.iter().map(|i| i.metric_key.clone()).collect();
+            let edge_sql = format!(
+                "SELECT id, parent_id FROM territories
+                 WHERE id IN ({PG_TERRITORY_SUBTREE_SQL}) AND id != $1"
+            );
+            let descendant_edges: Vec<(String, Option<String>)> = client
+                .query(&edge_sql, &[&territory_id])
+                .await
+                .map_err(|e| pg_err("dossier_desc_edges", e))?
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
             let desc_sql = format!(
                 "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
                         COALESCE(is_provisional, 0)::BIGINT
@@ -2090,71 +2107,32 @@ impl TerritoryStorePort for PostgresCivicStore {
                    AND territory_id != $1
                  ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
             );
-            let desc_rows = client
-                .query(&desc_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_desc_indicators", e))?;
-            struct AggBucket {
-                sum_x10000: i64,
-                unit: String,
-                max_year: i64,
-                source_name: String,
-                source_url: Option<String>,
-                is_provisional: bool,
-                child_count: usize,
-            }
-            let mut seen_child_metric: HashSet<(String, String)> = HashSet::new();
-            let mut agg: BTreeMap<String, AggBucket> = BTreeMap::new();
-            for r in desc_rows {
-                let child_tid: String = r.get(0);
-                let metric_key: String = r.get(1);
-                let val_x10000: i64 = r.get(2);
-                let unit: String = r.get(3);
-                let ref_year: i64 = r.get(4);
-                let source_name: String = r.get(5);
-                let source_url: Option<String> = r.get(6);
-                let is_prov: bool = r.get::<_, i64>(7) != 0;
-                if direct_keys.contains(&metric_key) || !is_summable_indicator(&metric_key, &unit) {
-                    continue;
-                }
-                if !seen_child_metric.insert((child_tid, metric_key.clone())) {
-                    continue;
-                }
-                let entry = agg.entry(metric_key).or_insert_with(|| AggBucket {
-                    sum_x10000: 0,
-                    unit,
-                    max_year: ref_year,
-                    source_name,
-                    source_url,
-                    is_provisional: false,
-                    child_count: 0,
-                });
-                entry.sum_x10000 = entry.sum_x10000.saturating_add(val_x10000);
-                entry.is_provisional |= is_prov;
-                if ref_year > entry.max_year {
-                    entry.max_year = ref_year;
-                }
-                entry.child_count += 1;
-            }
-            for (metric_key, bucket) in agg {
-                if bucket.child_count == 0 {
-                    continue;
-                }
-                indicators.push(TerritoryIndicatorOut {
-                    metric_key,
-                    metric_value: (bucket.sum_x10000 as f64) / 10_000.0,
-                    metric_value_x10000: bucket.sum_x10000,
-                    unit: bucket.unit,
-                    reference_year: bucket.max_year,
-                    source_name: format!(
-                        "{} (Agregado de {} subdivisões)",
-                        bucket.source_name, bucket.child_count
-                    ),
-                    source_url: bucket.source_url,
-                    is_provisional: bucket.is_provisional,
-                    reference_period: None,
-                });
-            }
+            let raw_desc_rows: Vec<(String, String, i64, String, i64, String, Option<String>, bool)> =
+                client
+                    .query(&desc_sql, &[&territory_id])
+                    .await
+                    .map_err(|e| pg_err("dossier_desc_indicators", e))?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(4),
+                            r.get(5),
+                            r.get(6),
+                            r.get::<_, i64>(7) != 0,
+                        )
+                    })
+                    .collect();
+            crate::territory_repo::compute_antichain_aggregated_indicators(
+                &territory_id,
+                &direct_keys,
+                &descendant_edges,
+                &raw_desc_rows,
+                &mut indicators,
+            );
 
             let fac_sql = format!(
                 "SELECT id, territory_id, facility_type, managing_sphere, policy_domain_code,
@@ -2614,6 +2592,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                     "SELECT t.id, t.level, t.parent_id, COUNT(*)::BIGINT
                      FROM public_facilities f
                      JOIN territories t ON t.id = f.territory_id
+                     WHERE (f.facility_type NOT IN ('school', 'daycare')
+                            OR COALESCE(CASE WHEN f.metadata_json LIKE '{%' THEN (f.metadata_json::jsonb ->> 'operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))
                      GROUP BY t.id, t.level, t.parent_id",
                     &[],
                 )
@@ -2806,7 +2786,10 @@ impl TerritoryStorePort for PostgresCivicStore {
                          SELECT
                             (SELECT COUNT(*)::BIGINT FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),
                             (SELECT COUNT(*)::BIGINT FROM parliamentary_amendments WHERE territory_id IN (SELECT id FROM territory_subtree)),
-                            (SELECT COUNT(*)::BIGINT FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
+                            (SELECT COUNT(*)::BIGINT FROM public_facilities
+                             WHERE territory_id IN (SELECT id FROM territory_subtree)
+                               AND (facility_type NOT IN ('school', 'daycare')
+                                    OR COALESCE(CASE WHEN metadata_json LIKE '{%' THEN (metadata_json::jsonb ->> 'operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta')))",
                         &[&id],
                     )
                     .await
@@ -2925,6 +2908,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                     "SELECT t.id, t.level, t.parent_id, COUNT(*)::BIGINT
                      FROM public_facilities f
                      JOIN territories t ON t.id = f.territory_id
+                     WHERE (f.facility_type NOT IN ('school', 'daycare')
+                            OR COALESCE(CASE WHEN f.metadata_json LIKE '{%' THEN (f.metadata_json::jsonb ->> 'operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))
                      GROUP BY t.id, t.level, t.parent_id",
                     &[],
                 )
@@ -2956,7 +2941,7 @@ impl TerritoryStorePort for PostgresCivicStore {
                          SELECT DISTINCT ON (territory_id, metric_key)
                                 territory_id, metric_key, metric_value_x10000, reference_year
                          FROM territory_indicators
-                         WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
+                         WHERE metric_key IN ('ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
                          ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
                      ) latest
                      JOIN territories m ON m.id = latest.territory_id AND m.level = 'municipality'
@@ -2968,8 +2953,8 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .into_iter()
                 .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
                 .collect();
-            let (ideb_summaries, renda_summaries) =
-                build_state_metric_summaries_with_years(&ind_rows);
+            let (ideb_summaries, ideb_finais_summaries, renda_summaries) =
+                build_all_state_metric_summaries_with_years(&ind_rows);
 
             let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
             let mut zero_by_state: HashMap<String, i64> = HashMap::new();
@@ -3022,8 +3007,12 @@ impl TerritoryStorePort for PostgresCivicStore {
                 let active_mun: i64 = r.get(4);
                 let uf = parse_uf_from_meta(meta_raw.as_deref(), Some(&id));
                 let ideb_iniciais_summary = ideb_summaries.get(&id).cloned();
+                let ideb_finais_summary = ideb_finais_summaries.get(&id).cloned();
                 let renda_per_capita_summary = renda_summaries.get(&id).cloned();
                 let avg_ideb_iniciais = ideb_iniciais_summary
+                    .as_ref()
+                    .and_then(|s| s.unweighted_mean);
+                let avg_ideb_finais = ideb_finais_summary
                     .as_ref()
                     .and_then(|s| s.unweighted_mean);
                 let avg_renda_per_capita_brl = renda_per_capita_summary
@@ -3040,8 +3029,10 @@ impl TerritoryStorePort for PostgresCivicStore {
                 out.push(StateOverviewOut {
                     facilities_count: fac_by_state.get(&id).copied().unwrap_or(0),
                     avg_ideb_iniciais,
+                    avg_ideb_finais,
                     avg_renda_per_capita_brl,
                     ideb_iniciais_summary,
+                    ideb_finais_summary,
                     renda_per_capita_summary,
                     ingested_sources,
                     entity_omissions_verified,

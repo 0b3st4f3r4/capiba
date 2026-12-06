@@ -383,8 +383,9 @@ pub fn evaluate_structural_load(
         None
     };
 
+    let active_fac_filter = sqlite_active_facilities_filter(conn, None)?;
     let f_sql = format!(
-        "SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})"
+        "SELECT COUNT(*) FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL}) AND {active_fac_filter}"
     );
     let raw_facilities_count: i64 = conn.query_row(&f_sql, [ref_tid], |r| r.get(0))?;
     let axis_b_ingested: i64 = conn.query_row(
@@ -2898,5 +2899,40 @@ mod tests {
         assert_eq!(disp["observed_coverage_ppm"], 400_000);
         assert_eq!(disp["unobserved_subunits_warning"], true);
         assert_eq!(disp["dispersion_pct"], 40.0);
+    }
+
+    #[test]
+    fn evaluate_structural_load_filters_inactive_inep_schools_matching_official_index() {
+        let conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-12-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES ('t1', NULL, 'municipality', 'Recife', ?1)",
+            [now],
+        )
+        .expect("territory");
+        conn.execute(
+            "INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, name, source_name, metadata_json, updated_at) VALUES
+             ('s1', 't1', 'school', 'municipal', 'Esc Ativa', 'INEP', '{\"operational_status\":\"ativa\"}', ?1),
+             ('s2', 't1', 'daycare', 'municipal', 'Creche Legada', 'INEP', '{}', ?1),
+             ('s3', 't1', 'school', 'municipal', 'Esc Paralisada', 'INEP', '{\"operational_status\":\"paralisada\"}', ?1),
+             ('s4', 't1', 'daycare', 'municipal', 'Creche Extinta', 'INEP', '{\"operational_status\":\"extinta\"}', ?1),
+             ('u1', 't1', 'ubs', 'municipal', 'UBS Central', 'CNES', '{\"operational_status\":\"extinta\"}', ?1)",
+            [now],
+        )
+        .expect("facilities");
+        conn.execute(
+            "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, checked_at)
+             VALUES ('t1', 'B', 'inep', 'INEP', 'ingested', 3, ?1)",
+            [now],
+        )
+        .expect("prov");
+
+        let out = evaluate_structural_load(&conn, Some("t1")).expect("structural load");
+        assert_eq!(
+            out.indicators.get("public_facilities_count").copied(),
+            Some(3.0),
+            "2 active schools + 1 ubs; excludes s3 & s4"
+        );
     }
 }

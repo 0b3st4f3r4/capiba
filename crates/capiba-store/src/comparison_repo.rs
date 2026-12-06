@@ -187,16 +187,21 @@ pub(crate) fn state_data_status_label(ingested: i64, measured_zero: i64) -> Stri
     }
 }
 
-/// Constrói sumários por UF a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000, reference_year)`.
+/// Constrói sumários por UF (`ideb_anos_iniciais`, `ideb_anos_finais`, `renda_domiciliar_per_capita_brl`)
+/// a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000, reference_year)`.
 #[allow(clippy::type_complexity)]
-pub(crate) fn build_state_metric_summaries_with_years(
+pub(crate) fn build_all_state_metric_summaries_with_years(
     rows: &[(String, String, String, String, i64, Option<i64>)],
 ) -> (
     HashMap<String, StateMetricSummaryOut>,
     HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
 ) {
     let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
-    let mut ideb_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
+    let mut ideb_iniciais_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
+        HashMap::new();
+    let mut ideb_finais_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
+        HashMap::new();
     let mut renda_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
 
     for (state_id, mun_id, mun_name, key, val_x10000, ref_yr) in rows {
@@ -208,7 +213,13 @@ pub(crate) fn build_state_metric_summaries_with_years(
                 }
             }
             "ideb_anos_iniciais" => {
-                ideb_raw
+                ideb_iniciais_raw
+                    .entry(state_id.clone())
+                    .or_default()
+                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
+            }
+            "ideb_anos_finais" => {
+                ideb_finais_raw
                     .entry(state_id.clone())
                     .or_default()
                     .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
@@ -243,7 +254,23 @@ pub(crate) fn build_state_metric_summaries_with_years(
             out
         };
 
-    (enrich_and_summarize(ideb_raw), enrich_and_summarize(renda_raw))
+    (
+        enrich_and_summarize(ideb_iniciais_raw),
+        enrich_and_summarize(ideb_finais_raw),
+        enrich_and_summarize(renda_raw),
+    )
+}
+
+/// Constrói sumários por UF (`ideb_anos_iniciais`, `renda_domiciliar_per_capita_brl`).
+#[allow(clippy::type_complexity, dead_code)]
+pub(crate) fn build_state_metric_summaries_with_years(
+    rows: &[(String, String, String, String, i64, Option<i64>)],
+) -> (
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+) {
+    let (iniciais, _finais, renda) = build_all_state_metric_summaries_with_years(rows);
+    (iniciais, renda)
 }
 
 pub(crate) fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&str>) -> String {
@@ -320,9 +347,13 @@ pub struct StateOverviewOut {
     pub active_municipalities: i64,
     pub facilities_count: i64,
     pub avg_ideb_iniciais: Option<f64>,
+    #[serde(default)]
+    pub avg_ideb_finais: Option<f64>,
     pub avg_renda_per_capita_brl: Option<f64>,
     #[serde(default)]
     pub ideb_iniciais_summary: Option<StateMetricSummaryOut>,
+    #[serde(default)]
+    pub ideb_finais_summary: Option<StateMetricSummaryOut>,
     #[serde(default)]
     pub renda_per_capita_summary: Option<StateMetricSummaryOut>,
     pub ingested_sources: i64,
@@ -420,20 +451,20 @@ pub fn compare_municipalities(
                 .into();
 
         let bundle = compute_official_outcome_bundle(conn, &id)?;
-        let (pncp_contracts_count, amendments_count, facilities_count): (i64, i64, i64) = conn
-            .query_row(
-                "WITH RECURSIVE territory_subtree(id) AS (
-                    SELECT id FROM territories WHERE id = ?1
-                    UNION ALL
-                    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
-                 )
-                 SELECT
-                    (SELECT COUNT(*) FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),
-                    (SELECT COUNT(*) FROM parliamentary_amendments WHERE territory_id IN (SELECT id FROM territory_subtree)),
-                    (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree))",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let active_fac_filter = crate::official_index::sqlite_active_facilities_filter(conn, None)?;
+        let counts_sql = format!(
+            "WITH RECURSIVE territory_subtree(id) AS (
+                SELECT id FROM territories WHERE id = ?1
+                UNION ALL
+                SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+             )
+             SELECT
+                (SELECT COUNT(*) FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),
+                (SELECT COUNT(*) FROM parliamentary_amendments WHERE territory_id IN (SELECT id FROM territory_subtree)),
+                (SELECT COUNT(*) FROM public_facilities WHERE territory_id IN (SELECT id FROM territory_subtree) AND {active_fac_filter})"
+        );
+        let (pncp_contracts_count, amendments_count, facilities_count): (i64, i64, i64) =
+            conn.query_row(&counts_sql, [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
 
         let qsa_alerts_count = evaluate_qsa_risk_alerts(conn, Some(&id))?.len() as i64;
 
@@ -554,15 +585,19 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         }
     }
 
-    // 3. Equipamentos públicos agregados por UF (cobrindo vínculos municipais e submunicipais)
+    // 3. Equipamentos públicos agregados por UF (cobrindo vínculos municipais e submunicipais; filtra INEP ativas)
     let mut fac_by_state: HashMap<String, i64> = HashMap::new();
     {
-        let mut s = conn.prepare(
+        let active_fac_f =
+            crate::official_index::sqlite_active_facilities_filter(conn, Some("f"))?;
+        let fac_sql = format!(
             "SELECT t.id, t.level, t.parent_id, COUNT(*)
              FROM public_facilities f
              JOIN territories t ON t.id = f.territory_id
-             GROUP BY t.id, t.level, t.parent_id",
-        )?;
+             WHERE {active_fac_f}
+             GROUP BY t.id, t.level, t.parent_id"
+        );
+        let mut s = conn.prepare(&fac_sql)?;
         for row in s
             .query_map([], |r| {
                 Ok((
@@ -603,7 +638,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
                             ORDER BY reference_year DESC, updated_at DESC, id DESC
                         ) AS rn
                  FROM territory_indicators
-                 WHERE metric_key IN ('ideb_anos_iniciais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
+                 WHERE metric_key IN ('ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
              ) ranked
              JOIN territories m ON m.id = ranked.territory_id AND m.level = 'municipality'
              WHERE ranked.rn = 1 AND m.parent_id IS NOT NULL",
@@ -622,7 +657,8 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    let (ideb_summaries, renda_summaries) = build_state_metric_summaries_with_years(&indicator_rows);
+    let (ideb_summaries, ideb_finais_summaries, renda_summaries) =
+        build_all_state_metric_summaries_with_years(&indicator_rows);
 
     // 5. Proveniência oficial agregada por UF (estado + municípios da UF) sem confundir pendente com 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
@@ -676,8 +712,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         let uf = parse_uf_from_meta(st.meta_raw.as_deref(), Some(&st.id));
         let facilities_count = fac_by_state.get(&st.id).copied().unwrap_or(0);
         let ideb_iniciais_summary = ideb_summaries.get(&st.id).cloned();
+        let ideb_finais_summary = ideb_finais_summaries.get(&st.id).cloned();
         let renda_per_capita_summary = renda_summaries.get(&st.id).cloned();
         let avg_ideb_iniciais = ideb_iniciais_summary
+            .as_ref()
+            .and_then(|s| s.unweighted_mean);
+        let avg_ideb_finais = ideb_finais_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
         let avg_renda_per_capita_brl = renda_per_capita_summary
@@ -700,8 +740,10 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             active_municipalities: st.active_mun,
             facilities_count,
             avg_ideb_iniciais,
+            avg_ideb_finais,
             avg_renda_per_capita_brl,
             ideb_iniciais_summary,
+            ideb_finais_summary,
             renda_per_capita_summary,
             ingested_sources,
             entity_omissions_verified,
@@ -744,8 +786,17 @@ mod tests {
                 60_000,
                 Some(2021),
             ),
+            (
+                String::from("br-pe"),
+                String::from("m1"),
+                String::from("Mun A"),
+                String::from("ideb_anos_finais"),
+                49_000,
+                Some(2023),
+            ),
         ];
-        let (ideb, _) = build_state_metric_summaries_with_years(&rows);
+        let (ideb, ideb_finais, _) = build_all_state_metric_summaries_with_years(&rows);
+        assert_eq!(ideb_finais.get("br-pe").and_then(|s| s.unweighted_mean), Some(4.9));
         let pe = ideb.get("br-pe").expect("pe summary");
         assert_eq!(pe.min_reference_year, Some(2021));
         assert_eq!(pe.max_reference_year, Some(2023));

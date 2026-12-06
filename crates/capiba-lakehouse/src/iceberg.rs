@@ -125,6 +125,8 @@ pub enum SilverRow {
         #[serde(default)]
         n_obs: i64,
         absorbed: bool,
+        #[serde(default)]
+        theta_basin_source: Option<String>,
         source_payload_sha256: String,
     },
     BudgetLoa {
@@ -278,6 +280,12 @@ pub struct GoldTerritorySnapshot {
     pub fiscal_liquidity_deficit: bool,
     #[serde(default)]
     pub liquidity_tail_ruin_risk: bool,
+    #[serde(default)]
+    pub trajectory_hiatus_years: u32,
+    #[serde(default)]
+    pub reserve_history_years_n: i64,
+    #[serde(default)]
+    pub theta_basin_source: Option<String>,
     pub inputs_sha256_hex: String,
 }
 
@@ -957,7 +965,7 @@ impl FileIcebergCatalog {
             };
 
             // Os eixos do snapshot corrente refletem o passo `latest_year` (sem envenenamento por `Score::Missing` de anos anteriores na dobra longitudinal).
-            let (mut s_epi_ppm, mut s_vital_ppm, mut s_gov_base, theta_basin_ppm, mut snapshot_is_provisional, snapshot_pop_n, snapshot_n_obs, latest_reserve_brl) =
+            let (mut s_epi_ppm, mut s_vital_ppm, mut s_gov_base, theta_basin_ppm, mut snapshot_is_provisional, snapshot_pop_n, snapshot_n_obs, latest_reserve_brl, theta_basin_source) =
                 match ind_by_year.get(&latest_year) {
                     Some(SilverRow::OfficialIndicator {
                         s_epi_ppm,
@@ -969,6 +977,7 @@ impl FileIcebergCatalog {
                         is_provisional,
                         population_n,
                         n_obs,
+                        theta_basin_source,
                         ..
                     }) => (
                         cell_opt(*s_epi_ppm),
@@ -979,6 +988,7 @@ impl FileIcebergCatalog {
                         *population_n,
                         Some(*n_obs),
                         (*reserve_known).then_some(*reserve_i64),
+                        theta_basin_source.clone(),
                     ),
                     _ => (
                         diag_view.and_then(|d| score_opt(d.s_epi)),
@@ -989,8 +999,15 @@ impl FileIcebergCatalog {
                         None,
                         None,
                         None,
+                        None,
                     ),
                 };
+            let ind_years_upto: Vec<i32> = ind_by_year.range(..=latest_year).map(|(&yr, _)| yr).collect();
+            let hiatus_sum: i64 = ind_years_upto
+                .windows(2)
+                .map(|w| i64::from(w[1].saturating_sub(w[0]).saturating_sub(1)).max(0))
+                .sum();
+            let trajectory_hiatus_years = u32::try_from(hiatus_sum).unwrap_or(u32::MAX);
             let fiscal_liquidity_deficit = latest_reserve_brl.is_some_and(|r| r < 0);
             let known_reserves: Vec<(i32, i64)> = ind_by_year
                 .range(..=latest_year)
@@ -1218,6 +1235,9 @@ impl FileIcebergCatalog {
                 reserve_brl: latest_reserve_brl,
                 fiscal_liquidity_deficit,
                 liquidity_tail_ruin_risk,
+                trajectory_hiatus_years,
+                reserve_history_years_n: i64::try_from(known_reserves.len()).unwrap_or(i64::MAX),
+                theta_basin_source,
                 inputs_sha256_hex,
             });
         }
@@ -1591,6 +1611,7 @@ mod tests {
                     population_n: Some(1_500_000),
                     n_obs: 3,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("hash-ind-2024"),
                 }],
                 "prov-2024",
@@ -1621,6 +1642,7 @@ mod tests {
                     population_n: Some(1_500_000),
                     n_obs: 2,
                     absorbed: true,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("hash-ind-2025"),
                 }],
                 "prov-2025",
@@ -1755,6 +1777,7 @@ mod tests {
                 population_n: Some(50_000),
                 n_obs: 5,
                 absorbed: false,
+                theta_basin_source: None,
                 source_payload_sha256: String::from("hash-reg-2026"),
             }],
             "prov-reg",
@@ -1801,6 +1824,7 @@ mod tests {
                     population_n: Some(100_000),
                     n_obs: 1,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("hash-2022"),
                 }],
             ),
@@ -1822,6 +1846,7 @@ mod tests {
                     population_n: Some(100_000),
                     n_obs: 5,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("hash-2025"),
                 }],
             )],
@@ -1899,6 +1924,7 @@ mod tests {
             population_n: Some(40_000),
             n_obs: 5,
             absorbed,
+            theta_basin_source: None,
             source_payload_sha256: format!("hash-{tid}"),
         };
 
@@ -1966,6 +1992,7 @@ mod tests {
                 population_n: Some(50_000),
                 n_obs: 5,
                 absorbed: false,
+                theta_basin_source: None,
                 source_payload_sha256: String::from("h-ind"),
             }],
             "prov-c2b-1",
@@ -2069,6 +2096,7 @@ mod tests {
                 population_n: Some(50_000),
                 n_obs: 5,
                 absorbed: false,
+                theta_basin_source: None,
                 source_payload_sha256: String::from("h-ind"),
             }],
             "prov-3c1-1",
@@ -2186,6 +2214,7 @@ mod tests {
                     population_n: Some(50_000),
                     n_obs: 3,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("h-bad"),
                 }],
                 "prov-bad",
@@ -2214,6 +2243,7 @@ mod tests {
                     population_n: Some(50_000),
                     n_obs: 4,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("h-sealed"),
                 },
                 SilverRow::OfficialIndicator {
@@ -2232,6 +2262,7 @@ mod tests {
                     population_n: Some(50_000),
                     n_obs: 1,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("h-prov-ok"),
                 },
             ],
@@ -2277,6 +2308,7 @@ mod tests {
                     population_n: Some(50_000),
                     n_obs: 3,
                     absorbed: false,
+                    theta_basin_source: None,
                     source_payload_sha256: String::from("h-bad-ow"),
                 }],
             )],
@@ -2328,6 +2360,7 @@ mod tests {
                         population_n: Some(25_000),
                         n_obs: 3,
                         absorbed: false,
+                        theta_basin_source: None,
                         source_payload_sha256: String::from("h-gap-20"),
                     }],
                 ),
@@ -2349,6 +2382,7 @@ mod tests {
                         population_n: Some(30_000),
                         n_obs: 3,
                         absorbed: false,
+                        theta_basin_source: None,
                         source_payload_sha256: String::from("h-tail-22"),
                     }],
                 ),
@@ -2370,6 +2404,7 @@ mod tests {
                         population_n: Some(30_000),
                         n_obs: 3,
                         absorbed: false,
+                        theta_basin_source: None,
                         source_payload_sha256: String::from("h-tail-23"),
                     }],
                 ),
@@ -2392,6 +2427,7 @@ mod tests {
                             population_n: Some(30_000),
                             n_obs: 3,
                             absorbed: false,
+                            theta_basin_source: None,
                             source_payload_sha256: String::from("h-tail-24"),
                         },
                         SilverRow::OfficialIndicator {
@@ -2410,6 +2446,7 @@ mod tests {
                             population_n: Some(25_000),
                             n_obs: 3,
                             absorbed: false,
+                            theta_basin_source: None,
                             source_payload_sha256: String::from("h-neg-24"),
                         },
                         SilverRow::OfficialIndicator {
@@ -2428,6 +2465,7 @@ mod tests {
                             population_n: Some(25_000),
                             n_obs: 3,
                             absorbed: false,
+                            theta_basin_source: None,
                             source_payload_sha256: String::from("h-gap-24"),
                         },
                     ],
@@ -2467,6 +2505,8 @@ mod tests {
             .expect("gap gold");
         assert_eq!(t_gap.reserve_brl, Some(400_000));
         assert!(!t_gap.liquidity_tail_ruin_risk);
+        assert_eq!(t_gap.trajectory_hiatus_years, 3);
+        assert_eq!(t_gap.reserve_history_years_n, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

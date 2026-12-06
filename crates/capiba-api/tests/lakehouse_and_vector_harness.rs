@@ -116,6 +116,7 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
                 population_n: None,
                 n_obs: 3,
                 absorbed: false,
+                theta_basin_source: Some(String::from("direct_environmental")),
                 source_payload_sha256: bronze_ref.sha256_hex.clone(),
             }],
             &bronze_ref.sha256_hex,

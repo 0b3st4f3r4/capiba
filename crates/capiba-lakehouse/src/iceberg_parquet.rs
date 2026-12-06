@@ -4,7 +4,7 @@
 //! (`feature = "iceberg-arrow"`, política zero-float estrita) e camada Vetorial
 //! colunar (`ParquetVectorStore`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{LakehouseError, LakehouseResult};
 use crate::iceberg::{CoddMetricCell, GoldTerritorySnapshot, SilverRow};
 use crate::vector::{
-    EmbeddingSpec, EvidenceProvenanceClass, HybridRetrievalOutcome, HybridVectorLakehousePort,
-    RetrievedEvidenceHit, SanitizedVectorChunk, VectorCollection, VectorScopeFilter, l2_normalize,
-    tokenize_pt_ascii,
+    EmbeddingSpec, EvidenceProvenanceClass, HybridRetrievalOutcome, HybridSearchItem,
+    HybridVectorLakehousePort, SanitizedVectorChunk, VectorCollection, VectorScopeFilter,
+    l2_normalize, score_hybrid_hits,
 };
 
 fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
@@ -87,6 +87,7 @@ fn silver_indicators_schema() -> Arc<Schema> {
         Field::new("reference_period", DataType::Utf8, true),
         Field::new("population_n", DataType::Int64, true),
         Field::new("n_obs", DataType::Int64, false),
+        Field::new("theta_basin_source", DataType::Utf8, true),
     ]))
 }
 
@@ -119,6 +120,9 @@ fn gold_snapshots_schema() -> Arc<Schema> {
         Field::new("fiscal_liquidity_deficit", DataType::Boolean, false),
         Field::new("liquidity_tail_ruin_risk", DataType::Boolean, false),
         Field::new("bitemporal_binding_phase", DataType::Utf8, true),
+        Field::new("trajectory_hiatus_years", DataType::UInt32, false),
+        Field::new("reserve_history_years_n", DataType::Int64, false),
+        Field::new("theta_basin_source", DataType::Utf8, true),
         Field::new("inputs_sha256_hex", DataType::Utf8, false),
     ]))
 }
@@ -222,6 +226,7 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
     let mut reference_period = StringBuilder::new();
     let mut population_n = Int64Builder::new();
     let mut n_obs = Int64Builder::new();
+    let mut theta_basin_source = StringBuilder::new();
 
     for row in rows {
         let SilverRow::OfficialIndicator {
@@ -240,6 +245,7 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
             population_n: pop_n,
             n_obs: obs_cnt,
             absorbed: abs,
+            theta_basin_source: tb_src,
             source_payload_sha256: sha,
         } = row
         else {
@@ -270,6 +276,10 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
         }
         push_opt_i64(&mut population_n, *pop_n);
         n_obs.append_value(*obs_cnt);
+        match tb_src {
+            Some(src) => theta_basin_source.append_value(src),
+            None => theta_basin_source.append_null(),
+        }
     }
 
     let columns: Vec<ArrayRef> = vec![
@@ -293,6 +303,7 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
         Arc::new(reference_period.finish()),
         Arc::new(population_n.finish()),
         Arc::new(n_obs.finish()),
+        Arc::new(theta_basin_source.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("silver_batch", e))?;
     write_batch_parquet(&batch, path)
@@ -328,6 +339,12 @@ pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<Silver
         let ref_per = down_str(&batch, 17)?;
         let pop_n = down_i64(&batch, 18)?;
         let n_obs = down_i64(&batch, 19)?;
+        let tb_src = batch
+            .schema()
+            .index_of("theta_basin_source")
+            .ok()
+            .map(|idx| down_str(&batch, idx))
+            .transpose()?;
 
         for i in 0..batch.num_rows() {
             out.push(SilverRow::OfficialIndicator {
@@ -358,6 +375,8 @@ pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<Silver
                 population_n: pop_n.is_valid(i).then(|| pop_n.value(i)),
                 n_obs: n_obs.value(i),
                 absorbed: abs.value(i),
+                theta_basin_source: tb_src
+                    .and_then(|arr| arr.is_valid(i).then(|| arr.value(i).to_owned())),
                 source_payload_sha256: sha.value(i).to_owned(),
             });
         }
@@ -541,6 +560,9 @@ pub fn write_gold_snapshots_parquet(
     let mut fiscal_liquidity_deficit = BooleanBuilder::new();
     let mut liquidity_tail_ruin_risk = BooleanBuilder::new();
     let mut binding_phase = StringBuilder::new();
+    let mut trajectory_hiatus_years = UInt32Builder::new();
+    let mut reserve_history_years_n = Int64Builder::new();
+    let mut theta_basin_source = StringBuilder::new();
     let mut sha = StringBuilder::new();
 
     for r in rows {
@@ -577,6 +599,12 @@ pub fn write_gold_snapshots_parquet(
             Some(p) => binding_phase.append_value(p),
             None => binding_phase.append_null(),
         }
+        trajectory_hiatus_years.append_value(r.trajectory_hiatus_years);
+        reserve_history_years_n.append_value(r.reserve_history_years_n);
+        match r.theta_basin_source.as_deref() {
+            Some(src) => theta_basin_source.append_value(src),
+            None => theta_basin_source.append_null(),
+        }
         sha.append_value(&r.inputs_sha256_hex);
     }
 
@@ -608,6 +636,9 @@ pub fn write_gold_snapshots_parquet(
         Arc::new(fiscal_liquidity_deficit.finish()),
         Arc::new(liquidity_tail_ruin_risk.finish()),
         Arc::new(binding_phase.finish()),
+        Arc::new(trajectory_hiatus_years.finish()),
+        Arc::new(reserve_history_years_n.finish()),
+        Arc::new(theta_basin_source.finish()),
         Arc::new(sha.finish()),
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(|e| pq_err("gold_batch", e))?;
@@ -680,6 +711,21 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
             .ok()
             .map(|idx| down_str(&batch, idx))
             .transpose()?;
+        let hiatus_col = schema
+            .index_of("trajectory_hiatus_years")
+            .ok()
+            .map(|idx| down_u32(&batch, idx))
+            .transpose()?;
+        let res_hist_col = schema
+            .index_of("reserve_history_years_n")
+            .ok()
+            .map(|idx| down_i64(&batch, idx))
+            .transpose()?;
+        let tb_src_col = schema
+            .index_of("theta_basin_source")
+            .ok()
+            .map(|idx| down_str(&batch, idx))
+            .transpose()?;
         let sha_idx = schema.index_of("inputs_sha256_hex").unwrap_or(20);
         let sha = down_str(&batch, sha_idx)?;
 
@@ -714,6 +760,14 @@ pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerri
                 liquidity_tail_ruin_risk: tail_ruin
                     .is_some_and(|arr| arr.is_valid(i) && arr.value(i)),
                 bitemporal_binding_phase: bind_phase
+                    .and_then(|arr| arr.is_valid(i).then(|| arr.value(i).to_owned())),
+                trajectory_hiatus_years: hiatus_col
+                    .and_then(|arr| arr.is_valid(i).then(|| arr.value(i)))
+                    .unwrap_or(0),
+                reserve_history_years_n: res_hist_col
+                    .and_then(|arr| arr.is_valid(i).then(|| arr.value(i)))
+                    .unwrap_or(0),
+                theta_basin_source: tb_src_col
                     .and_then(|arr| arr.is_valid(i).then(|| arr.value(i).to_owned())),
                 inputs_sha256_hex: sha.value(i).to_owned(),
             });
@@ -1048,8 +1102,8 @@ impl ParquetVectorStore {
         }
 
         let entries = self.load_entries(collection, &manifest)?;
-        let filtered: Vec<ParquetVectorEntry> = entries
-            .into_iter()
+        let filtered: Vec<&ParquetVectorEntry> = entries
+            .iter()
             .filter(|rec| {
                 let c = &rec.chunk;
                 if let Some(ref tid) = filter.territory_id
@@ -1081,104 +1135,31 @@ impl ParquetVectorStore {
             })
             .collect();
 
-        if filtered.is_empty() {
-            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
-                dataset_version: manifest.dataset_version,
-                codd_status: CoddStatusTag::ApplicableUnknown as u8,
-            });
-        }
-
-        let query_tokens = tokenize_pt_ascii(query_text);
-        let doc_count = filtered.len() as f32;
-        let doc_tokens: Vec<Vec<String>> = filtered
+        let all_items: Vec<HybridSearchItem<'_>> = entries
             .iter()
-            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .map(|r| HybridSearchItem {
+                chunk: &r.chunk,
+                vector: &r.vector,
+            })
             .collect();
-        let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for qt in &query_tokens {
-            let count = doc_tokens
-                .iter()
-                .filter(|dt| dt.iter().any(|t| t == qt))
-                .count();
-            df.insert(qt.as_str(), count);
-        }
-
-        let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
-        let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
-        for (i, rec) in filtered.iter().enumerate() {
-            let cos: f32 = rec.vector.iter().zip(qv.iter()).map(|(a, b)| a * b).sum();
-            vec_scores.push((i, cos));
-
-            let dl = doc_tokens[i].len() as f32;
-            let mut bm25 = 0.0_f32;
-            for qt in &query_tokens {
-                let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
-                if tf > 0.0 {
-                    let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
-                    let idf = ((doc_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
-                    let k1 = 1.5_f32;
-                    let b = 0.75_f32;
-                    bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
-                }
-            }
-            bm25_scores.push((i, bm25));
-        }
-
-        vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let mut rrf_scores: Vec<(usize, f32)> = (0..filtered.len()).map(|i| (i, 0.0)).collect();
-        let mut qualified = vec![false; filtered.len()];
-        for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
-            if cos >= self.min_cosine_threshold {
-                qualified[idx] = true;
-                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
-            }
-        }
-        for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
-            if bm25 > 0.0 {
-                qualified[idx] = true;
-                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
-            }
-        }
-
-        let mut ranked: Vec<(usize, f32)> = rrf_scores
-            .into_iter()
-            .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(usize::from(top_k.max(1)));
-
-        if ranked.is_empty() {
-            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
-                dataset_version: manifest.dataset_version,
-                codd_status: CoddStatusTag::ApplicableUnknown as u8,
-            });
-        }
-
-        let hits: Vec<RetrievedEvidenceHit> = ranked
-            .into_iter()
-            .enumerate()
-            .map(|(i, (idx, _))| {
-                let c = &filtered[idx].chunk;
-                RetrievedEvidenceHit {
-                    ref_id: c.source_ref_id.clone(),
-                    source_sha256_hex: c.source_sha256_hex.clone(),
-                    dataset_version: manifest.dataset_version,
-                    rank_ordinal: u16::try_from(i + 1).unwrap_or(u16::MAX),
-                    provenance: c.provenance,
-                    territory_id: c.territory_id.clone(),
-                    excerpt: c.text().chars().take(280).collect(),
-                }
+        let filtered_items: Vec<HybridSearchItem<'_>> = filtered
+            .iter()
+            .map(|r| HybridSearchItem {
+                chunk: &r.chunk,
+                vector: &r.vector,
             })
             .collect();
 
-        Ok(HybridRetrievalOutcome::Hits {
-            dataset_version: manifest.dataset_version,
-            embedding_spec_sha256: manifest.embedding_spec.spec_sha256_hex,
-            hits,
-        })
+        Ok(score_hybrid_hits(
+            &all_items,
+            &filtered_items,
+            query_text,
+            &qv,
+            self.min_cosine_threshold,
+            manifest.dataset_version,
+            &manifest.embedding_spec.spec_sha256_hex,
+            top_k,
+        ))
     }
 }
 
@@ -1296,6 +1277,7 @@ mod tests {
                 population_n: Some(1_500_000),
                 n_obs: 4,
                 absorbed: false,
+                theta_basin_source: Some(String::from("direct_environmental")),
                 source_payload_sha256: String::from("a").repeat(64),
             },
         ];
@@ -1333,6 +1315,9 @@ mod tests {
             fiscal_liquidity_deficit: true,
             liquidity_tail_ruin_risk: true,
             bitemporal_binding_phase: Some(String::from("ex_post")),
+            trajectory_hiatus_years: 2,
+            reserve_history_years_n: 4,
+            theta_basin_source: Some(String::from("direct_environmental")),
             inputs_sha256_hex: String::from("b").repeat(64),
         }];
         let gold_path = dir.join("gold.parquet");

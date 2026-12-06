@@ -32,6 +32,7 @@ use crate::pqc::HybridKeypair;
 use crate::sql_db::CivicSqlDb;
 use crate::territory_repo::{
     OscRehabStateOut, StoredRehabLogEntry, decode_hex32, default_osc_rehab_policy, phase_to_str,
+    replay_rehab_logs, to_osc_rehab_out,
 };
 
 pub const POSTGRES_SCHEMA_SQL: &str = include_str!("../../../../sql/schema_postgres.sql");
@@ -212,7 +213,7 @@ pub(crate) async fn pg_load_and_replay_rehab<C: GenericClient + Sync>(
     }
     let policy = default_osc_rehab_policy();
     let subject_id = sha256(org_id.as_bytes());
-    let mut lattice = RehabLattice::new_active_for(subject_id);
+    let lattice = RehabLattice::new_active_for(subject_id);
 
     let row = client
         .query_opt(
@@ -229,26 +230,8 @@ pub(crate) async fn pg_load_and_replay_rehab<C: GenericClient + Sync>(
     let vigil_ticks_i64: i64 = r.get(2);
     let updated_at: String = r.get(3);
     let logs: Vec<StoredRehabLogEntry> = serde_json::from_str(&fv_raw).unwrap_or_default();
-    for ev in &logs {
-        let voter_id = decode_hex32(&ev.voter_id_hex, "voter_id_hex")?;
-        match ev.kind.as_str() {
-            "quarantine" => {
-                let d_hex = ev.fraud_digest_hex.as_deref().unwrap_or("");
-                let digest = decode_hex32(d_hex, "fraud_digest_hex")?;
-                let _ = lattice.vote_quarantine_verified(&policy, voter_id, ExilePhase::Active, digest);
-            }
-            "advance" => {
-                let _ = lattice.vote_advance_verified(
-                    &policy,
-                    voter_id,
-                    ExilePhase::Active,
-                    ev.vigil_ticks,
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok((lattice, logs, vigil_ticks_i64.max(0) as u64, updated_at))
+    let (replayed, _) = replay_rehab_logs(org_id, policy, &logs, &updated_at)?;
+    Ok((replayed, logs, vigil_ticks_i64.max(0) as u64, updated_at))
 }
 
 pub(crate) async fn pg_persist_rehab_lattice<C: GenericClient + Sync>(
@@ -320,19 +303,17 @@ impl RehabGovernancePort for PostgresCivicStore {
         let oid = org_id.to_owned();
         Box::pin(async move {
             let client = self.client().await?;
-            let (lattice, _logs, vigil_ticks, updated_at) =
+            let policy = default_osc_rehab_policy();
+            let (lattice, logs, vigil_ticks, updated_at) =
                 pg_load_and_replay_rehab(&client, &oid).await?;
-            let phase = lattice.phase();
-            Ok(OscRehabStateOut {
-                org_id: oid,
-                generation: lattice.generation(),
-                phase: String::from(phase_to_str(phase)),
-                has_witness_power: phase.has_witness_power(),
-                conductance_cap_millionths: phase.conductance_cap_millionths(),
-                attested_fraud_count: lattice.attested_fraud_count(),
+            let (_, pharma_entered_at) = replay_rehab_logs(&oid, policy, &logs, &updated_at)?;
+            Ok(to_osc_rehab_out(
+                &oid,
+                &lattice,
                 vigil_ticks,
                 updated_at,
-            })
+                pharma_entered_at,
+            ))
         })
     }
 
@@ -391,15 +372,20 @@ impl RehabGovernancePort for PostgresCivicStore {
             let quarantined = lattice
                 .vote_quarantine_verified(&policy, voter_id, ExilePhase::Active, digest)
                 .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
+            let next_vigil_ticks = if quarantined { 0 } else { vigil_ticks };
 
             logs.push(StoredRehabLogEntry {
                 kind: String::from("quarantine"),
                 voter_id_hex: hex::encode(voter_id),
                 fraud_digest_hex: Some(hex::encode(digest)),
-                vigil_ticks,
+                vigil_ticks: next_vigil_ticks,
+                recorded_at: Some(now_str.clone()),
+                phase_after: Some(String::from(phase_to_str(lattice.phase()))),
             });
 
-            pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, vigil_ticks, &now_str).await?;
+            pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, next_vigil_ticks, &now_str)
+                .await?;
+            let (_, pharma_entered_at) = replay_rehab_logs(&oid, policy, &logs, &now_str)?;
             let phase_str = phase_to_str(lattice.phase());
             ledger::pg_append_ledger_event(
                 &tx,
@@ -418,17 +404,13 @@ impl RehabGovernancePort for PostgresCivicStore {
             .await?;
             tx.commit().await.map_err(|e| pg_err("rehab_commit", e))?;
 
-            let phase = lattice.phase();
-            Ok(OscRehabStateOut {
-                org_id: oid,
-                generation: lattice.generation(),
-                phase: String::from(phase_to_str(phase)),
-                has_witness_power: phase.has_witness_power(),
-                conductance_cap_millionths: phase.conductance_cap_millionths(),
-                attested_fraud_count: lattice.attested_fraud_count(),
-                vigil_ticks,
-                updated_at: now_str,
-            })
+            Ok(to_osc_rehab_out(
+                &oid,
+                &lattice,
+                next_vigil_ticks,
+                now_str,
+                pharma_entered_at,
+            ))
         })
     }
 
@@ -478,21 +460,27 @@ impl RehabGovernancePort for PostgresCivicStore {
                     }
                 })?;
             }
-            let (mut lattice, mut logs, _, _) = pg_load_and_replay_rehab(&tx, &oid).await?;
+            let (mut lattice, mut logs, stored_vigil_ticks, _) =
+                pg_load_and_replay_rehab(&tx, &oid).await?;
+            let effective_vigil = stored_vigil_ticks.max(vigil_ticks);
 
             let voter_id = sha256(vid.as_bytes());
             let next_phase = lattice
-                .vote_advance_verified(&policy, voter_id, ExilePhase::Active, vigil_ticks)
+                .vote_advance_verified(&policy, voter_id, ExilePhase::Active, effective_vigil)
                 .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
 
             logs.push(StoredRehabLogEntry {
                 kind: String::from("advance"),
                 voter_id_hex: hex::encode(voter_id),
                 fraud_digest_hex: None,
-                vigil_ticks,
+                vigil_ticks: effective_vigil,
+                recorded_at: Some(now_str.clone()),
+                phase_after: Some(String::from(phase_to_str(next_phase))),
             });
 
-            pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, vigil_ticks, &now_str).await?;
+            pg_persist_rehab_lattice(&tx, &oid, &lattice, &logs, effective_vigil, &now_str)
+                .await?;
+            let (_, pharma_entered_at) = replay_rehab_logs(&oid, policy, &logs, &now_str)?;
             let phase_str = phase_to_str(next_phase);
             ledger::pg_append_ledger_event(
                 &tx,
@@ -501,7 +489,7 @@ impl RehabGovernancePort for PostgresCivicStore {
                 &json!({
                     "org_id": oid,
                     "voter_org_id": vid,
-                    "vigil_ticks": vigil_ticks,
+                    "vigil_ticks": effective_vigil,
                     "generation": lattice.generation(),
                     "phase": phase_str,
                 }),
@@ -512,16 +500,13 @@ impl RehabGovernancePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("rehab_adv_commit", e))?;
 
-            Ok(OscRehabStateOut {
-                org_id: oid,
-                generation: lattice.generation(),
-                phase: String::from(phase_str),
-                has_witness_power: next_phase.has_witness_power(),
-                conductance_cap_millionths: next_phase.conductance_cap_millionths(),
-                attested_fraud_count: lattice.attested_fraud_count(),
-                vigil_ticks,
-                updated_at: now_str,
-            })
+            Ok(to_osc_rehab_out(
+                &oid,
+                &lattice,
+                effective_vigil,
+                now_str,
+                pharma_entered_at,
+            ))
         })
     }
 }

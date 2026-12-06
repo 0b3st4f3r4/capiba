@@ -1,6 +1,6 @@
 //! Consultas de territórios, dossiê territorial, domínios LOA, equipamentos, autoridades e OSCs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::civic_stoch::{ExilePhase, RehabLattice, RehabPolicy};
 use capiba_core::cpf::normalize_pt_ascii;
@@ -59,6 +59,12 @@ pub struct TerritoryIndicatorOut {
     pub is_provisional: bool,
     #[serde(default)]
     pub reference_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregated_subdivisions_covered: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregated_subdivisions_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_ratio_ppm: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +289,9 @@ pub fn get_territory_dossier(
                 source_url: r.get(5)?,
                 is_provisional: r.get::<_, i64>(6)? != 0,
                 reference_period: r.get(7)?,
+                aggregated_subdivisions_covered: None,
+                aggregated_subdivisions_total: None,
+                coverage_ratio_ppm: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -577,15 +586,19 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         }
     }
 
-    // 4. Equipamentos públicos agrupados por (territory_id, parent_id) -> município (~10ms)
+    // 4. Equipamentos públicos agrupados por (territory_id, parent_id) -> município (~10ms; filtra INEP ativas)
     let mut fac_cnt_by_mun: HashMap<String, i64> = HashMap::new();
     {
-        let mut s = conn.prepare(
+        let active_fac_f =
+            crate::official_index::sqlite_active_facilities_filter(conn, Some("f"))?;
+        let fac_sql = format!(
             "SELECT t.id, t.level, t.parent_id, COUNT(*)
              FROM public_facilities f
              JOIN territories t ON t.id = f.territory_id
-             GROUP BY t.id, t.level, t.parent_id",
-        )?;
+             WHERE {active_fac_f}
+             GROUP BY t.id, t.level, t.parent_id"
+        );
+        let mut s = conn.prepare(&fac_sql)?;
         for r in s
             .query_map([], |r| {
                 Ok((
@@ -1265,7 +1278,9 @@ pub fn ensure_verified_active_osc(conn: &Connection, org_id: &str) -> StoreResul
 }
 
 pub fn default_osc_rehab_policy() -> RehabPolicy {
-    RehabPolicy::new(2, 3, 1).expect("valid RehabPolicy")
+    RehabPolicy::new(2, 3, 1)
+        .expect("valid RehabPolicy")
+        .with_max_generations(Some(3))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1278,6 +1293,8 @@ pub struct OscRehabStateOut {
     pub attested_fraud_count: usize,
     pub vigil_ticks: u64,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pharmacovigilance_entered_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1286,6 +1303,10 @@ pub(crate) struct StoredRehabLogEntry {
     pub(crate) voter_id_hex: String,
     pub(crate) fraud_digest_hex: Option<String>,
     pub(crate) vigil_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) phase_after: Option<String>,
 }
 
 pub(crate) fn phase_to_str(phase: ExilePhase) -> &'static str {
@@ -1305,40 +1326,19 @@ pub(crate) fn decode_hex32(hex_str: &str, label: &str) -> StoreResult<[u8; 32]> 
         .map_err(|_| StoreError::BadRequest(format!("{label} deve ter exatamente 32 bytes.")))
 }
 
-pub(crate) fn load_and_replay_rehab_lattice(
-    conn: &Connection,
+pub(crate) fn replay_rehab_logs(
     org_id: &str,
     policy: RehabPolicy,
-) -> StoreResult<(RehabLattice, Vec<StoredRehabLogEntry>, u64, String)> {
-    let exists: Option<String> = conn
-        .query_row(
-            "SELECT id FROM community_orgs WHERE id = ?1",
-            [org_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if exists.is_none() {
-        return Err(StoreError::NotFound(format!("OSC inexistente: {org_id}")));
-    }
-
+    logs: &[StoredRehabLogEntry],
+    updated_at: &str,
+) -> StoreResult<(RehabLattice, Option<String>)> {
     let subject_id = sha256(org_id.as_bytes());
     let mut lattice = RehabLattice::new_active_for(subject_id);
+    let mut pharma_entered_at: Option<String> = None;
+    let mut prev_gen = lattice.generation();
+    let mut prev_phase = lattice.phase();
 
-    let row: Option<(String, String, i64, String)> = conn
-        .query_row(
-            "SELECT fraud_votes_json, rehab_votes_json, vigil_ticks, updated_at
-             FROM community_org_rehab_states WHERE org_id = ?1",
-            [org_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-
-    let Some((fv_raw, _rv_raw, vigil_ticks_i64, updated_at)) = row else {
-        return Ok((lattice, Vec::new(), 0, utc_now_iso()));
-    };
-
-    let logs: Vec<StoredRehabLogEntry> = serde_json::from_str(&fv_raw).unwrap_or_default();
-    for ev in &logs {
+    for ev in logs {
         let voter_id = decode_hex32(&ev.voter_id_hex, "voter_id_hex")?;
         match ev.kind.as_str() {
             "quarantine" => {
@@ -1361,9 +1361,64 @@ pub(crate) fn load_and_replay_rehab_lattice(
             }
             _ => {}
         }
+        let new_gen = lattice.generation();
+        let new_phase = lattice.phase();
+        if new_gen > prev_gen
+            || (new_phase == ExilePhase::Quarantined && prev_phase != ExilePhase::Quarantined)
+        {
+            pharma_entered_at = None;
+        } else if prev_phase != ExilePhase::Pharmacovigilance
+            && new_phase == ExilePhase::Pharmacovigilance
+        {
+            pharma_entered_at = ev.recorded_at.clone().or_else(|| Some(updated_at.to_owned()));
+        }
+        prev_gen = new_gen;
+        prev_phase = new_phase;
+    }
+    if lattice.phase() != ExilePhase::Pharmacovigilance {
+        pharma_entered_at = None;
+    } else if pharma_entered_at.is_none() {
+        pharma_entered_at = Some(updated_at.to_owned());
+    }
+    Ok((lattice, pharma_entered_at))
+}
+
+pub(crate) fn load_and_replay_rehab_lattice(
+    conn: &Connection,
+    org_id: &str,
+    policy: RehabPolicy,
+) -> StoreResult<(RehabLattice, Vec<StoredRehabLogEntry>, u64, String)> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM community_orgs WHERE id = ?1",
+            [org_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound(format!("OSC inexistente: {org_id}")));
     }
 
-    Ok((lattice, logs, vigil_ticks_i64.max(0) as u64, updated_at))
+    let subject_id = sha256(org_id.as_bytes());
+    let lattice = RehabLattice::new_active_for(subject_id);
+
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT fraud_votes_json, rehab_votes_json, vigil_ticks, updated_at
+             FROM community_org_rehab_states WHERE org_id = ?1",
+            [org_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((fv_raw, _rv_raw, vigil_ticks_i64, updated_at)) = row else {
+        return Ok((lattice, Vec::new(), 0, utc_now_iso()));
+    };
+
+    let logs: Vec<StoredRehabLogEntry> = serde_json::from_str(&fv_raw).unwrap_or_default();
+    let (replayed, _) = replay_rehab_logs(org_id, policy, &logs, &updated_at)?;
+
+    Ok((replayed, logs, vigil_ticks_i64.max(0) as u64, updated_at))
 }
 
 pub(crate) fn persist_rehab_lattice(
@@ -1420,7 +1475,13 @@ pub(crate) fn persist_rehab_lattice(
     Ok(())
 }
 
-fn to_osc_rehab_out(org_id: &str, lattice: &RehabLattice, vigil_ticks: u64, updated_at: String) -> OscRehabStateOut {
+pub(crate) fn to_osc_rehab_out(
+    org_id: &str,
+    lattice: &RehabLattice,
+    vigil_ticks: u64,
+    updated_at: String,
+    pharmacovigilance_entered_at: Option<String>,
+) -> OscRehabStateOut {
     let phase = lattice.phase();
     OscRehabStateOut {
         org_id: String::from(org_id),
@@ -1431,13 +1492,22 @@ fn to_osc_rehab_out(org_id: &str, lattice: &RehabLattice, vigil_ticks: u64, upda
         attested_fraud_count: lattice.attested_fraud_count(),
         vigil_ticks,
         updated_at,
+        pharmacovigilance_entered_at,
     }
 }
 
 pub fn get_osc_rehab_state(conn: &Connection, org_id: &str) -> StoreResult<OscRehabStateOut> {
-    let (lattice, _logs, vigil_ticks, updated_at) =
-        load_and_replay_rehab_lattice(conn, org_id, default_osc_rehab_policy())?;
-    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, updated_at))
+    let policy = default_osc_rehab_policy();
+    let (lattice, logs, vigil_ticks, updated_at) =
+        load_and_replay_rehab_lattice(conn, org_id, policy)?;
+    let (_, pharma_entered_at) = replay_rehab_logs(org_id, policy, &logs, &updated_at)?;
+    Ok(to_osc_rehab_out(
+        org_id,
+        &lattice,
+        vigil_ticks,
+        updated_at,
+        pharma_entered_at,
+    ))
 }
 
 pub fn endorse_real_osc(
@@ -1474,7 +1544,7 @@ pub fn endorse_real_osc(
         Some(&now_str),
     )?;
     tx.commit()?;
-    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str, None))
 }
 
 pub fn vote_osc_quarantine(
@@ -1531,15 +1601,19 @@ pub fn vote_osc_quarantine_with_nullifier(
     let quarantined = lattice
         .vote_quarantine_verified(&pol, voter_id, ExilePhase::Active, digest)
         .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
+    let next_vigil_ticks = if quarantined { 0 } else { vigil_ticks };
 
     logs.push(StoredRehabLogEntry {
         kind: String::from("quarantine"),
         voter_id_hex: hex::encode(voter_id),
         fraud_digest_hex: Some(hex::encode(digest)),
-        vigil_ticks,
+        vigil_ticks: next_vigil_ticks,
+        recorded_at: Some(now_str.clone()),
+        phase_after: Some(String::from(phase_to_str(lattice.phase()))),
     });
 
-    persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
+    persist_rehab_lattice(&tx, org_id, &lattice, &logs, next_vigil_ticks, &now_str)?;
+    let (_, pharma_entered_at) = replay_rehab_logs(org_id, pol, &logs, &now_str)?;
     append_event(
         &tx,
         "osc_quarantine_voted",
@@ -1555,7 +1629,13 @@ pub fn vote_osc_quarantine_with_nullifier(
         Some(&now_str),
     )?;
     tx.commit()?;
-    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+    Ok(to_osc_rehab_out(
+        org_id,
+        &lattice,
+        next_vigil_ticks,
+        now_str,
+        pharma_entered_at,
+    ))
 }
 
 pub fn vote_osc_rehab_advance(
@@ -1604,21 +1684,26 @@ pub fn vote_osc_rehab_advance_with_nullifier(
             other => StoreError::Db(other),
         })?;
     }
-    let (mut lattice, mut logs, _, _) = load_and_replay_rehab_lattice(&tx, org_id, pol)?;
+    let (mut lattice, mut logs, stored_vigil_ticks, _) =
+        load_and_replay_rehab_lattice(&tx, org_id, pol)?;
+    let effective_vigil = stored_vigil_ticks.max(vigil_ticks);
 
     let voter_id = sha256(voter_org_id.as_bytes());
     let next_phase = lattice
-        .vote_advance_verified(&pol, voter_id, ExilePhase::Active, vigil_ticks)
+        .vote_advance_verified(&pol, voter_id, ExilePhase::Active, effective_vigil)
         .map_err(|e| StoreError::Conflict(format!("Erro CRDT RehabLattice: {e:?}")))?;
 
     logs.push(StoredRehabLogEntry {
         kind: String::from("advance"),
         voter_id_hex: hex::encode(voter_id),
         fraud_digest_hex: None,
-        vigil_ticks,
+        vigil_ticks: effective_vigil,
+        recorded_at: Some(now_str.clone()),
+        phase_after: Some(String::from(phase_to_str(next_phase))),
     });
 
-    persist_rehab_lattice(&tx, org_id, &lattice, &logs, vigil_ticks, &now_str)?;
+    persist_rehab_lattice(&tx, org_id, &lattice, &logs, effective_vigil, &now_str)?;
+    let (_, pharma_entered_at) = replay_rehab_logs(org_id, pol, &logs, &now_str)?;
     append_event(
         &tx,
         "osc_rehab_advance_voted",
@@ -1626,14 +1711,20 @@ pub fn vote_osc_rehab_advance_with_nullifier(
         &json!({
             "org_id": org_id,
             "voter_org_id": voter_org_id,
-            "vigil_ticks": vigil_ticks,
+            "vigil_ticks": effective_vigil,
             "generation": lattice.generation(),
             "phase": phase_to_str(next_phase),
         }),
         Some(&now_str),
     )?;
     tx.commit()?;
-    Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str))
+    Ok(to_osc_rehab_out(
+        org_id,
+        &lattice,
+        effective_vigil,
+        now_str,
+        pharma_entered_at,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1819,12 +1910,185 @@ pub(crate) fn is_summable_indicator(metric_key: &str, unit: &str) -> bool {
         || key_low.contains("area_km2")
 }
 
+#[allow(clippy::type_complexity)]
+pub(crate) fn compute_antichain_aggregated_indicators(
+    root_tid: &str,
+    direct_keys: &HashSet<String>,
+    descendant_edges: &[(String, Option<String>)],
+    rows: &[(String, String, i64, String, i64, String, Option<String>, bool)],
+    indicators: &mut Vec<TerritoryIndicatorOut>,
+) {
+    let parent_of: HashMap<&str, &str> = descendant_edges
+        .iter()
+        .filter_map(|(id, pid)| pid.as_deref().map(|p| (id.as_str(), p)))
+        .collect();
+    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, pid) in descendant_edges {
+        if let Some(p) = pid.as_deref() {
+            children_of.entry(p).or_default().push(id.as_str());
+        }
+    }
+
+    struct RowVal<'a> {
+        val_x10000: i64,
+        unit: &'a str,
+        source_name: &'a str,
+        source_url: Option<&'a str>,
+        is_prov: bool,
+    }
+
+    let mut by_metric_year: BTreeMap<&str, BTreeMap<i64, BTreeMap<&str, RowVal<'_>>>> =
+        BTreeMap::new();
+    for (child_tid, metric_key, val_x10000, unit, ref_year, source_name, source_url, is_prov) in rows
+    {
+        if child_tid == root_tid
+            || direct_keys.contains(metric_key.as_str())
+            || !is_summable_indicator(metric_key, unit)
+        {
+            continue;
+        }
+        by_metric_year
+            .entry(metric_key.as_str())
+            .or_default()
+            .entry(*ref_year)
+            .or_default()
+            .entry(child_tid.as_str())
+            .or_insert(RowVal {
+                val_x10000: *val_x10000,
+                unit: unit.as_str(),
+                source_name: source_name.as_str(),
+                source_url: source_url.as_deref(),
+                is_prov: *is_prov,
+            });
+    }
+
+    for (metric_key, year_map) in by_metric_year {
+        let Some((&target_year, nodes_map)) = year_map.iter().next_back() else {
+            continue;
+        };
+        let has_measured_strict_ancestor = |node: &str| -> bool {
+            let mut cur = parent_of.get(node).copied();
+            while let Some(p) = cur {
+                if p == root_tid {
+                    break;
+                }
+                if nodes_map.contains_key(p) {
+                    return true;
+                }
+                cur = parent_of.get(p).copied();
+            }
+            false
+        };
+
+        let mut antichain_ids: Vec<&str> = Vec::new();
+        for &tid in nodes_map.keys() {
+            if !has_measured_strict_ancestor(tid) {
+                antichain_ids.push(tid);
+            }
+        }
+        if antichain_ids.is_empty() {
+            continue;
+        }
+
+        let mut covered_branches: HashSet<&str> = HashSet::new();
+        let mut active_parents: HashSet<&str> = HashSet::new();
+        for &tid in &antichain_ids {
+            if let Some(&p) = parent_of.get(tid) {
+                active_parents.insert(p);
+            }
+            let mut cur = tid;
+            while let Some(&p) = parent_of.get(cur) {
+                if p == root_tid {
+                    covered_branches.insert(cur);
+                    break;
+                }
+                covered_branches.insert(cur);
+                cur = p;
+            }
+        }
+
+        let mut uncovered_siblings = 0usize;
+        if let Some(root_children) = children_of.get(root_tid) {
+            for &ch in root_children {
+                if !nodes_map.contains_key(ch) && !covered_branches.contains(ch) {
+                    uncovered_siblings += 1;
+                }
+            }
+        }
+        for &p in &active_parents {
+            if p == root_tid {
+                continue;
+            }
+            if let Some(p_children) = children_of.get(p) {
+                for &ch in p_children {
+                    if !nodes_map.contains_key(ch) && !covered_branches.contains(ch) {
+                        uncovered_siblings += 1;
+                    }
+                }
+            }
+        }
+
+        let covered = antichain_ids.len();
+        let total = covered + uncovered_siblings;
+        let coverage_ratio_ppm = if total > 0 {
+            let num = i128::try_from(covered).unwrap_or(0) * 1_000_000_i128;
+            let den = i128::try_from(total).unwrap_or(1);
+            Some(i64::try_from((num + den / 2) / den).unwrap_or(1_000_000))
+        } else {
+            None
+        };
+
+        let first = &nodes_map[antichain_ids[0]];
+        let mut sum_x10000 = 0_i64;
+        let mut is_provisional = false;
+        for &tid in &antichain_ids {
+            let rv = &nodes_map[tid];
+            sum_x10000 = sum_x10000.saturating_add(rv.val_x10000);
+            is_provisional |= rv.is_prov;
+        }
+        let label = if covered < total {
+            format!(
+                "{} (Agregado parcial de {covered}/{total} subdivisões)",
+                first.source_name
+            )
+        } else {
+            format!("{} (Agregado de {covered} subdivisões)", first.source_name)
+        };
+
+        indicators.push(TerritoryIndicatorOut {
+            metric_key: String::from(metric_key),
+            metric_value: (sum_x10000 as f64) / 10_000.0,
+            metric_value_x10000: sum_x10000,
+            unit: String::from(first.unit),
+            reference_year: target_year,
+            source_name: label,
+            source_url: first.source_url.map(String::from),
+            is_provisional,
+            reference_period: None,
+            aggregated_subdivisions_covered: Some(covered),
+            aggregated_subdivisions_total: Some(total),
+            coverage_ratio_ppm,
+        });
+    }
+}
+
 fn append_aggregated_descendant_indicators(
     conn: &Connection,
     territory_id: &str,
     indicators: &mut Vec<TerritoryIndicatorOut>,
 ) -> StoreResult<()> {
     let direct_keys: HashSet<String> = indicators.iter().map(|i| i.metric_key.clone()).collect();
+    let edge_sql = format!(
+        "SELECT id, parent_id FROM territories
+         WHERE id IN ({TERRITORY_SUBTREE_SQL}) AND id != ?1"
+    );
+    let mut estmt = conn.prepare(&edge_sql)?;
+    let descendant_edges: Vec<(String, Option<String>)> = estmt
+        .query_map([territory_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     let sql = format!(
         "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
                 COALESCE(is_provisional, 0)
@@ -1834,76 +2098,28 @@ fn append_aggregated_descendant_indicators(
          ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([territory_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, i64>(7)? != 0,
-        ))
-    })?;
+    let rows: Vec<(String, String, i64, String, i64, String, Option<String>, bool)> = stmt
+        .query_map([territory_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
-    struct AggBucket {
-        sum_x10000: i64,
-        unit: String,
-        max_year: i64,
-        source_name: String,
-        source_url: Option<String>,
-        is_provisional: bool,
-        child_count: usize,
-    }
-
-    let mut seen_child_metric: HashSet<(String, String)> = HashSet::new();
-    let mut agg: BTreeMap<String, AggBucket> = BTreeMap::new();
-
-    for row in rows {
-        let (child_tid, metric_key, val_x10000, unit, ref_year, source_name, source_url, is_prov) = row?;
-        if direct_keys.contains(&metric_key) || !is_summable_indicator(&metric_key, &unit) {
-            continue;
-        }
-        if !seen_child_metric.insert((child_tid, metric_key.clone())) {
-            continue;
-        }
-        let entry = agg.entry(metric_key).or_insert_with(|| AggBucket {
-            sum_x10000: 0,
-            unit,
-            max_year: ref_year,
-            source_name,
-            source_url,
-            is_provisional: false,
-            child_count: 0,
-        });
-        entry.sum_x10000 = entry.sum_x10000.saturating_add(val_x10000);
-        entry.is_provisional |= is_prov;
-        if ref_year > entry.max_year {
-            entry.max_year = ref_year;
-        }
-        entry.child_count += 1;
-    }
-
-    for (metric_key, bucket) in agg {
-        if bucket.child_count == 0 {
-            continue;
-        }
-        indicators.push(TerritoryIndicatorOut {
-            metric_key,
-            metric_value: (bucket.sum_x10000 as f64) / 10_000.0,
-            metric_value_x10000: bucket.sum_x10000,
-            unit: bucket.unit,
-            reference_year: bucket.max_year,
-            source_name: format!(
-                "{} (Agregado de {} subdivisões)",
-                bucket.source_name, bucket.child_count
-            ),
-            source_url: bucket.source_url,
-            is_provisional: bucket.is_provisional,
-            reference_period: None,
-        });
-    }
+    compute_antichain_aggregated_indicators(
+        territory_id,
+        &direct_keys,
+        &descendant_edges,
+        &rows,
+        indicators,
+    );
     Ok(())
 }
 
@@ -1971,5 +2187,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mereological_antichain_avoids_double_counting_preserves_siblings_and_tracks_coverage() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = "2026-12-04T00:00:00Z";
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+             ('mun', NULL, 'municipality', 'Recife', ?1),
+             ('b1', 'mun', 'neighborhood', 'Bairro 1', ?1),
+             ('b1-s1', 'b1', 'census_tract', 'Setor 1', ?1),
+             ('b1-s2', 'b1', 'census_tract', 'Setor 2', ?1),
+             ('b2', 'mun', 'neighborhood', 'Bairro 2', ?1),
+             ('b2-s1', 'b2', 'census_tract', 'Setor B2-1', ?1),
+             ('b3', 'mun', 'neighborhood', 'Bairro 3 Sem Dado', ?1)",
+            [now],
+        )
+        .expect("insert tree");
+
+        conn.execute(
+            "INSERT INTO territory_indicators
+             (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES
+             ('b1', 'ibge_population', 1000000, 'habitantes', 2022, 'IBGE', ?1),
+             ('b1-s1', 'ibge_population', 400000, 'habitantes', 2022, 'IBGE', ?1),
+             ('b1-s2', 'ibge_population', 600000, 'habitantes', 2022, 'IBGE', ?1),
+             ('b2', 'ibge_population', 9999999, 'habitantes', 2010, 'IBGE Antigo', ?1),
+             ('b2-s1', 'ibge_population', 500000, 'habitantes', 2022, 'IBGE', ?1)",
+            [now],
+        )
+        .expect("insert indicators");
+
+        let dossier = get_territory_dossier(&conn, "mun").expect("dossier");
+        let pop = dossier
+            .indicators
+            .iter()
+            .find(|i| i.metric_key == "ibge_population")
+            .expect("pop");
+        // Single target_year = 2022; maximal antichain = {b1, b2-s1} = 1_500_000 (b1's children not double counted; 2010 b2 excluded; b3 uncovered)
+        assert_eq!(pop.reference_year, 2022);
+        assert_eq!(pop.metric_value_x10000, 1_500_000);
+        assert_eq!(pop.aggregated_subdivisions_covered, Some(2));
+        assert_eq!(pop.aggregated_subdivisions_total, Some(3));
+        assert_eq!(pop.coverage_ratio_ppm, Some(666_667));
+        assert!(pop.source_name.contains("Agregado parcial de 2/3 subdivisões"));
     }
 }

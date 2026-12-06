@@ -49,6 +49,10 @@ pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "transferencias_correntes_brl",
     "tesouro_fpm_transferido_brl",
     "tesouro_fundeb_transferido_brl",
+    "rgf_despesa_pessoal_rcl_pct",
+    "rgf_dcl_rcl_pct",
+    "siconfi_dca_caixa_equivalentes_brl",
+    "siconfi_dca_passivo_circulante_brl",
 ];
 
 pub(crate) fn cents_to_brl(cents: i64) -> f64 {
@@ -115,6 +119,14 @@ pub struct FiscalSolvencyOut {
     pub transfers_reference_year: Option<i64>,
     #[serde(default)]
     pub mixed_fiscal_vintages: bool,
+    #[serde(default)]
+    pub rgf_despesa_pessoal_rcl_pct: Option<f64>,
+    #[serde(default)]
+    pub rgf_dcl_rcl_pct: Option<f64>,
+    #[serde(default)]
+    pub siconfi_dca_caixa_equivalentes_brl: Option<f64>,
+    #[serde(default)]
+    pub siconfi_dca_passivo_circulante_brl: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -676,17 +688,41 @@ fn load_territory_provenance_by_source(
     Ok(map)
 }
 
+pub(crate) fn sqlite_public_facilities_has_metadata(conn: &Connection) -> StoreResult<bool> {
+    let mut pragma = conn.prepare("PRAGMA table_info(public_facilities)")?;
+    let cols: Vec<String> = pragma
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == "metadata_json"))
+}
+
+/// Cláusula SQLite para filtrar apenas equipamentos ativos (excluindo escolas/creches INEP
+/// `paralisada`/`extinta`, mantendo UBS/caps/cultura e esquemas legados sem `metadata_json`).
+pub(crate) fn sqlite_active_facilities_filter(
+    conn: &Connection,
+    table_alias: Option<&str>,
+) -> StoreResult<String> {
+    if !sqlite_public_facilities_has_metadata(conn)? {
+        return Ok(String::from("1=1"));
+    }
+    let col_type = match table_alias {
+        Some(a) => format!("{a}.facility_type"),
+        None => String::from("facility_type"),
+    };
+    let col_meta = match table_alias {
+        Some(a) => format!("{a}.metadata_json"),
+        None => String::from("metadata_json"),
+    };
+    Ok(format!(
+        "({col_type} NOT IN ('school', 'daycare') OR COALESCE(CASE WHEN json_valid({col_meta}) THEN json_extract({col_meta}, '$.operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))"
+    ))
+}
+
 fn load_facility_counts_by_surface(
     conn: &Connection,
     territory_id: &str,
 ) -> StoreResult<(i64, i64, i64)> {
-    let has_metadata_col = {
-        let mut pragma = conn.prepare("PRAGMA table_info(public_facilities)")?;
-        let cols: Vec<String> = pragma
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
-        cols.iter().any(|c| c == "metadata_json")
-    };
+    let has_metadata_col = sqlite_public_facilities_has_metadata(conn)?;
     let school_expr = if has_metadata_col {
         "COALESCE(SUM(CASE
             WHEN facility_type IN ('school', 'daycare')
@@ -771,18 +807,30 @@ fn build_fiscal_solvency(
         }
     };
     let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
+    let rgf_pessoal_entry = raw_indicators.get("rgf_despesa_pessoal_rcl_pct");
+    let rgf_dcl_entry = raw_indicators.get("rgf_dcl_rcl_pct");
+    let dca_caixa_entry = raw_indicators.get("siconfi_dca_caixa_equivalentes_brl");
+    let dca_passivo_entry = raw_indicators.get("siconfi_dca_passivo_circulante_brl");
+    let rgf_despesa_pessoal_rcl_pct = rgf_pessoal_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let rgf_dcl_rcl_pct = rgf_dcl_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let siconfi_dca_caixa_equivalentes_brl = dca_caixa_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let siconfi_dca_passivo_circulante_brl = dca_passivo_entry.map(|r| x10000_to_f64(r.value_x10000));
 
     let has_any = capag_grade.is_some()
         || capag_rcl_brl.is_some()
         || capag_ind1.is_some()
         || capag_ind2.is_some()
         || capag_ind3.is_some()
-        || amendments_allocated_brl.is_some();
+        || amendments_allocated_brl.is_some()
+        || rgf_despesa_pessoal_rcl_pct.is_some()
+        || rgf_dcl_rcl_pct.is_some()
+        || siconfi_dca_caixa_equivalentes_brl.is_some()
+        || siconfi_dca_passivo_circulante_brl.is_some();
     if !has_any {
         return None;
     }
 
-    let mut fiscal_years = Vec::with_capacity(3);
+    let mut fiscal_years = Vec::with_capacity(7);
     if let Some(y) = amendments_latest_fy {
         fiscal_years.push(y);
     }
@@ -791,6 +839,12 @@ fn build_fiscal_solvency(
     }
     if let Some(y) = capag_rcl_reference_year {
         fiscal_years.push(y);
+    }
+    for entry in [rgf_pessoal_entry, rgf_dcl_entry, dca_caixa_entry, dca_passivo_entry]
+        .into_iter()
+        .flatten()
+    {
+        fiscal_years.push(entry.reference_year);
     }
     let mixed_fiscal_vintages = fiscal_years
         .first()
@@ -820,6 +874,10 @@ fn build_fiscal_solvency(
         capag_rcl_reference_year,
         transfers_reference_year,
         mixed_fiscal_vintages,
+        rgf_despesa_pessoal_rcl_pct,
+        rgf_dcl_rcl_pct,
+        siconfi_dca_caixa_equivalentes_brl,
+        siconfi_dca_passivo_circulante_brl,
     })
 }
 
@@ -1508,5 +1566,33 @@ mod tests {
         assert_eq!(health, 1);
         assert_eq!(schools, 2, "only ativa + legacy empty metadata schools must be counted");
         assert_eq!(cultural, 1);
+    }
+
+    #[test]
+    fn build_fiscal_solvency_exposes_rgf_dca_without_capag_and_flags_mixed_vintages() {
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            String::from("rgf_despesa_pessoal_rcl_pct"),
+            RawIndicatorValue {
+                value_x10000: 482_500,
+                reference_year: 2024,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        raw.insert(
+            String::from("siconfi_dca_caixa_equivalentes_brl"),
+            RawIndicatorValue {
+                value_x10000: 15_000_000_000,
+                reference_year: 2025,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        let solv = build_fiscal_solvency(&raw, None, None).expect("rgf/dca without capag");
+        assert_eq!(solv.capag_grade, None);
+        assert_eq!(solv.rgf_despesa_pessoal_rcl_pct, Some(48.25));
+        assert_eq!(solv.siconfi_dca_caixa_equivalentes_brl, Some(1_500_000.0));
+        assert!(solv.mixed_fiscal_vintages);
     }
 }

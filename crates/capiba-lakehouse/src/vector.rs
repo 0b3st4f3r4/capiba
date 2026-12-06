@@ -368,6 +368,7 @@ impl HttpEmbeddingAdapter {
     ) -> LakehouseResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| LakehouseError::Http(e.to_string()))?;
         Ok(Self {
@@ -378,6 +379,35 @@ impl HttpEmbeddingAdapter {
             client,
         })
     }
+}
+
+const MAX_EMBED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_json_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> LakehouseResult<serde_json::Value> {
+    if let Some(len) = resp.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(LakehouseError::Http(format!(
+            "embedding response exceeded {max_bytes} byte limit"
+        )));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| LakehouseError::Http(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LakehouseError::Http(format!(
+                "embedding response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| LakehouseError::Http(e.to_string()))
 }
 
 impl EmbeddingPort for HttpEmbeddingAdapter {
@@ -415,10 +445,8 @@ impl EmbeddingPort for HttpEmbeddingAdapter {
                             resp.status()
                         )));
                     }
-                    let body: serde_json::Value = resp
-                        .json()
-                        .await
-                        .map_err(|e| LakehouseError::Http(e.to_string()))?;
+                    let body: serde_json::Value =
+                        read_json_capped(resp, MAX_EMBED_RESPONSE_BYTES).await?;
                     let arr = body["embeddings"]
                         .as_array()
                         .ok_or_else(|| LakehouseError::Http(String::from("embeddings ausente")))?;
@@ -454,10 +482,8 @@ impl EmbeddingPort for HttpEmbeddingAdapter {
                             resp.status()
                         )));
                     }
-                    let body: serde_json::Value = resp
-                        .json()
-                        .await
-                        .map_err(|e| LakehouseError::Http(e.to_string()))?;
+                    let body: serde_json::Value =
+                        read_json_capped(resp, MAX_EMBED_RESPONSE_BYTES).await?;
                     let data = body["data"]
                         .as_array()
                         .ok_or_else(|| LakehouseError::Http(String::from("data ausente")))?;
@@ -737,150 +763,267 @@ impl LocalHybridVectorStore {
             });
         }
 
-        // BM25 leve sobre tokens PT-ASCII com IDF global da coleção e guarda anti-vazamento em subconjunto pequeno (`P2-3B1`)
-        let raw_query_tokens = tokenize_pt_ascii(query_text);
-        let mut query_tokens: Vec<String> = Vec::with_capacity(raw_query_tokens.len());
-        let mut seen_q: HashSet<String> = HashSet::new();
-        for t in raw_query_tokens {
-            if seen_q.insert(t.clone()) {
-                query_tokens.push(t);
-            }
-        }
-        let all_doc_tokens: Vec<Vec<String>> = all_records
+        let all_items: Vec<HybridSearchItem<'_>> = all_records
             .iter()
-            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .map(|r| HybridSearchItem {
+                chunk: &r.chunk,
+                vector: &r.vector,
+            })
             .collect();
-        let corpus_count = (all_doc_tokens.len() as f32).max(1.0);
-        let doc_count = filtered.len() as f32;
-        let doc_tokens: Vec<Vec<String>> = filtered
+        let filtered_items: Vec<HybridSearchItem<'_>> = filtered
             .iter()
-            .map(|r| tokenize_pt_ascii(r.chunk.text()))
-            .collect();
-        let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for qt in &query_tokens {
-            let count = all_doc_tokens
-                .iter()
-                .filter(|dt| dt.iter().any(|t| t == qt))
-                .count();
-            df.insert(qt.as_str(), count);
-        }
-
-        let is_generic_civic_token = |tok: &str| -> bool {
-            tok.len() < 3
-                || (tok.len() == 3
-                    && !matches!(tok, "sus" | "pix" | "upa" | "ubs" | "cgu" | "tcu"))
-                || matches!(
-                    tok,
-                    "contrato"
-                        | "contratos"
-                        | "prefeitura"
-                        | "municipio"
-                        | "municipios"
-                        | "municipal"
-                        | "municipais"
-                        | "governo"
-                        | "publico"
-                        | "publica"
-                        | "publicos"
-                        | "publicas"
-                        | "relatorio"
-                        | "dados"
-                )
-        };
-
-        let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
-        let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered.len());
-        let mut specific_match: Vec<bool> = vec![false; filtered.len()];
-
-        for (i, rec) in filtered.iter().enumerate() {
-            let cos: f32 = rec
-                .vector
-                .iter()
-                .zip(qv.iter())
-                .map(|(a, b)| a * b)
-                .sum();
-            vec_scores.push((i, cos));
-
-            let dl = doc_tokens[i].len() as f32;
-            let mut bm25 = 0.0_f32;
-            for qt in &query_tokens {
-                let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
-                if tf > 0.0 {
-                    if !is_generic_civic_token(qt) {
-                        specific_match[i] = true;
-                    }
-                    let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
-                    let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
-                    let k1 = 1.5_f32;
-                    let b = 0.75_f32;
-                    bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
-                }
-            }
-            bm25_scores.push((i, bm25));
-        }
-
-        vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        // Corte anti-alucinação: exige evidência vetorial mínima OU correspondência lexical BM25 > 0
-        // (em subconjuntos diminutos < 3 docs, termo cívico genérico sozinho não fura o corte de cosseno).
-        let mut rrf_scores: Vec<(usize, f32)> = vec![(0, 0.0); filtered.len()];
-        for (i, slot) in rrf_scores.iter_mut().enumerate() {
-            slot.0 = i;
-        }
-        let mut qualified = vec![false; filtered.len()];
-        for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
-            if cos >= self.min_cosine_threshold {
-                qualified[idx] = true;
-                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
-            }
-        }
-        for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
-            let allow_bm25 = filtered.len() >= 3 || specific_match[idx];
-            if bm25 > 0.0 && allow_bm25 {
-                qualified[idx] = true;
-                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
-            }
-        }
-
-        let mut ranked: Vec<(usize, f32)> = rrf_scores
-            .into_iter()
-            .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(usize::from(top_k.max(1)));
-
-        if ranked.is_empty() {
-            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
-                dataset_version: manifest.dataset_version,
-                codd_status: CoddStatusTag::ApplicableUnknown as u8,
-            });
-        }
-
-        let hits: Vec<RetrievedEvidenceHit> = ranked
-            .into_iter()
-            .enumerate()
-            .map(|(i, (idx, _))| {
-                let c = &filtered[idx].chunk;
-                let excerpt: String = c.text().chars().take(280).collect();
-                RetrievedEvidenceHit {
-                    ref_id: c.source_ref_id.clone(),
-                    source_sha256_hex: c.source_sha256_hex.clone(),
-                    dataset_version: manifest.dataset_version,
-                    rank_ordinal: u16::try_from(i + 1).unwrap_or(u16::MAX),
-                    provenance: c.provenance,
-                    territory_id: c.territory_id.clone(),
-                    excerpt,
-                }
+            .map(|r| HybridSearchItem {
+                chunk: &r.chunk,
+                vector: &r.vector,
             })
             .collect();
 
-        Ok(HybridRetrievalOutcome::Hits {
-            dataset_version: manifest.dataset_version,
-            embedding_spec_sha256: manifest.embedding_spec.spec_sha256_hex,
-            hits,
+        Ok(score_hybrid_hits(
+            &all_items,
+            &filtered_items,
+            query_text,
+            &qv,
+            self.min_cosine_threshold,
+            manifest.dataset_version,
+            &manifest.embedding_spec.spec_sha256_hex,
+            top_k,
+        ))
+    }
+}
+
+pub(crate) struct HybridSearchItem<'a> {
+    pub chunk: &'a SanitizedVectorChunk,
+    pub vector: &'a [f32],
+}
+
+fn is_generic_civic_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        // PT grammatical / connective stoplist
+        "dos"
+            | "das"
+            | "nos"
+            | "nas"
+            | "pel"
+            | "por"
+            | "com"
+            | "sem"
+            | "sob"
+            | "que"
+            | "uma"
+            | "uns"
+            | "aos"
+            | "seu"
+            | "sua"
+            | "sao"
+            | "nao"
+            | "sim"
+            | "mas"
+            | "nem"
+            | "ate"
+            | "pro"
+            | "pra"
+            | "foi"
+            | "era"
+            | "tem"
+            | "ter"
+            | "ser"
+            | "num"
+            | "dum"
+            | "del"
+            | "pelo"
+            | "pela"
+            | "para"
+            | "como"
+            | "mais"
+            | "muito"
+            | "sobre"
+            | "entre"
+            | "isso"
+            | "isto"
+            | "esse"
+            | "essa"
+            | "este"
+            | "esta"
+            | "aqui"
+            | "onde"
+            | "qual"
+            | "quando"
+            // Civic administrative boilerplate
+            | "municipio"
+            | "municipios"
+            | "municipal"
+            | "municipais"
+            | "prefeitura"
+            | "contrato"
+            | "contratos"
+            | "processo"
+            | "secretaria"
+            | "governo"
+            | "publico"
+            | "publica"
+            | "publicos"
+            | "publicas"
+            | "estado"
+            | "cidade"
+            | "estadual"
+            | "federal"
+            | "lei"
+            | "artigo"
+            | "decreto"
+            | "portaria"
+            | "edital"
+            | "relatorio"
+            | "dados"
+            | "valor"
+            | "ano"
+            | "total"
+    ) || tok.len() < 3
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_hybrid_hits(
+    all_items: &[HybridSearchItem<'_>],
+    filtered_items: &[HybridSearchItem<'_>],
+    query_text: &str,
+    query_vector: &[f32],
+    min_cosine_threshold: f32,
+    dataset_version: u64,
+    spec_sha256_hex: &str,
+    top_k: u16,
+) -> HybridRetrievalOutcome {
+    if filtered_items.is_empty() {
+        return HybridRetrievalOutcome::NoGroundedEvidence {
+            dataset_version,
+            codd_status: CoddStatusTag::ApplicableUnknown as u8,
+        };
+    }
+
+    let raw_query_tokens = tokenize_pt_ascii(query_text);
+    let mut query_tokens: Vec<String> = Vec::with_capacity(raw_query_tokens.len());
+    let mut seen_q: HashSet<String> = HashSet::new();
+    for t in raw_query_tokens {
+        if seen_q.insert(t.clone()) {
+            query_tokens.push(t);
+        }
+    }
+
+    let all_doc_tokens: Vec<Vec<String>> = all_items
+        .iter()
+        .map(|r| tokenize_pt_ascii(r.chunk.text()))
+        .collect();
+    let corpus_count = (all_doc_tokens.len() as f32).max(1.0);
+    let doc_count = filtered_items.len() as f32;
+    let doc_tokens: Vec<Vec<String>> = filtered_items
+        .iter()
+        .map(|r| tokenize_pt_ascii(r.chunk.text()))
+        .collect();
+    let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for qt in &query_tokens {
+        let count = all_doc_tokens
+            .iter()
+            .filter(|dt| dt.iter().any(|t| t == qt))
+            .count();
+        df.insert(qt.as_str(), count);
+    }
+
+    let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
+    let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
+    let mut specific_match: Vec<bool> = vec![false; filtered_items.len()];
+
+    for (i, rec) in filtered_items.iter().enumerate() {
+        let cos: f32 = rec
+            .vector
+            .iter()
+            .zip(query_vector.iter())
+            .map(|(a, b)| a * b)
+            .sum();
+        vec_scores.push((i, cos));
+
+        let dl = doc_tokens[i].len() as f32;
+        let mut bm25 = 0.0_f32;
+        for qt in &query_tokens {
+            let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
+            if tf > 0.0 {
+                if !is_generic_civic_token(qt) {
+                    specific_match[i] = true;
+                }
+                let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
+                let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
+                let k1 = 1.5_f32;
+                let b = 0.75_f32;
+                bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+            }
+        }
+        bm25_scores.push((i, bm25));
+    }
+
+    vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut rrf_scores: Vec<(usize, f32)> = (0..filtered_items.len()).map(|i| (i, 0.0)).collect();
+    let mut qualified = vec![false; filtered_items.len()];
+    for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
+        if cos >= min_cosine_threshold {
+            qualified[idx] = true;
+            rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+        }
+    }
+    for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
+        if bm25 > 0.0 && specific_match[idx] {
+            qualified[idx] = true;
+            rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+        }
+    }
+
+    let mut ranked: Vec<(usize, f32)> = rrf_scores
+        .into_iter()
+        .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Deduplica por documento de origem `(source_ref_id, source_sha256_hex)` ANTES de `truncate(top_k)`
+    // mantendo apenas o chunk de maior pontuação RRF (`DEC-119`, `L25`).
+    let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
+    let mut deduped: Vec<(usize, f32)> = Vec::with_capacity(ranked.len());
+    for (idx, score) in ranked {
+        let c = filtered_items[idx].chunk;
+        if seen_docs.insert((c.source_ref_id.as_str(), c.source_sha256_hex.as_str())) {
+            deduped.push((idx, score));
+        }
+    }
+    deduped.truncate(usize::from(top_k.max(1)));
+
+    if deduped.is_empty() {
+        return HybridRetrievalOutcome::NoGroundedEvidence {
+            dataset_version,
+            codd_status: CoddStatusTag::ApplicableUnknown as u8,
+        };
+    }
+
+    let hits: Vec<RetrievedEvidenceHit> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(i, (idx, _))| {
+            let c = filtered_items[idx].chunk;
+            let excerpt: String = c.text().chars().take(280).collect();
+            RetrievedEvidenceHit {
+                ref_id: c.source_ref_id.clone(),
+                source_sha256_hex: c.source_sha256_hex.clone(),
+                dataset_version,
+                rank_ordinal: u16::try_from(i + 1).unwrap_or(u16::MAX),
+                provenance: c.provenance,
+                territory_id: c.territory_id.clone(),
+                excerpt,
+            }
         })
+        .collect();
+
+    HybridRetrievalOutcome::Hits {
+        dataset_version,
+        embedding_spec_sha256: String::from(spec_sha256_hex),
+        hits,
     }
 }
 
@@ -1138,6 +1281,67 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(sus_hit, HybridRetrievalOutcome::Hits { .. }));
+
+        // 6. DEC-119: tokens de 3 letras significativos (`tce`, `lai`, `uti`) funcionam e docs repetidos dedupam antes de top_k
+        let chunk_tce_a = SanitizedVectorChunk::from_official_public_text(
+            String::from("c-tce-1"),
+            String::from("DOC:TCE-01"),
+            sha256_hex(b"doc-tce"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("orcamento")),
+            Some(2026),
+            "Auditoria do TCE sobre pedido LAI e leito de UTI.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let chunk_tce_b = SanitizedVectorChunk::from_official_public_text(
+            String::from("c-tce-2"),
+            String::from("DOC:TCE-01"),
+            sha256_hex(b"doc-tce"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("orcamento")),
+            Some(2026),
+            "Segundo trecho do mesmo documento TCE e LAI sobre UTI.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let tce_vecs = embedder
+            .embed_batch(&[chunk_tce_a.text(), chunk_tce_b.text()])
+            .await
+            .unwrap();
+        store
+            .upsert_chunks(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                &[chunk_tce_a, chunk_tce_b],
+                &tce_vecs,
+            )
+            .await
+            .unwrap();
+        let qv_tce = embedder.embed_batch(&["tce lai uti"]).await.unwrap();
+        let tce_hits = store
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                embedder.spec(),
+                "tce lai uti",
+                &qv_tce[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-recife")),
+                    ..VectorScopeFilter::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+        match tce_hits {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                let tce_count = hits.iter().filter(|h| h.ref_id == "DOC:TCE-01").count();
+                assert_eq!(tce_count, 1, "chunks do mesmo documento devem dedupar antes do corte");
+            }
+            other => panic!("esperado Hits para 'tce lai uti', obtido {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

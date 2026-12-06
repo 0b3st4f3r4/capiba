@@ -88,6 +88,12 @@ pub struct ThresholdBunchingReport {
     pub single_entity_concentration_warning: bool,
     #[serde(default)]
     pub territorial_bunching: Vec<TerritorialBunchingEntry>,
+    #[serde(default)]
+    pub quorum_territories_n: usize,
+    #[serde(default)]
+    pub alerted_territories_n: usize,
+    #[serde(default)]
+    pub multiplicity_warning: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,8 +133,41 @@ pub struct MurphyBrierReport {
     #[serde(default)]
     pub beats_climatology: bool,
     /// Escore de Brier restrito exclusivamente aos sorteios aleatórios S3* (`is_spot_check`), evitando contaminação por seleção direcionada (`48:317`).
+    /// Suprimido (`None`) quando `spot_check_n < 10 && spot_check_positive_n == 0` (`DEC-115`).
     #[serde(default)]
     pub spot_check_brier_ppm: Option<i64>,
+    #[serde(default)]
+    pub spot_check_positive_n: usize,
+    #[serde(default)]
+    pub spot_check_low_sample_warning: bool,
+    #[serde(default)]
+    pub spot_check_zero_event_upper_ppm: Option<i64>,
+    #[serde(default)]
+    pub spot_check_reconstructed_ex_post: bool,
+}
+
+impl MurphyBrierReport {
+    /// Marca que os rótulos/sorteios S3* deste relatório foram reconstruídos *ex post* (`DEC-123`).
+    #[must_use]
+    pub const fn with_reconstructed_ex_post(mut self, reconstructed: bool) -> Self {
+        self.spot_check_reconstructed_ex_post = reconstructed;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossUnitDomainWatch {
+    pub territory_id: String,
+    pub uf: String,
+    pub contractor_cnpj: String,
+    pub policy_domain_code: String,
+    pub fiscal_year: i32,
+    pub distinct_authority_units_n: usize,
+    pub below_threshold_contracts_n: usize,
+    pub cumulative_value_cents: i64,
+    pub silence_threshold_cents: i64,
+    pub excess_over_threshold_cents: i64,
+    pub contract_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +179,33 @@ pub struct GoldDiagnosticsReport {
     pub splitting_clusters: Vec<ContractSplittingCluster>,
     pub threshold_bunching: ThresholdBunchingReport,
     pub s3star_brier: Option<MurphyBrierReport>,
+    #[serde(default)]
+    pub cross_unit_domain_watches: Vec<CrossUnitDomainWatch>,
+}
+
+/// Cota superior exata de zero-eventos com 95% de confiança: `round((1 - 0.05^(1/n)) * 1_000_000)` para `n = 1..=30`,
+/// usando limite inteiro de Regra dos Três (`min(SCALE, round(3_000_000 / n))`) para `n > 30`.
+const ZERO_EVENT_UPPER_LUT_PPM: [i64; 30] = [
+    950_000, 776_393, 631_597, 527_129, 450_720, 393_038, 348_164, 312_344, 283_129, 258_866,
+    238_404, 220_922, 205_817, 192_636, 181_036, 170_750, 161_566, 153_318, 145_869, 139_108,
+    132_946, 127_305, 122_123, 117_346, 112_928, 108_830, 105_019, 101_466, 98_145, 95_034,
+];
+
+#[must_use]
+pub const fn zero_event_upper_bound_ppm(n: usize) -> i64 {
+    if n == 0 {
+        return SCALE;
+    }
+    if n <= 30 {
+        return ZERO_EVENT_UPPER_LUT_PPM[n - 1];
+    }
+    let n_i = if n > (i64::MAX as usize) {
+        i64::MAX
+    } else {
+        n as i64
+    };
+    let approx = (3_000_000_i64 + n_i / 2) / n_i;
+    if approx > SCALE { SCALE } else { approx }
 }
 
 fn div_round_nonneg(num: i128, den: i128) -> i64 {
@@ -289,6 +355,87 @@ pub fn detect_contract_splitting(
     clusters
 }
 
+/// Detecta watchlist informativa cross-órgão (separada de `detect_contract_splitting`) restrita ao mesmo
+/// `policy_domain_code` específico (`!= "orcamento_integridade_administracao"`) quando `distinct_authority_units_n >= 2` (`DEC-124`).
+#[must_use]
+pub fn detect_cross_unit_domain_watches(
+    contracts: &[ContractDiagnosticInput],
+) -> Vec<CrossUnitDomainWatch> {
+    type Key = (String, String, String, i32);
+    struct Accum {
+        uf: String,
+        threshold: i64,
+        sum: i64,
+        units: BTreeSet<String>,
+        ids: Vec<String>,
+    }
+    let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
+    for c in contracts {
+        let dom = c.policy_domain_code.trim();
+        if dom.is_empty() || dom == "orcamento_integridade_administracao" {
+            continue;
+        }
+        let unit = c.authority_unit_id.trim();
+        if unit.is_empty() {
+            continue;
+        }
+        let cnpj_key = normalize_cnpj_splitting_key(&c.contractor_cnpj);
+        if cnpj_key.is_empty()
+            || c.total_value_cents <= 0
+            || c.silence_threshold_cents <= 0
+            || c.total_value_cents >= c.silence_threshold_cents
+        {
+            continue;
+        }
+        let key = (
+            c.territory_id.clone(),
+            cnpj_key,
+            dom.to_owned(),
+            c.fiscal_year,
+        );
+        let entry = groups.entry(key).or_insert_with(|| Accum {
+            uf: c.uf.clone(),
+            threshold: c.silence_threshold_cents,
+            sum: 0,
+            units: BTreeSet::new(),
+            ids: Vec::new(),
+        });
+        entry.threshold = entry.threshold.min(c.silence_threshold_cents);
+        entry.sum = entry.sum.saturating_add(c.total_value_cents);
+        entry.units.insert(unit.to_owned());
+        if !entry.ids.contains(&c.contract_id) {
+            entry.ids.push(c.contract_id.clone());
+        }
+    }
+
+    let mut watches = Vec::new();
+    for ((territory_id, contractor_cnpj, policy_domain_code, fiscal_year), mut acc) in groups {
+        acc.ids.sort();
+        if acc.units.len() >= 2 && acc.ids.len() >= 2 && acc.sum >= acc.threshold {
+            watches.push(CrossUnitDomainWatch {
+                territory_id,
+                uf: acc.uf,
+                contractor_cnpj,
+                policy_domain_code,
+                fiscal_year,
+                distinct_authority_units_n: acc.units.len(),
+                below_threshold_contracts_n: acc.ids.len(),
+                cumulative_value_cents: acc.sum,
+                silence_threshold_cents: acc.threshold,
+                excess_over_threshold_cents: acc.sum.saturating_sub(acc.threshold),
+                contract_ids: acc.ids,
+            });
+        }
+    }
+    watches.sort_by(|a, b| {
+        b.excess_over_threshold_cents
+            .cmp(&a.excess_over_threshold_cents)
+            .then_with(|| a.territory_id.cmp(&b.territory_id))
+            .then_with(|| a.contractor_cnpj.cmp(&b.contractor_cnpj))
+    });
+    watches
+}
+
 /// Snapshot descritivo de razão de *bunching* na janela `[80%, 100%)` vs `[100%, 120%]` do limiar S3* (`DEC-036(a)`, `DEC-076`: não constitui teste sequencial anytime-valid).
 #[must_use]
 pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
@@ -342,7 +489,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     let distinct_territories_n = distinct_territories.len();
     let distinct_contractors_n = distinct_contractors.len();
     let single_entity_concentration_warning = bunching_alert && distinct_contractors_n <= 1;
-    let territorial_bunching = by_territory
+    let territorial_bunching: Vec<TerritorialBunchingEntry> = by_territory
         .into_iter()
         .filter_map(|(territory_id, (below, above))| {
             let band_n = below + above;
@@ -363,6 +510,12 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
             })
         })
         .collect();
+    let quorum_territories_n = territorial_bunching.len();
+    let alerted_territories_n = territorial_bunching
+        .iter()
+        .filter(|e| e.bunching_alert)
+        .count();
+    let multiplicity_warning = quorum_territories_n >= 5 && alerted_territories_n > 0;
 
     ThresholdBunchingReport {
         evaluated_band_n,
@@ -375,6 +528,9 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         distinct_contractors_n,
         single_entity_concentration_warning,
         territorial_bunching,
+        quorum_territories_n,
+        alerted_territories_n,
+        multiplicity_warning,
     }
 }
 
@@ -450,7 +606,14 @@ pub fn compute_murphy_brier_with_excluded(
     let rounding_residual_ppm = brier_ppm - (reliability_ppm - resolution_ppm + uncertainty_ppm);
     let positive_n = usize::try_from(obs_total).unwrap_or(samples.len());
     let beats_climatology = brier_ppm < uncertainty_ppm && resolution_ppm > 0;
-    let spot_check_brier_ppm = if spot_check_n > 0 {
+    let spot_check_positive_n = samples
+        .iter()
+        .filter(|s| s.is_spot_check && s.observed_positive)
+        .count();
+    let spot_check_low_sample_warning = spot_check_n > 0 && spot_check_n < 10 && spot_check_positive_n == 0;
+    let spot_check_zero_event_upper_ppm = (spot_check_n > 0 && spot_check_positive_n == 0)
+        .then(|| zero_event_upper_bound_ppm(spot_check_n));
+    let spot_check_brier_ppm = if spot_check_n > 0 && !spot_check_low_sample_warning {
         let mut spot_sum = 0_i128;
         let mut spot_cnt = 0_i128;
         for s in samples.iter().filter(|s| s.is_spot_check) {
@@ -484,6 +647,10 @@ pub fn compute_murphy_brier_with_excluded(
         lookahead_excluded_n,
         beats_climatology,
         spot_check_brier_ppm,
+        spot_check_positive_n,
+        spot_check_low_sample_warning,
+        spot_check_zero_event_upper_ppm,
+        spot_check_reconstructed_ex_post: false,
     })
 }
 
@@ -519,6 +686,7 @@ pub fn build_gold_diagnostics_report_with_excluded(
         splitting_clusters: detect_contract_splitting(contracts),
         threshold_bunching: compute_threshold_bunching(contracts),
         s3star_brier: compute_murphy_brier_with_excluded(calibration_samples, lookahead_excluded_n),
+        cross_unit_domain_watches: detect_cross_unit_domain_watches(contracts),
     }
 }
 
@@ -921,5 +1089,99 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spot_check_zero_event_suppression_multiplicity_and_cross_unit_watches() {
+        assert_eq!(zero_event_upper_bound_ppm(1), 950_000);
+        assert_eq!(zero_event_upper_bound_ppm(3), 631_597);
+        assert_eq!(zero_event_upper_bound_ppm(10), 258_866);
+
+        let low_zero: Vec<BinaryCalibrationSample> = (0..5)
+            .map(|_| BinaryCalibrationSample {
+                forecast_ppm: 0,
+                observed_positive: false,
+                is_spot_check: true,
+            })
+            .collect();
+        let rep = compute_murphy_brier(&low_zero).expect("report");
+        assert!(rep.binary_alert_regime);
+        assert_eq!(rep.spot_check_brier_ppm, None);
+        assert!(rep.spot_check_low_sample_warning);
+        assert_eq!(rep.spot_check_zero_event_upper_ppm, Some(450_720));
+
+        let mut multi_contracts = Vec::new();
+        for t in 0..5 {
+            let tid = format!("br-pe-mun{t}");
+            for i in 0..20 {
+                multi_contracts.push(ContractDiagnosticInput {
+                    contract_id: format!("m-{t}-{i}"),
+                    territory_id: tid.clone(),
+                    uf: String::from("PE"),
+                    contractor_cnpj: format!("22222222{:02}0100", i + 1),
+                    authority_unit_id: String::from("sec-saude"),
+                    policy_domain_code: String::from("saude"),
+                    fiscal_year: 2025,
+                    total_value_cents: if t == 0 && i < 16 { 45_000_000 } else { 52_000_000 },
+                    silence_threshold_cents: 50_000_000,
+                });
+            }
+        }
+        let bunch = compute_threshold_bunching(&multi_contracts);
+        assert_eq!(bunch.quorum_territories_n, 5);
+        assert_eq!(bunch.alerted_territories_n, 1);
+        assert!(bunch.multiplicity_warning);
+
+        let watch_contracts = vec![
+            ContractDiagnosticInput {
+                contract_id: String::from("w1"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("33333333000100"),
+                authority_unit_id: String::from("sec-saude-a"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+            ContractDiagnosticInput {
+                contract_id: String::from("w2"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("33333333000200"),
+                authority_unit_id: String::from("sec-saude-b"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+            ContractDiagnosticInput {
+                contract_id: String::from("g1"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("44444444000100"),
+                authority_unit_id: String::from("unit-a"),
+                policy_domain_code: String::from("orcamento_integridade_administracao"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+            ContractDiagnosticInput {
+                contract_id: String::from("g2"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("44444444000200"),
+                authority_unit_id: String::from("unit-b"),
+                policy_domain_code: String::from("orcamento_integridade_administracao"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+        ];
+        assert!(detect_contract_splitting(&watch_contracts).is_empty());
+        let watches = detect_cross_unit_domain_watches(&watch_contracts);
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].policy_domain_code, "saude");
+        assert_eq!(watches[0].distinct_authority_units_n, 2);
     }
 }

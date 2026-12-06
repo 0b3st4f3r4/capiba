@@ -918,37 +918,54 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             )
         };
 
-        let compute_external_theta = |tid: &str, uf: &str, yr: i32| -> Option<i64> {
-            // Busca indicador climático/queimadas as-of `y <= yr` mais recente.
+        let max_carry_forward_years = |metric_key: &str| -> i32 {
+            if metric_key.starts_with("focos_queimada_")
+                || metric_key.starts_with("queimadas_")
+                || metric_key.starts_with("s2id_")
+            {
+                1
+            } else {
+                3
+            }
+        };
+
+        let compute_external_theta = |tid: &str, uf: &str, yr: i32| -> (Option<i64>, Option<String>) {
+            // Busca indicador climático/queimadas as-of dentro da janela finita `max_carry_forward_years`
+            // preservando o pior choque no intervalo via `.min(...)` (`DEC-111`, `DEC-127`).
             let mut explicit_theta: Option<i64> = None;
-            for ((t, _y), items) in
-                ind_by_tid_year.range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
+            for ((t, y), items) in
+                ind_by_tid_year.range((tid.to_owned(), yr.saturating_sub(3))..=(tid.to_owned(), yr))
             {
                 if t != tid {
                     continue;
                 }
                 for (k, v, _, _) in items {
-                    if *v < 0 {
+                    if *v < 0 || yr.saturating_sub(*y) > max_carry_forward_years(k) {
                         continue;
                     }
-                    if k == "focos_queimada_anomalia_ppm" {
+                    let cand = if k == "focos_queimada_anomalia_ppm" {
                         let anom_ppm = (v / 10_000).clamp(0, 1_000_000);
-                        explicit_theta = Some(1_000_000 - anom_ppm);
+                        Some(1_000_000 - anom_ppm)
                     } else if matches!(
                         k.as_str(),
                         "queimadas_anomalia_pct" | "inpe_queimadas_anomalia_pct"
                     ) {
                         let anom_ppm = (*v).clamp(0, 1_000_000);
-                        explicit_theta = Some(1_000_000 - anom_ppm);
+                        Some(1_000_000 - anom_ppm)
                     } else if k == "queimadas_risco_fogo_medio" {
                         // `ipea_inpe.rs` grava `indice_0_1` em escala `x10000` -> `v * 100` ppm.
                         let risk_ppm = (v.saturating_mul(100)).clamp(0, 1_000_000);
-                        explicit_theta = Some(1_000_000 - risk_ppm);
+                        Some(1_000_000 - risk_ppm)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cand {
+                        explicit_theta = Some(explicit_theta.map_or(c, |cur| cur.min(c)));
                     }
                 }
             }
             if explicit_theta.is_some() {
-                return explicit_theta;
+                return (explicit_theta, Some(String::from("direct_environmental")));
             }
             if let Some(peers) = uf_saneamento_by_year.get(&(uf.to_owned(), yr)) {
                 let mut vals: Vec<i64> = peers
@@ -964,10 +981,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     } else {
                         (vals[mid - 1] + vals[mid]) / 2
                     };
-                    return Some(med);
+                    return (Some(med), Some(String::from("uf_sanitation_proxy")));
                 }
             }
-            None
+            (None, None)
         };
 
         type YearAxesSummary = (
@@ -1242,7 +1259,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 // Indicadores anuais retrospectivos (censo/SNIS/CNES) não são barreiras absorventes (`DEC-040(a)`, `Cap. 38`);
                 // marcar `<50%` como `absorbed` travaria `AlgedonicHalt` perpetuamente e apagaria `s_vital` em `diagnose`.
                 let absorbed = false;
-                let theta = compute_external_theta(&tid, &uf, yr);
+                let (theta, theta_basin_source) = compute_external_theta(&tid, &uf, yr);
                 // Prioriza liquidez líquida DCA Anexo I-AB (`caixa - passivo_circulante`, `DEC-067`); fallback orçamentário só se ausente.
                 let (reserve_i64, reserve_known) = match dca_reserve_brl {
                     Some(brl) => (brl, true),
@@ -1269,6 +1286,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     population_n: pop_n,
                     n_obs,
                     absorbed,
+                    theta_basin_source,
                     source_payload_sha256: snap_bronze_sha.clone(),
                 });
             }
@@ -2598,20 +2616,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 None => String::from(ym),
             }
         };
-        let prev_ym = |ym: &str| -> String {
-            if ym.len() >= 7
-                && let (Ok(y), Ok(m)) = (ym[..4].parse::<i32>(), ym[5..7].parse::<u32>())
-            {
-                if m > 1 {
-                    return format!("{y:04}-{:02}", m - 1);
-                }
-                return format!("{:04}-12", y - 1);
-            }
-            String::from(ym)
-        };
         let cal_today_iso = utc_now_iso();
         let cal_today_ymd = cal_today_iso.get(..10).filter(|s| s.is_ascii()).unwrap_or("2026-01-01");
         let mut cal_samples: Vec<BinaryCalibrationSample> = Vec::with_capacity(cal_rows.len());
+        let mut seen_cal_contract_ym: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut lookahead_excluded_n = 0usize;
         for r in &cal_rows {
             let status = r.get_string(0)?;
@@ -2640,6 +2649,9 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .filter(|s| s.is_ascii())
                 .unwrap_or(cal_today_ymd);
             let audit_ym = audit_ymd.get(..7).unwrap_or("2026-01");
+            if !seen_cal_contract_ym.insert((contract_id.clone(), String::from(audit_ym))) {
+                continue;
+            }
             let thr = territory_threshold(&tid);
             let disb_state =
                 if paid_cents == 0 && pc_source_name.to_ascii_lowercase().contains("pncp") {
@@ -2665,23 +2677,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let cmeta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
             let ex_ante_alert = matches!(ex_ante.observability_status, ObservabilityStatus::DivergenceAlert)
                 || has_active_sanction_as_of(&cmeta_val, audit_ymd);
-            let prev_audit_ym = prev_ym(audit_ym);
             let spot_key_curr = anchor_ym_epoch(audit_ym);
-            let spot_key_prev = anchor_ym_epoch(&prev_audit_ym);
             let is_spot_check = ex_ante.total_value_cents > 0
                 && ex_ante.total_value_cents < thr
                 && !ex_ante_alert
-                && (capiba_core::capital::is_s3star_random_spot_check(
+                && capiba_core::capital::is_s3star_random_spot_check(
                     &contract_id,
                     &tid,
                     &spot_key_curr,
                     DEFAULT_SPOT_CHECK_RATE_PPM,
-                ) || capiba_core::capital::is_s3star_random_spot_check(
-                    &contract_id,
-                    &tid,
-                    &spot_key_prev,
-                    DEFAULT_SPOT_CHECK_RATE_PPM,
-                ));
+                );
             cal_samples.push(BinaryCalibrationSample {
                 forecast_ppm: if ex_ante_alert {
                     capiba_core::reputation::SCALE
@@ -2697,13 +2702,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
         let report_ym = now.get(..7).unwrap_or("2026-01");
         let epoch_key = anchor_ym_epoch(report_ym);
-        let rep = build_gold_diagnostics_report_with_excluded(
+        let mut rep = build_gold_diagnostics_report_with_excluded(
             &diag_contracts,
             &epoch_key,
             DEFAULT_SPOT_CHECK_RATE_PPM,
             &cal_samples,
             lookahead_excluded_n,
         );
+        if let Some(ref mut brier) = rep.s3star_brier {
+            brier.spot_check_reconstructed_ex_post = true;
+        }
         save_gold_diagnostics_report(lakehouse_dir, &rep).map_err(map_lk_err)?;
         rep
     };
