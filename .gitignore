@@ -3,11 +3,7 @@
 **/*.rs.bk
 
 # Dados locais e bancos de desenvolvimento
-data/raw/
-data/processed/
-data/static/
-data/geojson-cache/
-data/merkle_anchors.jsonl
+data/*
 *.db
 *.db-shm
 *.db-wal
@@ -26,3 +22,7 @@ data/merkle_anchors.jsonl
 *.tfstate.*
 terraform.tfvars
 backend.hcl
+
+# LoopX local state
+.loopx/
+.codex/goals/

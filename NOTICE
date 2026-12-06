@@ -9,12 +9,12 @@ defined in `docs/constituicao-e-modelo-de-negocio.md`.
 1. Hybrid Workspace Licensing Summary
 ----------------------------------------------------------------------
 
-- `crates/capiba-stoch` and `crates/capiba-core`:
+- `crates/capiba-stoch`, `crates/capiba-core`, and `crates/capiba-wasm`:
   Licensed under `MIT OR Apache-2.0`.
   See the MIT license text below and the full Apache License 2.0 text in
   `LICENSE-APACHE-2.0`.
 
-- `crates/capiba-store`, `crates/capiba-etl`, `crates/capiba-api`, `crates/capiba-federation`, and `web/`:
+- `crates/capiba-store`, `crates/capiba-lakehouse`, `crates/capiba-etl`, `crates/capiba-api`, `crates/capiba-federation`, and `web/`:
   Licensed under `AGPL-3.0-only`.
   See the full GNU Affero General Public License v3.0 text in
   `LICENSE-AGPL-3.0`.
@@ -43,6 +43,12 @@ formal primitives from the Stochology project:
      -> internalized into `crates/capiba-federation/src/custody/` (distributed under `AGPL-3.0-only` as part of `capiba-federation`, preserving upstream MIT attribution)
   6. `stoch-host` (`crates/host-workspace/stoch-host/src/{frost.rs,hyparview.rs,governance.rs,solar.rs,metrics.rs,emergency.rs,lib.rs}`)
      -> internalized into `crates/capiba-federation/src/` (distributed under `AGPL-3.0-only` as part of `capiba-federation`, preserving upstream MIT attribution)
+  7. `stoch-abi` (`crates/stoch-abi/src/abi.rs`, linear WASM ABI boundary)
+     -> internalized and extended with Capiba SHA-256 and Merkle root exports into `crates/capiba-wasm/src/{lib.rs,abi.rs}` (`MIT OR Apache-2.0`, preserving `#![deny(unsafe_code)]` at crate root with the isolated linear-memory boundary in `abi.rs`)
+  8. `stoch-vectors` (`crates/stoch-core/vectors.kv` and `crates/stoch-vectors/src/schema.rs` normative 57-record fixture specification)
+     -> internalized into `crates/capiba-stoch/vectors.kv` and `crates/capiba-stoch/src/core/mod.rs` (`vectors_hash`, verified in `crates/capiba-stoch/tests/{conformance,integrity}.rs` and across the WASM boundary by `crates/capiba-wasm`)
+  9. Conceptual and invariant reference from `stoch-proptest` and `formal/lean/StochologyInvariants.lean`
+     -> stage ordering of `accept`, `contingency_invariance`, and `min3` Leontief floor reflected in `crates/capiba-stoch/tests/{arithmetic,conformance,operators,separation}.rs` and `crates/capiba-wasm/tests/{module,overlap,port}.rs`
 
 ----------------------------------------------------------------------
 3. MIT License Text (Applies to Stochology Modules & MIT-Option Crates)
