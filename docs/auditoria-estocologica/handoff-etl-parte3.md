@@ -48,3 +48,60 @@
    - Preservar `reference_period` + `ingested_at` / hash de safra (`vintage`) nas retificações de RREO/DCA e revisões populacionais IBGE para auditar reaberturas e correções retrospectivas pós-fechamento contábil (`T3`/`T7`).
 3. **Quantis de cauda pesada de contratos e pagamentos no Gold Lakehouse (`Cap. 31 §3–§5`):**
    - Além de `C1`/`C3` em `capital.js`, pré-computar no pipeline ETL/Gold mediana, `P90`, `P99` e razão `max / sum` de contratos e aditivos por município, identificando caudas do tipo Pareto/Pickands (`\alpha \le 2`) que invalidam médias simples em `T4`.
+
+---
+
+# Handoff para o 2º Swarm de ETL — Parte III / Bloco B (Medição, Amostra/Arquivo, Inferência, Decisão & Ajuste: Caps. 33–37)
+
+> **Escopo:** Achados tri-família inéditos verificados em `crates/capiba-etl/src/connectors/` e oportunidades de expansão de dados para o 2º Swarm de ETL (`DEC-059`–`DEC-062`, `#171`, `#173`, `parte3_blocoB_tri_family.md`).  
+> **Atualização de rastreio:** O 2º Swarm de ETL já entregou os itens da Seção 1 acima no commit `b697893` (*PGFN dedup/role/vintage, TCE-RS autarquias/TCE-CE trunc, INEP matriculas_basica, CAPAG/ANATEL cutoffs, SINASC/SIM & tail quantiles*). Já o lado consumidor de PGFN anti-Gatecrasher (`graph.rs`) e lookahead Brier S3\* (`lakehouse_sync.rs`) aterrisou na **Wave 3B** (`7fc2f83`).
+
+---
+
+## 3. Bugs Inéditos Verificados em Conectores Atuais (`Bloco B`)
+
+### 3.1 `[P1/ETL-BUG]` CGU Fala.BR (`eixo_f_ouvidorias.rs`): `"arquivad"` contado como resolvido, censura à direita e omissão de não-aderentes
+- **Onde:** [eixo_f_ouvidorias.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/eixo_f_ouvidorias.rs#L135-L138) (e `:261-271`, `:317-325`, `:344-359`).
+- **Problema (Caps. 33–35):**
+  1. `is_falabr_resolved_status` (`:137`) aceita qualquer substring `s.contains("arquivad")` como `resolved = true`, inflamando `falabr_taxa_resolucao_pct` com manifestações arquivadas **sem resposta de mérito** (distinguir explicitamente `arquivada_com_resposta` vs `arquivada_sem_resposta`).
+  2. `falabr_tempo_medio_resposta_dias` (`:266-271, :357`) faz `sum_resolution_days / count_resolution_days` apenas sobre registros encerrados, gerando viés severo de censura à direita (prefeituras que não respondem ficam rápidas nos poucos casos triviais encerrados) sem expor contagens/taxas de censura nem limites mínimos (`Manski`).
+  3. `:317-325` omite municípios fora do CSV sem separar `Inapplicable` (ouvidoria própria não-aderente ao e-Ouv) de `MeasuredZero`.
+- **Ação esperada:** Separar `arquivada` por presença de resposta substantiva, expor `falabr_manifestacoes_abertas` e `falabr_taxa_censura_pct` (ou intervalo `[min, max]`) ao lado da média dos encerrados, e cruzar catálogo CGU de adesão Fala.BR (`Codd Inapplicable`).
+
+### 3.2 `[P1/ETL-BUG]` INPE BDQueimadas (`ipea_inpe.rs`): soma multi-satélite, ausência de `MeasuredZero` e viés de colisor em `risco_fogo`
+- **Onde:** [ipea_inpe.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ipea_inpe.rs#L123-L182) (e `:298-344`).
+- **Problema (Caps. 33–34):**
+  1. `parse_inpe_queimadas_csv` (`:137-141`) ignora a coluna `satelite`, somando passagens repetidas de múltiplos satélites (`AQUA_M-T`, `TERRA`, `NOAA-20`, `SNPP`, `GOES`) em `focos_queimadas_mes` e `queimadas_frp_total_mw`. Para comparabilidade interanual/espacial comparável (INPE BDQueimadas), deve-se filtrar pelo satélite de referência **`AQUA_M-T`** (ou expor explicitamente inventário multi-satélite em métrica separada).
+  2. `:299-344` omite municípios com `0` focos no período em vez de registrar `MeasuredZero`.
+  3. `:166-172, :301-305` calcula `queimadas_risco_fogo_medio` condicionado apenas a pixels onde já houve foco (viés de seleção/colisor) e grava `0.0` medido quando todos os focos trazem sentinela `-999`.
+- **Ação esperada:** Filtrar `satelite == "AQUA_M-T"` na série principal comparável (com documentação clara), emitir `MeasuredZero` para municípios cobertos sem focos, e tratar `-999` como ausência (`None`) em vez de `0.0`.
+
+### 3.3 `[P1/ETL-BUG]` PNCP (`pncp.rs`): janela `360d` amputando 1º–6/jan, aditivos de supressão e caminho legado sem uso
+- **Onde:** [pncp.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/pncp.rs#L402-L435) (e `:691-705`; legado `:73-241`).
+- **Problema (Cap. 34):**
+  1. Para anos históricos (`offset = 1, 2`), `build_valid_pncp_windows` aplica `end - 359 dias` sobre `31/dez` (`PNCP_DEFAULT_WINDOW_DAYS = 360`), deslocando `start` para `06/jan` (`07/jan` em 2024 bissexto) e descartando contratos de 1º a 5/6 de janeiro. Dividir anos fechados em 2 janelas (`01/jan..30/jun` e `01/jul..31/dez`) usando o particionador já existente em `pncp.rs:380-398`.
+  2. `:691-705` usa `.max(init_brl)` e `(global - initial).max(0)`, censurando aditivos legítimos de supressão contratual (`valorGlobal < valorInicial`).
+  3. O caminho legado `fetch_pncp_contracts` (`:73-241`) lê só `pagina=1&tamanhoPagina=20`; após `grep` confirmando zero callers em produção/testes (`PODA-4`), removê-lo ou unificá-lo ao fluxo paginado `fetch_city_pncp_contracts_with_pop`.
+
+### 3.4 `[P1/ETL-BUG]` PGFN (`compras_pgfn_tcu.rs:980-1022`): exposição `root8` × Gatecrasher + `data_inscricao`
+- **Onde:** [compras_pgfn_tcu.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs#L980-L1022).
+- **Problema (Cap. 35 §5 — Gatecrasher Paradox + Cap. 37 Lookahead):** Mesmo com a dedup de `b697893`, quando `match_scope == "cnpj_root_8"`, `compras_pgfn_tcu.rs` grava a inscrição da matriz/outra filial diretamente em `pgfn_sanctions` / `pgfn_divida_ativa` da contratada regular sem `data_inscricao` ISO no payload de sanções. A Wave 3B (`7fc2f83`, `graph.rs`) já bloqueou `cnpj_root_8` no consumidor de grafo/Brier, porém o produtor ETL deve separar `cnpj_root_8` em chave estritamente informativa (`pgfn_group_root8_exposure`) e preservar `data_inscricao` ISO (quando disponível no CSV) para vigência histórica exata.
+
+### 3.5 `[P2/ETL-BUG]` Símbolos SIDRA em `ibge_extras.rs` e `outcomes.rs`
+- **Onde:** [ibge_extras.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_extras.rs#L90-L107) (`:171`) e [outcomes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/outcomes.rs#L160-L208).
+- **Problema (Cap. 33 §4 — Codd):** Em `ibge_extras.rs`, `.parse::<f64>().ok()` descarta `"-"` (zero estrutural medido pelo IBGE, crítico nas tabelas `9578` quilombola, `9718` indígena e `9883` favelas) junto com `".."`/`"..."`/`"X"` (sigilo/indisponível), e `:171` registra `IBGE_AGUA_6803_URL` fixo para todas as 7 tabelas. Em `outcomes.rs`, payload com apenas `"..."`/`"X"` combinado com falha HTTP parcial pode virar `MeasuredZero` com `reference_year: Some(2023)` fixo.
+
+### 3.6 `[P2/ETL-BUG]` `sipia.rs` (`measured_zero` × ECA art. 132) e `registro_civil.rs` (`is_prov` + denominador mínimo)
+- **Onde:** [sipia.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/sipia.rs#L633-L650) e [registro_civil.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/registro_civil.rs#L295) (`:313-321`).
+- **Problema:** Em `sipia.rs:641`, municípios ausentes do CSV do SIPIA recebem `measured_zero` ("0 Conselhos Tutelares", contradizendo o ECA art. 132 — é sub-registro cadastral / `ApplicableUnknown`, não zero medido). Em `registro_civil.rs`, substituir `is_prov = *yr >= 2024` estático por comparação dinâmica com a safra divulgada / ano correntes e documentar/aplicar peso evidencial $V(n_{\mathrm{eff}}, n_0)$ em municípios pequenos antes de emitir taxa pontual por `1.000` NV.
+
+---
+
+## 4. Oportunidades de Expansão de Dados Públicos (Bloco B — Caps. 33–37)
+
+1. **Dupla lista empírica independente para destravar `safe_two_list_capture_recapture` (`DEC-034`, Cap. 34):**
+   - Cruzar **PNCP × TCEs estaduais / Querido Diário** (extratos de contrato publicados em diário oficial vs. PNCP) e **SIPIA/MDHC × IBGE MUNIC** (Conselhos Tutelares, dado que MUNIC cobre o censo dos 5.570 municípios), com chaves normalizadas sem `NULL` e controle explícito de dependência entre listas.
+2. **Catálogo oficial CGU de entes aderentes ao Fala.BR (`Cap. 33 §4`):**
+   - Ingerir a lista oficial de órgãos municipais aderentes ao e-Ouv/Fala.BR para distinguir Codd *I-mark* (`Inapplicable` — ouvidoria própria) de `MeasuredZero` *(nota: CadSUAS ativo/inativo fica podado por ser cadastro administrativo de convênio, não indicador operacional)*.
+3. **Série radiométrica comparável (`INPE satelite=AQUA_M-T`) + `data_inscricao` PGFN + metadados de revisão (`SICONFI`/`SIM`/`SINASC`):**
+   - Habilitar séries históricas consistentes e controle *as-of* sem *lookahead* (`Caps. 33, 37`). *(Coeficientes de variação da PNAD Contínua ficam como item opcional secundário por terem granularidade UF/RM e menor retorno na escala municipal).*

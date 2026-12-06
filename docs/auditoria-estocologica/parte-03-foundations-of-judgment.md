@@ -58,3 +58,64 @@ Todas as checagens abaixo foram executadas **pós-edição final** em worktree l
 | Postgres 16 efêmero (`capiba-pg-3a`, `CAPIBA_REQUIRE_PG_TESTS=1`) | **`7 passed; 0 failed`** | `capiba-store` (`3/3`), `capiba-lakehouse` (`1/1`), `capiba-etl` (`1/1`), `capiba-api --test postgres_infra_e2e` (`2/2`); `docker ps -a` vazio após remoção (SQL/store inalterados desde este passe até Round 2) |
 | Revisão Adversarial Round 2 — Claude/Carbon (`@cross-verifier #167`) | **`[PASS]` (`0 P0 / 0 P1 / 0 P2`)** | Auditoria `read_file`-only após refinamento final de `harness.rs` |
 | Revisão Adversarial Round 2 — DeepSeek (`deepseek_critic.py`) | **`[PASS]` (`0 P0 / 0 P1`)** | `scratch/wave3a_round2_deepseek.md` (4 `P2` + 5 `P3` registrados para Wave 3B) |
+
+---
+
+# Parte III — Foundations of Judgment: Bloco B (Caps. 33–37)
+
+**Escopo auditado:** `/home/silvano-neto/Documents/stochology/book-src/` — `33-measuring-and-erring.md`, `34-sample-population-archive.md`, `35-inference-and-evidence.md`, `36-decision-loss-threshold.md`, `37-model-fit-and-error.md` — frente a `/home/silvano-neto/Documents/capiba` pós-Wave 3A (`2d52b02` / `b697893`).
+
+**Rastreio Tri-Família (`DEC-006`):**
+- Leitura primária do livro (`Gemini 4 Hydrogen High`): `@stoch-reader` (`#170`)
+- Auditoria primária do Capiba (`Gemini 4 Neon High`): `@capiba-architect` (`#171`)
+- Verificação cruzada adversarial (`Gemini 4 Carbon High`): `@cross-verifier` (`#173`, `#175`, `#177`)
+- 3º juiz adversarial externo (`DeepSeek`): `scratch/parte3_blocoB_deepseek.md`, `scratch/wave3b_deepseek.md`, `scratch/wave3b_round2_deepseek.md`, `scratch/wave3b_round3_deepseek.md`
+
+---
+
+## 3. Síntese nas 5 Lentes Estocológicas (Caps. 33–37)
+
+### Lente 1 — O que aprendemos / o que ressoa no Capiba
+- **Metrologia, escalas e Codd (`Cap. 33`):** `CoddValue` (4 estados), `ScaleKind::Ordinal` e `FdeState` (`Neither`/`Both`) + `LPA2v` estão preservados no núcleo (`capiba-stoch`, `official_index.rs`, `algedonia.rs`).
+- **Amostra × População × Arquivo (`Cap. 34`) & Decisão Sob Perda (`Cap. 36`):** O kernel TCB implementa `kish_design_effect`, `compose_deff_additive`, `meng_bias`, `chao2_two_list_lower_bound` (incluindo ramo contínuo `f_2 = 0`), custódia bitemporal Iceberg, divulgação compacta `Level1Cue` (`<= 10 bits/s` sem cues só-cor) e `probe_fraction = (U-C)/(U-L)` com guarda `den <= 0` verificada (`step.rs:64`).
+- **Oráculos formais do livro (`check_symbolic_math.py`):** Executado em runtime (`13/13 PASS`), confirmando Meng (`M05`), composição aditiva DEFF (`M06`), Leontief (`M07`), Perdomo (`M09`) e Chouldechova (`M10`).
+
+### Lente 2 — O que não cabe no Capiba (`PODA`, `DEC-060`)
+- Manter `meng_abs_bias_ppm: None` honesto em `official_index.rs:521-531` até existir dupla lista/CV real, sem fabricar heurística nem podar o TCB `capiba-stoch`.
+- Podar estimador Kaplan–Meier em Fala.BR (substituir por contagem/taxa de censura), DRO Wasserstein, `EVPI`/`EVSI` contínuo, Imbens–Manski $c_\alpha$, zoológico tabular ML, PAV/CORP contínuo sem massa de dados, e bitemporal completo de `public_contracts` (substituído por exclusão *as-of* de `pc.updated_at > f.created_at`).
+
+### Lente 3 — O que avançamos no Capiba (**Wave 3B — commit local `7fc2f83`**)
+A partir de `DEC-059` e `DEC-060`, corrigimos `11` arquivos limpos (zero contaminação PEP):
+1. **`P1-3B1` (`iceberg.rs`, `reputation_repo.rs`, `routes/reputation.rs`, `temporal_vault_and_legal_packs.rs`):**
+   - `compute_gold_snapshots_sync` (`iceberg.rs`) e `compute_level1_cue_from_profile` (`reputation_repo.rs`) passaram a eleger `binding_axis` pelo `argmin` real dos eixos presentes (impedindo `vital_alert` ou fronteiras `500k..750k` de sombrearem colapsos maiores como `s_gov_ppm = 0` ou `reputation.verdict == "collapse"`).
+   - Removido fallback sintético `(450k, 800k)` + clonagem `3->7` em `iceberg.rs`, e restaurada a conformidade `DEC-040(a)`: indicadores censitários/SNIS/SIM retrospectivos emitem `RegimeTag::InwardAction` (`algedonic = false`), reservando `AlgedonicHalt` exclusivamente para violação vital ao vivo (`algedonia_repo`, `harness`, `federation`) e ruína absorvida em trajetória (`trajectory_absorbed` no Iceberg). Rótulo PT-BR de `InwardAction` (`routes/reputation.rs`) agora diferencia piso vital vs. governança/opacidade.
+2. **`P1-3B2` (`graph.rs`):** Aplicado anti-Gatecrasher (`Cap. 35 §5`) em `extract_multi_issuer_sanctions_as_of` / `has_active_sanction_as_of`: rejeição de `match_scope == "cnpj_root_8"` e `is_principal == false`, inativação de `PARCELAD`/`NEGOCIAC`/`BAIXAD`/`QUITAD`/`SUSPENSA`, propagação segura dos filtros do objeto pai `pgfn_divida_ativa` sobre `pgfn_sanctions` sem metadado próprio, guarda anti-*lookahead* em inscrições sem `data_inscricao` (`checked_at`/`ref_period`), e correção de slice UTF-8 seguro em `today_ymd.get(..4)`.
+3. **`P1-3B3` (`diagnostics.rs`, `lakehouse_sync.rs`):** Excluídos da calibração Murphy Brier S3\* contratos alterados após a vistoria (`pc.updated_at > f.created_at`, reportado em `lookahead_excluded_n`), alinhado `is_spot_check` ao corte `< thr && !ex_ante_alert`, e adicionados `positive_n`, `spot_check_n`, `targeted_n` e `verification_bias_warning`.
+4. **`P1-3B4` (`capital.rs`):** Irregularidade S3\* confirmada em campo (`field_audit_irregularities > 0`) sempre dispara `DivergenceAlert` sem exigir `paid_ratio_ppm >= 60%`.
+5. **`DEC-060` (`algedonia.rs`):** `alert_score_x100_threshold` ajustado para `301_500`, dando paridade de promoção a `"alert_ready"` em `severity = 3` com quórum cidadão independente `>= 3` mesmo em territórios sem OSC cadastrada.
+6. **`P2-3B1` (`vector.rs`):** Deduplicação de tokens da query, IDF global da coleção (`all_records`), e guarda impedindo termos genéricos (`contrato`, `prefeitura`, etc.) em subconjuntos `< 3` de furar `min_cosine_threshold` (mantendo exceção para siglas cívicas de 3 letras como `sus`, `pix`, `upa`, `ubs`, `cgu`, `tcu`).
+7. **`P2-3B2` (`web/js/capital.js`):** Cartão Murphy Brier S3\* formatado em `%` com frequência natural `positive_n/sample_n`, aviso de viés de seleção e contagem de exclusões por *lookahead*.
+
+### Lente 4 — O que questionamos no `stochology` (`DEC-061`, enfileirado para fechamento da Parte III)
+- `check_style_and_citations.py` (`0 Blocking`, `3 Advisory`): reescrever aberturas com clichê de transição em `34-sample-population-archive.md:212` (`Moreover,`), `35-inference-and-evidence.md:165` (`Moreover,`) e `35-inference-and-evidence.md:207` (`Furthermore,`).
+- `.agents/scripts/check_symbolic_math.py`: atualizar rótulos `Ch. 30`/`Ch. 31` -> `Ch. 34` em `M05` (Meng) e `M06` (DEFF).
+- Zero adições necessárias em `appendix-c-sources.md` (`100%` coberto) ou `appendix-d-claim-ledger.md` (`D:133-136`).
+
+### Lente 5 — O que esquecemos ou ocultamos de verificar (Backlog pós-Bloco B)
+- **Wave 3C / P2 (endurecimento de testes sinalizado pelo DeepSeek Round 3):** testar `mixed_prof` com `vital_alert && gov_collapse` quando `min_oi_pair` é `None`, formatos variados de `ref_period` PGFN (ex.: `"Q3/2026"`), filial legítima vs. `is_principal == false`, caso positivo de `specific_match` (`"sus upa"`) em subconjunto `< 3`, OSC isolada em `sev=3` em `algedonia.rs`, e parse RFC-3339 (`chrono::DateTime`) na comparação de `updated_at` em `lakehouse_sync.rs`.
+- **2º Swarm ETL:** bugs e oportunidades em conectores consolidados em [handoff-etl-parte3.md](handoff-etl-parte3.md).
+
+---
+
+## 4. Recibo de Verificação da Wave 3B (`capiba` commit local `7fc2f83`)
+
+Todas as verificações abaixo rodaram **pós-edição final** em worktree limpo (`/tmp/capiba-wave3b-verify` sobre `b697893`, já removido) com `CARGO_BUILD_JOBS=3 nice -n 10` e zero contaminação PEP:
+
+| Verificação | Resultado | Escopo / Observação |
+| :--- | :--- | :--- |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **`PASS` (`exit 0`, `7,40s`)** | Workspace inteiro, zero warnings |
+| `cargo check -p capiba-wasm --target wasm32-unknown-unknown` | **`PASS` (`exit 0`, `0,36s`)** | Fronteira WASM íntegra |
+| `cargo test --workspace -- --test-threads=2` | **`48 suítes: 458 passed; 0 failed; 2 ignored`** | Cobrindo `iceberg`, `reputation_repo`, `graph`, `diagnostics`, `vector`, `capital`, `algedonia`, `lakehouse_sync`, `e2e_brasil` (`10/10`) e `temporal_vault_and_legal_packs` |
+| Postgres 16 efêmero (`capiba-pg-3b`, `CAPIBA_REQUIRE_PG_TESTS=1`) | **`7 passed; 0 failed`** | `capiba-store` (`3/3`), `capiba-lakehouse` (`1/1`), `capiba-etl` (`1/1`), `capiba-api --test postgres_infra_e2e` (`2/2`); `docker ps -a` vazio após remoção |
+| Revisão Adversarial Round 2 — Claude/Carbon (`@cross-verifier #177`) | **`[PASS]` (`0 P0 / 0 P1 / 0 P2`)** | Auditoria `read_file`-only após correções `P1-A`/`P1-B` e `P2-1`/`P2-2` |
+| Revisão Adversarial Round 3 — DeepSeek (`deepseek_critic.py`) | **`[PASS]` (`0 P0 / 0 P1`)** | `scratch/wave3b_round3_deepseek.md` (ressalvas `P2` de cobertura enfileiradas para Wave 3C) |
