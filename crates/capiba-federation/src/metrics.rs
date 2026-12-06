@@ -22,6 +22,8 @@ pub struct LockFreeMetrics {
     pub local_halt_triggers_total: AtomicU64,
     /// Whether local autonomous `Regime III-B` halt is currently active (unlatches on recovery).
     pub local_halt_active: AtomicBool,
+    /// Total non-urgent DTN bundles shed under queue saturation (`CapacityFull`).
+    pub dtn_shed_total: AtomicU64,
 }
 
 /// Consistent point-in-time copy of host metric counters for off-shift reporting.
@@ -41,6 +43,8 @@ pub struct MetricsSnapshot {
     pub local_halt_triggers_total: u64,
     /// Whether a local survival halt is currently active.
     pub local_halt_active: bool,
+    /// Total non-urgent DTN bundles shed under saturation.
+    pub dtn_shed_total: u64,
 }
 
 impl From<MetricsSnapshot> for capiba_stoch::disclosure::MetricsSnapshot {
@@ -68,6 +72,7 @@ impl LockFreeMetrics {
             fleet_brownout_ratio_millionths: AtomicU64::new(0),
             local_halt_triggers_total: AtomicU64::new(0),
             local_halt_active: AtomicBool::new(false),
+            dtn_shed_total: AtomicU64::new(0),
         }
     }
 
@@ -86,6 +91,7 @@ impl LockFreeMetrics {
                 .load(Ordering::Relaxed),
             local_halt_triggers_total: self.local_halt_triggers_total.load(Ordering::Relaxed),
             local_halt_active: self.local_halt_active.load(Ordering::Acquire),
+            dtn_shed_total: self.dtn_shed_total.load(Ordering::Relaxed),
         }
     }
 
@@ -109,6 +115,8 @@ impl LockFreeMetrics {
                 "stoch_local_halt_triggers_total {}\n",
                 "# TYPE stoch_local_halt_active gauge\n",
                 "stoch_local_halt_active {}\n",
+                "# TYPE stoch_dtn_shed_total counter\n",
+                "stoch_dtn_shed_total {}\n",
                 "# EOF\n",
             ),
             s.redb_checkpoints_total,
@@ -118,6 +126,7 @@ impl LockFreeMetrics {
             s.fleet_brownout_ratio_millionths,
             s.local_halt_triggers_total,
             u8::from(s.local_halt_active),
+            s.dtn_shed_total,
         )
     }
 }

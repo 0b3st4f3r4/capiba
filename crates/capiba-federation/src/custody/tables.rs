@@ -35,6 +35,9 @@ pub const EMERGENCY_LEASES: TableDefinition<'static, &'static [u8; 32], &'static
 /// Durable HMAC-authenticated caregiver allostatic load ledgers keyed by logical ledger name.
 pub const CARE_LEDGER_STATE: TableDefinition<'static, &'static str, &'static [u8]> =
     TableDefinition::new("care_ledger_state");
+/// Authenticated secondary index mapping temporal vault `seal_id` to `control_tape` `seq` (`u64` LE + HMAC-SHA256).
+pub const VAULT_SEAL_INDEX: TableDefinition<'static, &'static str, &'static [u8; 40]> =
+    TableDefinition::new("vault_seal_index");
 /// Authenticated metadata pointers tracking active heads and total immutable seal counts.
 pub const META: TableDefinition<'static, &'static str, &'static [u8]> =
     TableDefinition::new("custody_meta");
@@ -52,5 +55,6 @@ pub(crate) const DOMAIN_GUARDIAN_EPOCH_ENC: &[u8] = b"capiba-custody/guardian-ep
 pub(crate) const DOMAIN_GUARDIAN_EPOCH_MAC: &[u8] = b"capiba-custody/guardian-epoch-mac/v1";
 pub(crate) const DOMAIN_EMERGENCY_LEASE: &[u8] = b"capiba-custody/emergency-lease/v1";
 pub(crate) const DOMAIN_CARE_LEDGER: &[u8] = b"capiba-custody/care-ledger/v1";
+pub(crate) const DOMAIN_VAULT_SEAL_INDEX: &[u8] = b"capiba-custody/vault-seal-index/v1";
 pub(crate) const DOMAIN_SNAPSHOT: &[u8] = b"stoch-custody/r0-snapshot/v1";
 pub(crate) const DOMAIN_META: &[u8] = b"stoch-custody/meta-heads/v1";

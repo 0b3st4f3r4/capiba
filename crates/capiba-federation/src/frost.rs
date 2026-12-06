@@ -6,7 +6,7 @@
 //! proofs from silent network timeouts, and rejects non-canonical / truncated / bit-flipped
 //! 64-byte group signatures via `verify_strict`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use fips204::ml_dsa_65;
@@ -25,6 +25,9 @@ use crate::error::FederationError;
 use crate::protocol::GuardianNodeInfo;
 
 const DOMAIN_CEREMONY_NONCE: &[u8] = b"stoch-host/frost-nonce-consumption/v1";
+
+/// Maximum pending FROST Round-1 nonces held in RAM per map before FIFO eviction + zeroize.
+pub const MAX_PENDING_NONCES: usize = 64;
 
 /// Canonical tuple binding an ephemeral FROST ceremony nonce strictly to one attempt.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -57,8 +60,10 @@ impl CeremonyKey {
 #[derive(Default)]
 pub struct SingleUseNonceStore {
     nonces: BTreeMap<CeremonyKey, SigningNonces>,
+    nonce_order: VecDeque<CeremonyKey>,
     highest_attempt: BTreeMap<([u8; 32], [u8; 32]), u64>,
     distributed_nonces: BTreeMap<([u8; 32], u16), (CeremonyKey, SigningNonces)>,
+    distributed_order: VecDeque<([u8; 32], u16)>,
     distributed_highest_attempt: BTreeMap<([u8; 32], [u8; 32], u16), u64>,
 }
 
@@ -67,6 +72,48 @@ impl SingleUseNonceStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Total pending Round-1 nonces currently resident in memory.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.nonces.len() + self.distributed_nonces.len()
+    }
+
+    fn evict_local_fifo_if_full(&mut self) {
+        while self.nonces.len() >= MAX_PENDING_NONCES {
+            if let Some(oldest) = self.nonce_order.pop_front() {
+                if let Some(mut old) = self.nonces.remove(&oldest) {
+                    old.zeroize();
+                }
+            } else if let Some((_, mut old)) = self.nonces.pop_first() {
+                old.zeroize();
+            } else {
+                break;
+            }
+        }
+        if self.nonce_order.len() >= MAX_PENDING_NONCES * 2 {
+            let live = &self.nonces;
+            self.nonce_order.retain(|k| live.contains_key(k));
+        }
+    }
+
+    fn evict_distributed_fifo_if_full(&mut self) {
+        while self.distributed_nonces.len() >= MAX_PENDING_NONCES {
+            if let Some(oldest) = self.distributed_order.pop_front() {
+                if let Some((_, mut old)) = self.distributed_nonces.remove(&oldest) {
+                    old.zeroize();
+                }
+            } else if let Some((_, (_, mut old))) = self.distributed_nonces.pop_first() {
+                old.zeroize();
+            } else {
+                break;
+            }
+        }
+        if self.distributed_order.len() >= MAX_PENDING_NONCES * 2 {
+            let live = &self.distributed_nonces;
+            self.distributed_order.retain(|k| live.contains_key(k));
+        }
     }
 
     /// Generates and stores round-one commitments/nonces for a strictly increasing attempt.
@@ -91,8 +138,10 @@ impl SingleUseNonceStore {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
+        self.evict_local_fifo_if_full();
         self.highest_attempt.insert(pair, ceremony.attempt);
         self.nonces.insert(ceremony, nonces);
+        self.nonce_order.push_back(ceremony);
         Ok(commitments)
     }
 
@@ -146,10 +195,12 @@ impl SingleUseNonceStore {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
+        self.evict_distributed_fifo_if_full();
         self.distributed_highest_attempt
             .insert(attempt_key, ceremony.attempt);
         self.distributed_nonces
             .insert((ceremony_id, guardian_id), (ceremony, nonces));
+        self.distributed_order.push_back((ceremony_id, guardian_id));
         Ok(commitments)
     }
 
@@ -196,6 +247,19 @@ impl SingleUseNonceStore {
         let share_res = round2::sign(signing_package, &nonces, key_package);
         nonces.zeroize();
         share_res.map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+}
+
+impl Drop for SingleUseNonceStore {
+    fn drop(&mut self) {
+        while let Some((_, mut nonces)) = self.nonces.pop_first() {
+            nonces.zeroize();
+        }
+        while let Some((_, (_, mut nonces))) = self.distributed_nonces.pop_first() {
+            nonces.zeroize();
+        }
+        self.nonce_order.clear();
+        self.distributed_order.clear();
     }
 }
 
@@ -533,4 +597,54 @@ pub fn verify_group_signature(
     dalek_vk
         .verify_strict(message, &dalek_sig)
         .map_err(|_| FederationError::MalformedSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::ChaCha20Rng;
+    use rand_chacha::rand_core::SeedableRng;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn single_use_nonce_store_evicts_fifo_past_max_pending() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_frost_cap_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x77_u8; 32]).expect("open custody");
+        let mut rng = ChaCha20Rng::from_seed([0x88_u8; 32]);
+        let (shares, _) = frost_ed25519::keys::generate_with_dealer(
+            3,
+            2,
+            frost_ed25519::keys::IdentifierList::Default,
+            &mut rng,
+        )
+        .expect("dealer");
+        let first_pkg = shares.into_values().next().expect("share");
+        let key_pkg = KeyPackage::try_from(first_pkg).expect("keypkg");
+
+        let mut store = SingleUseNonceStore::new();
+        for i in 1..=(MAX_PENDING_NONCES as u64 + 10) {
+            let key = CeremonyKey {
+                assembly_id: [i as u8; 32],
+                ucan_cid: [1_u8; 32],
+                attempt: i,
+            };
+            store
+                .commit_round1(key, &key_pkg, &ledger, &mut rng)
+                .expect("commit");
+        }
+        assert_eq!(store.pending_count(), MAX_PENDING_NONCES);
+        // Oldest keys (1..=10) were FIFO-evicted and cannot be consumed in Round 2.
+        let evicted = CeremonyKey {
+            assembly_id: [1_u8; 32],
+            ucan_cid: [1_u8; 32],
+            attempt: 1,
+        };
+        assert!(!store.nonces.contains_key(&evicted));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -199,6 +199,11 @@ impl SolarWatchdogEngine {
         ledger: &CustodyLedger,
         metrics: &LockFreeMetrics,
     ) -> Result<WatchdogStepOutcome, FederationError> {
+        if valid_ts > tx_ts {
+            return Err(FederationError::ProtocolInvariant(
+                "solar reading violates valid_ts <= tx_ts",
+            ));
+        }
         let soc = reading.soc_scaled.clamp(0, UNIT);
         let voltage_codd = if reading.bus_powered {
             CoddValue::Known(reading.voltage_scaled.clamp(0, UNIT))
@@ -516,6 +521,35 @@ mod tests {
                 > 0
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_reading_rejects_bitemporal_valid_after_tx() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_solar_bitemp_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x21_u8; 32]).expect("open custody");
+        let metrics = LockFreeMetrics::new();
+        let mut engine =
+            SolarWatchdogEngine::new(SolarWatchdogConfig::default_calibrated()).expect("engine");
+        let err = engine
+            .step_reading(
+                SolarReading {
+                    voltage_scaled: 900_000,
+                    soc_scaled: 900_000,
+                    bus_powered: true,
+                },
+                200,
+                100,
+                &ledger,
+                &metrics,
+            )
+            .expect_err("valid_ts > tx_ts must fail");
+        assert!(matches!(err, FederationError::ProtocolInvariant(_)));
+        assert_eq!(engine.state(), SolarState::Nominal);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

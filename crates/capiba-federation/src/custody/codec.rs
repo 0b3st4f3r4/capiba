@@ -8,6 +8,7 @@ use super::hmac_sha256::{ct_eq, hmac_sha256};
 use super::tables::{
     DOMAIN_CEREMONY_ATTEMPT, DOMAIN_DELEG_SEQ, DOMAIN_GUARDIAN_EPOCH_ENC,
     DOMAIN_GUARDIAN_EPOCH_MAC, DOMAIN_META, DOMAIN_REOPEN, DOMAIN_SNAPSHOT,
+    DOMAIN_VAULT_SEAL_INDEX,
 };
 
 /// Decoded and HMAC-SHA256-verified entry on either [`super::CONTROL_TAPE`] or [`super::CONTINGENCY_TAPE`].
@@ -170,6 +171,43 @@ pub(crate) fn verify_tag(
         Ok(())
     } else {
         Err(CustodyError::IntegrityCorruption("key authentication tag mismatch"))
+    }
+}
+
+pub(crate) fn encode_vault_seal_index(
+    mac_key: &[u8; 32],
+    seal_id: &str,
+    control_seq: u64,
+) -> Result<[u8; 40], CustodyError> {
+    let seq_bytes = control_seq.to_le_bytes();
+    let tag = hmac_sha256(
+        mac_key,
+        &[DOMAIN_VAULT_SEAL_INDEX, seal_id.as_bytes(), &seq_bytes],
+    )?;
+
+    let mut out = [0_u8; 40];
+    out[0..8].copy_from_slice(&seq_bytes);
+    out[8..40].copy_from_slice(&tag);
+    Ok(out)
+}
+
+pub(crate) fn verify_vault_seal_index(
+    mac_key: &[u8; 32],
+    seal_id: &str,
+    stored: &[u8; 40],
+) -> Result<u64, CustodyError> {
+    let seq = read_u64(&stored[0..8])?;
+    let expected = encode_vault_seal_index(mac_key, seal_id, seq)?;
+    let stored_tag: [u8; 32] = stored[8..40]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("vault seal index tag width"))?;
+    let expected_tag: [u8; 32] = expected[8..40]
+        .try_into()
+        .map_err(|_| CustodyError::IntegrityCorruption("vault seal index tag width"))?;
+    if ct_eq(&stored_tag, &expected_tag) {
+        Ok(seq)
+    } else {
+        Err(CustodyError::IntegrityCorruption("vault_seal_index HMAC mismatch"))
     }
 }
 

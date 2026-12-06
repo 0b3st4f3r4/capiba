@@ -194,6 +194,9 @@ pub struct RehabPolicy {
     pub q_rehab: usize,
     /// Baseline probation duration `T_base > 0` for generation-1 pharmacovigilance.
     pub t_base: u64,
+    /// Optional ceiling on rehabilitation generations (`None` = uncapped; when `Some(g_max)`
+    /// and `generation > g_max`, exile is permanent and advancement out of `Quarantined` fails).
+    pub max_rehab_generations: Option<u64>,
 }
 
 impl RehabPolicy {
@@ -208,7 +211,16 @@ impl RehabPolicy {
             q_fraud,
             q_rehab,
             t_base,
+            max_rehab_generations: None,
         })
+    }
+
+    /// Configures a finite rehabilitation generation ceiling (`g_max`), after which any new
+    /// quarantine at `generation > g_max` becomes permanent exile (`L18`).
+    #[must_use]
+    pub const fn with_max_generations(mut self, max_rehab_generations: Option<u64>) -> Self {
+        self.max_rehab_generations = max_rehab_generations;
+        self
     }
 
     /// Validates Byzantine-safe quorum parameters (`q_fraud >= max_byzantine + 1` and
@@ -231,6 +243,7 @@ impl RehabPolicy {
             q_fraud,
             q_rehab,
             t_base,
+            max_rehab_generations: None,
         })
     }
 
@@ -442,6 +455,14 @@ impl RehabLattice {
         if voter_id == self.subject_id {
             return Err(CrdtError::QuorumViolation("self-attestation forbidden"));
         }
+        if self.phase != ExilePhase::Active
+            && let Some(g_max) = policy.max_rehab_generations
+            && self.generation > g_max
+        {
+            return Err(CrdtError::QuorumViolation(
+                "permanent exile: node exceeded max_rehab_generations ceiling",
+            ));
+        }
         let target = match self.phase {
             ExilePhase::Quarantined => ExilePhase::Canary,
             ExilePhase::Canary => ExilePhase::Pharmacovigilance,
@@ -508,6 +529,11 @@ impl RehabLattice {
             break;
         }
         loop {
+            if let Some(g_max) = policy.max_rehab_generations
+                && self.generation > g_max
+            {
+                break;
+            }
             let target = match self.phase {
                 ExilePhase::Quarantined => ExilePhase::Canary,
                 ExilePhase::Canary => ExilePhase::Pharmacovigilance,
@@ -1305,5 +1331,43 @@ mod tests {
             proof.verify_active(2, &[(id(3), ExilePhase::Active), (id(4), ExilePhase::Active)]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn rehab_policy_enforces_max_rehab_generations_permanent_exile() {
+        let policy = RehabPolicy::new(2, 3, 10)
+            .expect("valid")
+            .with_max_generations(Some(2));
+        let mut lattice = RehabLattice::new_active_for(id(1));
+
+        // Generations 1 and 2 can advance cleanly to Active
+        for g in 1..=2 {
+            lattice.vote_quarantine(&policy, id(10), id(50 + g)).expect("q1");
+            lattice.vote_quarantine(&policy, id(11), id(50 + g)).expect("q2");
+            assert_eq!(lattice.phase(), ExilePhase::Quarantined);
+            assert_eq!(lattice.generation(), g as u64);
+
+            let req = policy.vigil_duration(g as u64).expect("vigil");
+            for step_idx in 0..3 {
+                let ticks = if step_idx == 2 { req } else { 0 };
+                lattice.vote_advance(&policy, id(20), ticks).expect("v1");
+                lattice.vote_advance(&policy, id(21), ticks).expect("v2");
+                lattice.vote_advance(&policy, id(22), ticks).expect("v3");
+            }
+            assert_eq!(lattice.phase(), ExilePhase::Active);
+        }
+
+        // Generation 3 exceeds max_rehab_generations = 2 -> permanently locked in Quarantined
+        lattice.vote_quarantine(&policy, id(10), id(99)).expect("q3_1");
+        lattice.vote_quarantine(&policy, id(11), id(99)).expect("q3_2");
+        assert_eq!(lattice.generation(), 3);
+        assert_eq!(lattice.phase(), ExilePhase::Quarantined);
+        assert!(matches!(
+            lattice.vote_advance(&policy, id(20), 1_000),
+            Err(CrdtError::QuorumViolation(_))
+        ));
+        // Even direct apply_quorum cannot bypass permanent exile
+        lattice.apply_quorum(&policy, 1_000).expect("apply_quorum safe");
+        assert_eq!(lattice.phase(), ExilePhase::Quarantined);
     }
 }

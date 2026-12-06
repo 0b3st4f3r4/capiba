@@ -29,16 +29,17 @@ pub use self::error::CustodyError;
 pub use self::tables::{
     CARE_LEDGER_STATE, CEREMONY_ATTEMPTS, CONTINGENCY_TAPE, CONTROL_TAPE, DELEGATION_SEQS,
     EMERGENCY_LEASES, GUARDIAN_EPOCH_KEYS, META, R0_SNAPSHOTS, REFUSED_R2_TARGETS, REOPEN_LOG,
-    SPENT_UCANS,
+    SPENT_UCANS, VAULT_SEAL_INDEX,
 };
 
 use self::codec::{
     SnapshotRecord, build_reopen_record, build_tape_record, compute_key_tag,
     decode_authenticated_blob, decode_heads, decode_reopen_record, decode_snapshot,
     decode_tape_record, encode_authenticated_blob, encode_ceremony_attempt, encode_deleg_seq,
-    encode_heads, encode_reopen_record, encode_snapshot, encode_tape_record, ensure_bitemporal,
-    seal_guardian_epoch_payload, verify_and_unseal_guardian_epoch_payload, verify_ceremony_attempt,
-    verify_deleg_seq, verify_prev_link, verify_tag,
+    encode_heads, encode_reopen_record, encode_snapshot, encode_tape_record,
+    encode_vault_seal_index, ensure_bitemporal, seal_guardian_epoch_payload,
+    verify_and_unseal_guardian_epoch_payload, verify_ceremony_attempt, verify_deleg_seq,
+    verify_prev_link, verify_tag, verify_vault_seal_index,
 };
 use self::error::map_storage;
 use self::tables::{
@@ -98,6 +99,7 @@ impl CustodyLedger {
                 let _ = tx.open_table(GUARDIAN_EPOCH_KEYS).map_err(map_storage)?;
                 let _ = tx.open_table(EMERGENCY_LEASES).map_err(map_storage)?;
                 let _ = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
+                let _ = tx.open_table(VAULT_SEAL_INDEX).map_err(map_storage)?;
                 let mut meta = tx.open_table(META).map_err(map_storage)?;
                 let existing = meta
                     .get(META_HEADS_KEY)
@@ -175,9 +177,32 @@ impl CustodyLedger {
         self.append_tape(false, valid_ts, tx_ts, payload)
     }
 
+    /// Atomically appends a bitemporal record (`valid_ts <= tx_ts`) to [`CONTROL_TAPE`] and records
+    /// an HMAC-authenticated secondary index mapping `seal_id -> control_seq` in [`VAULT_SEAL_INDEX`].
+    pub fn append_control_indexed_vault_seal(
+        &self,
+        seal_id: &str,
+        valid_ts: u64,
+        tx_ts: u64,
+        payload: &[u8],
+    ) -> Result<TapeRecord, CustodyError> {
+        self.append_tape_with_optional_vault_seal(true, Some(seal_id), valid_ts, tx_ts, payload)
+    }
+
     fn append_tape(
         &self,
         is_control: bool,
+        valid_ts: u64,
+        tx_ts: u64,
+        payload: &[u8],
+    ) -> Result<TapeRecord, CustodyError> {
+        self.append_tape_with_optional_vault_seal(is_control, None, valid_ts, tx_ts, payload)
+    }
+
+    fn append_tape_with_optional_vault_seal(
+        &self,
+        is_control: bool,
+        vault_seal_id: Option<&str>,
         valid_ts: u64,
         tx_ts: u64,
         payload: &[u8],
@@ -254,10 +279,33 @@ impl CustodyLedger {
             let heads_bytes = encode_heads(&self.mac_key, &heads)?;
             meta.insert(META_HEADS_KEY, heads_bytes.as_slice())
                 .map_err(map_storage)?;
+            if is_control && let Some(seal_id) = vault_seal_id {
+                let encoded_idx = encode_vault_seal_index(&self.mac_key, seal_id, record.seq)?;
+                let mut idx_table = tx.open_table(VAULT_SEAL_INDEX).map_err(map_storage)?;
+                idx_table
+                    .insert(seal_id, &encoded_idx)
+                    .map_err(map_storage)?;
+            }
             record
         };
         tx.commit().map_err(map_storage)?;
         Ok(record)
+    }
+
+    /// Looks up a vault seal in [`VAULT_SEAL_INDEX`] (verifying HMAC) and returns its
+    /// authenticated [`CONTROL_TAPE`] record in O(1), or `None` for legacy unindexed seals.
+    pub fn lookup_vault_seal_record(&self, seal_id: &str) -> Result<Option<TapeRecord>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(VAULT_SEAL_INDEX).map_err(map_storage)?;
+        match table.get(seal_id).map_err(map_storage)? {
+            Some(guard) => {
+                let seq = verify_vault_seal_index(&self.mac_key, seal_id, guard.value())?;
+                drop(table);
+                drop(tx);
+                self.read_control(seq).map(Some)
+            }
+            None => Ok(None),
+        }
     }
 
     /// Reads and `HMAC`-verifies control record `seq` (rejects tampering via `IntegrityCorruption`).
@@ -751,6 +799,17 @@ impl CustodyLedger {
             )?;
         }
 
+        let vault_seal_idx = tx.open_table(VAULT_SEAL_INDEX).map_err(map_storage)?;
+        for entry in vault_seal_idx.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let seq = verify_vault_seal_index(&self.mac_key, k.value(), v.value())?;
+            if seq == 0 || seq > heads.control_total_sealed {
+                return Err(CustodyError::IntegrityCorruption(
+                    "vault_seal_index sequence out of control tape bounds",
+                ));
+            }
+        }
+
         Ok(heads)
     }
 
@@ -1057,5 +1116,38 @@ impl CustodyLedger {
             }
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_seal_index_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn vault_seal_index_atomically_indexes_control_record_and_verifies_chain() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_vault_idx_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x61_u8; 32]).expect("open");
+
+        let payload = b"capiba:vault-custody:v1|seal_id=seal-1|evidence_sha256=aa|receipt_sha256=bb|ledger_seq=7";
+        let rec = ledger
+            .append_control_indexed_vault_seal("seal-1", 100, 100, payload)
+            .expect("indexed append");
+        let found = ledger
+            .lookup_vault_seal_record("seal-1")
+            .expect("lookup")
+            .expect("present");
+        assert_eq!(found, rec);
+        assert!(ledger.lookup_vault_seal_record("missing").expect("miss").is_none());
+
+        let heads = ledger.verify_full_chain().expect("chain valid");
+        assert_eq!(heads.control_active_seq, rec.seq);
+
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,6 +16,7 @@ struct PendingRewire {
     approvals: BTreeSet<PeerId>,
     rejections: BTreeSet<PeerId>,
     phase_b1_locked: bool,
+    created_epoch: u64,
 }
 
 /// Bounded `HyParView` membership overlay supporting 2PC neighbor rewiring (`Phase A -> B1 -> B2`).
@@ -105,11 +106,23 @@ impl HyParViewOverlay {
     }
 
     /// Phase A: registers a bounded rewiring proposal without acquiring locks yet.
+    /// Phase A: validates view capacity / lock uniqueness and registers a pending rewire at `epoch = 0`.
     pub fn propose_phase_a(
         &mut self,
         proposal_id: u64,
         candidate: PeerId,
         displace: Option<PeerId>,
+    ) -> Result<(), FederationError> {
+        self.propose_phase_a_at_epoch(proposal_id, candidate, displace, 0)
+    }
+
+    /// Phase A with explicit epoch tracking so expired locks can be swept via [`sweep_expired_proposals`].
+    pub fn propose_phase_a_at_epoch(
+        &mut self,
+        proposal_id: u64,
+        candidate: PeerId,
+        displace: Option<PeerId>,
+        created_epoch: u64,
     ) -> Result<(), FederationError> {
         if self.pending.contains_key(&proposal_id) {
             return Err(FederationError::HyParViewConflict("duplicate proposal_id"));
@@ -135,6 +148,7 @@ impl HyParViewOverlay {
                 approvals: BTreeSet::new(),
                 rejections: BTreeSet::new(),
                 phase_b1_locked: false,
+                created_epoch,
             },
         );
         Ok(())
@@ -241,9 +255,72 @@ impl HyParViewOverlay {
         Ok(())
     }
 
+    /// Sweeps all pending proposals whose `now_epoch >= created_epoch + max_age_epochs`,
+    /// releasing every held Phase-B1 peer lock and returning the number of swept proposals.
+    pub fn sweep_expired_proposals(&mut self, now_epoch: u64, max_age_epochs: u64) -> usize {
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if now_epoch >= entry.created_epoch.saturating_add(max_age_epochs) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let count = expired.len();
+        for id in expired {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.release_locks(&entry);
+            }
+        }
+        count
+    }
+
     fn release_locks(&mut self, entry: &PendingRewire) {
         for peer in &entry.locked_peers {
             self.active_locks.remove(peer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(b: u8) -> PeerId {
+        [b; 32]
+    }
+
+    #[test]
+    fn sweep_expired_proposals_frees_stuck_phase_b1_locks() {
+        let mut overlay = HyParViewOverlay::new(1, 2).expect("overlay");
+        assert!(overlay.seed_peer(peer(1)));
+        assert!(overlay.seed_peer(peer(2)));
+        assert!(overlay.seed_peer(peer(3)));
+
+        overlay
+            .propose_phase_a_at_epoch(10, peer(2), Some(peer(1)), 100)
+            .expect("propose at 100");
+        overlay.acquire_phase_b1_locks(10).expect("lock b1");
+
+        // Fresh at epoch 104 under max_age 5 -> not swept yet; Phase B1 lock on peer(1) still blocks 11
+        assert_eq!(overlay.sweep_expired_proposals(104, 5), 0);
+        overlay
+            .propose_phase_a_at_epoch(11, peer(3), Some(peer(1)), 104)
+            .expect("phase a ok");
+        assert!(matches!(
+            overlay.acquire_phase_b1_locks(11),
+            Err(FederationError::HyParViewConflict(_))
+        ));
+        overlay.abort_or_timeout(11).expect("cleanup failed b1 stub");
+
+        // Expired at epoch 105 -> swept proposal 10 and freed lock on peer(1)
+        assert_eq!(overlay.sweep_expired_proposals(105, 5), 1);
+        overlay
+            .propose_phase_a_at_epoch(11, peer(3), Some(peer(1)), 105)
+            .expect("peer 1 unlocked after sweep");
+        overlay.acquire_phase_b1_locks(11).expect("new lock works");
     }
 }

@@ -187,6 +187,11 @@ impl EmergencyLease {
         external_forum_sig: &[u8; 64],
     ) -> Result<(), FederationError> {
         self.validate_invariants()?;
+        if self.renewals_used != 0 {
+            return Err(FederationError::LeaseViolation(
+                "issuance signatures are only valid before renewal (renewals_used == 0)",
+            ));
+        }
         let custodian_vk = VerifyingKey::from_bytes(&self.custodian_pk).map_err(|_| {
             FederationError::LeaseViolation("invalid custodian Ed25519 verifying key")
         })?;
@@ -225,9 +230,45 @@ impl EmergencyLease {
         Ok(lease)
     }
 
-    /// Validates invariants and persists this lease to `ledger::EMERGENCY_LEASES` with HMAC-SHA256.
+    /// Validates invariants, enforces `renewals_used == 0` and non-existence, and persists a
+    /// newly issued lease to `ledger::EMERGENCY_LEASES`.
+    pub fn issue_to_custody(&self, ledger: &CustodyLedger) -> Result<(), FederationError> {
+        self.validate_invariants()?;
+        if self.renewals_used != 0 {
+            return Err(FederationError::LeaseViolation(
+                "initial emergency lease issuance requires renewals_used == 0",
+            ));
+        }
+        if Self::load_from_custody(ledger, &self.lease_id)?.is_some() {
+            return Err(FederationError::LeaseViolation(
+                "emergency lease already exists in custody",
+            ));
+        }
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| FederationError::Serialization(e.to_string()))?;
+        ledger.put_emergency_lease_bytes(&self.lease_id, &bytes)?;
+        Ok(())
+    }
+
+    /// Validates invariants, enforces strict monotonicity against any prior persisted lease
+    /// (preventing rollback/replay), and persists this lease to `ledger::EMERGENCY_LEASES`
+    /// with HMAC-SHA256.
     pub fn save_to_custody(&self, ledger: &CustodyLedger) -> Result<(), FederationError> {
         self.validate_invariants()?;
+        if let Some(prev) = Self::load_from_custody(ledger, &self.lease_id)? {
+            let same_identity = self.issued_epoch == prev.issued_epoch
+                && self.max_renewals == prev.max_renewals
+                && self.custodian_pk == prev.custodian_pk
+                && self.external_forum_pk == prev.external_forum_pk;
+            if !same_identity
+                || self.renewals_used <= prev.renewals_used
+                || self.sunset_epoch <= prev.sunset_epoch
+            {
+                return Err(FederationError::LeaseViolation(
+                    "non-monotonic emergency lease persistence rejected",
+                ));
+            }
+        }
         let bytes =
             serde_json::to_vec(self).map_err(|e| FederationError::Serialization(e.to_string()))?;
         ledger.put_emergency_lease_bytes(&self.lease_id, &bytes)?;
@@ -309,6 +350,11 @@ impl SignedEmergencyLease {
         external_forum_sk: &SigningKey,
     ) -> Result<Self, FederationError> {
         lease.validate_invariants()?;
+        if lease.renewals_used != 0 {
+            return Err(FederationError::LeaseViolation(
+                "signed issuance envelope requires renewals_used == 0",
+            ));
+        }
         if custodian_sk.verifying_key().to_bytes() != lease.custodian_pk {
             return Err(FederationError::LeaseViolation(
                 "custodian signing key does not match lease.custodian_pk",
@@ -710,5 +756,55 @@ mod care_ledger_tests {
         lease.renew_at(1_500, 3_000, &sig).expect("active renew must succeed");
         assert_eq!(lease.sunset_epoch, 3_000);
         assert_eq!(lease.renewals_used, 1);
+    }
+
+    #[test]
+    fn emergency_lease_blocks_replay_rollback_and_nonzero_issuance() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_lease_mono_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x44_u8; 32]).expect("open custody");
+
+        let cust_sk = SigningKey::from_bytes(&[93_u8; 32]);
+        let forum_sk = SigningKey::from_bytes(&[94_u8; 32]);
+        let initial = EmergencyLease::new(
+            [0x55_u8; 32],
+            1_000,
+            2_000,
+            2,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("lease");
+        initial.issue_to_custody(&ledger).expect("initial issue");
+        assert!(matches!(
+            initial.issue_to_custody(&ledger),
+            Err(FederationError::LeaseViolation(_))
+        ));
+
+        let mut renewed = initial;
+        let msg = renewed.renewal_message(3_000);
+        let sig = forum_sk.sign(&msg).to_bytes();
+        renewed
+            .renew_at_and_persist(1_500, 3_000, &sig, &ledger)
+            .expect("renew persist");
+        // Rollback attempt to stale state fails monotonicity check
+        assert!(matches!(
+            initial.save_to_custody(&ledger),
+            Err(FederationError::LeaseViolation(_))
+        ));
+
+        // Forged issuance signatures with renewals_used > 0 must fail
+        let msg_issue = renewed.issuance_message();
+        let cust_sig = cust_sk.sign(&msg_issue).to_bytes();
+        let forum_sig = forum_sk.sign(&msg_issue).to_bytes();
+        assert!(matches!(
+            renewed.verify_issuance_signatures(&cust_sig, &forum_sig),
+            Err(FederationError::LeaseViolation(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
