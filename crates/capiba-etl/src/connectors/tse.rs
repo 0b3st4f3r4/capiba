@@ -249,7 +249,7 @@ pub fn classify_mandate_cycle(
         MandateCycleMeta {
             term_start,
             term_end,
-            status: "active",
+            status: "suspended",
             term_status: "elected_transition_2027",
         }
     } else if reference_date_ymd > term_end {
@@ -3108,22 +3108,26 @@ mod tests {
         assert_eq!(pref24.term_status, "in_office");
         assert_eq!(pref24.status, "active");
 
-        // Ciclo 2026 em dezembro de 2026: transição para posse em 2027
+        // Ciclo 2026 em dezembro de 2026: transição para posse em 2027 (status = 'suspended' antes da posse)
         let pres26 = classify_mandate_cycle(2026, "PRESIDENTE", dec_2026);
         assert_eq!(pres26.term_start, "2027-01-01");
         assert_eq!(pres26.term_end, "2030-12-31");
         assert_eq!(pres26.term_status, "elected_transition_2027");
-        assert_eq!(pres26.status, "active");
+        assert_eq!(pres26.status, "suspended");
 
         let sen26 = classify_mandate_cycle(2026, "SENADOR", dec_2026);
         assert_eq!(sen26.term_start, "2027-02-01");
         assert_eq!(sen26.term_end, "2035-01-31");
         assert_eq!(sen26.term_status, "elected_transition_2027");
-        assert_eq!(sen26.status, "active");
+        assert_eq!(sen26.status, "suspended");
 
-        // Após a posse em 2027-02-15, ciclo 2026 vira in_office
-        assert_eq!(classify_mandate_cycle(2026, "PRESIDENTE", feb_2027).term_status, "in_office");
-        assert_eq!(classify_mandate_cycle(2026, "SENADOR", feb_2027).term_status, "in_office");
+        // Após a posse em 2027-02-15, ciclo 2026 vira in_office e active
+        let pres26_office = classify_mandate_cycle(2026, "PRESIDENTE", feb_2027);
+        assert_eq!(pres26_office.term_status, "in_office");
+        assert_eq!(pres26_office.status, "active");
+        let sen26_office = classify_mandate_cycle(2026, "SENADOR", feb_2027);
+        assert_eq!(sen26_office.term_status, "in_office");
+        assert_eq!(sen26_office.status, "active");
     }
 
     #[test]
@@ -3254,7 +3258,7 @@ mod tests {
         assert_eq!(sen22_end, "2031-01-31");
         assert_eq!(sen22_ts, "in_office");
 
-        // Confirma Eleita 2026 como elected_transition_2027 (em 2026) com status = 'active'
+        // Confirma Eleita 2026 como elected_transition_2027 (em 2026) com status = 'suspended'
         let (sen26_end, sen26_status, sen26_ts): (String, String, String) = conn
             .query_row(
                 "SELECT term_end, status, term_status FROM mandates WHERE id = 'mand-tse-2026-170002600002'",
@@ -3263,9 +3267,12 @@ mod tests {
             )
             .expect("sen 2026");
         assert_eq!(sen26_end, "2035-01-31");
-        assert_eq!(sen26_status, "active");
         if current_reference_date_ymd().as_str() < "2027-02-01" {
+            assert_eq!(sen26_status, "suspended");
             assert_eq!(sen26_ts, "elected_transition_2027");
+        } else {
+            assert_eq!(sen26_status, "active");
+            assert_eq!(sen26_ts, "in_office");
         }
 
         // Confirma proveniência gravada para os 3 source_codes oficiais

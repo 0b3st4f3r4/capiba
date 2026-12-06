@@ -10,7 +10,7 @@
 //!   cobertura de diários oficiais municipais e atualiza canais oficiais validados sem sobrescrever
 //!   chaves de runtime em `authority_units.official_channels_json`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -20,6 +20,7 @@ use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,6 +32,7 @@ use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{
     build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
 };
+use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_with_meta_db};
 use crate::common::{merge_json_objects, scale_metric_x10000};
 use crate::connectors::channels::is_official_brazilian_domain;
 
@@ -53,6 +55,7 @@ const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
 pub(crate) struct FalabrMunYearAgg {
     pub total: usize,
     pub resolved: usize,
+    pub archived_without_response: usize,
     pub delayed: usize,
     pub sum_resolution_days: f64,
     pub count_resolution_days: usize,
@@ -132,19 +135,44 @@ fn extract_year_from_filename(name: &str) -> Option<i64> {
     None
 }
 
-fn is_falabr_resolved_status(raw_status: &str) -> bool {
+fn is_falabr_resolved_status(raw_status: &str, valid_dias_resolucao: Option<f64>) -> bool {
     let norm = normalize_pt_ascii(raw_status);
-    norm.contains("concluid") || norm.contains("atendid") || norm.contains("arquivad")
+    if norm.contains("concluid") || norm.contains("atendid") {
+        return true;
+    }
+    if norm.contains("arquivad") {
+        return valid_dias_resolucao.is_some();
+    }
+    false
 }
 
 /// Faz parsing streaming de um CSV do Fala.BR e-Ouv em RAM, filtrando `esfera == Municipal`,
 /// descartando todos os campos nominais/demográficos/assunto e agregando por `((mun_norm, uf), year)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
     reader: &mut R,
     fallback_year: Option<i64>,
     uf_filter: Option<&str>,
     years_filter: &[i64],
     agg: &mut BTreeMap<((String, String), i64), FalabrMunYearAgg>,
+) -> StoreResult<(usize, usize)> {
+    stream_parse_falabr_csv_with_adherence(
+        reader,
+        fallback_year,
+        uf_filter,
+        years_filter,
+        agg,
+        None,
+    )
+}
+
+pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
+    reader: &mut R,
+    fallback_year: Option<i64>,
+    uf_filter: Option<&str>,
+    years_filter: &[i64],
+    agg: &mut BTreeMap<((String, String), i64), FalabrMunYearAgg>,
+    mut adherent_muns: Option<&mut BTreeSet<(String, String)>>,
 ) -> StoreResult<(usize, usize)> {
     let mut buf = Vec::with_capacity(4096);
     if reader
@@ -243,6 +271,9 @@ pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
         if mun_norm.is_empty() {
             continue;
         }
+        if let Some(ref mut adh) = adherent_muns {
+            adh.insert((mun_norm.clone(), uf_upper.clone()));
+        }
 
         let Some(year) = extract_year_from_date_or_name(
             get(i_data_reg).unwrap_or(""),
@@ -258,14 +289,15 @@ pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
         let entry = agg.entry(((mun_norm, uf_upper), year)).or_default();
         entry.total += 1;
 
-        if let Some(sit) = get(i_situacao)
-            && is_falabr_resolved_status(sit)
-        {
-            entry.resolved += 1;
+        let valid_dias_res = get(i_dias_res).and_then(parse_br_float).filter(|d| *d >= 0.0);
+        if let Some(sit) = get(i_situacao) {
+            if is_falabr_resolved_status(sit, valid_dias_res) {
+                entry.resolved += 1;
+            } else if normalize_pt_ascii(sit).contains("arquivad") {
+                entry.archived_without_response += 1;
+            }
         }
-        if let Some(d) = get(i_dias_res).and_then(parse_br_float)
-            && d >= 0.0
-        {
+        if let Some(d) = valid_dias_res {
             entry.sum_resolution_days += d;
             entry.count_resolution_days += 1;
         }
@@ -279,11 +311,25 @@ pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
     Ok((rows_read, municipal_rows))
 }
 
-fn load_mun_lookup_by_name_uf(db: &CivicSqlDb) -> StoreResult<HashMap<(String, String), String>> {
-    let rows = db.query_rows(
-        "SELECT id, name, parent_id FROM territories WHERE level = 'municipality'",
-        &[],
-    )?;
+fn load_mun_lookup_by_name_uf_scoped(
+    db: &CivicSqlDb,
+    uf_filter: Option<&str>,
+) -> StoreResult<HashMap<(String, String), String>> {
+    let uf_parent = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("br-{}", u.to_ascii_lowercase()));
+    let rows = if let Some(ref pid) = uf_parent {
+        db.query_rows(
+            "SELECT id, name, parent_id FROM territories WHERE level = 'municipality' AND parent_id = ?1",
+            &[SqlParam::from(pid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT id, name, parent_id FROM territories WHERE level = 'municipality'",
+            &[],
+        )?
+    };
     let mut map = HashMap::with_capacity(rows.len() * 2);
     for r in rows {
         let tid = r.get_string(0)?;
@@ -300,22 +346,87 @@ fn load_mun_lookup_by_name_uf(db: &CivicSqlDb) -> StoreResult<HashMap<(String, S
     Ok(map)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn persist_falabr_aggregations_db(
     db: &CivicSqlDb,
     agg: &BTreeMap<((String, String), i64), FalabrMunYearAgg>,
     payload_sha256: &str,
     source_url: &str,
 ) -> StoreResult<(usize, usize, Vec<i64>)> {
-    let mun_by_name_uf = load_mun_lookup_by_name_uf(db)?;
-    let max_year = agg.keys().map(|(_, yr)| *yr).max().unwrap_or(2026);
+    persist_falabr_aggregations_with_scope_db(
+        db,
+        agg,
+        &BTreeSet::new(),
+        None,
+        &[],
+        !agg.is_empty(),
+        payload_sha256,
+        source_url,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_falabr_aggregations_with_scope_db(
+    db: &CivicSqlDb,
+    agg: &BTreeMap<((String, String), i64), FalabrMunYearAgg>,
+    adherent_muns: &BTreeSet<(String, String)>,
+    uf_filter: Option<&str>,
+    years_filter: &[i64],
+    has_source_data: bool,
+    payload_sha256: &str,
+    source_url: &str,
+) -> StoreResult<(usize, usize, Vec<i64>)> {
+    let mun_by_name_uf = load_mun_lookup_by_name_uf_scoped(db, uf_filter)?;
+    let current_yr = i64::from(Utc::now().year());
+    let max_year = agg
+        .keys()
+        .map(|(_, yr)| *yr)
+        .max()
+        .or_else(|| years_filter.iter().copied().max())
+        .unwrap_or(current_yr);
     let now = utc_now_iso();
     let src_name = "CGU / Fala.BR e-Ouv (Dados Abertos)";
 
+    let db_adherent_tids: HashSet<String> = {
+        let mut set = HashSet::new();
+        for r in db.query_rows(
+            "SELECT DISTINCT at.territory_id
+             FROM authority_territories at
+             JOIN authority_units au ON au.id = at.authority_unit_id
+             WHERE au.scope_level = 'municipal'
+               AND lower(COALESCE(au.official_channels_json, '')) LIKE '%falabr.cgu.gov.br%'",
+            &[],
+        )? {
+            if let Ok(tid) = r.get_string(0) {
+                set.insert(tid);
+            }
+        }
+        for r in db.query_rows(
+            "SELECT territory_id FROM territory_data_provenance
+             WHERE source_code = 'falabr_cgu_ouvidorias'
+               AND status IN ('ingested', 'measured_zero')",
+            &[],
+        )? {
+            if let Ok(tid) = r.get_string(0) {
+                set.insert(tid);
+            }
+        }
+        set
+    };
+
     let mut matched_by_tid: BTreeMap<String, Vec<(i64, &FalabrMunYearAgg)>> = BTreeMap::new();
     let mut years_set = BTreeSet::new();
+    let mut adherent_tids: HashSet<String> = db_adherent_tids;
+
+    for (mun_norm, uf) in adherent_muns {
+        if let Some(tid) = mun_by_name_uf.get(&(mun_norm.clone(), uf.clone())) {
+            adherent_tids.insert(tid.clone());
+        }
+    }
 
     for (((mun_norm, uf), yr), stats) in agg {
         if let Some(tid) = mun_by_name_uf.get(&(mun_norm.clone(), uf.clone())) {
+            adherent_tids.insert(tid.clone());
             matched_by_tid
                 .entry(tid.clone())
                 .or_default()
@@ -337,20 +448,26 @@ pub(crate) fn persist_falabr_aggregations_db(
             for (yr, stats) in series {
                 latest_yr = latest_yr.max(*yr);
                 total_all_years = total_all_years.saturating_add(stats.total as i64);
-                let is_prov = *yr >= max_year && max_year >= 2026;
+                let is_prov = *yr >= max_year && max_year >= current_yr;
                 has_provisional |= is_prov;
                 let ref_period = yr.to_string();
 
-                let resolution_rate_pct = if stats.total > 0 {
-                    (stats.resolved as f64 / stats.total as f64) * 100.0
+                let open_or_censored = stats.total.saturating_sub(stats.resolved);
+                let (resolution_rate_pct, censorship_rate_pct) = if stats.total > 0 {
+                    (
+                        (stats.resolved as f64 / stats.total as f64) * 100.0,
+                        (open_or_censored as f64 / stats.total as f64) * 100.0,
+                    )
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
 
                 let mut metrics = vec![
                     ("falabr_manifestacoes_total", stats.total as f64, "manifestacoes"),
                     ("falabr_manifestacoes_concluidas", stats.resolved as f64, "manifestacoes"),
+                    ("falabr_manifestacoes_abertas", open_or_censored as f64, "manifestacoes"),
                     ("falabr_taxa_resolucao_pct", resolution_rate_pct, "%"),
+                    ("falabr_taxa_censura_pct", censorship_rate_pct, "%"),
                     ("falabr_manifestacoes_atrasadas", stats.delayed as f64, "manifestacoes"),
                 ];
                 if stats.count_resolution_days > 0 {
@@ -386,24 +503,77 @@ pub(crate) fn persist_falabr_aggregations_db(
                 is_provisional: has_provisional,
                 budget_basis: None,
             };
-            upsert_data_provenance_with_meta_db(
+            let outcome: OfficialFetchOutcome<i64> = OfficialFetchOutcome::Ingested {
+                items: total_all_years,
+                reference_year: Some(latest_yr),
+                source_url: source_url.to_owned(),
+                payload_sha256: payload_sha256.to_owned(),
+                detail: format!(
+                    "{total_all_years} manifestações municipais agregadas em {} ano(s) (Zero-PII).",
+                    series.len()
+                ),
+            };
+            record_outcome_provenance_with_meta_db(
                 tx,
                 tid,
                 "F",
                 "falabr_cgu_ouvidorias",
                 "CGU / Fala.BR e-Ouv — Manifestações Municipais Agregadas (Zero-PII)",
-                "ingested",
-                Some(latest_yr),
-                total_all_years,
-                Some(source_url),
-                Some(payload_sha256),
-                &format!(
-                    "{total_all_years} manifestações municipais agregadas em {} ano(s) (Zero-PII).",
-                    series.len()
-                ),
+                &outcome,
+                |&cnt| cnt,
                 &now,
                 &meta,
             )?;
+        }
+
+        if has_source_data {
+            let mut absent_tids: Vec<String> = mun_by_name_uf
+                .values()
+                .filter(|tid| !matched_by_tid.contains_key(*tid))
+                .cloned()
+                .collect();
+            absent_tids.sort();
+            absent_tids.dedup();
+            let prov_period = max_year.to_string();
+            let absent_meta = ProvenanceMeta {
+                source_total_records: Some(0),
+                is_truncated: false,
+                reference_period: Some(&prov_period),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            for tid in absent_tids {
+                let outcome: OfficialFetchOutcome<i64> = if adherent_tids.contains(&tid) {
+                    OfficialFetchOutcome::MeasuredZero {
+                        reference_year: Some(max_year),
+                        source_url: source_url.to_owned(),
+                        payload_sha256: payload_sha256.to_owned(),
+                        detail: format!(
+                            "Município aderente ao Fala.BR e-Ouv com 0 manifestações no recorte {prov_period} (zero medido)."
+                        ),
+                    }
+                } else {
+                    OfficialFetchOutcome::Inapplicable {
+                        reference_year: Some(max_year),
+                        source_url: source_url.to_owned(),
+                        payload_sha256: payload_sha256.to_owned(),
+                        detail: String::from(
+                            "Município sem adesão ou órgão municipal registrado no dump nacional Fala.BR e-Ouv (ouvidoria própria / não aderente — inaplicável).",
+                        ),
+                    }
+                };
+                record_outcome_provenance_with_meta_db(
+                    tx,
+                    &tid,
+                    "F",
+                    "falabr_cgu_ouvidorias",
+                    "CGU / Fala.BR e-Ouv — Manifestações Municipais Agregadas (Zero-PII)",
+                    &outcome,
+                    |&cnt| cnt,
+                    &now,
+                    &absent_meta,
+                )?;
+            }
         }
         Ok(())
     })?;
@@ -480,6 +650,7 @@ pub async fn sync_falabr_ouvidorias_db(
     let mut total_rows = 0_usize;
     let mut total_mun_rows = 0_usize;
     let mut agg: BTreeMap<((String, String), i64), FalabrMunYearAgg> = BTreeMap::new();
+    let mut adherent_muns: BTreeSet<(String, String)> = BTreeSet::new();
 
     for idx in 0..archive.len() {
         let entry = archive
@@ -490,19 +661,14 @@ pub async fn sync_falabr_ouvidorias_db(
             continue;
         }
         let fallback_yr = extract_year_from_filename(&name);
-        if !years_filter.is_empty()
-            && let Some(fyr) = fallback_yr
-            && !years_filter.contains(&fyr)
-        {
-            continue;
-        }
         let mut reader = BufReader::with_capacity(64 * 1024, entry);
-        let (rows, mun_rows) = stream_parse_falabr_csv(
+        let (rows, mun_rows) = stream_parse_falabr_csv_with_adherence(
             &mut reader,
             fallback_yr,
             norm_uf.as_deref(),
             years_filter,
             &mut agg,
+            Some(&mut adherent_muns),
         )?;
         csv_files_read += 1;
         total_rows += rows;
@@ -510,7 +676,16 @@ pub async fn sync_falabr_ouvidorias_db(
     }
 
     let (muns_updated, indicators_upserted, years_covered) =
-        persist_falabr_aggregations_db(db, &agg, &payload_sha256, FALABR_OUVIDORIA_ZIP_URL)?;
+        persist_falabr_aggregations_with_scope_db(
+            db,
+            &agg,
+            &adherent_muns,
+            norm_uf.as_deref(),
+            years_filter,
+            csv_files_read > 0 && total_rows > 0,
+            &payload_sha256,
+            FALABR_OUVIDORIA_ZIP_URL,
+        )?;
 
     Ok(FalabrOuvidoriasReport {
         status: String::from("ingested"),
@@ -990,6 +1165,7 @@ data registro;data prazo resposta;data resposta;faixa etária;raça/cor;gênero;
             FalabrMunYearAgg {
                 total: 10,
                 resolved: 8,
+                archived_without_response: 0,
                 delayed: 1,
                 sum_resolution_days: 150.0,
                 count_resolution_days: 10,
@@ -999,7 +1175,7 @@ data registro;data prazo resposta;data resposta;faixa etária;raça/cor;gênero;
             persist_falabr_aggregations_db(&db, &agg, "sha-falabr", FALABR_OUVIDORIA_ZIP_URL)
                 .expect("persist falabr");
         assert_eq!(m_upd, 1);
-        assert_eq!(ind_cnt, 5);
+        assert_eq!(ind_cnt, 7);
         assert_eq!(yrs, vec![2025]);
 
         let qd_cities = vec![QueridoDiarioCity {
@@ -1029,5 +1205,115 @@ data registro;data prazo resposta;data resposta;faixa etária;raça/cor;gênero;
             "https://portal.ubatuba.sp.gov.br/diario"
         );
         assert_eq!(ch_json["diario_oficial_dominio_validado"], true);
+    }
+
+    #[test]
+    fn falabr_separates_arquivada_without_response_emits_censorship_and_marks_absent_muns() {
+        let csv = "\
+data registro;município do Órgão;uf do Órgão;dias para resolução;dias de atraso;situação;esfera
+01/01/2025;UBATUBA;SP;10;0;Concluída;Municipal
+02/01/2025;UBATUBA;SP;5;0;Arquivada;Municipal
+03/01/2025;UBATUBA;SP;;0;Arquivada;Municipal
+04/01/2025;UBATUBA;SP;;0;Arquivada - Atendida;Municipal
+05/01/2025;UBATUBA;SP;;2;Em Análise;Municipal
+06/01/2024;OLINDA;PE;7;0;Concluída;Municipal
+";
+        let mut cursor = Cursor::new(csv.as_bytes());
+        let mut agg = BTreeMap::new();
+        let mut adherent = BTreeSet::new();
+        let (rows, mun_rows) = stream_parse_falabr_csv_with_adherence(
+            &mut cursor,
+            Some(2025),
+            None,
+            &[2025],
+            &mut agg,
+            Some(&mut adherent),
+        )
+        .expect("parse");
+
+        assert_eq!(rows, 6);
+        assert_eq!(mun_rows, 5);
+        assert!(adherent.contains(&(String::from("olinda"), String::from("PE"))));
+
+        let uba = agg
+            .get(&((String::from("ubatuba"), String::from("SP")), 2025))
+            .expect("uba 2025");
+        // Resolved: Concluída (1) + Arquivada with dias_para_resolucao=5 (1) + Arquivada - Atendida (1) = 3
+        // Unresolved/open/censored: Arquivada without dias_para_resolucao (1) + Em Análise (1) = 2
+        assert_eq!(uba.total, 5);
+        assert_eq!(uba.resolved, 3);
+        assert_eq!(uba.archived_without_response, 1);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                 ('br', NULL, 'country', 'Brasil', NULL, ?1),
+                 ('br-sp', 'br', 'state', 'São Paulo', '35', ?1),
+                 ('br-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+                 ('br-sp-ubatuba', 'br-sp', 'municipality', 'Ubatuba', '3555406', ?1),
+                 ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', ?1),
+                 ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', ?1)",
+                &[SqlParam::from(&now)],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let (m_upd, ind_cnt, _) = persist_falabr_aggregations_with_scope_db(
+            &db,
+            &agg,
+            &adherent,
+            None,
+            &[2025],
+            true,
+            "sha-falabr-2025",
+            FALABR_OUVIDORIA_ZIP_URL,
+        )
+        .expect("persist");
+        assert_eq!(m_upd, 1);
+        assert_eq!(ind_cnt, 7);
+
+        let abertas = db
+            .query_rows(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-sp-ubatuba' AND metric_key = 'falabr_manifestacoes_abertas'",
+                &[],
+            )
+            .expect("abertas");
+        assert_eq!(abertas[0].get_i64(0).unwrap(), 20_000); // 2.0
+
+        let censura = db
+            .query_rows(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-sp-ubatuba' AND metric_key = 'falabr_taxa_censura_pct'",
+                &[],
+            )
+            .expect("censura");
+        assert_eq!(censura[0].get_i64(0).unwrap(), 400_000); // 40.0%
+
+        // Olinda was adherent in 2024 but had 0 in 2025 -> measured_zero
+        let prov_olinda = db
+            .query_rows(
+                "SELECT status, records_count FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-olinda' AND source_code = 'falabr_cgu_ouvidorias'",
+                &[],
+            )
+            .expect("olinda");
+        assert_eq!(prov_olinda[0].get_string(0).unwrap(), "measured_zero");
+        assert_eq!(prov_olinda[0].get_i64(1).unwrap(), 0);
+
+        // Recife never appeared in Fala.BR -> inapplicable
+        let prov_recife = db
+            .query_rows(
+                "SELECT status, records_count FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'falabr_cgu_ouvidorias'",
+                &[],
+            )
+            .expect("recife");
+        assert_eq!(prov_recife[0].get_string(0).unwrap(), "inapplicable");
+        assert_eq!(prov_recife[0].get_i64(1).unwrap(), 0);
     }
 }

@@ -5,7 +5,7 @@
 //! `parliamentary_amendments` (ciclo recente >= 2022) e agrega `emendas_cgu_empenhado_brl` /
 //! `emendas_cgu_pago_brl` em `territory_indicators` com `SHA-256` verificável.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -14,10 +14,12 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
-use capiba_store::territory_repo::upsert_data_provenance_db;
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::common::bairro_match::slugify;
+use crate::common::checked_cents_to_x10000;
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
     parse_delimited_line,
@@ -175,6 +177,35 @@ pub(crate) fn parse_cgu_emendas_csv(raw_bytes: &[u8]) -> Vec<CguEmendaRow> {
     out
 }
 
+#[derive(Default)]
+struct CguMunYearAgg {
+    empenhado_cents: i128,
+    pago_cents: i128,
+    count: usize,
+}
+
+struct CguMunTotalAgg {
+    empenhado_cents: i128,
+    pago_cents: i128,
+    count: usize,
+    min_year: i64,
+    max_year: i64,
+}
+
+fn federal_legislature_for_year(ano: i64, ref_date_ymd: &str) -> (i64, String, String, &'static str, &'static str) {
+    let start_yr = ano - (ano - 2015).rem_euclid(4);
+    let term_start = format!("{start_yr:04}-02-01");
+    let term_end = format!("{:04}-01-31", start_yr + 4);
+    let (status, term_status) = if ref_date_ymd > term_end.as_str() {
+        ("ended", "ended")
+    } else if ref_date_ymd < term_start.as_str() {
+        ("suspended", "elected_transition_2027")
+    } else {
+        ("active", "in_office")
+    };
+    (start_yr, term_start, term_end, status, term_status)
+}
+
 pub fn persist_cgu_emendas_db(
     db: &CivicSqlDb,
     rows: &[CguEmendaRow],
@@ -190,18 +221,29 @@ pub fn persist_cgu_emendas_db(
         .map(|r| Ok((r.get_string(0)?, (r.get_string(1)?, r.get_opt_string(2)?))))
         .collect::<StoreResult<HashMap<_, _>>>()?;
 
-    let existing_mandates: HashMap<String, String> = db
-        .query_rows("SELECT id, holder_name FROM mandates WHERE status = 'active'", &[])?
-        .into_iter()
-        .filter_map(|r| {
-            let id = r.get_string(0).ok()?;
-            let name = r.get_string(1).ok()?;
-            Some((normalize_pt_ascii(&name), id))
-        })
-        .collect();
+    let fed_rows = db.query_rows(
+        "SELECT m.id, m.holder_name
+         FROM mandates m
+         JOIN authority_units au ON au.id = m.authority_unit_id
+         WHERE m.status = 'active' AND au.scope_level = 'federal'
+         ORDER BY CASE
+             WHEN m.id LIKE 'mand-sen-%' OR m.id LIKE 'mand-cam-%' THEN 0
+             WHEN m.id LIKE 'mand-tse-%' THEN 1
+             ELSE 2
+         END, m.id ASC",
+        &[],
+    )?;
+    let mut existing_mandates: HashMap<String, String> = HashMap::with_capacity(fed_rows.len());
+    for r in fed_rows {
+        if let (Ok(id), Ok(name)) = (r.get_string(0), r.get_string(1)) {
+            existing_mandates.entry(normalize_pt_ascii(&name)).or_insert(id);
+        }
+    }
 
     let now = utc_now_iso();
-    let mut agg_by_tid: HashMap<String, (i64, i64, usize)> = HashMap::new();
+    let ref_date_ymd = Utc::now().format("%Y-%m-%d").to_string();
+    let mut agg_by_tid_year: BTreeMap<(String, i64), CguMunYearAgg> = BTreeMap::new();
+    let mut agg_by_tid_total: BTreeMap<String, CguMunTotalAgg> = BTreeMap::new();
     let mut amendments_upserted = 0_usize;
     let mut indicators_upserted = 0_usize;
     let mut touched: BTreeSet<String> = BTreeSet::new();
@@ -219,25 +261,54 @@ pub fn persist_cgu_emendas_db(
         )?;
 
         let mut ensured_mandates: HashMap<String, String> = existing_mandates;
+        let mut fallback_mandates: HashMap<(String, i64), String> = HashMap::new();
 
         for r in rows {
             let Some((mun_tid, parent_id)) = mun_by_ibge.get(&r.ibge7) else {
                 continue;
             };
             touched.insert(mun_tid.clone());
-            let entry = agg_by_tid.entry(mun_tid.clone()).or_insert((0, 0, 0));
-            entry.0 = entry.0.saturating_add(r.empenhado_cents);
-            entry.1 = entry.1.saturating_add(r.pago_cents);
-            entry.2 += 1;
+            let y_entry = agg_by_tid_year.entry((mun_tid.clone(), r.ano)).or_default();
+            y_entry.empenhado_cents = y_entry
+                .empenhado_cents
+                .saturating_add(i128::from(r.empenhado_cents));
+            y_entry.pago_cents = y_entry
+                .pago_cents
+                .saturating_add(i128::from(r.pago_cents));
+            y_entry.count += 1;
+
+            let t_entry = agg_by_tid_total
+                .entry(mun_tid.clone())
+                .or_insert(CguMunTotalAgg {
+                    empenhado_cents: 0,
+                    pago_cents: 0,
+                    count: 0,
+                    min_year: r.ano,
+                    max_year: r.ano,
+                });
+            t_entry.empenhado_cents = t_entry
+                .empenhado_cents
+                .saturating_add(i128::from(r.empenhado_cents));
+            t_entry.pago_cents = t_entry
+                .pago_cents
+                .saturating_add(i128::from(r.pago_cents));
+            t_entry.count += 1;
+            t_entry.min_year = t_entry.min_year.min(r.ano);
+            t_entry.max_year = t_entry.max_year.max(r.ano);
 
             if r.ano >= 2022 {
                 let norm_auth = normalize_pt_ascii(&r.autor_nome);
+                let (leg_start_yr, term_start, term_end, leg_status, leg_term_status) =
+                    federal_legislature_for_year(r.ano, &ref_date_ymd);
+
                 let mandate_id = if let Some(existing_id) = ensured_mandates.get(&norm_auth) {
                     existing_id.clone()
+                } else if let Some(mid) = fallback_mandates.get(&(norm_auth.clone(), leg_start_yr)) {
+                    mid.clone()
                 } else {
                     let slug = slugify(&r.autor_codigo);
                     let gab_id = format!("gab-fed-cgu-{slug}");
-                    let mid = format!("mand-fed-cgu-{slug}");
+                    let mid = format!("mand-fed-cgu-{slug}-{leg_start_yr}");
                     tx.execute(
                         "INSERT INTO authority_units (
                             id, parent_unit_id, name, branch, unit_kind, scope_level,
@@ -263,20 +334,27 @@ pub fn persist_cgu_emendas_db(
                         "INSERT INTO mandates (
                             id, authority_unit_id, legislative_house_id, holder_name,
                             role_title, tse_candidate_sq, party_acronym, term_start,
-                            term_end, status, public_source_url, created_at
+                            term_end, status, term_status, public_source_url, created_at
                          ) VALUES (?1, ?2, 'congresso-br', ?3, 'Autor de Emenda Parlamentar (CGU)',
-                                   ?4, NULL, '2023-02-01', '2027-01-31', 'active', ?5, ?6)
+                                   ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10)
                          ON CONFLICT DO NOTHING",
                         &[
                             SqlParam::from(&mid),
                             SqlParam::from(&gab_id),
                             SqlParam::from(&r.autor_nome),
                             SqlParam::from(format!("CGU-{}", r.autor_codigo)),
+                            SqlParam::from(&term_start),
+                            SqlParam::from(&term_end),
+                            SqlParam::from(leg_status),
+                            SqlParam::from(leg_term_status),
                             SqlParam::from(source_url),
                             SqlParam::from(&now),
                         ],
                     )?;
-                    ensured_mandates.insert(norm_auth, mid.clone());
+                    if leg_status == "active" {
+                        ensured_mandates.insert(norm_auth.clone(), mid.clone());
+                    }
+                    fallback_mandates.insert((norm_auth, leg_start_yr), mid.clone());
                     mid
                 };
 
@@ -322,49 +400,80 @@ pub fn persist_cgu_emendas_db(
 
         let ind_sql = "INSERT INTO territory_indicators (
                 territory_id, metric_key, metric_value_x10000, unit, reference_year,
-                source_name, source_url, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 2026, 'CGU / Portal da Transparência — Emendas Parlamentares', ?5, ?6)
+                source_name, source_url, reference_period, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'CGU / Portal da Transparência — Emendas Parlamentares', ?6, ?7, ?8)
              ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
                 metric_value_x10000 = excluded.metric_value_x10000,
+                reference_period = excluded.reference_period,
                 updated_at = excluded.updated_at";
 
-        for (tid, (emp_cents, pag_cents, cnt)) in &agg_by_tid {
-            let emp_brl = (*emp_cents as f64) / 100.0;
-            let pag_brl = (*pag_cents as f64) / 100.0;
-            for (key, val, unit) in [
-                ("emendas_cgu_empenhado_brl", emp_brl, "BRL"),
-                ("emendas_cgu_pago_brl", pag_brl, "BRL"),
-                ("emendas_cgu_count", *cnt as f64, "emendas"),
-            ] {
+        for ((tid, fiscal_year), agg) in &agg_by_tid_year {
+            let ref_period = fiscal_year.to_string();
+            let count_x10000 = i64::try_from(agg.count)
+                .ok()
+                .and_then(|c| c.checked_mul(10_000));
+            let metrics: [(&str, Option<i64>, &str); 3] = [
+                (
+                    "emendas_cgu_empenhado_brl",
+                    checked_cents_to_x10000(agg.empenhado_cents),
+                    "BRL",
+                ),
+                (
+                    "emendas_cgu_pago_brl",
+                    checked_cents_to_x10000(agg.pago_cents),
+                    "BRL",
+                ),
+                ("emendas_cgu_count", count_x10000, "emendas"),
+            ];
+            for (key, val_x10000_opt, unit) in metrics {
+                let Some(val_x10000) = val_x10000_opt else {
+                    continue;
+                };
                 tx.execute(
                     ind_sql,
                     &[
                         SqlParam::from(tid),
                         SqlParam::from(key),
-                        SqlParam::Int(crate::common::scale_metric_x10000(val)),
+                        SqlParam::Int(val_x10000),
                         SqlParam::from(unit),
+                        SqlParam::Int(*fiscal_year),
                         SqlParam::from(source_url),
+                        SqlParam::from(&ref_period),
                         SqlParam::from(&now),
                     ],
                 )?;
                 indicators_upserted += 1;
             }
-            upsert_data_provenance_db(
+        }
+
+        for (tid, tot) in &agg_by_tid_total {
+            let prov_period = format!("{}..{}", tot.min_year, tot.max_year);
+            let meta = ProvenanceMeta {
+                source_total_records: Some(tot.count as i64),
+                is_truncated: false,
+                reference_period: Some(&prov_period),
+                is_provisional: false,
+                budget_basis: None,
+            };
+            let emp_brl = (tot.empenhado_cents as f64) / 100.0;
+            let pag_brl = (tot.pago_cents as f64) / 100.0;
+            upsert_data_provenance_with_meta_db(
                 tx,
                 tid,
                 "A",
                 "cgu_emendas_parlamentares",
                 "CGU / Portal da Transparência — Emendas Parlamentares (2014–2026)",
                 "ingested",
-                Some(2026),
-                *cnt as i64,
+                Some(tot.max_year),
+                tot.count as i64,
                 Some(source_url),
                 Some(payload_sha256),
                 &format!(
-                    "{cnt} emendas parlamentares CGU ingeridas (Empenhado R$ {:.2}, Pago R$ {:.2}).",
-                    emp_brl, pag_brl
+                    "{} emendas parlamentares CGU ingeridas em {prov_period} (Empenhado R$ {:.2}, Pago R$ {:.2}).",
+                    tot.count, emp_brl, pag_brl
                 ),
                 &now,
+                &meta,
             )?;
         }
 
@@ -467,5 +576,128 @@ mod tests {
         assert_eq!(rep.municipalities_touched, 1);
         assert_eq!(rep.amendments_upserted, 1);
         assert_eq!(rep.indicators_upserted, 3);
+    }
+
+    #[test]
+    fn cgu_emendas_avoids_municipal_homonym_aggregates_per_year_and_maps_2022_legislature() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                 ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                 ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                 ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('saude', 'Saúde', '10'), ('educacao', 'Educação', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at) VALUES
+                 ('pref-recife', 'Prefeitura do Recife', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z'),
+                 ('camara-deputados-br', 'Câmara dos Deputados', 'legislative', 'legislative_house', 'federal', '2026-01-01T00:00:00Z'),
+                 ('gab-cam-700', 'Gabinete Dep. Maria Silva', 'legislative', 'parliamentary_office', 'federal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO mandates (id, authority_unit_id, legislative_house_id, holder_name, role_title, term_start, term_end, status, created_at) VALUES
+                 ('mand-mun-homonym', 'pref-recife', NULL, 'JOAO HOMONIMO', 'Prefeito(a)', '2025-01-01', '2028-12-31', 'active', '2026-01-01T00:00:00Z'),
+                 ('mand-cam-700', 'gab-cam-700', 'camara-deputados-br', 'MARIA SILVA', 'Deputado(a) Federal', '2023-02-01', '2027-01-31', 'active', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rows = vec![
+            CguEmendaRow {
+                codigo_emenda: String::from("20180001"),
+                ano: 2018,
+                tipo_emenda: String::from("Emenda Individual"),
+                autor_codigo: String::from("700"),
+                autor_nome: String::from("Maria Silva"),
+                ibge7: String::from("2611606"),
+                funcao_codigo: String::from("10"),
+                policy_domain_code: "saude",
+                empenhado_cents: 10_000_000,
+                pago_cents: 8_000_000,
+            },
+            CguEmendaRow {
+                codigo_emenda: String::from("20220001"),
+                ano: 2022,
+                tipo_emenda: String::from("Emenda Individual"),
+                autor_codigo: String::from("801"),
+                autor_nome: String::from("João Homônimo"),
+                ibge7: String::from("2611606"),
+                funcao_codigo: String::from("12"),
+                policy_domain_code: "educacao",
+                empenhado_cents: 25_000_000,
+                pago_cents: 20_000_000,
+            },
+            CguEmendaRow {
+                codigo_emenda: String::from("20240001"),
+                ano: 2024,
+                tipo_emenda: String::from("Emenda Individual"),
+                autor_codigo: String::from("700"),
+                autor_nome: String::from("Maria Silva"),
+                ibge7: String::from("2611606"),
+                funcao_codigo: String::from("10"),
+                policy_domain_code: "saude",
+                empenhado_cents: 30_000_000,
+                pago_cents: 15_000_000,
+            },
+        ];
+
+        let rep = persist_cgu_emendas_db(&db, &rows, "sha-cgu-multi", CGU_EMENDAS_ZIP_URL)
+            .expect("persist multi");
+        assert_eq!(rep.amendments_upserted, 2); // 2022 + 2024
+        assert_eq!(rep.indicators_upserted, 9); // 3 metrics x 3 years (2018, 2022, 2024)
+
+        // Municipal homonym must NOT be linked to the 2022 amendment; 2022 mandate gets 2019..2023 dates
+        let r2022 = db
+            .query_rows(
+                "SELECT m.id, m.term_start, m.term_end FROM parliamentary_amendments pa
+                 JOIN mandates m ON m.id = pa.mandate_id
+                 WHERE pa.fiscal_year = 2022",
+                &[],
+            )
+            .expect("q2022");
+        assert_ne!(r2022[0].get_string(0).unwrap(), "mand-mun-homonym");
+        assert_eq!(r2022[0].get_string(1).unwrap(), "2019-02-01");
+        assert_eq!(r2022[0].get_string(2).unwrap(), "2023-01-31");
+
+        // 2024 amendment matched federal Maria Silva mandate
+        let r2024 = db
+            .query_rows(
+                "SELECT mandate_id FROM parliamentary_amendments WHERE fiscal_year = 2024",
+                &[],
+            )
+            .expect("q2024");
+        assert_eq!(r2024[0].get_string(0).unwrap(), "mand-cam-700");
+
+        // Per-year indicators (no collapsing into 2026) with exact checked_cents_to_x10000
+        let ind_2018 = db
+            .query_rows(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND reference_year = 2018 AND metric_key = 'emendas_cgu_empenhado_brl'",
+                &[],
+            )
+            .expect("ind 2018");
+        assert_eq!(ind_2018[0].get_i64(0).unwrap(), 1_000_000_000); // 10_000_000 cents * 100
+
+        // Provenance reference_period must be 2018..2024 and reference_year = 2024
+        let prov = db
+            .query_rows(
+                "SELECT reference_year, reference_period, records_count FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'cgu_emendas_parlamentares'",
+                &[],
+            )
+            .expect("prov");
+        assert_eq!(prov[0].get_i64(0).unwrap(), 2024);
+        assert_eq!(prov[0].get_string(1).unwrap(), "2018..2024");
+        assert_eq!(prov[0].get_i64(2).unwrap(), 3);
     }
 }

@@ -20,8 +20,8 @@ use crate::common::csv::{
 };
 use crate::common::hash::{hash_multiple_files, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::common::merge_json_objects;
 use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
+use crate::common::{merge_json_objects, normalize_iso_date};
 
 pub const RFB_CNPJ_WEBDAV_ROOT: &str =
     "https://arquivos.receitafederal.gov.br/public.php/dav/files/YggdBLfdninEJX9/";
@@ -291,6 +291,100 @@ pub async fn sync_qsa_for_contractors(
     sync_qsa_for_contractors_db(&db, online, limit).await
 }
 
+fn qsa_outcome_rank<T>(outcome: &OfficialFetchOutcome<T>) -> u8 {
+    match outcome {
+        OfficialFetchOutcome::Ingested { .. } => 4,
+        OfficialFetchOutcome::EntityOmissionVerified { .. } => 3,
+        OfficialFetchOutcome::MeasuredZero { .. } => 2,
+        OfficialFetchOutcome::Inapplicable { .. } => 1,
+        OfficialFetchOutcome::SourceUnavailable { .. } => 0,
+    }
+}
+
+pub(crate) fn merge_qsa_territory_outcome(
+    current: Option<OfficialFetchOutcome<Vec<QsaPartner>>>,
+    next: OfficialFetchOutcome<Vec<QsaPartner>>,
+) -> OfficialFetchOutcome<Vec<QsaPartner>> {
+    let Some(curr) = current else {
+        return next;
+    };
+    match (curr, next) {
+        (
+            OfficialFetchOutcome::Ingested {
+                mut items,
+                reference_year,
+                source_url,
+                payload_sha256,
+                ..
+            },
+            OfficialFetchOutcome::Ingested {
+                items: next_items, ..
+            },
+        ) => {
+            items.extend(next_items);
+            let cnt = items.len();
+            OfficialFetchOutcome::Ingested {
+                items,
+                reference_year,
+                source_url,
+                payload_sha256,
+                detail: format!(
+                    "{cnt} sócios reais ingeridos via Receita Federal QSA para contratadas ativas no território."
+                ),
+            }
+        }
+        (curr, next) => {
+            if qsa_outcome_rank(&next) > qsa_outcome_rank(&curr) {
+                next
+            } else {
+                curr
+            }
+        }
+    }
+}
+
+fn build_qsa_contractor_metadata_json(
+    existing_meta: &str,
+    data_abertura: Option<&str>,
+    partner_entries: &[(String, Option<String>)],
+    extra_overlay: Option<serde_json::Map<String, Value>>,
+) -> String {
+    let mut overlay = extra_overlay.unwrap_or_default();
+    if let Some(abertura) = data_abertura.filter(|s| !s.trim().is_empty()) {
+        overlay.insert(
+            String::from("data_abertura"),
+            Value::String(abertura.to_owned()),
+        );
+    }
+
+    let mut entries_map = match serde_json::from_str::<Value>(existing_meta) {
+        Ok(Value::Object(root)) => match root.get("qsa_partner_entries") {
+            Some(Value::Object(m)) => m.clone(),
+            _ => serde_json::Map::new(),
+        },
+        _ => serde_json::Map::new(),
+    };
+    for (doc_hash, raw_dt) in partner_entries {
+        if let Some(iso_dt) = raw_dt.as_deref().and_then(normalize_iso_date) {
+            entries_map.insert(
+                doc_hash.clone(),
+                json!({ "data_entrada_sociedade": iso_dt }),
+            );
+        }
+    }
+    if !entries_map.is_empty() {
+        overlay.insert(
+            String::from("qsa_partner_entries"),
+            Value::Object(entries_map),
+        );
+    }
+
+    if overlay.is_empty() {
+        return existing_meta.to_owned();
+    }
+    merge_json_objects(existing_meta, &Value::Object(overlay).to_string())
+}
+
 /// Versão dual-SQL de [`sync_qsa_for_contractors`] operando sobre [`CivicSqlDb`].
 pub async fn sync_qsa_for_contractors_db(
     db: &CivicSqlDb,
@@ -314,74 +408,65 @@ pub async fn sync_qsa_for_contractors_db(
     let mut checked = 0_usize;
     let mut enriched = 0_usize;
     let mut partners_inserted = 0_usize;
+    let mut per_territory_outcomes: HashMap<String, OfficialFetchOutcome<Vec<QsaPartner>>> =
+        HashMap::new();
 
     for (cid, cnpj) in candidates {
         checked += 1;
+        let terr_rows = db.query_rows(
+            "SELECT DISTINCT territory_id FROM public_contracts WHERE contractor_id = ?1",
+            &[SqlParam::from(&cid)],
+        )?;
+        let terr_ids: Vec<String> = terr_rows
+            .into_iter()
+            .filter_map(|r| r.get_string(0).ok())
+            .collect();
+
         if let Some(res) = fetch_rfb_qsa_for_cnpj(&cnpj, online).await {
-            let now = utc_now_iso();
-            let inserted = db.in_transaction(|tx| {
-                if let Some(ref inicio) = res.data_inicio_atividade {
-                    // Registra data de abertura real no source_name para auditoria < 180 dias
-                    tx.execute(
-                        "UPDATE contractors SET source_name = ?1 WHERE id = ?2",
-                        &[
-                            SqlParam::from(format!("Receita Federal QSA (Abertura: {inicio})")),
-                            SqlParam::from(&cid),
-                        ],
-                    )?;
-                }
-                let mut ins_cnt = 0_usize;
-                for p in &res.partners {
-                    let masked_doc = p
-                        .doc_masked
-                        .as_deref()
-                        .map(mask_partner_doc_lgpd)
-                        .filter(|s| !s.is_empty());
-                    let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, masked_doc.as_deref());
-                    let role = p
-                        .qualificacao
-                        .as_deref()
-                        .unwrap_or("Sócio-Administrador");
-                    let changed = tx.execute(
-                        "INSERT INTO contractor_partners_qsa (
-                            contractor_id, partner_name, partner_doc_hash, cpf_cnpj_socio, role_description, reference_year, source_name
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, 2026, 'Receita Federal — Dados Abertos CNPJ/QSA')
-                         ON CONFLICT(contractor_id, partner_doc_hash, reference_year) DO UPDATE SET
-                            cpf_cnpj_socio = COALESCE(excluded.cpf_cnpj_socio, contractor_partners_qsa.cpf_cnpj_socio)",
-                        &[
-                            SqlParam::from(&cid),
-                            SqlParam::from(&p.nome_socio),
-                            SqlParam::from(doc_hash),
-                            SqlParam::from(masked_doc),
-                            SqlParam::from(role),
-                        ],
-                    )?;
-                    ins_cnt += changed as usize;
-                }
-                // Atualiza proveniência `rfb_qsa` dos territórios onde essa contratada possui contratos
-                let terr_rows = tx.query_rows(
-                    "SELECT DISTINCT territory_id FROM public_contracts WHERE contractor_id = ?1",
-                    &[SqlParam::from(&cid)],
-                )?;
-                let outcome = classify_qsa_company_outcome(&res);
-                for tr in terr_rows {
-                    let tid = tr.get_string(0)?;
-                    record_outcome_provenance_db(
-                        tx,
-                        &tid,
-                        "A",
-                        "rfb_qsa",
-                        "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
-                        &outcome,
-                        |v| v.len() as i64,
-                        &now,
-                    )?;
-                }
-                Ok(ins_cnt)
-            })?;
+            let inserted = db.in_transaction(|tx| persist_qsa_company_result_db(tx, &cid, &res))?;
             partners_inserted += inserted;
             enriched += 1;
+            let outcome = classify_qsa_company_outcome(&res);
+            for tid in terr_ids {
+                let merged = merge_qsa_territory_outcome(
+                    per_territory_outcomes.remove(&tid),
+                    outcome.clone(),
+                );
+                per_territory_outcomes.insert(tid, merged);
+            }
+        } else {
+            let digits: String = cnpj.chars().filter(|c| c.is_ascii_digit()).collect();
+            let outcome = OfficialFetchOutcome::SourceUnavailable {
+                source_url: format!("https://brasilapi.com.br/api/cnpj/v1/{digits}"),
+                detail: String::from("API QSA (BrasilAPI / Minha Receita) indisponível ou modo offline."),
+            };
+            for tid in terr_ids {
+                let merged = merge_qsa_territory_outcome(
+                    per_territory_outcomes.remove(&tid),
+                    outcome.clone(),
+                );
+                per_territory_outcomes.insert(tid, merged);
+            }
         }
+    }
+
+    if !per_territory_outcomes.is_empty() {
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            for (tid, outcome) in &per_territory_outcomes {
+                record_outcome_provenance_db(
+                    tx,
+                    tid,
+                    "A",
+                    "rfb_qsa",
+                    "Receita Federal — QSA (Quadro de Sócios de Contratadas/OSCs)",
+                    outcome,
+                    |v| v.len() as i64,
+                    &now,
+                )?;
+            }
+            Ok(())
+        })?;
     }
 
     Ok(QsaSyncReport {
@@ -415,16 +500,6 @@ pub(crate) fn persist_qsa_company_result_db(
     contractor_id: &str,
     res: &QsaCompanyResult,
 ) -> StoreResult<usize> {
-    if let Some(ref inicio) = res.data_inicio_atividade {
-        tx.execute(
-            "UPDATE contractors SET source_name = ?1 WHERE id = ?2",
-            &[
-                SqlParam::from(format!("Receita Federal QSA (Abertura: {inicio})")),
-                SqlParam::from(contractor_id),
-            ],
-        )?;
-    }
-
     let mut existing_hashes: HashSet<String> = tx
         .query_rows(
             "SELECT partner_doc_hash FROM contractor_partners_qsa WHERE contractor_id = ?1",
@@ -436,6 +511,7 @@ pub(crate) fn persist_qsa_company_result_db(
 
     let ref_year = i64::from(Utc::now().year());
     let mut inserted = 0_usize;
+    let mut partner_entries: Vec<(String, Option<String>)> = Vec::with_capacity(res.partners.len());
 
     for p in &res.partners {
         let masked_doc = p
@@ -444,6 +520,7 @@ pub(crate) fn persist_qsa_company_result_db(
             .map(mask_partner_doc_lgpd)
             .filter(|s| !s.is_empty());
         let doc_hash = compute_qsa_partner_doc_hash(&p.nome_socio, masked_doc.as_deref());
+        partner_entries.push((doc_hash.clone(), p.data_entrada.clone()));
         if !existing_hashes.insert(doc_hash.clone()) {
             continue;
         }
@@ -468,6 +545,32 @@ pub(crate) fn persist_qsa_company_result_db(
             ],
         )?;
         inserted += changed as usize;
+    }
+
+    let data_abertura_iso = res
+        .data_inicio_atividade
+        .as_deref()
+        .and_then(|s| normalize_iso_date(s).or_else(|| Some(s.trim().to_owned()).filter(|x| !x.is_empty())));
+    if data_abertura_iso.is_some() || !partner_entries.is_empty() {
+        let existing_meta: String = tx
+            .query_rows(
+                "SELECT COALESCE(metadata_json, '{}') FROM contractors WHERE id = ?1",
+                &[SqlParam::from(contractor_id)],
+            )?
+            .into_iter()
+            .next()
+            .and_then(|r| r.get_string(0).ok())
+            .unwrap_or_else(|| String::from("{}"));
+        let merged_meta = build_qsa_contractor_metadata_json(
+            &existing_meta,
+            data_abertura_iso.as_deref(),
+            &partner_entries,
+            None,
+        );
+        tx.execute(
+            "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+            &[SqlParam::from(merged_meta), SqlParam::from(contractor_id)],
+        )?;
     }
 
     Ok(inserted)
@@ -922,7 +1025,7 @@ pub async fn sync_rfb_qsa_bulk_db(
             let capital_social_brl = emp
                 .and_then(|e| e.capital_social_cents)
                 .map(|c| (c as f64) / 100.0);
-            let overlay = json!({
+            let mut extra_overlay = match json!({
                 "rfb_bulk_enriched": true,
                 "razao_social_rfb": emp.and_then(|e| e.razao_social.as_deref()),
                 "natureza_juridica": emp.and_then(|e| e.natureza_juridica.as_deref()),
@@ -936,28 +1039,25 @@ pub async fn sync_rfb_qsa_bulk_db(
                 "endereco": est.and_then(|e| e.endereco.as_deref()),
                 "endereco_rfb": est.and_then(|e| e.endereco.as_deref()),
                 "rfb_payload_sha256": combined_sha,
-            })
-            .to_string();
-            let merged = merge_json_objects(existing_meta, &overlay);
-            if let Some(abertura) = est.and_then(|e| e.data_abertura.as_deref()) {
-                tx.execute(
-                    "UPDATE contractors SET source_name = ?1, metadata_json = ?2 WHERE id = ?3",
-                    &[
-                        SqlParam::from(format!("Receita Federal QSA Bulk (Abertura: {abertura})")),
-                        SqlParam::from(&merged),
-                        SqlParam::from(cid),
-                    ],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
-                    &[SqlParam::from(&merged), SqlParam::from(cid)],
-                )?;
+            }) {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            if let Some(abertura_iso) = est
+                .and_then(|e| e.data_abertura.as_deref())
+                .and_then(normalize_iso_date)
+            {
+                extra_overlay.insert(
+                    String::from("data_abertura_iso"),
+                    Value::String(abertura_iso),
+                );
             }
 
+            let mut partner_entries: Vec<(String, Option<String>)> = Vec::new();
             if let Some(soc_list) = socs {
                 for s in soc_list {
                     let doc_hash = compute_qsa_partner_doc_hash(&s.nome_socio, Some(&s.doc_masked));
+                    partner_entries.push((doc_hash.clone(), s.data_entrada.clone()));
                     let role = if let Some(ref dt) = s.data_entrada {
                         format!("{} (Desde {dt})", s.qualificacao)
                     } else {
@@ -982,6 +1082,16 @@ pub async fn sync_rfb_qsa_bulk_db(
                     partners_inserted += changed as usize;
                 }
             }
+            let merged = build_qsa_contractor_metadata_json(
+                existing_meta,
+                None,
+                &partner_entries,
+                Some(extra_overlay),
+            );
+            tx.execute(
+                "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                &[SqlParam::from(&merged), SqlParam::from(cid)],
+            )?;
             if let Some(tids) = terrs_by_contractor.get(cid) {
                 for tid in tids {
                     *touched_terrs.entry(tid.clone()).or_insert(0) += 1;
@@ -1178,23 +1288,125 @@ mod tests {
         assert_eq!(rep.partners_inserted, 1);
 
         let conn = open_connection(&db_path).expect("conn");
-        let (meta, partner_doc): (String, Option<String>) = conn
+        let (src_name, meta, partner_doc, partner_yr): (String, String, Option<String>, i64) = conn
             .query_row(
-                "SELECT c.metadata_json, q.cpf_cnpj_socio
+                "SELECT c.source_name, c.metadata_json, q.cpf_cnpj_socio, q.reference_year
                  FROM contractors c
                  JOIN contractor_partners_qsa q ON q.contractor_id = c.id
                  WHERE c.id = 'ctr-1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .expect("meta");
+        assert_eq!(src_name, "PNCP");
+        assert_eq!(partner_yr, i64::from(Utc::now().year()));
         assert!(meta.contains("\"capital_social\":500000.0"));
         assert!(meta.contains("\"capital_social_cents\":50000000"));
         assert!(meta.contains("\"cnae_principal\":\"4711302\""));
         assert!(meta.contains("\"data_abertura\":\"20200101\""));
+        let parsed_meta: Value = serde_json::from_str(&meta).expect("meta json");
+        let expected_hash = compute_qsa_partner_doc_hash("SOCIO EXEMPLO", Some("***456789**"));
+        assert_eq!(
+            parsed_meta["qsa_partner_entries"][&expected_hash]["data_entrada_sociedade"],
+            "2020-01-01"
+        );
         assert_eq!(partner_doc.as_deref(), Some("***456789**"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qsa_aggregates_territory_outcome_by_priority_and_preserves_source_name_and_partner_entry_dates() {
+        // 1) Outcome aggregation: Ingested > MeasuredZero > Inapplicable > SourceUnavailable
+        let unavailable: OfficialFetchOutcome<Vec<QsaPartner>> =
+            OfficialFetchOutcome::SourceUnavailable {
+                source_url: String::from("https://brasilapi.com.br/api/cnpj/v1/1"),
+                detail: String::from("timeout"),
+            };
+        let inapp = OfficialFetchOutcome::Inapplicable {
+            reference_year: Some(2026),
+            source_url: String::from("https://brasilapi.com.br/api/cnpj/v1/2"),
+            payload_sha256: String::from("h2"),
+            detail: String::from("MEI"),
+        };
+        let zero = OfficialFetchOutcome::MeasuredZero {
+            reference_year: Some(2026),
+            source_url: String::from("https://brasilapi.com.br/api/cnpj/v1/3"),
+            payload_sha256: String::from("h3"),
+            detail: String::from("0 socios"),
+        };
+        let ing = OfficialFetchOutcome::Ingested {
+            items: vec![QsaPartner {
+                nome_socio: String::from("MARIA"),
+                doc_masked: None,
+                qualificacao: None,
+                data_entrada: Some(String::from("2021-05-10")),
+            }],
+            reference_year: Some(2026),
+            source_url: String::from("https://brasilapi.com.br/api/cnpj/v1/4"),
+            payload_sha256: String::from("h4"),
+            detail: String::from("1 socio"),
+        };
+
+        let m1 = merge_qsa_territory_outcome(Some(unavailable.clone()), inapp.clone());
+        assert!(matches!(m1, OfficialFetchOutcome::Inapplicable { .. }));
+        let m2 = merge_qsa_territory_outcome(Some(m1), zero.clone());
+        assert!(matches!(m2, OfficialFetchOutcome::MeasuredZero { .. }));
+        let m3 = merge_qsa_territory_outcome(Some(m2), ing.clone());
+        assert!(matches!(m3, OfficialFetchOutcome::Ingested { .. }));
+        // Lower-priority outcome arriving later must not downgrade Ingested
+        let m4 = merge_qsa_territory_outcome(Some(m3), unavailable);
+        assert!(matches!(m4, OfficialFetchOutcome::Ingested { .. }));
+
+        // 2) persist_qsa_company_result_db keeps contractors.source_name and stores ISO data_entrada_sociedade + data_abertura in metadata_json
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem db");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-pncp', '11222333000181', 'CONSTRUTORA LTDA', 'PNCP Oficial', '{\"pncp_tag\":true}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            let res = QsaCompanyResult {
+                cnpj_digits: String::from("11222333000181"),
+                razao_social: Some(String::from("CONSTRUTORA LTDA")),
+                natureza_juridica: Some(String::from("206-2 - Sociedade Empresária Limitada")),
+                codigo_natureza_juridica: Some(2062),
+                data_inicio_atividade: Some(String::from("15/03/2018")),
+                partners: vec![QsaPartner {
+                    nome_socio: String::from("CARLOS SOCIO"),
+                    doc_masked: Some(String::from("12345678901")),
+                    qualificacao: Some(String::from("Sócio-Administrador")),
+                    data_entrada: Some(String::from("20200601")),
+                }],
+                source_url: String::from("https://brasilapi.com.br/api/cnpj/v1/11222333000181"),
+                payload_sha256: String::from("sha-qsa"),
+            };
+            let ins = persist_qsa_company_result_db(tx, "ctr-pncp", &res)?;
+            assert_eq!(ins, 1);
+            Ok(())
+        })
+        .expect("persist qsa");
+
+        let rows = db
+            .query_rows(
+                "SELECT c.source_name, c.metadata_json, q.partner_doc_hash, q.reference_year
+                 FROM contractors c
+                 JOIN contractor_partners_qsa q ON q.contractor_id = c.id
+                 WHERE c.id = 'ctr-pncp'",
+                &[],
+            )
+            .expect("query ctr");
+        assert_eq!(rows[0].get_string(0).unwrap(), "PNCP Oficial");
+        let meta: Value = serde_json::from_str(&rows[0].get_string(1).unwrap()).expect("json");
+        assert_eq!(meta["pncp_tag"], true);
+        assert_eq!(meta["data_abertura"], "2018-03-15");
+        let doc_hash = rows[0].get_string(2).unwrap();
+        assert_eq!(
+            meta["qsa_partner_entries"][&doc_hash]["data_entrada_sociedade"],
+            "2020-06-01"
+        );
+        assert_eq!(rows[0].get_i64(3).unwrap(), i64::from(Utc::now().year()));
     }
 }
 
