@@ -67,3 +67,33 @@ Todos os oráculos CI estão **`PASS`** (`0 Blocking, 0 Advisory` em `part-iv-in
 ### Lente 5 — Handoff ETL (`DEC-074`) & Próximos passos
 - Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com **`senado.rs:172-215`** (`P1/ETL-BUG` inédito: mandatos `'2023..2031'` hardcoded nos 54 senadores `2019–2027` + `DO UPDATE` sem datas + suplentes/licenciados), **`mapas_culturais.rs:468-476`** (`P2`: homônimos sem UF), **`oscs.rs:295-319`** (`P2`: bônus `lat/lon` + ordem CSV; `is_truncated = 1` já existe na `:734-745`), mais oportunidade **CadÚnico/Vis Data + população em Favelas/Comunidades Urbanas (Censo 2022)** para estratos *Not askable* ($T_1 \leftrightarrow T_3$).
 - Avançar para o **Cap. 44 (`44-underdetermination-partial-identification.md`)**.
+
+---
+
+## 3. Cap. 44 — Underdetermination & Partial Identification (`44-underdetermination-partial-identification.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#204`) × `@capiba-architect` (`#205`) × `@cross-verifier` Claude (`#207`) × DeepSeek (`parte4_cap44_deepseek.md`).  
+**Decisões `/grill-me` aprovadas:** `DEC-075` (`CAP-44-1..5` na Wave 4A), `DEC-076` (PODA econométrica + `DEC-056`), `DEC-077` (epônimos Kaplan–Meier 1958 & Roy 1951 em `appendix-c-sources.md`), `DEC-078` (handoff ETL Cap. 44).
+
+### Lente 1 — O que ressoa no Capiba
+- `capiba-stoch/src/math/{lib.rs, paraconsistent.rs}` já implementa `CoddValue` 4-estados (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`) e `Interval`, enquanto `core/step.rs` + `accept.rs` roteiam Regimes I–III e `BoundsInverted`.
+- Em `capital.rs:193-199`, `DEC-059` já garante que irregularidades $S_3^\star$ (`field_audit_irregularities > 0`) disparem `divergence_alert` mesmo sob `paid_value_cents == 0`.
+
+### Lente 2 — O que não cabe (`PODA` e refutações — `DEC-076`)
+- **PODA econométrica & sequencial:** não construir biblioteca de identificação parcial (`Lee 2009` *trimming*, `Roy`/`Heckman`, `Imbens–Manski` $c_\alpha$, `DRO` Wasserstein/$f$-divergência) nem *e*-processos/martingales de Ville sobre `diagnostics.rs` (apenas manter o rótulo honesto de *snapshot descritivo*). Manter integralmente `DEC-056` (`T2 = Missing` sem constantes sintéticas).
+- **Falso positivo refutado (`[FP-44-1]`):** MANTER a trava `paid_c * 100 >= total_c * 80` em `EquivocationCertificate` (`capital_repo.rs:948`), pois `crdt/mod.rs:607` exige duas atestações oficiais contraditórias — nunca um `A-mark` ausente do PNCP.
+
+### Lente 3 — Candidatos enfileirados para Wave 4A no `capiba` (`DEC-075` — `0 P0 / 2 P1 / 3 P2`)
+1. **`CAP-44-1` (`[P1]`, `capital.rs:168-216` + `capital_repo.rs:297-309` + `postgres_adapter/capital.rs:38-57` + `web/js/capital.js:239, 307`):** modelar estado explícito `PaidDisbursementState` (ex.: `Measured` vs. `UnknownSourceOmitted` / `UnknownPncpOnly`, evitando `bool` solto) para: (a) alertar divergência qualificada quando `!paid_known` e houver sinais cidadãos corroborados (`>= 2` sinais e equipamentos), sem cair em `ActiveMonitored`; e (b) trocar strings `"0.0% já pago"` / `Pago: R$ 0,00 (0%)` por `"Desembolso não informado pela fonte"`, preservando a trava de `EquivocationCertificate` (`>= 80%`).
+2. **`CAP-44-2` (`[P1]`, `reputation.rs:207-262` + `reputation_repo.rs:1208-1240`):** sob censura à direita de Peterson (`44:189-190`), preservar `res_ppm` ($S_{\mathrm{lower}}$) intacto e expor `open_within_sla_signals` (derivando a largura diretamente de `sla_ppm - res_ppm`), limitando o veredito a **`ReputationVerdict::Boundary`** (em vez de falso `Collapse`) sempre que `res_ppm < 500_000 <= sla_ppm` e nenhuma coordenada não-censurada (`sla_ppm`, `int_ppm`) violar `500_000`.
+3. **`CAP-44-3` (`[P2]`, `capital_repo.rs:183-205` + `postgres_adapter/capital.rs:82-108`):** alinhar `resolve_territory_silence_threshold` à Wave 3C (`ORDER BY MAX(COALESCE(is_provisional, 0)) ASC, fiscal_year DESC` e `"mixed_basis"`).
+4. **`CAP-44-4` (`[P2]`, `reputation_repo.rs:1168-1206` + `postgres_adapter/territory.rs:1302-1378`):** respeitar `DEFAULT_MIN_QUORUM` e expor `observed_coverage_ppm` + aviso de subidentificação quando subunidades estiverem sem sinal em ambos os adapters (SQLite + PG).
+5. **`CAP-44-5` (`[P2]`, `capital_repo.rs:260-285` + `postgres_adapter/capital.rs:60-80`):** derivar `facility_linkage_status` (`"linked" | "unlinked_no_match"`) a partir de `facilities.is_empty()` já em memória em `ContractAuditOut`, sem migração SQL.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-077` — consolidar ao fim da Parte IV)
+`check_style_and_citations.py` passou (`0 Blocking`, `0 ADVISORY`) e o texto já distingue Lee (`44:183`) e Peterson (`44:189-190`), enquanto `Phillips et al. (2000)` sem numeral (`44:268`) fica fora de `Appendix D` por regra (`PODA`). Fica enfileirado:
+1. `book-src/appendix-c-sources.md`: acrescentar **Kaplan & Meier (1958)** e **Roy (1951)** para rastreabilidade bibliográfica dos epônimos citados em `44:192` e `44:208`.
+
+### Lente 5 — Handoff ETL (`DEC-078`) & Próximos passos
+- Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com **`amendments.rs:170-272, 375-462`** (`P1/ETL-BUG` inédito com 4 defeitos verificados + endpoint **`ordem_pagamento_ordem_bancaria_especial`** do TransfereGov) e **`contract_links.rs:237-368`** (`P2`: cobertura/ambiguidade em `official_source_runs`).
+- Avançar para o **Cap. 45 (`45-world-to-archive-big-data-paradox.md`)** — capítulo final de Filter I antes de abrir a execução da **Wave 4A**.

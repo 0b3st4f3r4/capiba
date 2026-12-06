@@ -48,3 +48,25 @@
 
 1. **SAGI/MDS CadÚnico / Vis Data (famílias em extrema pobreza e cobertura Bolsa Família por município) + IBGE Censo 2022 — População residente em Favelas e Comunidades Urbanas:**
    - **Objetivo estocológico (Cap. 43 §2.5 — trava $T_1 \leftrightarrow T_3$):** Ancorar empiricamente os estratos periféricos em que a probabilidade de registro cívico ($\pi_i$) tende a zero (*Not askable*, complementando a contagem de aglomerados da Tabela `9883`) sem recorrer a imputação heurística.
+
+---
+
+## 5. Bugs Verificados em Conectores — Bloco Cap. 44 (`DEC-078`)
+
+### 5.1 `[P1/ETL-BUG INÉDITO]` TransfereGov Emendas (`amendments.rs:170-272, 375-462`): `MeasuredZero` pós-truncamento, Câmara omitida, `paid_cents = 0` e colisão por sufixo UF
+- **Onde:** [amendments.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/amendments.rs#L170-L272) e [amendments.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/amendments.rs#L375-L462) (conector distinto de `cgu_emendas.rs` em `handoff-etl-parte3.md`).
+- **Problemas (Cap. 44 — Codd *A-mark* & Identificação Parcial de Manski):**
+  1. **Truncamento certificado como `MeasuredZero` (`:196-228, 252-260, 559-578`):** `get_or_fetch_transferegov_bulk` faz `break` silencioso em qualquer erro HTTP/JSON após a página 0 ou ao atingir `80` páginas (`80_000` linhas), armazena o vetor incompleto num `OnceLock` global (`TRANSFEREGOV_BULK_CACHE`), e `fetch_transferegov_emendas_for_city` marca municípios sem match como `OfficialFetchOutcome::MeasuredZero` (`"zero medido, não omissão"`) com `reference_year = Some(2025)` / `fiscal_year = 2024` fixos.
+  2. **Omissão dos 513 Deputados Federais (`:379-405`):** filtra apenas `WHERE id LIKE 'mand-sen-%'`, deixando 100% da Câmara dos Deputados (`mand-dep-*`/`mand-cam-*`) com autoria desconectada / mandatos sombra `mand-fed-tg-*` fixos em `2023-02-01..2027-01-31`.
+  3. **`paid_cents = 0` literal apesar de endpoint irmão oficial (`:450-458`):** insere `0` fixo em `paid_cents` e omite `paid_cents` no `ON CONFLICT(id) DO UPDATE`, quando o próprio PostgREST do TransfereGov publica desembolsos efetivos em `/transferenciasespeciais/ordem_pagamento_ordem_bancaria_especial` (`valor_ordem_bancaria` por `id_plano_acao`).
+  4. **Colisão por sufixo UF & omissão de `cnpj_14` (`:173-179, 244-251`):** `fetch_transferegov_emendas_for_city` ignora `r.cnpj_14`, e `beneficiary_matches_city` aceita `benef_norm.ends_with(&format!(" DE {city_ascii}"))`, misturando municípios da mesma UF com sufixo homônimo (ex.: `Goiás/GO` captura `Valparaíso de Goiás`, `Águas Lindas de Goiás`, etc.). Exigir matching prioritário por `cnpj_14` + prefixo municipal exato.
+
+### 5.2 `[P2/ETL-BUG INÉDITO]` Vinculação Contrato–Equipamento (`contract_links.rs:237-368`): perda de métricas de cobertura/ambiguidade
+- **Onde:** [contract_links.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/contract_links.rs#L237-L368).
+- **Problema:** `ambiguous_skipped` e contratos sem vínculo permanecem apenas no retorno efêmero `ContractLinkReport` (`:359-368`), sem registro persistente em `official_source_runs` (complementando `facility_linkage_status` no consumidor `ContractAuditOut`, `DEC-075`).
+
+---
+
+## 6. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 44 — `DEC-078`)
+
+1. **TransfereGov Especial — `ordem_pagamento_ordem_bancaria_especial` / `relatorio_gestao_especial` (`api.transferegov.gestao.gov.br/transferenciasespeciais/`):** API aberta sem chave no mesmo host PostgREST já consumido por `amendments.rs`, para substituir `paid_cents = 0` (*A-mark*) por desembolso bancário real (`valor_ordem_bancaria`).
