@@ -824,7 +824,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     });
                 };
                 let account = row_to_pg_account(&r);
-                let stored_pw: String = r.get(20);
+                let stored_pw: String = r.get(24);
                 if !verify_password_argon2id(password, &stored_pw) {
                     return Err(StoreError::Auth {
                         status: 401,
@@ -863,7 +863,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             };
             let account = row_to_pg_account(&r);
-            let stored_pw: String = r.get(20);
+            let stored_pw: String = r.get(24);
             if !verify_password_argon2id(password, &stored_pw) {
                 return Err(StoreError::Auth {
                     status: 401,
