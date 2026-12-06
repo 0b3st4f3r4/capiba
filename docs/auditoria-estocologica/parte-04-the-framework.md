@@ -97,3 +97,54 @@ Todos os oráculos CI estão **`PASS`** (`0 Blocking, 0 Advisory` em `part-iv-in
 ### Lente 5 — Handoff ETL (`DEC-078`) & Próximos passos
 - Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com **`amendments.rs:170-272, 375-462`** (`P1/ETL-BUG` inédito com 4 defeitos verificados + endpoint **`ordem_pagamento_ordem_bancaria_especial`** do TransfereGov) e **`contract_links.rs:237-368`** (`P2`: cobertura/ambiguidade em `official_source_runs`).
 - Avançar para o **Cap. 45 (`45-world-to-archive-big-data-paradox.md`)** — capítulo final de Filter I antes de abrir a execução da **Wave 4A**.
+
+---
+
+## 4. Cap. 45 — World to Archive & Big Data Paradox (`45-world-to-archive-big-data-paradox.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#210`) × `@capiba-architect` (`#211`) × `@cross-verifier` Claude (`#213`) × DeepSeek (`parte4_cap45_deepseek.md`).  
+**Decisões `/grill-me` aprovadas:** `DEC-079` (`CAP-45-1..4` na Wave 4A), `DEC-080` (`combine_deff_additive` negativo-ICC `> 0` + disparo imediato da Wave 4A), `DEC-081` (fila editorial do `stochology` em `45:202` `"Moreover,"` + PODAs de `epistemic.rs`), `DEC-082` (handoff ETL `suas.rs` + SIDRA Sub-registro + vínculo `eixo_f_ouvidorias.rs:340`).
+
+### Lente 1 — O que ressoa no Capiba
+- `capiba-stoch/src/math/{mod.rs, epistemic.rs}` já provê `kish_design_effect`, `epistemic::effective_sample` e `Interval` para quantificar perda efetiva sob pesos heterogêneos de Hájek (`45:204-207`) sem depender de parâmetros não identificáveis $\rho_{R,Y}$.
+- `iceberg.rs` já separa Bronze CAS imutável, Silver particionado por safra e Gold Pure-TCB zero-float, permitindo impor bitemporalidade estrita ($t_{\mathrm{disp}} \ge t_{\mathrm{ev}}$, `45:243`) e eleição não-otimista da safra selada (`45:251`).
+
+### Lente 2 — O que não cabe (`PODA` & limpeza de ramo morto — `DEC-079`, `DEC-081`)
+- **PODA em `epistemic.rs`:** não introduzir $n_{\mathrm{eff}}(\bar{\rho})$, $n_{\mathrm{Meng}}$ sintético, peso $V$ de Keynes, dimensionamento reverso, $f_w$, quantis MNAR, diagramas de seleção de Bareinboim–Pearl ($G_s$) nem mecanismo $(\varepsilon,\delta)$-DP artificial.
+- **`CAP-45-3` (limpeza de ramo morto sem contorno):** removidos o bloco morto de alargamento pré-selagem via `meng_abs_bias_ppm` em `harness.rs:781-806` (mantendo `bounds` exatos dos sítios medidos) e a função morta `evaluate_archive_blind_spot` em `civic_stoch.rs` (preservando `safe_two_list_capture_recapture` da `DEC-034`).
+
+### Lente 3 — Mudanças executadas no `capiba` na Wave 4A (`DEC-079`, `DEC-080`)
+1. **`CAP-45-1` (`comparison_repo.rs` + `postgres_adapter/territory.rs`):** conectado `kish_design_effect` + `epistemic::effective_sample` no agregador estadual de Hájek (SQLite + PG), expondo `kish_deff_ppm` e `kish_effective_n` ao lado de `population_weighted_n`.
+2. **`CAP-45-2` (`iceberg.rs` + `iceberg_parquet.rs` + `lakehouse_sync.rs`):** guarda bitemporal (`validate_silver_row_bitemporal` em `append_silver_rows_sync` e `overwrite_silver_partitions_sync`, aceitando contratos de dezembro em `Y+1` e normalizando `recorded_at < event_year` no sync), eleição da última safra selada `!is_provisional` preservando pisos de colapso/absorção de safras preliminares, colunas `is_provisional`/`population_n`/`n_obs` no Parquet (retrocompatível por nome com 21 colunas da Wave 3C), e paridade Wave 3C em `load_territory_trajectory_sync`.
+3. **`CAP-45-4` (`official_index.rs:625`):** removida mistura de unidades `.max(vuln_markers)` em `build_epistemic_blind_spot_from_counts` (mantendo o *cliff* `signals_count == 0` documentado).
+4. **`DEC-080` (`capiba-stoch/src/math/mod.rs`):** alinhada `combine_deff_additive` para aceitar `deff_cluster_scaled > 0` sob ICC negativo (`DEFF_Kish >= UNIT`, `45:192`), mantendo `epistemic::compose_design_effects >= UNIT`.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-081` — consolidar ao fim da Parte IV)
+- `45-world-to-archive-big-data-paradox.md`: reescrever a abertura `ADVISORY` em `45:202` (`"Moreover,"`); `45:221` (`"Crucially,"`) sem aviso e fórmulas/citações verificadas.
+
+### Lente 5 — Handoff ETL (`DEC-082`) & Próximos passos
+- Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com **`suas.rs:34, 102-117, 410-455, 606, 736-758`** (`P2/ETL-BUG` inédito: paginação DisplayTag só na pág. 1 + falso `"measured_zero"` pós-truncamento), oportunidade **SIDRA Sub-registro IBGE (`Registro Civil × SINASC/SIM`)**, e vínculo de 1 linha para `eixo_f_ouvidorias.rs:340` em `handoff-etl-parte3.md §3.1`.
+- Avançar agora para o **Filtro II — Cap. 46 (`46-non-identical-asymmetry-heavy-tails.md`)**.
+
+---
+
+## 5. Wave 4A — Recebimento e Recibo de Verificação (Filter I: Caps. 42–45)
+
+**Commit local:** `132cf43` (`fix(audit): Wave 4A — Parte IV Filter I Caps. 42-45 (DEC-067..080)`, `21` arquivos, ZERO `git push`, `0` vazamentos de isolamento PEP).  
+**Revisão Tri-Família Round 2:** `@cross-verifier` (`#215`) **`NO_P0_P1` — `[PASS]`** após correção dos `3× P1` da Round 1 (`P1-4A1` default `Measured` + filtro fonte PNCP/TransfereGov em `capital.js`/`harness.rs`; `P1-4A2` `validate_silver_row_bitemporal` em `overwrite_silver_partitions_sync` + `ensure_recorded_at`; `P1-4A3` paridade temporal exata Caixa − Passivo DCA I-AB sem imputar `0`) e hardening (`read_gold_snapshots_parquet` por nome + `tracing::warn!` seguro em `search.rs`).
+
+### Evidências Verificadas em Worktree Limpo (`/tmp/capiba-wave4a-verify`, pós-edição final)
+- `node --check web/js/omnibox.js web/js/capital.js`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo clippy -p capiba-store --features postgres --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo clippy -p capiba-lakehouse --features iceberg-arrow --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo check -p capiba-wasm --target wasm32-unknown-unknown`: **PASS**
+- `cargo test --workspace -- --test-threads=2`: **48 suites · 470 passed · 0 failed · 2 ignored** (`live_sovereign_proxy_parses_real_cities_without_false_positives`, `enrich_real_jatauba_local_db`)
+- `cargo test -p capiba-lakehouse --features iceberg-arrow -- --test-threads=2`: **2 suites · 22 passed · 0 failed · 0 ignored**
+- PostgreSQL 16 efêmero (`capiba-pg-4a`, `store` + `lakehouse` + `etl` + `api --test postgres_infra_e2e`, `-- --test-threads=1`): **5 suites · 7 passed · 0 failed · 0 ignored** (`store` `3/3`, `lakehouse` `1/1`, `etl` `1/1`, `api` `2/2`)
+
+### Diferimentos Explícitos (Pós-merge de `capital_repo` — isolamento estrito da worktree)
+Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-store/src/capital_repo.rs` e `crates/capiba-store/src/postgres_adapter/capital.rs`), ficam explicitamente diferidos para execução imediata pós-merge de `capital_repo`:
+1. **`CAP-44-3` (`resolve_territory_silence_threshold`):** filtro `is_provisional = 0` + `"mixed_basis"` em `capital_repo.rs` e `postgres_adapter/capital.rs`.
+2. **`CAP-44-5` (`facility_linkage_status`):** derivação `"linked" | "unlinked_no_match"` em `ContractAuditOut` (`capital_repo.rs` e `postgres_adapter/capital.rs`).
+3. **`CAP-44-1` / `P1-4A1` Store DTO:** propagar `source_name` para `PaidDisbursementState::{Measured, UnknownSourceOmitted}` e expor `paid_disbursement_state` em `ContractAuditOut` (`capital_repo.rs` e `postgres_adapter/capital.rs`).

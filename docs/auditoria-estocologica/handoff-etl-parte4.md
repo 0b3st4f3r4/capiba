@@ -70,3 +70,23 @@
 ## 6. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 44 — `DEC-078`)
 
 1. **TransfereGov Especial — `ordem_pagamento_ordem_bancaria_especial` / `relatorio_gestao_especial` (`api.transferegov.gestao.gov.br/transferenciasespeciais/`):** API aberta sem chave no mesmo host PostgREST já consumido por `amendments.rs`, para substituir `paid_cents = 0` (*A-mark*) por desembolso bancário real (`valor_ordem_bancaria`).
+
+---
+
+## 7. Bugs Verificados em Conectores — Bloco Cap. 45 (`DEC-082`)
+
+### 7.1 `[P2/ETL-BUG INÉDITO]` CadSUAS (`suas.rs:34, 102-117, 410-455, 606, 736-758`): truncamento de paginação + `"measured_zero"` falso
+- **Onde:** [suas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/suas.rs#L34), [suas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/suas.rs#L102-L117), [suas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/suas.rs#L410-L455), [suas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/suas.rs#L606), [suas.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/suas.rs#L736-L758).
+- **Problemas (Cap. 45 — Codd *A-mark* & truncamento de arquivo):**
+  1. Extrai o total de páginas do *DisplayTag* apenas na página 1 (`next_page`), interrompe a varredura com teto fixo (`120` páginas / `80` detalhes por UF) e congela o resultado incompleto no cache estático.
+  2. Para UFs/municípios sem correspondência no recorte truncado, grava `OfficialFetchOutcome::MeasuredZero` sem sinalizar `is_truncated = true`, mascarando truncamento operacional como ausência real de unidades CRAS/CREAS.
+
+### 7.2 Referência cruzada (`DEC-062` / Bloco Cap. 36)
+- O ponto `eixo_f_ouvidorias.rs:340` (`max_year >= 2026` / censura & não-adesão CGU Fala.BR) já foi auditado e especificado em [handoff-etl-parte3.md §3.1](handoff-etl-parte3.md#L58-L76); corrigir em conjunto no 2º swarm ETL sem duplicar critério.
+
+---
+
+## 8. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 45 — `DEC-082`)
+
+1. **IBGE Estatísticas do Registro Civil — Tabelas SIDRA de Sub-registro (`Registro Civil × SINASC/SIM`) & razão `registro_civil_nascidos_vivos / sinasc_nascidos_vivos`:**
+   - **Objetivo estocológico (Cap. 45 `45:209-222` — captura-recaptura vital sem $\rho_{R,Y}$ sintético):** Quantificar sub-registro empírico de nascimentos e óbitos por município cruzando o Registro Civil com SINASC/SIM, ancorando empiricamente a fração não observada no arquivo vital sem imputar parâmetro de correlação sintético.
