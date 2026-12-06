@@ -109,6 +109,23 @@ impl EmergencyLease {
         Ok(())
     }
 
+    /// Constitutional Brake 3 (`50:278`): renews an emergency lease strictly while it is
+    /// still active at `now_epoch` (`issued_epoch <= now_epoch < sunset_epoch`). An already-
+    /// expired lease cannot be resurrected via renewal and must escalate to Regime III-B.
+    pub fn renew_at(
+        &mut self,
+        now_epoch: u64,
+        new_sunset_epoch: u64,
+        external_counter_sig: &[u8; 64],
+    ) -> Result<(), FederationError> {
+        if !self.is_active(now_epoch) {
+            return Err(FederationError::LeaseViolation(
+                "emergency lease expired: escalate to Regime III-B",
+            ));
+        }
+        self.renew(new_sunset_epoch, external_counter_sig)
+    }
+
     /// Validates constitutional separation-of-powers, epoch ordering, renewal bounds, and
     /// Ed25519 public key syntax without checking clock expiration.
     pub fn validate_invariants(&self) -> Result<(), FederationError> {
@@ -255,6 +272,18 @@ impl EmergencyLease {
         ledger: &CustodyLedger,
     ) -> Result<(), FederationError> {
         self.renew(new_sunset_epoch, external_counter_sig)?;
+        self.save_to_custody(ledger)
+    }
+
+    /// Atomically renews an active lease at `now_epoch` and persists the updated lease to `ledger`.
+    pub fn renew_at_and_persist(
+        &mut self,
+        now_epoch: u64,
+        new_sunset_epoch: u64,
+        external_counter_sig: &[u8; 64],
+        ledger: &CustodyLedger,
+    ) -> Result<(), FederationError> {
+        self.renew_at(now_epoch, new_sunset_epoch, external_counter_sig)?;
         self.save_to_custody(ledger)
     }
 }
@@ -654,5 +683,32 @@ mod care_ledger_tests {
         assert!(!ev3.vital_floor_breached);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emergency_lease_renew_at_rejects_expired_and_allows_active() {
+        let cust_sk = SigningKey::from_bytes(&[91_u8; 32]);
+        let forum_sk = SigningKey::from_bytes(&[92_u8; 32]);
+        let mut lease = EmergencyLease::new(
+            [0x42_u8; 32],
+            1_000,
+            2_000,
+            2,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("lease");
+        let msg = lease.renewal_message(3_000);
+        let sig = forum_sk.sign(&msg).to_bytes();
+
+        // Expired (`now_epoch >= sunset_epoch`) must be rejected by Constitutional Brake 3
+        let err = lease.renew_at(2_000, 3_000, &sig).expect_err("expired renew must fail");
+        assert!(matches!(err, FederationError::LeaseViolation(_)));
+        assert_eq!(lease.sunset_epoch, 2_000);
+
+        // Active (`issued_epoch <= now_epoch < sunset_epoch`) succeeds
+        lease.renew_at(1_500, 3_000, &sig).expect("active renew must succeed");
+        assert_eq!(lease.sunset_epoch, 3_000);
+        assert_eq!(lease.renewals_used, 1);
     }
 }

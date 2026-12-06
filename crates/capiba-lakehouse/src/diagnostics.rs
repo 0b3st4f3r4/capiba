@@ -62,6 +62,16 @@ pub struct ContractSplittingCluster {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerritorialBunchingEntry {
+    pub territory_id: String,
+    pub evaluated_band_n: usize,
+    pub just_below_n: usize,
+    pub just_above_n: usize,
+    pub just_below_share_ppm: i64,
+    pub bunching_alert: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThresholdBunchingReport {
     pub evaluated_band_n: usize,
     pub just_below_n: usize,
@@ -76,6 +86,8 @@ pub struct ThresholdBunchingReport {
     pub distinct_contractors_n: usize,
     #[serde(default)]
     pub single_entity_concentration_warning: bool,
+    #[serde(default)]
+    pub territorial_bunching: Vec<TerritorialBunchingEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +123,12 @@ pub struct MurphyBrierReport {
     pub verification_bias_warning: bool,
     #[serde(default)]
     pub lookahead_excluded_n: usize,
+    /// `true` iff `brier_ppm < uncertainty_ppm && resolution_ppm > 0` (Brake 1, `48:151`).
+    #[serde(default)]
+    pub beats_climatology: bool,
+    /// Escore de Brier restrito exclusivamente aos sorteios aleatórios S3* (`is_spot_check`), evitando contaminação por seleção direcionada (`48:317`).
+    #[serde(default)]
+    pub spot_check_brier_ppm: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,8 +198,21 @@ pub fn select_below_threshold_spot_checks(
     out
 }
 
-/// Detecta fracionamento agregado por `(territory_id, contractor_cnpj, authority_unit_id, policy_domain_code, fiscal_year)`
-/// sobre contratos individualmente abaixo do limiar S3* cuja soma atinge ou supera o corte (`DEC-036(a)`).
+/// Normaliza CNPJ de Pessoa Jurídica (14 dígitos) pela raiz de 8 dígitos (`cnpj_root_8`),
+/// capturando fracionamento coordenado entre matriz e filiais (`CAP-48-4`).
+fn normalize_cnpj_splitting_key(raw: &str) -> String {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 14 {
+        digits[..8].to_owned()
+    } else if !digits.is_empty() {
+        digits
+    } else {
+        raw.trim().to_owned()
+    }
+}
+
+/// Detecta fracionamento agregado por `(territory_id, cnpj_root_8, authority_unit_id, policy_domain_code, fiscal_year)`
+/// sobre contratos individualmente abaixo do limiar S3* cuja soma atinge ou supera o corte (`DEC-036(a)`, `CAP-48-4`).
 ///
 /// Escopo normativo: o agrupamento por `fiscal_year` segue o recorte de exercício financeiro da
 /// Lei 14.133/2021, art. 75, § 1º, I ("no exercício financeiro"). O filtro `below_threshold_contracts_n >= 2`
@@ -200,8 +231,8 @@ pub fn detect_contract_splitting(
     }
     let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
     for c in contracts {
-        let cnpj = c.contractor_cnpj.trim();
-        if cnpj.is_empty()
+        let cnpj_key = normalize_cnpj_splitting_key(&c.contractor_cnpj);
+        if cnpj_key.is_empty()
             || c.total_value_cents <= 0
             || c.silence_threshold_cents <= 0
             || c.total_value_cents >= c.silence_threshold_cents
@@ -210,7 +241,7 @@ pub fn detect_contract_splitting(
         }
         let key = (
             c.territory_id.clone(),
-            cnpj.to_owned(),
+            cnpj_key,
             c.authority_unit_id.clone(),
             c.policy_domain_code.clone(),
             c.fiscal_year,
@@ -265,6 +296,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     let mut just_above_n = 0_usize;
     let mut distinct_territories: BTreeSet<&str> = BTreeSet::new();
     let mut distinct_contractors: BTreeSet<&str> = BTreeSet::new();
+    let mut by_territory: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
 
     for c in contracts {
         if c.total_value_cents <= 0 || c.silence_threshold_cents <= 0 {
@@ -274,9 +306,15 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         let thr = i128::from(c.silence_threshold_cents);
         let in_band = if tot * 100 >= thr * 80 && tot < thr {
             just_below_n += 1;
+            if !c.territory_id.trim().is_empty() {
+                by_territory.entry(c.territory_id.as_str()).or_default().0 += 1;
+            }
             true
         } else if tot >= thr && tot * 100 <= thr * 120 {
             just_above_n += 1;
+            if !c.territory_id.trim().is_empty() {
+                by_territory.entry(c.territory_id.as_str()).or_default().1 += 1;
+            }
             true
         } else {
             false
@@ -304,6 +342,27 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     let distinct_territories_n = distinct_territories.len();
     let distinct_contractors_n = distinct_contractors.len();
     let single_entity_concentration_warning = bunching_alert && distinct_contractors_n <= 1;
+    let territorial_bunching = by_territory
+        .into_iter()
+        .filter_map(|(territory_id, (below, above))| {
+            let band_n = below + above;
+            if band_n < BUNCHING_MIN_QUORUM {
+                return None;
+            }
+            let share_ppm = div_round_nonneg(
+                i128::try_from(below).unwrap_or(0) * i128::from(SCALE),
+                i128::try_from(band_n).unwrap_or(1),
+            );
+            Some(TerritorialBunchingEntry {
+                territory_id: String::from(territory_id),
+                evaluated_band_n: band_n,
+                just_below_n: below,
+                just_above_n: above,
+                just_below_share_ppm: share_ppm,
+                bunching_alert: share_ppm >= BUNCHING_ALERT_SHARE_PPM,
+            })
+        })
+        .collect();
 
     ThresholdBunchingReport {
         evaluated_band_n,
@@ -315,6 +374,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         distinct_territories_n,
         distinct_contractors_n,
         single_entity_concentration_warning,
+        territorial_bunching,
     }
 }
 
@@ -389,6 +449,22 @@ pub fn compute_murphy_brier_with_excluded(
     let resolution_ppm = div_round_nonneg(res_num_accum, n * n * n);
     let rounding_residual_ppm = brier_ppm - (reliability_ppm - resolution_ppm + uncertainty_ppm);
     let positive_n = usize::try_from(obs_total).unwrap_or(samples.len());
+    let beats_climatology = brier_ppm < uncertainty_ppm && resolution_ppm > 0;
+    let spot_check_brier_ppm = if spot_check_n > 0 {
+        let mut spot_sum = 0_i128;
+        let mut spot_cnt = 0_i128;
+        for s in samples.iter().filter(|s| s.is_spot_check) {
+            let clamped = s.forecast_ppm.clamp(0, SCALE);
+            let bin_f = ((clamped + 50_000) / 100_000) * 100_000;
+            let y_ppm = if s.observed_positive { scale } else { 0 };
+            let diff = i128::from(bin_f) - y_ppm;
+            spot_sum = spot_sum.saturating_add(diff * diff);
+            spot_cnt += 1;
+        }
+        Some(div_round_nonneg(spot_sum, spot_cnt * scale))
+    } else {
+        None
+    };
 
     Some(MurphyBrierReport {
         sample_n: samples.len(),
@@ -406,6 +482,8 @@ pub fn compute_murphy_brier_with_excluded(
         targeted_n,
         verification_bias_warning: targeted_n > 0,
         lookahead_excluded_n,
+        beats_climatology,
+        spot_check_brier_ppm,
     })
 }
 
@@ -570,7 +648,7 @@ mod tests {
 
         let splits = detect_contract_splitting(&contracts);
         assert_eq!(splits.len(), 2);
-        assert!(splits.iter().any(|cl| cl.contractor_cnpj == "11111111000199" && cl.below_threshold_contracts_n == 3));
+        assert!(splits.iter().any(|cl| cl.contractor_cnpj == "11111111" && cl.below_threshold_contracts_n == 3));
 
         // n = 6 < BUNCHING_MIN_QUORUM (20): evita falso alarme em amostra sub-poder (Cap. 43, `DEC-071`)
         let small_bunch = compute_threshold_bunching(&contracts);
@@ -754,6 +832,75 @@ mod tests {
         assert_eq!(crep.resolution_ppm, 0);
         assert_eq!(crep.reliability_ppm, 0);
         assert_eq!(crep.brier_ppm, crep.uncertainty_ppm);
+        assert!(!crep.beats_climatology);
+        assert_eq!(crep.spot_check_brier_ppm, Some(crep.brier_ppm));
+        // Em `hard_binary`, BS=400k >= UNC=240k (não supera climatologia apesar de RES>0)
+        assert!(!rb.beats_climatology);
+        assert_eq!(rb.spot_check_brier_ppm, Some(500_000));
+        assert!(!r_fp.beats_climatology);
+
+        let cal_ok: Vec<BinaryCalibrationSample> = (0..8)
+            .map(|i| BinaryCalibrationSample {
+                forecast_ppm: if i < 4 { 100_000 } else { 900_000 },
+                observed_positive: i >= 4,
+                is_spot_check: i % 2 == 0,
+            })
+            .collect();
+        let r_cal = compute_murphy_brier(&cal_ok).expect("cal_ok");
+        assert!(r_cal.beats_climatology);
+        assert_eq!(r_cal.spot_check_brier_ppm, Some(10_000));
+    }
+
+    #[test]
+    fn splitting_groups_by_cnpj_root8_and_bunching_reports_local_quorum() {
+        let branch_contracts = vec![
+            ContractDiagnosticInput {
+                contract_id: String::from("c-matriz"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("12345678000195"),
+                authority_unit_id: String::from("sec-saude"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+            ContractDiagnosticInput {
+                contract_id: String::from("c-filial"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("12.345.678/0002-76"),
+                authority_unit_id: String::from("sec-saude"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+        ];
+        let clusters = detect_contract_splitting(&branch_contracts);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].contractor_cnpj, "12345678");
+        assert_eq!(clusters[0].below_threshold_contracts_n, 2);
+
+        let mut band_contracts = Vec::new();
+        for i in 0..20 {
+            band_contracts.push(ContractDiagnosticInput {
+                contract_id: format!("loc-{i}"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: format!("1111111100{:02}00", i + 1),
+                authority_unit_id: String::from("sec-educacao"),
+                policy_domain_code: String::from("educacao"),
+                fiscal_year: 2025,
+                total_value_cents: if i < 16 { 45_000_000 } else { 52_000_000 },
+                silence_threshold_cents: 50_000_000,
+            });
+        }
+        let bunch = compute_threshold_bunching(&band_contracts);
+        assert_eq!(bunch.territorial_bunching.len(), 1);
+        assert_eq!(bunch.territorial_bunching[0].territory_id, "br-pe-recife");
+        assert_eq!(bunch.territorial_bunching[0].evaluated_band_n, 20);
+        assert!(bunch.territorial_bunching[0].bunching_alert);
     }
 
     #[test]

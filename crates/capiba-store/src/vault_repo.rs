@@ -59,6 +59,8 @@ pub struct VaultVerificationOut {
     pub ledger_seq: i64,
     pub created_at: String,
     pub reason: String,
+    #[serde(default)]
+    pub externally_anchored: bool,
 }
 
 pub fn temporal_vault_sealing_message(
@@ -388,6 +390,20 @@ pub fn verify_temporal_vault_seal(
         format!("Falha de verificação do cofre temporal: {}.", issues.join("; "))
     };
 
+    let externally_anchored: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM ledger_checkpoints
+                WHERE ?1 BETWEEN seq_start AND seq_end
+                  AND external_anchor_ref IS NOT NULL
+                  AND TRIM(external_anchor_ref) != ''
+            )",
+            [row.ledger_seq],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+
     Ok(VaultVerificationOut {
         seal_id: row.id,
         valid,
@@ -403,5 +419,6 @@ pub fn verify_temporal_vault_seal(
         ledger_seq: row.ledger_seq,
         created_at: row.created_at,
         reason,
+        externally_anchored,
     })
 }

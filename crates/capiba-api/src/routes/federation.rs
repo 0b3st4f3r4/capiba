@@ -19,15 +19,14 @@ use capiba_federation::{
     FederatedCheckpointEnvelope, FederationError, ForkManifest, FrostRound1Request,
     FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
     GuardianNodeInfo, Level1Cue, LocalEmergencyController, PeerAnnouncement, RegimeTag,
-    RetrospectiveAudit, SignedEmergencyLease, SolarReading, SolarState, SuperCheckpointEnvelope,
+    SignedEmergencyLease, SolarReading, SolarState, SuperCheckpointEnvelope,
     aggregate_and_verify_super_checkpoint, build_frost_signing_package,
     ceremony_attempt_key, guardian_frost_round1, guardian_frost_round2, run_distributed_dkg_epoch,
     verify_federated_checkpoint, verify_super_checkpoint,
 };
 use capiba_stoch::core::{
     Bounds, Capacity, ControlTape, Guards, Instrument, MissingSlot, Params,
-    Regime as StochRegime, SCALE, Score, State as StochState, StepReading, Thresholds, Trajectory,
-    diagnose,
+    Regime as StochRegime, SCALE, State as StochState, Thresholds,
 };
 use capiba_stoch::crdt::{ExilePhase, JoinSemilattice, LeontiefEpochState, RehabLattice, RehabPolicy};
 use capiba_store::error::{StoreError, StoreResult};
@@ -780,12 +779,13 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
     }))
 }
 
-fn build_drilldown_retrospective_audit(steps: &[StepReading]) -> Option<RetrospectiveAudit> {
-    if steps.len() < 2 {
-        return None;
-    }
-    let diag = diagnose(&Trajectory::seal(steps));
-    Some(RetrospectiveAudit::from_diagnosis(&diag))
+fn emergency_lease_counts(ledger: &capiba_federation::CustodyLedger, now_epoch: u64) -> (usize, usize) {
+    let Ok(leases) = EmergencyLease::list_from_custody(ledger) else {
+        return (0, 0);
+    };
+    let active = leases.iter().filter(|l| l.is_active(now_epoch)).count();
+    let expired = leases.iter().filter(|l| now_epoch >= l.sunset_epoch).count();
+    (active, expired)
 }
 
 /// `GET /api/federation/audit-drilldown`: drilldown forense `Level2AuditDrilldown` e estado
@@ -802,39 +802,10 @@ pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -
         let (heads, tip_hash) = rt.custody_tip().map_err(ApiError::from)?;
         let care = rt.care_ledger;
         let care_breached = care.vital_floor_breached(200_000);
+        let now_epoch = unix_now_secs();
+        let (active_leases, expired_leases) = emergency_lease_counts(&rt.custody_ledger, now_epoch);
 
-        let vital_ppm = i64::try_from(snap.solar_kappa_scale_millionths.min(1_000_000)).unwrap_or(1_000_000);
-        let gov_ppm = i64::try_from(
-            1_000_000_u64.saturating_sub(snap.fleet_brownout_ratio_millionths.min(1_000_000)),
-        )
-        .unwrap_or(0);
-        let epi_ppm = epistemic_ppm_from_snapshot(&snap);
-        // 1 leitura pontual não fabrica trajetória retrospectiva (`DEC-025`) nem alia `theta_basin` (`DEC-039`).
-        let current_step = StepReading::new(
-            Score::Present(epi_ppm),
-            Score::Present(vital_ppm),
-            Score::Present(gov_ppm),
-            Score::Missing,
-            care_breached,
-            0,
-        );
-        let retrospective_audit = build_drilldown_retrospective_audit(&[current_step]);
-        let retrospective_status = if retrospective_audit.is_some() {
-            "available"
-        } else {
-            "insufficient_trajectory_steps"
-        };
-        let retrospective_audit_json = retrospective_audit.map(|audit| {
-            json!({
-                "binding_axis": audit.binding_axis().map(|a| format!("{a:?}")),
-                "is_absorbed": audit.is_absorbed(),
-                "theta_basin_raw": match audit.theta_basin() {
-                    Score::Present(v) => Some(v),
-                    Score::Missing => None,
-                },
-            })
-        });
-
+        // Leitura pontual isolada sem trajetória >= 2 passos mantém auditoria retrospectiva como Null (`CAP-49-5`, `DEC-025`).
         Ok(json!({
             "node_id": node_id,
             "level2_audit_drilldown": {
@@ -846,14 +817,19 @@ pub async fn federation_audit_drilldown_handler(State(state): State<AppState>) -
                     "reopen_total": heads.reopen_total,
                     "tip_hash": tip_hash,
                 },
-                "retrospective_audit": retrospective_audit_json,
-                "retrospective_audit_status": retrospective_status,
+                "retrospective_audit": Value::Null,
+                "retrospective_audit_status": "insufficient_trajectory_steps",
                 "metrics": metrics_snapshot_json(snap),
             },
             "allostatic_care_ledger": {
                 "w_allostatic": care.w_allostatic(),
                 "s_vital_care": care.s_vital_care(),
                 "vital_floor_breached": care_breached,
+            },
+            "emergency_leases": {
+                "active": active_leases,
+                "expired": expired_leases,
+                "total": active_leases + expired_leases,
             },
         }))
     })
@@ -1253,7 +1229,8 @@ pub async fn emergency_lease_handler(
             .lock()
             .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
         let action = req.action.as_deref().unwrap_or("issue");
-        let now_epoch = req.now_epoch.unwrap_or_else(unix_now_secs);
+        let server_now = unix_now_secs();
+        let now_epoch = req.now_epoch.map_or(server_now, |t| t.max(server_now));
 
         match action {
             "list" => {
@@ -1298,7 +1275,7 @@ pub async fn emergency_lease_handler(
                         )))
                     })?;
                 lease
-                    .renew_and_persist(new_sunset, &sig_arr, &rt.custody_ledger)
+                    .renew_at_and_persist(now_epoch, new_sunset, &sig_arr, &rt.custody_ledger)
                     .map_err(ApiError::from)?;
                 Ok((
                     StatusCode::OK,
@@ -1520,6 +1497,8 @@ pub async fn solar_reading_handler(
         )
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Falha LocalEmergencyController: {e:?}"))))?;
 
+        let (active_leases, expired_leases) = emergency_lease_counts(&rt_ref.custody_ledger, now_ts);
+
         Ok(json!({
             "watchdog": {
                 "state": solar_mode_str(outcome.state),
@@ -1533,6 +1512,11 @@ pub async fn solar_reading_handler(
                 "algedonic_halt": matches!(regime, StochRegime::AlgedonicHalt { .. }),
                 "partial_instrument": true,
                 "fleet_brownout_ratio_millionths": brownout,
+            },
+            "emergency_leases": {
+                "active": active_leases,
+                "expired": expired_leases,
+                "total": active_leases + expired_leases,
             },
             "mtls_peer": peer,
         }))

@@ -13,6 +13,24 @@ import {
 
 const MIN_CONTRACTS_FOR_CONCENTRATION = 5;
 
+function isPncpDisbursementUnknown(c) {
+  return (
+    c?.paid_disbursement_state === "unknown_source_omitted" ||
+    (c?.paid_disbursement_state !== "measured" &&
+      Number(c?.paid_value_brl || 0) === 0 &&
+      /pncp/i.test(String(c?.source_name || "")))
+  );
+}
+
+function formatPaidDisbursementHtml(c, compact = false) {
+  if (isPncpDisbursementUnknown(c)) {
+    return `<strong>Desembolso não informado pela fonte</strong>`;
+  }
+  return compact
+    ? `Pago: <strong>${escapeHtml(formatBrl(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%)`
+    : `Pago: <strong>${escapeHtml(formatBrl(c.paid_value_brl))}</strong> (${escapeHtml(formatNumber(c.paid_pct, "%"))})`;
+}
+
 function parseMoneyToCentsBigInt(c) {
   if (!c || typeof c !== "object") return 0n;
   if (c.total_value_cents !== undefined && c.total_value_cents !== null) {
@@ -236,7 +254,7 @@ export async function loadCapitalTraceability() {
             <div class="item-meta">${escapeHtml(c.object_summary)}</div>
             <div class="item-meta">
               CNPJ: <span class="mono">${escapeHtml(c.contractor_cnpj)}</span> · Órgão: ${escapeHtml(c.authority_name)} ·
-              Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${c.paid_disbursement_state === "unknown_source_omitted" || (c.paid_disbursement_state !== "measured" && Number(c.paid_value_brl || 0) === 0 && /pncp/i.test(String(c.source_name || ""))) ? `<strong>Desembolso não informado pela fonte</strong>` : `Pago: <strong>${escapeHtml(formatBrl(c.paid_value_brl))}</strong> (${escapeHtml(formatNumber(c.paid_pct, "%"))})`}
+              Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${formatPaidDisbursementHtml(c, false)}
             </div>
             <div class="item-meta">Fonte: ${escapeHtml(c.source_name)} · Vigência: ${escapeHtml(c.start_date)}${c.end_date ? ` até ${escapeHtml(c.end_date)}` : ""}</div>
           </li>
@@ -346,6 +364,13 @@ export async function loadSilentHighValueAuditQueue() {
         ? splits.filter((cl) => cl.territory_id === activeTid)
         : splits;
       const bunch = diag.threshold_bunching || null;
+      const localBunch =
+        activeTid && Array.isArray(bunch?.territorial_bunching)
+          ? bunch.territorial_bunching.find((tb) => tb.territory_id === activeTid) || null
+          : null;
+      const scopeBunchAlert = activeTid
+        ? Boolean(localBunch?.bunching_alert)
+        : Boolean(bunch?.bunching_alert);
       const brier = diag.s3star_brier || null;
       const ratePct = ((Number(diag.spot_check_rate_ppm ?? 50_000)) / 10_000).toFixed(1);
       const bunchStr = bunch
@@ -353,9 +378,26 @@ export async function loadSilentHighValueAuditQueue() {
           ? `${(Number(bunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo na banda [80%..120%] (${bunch.just_below_n}/${bunch.evaluated_band_n})${bunch.single_entity_concentration_warning ? " · 1 único fornecedor" : ""}`
           : `Quórum Codd insuficiente na banda [80%..120%] (${bunch.evaluated_band_n}/${bunch.min_quorum})`
         : "Indisponível";
+      const localBunchSuffix = activeTid
+        ? localBunch
+          ? ` · Local (${escapeHtml(activeTid)}): ${(Number(localBunch.just_below_share_ppm) / 10_000).toFixed(1)}% abaixo (${localBunch.just_below_n}/${localBunch.evaluated_band_n})`
+          : ` · Local: sem quórum Codd (n < ${bunch?.min_quorum ?? 20})`
+        : "";
       const fmtBrierPct = (ppm) => `${(Number(ppm ?? 0) / 10_000).toFixed(1)}%`;
+      const spotsSampleHtml = scopedSpots.length
+        ? `<div class="item-meta" style="margin-top:0.25rem;">Amostra Spot-Checks S3*: ${scopedSpots
+            .slice(0, 3)
+            .map(
+              (sp) =>
+                `${escapeHtml(sp.contract_id)} (${escapeHtml(formatBrl(Number(sp.total_value_cents || 0) / 100))} &lt; ${escapeHtml(formatBrl(Number(sp.silence_threshold_cents || 0) / 100))})`
+            )
+            .join(" · ")}</div>`
+        : "";
+      const brierNat = brier
+        ? `${escapeHtml(brier.positive_n ?? 0)} irregularidade(s) em ${escapeHtml(brier.sample_n ?? 0)} vistoria(s) · ${escapeHtml(brier.spot_check_n ?? 0)} spot-checks / ${escapeHtml(brier.targeted_n ?? 0)} direcionadas · ${brier.beats_climatology ? "supera climatologia" : "não supera climatologia"}${brier.spot_check_brier_ppm != null ? ` · BS spot-check=${escapeHtml(fmtBrierPct(brier.spot_check_brier_ppm))}` : ""}`
+        : "";
       const brierStr = brier
-        ? `BS=${escapeHtml(fmtBrierPct(brier.brier_ppm))} · REL=${escapeHtml(fmtBrierPct(brier.reliability_ppm))} · RES=${escapeHtml(fmtBrierPct(brier.resolution_ppm))} · UNC=${escapeHtml(fmtBrierPct(brier.uncertainty_ppm))} (${escapeHtml(brier.positive_n ?? "?")}/${escapeHtml(brier.sample_n)} irregularidades${brier.binary_alert_regime ? ", regime binário ex-ante" : ""}${brier.low_sample_warning ? ", amostra < 10" : ""}${brier.verification_bias_warning ? ", amostra com viés de seleção direcionada" : ""}${brier.lookahead_excluded_n > 0 ? `, ${escapeHtml(brier.lookahead_excluded_n)} excluída(s) por atualização pós-vistoria` : ""})`
+        ? `${brierNat} · BS=${escapeHtml(fmtBrierPct(brier.brier_ppm))} · REL=${escapeHtml(fmtBrierPct(brier.reliability_ppm))} · RES=${escapeHtml(fmtBrierPct(brier.resolution_ppm))} · UNC=${escapeHtml(fmtBrierPct(brier.uncertainty_ppm))}${brier.binary_alert_regime ? " · regime binário ex-ante" : ""}${brier.low_sample_warning ? " · amostra < 10" : ""}${brier.verification_bias_warning ? " · viés de seleção direcionada" : ""}${brier.lookahead_excluded_n > 0 ? ` · ${escapeHtml(brier.lookahead_excluded_n)} excluída(s) pós-vistoria` : ""}`
         : "Sem vistorias S3* concluídas para Murphy Brier";
       const splitsListHtml = scopedSplits.length
         ? `<div class="item-meta" style="margin-top:0.25rem;">Fracionamento (Lei 14.133): ${scopedSplits
@@ -370,15 +412,16 @@ export async function loadSilentHighValueAuditQueue() {
         <li class="item-row" style="border-left:3px solid var(--primary);">
           <div class="item-head">
             <strong>Diagnósticos Ouro S3* (Lakehouse · Época ${escapeHtml(diag.epoch_key)})</strong>
-            <span class="badge ${bunch?.bunching_alert || scopedSplits.length ? "badge-danger" : "badge-primary"}">
+            <span class="badge ${scopeBunchAlert || scopedSplits.length ? "badge-danger" : "badge-primary"}">
               Spot-checks ${escapeHtml(ratePct)}%: ${escapeHtml(scopedSpots.length)} no escopo (${escapeHtml(spotChecks.length)} total)
             </span>
           </div>
           <div class="item-meta">
-            Bunching S3* (global): <strong>${escapeHtml(bunchStr)}</strong> ·
+            Bunching S3* (global): <strong>${escapeHtml(bunchStr)}</strong>${localBunchSuffix} ·
             Clusters de fracionamento: <strong>${escapeHtml(scopedSplits.length)}</strong> (${escapeHtml(splits.length)} total)
           </div>
           <div class="item-meta">Murphy Brier S3* (global): ${brierStr}</div>
+          ${spotsSampleHtml}
           ${splitsListHtml}
         </li>
       `;
@@ -409,7 +452,7 @@ export async function loadSilentHighValueAuditQueue() {
           </div>
           <div class="item-meta">
             CNPJ ${escapeHtml(c.contractor_cnpj)} · Órgão: ${escapeHtml(c.authority_name)} ·
-            Pago: <strong>R$ ${escapeHtml(formatNumber(c.paid_value_brl))}</strong> (${escapeHtml(c.paid_pct)}%) ·
+            ${formatPaidDisbursementHtml(c, true)} ·
             Limiar S3*: <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · 0 relatos / 0 vistorias
           </div>
           <details class="dossier-accordion" style="margin-top:0.5rem;">

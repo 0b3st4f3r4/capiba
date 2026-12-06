@@ -7,6 +7,17 @@ use core::cmp::Ordering;
 
 use crate::math::{narrow_op, OperatorError, UNIT};
 
+/// Which temporal phase of [`Bitemporal`] strictly attains the minimum.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BitemporalPhase {
+    /// Before-the-act safeguards bind strictly lowest.
+    ExAnte,
+    /// At-the-moment / timely channel safeguards bind strictly lowest.
+    Kairos,
+    /// Post-event custody, distinguishability, and auditability bind strictly lowest.
+    ExPost,
+}
+
 /// Three temporal readings of the governance coordinate (before, at the moment,
 /// and after). Their minimum is a temporal responsibility fold over one axis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +47,19 @@ impl Bitemporal {
         self.ex_ante.min(self.kairos).min(self.ex_post)
     }
 
+    /// Identifies the unique phase strictly minimizing `responsibility()`, or `None` on any tie.
+    pub const fn binding_phase(self) -> Option<BitemporalPhase> {
+        if self.ex_ante < self.kairos && self.ex_ante < self.ex_post {
+            Some(BitemporalPhase::ExAnte)
+        } else if self.kairos < self.ex_ante && self.kairos < self.ex_post {
+            Some(BitemporalPhase::Kairos)
+        } else if self.ex_post < self.ex_ante && self.ex_post < self.kairos {
+            Some(BitemporalPhase::ExPost)
+        } else {
+            None
+        }
+    }
+
     /// Reading recorded before the act.
     pub const fn ex_ante(self) -> i64 {
         self.ex_ante
@@ -46,7 +70,8 @@ impl Bitemporal {
         self.kairos
     }
 
-    /// Reading recorded after the act.
+    /// Post-event reading of custody, trace distinguishability, and auditability
+    /// (Cap. 49), kept distinct from raw outcome luck (`Y_{t+1}`, outcome bias).
     pub const fn ex_post(self) -> i64 {
         self.ex_post
     }

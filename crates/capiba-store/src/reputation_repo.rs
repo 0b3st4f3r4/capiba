@@ -795,7 +795,7 @@ pub(crate) type ReputationSignalRow = (String, String, i64, Option<String>, Stri
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn aggregate_reputation_inputs(
     signal_rows: &[(String, String, i64, Option<String>, String)],
-    event_rows: &[(String, String, String)],
+    event_rows: &[(String, String, String, String)],
     now_str: &str,
     window: Option<MetricTimeWindow<'_>>,
     min_quorum: i64,
@@ -819,7 +819,7 @@ pub(crate) fn aggregate_reputation_inputs(
 
 pub(crate) fn aggregate_reputation_inputs_with_created(
     signal_rows: &[ReputationSignalRow],
-    event_rows: &[(String, String, String)],
+    event_rows: &[(String, String, String, String)],
     now_str: &str,
     window: Option<MetricTimeWindow<'_>>,
     min_quorum: i64,
@@ -887,9 +887,9 @@ pub(crate) fn aggregate_reputation_inputs_with_created(
         }
     }
 
-    let mut responses_total = 0_i64;
-    let mut contested_responses = 0_i64;
-    for (ev_kind, resp_kind, ev_created_at) in event_rows {
+    let mut responded_signals: HashSet<&str> = HashSet::new();
+    let mut contested_signals: HashSet<&str> = HashSet::new();
+    for (sig_id, ev_kind, resp_kind, ev_created_at) in event_rows {
         if window.is_some() {
             let Some(ev_dt) = parse_utc_instant(ev_created_at, false) else {
                 continue;
@@ -906,11 +906,13 @@ pub(crate) fn aggregate_reputation_inputs_with_created(
             }
         }
         if ev_kind == "authority_response" && resp_kind == "substantive_response" {
-            responses_total += 1;
+            responded_signals.insert(sig_id.as_str());
         } else if ev_kind == "response_contested_by_community" {
-            contested_responses += 1;
+            contested_signals.insert(sig_id.as_str());
         }
     }
+    let responses_total = responded_signals.len() as i64;
+    let contested_responses = contested_signals.len() as i64;
 
     (
         ReputationInput {
@@ -1102,10 +1104,10 @@ pub(crate) fn compute_metrics_for_signals_windowed(
         TemporalDeltas::default(),
     );
 
-    let mut event_rows: Vec<(String, String, String)> = Vec::new();
+    let mut event_rows: Vec<(String, String, String, String)> = Vec::new();
     if !eligible_ids.is_empty() {
         let mut ev_sql = format!(
-            "SELECT event_kind, COALESCE(response_kind, ''), created_at
+            "SELECT signal_id, event_kind, COALESCE(response_kind, ''), created_at
              FROM authority_events
              WHERE signal_id IN ({JSON_ARRAY_SUBQUERY_SQL})"
         );
@@ -1117,7 +1119,7 @@ pub(crate) fn compute_metrics_for_signals_windowed(
         let mut ev_stmt = conn.prepare(&ev_sql)?;
         event_rows = ev_stmt
             .query_map(params_from_iter(ev_bind.iter()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
     }
@@ -1947,24 +1949,36 @@ pub fn get_reputation_rankings_with_status(
 
             for (cid, cnpj, legal_name, trade_name) in rows {
                 let contracts = list_contracts_with_audit(conn, Some(&cid), None, None, false)?;
-                let first_terr = contracts.first().map(|c| c.territory_id.clone());
-                if let Some(ref allowed) = allowed_scope
-                    && !first_terr.as_deref().is_some_and(|tid| allowed.contains(tid))
-                {
-                    continue;
-                }
+                let matched_terr = if let Some(ref allowed) = allowed_scope {
+                    let Some(m) = contracts.iter().find(|c| allowed.contains(&c.territory_id)) else {
+                        continue;
+                    };
+                    Some(m.territory_id.clone())
+                } else {
+                    contracts.first().map(|c| c.territory_id.clone())
+                };
+                let first_terr = matched_terr;
                 let sids = signal_ids_for_entity(conn, "contractor", &cid)?;
                 let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, None)?;
                 let total_brl =
                     contracts.iter().map(|c| c.total_value_cents).sum::<i64>() as f64 / 100.0;
-                let paid_brl =
-                    contracts.iter().map(|c| c.paid_value_cents).sum::<i64>() as f64 / 100.0;
+                let paid_cents_sum = contracts.iter().map(|c| c.paid_value_cents).sum::<i64>();
+                let paid_brl = paid_cents_sum as f64 / 100.0;
+                let pncp_paid_unknown = paid_cents_sum == 0
+                    && !contracts.is_empty()
+                    && contracts
+                        .iter()
+                        .all(|c| c.source_name.to_ascii_lowercase().contains("pncp"));
                 let has_div = contracts.iter().any(|c| c.capital_divergence_alert);
                 let load = cached_structural_load(conn, &mut load_cache, &first_terr)?;
+                let paid_label = if pncp_paid_unknown {
+                    String::from("desembolso não informado (PNCP)")
+                } else {
+                    format!("R$ {} pago", format_brl_value(paid_brl))
+                };
                 let mut sub = format!(
-                    "CNPJ {cnpj} · {} contrato(s) · R$ {} pago / R$ {}",
+                    "CNPJ {cnpj} · {} contrato(s) · {paid_label} / R$ {}",
                     contracts.len(),
-                    format_brl_value(paid_brl),
                     format_brl_value(total_brl)
                 );
                 if has_div {
@@ -2838,6 +2852,39 @@ mod tests {
             TemporalDeltas::default(),
         );
         assert_eq!(after_grace.overdue_or_escalated, 2);
+
+        // CAP-48-2: múltiplas respostas substantivas no mesmo signal_id contam no máximo 1 vez,
+        // sem inflar `responses_total` com contestação órfã em janela partida (preserva Codd `ApplicableUnknown`).
+        let spam_events = vec![
+            (
+                String::from("sig-late-dec-open"),
+                String::from("authority_response"),
+                String::from("substantive_response"),
+                String::from("2025-01-03T10:00:00Z"),
+            ),
+            (
+                String::from("sig-late-dec-open"),
+                String::from("authority_response"),
+                String::from("substantive_response"),
+                String::from("2025-01-03T11:00:00Z"),
+            ),
+            (
+                String::from("sig-grace-old"),
+                String::from("response_contested_by_community"),
+                String::new(),
+                String::from("2025-01-04T09:00:00Z"),
+            ),
+        ];
+        let (dedup_rep, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &spam_events,
+            "2025-01-05T12:00:00Z",
+            win_day5,
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(dedup_rep.responses_total, 1);
+        assert_eq!(dedup_rep.contested_responses, 1);
 
         // `build_subunit_dispersion_json` expõe quórum vs sinais e cobertura Manski (`DEC-075`)
         let mut floors = vec![

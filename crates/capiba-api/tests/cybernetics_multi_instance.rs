@@ -1226,19 +1226,52 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
     .await;
     assert_ne!(st_insuff, StatusCode::OK, "< 3 ML-DSA-65 cosigs must fail");
 
-    // 7. Constitutional governance: EmergencyLease separation of powers
+    // 7. Constitutional governance: EmergencyLease separation of powers + Brake 3 (`CAP-50-2`)
+    let server_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_800_000_000);
+    let issued_epoch = server_now.saturating_sub(10);
+    let sunset_epoch = server_now + 300;
+    let new_sunset = server_now + 600;
     let cust_sk = SigningKey::from_bytes(&[81_u8; 32]);
     let forum_sk = SigningKey::from_bytes(&[82_u8; 32]);
     let lease = EmergencyLease::new(
         [0x77_u8; 32],
-        100,
-        200,
+        issued_epoch,
+        sunset_epoch,
         1,
         cust_sk.verifying_key().to_bytes(),
         forum_sk.verifying_key().to_bytes(),
     )
     .expect("lease");
     let signed_lease = SignedEmergencyLease::sign(lease, &cust_sk, &forum_sk).expect("signed");
+
+    // Server clock floor blocks forged past `now_epoch` on an already-expired lease
+    let backdated_lease = EmergencyLease::new(
+        [0x78_u8; 32],
+        100,
+        200,
+        1,
+        cust_sk.verifying_key().to_bytes(),
+        forum_sk.verifying_key().to_bytes(),
+    )
+    .expect("backdated lease");
+    let signed_backdated =
+        SignedEmergencyLease::sign(backdated_lease, &cust_sk, &forum_sk).expect("signed backdated");
+    let (st, _, _) = send(
+        &guardian_apps[0],
+        Method::POST,
+        "/api/federation/emergency-lease",
+        &mtls_hdrs,
+        Some(json!({
+            "action": "issue",
+            "now_epoch": 120,
+            "signed_lease": signed_backdated
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "forged past now_epoch must not validate expired lease");
 
     // Reject self-issued lease (external_forum_pk == custodian_pk)
     let mut bad_lease = signed_lease.clone();
@@ -1250,7 +1283,7 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
         &mtls_hdrs,
         Some(json!({
             "action": "issue",
-            "now_epoch": 120,
+            "now_epoch": server_now,
             "signed_lease": bad_lease
         })),
     )
@@ -1264,15 +1297,15 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
         &mtls_hdrs,
         Some(json!({
             "action": "issue",
-            "now_epoch": 120,
+            "now_epoch": server_now,
             "signed_lease": signed_lease
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "lease issue failed: {lease_res}");
 
-    // Custodian self-renewal rejected; external forum renewal accepted
-    let renew_msg = lease.renewal_message(300);
+    // Custodian self-renewal rejected; active external forum renewal accepted
+    let renew_msg = lease.renewal_message(new_sunset);
     let self_sig = hex::encode(cust_sk.sign(&renew_msg).to_bytes());
     let (st, _, _) = send(
         &guardian_apps[0],
@@ -1282,9 +1315,9 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
         Some(json!({
             "action": "renew",
             "lease_id_hex": hex::encode([0x77_u8; 32]),
-            "new_sunset_epoch": 300,
+            "new_sunset_epoch": new_sunset,
             "external_counter_sig_hex": self_sig,
-            "now_epoch": 150
+            "now_epoch": server_now
         })),
     )
     .await;
@@ -1299,14 +1332,36 @@ async fn p3_mtls_networked_frost_3of5_super_checkpoint_and_constitutional_govern
         Some(json!({
             "action": "renew",
             "lease_id_hex": hex::encode([0x77_u8; 32]),
-            "new_sunset_epoch": 300,
+            "new_sunset_epoch": new_sunset,
             "external_counter_sig_hex": forum_sig,
-            "now_epoch": 250
+            "now_epoch": server_now
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "forum renew failed: {renew_ok}");
     assert_eq!(renew_ok["is_active"], true);
+
+    // Expired lease cannot be renewed past sunset (Constitutional Brake 3)
+    let expired_target = new_sunset + 300;
+    let lease_after_first_renew = serde_json::from_value::<EmergencyLease>(renew_ok["lease"].clone())
+        .expect("lease from response");
+    let expired_msg = lease_after_first_renew.renewal_message(expired_target);
+    let expired_sig = hex::encode(forum_sk.sign(&expired_msg).to_bytes());
+    let (st, _, _) = send(
+        &guardian_apps[0],
+        Method::POST,
+        "/api/federation/emergency-lease",
+        &mtls_hdrs,
+        Some(json!({
+            "action": "renew",
+            "lease_id_hex": hex::encode([0x77_u8; 32]),
+            "new_sunset_epoch": expired_target,
+            "external_counter_sig_hex": expired_sig,
+            "now_epoch": new_sunset + 10
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expired emergency lease must escalate instead of renewing");
 
     // 8. AllostaticCareLedger + SolarWatchdogEngine + LocalEmergencyController under 75% brownout
     let (st, _, care_res) = send(

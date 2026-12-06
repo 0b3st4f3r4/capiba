@@ -680,7 +680,25 @@ fn load_facility_counts_by_surface(
     conn: &Connection,
     territory_id: &str,
 ) -> StoreResult<(i64, i64, i64)> {
-    conn.query_row(
+    let has_metadata_col = {
+        let mut pragma = conn.prepare("PRAGMA table_info(public_facilities)")?;
+        let cols: Vec<String> = pragma
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "metadata_json")
+    };
+    let school_expr = if has_metadata_col {
+        "COALESCE(SUM(CASE
+            WHEN facility_type IN ('school', 'daycare')
+             AND COALESCE(
+                 CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operational_status') END,
+                 'ativa'
+             ) NOT IN ('paralisada', 'extinta')
+            THEN 1 ELSE 0 END), 0)"
+    } else {
+        "COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0)"
+    };
+    let sql = format!(
         "WITH RECURSIVE territory_subtree(id) AS (
             SELECT id FROM territories WHERE id = ?1
             UNION ALL
@@ -688,14 +706,13 @@ fn load_facility_counts_by_surface(
          )
          SELECT
             COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0),
+            {school_expr},
             COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)
          FROM public_facilities
-         WHERE territory_id IN (SELECT id FROM territory_subtree)",
-        [territory_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .map_err(Into::into)
+         WHERE territory_id IN (SELECT id FROM territory_subtree)"
+    );
+    conn.query_row(&sql, [territory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(Into::into)
 }
 
 fn build_fiscal_solvency(
@@ -1469,5 +1486,27 @@ mod tests {
         );
         let far = collect_threshold_penumbra_axes(Some(200_000), Some(900_000), Some(620_000));
         assert!(far.is_empty());
+    }
+
+    #[test]
+    fn facility_counts_exclude_paralisada_and_extinta_schools_while_keeping_legacy_json() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE territories (id TEXT PRIMARY KEY, parent_id TEXT);
+             CREATE TABLE public_facilities (id TEXT PRIMARY KEY, territory_id TEXT, facility_type TEXT, metadata_json TEXT);
+             INSERT INTO territories (id, parent_id) VALUES ('t1', NULL);
+             INSERT INTO public_facilities VALUES
+               ('s1', 't1', 'school', '{\"operational_status\":\"ativa\"}'),
+               ('s2', 't1', 'daycare', '{}'),
+               ('s3', 't1', 'school', '{\"operational_status\":\"paralisada\"}'),
+               ('s4', 't1', 'daycare', '{\"operational_status\":\"extinta\"}'),
+               ('u1', 't1', 'ubs', '{\"operational_status\":\"extinta\"}'),
+               ('c1', 't1', 'cultural_space', '{}');",
+        )
+        .expect("seed");
+        let (health, schools, cultural) = load_facility_counts_by_surface(&conn, "t1").expect("counts");
+        assert_eq!(health, 1);
+        assert_eq!(schools, 2, "only ativa + legacy empty metadata schools must be counted");
+        assert_eq!(cultural, 1);
     }
 }

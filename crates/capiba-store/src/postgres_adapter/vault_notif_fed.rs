@@ -964,6 +964,20 @@ impl VaultStorePort for PostgresCivicStore {
                 )
             };
 
+            let externally_anchored = client
+                .query_one(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM ledger_checkpoints
+                        WHERE $1 BETWEEN seq_start AND seq_end
+                          AND external_anchor_ref IS NOT NULL
+                          AND BTRIM(external_anchor_ref) <> ''
+                    )",
+                    &[&ledger_seq],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+                .unwrap_or(false);
+
             Ok(VaultVerificationOut {
                 seal_id: id,
                 valid,
@@ -979,6 +993,7 @@ impl VaultStorePort for PostgresCivicStore {
                 ledger_seq,
                 created_at,
                 reason,
+                externally_anchored,
             })
         })
     }

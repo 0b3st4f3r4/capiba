@@ -218,6 +218,19 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "bad sig should 401: {bad_vault}");
 
+    // CAP-49-4: future valid_ts (> tx_ts) is rejected with 400 BEFORE consuming nonce
+    let future_payload = json!({
+        "evidence_sha256": evidence_sha,
+        "territory_id": "br-pe-recife-ibura",
+        "category": category,
+        "sealing_pubkey_hex": author_pk_hex,
+        "sealing_signature_hex": sig_hex,
+        "nonce": nonce,
+        "valid_ts": 4_102_444_800_u64
+    });
+    let (st, future_res) = send(&app, Method::POST, "/api/vault/seal", None, Some(future_payload)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "future valid_ts must 400 without consuming nonce: {future_res}");
+
     // Valid anonymous seal (NO Authorization header!) -> 201 Created
     let valid_payload = json!({
         "evidence_sha256": evidence_sha,
@@ -225,13 +238,17 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
         "category": category,
         "sealing_pubkey_hex": author_pk_hex,
         "sealing_signature_hex": sig_hex,
-        "nonce": nonce
+        "nonce": nonce,
+        "valid_ts": 1_700_000_000_u64
     });
     let (st, seal_res) = send(&app, Method::POST, "/api/vault/seal", None, Some(valid_payload.clone())).await;
     assert_eq!(st, StatusCode::CREATED, "vault seal failed: {seal_res}");
     let seal_id = seal_res["seal_id"].as_str().expect("seal_id").to_owned();
     assert_eq!(seal_res["evidence_sha256"], evidence_sha);
     assert!(seal_res["ledger_seq"].as_i64().unwrap() >= 1);
+    assert!(seal_res["custody_seq"].as_u64().unwrap() >= 1);
+    assert_eq!(seal_res["valid_ts"].as_u64(), Some(1_700_000_000));
+    assert!(seal_res["tx_ts"].as_u64().unwrap() >= 1_700_000_000);
     assert!(seal_res["pqc_signature"]["ml_dsa_65_signature_hex"].is_string());
 
     // Confirm zero PII in receipt JSON
@@ -259,6 +276,8 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     assert_eq!(ver_res["pqc_signature_valid"], true);
     assert_eq!(ver_res["ledger_present"], true);
     assert_eq!(ver_res["fields_consistent"], true);
+    assert_eq!(ver_res["custody_mirrored"], true);
+    assert!(ver_res["externally_anchored"].is_boolean());
 
     // 2. GET /api/signals/{id}/dispatch-pack (with Top-3 legislators + v_struct vs v_op + legal_packs)
     let (st, pack) = send(

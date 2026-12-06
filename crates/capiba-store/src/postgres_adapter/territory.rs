@@ -454,12 +454,12 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
         TemporalDeltas::default(),
     );
 
-    let mut event_rows: Vec<(String, String, String)> = Vec::new();
+    let mut event_rows: Vec<(String, String, String, String)> = Vec::new();
     if !eligible_ids.is_empty() {
         let raw_ev_rows = if let Some(auth_id) = authority_filter.filter(|s| !s.trim().is_empty()) {
             client
                 .query(
-                    "SELECT event_kind, COALESCE(response_kind, ''), created_at
+                    "SELECT signal_id, event_kind, COALESCE(response_kind, ''), created_at
                      FROM authority_events
                      WHERE signal_id = ANY($1) AND authority_unit_id = $2",
                     &[&eligible_ids, &auth_id],
@@ -469,7 +469,7 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
         } else {
             client
                 .query(
-                    "SELECT event_kind, COALESCE(response_kind, ''), created_at
+                    "SELECT signal_id, event_kind, COALESCE(response_kind, ''), created_at
                      FROM authority_events
                      WHERE signal_id = ANY($1)",
                     &[&eligible_ids],
@@ -479,7 +479,7 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
         };
         event_rows = raw_ev_rows
             .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
             .collect();
     }
 
@@ -852,7 +852,13 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
              )
              SELECT
                 COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0)::BIGINT,
-                COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0)::BIGINT,
+                COALESCE(SUM(CASE
+                    WHEN facility_type IN ('school', 'daycare')
+                     AND COALESCE(
+                         CASE WHEN metadata_json LIKE '{%' THEN (metadata_json::jsonb ->> 'operational_status') END,
+                         'ativa'
+                     ) NOT IN ('paralisada', 'extinta')
+                    THEN 1 ELSE 0 END), 0)::BIGINT,
                 COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)::BIGINT
              FROM public_facilities
              WHERE territory_id IN (SELECT id FROM territory_subtree)",
@@ -3640,12 +3646,14 @@ impl TerritoryStorePort for PostgresCivicStore {
                             false,
                         )
                         .await?;
-                        let first_terr = contracts.first().map(|c| c.territory_id.clone());
-                        if let Some(ref allowed) = allowed_scope
-                            && !first_terr.as_deref().is_some_and(|tid| allowed.contains(tid))
-                        {
-                            continue;
-                        }
+                        let first_terr = if let Some(ref allowed) = allowed_scope {
+                            let Some(m) = contracts.iter().find(|c| allowed.contains(&c.territory_id)) else {
+                                continue;
+                            };
+                            Some(m.territory_id.clone())
+                        } else {
+                            contracts.first().map(|c| c.territory_id.clone())
+                        };
                         let sids = pg_signal_ids_for_entity(&client, "contractor", &cid).await?;
                         let m =
                             pg_compute_metrics_for_signals(&client, &sids, &now_str, mq, true, None)
@@ -3653,15 +3661,24 @@ impl TerritoryStorePort for PostgresCivicStore {
                         let total_brl =
                             contracts.iter().map(|c| c.total_value_cents).sum::<i64>() as f64
                                 / 100.0;
-                        let paid_brl =
-                            contracts.iter().map(|c| c.paid_value_cents).sum::<i64>() as f64 / 100.0;
+                        let paid_cents_sum = contracts.iter().map(|c| c.paid_value_cents).sum::<i64>();
+                        let paid_brl = paid_cents_sum as f64 / 100.0;
+                        let pncp_paid_unknown = paid_cents_sum == 0
+                            && !contracts.is_empty()
+                            && contracts
+                                .iter()
+                                .all(|c| c.source_name.to_ascii_lowercase().contains("pncp"));
                         let has_div = contracts.iter().any(|c| c.capital_divergence_alert);
                         let load =
                             pg_cached_structural_load(&client, &mut load_cache, &first_terr).await?;
+                        let paid_label = if pncp_paid_unknown {
+                            String::from("desembolso não informado (PNCP)")
+                        } else {
+                            format!("R$ {} pago", format_brl_value(paid_brl))
+                        };
                         let mut sub = format!(
-                            "CNPJ {cnpj} · {} contrato(s) · R$ {} pago / R$ {}",
+                            "CNPJ {cnpj} · {} contrato(s) · {paid_label} / R$ {}",
                             contracts.len(),
-                            format_brl_value(paid_brl),
                             format_brl_value(total_brl)
                         );
                         if has_div {

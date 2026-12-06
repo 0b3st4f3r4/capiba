@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use capiba_core::capital::{
-    ContractAuditInput, ObservabilityStatus, effective_high_value_silence_cents,
-    evaluate_contract_audit_with_threshold,
+    ContractAuditInput, ObservabilityStatus, PaidDisbursementState,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::reputation::{
@@ -2553,7 +2553,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                            AND s.created_at <= f.created_at),
                         f.created_at,
                         pc.id,
-                        COALESCE(pc.updated_at, '')
+                        COALESCE(pc.updated_at, ''),
+                        COALESCE(pc.source_name, '')
                  FROM field_audits_s3star f
                  JOIN public_contracts pc ON pc.id = f.contract_id
                  JOIN contractors c ON c.id = pc.contractor_id
@@ -2562,6 +2563,52 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 &[],
             )
             .await?;
+        let cp_rows = db
+            .query_rows_async(
+                "SELECT COALESCE(created_at, ''), COALESCE(merkle_root, '')
+                 FROM ledger_checkpoints
+                 ORDER BY seq_end ASC",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+        let norm_iso_19 = |raw: &str| -> String {
+            let t = raw.trim();
+            t.get(..19).unwrap_or(t).replace(' ', "T")
+        };
+        let mut checkpoints: Vec<(String, String)> = Vec::with_capacity(cp_rows.len());
+        for cr in &cp_rows {
+            let ca = cr.get_string(0)?;
+            let mr = cr.get_string(1)?;
+            let root16 = mr.trim().get(..16).unwrap_or(mr.trim()).to_owned();
+            if !root16.is_empty() {
+                checkpoints.push((norm_iso_19(&ca), root16));
+            }
+        }
+        // Ancora constante por mês calendário `ym` usando o último checkpoint selado ANTES
+        // da abertura do mês (`cym < ym`), preservando reprodutibilidade e zero lookahead (`P1-4C1`).
+        let anchor_ym_epoch = |ym: &str| -> String {
+            let found_root = checkpoints
+                .iter()
+                .rev()
+                .find(|(ca_norm, _)| ca_norm.get(..7).is_some_and(|cym| cym < ym))
+                .map(|(_, r)| r.as_str());
+            match found_root {
+                Some(r) => format!("{ym}|{r}"),
+                None => String::from(ym),
+            }
+        };
+        let prev_ym = |ym: &str| -> String {
+            if ym.len() >= 7
+                && let (Ok(y), Ok(m)) = (ym[..4].parse::<i32>(), ym[5..7].parse::<u32>())
+            {
+                if m > 1 {
+                    return format!("{y:04}-{:02}", m - 1);
+                }
+                return format!("{:04}-12", y - 1);
+            }
+            String::from(ym)
+        };
         let cal_today_iso = utc_now_iso();
         let cal_today_ymd = cal_today_iso.get(..10).filter(|s| s.is_ascii()).unwrap_or("2026-01-01");
         let mut cal_samples: Vec<BinaryCalibrationSample> = Vec::with_capacity(cal_rows.len());
@@ -2579,12 +2626,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let audit_created_at = r.get_string(9)?;
             let contract_id = r.get_string(10)?;
             let pc_updated_at = r.get_string(11)?;
-            // P1-3B3: Exclui contratos alterados após `f.created_at` para evitar vazamento financeiro retroativo no Brier S3*.
-            let pc_norm = pc_updated_at.trim().get(..19).unwrap_or(pc_updated_at.trim());
-            let audit_norm = audit_created_at
-                .trim()
-                .get(..19)
-                .unwrap_or(audit_created_at.trim());
+            let pc_source_name = r.get_string(12)?;
+            // P1-3B3 / P1-4C1: normaliza ambos os timestamps ISO-19 com `'T'` antes de comparar.
+            let pc_norm = norm_iso_19(&pc_updated_at);
+            let audit_norm = norm_iso_19(&audit_created_at);
             if !pc_norm.is_empty() && !audit_norm.is_empty() && pc_norm > audit_norm {
                 lookahead_excluded_n += 1;
                 continue;
@@ -2594,9 +2639,16 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .get(..10)
                 .filter(|s| s.is_ascii())
                 .unwrap_or(cal_today_ymd);
+            let audit_ym = audit_ymd.get(..7).unwrap_or("2026-01");
             let thr = territory_threshold(&tid);
-            // Previsão binária ex-ante determinística (`SCALE` vs `0`) sem pesos sintéticos (`DEC-037(c)`).
-            let ex_ante = evaluate_contract_audit_with_threshold(
+            let disb_state =
+                if paid_cents == 0 && pc_source_name.to_ascii_lowercase().contains("pncp") {
+                    PaidDisbursementState::UnknownSourceOmitted
+                } else {
+                    PaidDisbursementState::Measured
+                };
+            // Previsão binária ex-ante determinística (`SCALE` vs `0`) sem pesos sintéticos (`DEC-037(c)`, `CAP-48-3`).
+            let ex_ante = evaluate_contract_audit_with_disbursement(
                 ContractAuditInput {
                     initial_value_cents: initial_cents,
                     amendments_value_cents: amendments_cents,
@@ -2608,21 +2660,28 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     field_audit_irregularities: 0,
                 },
                 thr,
+                disb_state,
             );
             let cmeta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
-            let ex_ante_alert = matches!(
-                ex_ante.observability_status,
-                ObservabilityStatus::DivergenceAlert | ObservabilityStatus::UnverifiedHighValueSilence
-            ) || has_active_sanction_as_of(&cmeta_val, audit_ymd);
+            let ex_ante_alert = matches!(ex_ante.observability_status, ObservabilityStatus::DivergenceAlert)
+                || has_active_sanction_as_of(&cmeta_val, audit_ymd);
+            let prev_audit_ym = prev_ym(audit_ym);
+            let spot_key_curr = anchor_ym_epoch(audit_ym);
+            let spot_key_prev = anchor_ym_epoch(&prev_audit_ym);
             let is_spot_check = ex_ante.total_value_cents > 0
                 && ex_ante.total_value_cents < thr
                 && !ex_ante_alert
-                && capiba_core::capital::is_s3star_random_spot_check(
+                && (capiba_core::capital::is_s3star_random_spot_check(
                     &contract_id,
                     &tid,
-                    audit_ymd,
+                    &spot_key_curr,
                     DEFAULT_SPOT_CHECK_RATE_PPM,
-                );
+                ) || capiba_core::capital::is_s3star_random_spot_check(
+                    &contract_id,
+                    &tid,
+                    &spot_key_prev,
+                    DEFAULT_SPOT_CHECK_RATE_PPM,
+                ));
             cal_samples.push(BinaryCalibrationSample {
                 forecast_ppm: if ex_ante_alert {
                     capiba_core::reputation::SCALE
@@ -2636,10 +2695,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 is_spot_check,
             });
         }
-        let epoch_key = now.get(..10).unwrap_or("2026-01-01");
+        let report_ym = now.get(..7).unwrap_or("2026-01");
+        let epoch_key = anchor_ym_epoch(report_ym);
         let rep = build_gold_diagnostics_report_with_excluded(
             &diag_contracts,
-            epoch_key,
+            &epoch_key,
             DEFAULT_SPOT_CHECK_RATE_PPM,
             &cal_samples,
             lookahead_excluded_n,

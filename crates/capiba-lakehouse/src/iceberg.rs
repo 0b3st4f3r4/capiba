@@ -19,7 +19,7 @@ use capiba_stoch::core::{
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 use capiba_stoch::math::CoddValue;
-use capiba_stoch::math::governance::Bitemporal;
+use capiba_stoch::math::governance::{Bitemporal, BitemporalPhase};
 use capiba_stoch::math::paraconsistent::AnnotatedEvidence;
 use capiba_store::ports::BoxFuture;
 use chrono::Utc;
@@ -256,6 +256,8 @@ pub struct GoldTerritorySnapshot {
     pub bitemporal_kairos_ppm: Option<i64>,
     #[serde(default)]
     pub bitemporal_ex_post_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_binding_phase: Option<String>,
     pub lpa_mu_ppm: i64,
     pub lpa_lambda_ppm: i64,
     pub lpa_certainty_ppm: i64,
@@ -344,6 +346,8 @@ pub struct TrajectoryPoint {
     pub bitemporal_kairos_ppm: Option<i64>,
     #[serde(default)]
     pub bitemporal_ex_post_ppm: Option<i64>,
+    #[serde(default)]
+    pub bitemporal_binding_phase: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,19 +1087,25 @@ impl FileIcebergCatalog {
                     .clamp(0, SCALE)
                 })
             });
-            let bitemporal_responsibility_ppm = match (ex_ante, kairos, ex_post_min) {
-                (Some(a), Some(k), Some(p)) => Bitemporal::new(a, k, p)
-                    .ok()
-                    .map(Bitemporal::responsibility),
+            let bitemporal_parsed = match (ex_ante, kairos, ex_post_min) {
+                (Some(a), Some(k), Some(p)) => Bitemporal::new(a, k, p).ok(),
                 _ => None,
             };
+            let bitemporal_responsibility_ppm =
+                bitemporal_parsed.map(Bitemporal::responsibility);
+            let bitemporal_binding_phase = bitemporal_parsed
+                .and_then(Bitemporal::binding_phase)
+                .map(|phase| {
+                    String::from(match phase {
+                        BitemporalPhase::ExAnte => "ex_ante",
+                        BitemporalPhase::Kairos => "kairos",
+                        BitemporalPhase::ExPost => "ex_post",
+                    })
+                });
 
-            let s_gov_ppm = match (s_gov_base, bitemporal_responsibility_ppm) {
-                (Some(g), Some(bt)) => Some(g.min(bt)),
-                (Some(g), None) => Some(g),
-                (None, Some(bt)) => Some(bt),
-                (None, None) => None,
-            };
+            // `CAP-49-2` (`DEC-026`): mantém `s_gov_ppm` estritamente igual à coordenada institucional base,
+            // desacoplado da responsabilidade bitemporal/execução fiscal (diagnóstico ortogonal separado).
+            let s_gov_ppm = s_gov_base;
 
             // Deriva Level1Cue conforme `DEC-040(a)` (sem AlgedonicHalt retrospectivo) e `DEC-056` (sem clonagem 3->7).
             let vital_floor_breached = s_vital_ppm.is_some_and(|v| v < 500_000);
@@ -1193,6 +1203,7 @@ impl FileIcebergCatalog {
                 bitemporal_ex_ante_ppm: ex_ante,
                 bitemporal_kairos_ppm: kairos,
                 bitemporal_ex_post_ppm: ex_post_min,
+                bitemporal_binding_phase,
                 lpa_mu_ppm: lpa.mu(),
                 lpa_lambda_ppm: lpa.lambda(),
                 lpa_certainty_ppm: lpa.certainty_degree(),
@@ -1277,6 +1288,7 @@ impl FileIcebergCatalog {
                         bitemporal_ex_ante_ppm: None,
                         bitemporal_kairos_ppm: None,
                         bitemporal_ex_post_ppm: None,
+                        bitemporal_binding_phase: None,
                     },
                 );
             }
@@ -1362,10 +1374,17 @@ impl FileIcebergCatalog {
             pt.bitemporal_ex_ante_ppm = loa;
             pt.bitemporal_kairos_ppm = ctr;
             pt.bitemporal_ex_post_ppm = ex_post;
-            if let (Some(a), Some(k), Some(p)) = (loa, ctr, ex_post) {
-                pt.bitemporal_responsibility_ppm = Bitemporal::new(a, k, p)
-                    .ok()
-                    .map(Bitemporal::responsibility);
+            if let (Some(a), Some(k), Some(p)) = (loa, ctr, ex_post)
+                && let Ok(bt) = Bitemporal::new(a, k, p)
+            {
+                pt.bitemporal_responsibility_ppm = Some(bt.responsibility());
+                pt.bitemporal_binding_phase = bt.binding_phase().map(|phase| {
+                    String::from(match phase {
+                        BitemporalPhase::ExAnte => "ex_ante",
+                        BitemporalPhase::Kairos => "kairos",
+                        BitemporalPhase::ExPost => "ex_post",
+                    })
+                });
             }
         }
 
@@ -1684,6 +1703,9 @@ mod tests {
         assert_eq!(gold_now[0].bitemporal_kairos_ppm, Some(900_000));
         assert_eq!(gold_now[0].bitemporal_ex_post_ppm, Some(400_000));
         assert_eq!(gold_now[0].bitemporal_responsibility_ppm, Some(400_000));
+        assert_eq!(gold_now[0].bitemporal_binding_phase.as_deref(), Some("ex_post"));
+        // CAP-49-2: s_gov_ppm permanece desacoplado da sorte moral fiscal (valor base = 780_000, nao 400_000)
+        assert_eq!(gold_now[0].s_gov_ppm, Some(780_000));
         assert!(gold_now[0].lpa_overdetermined);
         assert_eq!(gold_now[0].lpa_contradiction_ppm, 300_000);
         assert!(gold_now[0].trajectory_absorbed);
@@ -2136,6 +2158,7 @@ mod tests {
         assert_eq!(gold[0].bitemporal_kairos_ppm, Some(860_000));
         assert_eq!(gold[0].bitemporal_ex_post_ppm, Some(900_000));
         assert_eq!(gold[0].bitemporal_responsibility_ppm, Some(860_000));
+        assert_eq!(gold[0].bitemporal_binding_phase, None);
         assert_eq!(gold[0].s_gov_ppm, Some(860_000));
         assert!(!gold[0].is_provisional);
         assert_eq!(gold[0].population_n, Some(50_000));

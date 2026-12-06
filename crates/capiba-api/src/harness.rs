@@ -19,6 +19,7 @@ use capiba_core::harness::{
 };
 use capiba_core::privacy::OFFICIAL_REDIRECT_MESSAGE;
 use capiba_core::sha256::sha256_hex;
+use capiba_lakehouse::diagnostics::GoldDiagnosticsReport;
 use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::EpistemicBlindSpotOut;
@@ -93,6 +94,12 @@ pub struct HarnessReport {
     pub survival_clock: SurvivalClockAssessment,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
     pub equivocation_certificates: Vec<EquivocationCertificateOut>,
+    #[serde(default)]
+    pub distinct_verified_refs_count: usize,
+    #[serde(default)]
+    pub echo_claims_count: usize,
+    #[serde(default)]
+    pub fde_conflict_omission_appended: bool,
     pub receipt_sha256: String,
 }
 
@@ -894,6 +901,92 @@ fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_seal_error_note: boo
     bundle.regime = regime;
 }
 
+/// Injeta alertas do [`GoldDiagnosticsReport`] estritamente como contexto lateral read-only
+/// (`archive_gaps`, `fde_conflicts`, `context_lines`), sem alterar `site_scores` nem `s_gov_ppm` (`CAP-48-5`).
+pub fn enrich_bundle_with_gold_diagnostics(
+    bundle: &mut EvidenceBundle,
+    diag: &GoldDiagnosticsReport,
+) {
+    let tid_filter = bundle.territory_id.as_deref();
+    let scoped_splits: Vec<_> = diag
+        .splitting_clusters
+        .iter()
+        .filter(|cl| tid_filter.is_none_or(|t| cl.territory_id == t))
+        .collect();
+    let local_bunch = tid_filter.and_then(|t| {
+        diag.threshold_bunching
+            .territorial_bunching
+            .iter()
+            .find(|tb| tb.territory_id == t)
+    });
+    let bunch_alert = match tid_filter {
+        Some(_) => local_bunch.is_some_and(|b| b.bunching_alert),
+        None => diag.threshold_bunching.bunching_alert,
+    };
+    let brier_weak = diag
+        .s3star_brier
+        .as_ref()
+        .is_some_and(|b| !b.beats_climatology || b.verification_bias_warning);
+
+    if scoped_splits.is_empty() && !bunch_alert && !brier_weak {
+        return;
+    }
+
+    let dref = String::from("DIAG:s3star");
+    if bundle.valid_ref_ids.insert(dref.clone()) {
+        let diag_is_both = !scoped_splits.is_empty() || bunch_alert;
+        let fde_state = if diag_is_both {
+            FdeState::Both
+        } else {
+            FdeState::Neither
+        };
+        bundle.sources_consulted.push(EvidenceSourceRef {
+            ref_id: dref.clone(),
+            label: format!("Diagnósticos Ouro S3* (época {})", diag.epoch_key),
+            fde: String::from(fde_state.as_str()),
+            sha256: None,
+        });
+        if diag_is_both {
+            bundle.fde_summary.both_conflicts += 1;
+        } else {
+            bundle.fde_summary.neither_gaps += 1;
+        }
+    }
+
+    if !scoped_splits.is_empty() {
+        bundle.fde_conflicts.push(format!(
+            "Fracionamento S3* detectado em {} cluster(s) por cnpj_root_8 (época {}).",
+            scoped_splits.len(),
+            diag.epoch_key
+        ));
+    }
+    if bunch_alert {
+        bundle.fde_conflicts.push(format!(
+            "Alerta de bunching na banda [80%..120%] do limiar S3* (época {}).",
+            diag.epoch_key
+        ));
+    }
+    if let Some(ref brier) = diag.s3star_brier {
+        if !brier.beats_climatology {
+            bundle.archive_gaps.push(format!(
+                "Brier S3* (BS={} ppm >= UNC={} ppm ou RES=0) ainda não supera climatologia; calibração de alertas em quarentena.",
+                brier.brier_ppm, brier.uncertainty_ppm
+            ));
+        } else if brier.verification_bias_warning {
+            bundle.archive_gaps.push(format!(
+                "Brier S3* inclui {} vistoria(s) direcionada(s) além de {} spot-check(s) aleatório(s) (risco de viés de verificação).",
+                brier.targeted_n, brier.spot_check_n
+            ));
+        }
+    }
+    bundle.context_lines.push(format!(
+        "[{dref}] clusters_fracionamento={}, bunching_alert={}, brier_beats_climatology={:?}",
+        scoped_splits.len(),
+        bunch_alert,
+        diag.s3star_brier.as_ref().map(|b| b.beats_climatology)
+    ));
+}
+
 /// Enriquece `EvidenceBundle` via busca híbrida BM25 + vetorial no Lakehouse sob as 4 travas
 /// estocológicas (Zero PII, `NoGroundedEvidence` -> `FdeState::Neither`, Stevens Ordinal e
 /// `EmbeddingSpec` selado no `receipt_sha256`), sem jamais alterar `step(&State)` ou `Leontief`.
@@ -1150,6 +1243,7 @@ pub fn verify_llm_output(
         for c in structured.claims {
             let mut verified = true;
             let mut kept_refs = Vec::new();
+            let mut claim_seen_refs: HashSet<String> = HashSet::new();
             let mut had_invalid_ref = false;
             for r in c.source_refs {
                 let r_trim = r.trim().to_owned();
@@ -1157,7 +1251,9 @@ pub fn verify_llm_output(
                     continue;
                 }
                 if bundle.valid_ref_ids.contains(&r_trim) {
-                    kept_refs.push(r_trim);
+                    if claim_seen_refs.insert(r_trim.clone()) {
+                        kept_refs.push(r_trim);
+                    }
                 } else {
                     verified = false;
                     had_invalid_ref = true;
@@ -1226,6 +1322,28 @@ pub fn verify_llm_output(
     let skeleton_ok =
         !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
 
+    let both_ref_ids: HashSet<&str> = bundle
+        .sources_consulted
+        .iter()
+        .filter(|s| s.fde == FdeState::Both.as_str())
+        .map(|s| s.ref_id.as_str())
+        .collect();
+    let cited_verified_refs: HashSet<&str> = evidential_claims
+        .iter()
+        .filter(|c| c.verified)
+        .flat_map(|c| c.source_refs.iter().map(String::as_str))
+        .collect();
+    let has_verified_both_coverage = if !both_ref_ids.is_empty() {
+        both_ref_ids.iter().all(|r| cited_verified_refs.contains(r))
+    } else {
+        evidential_claims
+            .iter()
+            .any(|c| c.verified && c.evidentiality == "contested_both")
+    };
+    let should_append_omitted_conflicts = unverified_citations_blocked == 0
+        && !bundle.fde_conflicts.is_empty()
+        && !has_verified_both_coverage;
+
     let report = build_harness_report_from_bundle(
         prompt,
         bundle,
@@ -1235,6 +1353,7 @@ pub fn verify_llm_output(
         filter,
         unverified_citations_blocked,
         skeleton_ok,
+        should_append_omitted_conflicts,
     );
 
     let final_answer = if unverified_citations_blocked > 0 {
@@ -1254,6 +1373,11 @@ pub fn verify_llm_output(
                 verified_texts.join("\n")
             )
         }
+    } else if should_append_omitted_conflicts {
+        format!(
+            "{answer_text}\n\n[Aviso Epistêmico — Conflitos FDE=both omitidos na síntese]: {}",
+            bundle.fde_conflicts.join(" | ")
+        )
     } else {
         answer_text
     };
@@ -1271,6 +1395,7 @@ fn build_harness_report_from_bundle(
     filter: ThreeQuestionFilter,
     unverified_citations_blocked: usize,
     skeleton_ok: bool,
+    fde_conflict_omission_appended: bool,
 ) -> HarnessReport {
     let thresholds = Thresholds {
         accept_ppm: DEFAULT_ACCEPT_PPM,
@@ -1339,6 +1464,24 @@ fn build_harness_report_from_bundle(
         &hash_refs,
     );
 
+    let mut distinct_verified_refs: HashSet<&str> = HashSet::new();
+    let mut echo_claims_count = 0usize;
+    for claim in &evidential_claims {
+        if !claim.verified || claim.source_refs.is_empty() {
+            continue;
+        }
+        let mut gained_new = false;
+        for r in &claim.source_refs {
+            if distinct_verified_refs.insert(r.as_str()) {
+                gained_new = true;
+            }
+        }
+        if !gained_new {
+            echo_claims_count += 1;
+        }
+    }
+    let distinct_verified_refs_count = distinct_verified_refs.len();
+
     HarnessReport {
         regime: String::from(view.regime.as_str()),
         regime_label: String::from(view.regime.label_pt()),
@@ -1366,6 +1509,9 @@ fn build_harness_report_from_bundle(
         survival_clock: bundle.survival_clock.clone(),
         epistemic_blind_spot: bundle.epistemic_blind_spot.clone(),
         equivocation_certificates: bundle.equivocation_certificates.clone(),
+        distinct_verified_refs_count,
+        echo_claims_count,
+        fde_conflict_omission_appended,
         receipt_sha256,
     }
 }
@@ -1412,6 +1558,7 @@ pub fn build_deterministic_fallback_report(
         default_three_question_filter(bundle),
         0,
         skeleton_ok,
+        false,
     );
     let answer = format!(
         "{note}\n\nTerritório: {} | Regime: {} | Halt vital: {} | FDE: {} oficiais, {} lacunas, {} conflitos.",
@@ -1495,6 +1642,9 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         },
         epistemic_blind_spot: None,
         equivocation_certificates: Vec::new(),
+        distinct_verified_refs_count: 1,
+        echo_claims_count: 0,
+        fde_conflict_omission_appended: false,
         receipt_sha256,
     };
 
@@ -1870,6 +2020,51 @@ mod tests {
         assert!(fb_answer.contains("Provedor LLM externo indisponível."));
         assert_eq!(fb_report.unverified_citations_blocked, 0);
         assert_eq!(fb_report.fde_summary.true_count, bundle.fde_summary.true_count);
+
+        // CAP-50-1: deduplicação de ecos (delta K_j = 0) e apêndice determinístico para omissão FDE=both
+        let mut conflict_bundle = bundle.clone();
+        conflict_bundle.valid_ref_ids.insert(String::from("CONFLICT:qsa-1"));
+        conflict_bundle.sources_consulted.push(EvidenceSourceRef {
+            ref_id: String::from("CONFLICT:qsa-1"),
+            label: String::from("Alerta QSA conflitante"),
+            fde: String::from("both"),
+            sha256: None,
+        });
+        conflict_bundle.fde_conflicts = vec![String::from("Sócios em comum detectados no QSA.")];
+        let echo_and_omit_json = r#"{
+            "answer":"Dossiê consultado sem mencionar o conflito societário.",
+            "claims":[
+                {"text":"Dossiê oficial válido.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife","DOSSIER:br-pe-recife"]},
+                {"text":"Repetição do mesmo ref_id em segundo claim.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}
+            ]
+        }"#;
+        let (ans_omit, rep_omit) = verify_llm_output("Pergunta", echo_and_omit_json, 25, &conflict_bundle);
+        assert_eq!(rep_omit.unverified_citations_blocked, 0);
+        assert_eq!(rep_omit.evidential_claims[0].source_refs.len(), 1);
+        assert_eq!(rep_omit.distinct_verified_refs_count, 1);
+        assert_eq!(rep_omit.echo_claims_count, 1);
+        assert!(rep_omit.fde_conflict_omission_appended);
+        assert!(ans_omit.contains("Conflitos FDE=both omitidos na síntese"));
+        assert!(ans_omit.contains("Sócios em comum detectados no QSA."));
+
+        // CAP-48-5 / P1-4C2: enrich_bundle_with_gold_diagnostics injeta contexto lateral sem mutar scores
+        // e NÃO vaza `bunching_alert` nacional para município abaixo de BUNCHING_MIN_QUORUM (20).
+        let before_sites = conflict_bundle.site_scores;
+        let before_conflicts_len = conflict_bundle.fde_conflicts.len();
+        let mut fake_diag = capiba_lakehouse::diagnostics::build_gold_diagnostics_report(
+            &[],
+            "2026-12",
+            50_000,
+            &[],
+        );
+        fake_diag.threshold_bunching.bunching_alert = true;
+        enrich_bundle_with_gold_diagnostics(&mut conflict_bundle, &fake_diag);
+        assert_eq!(conflict_bundle.site_scores, before_sites);
+        assert_eq!(
+            conflict_bundle.fde_conflicts.len(),
+            before_conflicts_len,
+            "national bunching_alert must not leak into municipal scope without local quorum"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
