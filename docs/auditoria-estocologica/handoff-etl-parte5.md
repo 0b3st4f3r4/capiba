@@ -52,3 +52,39 @@ Toda métrica climática, hidrológica, de queimadas ou estrutural de barragens 
   1. Como o Brasil possui apenas ~500–600 estações automáticas distribuídas de forma desigual, gravar **obrigatoriamente** `nearest_station_km` e um raio máximo explícito; além do raio, gravar **`NULL`** com `data_provenance = missing_station_coverage` (jamais extrapolar estação a 300 km nem rotular ausência de estação como falha de sensor).
   2. Capturar `Alert-AS` em formato **append-only com `payload_sha256`**, preservando versões substituídas/canceladas retroativamente para bitemporalidade real (`t_disp` vs. `t_ev`).
   3. **Regra de rota (`city_wiki.rs`):** É **proibido** servir ou cachear alertas meteorológicos/geofísicos vivos dentro do cache estático de 14 dias (`WIKI_CACHE_TTL_SECS`) de `/api/territories/{territory_id}/wiki`.
+
+---
+
+## 2. Estrato II (`L06`–`L10`) — Correções de Escala/Codd (Fase 5A) & Incerteza/Amostragem (Fase 5B, `DEC-110`)
+
+### Fase 5A — Correções de Regressão em Conectores Existentes
+
+#### 2.1 `[P1/ETL-BUG | L07+L08]` CAPAG (`capag.rs:78-91, 831, 885-903`): falso positivo `"Ausente" -> 4.0`, achatamento `CAPAG+` e `"n.d." -> "measured_zero"`
+- **Onde:** [capag.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/capag.rs#L78-L91), `:831`, `:885-903`.
+- **Problemas:**
+  1. `capag_grade_to_score` (`:78-91`) usa `starts_with('A'..'D')`: strings como `"Ausente"` retornam `4.0` (`"A"`), `"Cancelado"` retorna `2.0` (`"C"`), `"Desclassificado"` retorna `1.0` (`"D"`), e os graus pós-2024 **CAPAG+ (`A+`, `B+`)** colapsam em `A`/`B`.
+  2. `:885-903` grava `cnt == 0` (ex.: `capag_grade = "n.d."`) como `"measured_zero"` em vez de `source_unavailable` / `entity_omission_verified`.
+- **Ação esperada:** Casar estritamente tokens normalizados exatos (`"A+"`, `"A"`, `"B+"`, `"B"`, `"C"`, `"D"`), retornando `None` para qualquer outro texto e mantendo escala estritamente ordinal (nunca média cardinal). **Nota de coordenação com runtime:** se emitir códigos discretos `45_000` (`A+`) e `35_000` (`B+`) em `capag_nota_score`, sincronizar em *lockstep* com [`official_index.rs:727-735`](file:///home/silvano-neto/Documents/capiba/crates/capiba-store/src/official_index.rs#L727-L735) (que hoje só reconhece `40_000/30_000/20_000/10_000` e retorna `None` para outros valores).
+
+#### 2.2 `[P1/P2/ETL-BUG | L07]` IBGE Pesquisas (`outcomes.rs:85-91, 256-278`): HTTP 200 vazio certificado como `MeasuredZero`
+- **Onde:** [outcomes.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/outcomes.rs#L78-L95) e [`:256-278`](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/outcomes.rs#L256-L278).
+- **Problema:** Quando IDEB/SIM/PIB retornam HTTP 200 sem linhas ou com células vazias/hífen fora do subconjunto literal `"..."`/`"X"`, `:270` retorna `OfficialFetchOutcome::MeasuredZero`, inflando `official_provenance_coverage_ppm` (`official_index.rs:941-952`); além disso `:85-91` ignora `Value::Number` e não verifica `.is_finite()` em `.parse::<f64>()`.
+- **Ação esperada:** Retornar `SourceUnavailable` (Codd `applicable_unknown` / `NOT_OBSERVED`) para resposta vazia sem confirmação explícita de zero, aceitar `Value::Number` e filtrar `!val.is_finite()`.
+
+#### 2.3 `[P2/ETL-BUG | L06+L08]` Truncamento e ano fixo em conectores irmãos
+- **`ibge_extras.rs:163, 281-301`:** `scale_metric_x10000` sem `checked_` e gravação de `"ingested"` com `is_truncated = false` quando `< 7` tabelas SIDRA respondem (`tables_succeeded < specs.len()`). Usar `is_truncated = tables_succeeded < specs.len()` dinâmico e `checked_`.
+- **`cgu_sancoes.rs:318, 335, 355, 366, 386, 394, 405`:** `reference_year = 2026` fixo no CEAF e `scale_metric_x10000` sem `checked_`. Usar ano dinâmico da carga/consulta e conversão `checked_`.
+- **`registro_civil.rs:368`:** Trocar `scale_metric_x10000` restante por `checked_scale_metric_x10000` (já adotado em `:466`).
+
+---
+
+### Fase 5B — Novas Fontes de Incerteza Tipo B & Amostragem (`L08` / `L09`)
+
+#### 2.4 `[DADO | L08]` SICONFI / Tesouro Transparente — Ranking ICF (Qualidade da Informação Contábil e Fiscal)
+- **Fonte:** Matriz de Qualidade Contábil e Fiscal / Ranking SICONFI (Notas `A`–`E`, Tesouro Transparente CKAN aberto sem chave).
+- **Objeto estocológico (`L08`, incerteza Tipo B $u_B$):** Ancorar a qualidade contábil declarada da **fonte** nos balanços DCA/RREO/RGF de cada ente, explicando divergências ou lacunas (`n.d.`) do CAPAG.
+- **Trava obrigatória:** Armazenar estritamente como **nota ordinal de qualidade de fonte** ($u_B$ não-amostral); jamais converter `A`–`E` em multiplicador cardinal de erro amostral nem misturar com variância Tipo A.
+
+#### 2.5 `[DADO | L09]` IBGE — PNAD Contínua Trimestral (SIDRA v3 com CV oficial) + Pesquisa de Pós-Enumeração do Censo 2022
+- **Fonte:** IBGE SIDRA v3 (`PNAD Contínua` com erro-padrão e CV publicado por estrato) + dados públicos da Pesquisa de Pós-Enumeração / cobertura do Censo Demográfico 2022.
+- **Trava geográfica anti-falácia ecológica (obrigatória no schema):** Como a PNAD Contínua **não possui desagregação para os 5.570 municípios** (apenas Brasil, Grandes Regiões, UFs, Regiões Metropolitanas e Capitais), exigir campo explícito `geo_level` (`br | macroregion | uf | metropolitan_region | capital_municipality | municipality`) com **proibição estrita de join ou propagação de CV da PNAD-C para municípios do interior**. Para cobertura nos 5.570 municípios, apoiar-se em registros censitários/administrativos (Censo 2022 universo, Pós-Enumeração como alerta macro de subcobertura, CadÚnico e RAIS).
