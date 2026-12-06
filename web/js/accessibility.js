@@ -14,7 +14,10 @@ const DEFAULT_PREFS = Object.freeze({
   highContrast: false,
   reduceMotion: false,
   readableSpacing: false,
-  highlightLinks: false
+  highlightLinks: false,
+  plainGuide: false,
+  regionalVoice: true,
+  ecoMode: false
 });
 
 let currentPrefs = { ...DEFAULT_PREFS };
@@ -40,7 +43,10 @@ function sanitizePrefs(raw) {
     highContrast: Boolean(raw.highContrast),
     reduceMotion: Boolean(raw.reduceMotion),
     readableSpacing: Boolean(raw.readableSpacing),
-    highlightLinks: Boolean(raw.highlightLinks)
+    highlightLinks: Boolean(raw.highlightLinks),
+    plainGuide: Boolean(raw.plainGuide),
+    regionalVoice: raw.regionalVoice === undefined ? true : Boolean(raw.regionalVoice),
+    ecoMode: Boolean(raw.ecoMode)
   };
 }
 
@@ -69,6 +75,9 @@ function hasAnyActiveSetting(prefs) {
     prefs.reduceMotion ||
     prefs.readableSpacing ||
     prefs.highlightLinks ||
+    prefs.plainGuide ||
+    prefs.ecoMode ||
+    !prefs.regionalVoice ||
     isSpeaking
   );
 }
@@ -144,6 +153,20 @@ function applyPrefsToDom(prefs) {
     delete root.dataset.a11yLinks;
   }
 
+  if (prefs.plainGuide) {
+    root.dataset.plainGuide = "on";
+  } else {
+    delete root.dataset.plainGuide;
+  }
+
+  root.dataset.regionalVoice = prefs.regionalVoice ? "on" : "off";
+
+  if (prefs.ecoMode) {
+    root.dataset.ecoMode = "on";
+  } else {
+    delete root.dataset.ecoMode;
+  }
+
   const fontValueEl = $("#a11y-font-value");
   if (fontValueEl) {
     fontValueEl.textContent = `${prefs.fontScale}%`;
@@ -158,6 +181,9 @@ function applyPrefsToDom(prefs) {
   syncToggleButton("#a11y-motion-btn", prefs.reduceMotion);
   syncToggleButton("#a11y-readable-btn", prefs.readableSpacing);
   syncToggleButton("#a11y-links-btn", prefs.highlightLinks);
+  syncToggleButton("#a11y-plain-guide-btn", prefs.plainGuide);
+  syncToggleButton("#a11y-regional-btn", prefs.regionalVoice);
+  syncToggleButton("#a11y-eco-btn", prefs.ecoMode);
 
   const toggleBtn = $("#a11y-dock-toggle");
   if (toggleBtn) {
@@ -173,6 +199,7 @@ function updatePrefs(patch) {
   currentPrefs = sanitizePrefs({ ...currentPrefs, ...patch });
   savePrefs(currentPrefs);
   applyPrefsToDom(currentPrefs);
+  document.dispatchEvent(new CustomEvent("capiba:prefs-changed", { detail: { ...currentPrefs } }));
 }
 
 /**
@@ -560,6 +587,18 @@ export function bindAccessibilityEvents({ onOpen } = {}) {
 
   $("#a11y-links-btn")?.addEventListener("click", () => {
     updatePrefs({ highlightLinks: !currentPrefs.highlightLinks });
+  });
+
+  $("#a11y-plain-guide-btn")?.addEventListener("click", () => {
+    updatePrefs({ plainGuide: !currentPrefs.plainGuide });
+  });
+
+  $("#a11y-regional-btn")?.addEventListener("click", () => {
+    updatePrefs({ regionalVoice: !currentPrefs.regionalVoice });
+  });
+
+  $("#a11y-eco-btn")?.addEventListener("click", () => {
+    updatePrefs({ ecoMode: !currentPrefs.ecoMode });
   });
 
   $("#a11y-tts-btn")?.addEventListener("click", () => toggleSpeechReading());

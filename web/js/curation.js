@@ -16,6 +16,7 @@ import {
   escapeHtml,
   formatAlgedonicPriority,
   formatDateTime,
+  formatMathHtml,
   isValidOfficialDomain,
   renderTargetsByStage,
   shortHash,
@@ -240,7 +241,10 @@ export async function loadSignalsList() {
         >
           <div class="item-head">
             <strong class="mono">${escapeHtml(s.protocol_code)}</strong>
-            <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
+            <div class="chip-list" style="margin:0;">
+              ${s.reporter_pep_declared || s.pep_corroborations > 0 || s.pep_attestations > 0 ? `<span class="badge badge-gold" title="Indicador anônimo de transparência (zero PII)">PEP / Vínculo público</span>` : ""}
+              <span class="badge ${tierBadgeClass(s.trust_tier)}">${escapeHtml(TIER_LABELS[s.trust_tier] || s.trust_tier)}</span>
+            </div>
           </div>
           <div class="u-mt-xs">${escapeHtml(s.summary)}</div>
           <div class="item-meta">
@@ -343,6 +347,7 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
           <p class="card-subtitle" style="margin:0;">
             ${escapeHtml(detail.territory_name || detail.territory_id)} · Macrocampo: ${escapeHtml(detail.policy_domain_code)} · Esfera: ${escapeHtml(SPHERE_LABELS[detail.federative_sphere] || detail.federative_sphere)}
           </p>
+          ${detail.reporter_pep_declared ? `<div class="chip-list" style="margin-top:0.35rem;"><span class="badge badge-gold" title="Indicador anônimo de transparência (zero PII)">Autor declarou vínculo público / PEP (anônimo)</span></div>` : ""}
         </div>
         <span class="badge ${tierBadgeClass(detail.trust_tier)}">${escapeHtml(TIER_LABELS[detail.trust_tier] || detail.trust_tier)}</span>
       </div>
@@ -363,7 +368,7 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
         <div class="metric-box">
           <span class="metric-label">Corroborações</span>
           <span class="metric-value">${escapeHtml(detail.corroborations.total)}</span>
-          <span class="metric-meta">${escapeHtml(detail.corroborations.citizens)} cidadãos · ${escapeHtml(detail.corroborations.community_orgs)} OSCs</span>
+          <span class="metric-meta">${escapeHtml(detail.corroborations.citizens)} cidadãos · ${escapeHtml(detail.corroborations.community_orgs)} OSCs${detail.corroborations.pep_citizens > 0 ? ` · ${escapeHtml(detail.corroborations.pep_citizens)} PEP/vínculo público` : ""}</span>
         </div>
       </div>
 
@@ -415,6 +420,7 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
               <span class="badge ${confirmQuorum >= quorumRequired ? "badge-success" : "badge-muted"}" id="witness-confirm-quorum-badge">
                 Confirmação: ${escapeHtml(confirmQuorum)}/${escapeHtml(quorumRequired)} testemunhas independentes
               </span>
+              ${(detail.pep_contest_attestations > 0 || detail.pep_confirm_attestations > 0) ? `<span class="badge badge-gold">Testemunhos PEP/vínculo público: ${escapeHtml(Number(detail.pep_contest_attestations || 0) + Number(detail.pep_confirm_attestations || 0))}</span>` : ""}
             </div>
             <p class="item-meta u-mt-0 u-mb-sm">
               Órgão alvo de eventual contestação: <strong>${escapeHtml(contestedAuthorityLabel)}</strong>
@@ -695,12 +701,12 @@ export async function handleGenerateDispatchPack(signalId) {
       ? `
       <div class="dispatch-structural-box">
         <div class="item-head">
-          <strong>Enquadramento Estrutural (Anti-Bode-Expiatório · v_struct × v_op)</strong>
+          <strong>${formatMathHtml("Enquadramento Estrutural (Anti-Bode-Expiatório · v_struct × v_op)")}</strong>
           <span class="badge ${sl.level === "severe_underfunding" ? "badge-danger" : sl.level === "high_load" ? "badge-gold" : "badge-primary"}">${escapeHtml(sl.label || sl.level || "Em apuração")}</span>
         </div>
         <div class="chip-list" style="margin:0.35rem 0;">
-          <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPct(sl.v_struct_ppm))}</span>
-          <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPct(sl.v_op_ppm))}</span>
+          <span class="badge badge-primary">${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPct(sl.v_struct_ppm))}</span>
+          <span class="badge badge-gold">${formatMathHtml("v_op:")} ${escapeHtml(ppmToPct(sl.v_op_ppm))}</span>
           ${sl.framing ? `<span class="badge badge-muted">${escapeHtml(sl.framing)}</span>` : ""}
         </div>
         ${sl.explanation ? `<p class="item-meta" style="margin:0;">${escapeHtml(sl.explanation)}</p>` : ""}

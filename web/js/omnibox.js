@@ -4,6 +4,7 @@ import { DOMAIN_LABELS, $, closeModalDialog, nav, openModalDialog, showToast, st
 import { escapeHtml, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import { getSignalTerm, toggleColorMode, UF_THEMES } from "./uf-theme.js";
+import { GLOSSARY_ENTRIES, openGlossaryPopover } from "./glossary.js";
 
 const SESSION_KEY_STORAGE = "capiba_deepseek_session_key";
 const SESSION_PROVIDER_STORAGE = "capiba_llm_provider";
@@ -513,6 +514,17 @@ function buildPageCatalog() {
       action: () => openLocalInstallModal()
     }
   ];
+
+  GLOSSARY_ENTRIES.forEach((entry) => {
+    items.push({
+      id: `gloss-${entry.id}`,
+      title: `O que é: ${entry.term}`,
+      subtitle: entry.shortTitle,
+      badge: "Glossário",
+      keywords: `o que e significado ajuda explicar ${entry.term} ${entry.keywords}`,
+      action: () => openGlossaryPopover(entry.id, $("#topbar-omnibox-btn"))
+    });
+  });
 
   (state.rpas || []).forEach((rpa) => {
     items.push({

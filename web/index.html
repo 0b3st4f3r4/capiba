@@ -192,12 +192,12 @@
             aria-controls="panel-reputacao"
             data-tab="reputacao"
             tabindex="-1"
-            title="Reputação"
+            title="Diagnóstico"
           >
             <svg class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M8 12h2.2l1.3-2.5 2 5 1.3-2.5H16"/>
             </svg>
-            <span>Reputação</span>
+            <span>Diagnóstico</span>
           </button>
           <button
             type="button"
@@ -273,10 +273,10 @@
               <div class="service-dock-menu-header">
                 <div class="algedonic-dock-heading">
                   <div class="u-flex u-items-center u-flex-wrap u-gap-xs">
-                    <h2 id="algedonic-dock-title" class="service-dock-menu-title">Notificações Algedônicas</h2>
+                    <h2 id="algedonic-dock-title" class="service-dock-menu-title">Alertas e Mudanças</h2>
                     <span class="badge badge-primary">Permanente</span>
                   </div>
-                  <p class="service-dock-menu-sub">Geradas automaticamente pelas atualizações de dados</p>
+                  <p class="service-dock-menu-sub">Avisos automáticos (algedônicos) quando dados oficiais ou relatos mudam</p>
                 </div>
                 <div class="u-flex u-items-center u-gap-xs u-shrink-0">
                   <button type="button" id="btn-refresh-algedonic-notif" class="service-dock-close" aria-label="Atualizar notificações algedônicas" title="Atualizar">
@@ -400,6 +400,42 @@
                     <span class="service-dock-item-label" data-a11y-status>Desligado</span>
                   </span>
                 </button>
+
+                <button type="button" id="a11y-plain-guide-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Modo explicativo</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
+
+                <button type="button" id="a11y-regional-btn" class="a11y-toggle" aria-pressed="true">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Voz regional (UF)</span>
+                    <span class="service-dock-item-label" data-a11y-status>Ativo</span>
+                  </span>
+                </button>
+
+                <button type="button" id="a11y-eco-btn" class="a11y-toggle" aria-pressed="false">
+                  <span class="service-dock-item-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/>
+                    </svg>
+                  </span>
+                  <span class="service-dock-item-copy">
+                    <span class="service-dock-item-value">Modo Eco (menos dados)</span>
+                    <span class="service-dock-item-label" data-a11y-status>Desligado</span>
+                  </span>
+                </button>
               </div>
 
               <div class="a11y-tts-row">
@@ -451,7 +487,8 @@
     <!-- BARRA DE MODO OFFLINE / FILA LOCAL DTN INDEXEDDB (FASE 5B / KINGMAN) -->
     <aside id="offline-queue-bar" class="offline-queue-bar" hidden aria-live="polite">
       <div>
-        <strong id="offline-queue-title">Fila offline DTN local</strong>
+        <strong id="offline-queue-title">Relatos salvos sem internet</strong>
+        <span class="item-meta">(fila local DTN)</span>
         <span id="offline-queue-summary" class="u-ml-xs"></span>
       </div>
       <div class="btn-row u-mt-0">
@@ -478,6 +515,7 @@
             <span class="hero-dot" aria-hidden="true">·</span>
             <span id="hero-palette-desc" class="hero-palette-tag">Cores oficiais por estado</span>
           </div>
+          <p id="hero-solar-greeting" class="city-hero-greeting" hidden></p>
           <h1 id="hero-city-name" class="city-hero-title">Capiba · Brasil</h1>
           <div class="city-hero-meta">
             <span id="hero-scope-pill" class="badge badge-primary">Município inteiro</span>
@@ -523,15 +561,18 @@
         <div id="city-hero-credit" class="city-hero-credit" hidden>
           <span id="city-hero-credit-text" class="city-hero-credit-text"></span>
           <a id="city-hero-credit-link" class="city-hero-credit-link" target="_blank" rel="noopener noreferrer" hidden></a>
+          <button type="button" id="city-hero-load-photo-btn" class="city-hero-load-photo-btn" hidden>Carregar foto</button>
         </div>
       </section>
+
+      <section id="territory-quick-summary" class="quick-summary-strip" aria-label="Resumo em 30 segundos e Meus Lugares" hidden></section>
 
       <div class="split-grid">
         <div class="map-column-sticky">
           <article class="card map-stage-card">
             <h2 id="map-card-title" class="card-title">Mapa Territorial</h2>
             <p id="map-card-subtitle" class="card-subtitle">
-              Alterne entre visão por RPA/Distrito ou Bairro/Zona Rural no mapa, ou use os filtros abaixo para consultar Censo IBGE 2022, rede pública e Conselho Tutelar.
+              Alterne entre visão por Região/Distrito ou Bairro/Zona Rural no mapa, ou use os filtros abaixo para consultar Censo IBGE 2022, rede pública e Conselho Tutelar.
             </p>
             <div id="rpa-map-container" class="map-frame" aria-label="Mapa vetorial interativo do município selecionado">
               <p class="empty-state">Aguardando seleção do município…</p>
@@ -568,7 +609,7 @@
     <section id="panel-reputacao" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputacao" hidden>
       <div class="section-subtabs" role="tablist" aria-label="Visões de diagnóstico e dinheiro público">
         <button type="button" role="tab" id="subtab-rep-vitrine" class="chip active js-rep-subtab" data-rep-subtab="vitrine" aria-selected="true" aria-controls="rep-subpanel-vitrine" tabindex="0">Diagnóstico 4D</button>
-        <button type="button" role="tab" id="subtab-rep-auditoria3" class="chip js-rep-subtab" data-rep-subtab="auditoria3" aria-selected="false" aria-controls="rep-subpanel-auditoria3" tabindex="-1">Sistema 3*</button>
+        <button type="button" role="tab" id="subtab-rep-auditoria3" class="chip js-rep-subtab" data-rep-subtab="auditoria3" aria-selected="false" aria-controls="rep-subpanel-auditoria3" tabindex="-1">Sistema 3<sup class="math-sup">*</sup></button>
         <button type="button" role="tab" id="subtab-rep-capital" class="chip js-rep-subtab" data-rep-subtab="capital" aria-selected="false" aria-controls="rep-subpanel-capital" tabindex="-1">Dinheiro Público</button>
         <button type="button" role="tab" id="subtab-rep-brasil" class="chip js-rep-subtab" data-rep-subtab="brasil" aria-selected="false" aria-controls="rep-subpanel-brasil" tabindex="-1">Brasil 27 UFs &amp; Comparador</button>
       </div>
@@ -634,7 +675,7 @@
         <article class="card">
           <div class="item-head">
             <div>
-              <h2 class="card-title u-mb-xs">Auditoria Proativa Sistema 3* — Silêncio de Alto Valor</h2>
+              <h2 class="card-title u-mb-xs">Auditoria Proativa Sistema 3<sup class="math-sup">*</sup> — Silêncio de Alto Valor</h2>
               <p class="card-subtitle u-m-0">
                 Zero reclamações não significa qualidade: contratos públicos de alto valor pago sem relatos nem vistorias comunitárias entram aqui como prioridade de verificação em campo.
               </p>
@@ -1169,7 +1210,7 @@
               </div>
               <div class="field field-span-2">
                 <label for="csr-entity-id">Identificador ou nome do nó</label>
-                <input type="text" id="csr-entity-id" placeholder="Ex.: CNPJ 00.000.000/0001-91 ou br-pe-recife">
+                <input type="text" id="csr-entity-id" placeholder="Ex.: CNPJ 00.000.000/0001-91 ou código da cidade">
               </div>
               <div class="field">
                 <label for="csr-max-hops">Saltos máx. (1–4)</label>
@@ -1687,6 +1728,40 @@ OPENAI_API_KEY="sk-..."
             </select>
           </div>
           <div class="field u-span-full">
+            <label for="reg-pep-status">Vínculo com o serviço público / Pessoa Politicamente Exposta (PEP) *</label>
+            <select id="reg-pep-status" required>
+              <option value="" disabled selected>Selecione uma opção obrigatória…</option>
+              <option value="none">Não sou servidor(a) público(a), político(a) nem tenho vínculo próximo (PEP)</option>
+              <option value="public_servant">Sou servidor(a) / agente público(a)</option>
+              <option value="politician_or_pep">Sou Pessoa Politicamente Exposta (PEP) / mandato eletivo</option>
+              <option value="related_to_pep">Possuo relação (cônjuge, familiar ou estreito colaborador) com PEP ou servidor público</option>
+            </select>
+            <span class="field-hint">Guardado exclusivamente no cofre isolado de identidade (LGPD). Apenas um indicador anônimo (sem cargo, órgão ou nome) aparece em sinais e atestações.</span>
+          </div>
+          <div id="reg-pep-details-wrap" class="field u-span-full" hidden>
+            <div class="form-grid two-col">
+              <div class="field" id="reg-pep-rel-wrap" hidden>
+                <label for="reg-pep-relationship">Tipo de vínculo / relação *</label>
+                <select id="reg-pep-relationship">
+                  <option value="">Selecione o tipo de vínculo…</option>
+                  <option value="spouse_partner">Cônjuge / companheiro(a)</option>
+                  <option value="first_degree_family">Familiar de 1º grau (pais, filhos, irmãos)</option>
+                  <option value="other_relative">Outro parente</option>
+                  <option value="close_associate">Estreito colaborador / assessor(a)</option>
+                  <option value="business_partner">Sócio(a) / vínculo empresarial</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="reg-pep-role" id="reg-pep-role-label">Cargo ou função pública *</label>
+                <input type="text" id="reg-pep-role" maxlength="160" placeholder="Ex.: Vereador(a), Auditor(a), Professor(a) municipal">
+              </div>
+              <div class="field">
+                <label for="reg-pep-org">Órgão, entidade pública ou casa legislativa *</label>
+                <input type="text" id="reg-pep-org" maxlength="160" placeholder="Ex.: Prefeitura do seu município, Câmara Municipal, Secretaria de Saúde">
+              </div>
+            </div>
+          </div>
+          <div class="field u-span-full">
             <button type="submit" class="btn btn-primary">Criar conta e enviar código 2FA</button>
           </div>
         </form>
@@ -1750,6 +1825,40 @@ OPENAI_API_KEY="sk-..."
             <select id="govbr-complete-ref-facility">
               <option value="">Nenhum equipamento específico</option>
             </select>
+          </div>
+          <div class="field field-span-2">
+            <label for="govbr-complete-pep-status">Vínculo com o serviço público / Pessoa Politicamente Exposta (PEP) *</label>
+            <select id="govbr-complete-pep-status" required>
+              <option value="" disabled selected>Selecione uma opção obrigatória…</option>
+              <option value="none">Não sou servidor(a) público(a), político(a) nem tenho vínculo próximo (PEP)</option>
+              <option value="public_servant">Sou servidor(a) / agente público(a)</option>
+              <option value="politician_or_pep">Sou Pessoa Politicamente Exposta (PEP) / mandato eletivo</option>
+              <option value="related_to_pep">Possuo relação (cônjuge, familiar ou estreito colaborador) com PEP ou servidor público</option>
+            </select>
+            <span class="field-hint">Guardado exclusivamente no cofre isolado de identidade (LGPD). Apenas um indicador anônimo aparece em sinais e atestações.</span>
+          </div>
+          <div id="govbr-complete-pep-details-wrap" class="field field-span-2" hidden>
+            <div class="form-grid two-col">
+              <div class="field" id="govbr-complete-pep-rel-wrap" hidden>
+                <label for="govbr-complete-pep-relationship">Tipo de vínculo / relação *</label>
+                <select id="govbr-complete-pep-relationship">
+                  <option value="">Selecione o tipo de vínculo…</option>
+                  <option value="spouse_partner">Cônjuge / companheiro(a)</option>
+                  <option value="first_degree_family">Familiar de 1º grau (pais, filhos, irmãos)</option>
+                  <option value="other_relative">Outro parente</option>
+                  <option value="close_associate">Estreito colaborador / assessor(a)</option>
+                  <option value="business_partner">Sócio(a) / vínculo empresarial</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="govbr-complete-pep-role" id="govbr-complete-pep-role-label">Cargo ou função pública *</label>
+                <input type="text" id="govbr-complete-pep-role" maxlength="160" placeholder="Ex.: Vereador(a), Auditor(a), Professor(a) municipal">
+              </div>
+              <div class="field">
+                <label for="govbr-complete-pep-org">Órgão, entidade pública ou casa legislativa *</label>
+                <input type="text" id="govbr-complete-pep-org" maxlength="160" placeholder="Ex.: Prefeitura do seu município, Câmara Municipal, Secretaria de Saúde">
+              </div>
+            </div>
           </div>
           <div class="btn-row field-span-2">
             <button type="submit" class="btn btn-primary">Concluir cadastro via gov.br</button>
@@ -1828,6 +1937,38 @@ OPENAI_API_KEY="sk-..."
                 <option value="">Nenhum equipamento específico</option>
               </select>
             </div>
+            <div class="field field-span-2">
+              <label for="edit-pep-status">Vínculo com o serviço público / Pessoa Politicamente Exposta (PEP) *</label>
+              <select id="edit-pep-status">
+                <option value="none">Não sou servidor(a) público(a), político(a) nem tenho vínculo próximo (PEP)</option>
+                <option value="public_servant">Sou servidor(a) / agente público(a)</option>
+                <option value="politician_or_pep">Sou Pessoa Politicamente Exposta (PEP) / mandato eletivo</option>
+                <option value="related_to_pep">Possuo relação (cônjuge, familiar ou estreito colaborador) com PEP ou servidor público</option>
+              </select>
+            </div>
+            <div id="edit-pep-details-wrap" class="field field-span-2" hidden>
+              <div class="form-grid two-col">
+                <div class="field" id="edit-pep-rel-wrap" hidden>
+                  <label for="edit-pep-relationship">Tipo de vínculo / relação *</label>
+                  <select id="edit-pep-relationship">
+                    <option value="">Selecione o tipo de vínculo…</option>
+                    <option value="spouse_partner">Cônjuge / companheiro(a)</option>
+                    <option value="first_degree_family">Familiar de 1º grau (pais, filhos, irmãos)</option>
+                    <option value="other_relative">Outro parente</option>
+                    <option value="close_associate">Estreito colaborador / assessor(a)</option>
+                    <option value="business_partner">Sócio(a) / vínculo empresarial</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="edit-pep-role" id="edit-pep-role-label">Cargo ou função pública *</label>
+                  <input type="text" id="edit-pep-role" maxlength="160" placeholder="Ex.: Vereador(a), Auditor(a), Professor(a) municipal">
+                </div>
+                <div class="field">
+                  <label for="edit-pep-org">Órgão, entidade pública ou casa legislativa *</label>
+                  <input type="text" id="edit-pep-org" maxlength="160" placeholder="Ex.: Prefeitura do seu município, Câmara Municipal, Secretaria de Saúde">
+                </div>
+              </div>
+            </div>
             <div class="field">
               <label for="edit-current-password">Senha atual (só se alterar senha)</label>
               <input type="password" id="edit-current-password" autocomplete="current-password" placeholder="Necessária para trocar a senha">
@@ -1902,6 +2043,30 @@ OPENAI_API_KEY="sk-..."
       <p id="app-loading-label" class="app-loading-label">Carregando dados do território…</p>
     </div>
   </div>
+
+  <button
+    type="button"
+    id="fab-screen-guide"
+    class="fab-corner fab-corner--left"
+    aria-label="Como ler esta tela"
+    title="Como ler esta tela"
+    aria-haspopup="dialog"
+  >
+    <span aria-hidden="true">?</span>
+  </button>
+
+  <button
+    type="button"
+    id="fab-scroll-top"
+    class="fab-corner fab-corner--right"
+    aria-label="Voltar ao topo"
+    title="Voltar ao topo"
+    hidden
+  >
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="m18 15-6-6-6 6"/>
+    </svg>
+  </button>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

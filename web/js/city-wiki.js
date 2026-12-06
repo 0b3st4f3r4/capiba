@@ -5,8 +5,9 @@
 
 import { $, bindRovingTablist, state } from "./state.js";
 import { apiRequest, createSlotSignal } from "./api.js";
-import { escapeHtml, formatNumber } from "./format.js";
+import { escapeHtml, formatMathHtml, formatNumber } from "./format.js";
 import { applyHeroBiomeAndSolar } from "./city-hero-bank.js";
+import { applyRegionalMicrocopy } from "./regional-voice.js";
 import {
   UF_FALLBACK_COORDS,
   classifyBrazilBiome,
@@ -18,6 +19,8 @@ import {
 
 let wikiRequestSeq = 0;
 let activeClockInterval = null;
+let activeClockTzOffset = null;
+let clockVisibilityBound = false;
 let currentWikiData = null;
 let currentSolarDateOverride = null;
 
@@ -28,17 +31,48 @@ function stopLocalClock() {
   }
 }
 
+function updateLocalClockDisplay() {
+  if (activeClockTzOffset === null) return;
+  const nowLocal = formatLocalTimeFromOffset(activeClockTzOffset, new Date());
+  const heroClock = $("#hero-atmo-clock");
+  if (heroClock) heroClock.textContent = nowLocal.time;
+  const obsClock = $("#wiki-solar-live-clock");
+  if (obsClock) obsClock.textContent = nowLocal.time;
+}
+
+function ensureClockVisibilityListener() {
+  if (clockVisibilityBound || typeof document === "undefined") return;
+  clockVisibilityBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopLocalClock();
+    } else if (activeClockTzOffset !== null) {
+      updateLocalClockDisplay();
+      if (activeClockInterval === null) {
+        activeClockInterval = setInterval(updateLocalClockDisplay, 30_000);
+      }
+    }
+  });
+}
+
 function startLocalClock(tzOffsetMin) {
   stopLocalClock();
-  const update = () => {
-    const nowLocal = formatLocalTimeFromOffset(tzOffsetMin, new Date());
-    const heroClock = $("#hero-atmo-clock");
-    if (heroClock) heroClock.textContent = nowLocal.time;
-    const obsClock = $("#wiki-solar-live-clock");
-    if (obsClock) obsClock.textContent = nowLocal.time;
-  };
-  update();
-  activeClockInterval = setInterval(update, 30_000);
+  activeClockTzOffset = tzOffsetMin;
+  ensureClockVisibilityListener();
+  updateLocalClockDisplay();
+  if (typeof document === "undefined" || !document.hidden) {
+    activeClockInterval = setInterval(updateLocalClockDisplay, 30_000);
+  }
+}
+
+function formatHumanCacheStatus(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "";
+  if (key === "fresh" || key === "hit" || key === "live") return "Dados atualizados";
+  if (key === "stale" || key === "cached" || key === "warm") return "Cópia local recente";
+  if (key.includes("offline")) return "Modo sem internet (local)";
+  if (key === "miss") return "Consulta direta";
+  return raw;
 }
 
 function normalizeSearch(raw) {
@@ -217,7 +251,7 @@ function buildIbgeCidadesUrl(uf, cityName) {
 }
 
 function buildOfflineFallbackWiki(municipality, dossier = null, provenance = null, territoryRep = null) {
-  const uf = String(municipality?.uf || "PE").toUpperCase();
+  const uf = String(municipality?.uf || "").trim().toUpperCase();
   const cityName = String(municipality?.name || "Brasil");
   const ibgeCode = municipality?.ibge_code ? String(municipality.ibge_code) : null;
   const fallbackCoord = UF_FALLBACK_COORDS[uf] || [-14.235, -51.9253];
@@ -458,6 +492,14 @@ export function applyWikiToCityHero(wiki) {
     sunEl.textContent = `Sol ${solar.sunrise_local} → ${solar.sunset_local} · ${solar.day_length_label} (${solar.solar_phase_label})`;
   }
 
+  if (state.activeMunicipality) {
+    applyRegionalMicrocopy(state.activeMunicipality, {
+      solarPhase: solar?.solar_phase || "",
+      localTime: tz?.local_time_now || "",
+      demonym: epi?.demonym || ""
+    });
+  }
+
   atmoBar.hidden = false;
 }
 
@@ -489,7 +531,7 @@ function renderNarrativeChapter(chapterId, surfaceKey, iconLabel, section, extra
   const highlightsHtml =
     Array.isArray(section.highlights) && section.highlights.length > 0
       ? `<ul class="wiki-highlights">
-          ${section.highlights.map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
+          ${section.highlights.map((h) => `<li>${formatMathHtml(h)}</li>`).join("")}
         </ul>`
       : "";
   const searchBlob = normalizeSearch(
@@ -504,7 +546,7 @@ function renderNarrativeChapter(chapterId, surfaceKey, iconLabel, section, extra
         </div>
         <span class="badge ${provenanceBadgeClass(section.provenance_tier)}">${escapeHtml(provenanceTierLabel(section.provenance_tier))}</span>
       </div>
-      <p class="wiki-article-body">${escapeHtml(section.summary)}</p>
+      <p class="wiki-article-body">${formatMathHtml(section.summary)}</p>
       ${highlightsHtml}
       ${extraHtml}
       <footer class="wiki-article-foot">
@@ -697,7 +739,7 @@ function renderSurfaceImplicationsBox(surfaceKey, title, implications, metricsOb
         <span class="badge badge-primary">Não-compensável</span>
       </div>
       <ul class="wiki-highlights">
-        ${(implications || []).map((imp) => `<li>${escapeHtml(imp)}</li>`).join("")}
+        ${(implications || []).map((imp) => `<li>${formatMathHtml(imp)}</li>`).join("")}
       </ul>
       ${renderMetricsStrip(metricsObj)}
     </article>
@@ -834,7 +876,7 @@ function renderCityWikiMarkup(wiki) {
           <div class="city-wiki-eyebrow">
             <span class="badge badge-primary">Enciclopédia Viva do Território</span>
             <span class="badge badge-muted">3 Superfícies · Soberania de Dados</span>
-            ${wiki.cache_status ? `<span class="badge badge-muted mono">${escapeHtml(wiki.cache_status)}</span>` : ""}
+            ${wiki.cache_status ? `<span class="badge badge-muted" title="Status técnico: ${escapeHtml(wiki.cache_status)}">${escapeHtml(formatHumanCacheStatus(wiki.cache_status))}</span>` : ""}
           </div>
           <h2 class="city-wiki-title">${escapeHtml(wiki.city_name)} (${escapeHtml(wiki.uf)}) — Atlas &amp; Wiki das 3 Superfícies</h2>
           <p class="city-wiki-lead">${escapeHtml(wiki.lead_summary)}</p>
@@ -851,9 +893,9 @@ function renderCityWikiMarkup(wiki) {
       <div class="wiki-toolbar">
         <div class="wiki-surface-tabs" role="tablist" aria-label="Filtrar enciclopédia por superfície">
           <button type="button" role="tab" class="chip js-wiki-surface-tab active" data-wiki-surface-tab="all" aria-selected="true" tabindex="0">Todas as Superfícies</button>
-          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="vital" aria-selected="false" tabindex="-1">Superfície Vital (S_vital)</button>
-          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="epistemic" aria-selected="false" tabindex="-1">Superfície Epistêmica (S_epi)</button>
-          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="governance" aria-selected="false" tabindex="-1">Superfície Governança (S_gov)</button>
+          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="vital" aria-selected="false" tabindex="-1">${formatMathHtml("Superfície Vital (S_vital)")}</button>
+          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="epistemic" aria-selected="false" tabindex="-1">${formatMathHtml("Superfície Epistêmica (S_epi)")}</button>
+          <button type="button" role="tab" class="chip js-wiki-surface-tab" data-wiki-surface-tab="governance" aria-selected="false" tabindex="-1">${formatMathHtml("Superfície Governança (S_gov)")}</button>
         </div>
         <div class="wiki-search-wrap">
           <label for="wiki-search-input" class="sr-only">Buscar verbetes na enciclopédia da cidade</label>
@@ -886,7 +928,7 @@ function renderCityWikiMarkup(wiki) {
       <section class="wiki-surface-group" data-wiki-group="vital" aria-label="Superfície Vital">
         <div class="wiki-surface-group-head wiki-surface-group-head--vital">
           <div>
-            <span class="wiki-surface-group-kicker mono">SUPERFÍCIE 1 · S_VITAL</span>
+            <span class="wiki-surface-group-kicker mono">${formatMathHtml("SUPERFÍCIE 1 · S_vital")}</span>
             <h3 class="wiki-surface-group-title">Superfície Vital — Sol, Clima, Água, Bioma, Espécies, Geologia &amp; Saúde</h3>
           </div>
           ${vitalStatusBadgeHtml}
@@ -915,7 +957,7 @@ function renderCityWikiMarkup(wiki) {
       <section class="wiki-surface-group" data-wiki-group="epistemic" aria-label="Superfície Epistêmica">
         <div class="wiki-surface-group-head wiki-surface-group-head--epistemic">
           <div>
-            <span class="wiki-surface-group-kicker mono">SUPERFÍCIE 2 · S_EPI</span>
+            <span class="wiki-surface-group-kicker mono">${formatMathHtml("SUPERFÍCIE 2 · S_epi")}</span>
             <h3 class="wiki-surface-group-title">Superfície Epistêmica — História, Mesorregião, Educação &amp; Transparência</h3>
           </div>
           ${epiStatusBadgeHtml}
@@ -938,7 +980,7 @@ function renderCityWikiMarkup(wiki) {
       <section class="wiki-surface-group" data-wiki-group="governance" aria-label="Superfície de Governança">
         <div class="wiki-surface-group-head wiki-surface-group-head--governance">
           <div>
-            <span class="wiki-surface-group-kicker mono">SUPERFÍCIE 3 · S_GOV</span>
+            <span class="wiki-surface-group-kicker mono">${formatMathHtml("SUPERFÍCIE 3 · S_gov")}</span>
             <h3 class="wiki-surface-group-title">Superfície de Governança — Economia, Cultura, Orçamento &amp; Instituições</h3>
           </div>
           ${govStatusBadgeHtml}

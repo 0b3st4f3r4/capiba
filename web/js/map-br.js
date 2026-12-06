@@ -1,7 +1,7 @@
 /* Capiba PWA — Mapa Interativo do Brasil (27 UFs SVG) & Comparador entre Municípios */
 
 import { $, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
-import { escapeHtml, formatBrl, formatNumber } from "./format.js";
+import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
 import { apiRequest } from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
 
@@ -514,7 +514,7 @@ export async function handleCompareMunicipalities() {
                 ([label, getter]) => `
               <tr>
                 <th>${escapeHtml(label)}</th>
-                ${rows.map((r) => `<td>${escapeHtml(getter(r))}</td>`).join("")}
+                ${rows.map((r) => `<td>${formatMathHtml(getter(r))}</td>`).join("")}
               </tr>
             `
               )

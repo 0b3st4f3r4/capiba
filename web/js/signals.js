@@ -28,6 +28,7 @@ import {
   signMessageHex
 } from "./device-crypto.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
+import { getCorroborationLabel } from "./regional-voice.js";
 
 export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
   const select = $("#signal-facility");
@@ -249,6 +250,7 @@ export async function handleSubmitSignal(event) {
         Protocolo: <strong class="mono">${escapeHtml(receipt.protocol_code)}</strong> ·
         Camada: <span class="badge ${tierBadgeClass(receipt.trust_tier)}">${escapeHtml(TIER_LABELS[receipt.trust_tier] || receipt.trust_tier)}</span> ·
         Prioridade: <strong>${escapeHtml(formatAlgedonicPriority(receipt.algedonic_score))}</strong>
+        ${receipt.reporter_pep_declared ? ` · <span class="badge badge-gold">Indicador anônimo: vínculo público / PEP</span>` : ""}
       </p>
       <p class="mono" style="margin:0 0 0.6rem;">
         SHA-256 (seq #${escapeHtml(receipt.ledger_seq)}): ${escapeHtml(receipt.entry_hash)}
@@ -387,11 +389,12 @@ export async function loadSimilarSignals() {
       box.hidden = true;
       return;
     }
+    const confirmLabel = getCorroborationLabel(state.activeMunicipality?.uf);
     box.hidden = false;
     box.innerHTML = `
       <h3>Já existem chamados abertos parecidos aqui — some força coletiva!</h3>
       <p class="item-meta" style="margin:0 0 0.5rem;">
-        Antes de abrir um relato duplicado, clique em <strong>"Eu também passo por isso!"</strong> para aumentar o score algedônico e acelerar o acionamento das autoridades:
+        Antes de abrir um relato duplicado, clique em <strong>"${escapeHtml(confirmLabel)}"</strong> para somar força e acelerar o atendimento dos órgãos responsáveis:
       </p>
       <ul class="item-list" style="margin-top:0;">
         ${list
@@ -405,7 +408,7 @@ export async function loadSimilarSignals() {
             <div class="item-meta">${escapeHtml(s.summary)}</div>
             <div class="btn-row" style="margin-top:0.45rem;">
               <button type="button" class="btn btn-primary btn-sm js-me-too" data-signal-id="${escapeHtml(s.id)}" data-territory-id="${escapeHtml(s.territory_id)}">
-                Eu também passo por isso! (+1)
+                <span data-corroborate-label>${escapeHtml(confirmLabel)}</span> (+1)
               </button>
               <button type="button" class="btn btn-secondary btn-sm js-inspect-similar" data-signal-id="${escapeHtml(s.id)}">
                 Ver detalhes
@@ -435,7 +438,8 @@ export async function loadSimilarSignals() {
 
 export async function handleMeToo(signalId, territoryId = "") {
   if (!state.citizen) {
-    showToast("Entre com seu CPF único para clicar em 'Eu também passo por isso!'.");
+    const confirmLabel = getCorroborationLabel(state.activeMunicipality?.uf);
+    showToast(`Entre com seu CPF único para clicar em "${confirmLabel}".`);
     nav.openAuthDrawer("login");
     return;
   }

@@ -1,7 +1,7 @@
 /* Capiba PWA — Federação HyParView/FROST, Level1Cue (8 bits/cue), Lakehouse ForkManifest, Grafo CSR e RehabLattice CRDT */
 
 import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
-import { escapeHtml, formatNumber, shortHash } from "./format.js";
+import { escapeHtml, formatMathHtml, formatNumber, shortHash } from "./format.js";
 import { apiRequest, createSlotSignal, getApiBaseUrl } from "./api.js";
 import {
   decodeLevel1PackedByte,
@@ -197,7 +197,7 @@ async function renderFederationCard(statusRes, cueRes, drillRes) {
           epochState
             ? `<p class="item-meta u-mt-xs u-mb-xs">
                 Época Leontief #${escapeHtml(epochState.epoch)} — Piso: <strong>${escapeHtml(ppmToPctStr(epochState.leontief_floor))}</strong>
-                (S_epi: ${escapeHtml(ppmToPctStr(epochState.min_s_epi))} · S_vital: ${escapeHtml(ppmToPctStr(epochState.min_s_vital))} · S_gov: ${escapeHtml(ppmToPctStr(epochState.min_s_gov))})
+                (${formatMathHtml("S_epi:")} ${escapeHtml(ppmToPctStr(epochState.min_s_epi))} · ${formatMathHtml("S_vital:")} ${escapeHtml(ppmToPctStr(epochState.min_s_vital))} · ${formatMathHtml("S_gov:")} ${escapeHtml(ppmToPctStr(epochState.min_s_gov))})
               </p>`
             : ""
         }

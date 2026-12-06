@@ -94,6 +94,14 @@ export function renderAuthDrawerState() {
   const govBrBadge = c.govbr_linked
     ? `<span class="badge badge-primary">gov.br${c.govbr_level ? ` (${escapeHtml(c.govbr_level)})` : ""}</span>`
     : "";
+  const pepBadge = c.is_pep_or_public_agent
+    ? `<span class="badge badge-gold">${escapeHtml(c.public_exposure_status_label || c.public_exposure_status)}</span>`
+    : `<span class="badge badge-muted">Sem vínculo PEP declarado</span>`;
+  const pepSummaryParts = [
+    c.public_exposure_relationship_label,
+    c.public_exposure_role,
+    c.public_exposure_org
+  ].filter(Boolean);
   const summaryEl = $("#auth-profile-summary");
   if (summaryEl) {
     summaryEl.innerHTML = `
@@ -105,6 +113,7 @@ export function renderAuthDrawerState() {
             ${emailBadge}
             ${twoFaBadge}
             ${govBrBadge}
+            ${pepBadge}
             ${quotaPill ? `<span class="badge ${quota && !quota.allowed_now ? "badge-gold" : "badge-muted"}">${escapeHtml(quotaPill)}</span>` : ""}
           </div>
         </div>
@@ -113,6 +122,7 @@ export function renderAuthDrawerState() {
           Território base: <strong>${escapeHtml(c.home_territory?.name || c.address_neighborhood)}</strong>
           ${c.home_rpa ? ` (${escapeHtml(c.home_rpa.name)})` : ""}
           ${c.cep ? ` · CEP ${escapeHtml(c.cep)}` : ""}
+          ${c.is_pep_or_public_agent && pepSummaryParts.length ? `<br>Vínculo público / PEP (privado): <strong>${escapeHtml(pepSummaryParts.join(" · "))}</strong>` : ""}
         </div>
       </div>
     `;
@@ -202,6 +212,69 @@ export function updateGovBrCompleteHousingFieldsVisibility() {
   }
 }
 
+export function updatePepFieldsVisibility(prefix) {
+  const statusVal = $(`#${prefix}-pep-status`)?.value || "none";
+  const isExposed = statusVal && statusVal !== "none";
+  const isRelated = statusVal === "related_to_pep";
+  const detailsWrap = $(`#${prefix}-pep-details-wrap`);
+  const relWrap = $(`#${prefix}-pep-rel-wrap`);
+  const roleLabel = $(`#${prefix}-pep-role-label`);
+  if (detailsWrap) detailsWrap.hidden = !isExposed;
+  if (relWrap) relWrap.hidden = !isRelated;
+  if (roleLabel) {
+    roleLabel.textContent = isRelated
+      ? "Cargo ou função do vínculo (opcional)"
+      : "Cargo ou função pública *";
+  }
+}
+
+function collectAndValidatePepFields(prefix, { requireExplicitStatus = false } = {}) {
+  const status = ($(`#${prefix}-pep-status`)?.value || "").trim();
+  if (!status) {
+    if (requireExplicitStatus) {
+      throw new Error(
+        "Selecione se você é servidor público, pessoa politicamente exposta (PEP) ou possui vínculo."
+      );
+    }
+    return {
+      public_exposure_status: "none",
+      public_exposure_role: null,
+      public_exposure_org: null,
+      public_exposure_relationship: null
+    };
+  }
+  if (status === "none") {
+    return {
+      public_exposure_status: "none",
+      public_exposure_role: null,
+      public_exposure_org: null,
+      public_exposure_relationship: null
+    };
+  }
+  const role = ($(`#${prefix}-pep-role`)?.value || "").trim();
+  const org = ($(`#${prefix}-pep-org`)?.value || "").trim();
+  const relationship = ($(`#${prefix}-pep-relationship`)?.value || "").trim();
+
+  if ((status === "public_servant" || status === "politician_or_pep") && role.length < 3) {
+    throw new Error("Informe o cargo ou função pública (mínimo 3 caracteres).");
+  }
+  if (status === "related_to_pep" && !relationship) {
+    throw new Error("Selecione o tipo de vínculo com a pessoa politicamente exposta ou servidor.");
+  }
+  if (status === "related_to_pep" && role && role.length < 3) {
+    throw new Error("Quando informado, o cargo/função do vínculo deve ter pelo menos 3 caracteres.");
+  }
+  if (org.length < 2) {
+    throw new Error("Informe o órgão, entidade pública ou casa legislativa (mínimo 2 caracteres).");
+  }
+  return {
+    public_exposure_status: status,
+    public_exposure_role: role || null,
+    public_exposure_org: org,
+    public_exposure_relationship: status === "related_to_pep" ? relationship : null
+  };
+}
+
 export function toggleLoggedInAuthTab(tab = "profile") {
   const isStays = tab === "stay" || tab === "stays";
   const profTab = $("#auth-tab-profile");
@@ -260,6 +333,20 @@ export function syncEditProfileForm() {
   if (editRefFac) {
     editRefFac.value = c.reference_facility_id || "";
   }
+
+  if ($("#edit-pep-status")) {
+    $("#edit-pep-status").value = c.public_exposure_status || "none";
+  }
+  if ($("#edit-pep-relationship")) {
+    $("#edit-pep-relationship").value = c.public_exposure_relationship || "";
+  }
+  if ($("#edit-pep-role")) {
+    $("#edit-pep-role").value = c.public_exposure_role || "";
+  }
+  if ($("#edit-pep-org")) {
+    $("#edit-pep-org").value = c.public_exposure_org || "";
+  }
+  updatePepFieldsVisibility("edit");
 
   const quota = c.profile_update_quota;
   const banner = $("#profile-update-quota-banner");
@@ -435,6 +522,7 @@ export async function handleGovBrCallbackParams() {
         $("#govbr-complete-email").value = preview.email || "";
       }
       updateGovBrCompleteHousingFieldsVisibility();
+      updatePepFieldsVisibility("govbr-complete");
       openAuthDrawer("govbr_complete");
     } catch (err) {
       openAuthDrawer("login");
@@ -491,6 +579,7 @@ export async function handleRegisterSubmit(ev) {
   const terrOpt = $("#reg-territory")?.selectedOptions?.[0];
   const email = ($("#reg-email")?.value || "").trim() || null;
   try {
+    const pepFields = collectAndValidatePepFields("reg", { requireExplicitStatus: true });
     const res = await apiRequest("/api/auth/register", {
       method: "POST",
       body: {
@@ -504,7 +593,8 @@ export async function handleRegisterSubmit(ev) {
         address_neighborhood: terrOpt ? terrOpt.textContent.trim() : "",
         territory_id,
         reference_facility_id:
-          housing_status !== "fixed_residence" ? $("#reg-ref-facility")?.value || null : null
+          housing_status !== "fixed_residence" ? $("#reg-ref-facility")?.value || null : null,
+        ...pepFields
       }
     });
     if (res.requires_two_factor) {
@@ -595,6 +685,7 @@ export async function handleCompleteGovBrRegistrationSubmit(ev) {
   const terrOpt = $("#govbr-complete-territory")?.selectedOptions?.[0];
 
   try {
+    const pepFields = collectAndValidatePepFields("govbr-complete", { requireExplicitStatus: true });
     const res = await apiRequest("/api/auth/govbr/complete-registration", {
       method: "POST",
       body: {
@@ -610,7 +701,8 @@ export async function handleCompleteGovBrRegistrationSubmit(ev) {
         reference_facility_id:
           housing_status !== "fixed_residence"
             ? $("#govbr-complete-ref-facility")?.value || null
-            : null
+            : null,
+        ...pepFields
       }
     });
     pendingGovBrToken = "";
@@ -696,31 +788,37 @@ export async function handleUpdateProfileSubmit(ev) {
   const emailVal = ($("#edit-email")?.value || "").trim();
   const twoFactorChk = $("#edit-two-factor-email");
 
-  const body = {
-    display_name: ($("#edit-name")?.value || "").trim(),
-    ...(emailVal ? { email: emailVal } : {}),
-    ...(twoFactorChk && !twoFactorChk.disabled
-      ? { two_factor_email_enabled: Boolean(twoFactorChk.checked) }
-      : {}),
-    housing_status,
-    cep: housing_status === "fixed_residence" ? cepVal || null : cepVal,
-    address_street: housing_status === "fixed_residence" && streetVal ? streetVal : null,
-    address_neighborhood: terrOpt ? terrOpt.textContent.replace(/ — território atual$/, "").trim() : null,
-    territory_id,
-    reference_facility_id: housing_status !== "fixed_residence" && refFacVal ? refFacVal : null,
-    clear_reference_facility: housing_status !== "fixed_residence" && !refFacVal
-  };
-  if (newPassword) {
-    body.current_password = currentPassword;
-    body.new_password = newPassword;
-  }
-
   try {
+    const pepFields = collectAndValidatePepFields("edit", { requireExplicitStatus: false });
+    const body = {
+      display_name: ($("#edit-name")?.value || "").trim(),
+      ...(emailVal ? { email: emailVal } : {}),
+      ...(twoFactorChk && !twoFactorChk.disabled
+        ? { two_factor_email_enabled: Boolean(twoFactorChk.checked) }
+        : {}),
+      housing_status,
+      cep: housing_status === "fixed_residence" ? cepVal || null : cepVal,
+      address_street: housing_status === "fixed_residence" && streetVal ? streetVal : null,
+      address_neighborhood: terrOpt ? terrOpt.textContent.replace(/ — território atual$/, "").trim() : null,
+      territory_id,
+      reference_facility_id: housing_status !== "fixed_residence" && refFacVal ? refFacVal : null,
+      clear_reference_facility: housing_status !== "fixed_residence" && !refFacVal,
+      public_exposure_status: pepFields.public_exposure_status,
+      public_exposure_role: pepFields.public_exposure_role ?? "",
+      public_exposure_org: pepFields.public_exposure_org ?? "",
+      public_exposure_relationship: pepFields.public_exposure_relationship ?? ""
+    };
+    if (newPassword) {
+      body.current_password = currentPassword;
+      body.new_password = newPassword;
+    }
+
     const prevTerrId = state.citizen.home_territory?.id || state.citizen.home_rpa?.id;
     const updated = await apiRequest("/api/auth/me", {
       method: "PATCH",
       body
     });
+    await clearCachedEligibilityPasses();
     setAuthSession(updated);
     const quota = updated.profile_update_quota;
     const quotaNote =
@@ -819,6 +917,11 @@ export function bindAuthEvents() {
     "change",
     updateGovBrCompleteHousingFieldsVisibility
   );
+  $("#reg-pep-status")?.addEventListener("change", () => updatePepFieldsVisibility("reg"));
+  $("#govbr-complete-pep-status")?.addEventListener("change", () =>
+    updatePepFieldsVisibility("govbr-complete")
+  );
+  $("#edit-pep-status")?.addEventListener("change", () => updatePepFieldsVisibility("edit"));
   $("#edit-email")?.addEventListener("input", () => {
     const chk = $("#edit-two-factor-email");
     if (chk) {

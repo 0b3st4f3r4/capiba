@@ -22,6 +22,7 @@ import {
   escapeHtml,
   formatAlgedonicPriority,
   formatIndicatorLabel,
+  formatMathHtml,
   formatNumber,
   loadBadgeClass,
   outcomeBadgeClass,
@@ -32,9 +33,118 @@ import {
 } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme, formatSignalCount, getSignalTerm, UF_THEMES } from "./uf-theme.js";
-import { updateCityHeroVisual } from "./city-hero-bank.js";
+import { getBiomeForUf, updateCityHeroVisual, updateHeroCitySilhouette } from "./city-hero-bank.js";
+import { classifyBrazilBiome } from "./solar-ephemeris.js";
 import { loadCityWiki } from "./city-wiki.js";
+import { applyRegionalMicrocopy, getBiomeSeasonalContext } from "./regional-voice.js";
 import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
+
+const MY_PLACES_KEY = "capiba_my_places_v1";
+
+function loadMyPlaces() {
+  try {
+    const raw = window.localStorage.getItem(MY_PLACES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, 4) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMyPlaces(items) {
+  try {
+    window.localStorage.setItem(MY_PLACES_KEY, JSON.stringify(items.slice(0, 4)));
+  } catch {
+    // Storage opcional
+  }
+}
+
+function renderTerritoryQuickSummary(dossier = null, provenance = null) {
+  const host = $("#territory-quick-summary");
+  const mun = state.activeMunicipality;
+  if (!host || !mun) return;
+
+  const biome = classifyBrazilBiome(mun.uf, mun.centroid_lat ?? null, mun.centroid_lon ?? null);
+  const seasonal = getBiomeSeasonalContext(biome);
+  const sigCount = Array.isArray(dossier?.signals) ? dossier.signals.length : 0;
+  const anomalyCount = Number(dossier?.flagged_anomaly_count || 0);
+  const sourcesText = provenance
+    ? `${provenance.ingested_sources} fontes públicas oficiais conectadas`
+    : "Dados oficiais IBGE, Censo e rede pública ativos";
+  const alertText =
+    sigCount > 0
+      ? `${formatSignalCount(sigCount, mun.uf)} neste recorte${anomalyCount > 0 ? ` (${anomalyCount} em revisão)` : ""}`
+      : `Nenhum relato aberto neste recorte (${seasonal})`;
+
+  const activeId = state.selectedTerritoryId || state.selectedRpaId || mun.id;
+  const activeLabel = dossier?.territory?.name || mun.name;
+  const places = loadMyPlaces();
+  const isSaved = places.some((p) => p.municipalityId === mun.id && p.territoryId === activeId);
+
+  const placesChipsHtml = places
+    .map(
+      (p) =>
+        `<button type="button" class="chip js-my-place-jump${p.territoryId === activeId ? " active" : ""}" data-mun-id="${escapeHtml(p.municipalityId)}" data-terr-id="${escapeHtml(p.territoryId)}" title="Ir direto para ${escapeHtml(p.label)}">${escapeHtml(p.label)} (${escapeHtml(p.uf)})</button>`
+    )
+    .join("");
+
+  host.innerHTML = `
+    <div class="quick-summary-grid">
+      <div class="quick-summary-item">
+        <span class="quick-summary-kicker">O que já está auditado</span>
+        <p class="quick-summary-text">${escapeHtml(sourcesText)}</p>
+      </div>
+      <div class="quick-summary-item">
+        <span class="quick-summary-kicker">Clima &amp; alertas da rua</span>
+        <p class="quick-summary-text">${escapeHtml(alertText)}</p>
+      </div>
+      <div class="quick-summary-item">
+        <span class="quick-summary-kicker">Meus Lugares (salvo só no seu aparelho)</span>
+        <div class="my-places-bar">
+          <button type="button" id="btn-toggle-my-place" class="btn btn-secondary btn-sm">
+            ${isSaved ? `★ Fixado: ${escapeHtml(activeLabel)}` : `☆ Fixar "${escapeHtml(activeLabel)}"`}
+          </button>
+          ${placesChipsHtml}
+        </div>
+      </div>
+    </div>
+  `;
+  host.hidden = false;
+
+  $("#btn-toggle-my-place")?.addEventListener("click", () => {
+    const current = loadMyPlaces();
+    const idx = current.findIndex((p) => p.municipalityId === mun.id && p.territoryId === activeId);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+      saveMyPlaces(current);
+      showToast(`"${activeLabel}" removido de Meus Lugares.`);
+    } else {
+      current.unshift({
+        municipalityId: mun.id,
+        territoryId: activeId,
+        label: activeLabel,
+        uf: mun.uf || ""
+      });
+      saveMyPlaces(current);
+      showToast(`"${activeLabel}" fixado em Meus Lugares (100% local).`);
+    }
+    renderTerritoryQuickSummary(dossier, provenance);
+  });
+
+  host.querySelectorAll(".js-my-place-jump").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mId = btn.dataset.munId;
+      const tId = btn.dataset.terrId;
+      if (!mId) return;
+      if (state.activeMunicipality?.id !== mId) {
+        await selectActiveMunicipality(mId);
+      }
+      if (tId && tId !== mId) {
+        await selectRpa(tId);
+      }
+    });
+  });
+}
 
 export function normalizeTerrName(str) {
   return String(str || "")
@@ -340,6 +450,9 @@ export function renderCityHeroStage(dossier = null, provenance = null) {
         : "Auditoria em tempo real";
     }
   }
+
+  applyRegionalMicrocopy(mun);
+  renderTerritoryQuickSummary(dossier, provenance);
 }
 
 function extractFeatureTerritoryId(feature) {
@@ -1546,14 +1659,14 @@ export async function loadTerritoryDossier(territoryId) {
           <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
             <span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}</span>
             <span class="badge badge-muted">Codd: ${escapeHtml(repOi.audited_metrics_count ?? 0)} auditada(s) · ${escapeHtml(repOi.not_audited_sources_count ?? 0)} pendente(s)</span>
-            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">${formatMathHtml("Alerta Vital Crítico (S_vital)")}</span>` : ""}
             ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
             ${repOi.binding_axis_inconclusive ? `<span class="badge badge-gold">Eixo limitante inconclusivo (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}
             ${breached.length ? `<span class="badge badge-danger">Pisos violados: ${escapeHtml(breached.join(", "))}</span>` : ""}
             ${anchorLabel ? `<span class="badge badge-muted">Âncora IDEB: ${escapeHtml(anchorLabel)}</span>` : ""}
             ${ind.loa_budget_basis === "dca_committed" ? `<span class="badge badge-gold">Pago / Empenhado (base DCA — LOA indisponível)</span>` : ""}
             ${truncated.length ? `<span class="badge badge-danger">Fonte(s) truncada(s): ${escapeHtml(truncated.join(", "))}</span>` : ""}
-            ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · v_struct ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × v_op ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}</span>` : ""}
+            ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · ${formatMathHtml(`v_struct ${ppmToPctStr(repLoad.v_struct_ppm)} × v_op ${ppmToPctStr(repLoad.v_op_ppm)}`)}</span>` : ""}
           </div>
           <div class="item-meta u-text-muted" style="margin-bottom:0.5rem;">
             Taxa descritiva (não comparativa): <strong>${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? `${escapeHtml(repOi.final_score_pct)}%` : "Não auditado"}</strong>
@@ -1630,10 +1743,10 @@ export async function loadTerritoryDossier(territoryId) {
                   <span class="badge ${pt.absorbed ? "badge-danger" : "badge-primary"}">${pt.absorbed ? "Absorvido" : "Ativo"}</span>
                 </div>
                 <div class="item-meta">
-                  S_epi: ${escapeHtml(ppmToPctStr(pt.s_epi_ppm))} ·
-                  S_vital: ${escapeHtml(ppmToPctStr(pt.s_vital_ppm))} ·
-                  S_gov: ${escapeHtml(ppmToPctStr(pt.s_gov_ppm))} ·
-                  Θ_basin: ${escapeHtml(ppmToPctStr(pt.theta_basin_ppm))} ·
+                  ${formatMathHtml("S_epi:")} ${escapeHtml(ppmToPctStr(pt.s_epi_ppm))} ·
+                  ${formatMathHtml("S_vital:")} ${escapeHtml(ppmToPctStr(pt.s_vital_ppm))} ·
+                  ${formatMathHtml("S_gov:")} ${escapeHtml(ppmToPctStr(pt.s_gov_ppm))} ·
+                  Θ<sub>basin</sub>: ${escapeHtml(ppmToPctStr(pt.theta_basin_ppm))} ·
                   Reserva: ${pt.reserve_known ? escapeHtml(formatNumber(pt.reserve_i64)) : "Desconhecida (Codd)"}
                 </div>
                 <div class="item-meta">
@@ -2152,6 +2265,7 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
       tractsRes.status === "fulfilled" && Array.isArray(tractsRes.value) ? tractsRes.value : [];
     state.verifiedOrgs = orgsRes.status === "fulfilled" ? orgsRes.value : [];
     state.geoJson = geoRes.status === "fulfilled" ? geoRes.value : null;
+    updateHeroCitySilhouette(mun, state.geoJson);
 
     if (
       state.geoJson?.territories_updated === true ||

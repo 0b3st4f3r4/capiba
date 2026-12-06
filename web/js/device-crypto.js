@@ -509,6 +509,21 @@ async function idbPut(storeName, record) {
   }
 }
 
+async function idbClear(storeName) {
+  try {
+    const db = await openCryptoDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction(storeName, "readwrite");
+      const req = tx.objectStore(storeName).clear();
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      tx.oncomplete = () => db.close();
+    });
+  } catch {
+    // Ignora falha de IndexedDB em ambientes sem suporte
+  }
+}
+
 function scopedKey(territoryId, epochDay) {
   return `${String(territoryId || "").trim()}|${epochDay}`;
 }
@@ -624,8 +639,9 @@ export async function getOrCreateEligibilityPass(territoryId, apiRequestFn, epoc
   return pass;
 }
 
-export function clearCachedEligibilityPasses() {
+export async function clearCachedEligibilityPasses() {
   memPasses.clear();
+  await idbClear(STORE_PASSES);
 }
 
 export async function signMessageHex(territoryId, message, options = {}) {

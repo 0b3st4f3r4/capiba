@@ -3,6 +3,7 @@
 import { TIER_LABELS, $, nav, renderErrorState, renderSkeletonRows, state } from "./state.js";
 import {
   escapeHtml,
+  formatMathHtml,
   formatNumber,
   loadBadgeClass,
   outcomeBadgeClass,
@@ -45,7 +46,7 @@ function structuralLoadSealBadge(load) {
     }
   })();
   const title = `${label}: ${structuralFramingLabel(framing)}`;
-  return `<span class="badge ${loadBadgeClass(load?.level)}" data-framing="${escapeHtml(framing)}" title="${escapeHtml(title)}">Selo Carga: ${escapeHtml(framingShort)}</span>`;
+  return `<span class="badge ${loadBadgeClass(load?.level)}" data-framing="${escapeHtml(framing)}" title="${escapeHtml(title)}">${formatMathHtml(`Selo Carga: ${framingShort}`)}</span>`;
 }
 
 function buildDiagnosticAlertBadges(rep, oi) {
@@ -130,7 +131,7 @@ export async function loadReputationRankings() {
     entityType === "mandate"
       ? `<li class="item-row" style="padding:0.45rem 0.65rem;">
           <div class="chip-list" style="margin:0;align-items:center;">
-            <span class="item-meta" style="margin-right:0.25rem;">Filtro de mandato (DEC-023):</span>
+            <span class="item-meta" style="margin-right:0.25rem;">Situação do mandato:</span>
             ${[
               ["active", "Ativos"],
               ["ended", "Encerrados"],
@@ -473,7 +474,7 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
             <div class="chip-list" style="margin-top:0.25rem;">
               <span class="badge ${outcomeBadgeClass(oi)}">${escapeHtml(oi.verdict_label)}</span>
               <span class="badge badge-muted">${escapeHtml(level1CoddCoverage)}</span>
-              ${oi.critical_vital_alert ? `<span class="badge badge-danger">Alerta Vital Crítico (S_vital)</span>` : ""}
+              ${oi.critical_vital_alert ? `<span class="badge badge-danger">${formatMathHtml("Alerta Vital Crítico (S_vital)")}</span>` : ""}
               ${oi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(oi.opacity_penalty_pct)} p.p.)</span>` : ""}
             </div>
             <div class="item-meta u-text-muted" style="margin-top:0.35rem;">
@@ -530,7 +531,7 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           </div>
           <div class="level1-cue-item">
             <span class="level1-cue-label">Eixo Limitante</span>
-            <strong class="level1-cue-value">${escapeHtml(level1BindingAxis)}</strong>
+            <strong class="level1-cue-value">${formatMathHtml(level1BindingAxis)}</strong>
           </div>
           <div class="level1-cue-item">
             <span class="level1-cue-label">Alerta Vital / Opacidade Real</span>
@@ -541,10 +542,10 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
             <strong class="level1-cue-value">${escapeHtml(level1CoddCoverage)}</strong>
           </div>
           <div class="level1-cue-item level1-cue-item--wide">
-            <span class="level1-cue-label">Enquadramento v_struct × v_op</span>
+            <span class="level1-cue-label">${formatMathHtml("Enquadramento v_struct × v_op")}</span>
             <strong class="level1-cue-value">
-              ${escapeHtml(level1FramingText)}
-              <span class="mono level1-cue-sub">(v_struct: ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · v_op: ${escapeHtml(ppmToPctText(load?.v_op_ppm))})</span>
+              ${formatMathHtml(level1FramingText)}
+              <span class="mono level1-cue-sub">(${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · ${formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load?.v_op_ppm))})</span>
             </strong>
           </div>
         </div>
@@ -629,12 +630,12 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           }
 
           <div class="section-block">
-            <h3>Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)</h3>
+            <h3>${formatMathHtml("Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)")}</h3>
             <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
               <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
-              <span class="badge badge-muted">${escapeHtml(structuralFramingLabel(load.framing))}</span>
-              <span class="badge badge-primary">v_struct: ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
-              <span class="badge badge-gold">v_op: ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
+              <span class="badge badge-muted">${formatMathHtml(structuralFramingLabel(load.framing))}</span>
+              <span class="badge badge-primary">${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
+              <span class="badge badge-gold">${formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
             </div>
             <p class="item-meta" style="margin-top:0.35rem;">${escapeHtml(load.explanation)}</p>
           </div>

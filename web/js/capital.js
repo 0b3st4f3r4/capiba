@@ -1,7 +1,7 @@
 /* Capiba PWA — Rastreabilidade do Capital (PNCP, QSA × TSE, Emendas) & Fila Sistema 3* */
 
 import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
-import { escapeHtml, formatBrl, formatNumber, shortHash } from "./format.js";
+import { escapeHtml, formatBrl, formatMathHtml, formatNumber, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
   buildS3StarAuditMessage,
@@ -337,7 +337,7 @@ export async function loadCapitalTraceability() {
 export async function loadSilentHighValueAuditQueue() {
   const listEl = $("#s3star-silent-list");
   if (!listEl) return;
-  listEl.innerHTML = `<li class="empty-state">Carregando fila proativa Sistema 3*…</li>`;
+  listEl.innerHTML = `<li class="empty-state">${formatMathHtml("Carregando fila proativa Sistema 3*…")}</li>`;
   try {
     const activeTid = state.activeMunicipality?.id || "";
     const munQ = activeTid
@@ -385,7 +385,7 @@ export async function loadSilentHighValueAuditQueue() {
         : "";
       const fmtBrierPct = (ppm) => `${(Number(ppm ?? 0) / 10_000).toFixed(1)}%`;
       const spotsSampleHtml = scopedSpots.length
-        ? `<div class="item-meta" style="margin-top:0.25rem;">Amostra Spot-Checks S3*: ${scopedSpots
+        ? `<div class="item-meta" style="margin-top:0.25rem;">${formatMathHtml("Amostra Spot-Checks S3*:")} ${scopedSpots
             .slice(0, 3)
             .map(
               (sp) =>
@@ -411,16 +411,16 @@ export async function loadSilentHighValueAuditQueue() {
       return `
         <li class="item-row" style="border-left:3px solid var(--primary);">
           <div class="item-head">
-            <strong>Diagnósticos Ouro S3* (Lakehouse · Época ${escapeHtml(diag.epoch_key)})</strong>
+            <strong>${formatMathHtml(`Diagnósticos Ouro S3* (Lakehouse · Época ${diag.epoch_key})`)}</strong>
             <span class="badge ${scopeBunchAlert || scopedSplits.length ? "badge-danger" : "badge-primary"}">
               Spot-checks ${escapeHtml(ratePct)}%: ${escapeHtml(scopedSpots.length)} no escopo (${escapeHtml(spotChecks.length)} total)
             </span>
           </div>
           <div class="item-meta">
-            Bunching S3* (global): <strong>${escapeHtml(bunchStr)}</strong>${localBunchSuffix} ·
+            ${formatMathHtml("Bunching S3* (global):")} <strong>${escapeHtml(bunchStr)}</strong>${localBunchSuffix} ·
             Clusters de fracionamento: <strong>${escapeHtml(scopedSplits.length)}</strong> (${escapeHtml(splits.length)} total)
           </div>
-          <div class="item-meta">Murphy Brier S3* (global): ${brierStr}</div>
+          <div class="item-meta">${formatMathHtml("Murphy Brier S3* (global):")} ${formatMathHtml(brierStr)}</div>
           ${spotsSampleHtml}
           ${splitsListHtml}
         </li>
@@ -431,7 +431,7 @@ export async function loadSilentHighValueAuditQueue() {
       const contracts = await apiRequest(`/api/capital/contracts?limit=1${munQ}`);
       const hasContracts = Array.isArray(contracts) && contracts.length > 0;
       const emptyMsg = hasContracts
-        ? `<li class="empty-state">Os contratos ingeridos acima do limiar S3* neste escopo já possuem relatos ou vistorias registradas.</li>`
+        ? `<li class="empty-state">${formatMathHtml("Os contratos ingeridos acima do limiar S3* neste escopo já possuem relatos ou vistorias registradas.")}</li>`
         : `<li class="empty-state empty-state--epistemic">Nenhum contrato PNCP ingerido para este escopo ainda (ausência de arquivo ≠ conformidade).</li>`;
       listEl.innerHTML = `${diagCardHtml}${emptyMsg}`;
       return;
@@ -453,11 +453,11 @@ export async function loadSilentHighValueAuditQueue() {
           <div class="item-meta">
             CNPJ ${escapeHtml(c.contractor_cnpj)} · Órgão: ${escapeHtml(c.authority_name)} ·
             ${formatPaidDisbursementHtml(c, true)} ·
-            Limiar S3*: <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · 0 relatos / 0 vistorias
+            ${formatMathHtml("Limiar S3*:")} <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · 0 relatos / 0 vistorias
           </div>
           <details class="dossier-accordion" style="margin-top:0.5rem;">
             <summary class="dossier-accordion-summary">
-              <span>Assinar Vistoria Cidadã Sistema 3* (Quórum 2 testemunhas independentes (1º relato já registra em apuração) · Zero PII)</span>
+              <span>${formatMathHtml("Assinar Vistoria Cidadã Sistema 3* (Quórum 2 testemunhas independentes (1º relato já registra em apuração) · Zero PII)")}</span>
               <span class="badge badge-primary">Ed25519 Efêmero</span>
             </summary>
             <div class="dossier-accordion-body">

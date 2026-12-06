@@ -93,6 +93,9 @@ import {
 import { bindVaultEvents } from "./js/vault.js";
 import { bindFederationEvents, loadFederationAndLakehousePanel } from "./js/federation.js";
 import { loadCapibaWasm, verifyWasmAbiHandshake } from "./js/wasm-verifier.js";
+import { bindGlossaryEvents } from "./js/glossary.js";
+import { bindHeroEcoControls, refreshCityHeroEcoState } from "./js/city-hero-bank.js";
+import { applyRegionalMicrocopy } from "./js/regional-voice.js";
 
 let suppressHashUpdate = false;
 let waitingServiceWorker = null;
@@ -121,8 +124,9 @@ function syncTopbarCompactTabs() {
   const shouldCompact = neededWidth > availableWidth;
 
   navEl.classList.toggle("is-compact", shouldCompact);
-  navEl.offsetWidth;
-  navEl.classList.remove("is-measuring");
+  window.requestAnimationFrame(() => {
+    navEl.classList.remove("is-measuring");
+  });
 }
 
 function scheduleTopbarCompactSync() {
@@ -556,7 +560,17 @@ function bindGlobalNavigation() {
     renderSignalAuthBar();
     refreshOfflineQueueBar();
     refreshOmniboxLabels();
+    if (state.activeMunicipality) {
+      applyRegionalMicrocopy(state.activeMunicipality);
+    }
     scheduleTopbarCompactSync();
+  });
+
+  document.addEventListener("capiba:prefs-changed", () => {
+    refreshCityHeroEcoState();
+    if (state.activeMunicipality) {
+      applyRegionalMicrocopy(state.activeMunicipality);
+    }
   });
 }
 
@@ -710,6 +724,8 @@ async function init() {
   bindVaultEvents();
   bindFederationEvents();
   bindMapBrEvents();
+  bindGlossaryEvents();
+  bindHeroEcoControls();
   updateHousingFieldsVisibility();
   updateEditHousingFieldsVisibility();
   loadCapibaWasm("./wasm/capiba_wasm.wasm")

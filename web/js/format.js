@@ -52,11 +52,22 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+export function formatMathHtml(value) {
+  return escapeHtml(value)
+    .replace(/\bS_vital\b/gi, '<span class="math-expr"><var>S</var><sub>vital</sub></span>')
+    .replace(/\bS_epi\b/gi, '<span class="math-expr"><var>S</var><sub>epi</sub></span>')
+    .replace(/\bS_gov\b/gi, '<span class="math-expr"><var>S</var><sub>gov</sub></span>')
+    .replace(/\bv_struct\b/g, '<span class="math-expr"><var>v</var><sub>struct</sub></span>')
+    .replace(/\bv_op\b/g, '<span class="math-expr"><var>v</var><sub>op</sub></span>')
+    .replace(/\bSistema 3\*/g, 'Sistema 3<sup class="math-sup">*</sup>')
+    .replace(/\bS3\*/g, '<span class="math-expr"><var>S</var><sub>3</sub><sup>*</sup></span>');
+}
+
 export function formatAlgedonicPriority(score) {
   const num = Number(score);
   if (!Number.isFinite(num)) return String(score ?? "—");
   if (num >= 1000) {
-    return `Prioridade ordinal Sev ${Math.floor(num / 1000)} (faixa ${num})`;
+    return `Urgência Nível ${Math.floor(num / 1000)} (prioridade coletiva ${num})`;
   }
   return String(score);
 }
@@ -212,7 +223,7 @@ export function renderAxisBar(label, pct, isBinding, nullDisplay = "—") {
   return `
     <div class="axis-row">
       <div class="axis-head">
-        <span>${escapeHtml(label)} ${isBinding ? `<span class="badge badge-accent">Gargalo Leontief</span>` : ""}</span>
+        <span>${formatMathHtml(label)} ${isBinding ? `<span class="badge badge-accent">Gargalo Leontief</span>` : ""}</span>
         <strong>${escapeHtml(display)}</strong>
       </div>
       <div class="axis-track">

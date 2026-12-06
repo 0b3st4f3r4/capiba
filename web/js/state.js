@@ -55,30 +55,30 @@ export const DOMAIN_LABELS = {
 };
 
 export const RACI_LABELS = {
-  primary_executor: "Executor Primário",
-  articulator_requester: "Articulador / Requisitante",
-  legislative_oversight: "Fiscalização Legislativa",
-  legal_guarantor: "Garantidor Jurídico (MP / Defensoria)",
-  audit_control: "Controle Interno / Contas",
-  judicial_forum_ref: "Foro Judicial Competente"
+  primary_executor: "Quem executa o serviço",
+  articulator_requester: "Quem articula e solicita",
+  legislative_oversight: "Quem fiscaliza (Legislativo)",
+  legal_guarantor: "Garantia de direitos (MP / Defensoria)",
+  audit_control: "Controle de contas e auditoria",
+  judicial_forum_ref: "Justiça (quando necessário)"
 };
 
 export const STAGE_TITLES = {
-  1: "Estágio 1 — Operacional (Execução + Conselho/CT)",
-  2: "Estágio 2 — Controle Político, Interno & Top-3 TSE",
-  3: "Estágio 3 — Provocação Jurídica & Contas (MP/DPE/TCE)",
-  4: "Estágio 4 — Escalonamento Federativo / Sistêmico"
+  1: "Etapa 1 — Atendimento direto (Órgão + Conselho/CT)",
+  2: "Etapa 2 — Cobrança pública, Controle Interno & Bancada",
+  3: "Etapa 3 — Acionamento jurídico e de contas (MP / Defensoria / TCE)",
+  4: "Etapa 4 — Escalonamento estadual ou federal"
 };
 
 export const TIER_LABELS = {
   logged: "Registrado",
-  flagged_anomaly: "Anomalia / Burst",
-  corroborated: "Corroborado",
-  alert_ready: "Pronto p/ Alerta",
-  dispatched: "Despachado",
-  response_under_review: "Resposta em Revisão",
-  escalated: "Escalonado",
-  resolved_confirmed: "Resolvido e Confirmado"
+  flagged_anomaly: "Muitos relatos de uma vez (em revisão)",
+  corroborated: "Confirmado por vizinhos",
+  alert_ready: "Pronto para alerta",
+  dispatched: "Enviado ao órgão",
+  response_under_review: "Resposta em análise",
+  escalated: "Encaminhado a instância superior",
+  resolved_confirmed: "Resolvido e validado pela comunidade"
 };
 
 export const FACILITY_TYPE_LABELS = {

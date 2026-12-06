@@ -112,19 +112,19 @@ export function applyUfSignalLabels(uf) {
   const t = getSignalTerm(uf);
   const labels = {
     "tab-send": t.tabLabel,
-    "auth-drawer-sub": `Leitura é 100% livre. Para enviar ${t.plural} e clicar em "Eu também", validamos 1 CPF = 1 pessoa real (armazenado apenas em hash HMAC, nunca exibido publicamente).`,
-    "reg-territory-hint": `Identifica imediatamente em qual região/município você pode enviar ${t.plural}.`,
-    "temp-stay-sub": `Vai viajar, trabalhar, estudar ou permanecer temporariamente em outra região? Declare aqui para enviar ${t.plural} nessa região.`,
+    "auth-drawer-sub": `Leitura é 100% livre. Para enviar ${t.plural} e confirmar problemas da rua, validamos 1 CPF = 1 pessoa real (salvo apenas como código protegido, nunca exibido publicamente).`,
+    "reg-territory-hint": `Mostra em qual região ou município você pode enviar ${t.plural}.`,
+    "temp-stay-sub": `Vai viajar, trabalhar, estudar ou ficar um tempo em outra região? Declare aqui para enviar ${t.plural} lá.`,
     "hero-btn-send": `+ Enviar ${t.singular} neste território`,
-    "hero-kpi-label": `Proveniência & ${t.Plural}`,
+    "hero-kpi-label": `Fontes & ${t.Plural}`,
     "eca-banner-title": `Proteção ECA & LGPD — Apenas ${t.Plural} ${t.coletivos} e Estruturais`,
-    "form-title": `Enviar ${t.Singular} ${t.Algedonico}`,
-    "form-submit": `Registrar ${t.singular} no Ledger`,
+    "form-title": `Enviar ${t.Singular} da Comunidade`,
+    "form-submit": `Enviar ${t.singular} protegido`,
     "curation-list-title": `${t.Plural} ${t.Registrados}`,
-    "curation-list-sub": `Selecione ${t.um} ${t.singular} para corroborar, gerar dossiê verificável ou auditar respostas.`,
+    "curation-list-sub": `Escolha ${t.um} ${t.singular} para confirmar ("Eu também"), gerar documento oficial ou acompanhar respostas.`,
     "curation-list-loading": `Carregando ${t.plural}…`,
-    "curation-detail-title": `Painel de Curadoria ${t.do} ${t.Singular}`,
-    "curation-detail-empty": `Selecione ${t.um} ${t.singular} na lista ao lado para inspecionar e agir.`
+    "curation-detail-title": `Acompanhamento ${t.do} ${t.Singular}`,
+    "curation-detail-empty": `Escolha ${t.um} ${t.singular} na lista ao lado para ver detalhes e agir.`
   };
 
   document.querySelectorAll("[data-signal-i18n]").forEach((el) => {

@@ -1,0 +1,387 @@
+/* Capiba PWA — Glossário Vivo & Autoexplicativo (HTML Popover API Nativo · 0 KB de dependência)
+ * Traduz termos técnicos de transparência, auditoria e proteção para Linguagem Simples (Lei nº 15.263/2025).
+ */
+
+import { escapeHtml, formatMathHtml } from "./format.js";
+import { state } from "./state.js";
+
+export const GLOSSARY_ENTRIES = [
+  {
+    id: "superficies",
+    term: "As 3 Superfícies",
+    shortTitle: "Vida, Educação/Memória e Governo",
+    summary:
+      "Cada cidade é lida em três frentes juntas: Saúde, água e clima (Vida); Escolas, cultura e transparência (Memória); e Orçamento, obras e atendimento público (Governo).",
+    example: "Se o orçamento está alto mas falta saneamento, as 3 Superfícies mostram o contraste na hora.",
+    keywords: "superficies s_vital s_epi s_gov vital epistemica governanca"
+  },
+  {
+    id: "piso-leontief",
+    term: "Piso de Leontief (Gargalo Real)",
+    shortTitle: "A nota segue o pior problema",
+    summary:
+      "Em vez de esconder problemas numa média otimista, o Capiba mostra o pior gargalo real da cidade ou do órgão. Um serviço bom não compensa outro em colapso.",
+    example: "Se uma escola tem prédio bom mas falta água potável, o alerta aponta a falta de água.",
+    keywords: "piso leontief gargalo media anti media"
+  },
+  {
+    id: "anti-goodhart",
+    term: "Diagnóstico sem Ranking",
+    shortTitle: "Sem troféu nem competição",
+    summary:
+      "Rankings numéricos levam órgãos a maquiar números para subir no pódio (Lei de Goodhart). Por isso o Capiba faz diagnóstico territorial, nunca competição entre bairros.",
+    example: "A aba Diagnóstico aponta onde agir, sem comparar pessoas ou comunidades em placar.",
+    keywords: "goodhart ranking diagnostico reputacao anti-goodhart placar"
+  },
+  {
+    id: "omissao-verificada",
+    term: "Omissão Verificada (A-mark)",
+    shortTitle: "Órgão tinha dever de publicar, mas deixou vazio",
+    summary:
+      "Diferente de um erro de sistema, a Omissão Verificada comprova que o portal oficial funcionou, mas o dado obrigatório simplesmente não foi publicado ou não houve resposta.",
+    example: "Mantemos o órgão em alerta até que a informação pública ou resposta apareça.",
+    keywords: "omissao verificada a-mark codd amark sem resposta opacidade"
+  },
+  {
+    id: "corroboracao",
+    term: "Confirmação Coletiva",
+    shortTitle: "Vizinhos confirmam o mesmo problema",
+    summary:
+      "Quando outras pessoas do mesmo bairro clicam para confirmar um relato, ele ganha força coletiva e sobe mais rápido na fila de prioridade dos órgãos públicos.",
+    example: "Um buraco ou falta de remédio confirmado por vários moradores vira prioridade coletiva.",
+    keywords: "corroboracao eu tambem confirmacao coletiva vizinhos"
+  },
+  {
+    id: "algedonico",
+    term: "Alertas e Mudanças (Algedônia)",
+    shortTitle: "Sinais de urgência que sobem da rua",
+    summary:
+      "Nome técnico para alertas automáticos que disparam quando vários relatos se somam, quando um prazo vence ou quando um dado oficial da cidade muda.",
+    example: "Você acompanha no sino do topo sem precisar ficar procurando em portais diferentes.",
+    keywords: "algedonico algedonia alertas notificacoes sino mudancas"
+  },
+  {
+    id: "dtn",
+    term: "Relatos sem Internet (DTN)",
+    shortTitle: "Funciona mesmo sem sinal de celular",
+    summary:
+      "Você pode registrar seu relato mesmo sem Wi-Fi ou 4G. Ele fica salvo com segurança no aparelho e pode ser enviado ou exportado assim que a conexão voltar.",
+    example: "Útil em áreas rurais, comunidades sem antena ou locais onde a rede caiu.",
+    keywords: "dtn offline sem internet fila local indexeddb"
+  },
+  {
+    id: "pqc",
+    term: "Assinatura Pós-Quântica (PQC)",
+    shortTitle: "Selo digital à prova de adulteração",
+    summary:
+      "Cada dossiê e comprovante do Capiba recebe duas assinaturas digitais juntas (Ed25519 + ML-DSA-65) para provar que o documento não foi alterado por ninguém.",
+    example: "Mesmo anos depois, qualquer pessoa pode conferir se o documento ainda é original.",
+    keywords: "pqc pos-quantica assinatura ed25519 ml-dsa-65 seguranca criptografia"
+  },
+  {
+    id: "raci",
+    term: "Responsáveis por Etapa (RACI)",
+    shortTitle: "Quem resolve, quem fiscaliza e quem cobra",
+    summary:
+      "Mostra com clareza qual órgão executa o serviço (Prefeitura, Secretaria), quem fiscaliza (Câmara, Conselhos) e quem garante o direito na lei (Ministério Público, Defensoria).",
+    example: "Evita que o cidadão seja empurrado de um guichê para outro sem saber quem responde.",
+    keywords: "raci responsaveis orgaos prefeitura ministerio publico camara"
+  },
+  {
+    id: "s3star",
+    term: "Auditoria de Contratos Silenciosos (S3*)",
+    shortTitle: "Checagem de obras e contratos caros sem relatos",
+    summary:
+      "Contratos públicos de alto valor onde não chegou nenhuma reclamação também passam por conferência aleatória para evitar pontos cegos ou silêncio forçado.",
+    example: "Ajuda a conferir obras caras antes que o dinheiro acabe sem entrega.",
+    keywords: "s3 s3* auditoria contratos silenciosos murphy bunching"
+  },
+  {
+    id: "lgpd-cpf",
+    term: "Proteção de Identidade (LGPD)",
+    shortTitle: "1 pessoa = 1 voz, sem expor seu nome",
+    summary:
+      "O CPF garante que não haja robôs nem perfis falsos, mas é transformado em código irreversível (hash). Seu nome, CPF e endereço nunca aparecem nos relatos públicos.",
+    example: "Você participa com segurança sem virar alvo de retaliação.",
+    keywords: "lgpd cpf hash privacidade anonimato seguranca"
+  },
+  {
+    id: "cofre-temporal",
+    term: "Cofre Temporal Anti-Retaliação",
+    shortTitle: "Guarde prova de data no seu aparelho sem login",
+    summary:
+      "Gera um recibo criptográfico de uma foto, áudio ou documento direto no seu celular, provando que aquela prova já existia naquele dia e hora, sem enviar o arquivo para ninguém.",
+    example: "Ideal para proteger testemunhos e provas antes de formalizar uma denúncia.",
+    keywords: "cofre temporal retaliacao sha256 prova anterioridade"
+  }
+];
+
+let popoverBound = false;
+let lastScreenGuideTab = null;
+
+const SCREEN_GUIDES = {
+  territorio: {
+    title: "Território · Entenda sua cidade em 3 frentes",
+    subtitle: "O que aparece nesta tela",
+    bodyHtml: `
+      <p>
+        Aqui você acompanha a cidade em <strong>3 Superfícies</strong>
+        <button type="button" class="glossary-btn" data-glossary-term="superficies" aria-label="Explicar o que são as 3 Superfícies">?</button>:
+        <strong>Vida e Clima</strong> (saúde, água e saneamento), <strong>Educação e Memória</strong> (escolas e transparência) e <strong>Orçamento e Serviços</strong> (obras, contratos e atendimento).
+      </p>
+      <p class="u-mt-xs">
+        Nunca inventamos números: quando um dado oficial falta, mostramos se o portal do órgão deixou de publicar
+        <button type="button" class="glossary-btn" data-glossary-term="omissao-verificada" aria-label="Explicar Omissão Verificada">?</button>.
+      </p>
+    `
+  },
+  reputacao: {
+    title: "Diagnóstico · Por que não existe ranking ou troféu",
+    subtitle: "Leitura protetiva (Anti-Goodhart)",
+    bodyHtml: `
+      <p>
+        Esta tela não ranqueia nem dá medalhas
+        <button type="button" class="glossary-btn" data-glossary-term="anti-goodhart" aria-label="Explicar Diagnóstico sem Ranking">?</button>:
+        ela aponta o <strong>pior gargalo real</strong> de cada órgão, escola, empresa contratada ou bairro
+        <button type="button" class="glossary-btn" data-glossary-term="piso-leontief" aria-label="Explicar Piso de Leontief">?</button>.
+      </p>
+      <p class="u-mt-xs">
+        Em <strong>Sistema 3<sup class="math-sup">*</sup></strong>
+        <button type="button" class="glossary-btn" data-glossary-term="s3star" aria-label="Explicar Sistema 3*">?</button>,
+        conferimos contratos caros sem nenhuma reclamação registrada.
+      </p>
+    `
+  },
+  sinal: {
+    title: "Enviar Sinal · Da rua até os órgãos responsáveis",
+    subtitle: "4 passos do seu relato",
+    bodyHtml: `
+      <ol class="signal-steps-bar" aria-label="Etapas do relato comunitário">
+        <li><strong>1. Protegido pela LGPD</strong><span>Seu CPF não aparece em lugar nenhum <button type="button" class="glossary-btn" data-glossary-term="lgpd-cpf" aria-label="Explicar proteção do CPF">?</button></span></li>
+        <li><strong>2. Soma com vizinhos</strong><span>Outros moradores confirmam o mesmo caso <button type="button" class="glossary-btn" data-glossary-term="corroboracao" aria-label="Explicar Confirmação Coletiva">?</button></span></li>
+        <li><strong>3. Órgão certo acionado</strong><span>Mostra quem executa e quem fiscaliza <button type="button" class="glossary-btn" data-glossary-term="raci" aria-label="Explicar Responsáveis por Etapa">?</button></span></li>
+        <li><strong>4. Só fecha com a rua</strong><span>A comunidade valida se foi resolvido</span></li>
+      </ol>
+    `
+  },
+  curadoria: {
+    title: "Curadoria · Confirmar relatos, gerar ofícios e proteger provas",
+    subtitle: "Acompanhamento e proteção",
+    bodyHtml: `
+      <p>
+        Aqui você confirma relatos da sua vizinhança
+        <button type="button" class="glossary-btn" data-glossary-term="corroboracao" aria-label="Explicar Confirmação Coletiva">?</button>,
+        baixa dossiês com selo digital à prova de fraude
+        <button type="button" class="glossary-btn" data-glossary-term="pqc" aria-label="Explicar Assinatura Pós-Quântica">?</button>
+        ou usa o <strong>Cofre Temporal</strong>
+        <button type="button" class="glossary-btn" data-glossary-term="cofre-temporal" aria-label="Explicar Cofre Temporal">?</button>
+        para provar a data de um documento sem precisar fazer login nem enviar o arquivo.
+      </p>
+    `
+  }
+};
+
+function ensurePopoverEl() {
+  let pop = document.getElementById("capiba-glossary-popover");
+  if (!pop) {
+    pop = document.createElement("div");
+    pop.id = "capiba-glossary-popover";
+    pop.className = "glossary-popover";
+    pop.setAttribute("popover", "auto");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Explicação em Linguagem Simples");
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+
+export function getGlossaryEntry(termId) {
+  return GLOSSARY_ENTRIES.find((entry) => entry.id === termId) || null;
+}
+
+export function searchGlossary(query) {
+  const norm = String(query || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+  if (!norm) return GLOSSARY_ENTRIES;
+  return GLOSSARY_ENTRIES.filter((entry) => {
+    const hay = `${entry.term} ${entry.shortTitle} ${entry.summary} ${entry.keywords}`
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+    return hay.includes(norm);
+  });
+}
+
+export function closeGlossaryPopover() {
+  const pop = document.getElementById("capiba-glossary-popover");
+  if (!pop) return;
+  if (typeof pop.hidePopover === "function") {
+    try {
+      if (pop.matches(":popover-open")) {
+        pop.hidePopover();
+      }
+    } catch {
+      // Fallback abaixo
+    }
+  }
+  pop.hidden = true;
+}
+
+export function openGlossaryPopover(termId, anchorEl = null, { fromScreenGuideTab = null } = {}) {
+  const entry = getGlossaryEntry(termId);
+  if (!entry) return;
+  const pop = ensurePopoverEl();
+  const cityLabel = state.activeMunicipality?.name
+    ? `Em ${escapeHtml(state.activeMunicipality.name)}: `
+    : "Na prática: ";
+  const backTab = fromScreenGuideTab || (pop.dataset.guideTab ? pop.dataset.guideTab : null);
+  delete pop.dataset.guideTab;
+
+  pop.innerHTML = `
+    <div class="glossary-popover-header">
+      <div>
+        <span class="badge badge-primary">Linguagem Simples</span>
+        <h3 class="glossary-popover-title">${formatMathHtml(entry.term)}</h3>
+        <p class="glossary-popover-sub">${formatMathHtml(entry.shortTitle)}</p>
+      </div>
+      <button type="button" class="service-dock-close js-close-glossary" aria-label="Fechar explicação">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+    <p class="glossary-popover-body">${escapeHtml(entry.summary)}</p>
+    <p class="glossary-popover-example"><strong>${cityLabel}</strong>${escapeHtml(entry.example)}</p>
+    ${
+      backTab
+        ? `<div class="u-mt-sm"><button type="button" class="btn btn-secondary btn-sm js-back-screen-guide" data-guide-tab="${escapeHtml(backTab)}">← Voltar ao guia da tela</button></div>`
+        : ""
+    }
+  `;
+
+  showPopoverSurface(pop, anchorEl);
+}
+
+function showPopoverSurface(pop, anchorEl = null) {
+  pop.hidden = false;
+  delete pop.dataset.fallbackOpen;
+  if (typeof pop.showPopover === "function") {
+    try {
+      if (anchorEl && anchorEl.isConnected) {
+        pop.showPopover({ source: anchorEl });
+      } else {
+        pop.showPopover();
+      }
+      return;
+    } catch {
+      try {
+        pop.showPopover();
+        return;
+      } catch {
+        // Fallback manual caso navegador antigo
+      }
+    }
+  }
+  pop.dataset.fallbackOpen = "true";
+}
+
+function resolveActiveTabKey() {
+  if (state.activeTab && SCREEN_GUIDES[state.activeTab]) {
+    return state.activeTab;
+  }
+  const activePanel = document.querySelector(".tab-panel:not([hidden])");
+  const panelId = activePanel?.id || "";
+  const suffix = panelId.replace(/^panel-/, "");
+  return SCREEN_GUIDES[suffix] ? suffix : "territorio";
+}
+
+export function openScreenGuidePopover(tabName = null, anchorEl = null) {
+  const key = SCREEN_GUIDES[tabName] ? tabName : resolveActiveTabKey();
+  const guide = SCREEN_GUIDES[key] || SCREEN_GUIDES.territorio;
+  const pop = ensurePopoverEl();
+  lastScreenGuideTab = key;
+  pop.dataset.guideTab = key;
+
+  pop.innerHTML = `
+    <div class="glossary-popover-header">
+      <div>
+        <span class="badge badge-primary">Como ler esta tela</span>
+        <h3 class="glossary-popover-title">${escapeHtml(guide.title)}</h3>
+        <p class="glossary-popover-sub">${escapeHtml(guide.subtitle)}</p>
+      </div>
+      <button type="button" class="service-dock-close js-close-glossary" aria-label="Fechar guia da tela">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+    <div class="glossary-popover-body">${guide.bodyHtml}</div>
+  `;
+
+  showPopoverSurface(pop, anchorEl);
+}
+
+export function bindGlossaryEvents() {
+  if (popoverBound || typeof document === "undefined") return;
+  popoverBound = true;
+
+  const fabGuide = document.getElementById("fab-screen-guide");
+  fabGuide?.addEventListener("click", () => {
+    openScreenGuidePopover(resolveActiveTabKey(), fabGuide);
+  });
+
+  const fabTop = document.getElementById("fab-scroll-top");
+  if (fabTop) {
+    let scrollRaf = null;
+    const syncScrollTopVisibility = () => {
+      scrollRaf = null;
+      fabTop.hidden = (window.scrollY || document.documentElement.scrollTop || 0) < 260;
+    };
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (scrollRaf === null) {
+          scrollRaf = window.requestAnimationFrame(syncScrollTopVisibility);
+        }
+      },
+      { passive: true }
+    );
+    syncScrollTopVisibility();
+
+    fabTop.addEventListener("click", () => {
+      const reduced =
+        document.documentElement?.dataset?.a11yMotion === "reduce" ||
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+    });
+  }
+
+  document.addEventListener("click", (ev) => {
+    const closeBtn = ev.target?.closest?.(".js-close-glossary");
+    if (closeBtn) {
+      closeGlossaryPopover();
+      return;
+    }
+    const backBtn = ev.target?.closest?.(".js-back-screen-guide");
+    if (backBtn) {
+      ev.preventDefault();
+      const tab = backBtn.getAttribute("data-guide-tab") || lastScreenGuideTab;
+      openScreenGuidePopover(tab, fabGuide);
+      return;
+    }
+    const trigger = ev.target?.closest?.("[data-glossary-term]");
+    if (trigger) {
+      ev.preventDefault();
+      const termId = trigger.getAttribute("data-glossary-term");
+      if (termId) {
+        const insideGuide = Boolean(trigger.closest("#capiba-glossary-popover[data-guide-tab]"));
+        openGlossaryPopover(termId, trigger, {
+          fromScreenGuideTab: insideGuide ? lastScreenGuideTab : null
+        });
+      }
+    }
+  });
+}
