@@ -93,6 +93,14 @@ fn parse_json_f64(v: Option<&Value>) -> Option<f64> {
     }
 }
 
+fn json_brl_to_cents(v: Option<&Value>) -> Option<i128> {
+    match v? {
+        Value::String(s) => parse_decimal_to_cents(s),
+        Value::Number(n) => parse_decimal_to_cents(&n.to_string()),
+        _ => None,
+    }
+}
+
 fn resolve_municipality_authority_unit_db(
     tx: &impl SqlExec,
     mun_tid: &str,
@@ -130,6 +138,8 @@ pub struct ComprasGovItem {
     pub objeto_compra: String,
     pub valor_estimado_brl: f64,
     pub valor_homologado_brl: f64,
+    #[serde(default)]
+    pub valor_homologado_cents: Option<i64>,
     pub data_publicacao: String,
     pub year: i64,
     pub orgao_cnpj: String,
@@ -232,9 +242,13 @@ pub(crate) fn parse_compras_gov_14133_page(
         let valor_estimado_brl = parse_json_f64(it.get("valorTotalEstimado"))
             .unwrap_or(0.0)
             .max(0.0);
+        let valor_homologado_cents_i128 = json_brl_to_cents(it.get("valorTotalHomologado"))
+            .filter(|&c| c > 0);
         let valor_homologado_brl = parse_json_f64(it.get("valorTotalHomologado"))
             .unwrap_or(0.0)
             .max(0.0);
+        let valor_homologado_cents = valor_homologado_cents_i128
+            .map(|c| i64::try_from(c).unwrap_or(i64::MAX));
         let data_publicacao = it
             .get("dataPublicacaoPncp")
             .or_else(|| it.get("dataInclusaoPncp"))
@@ -274,6 +288,7 @@ pub(crate) fn parse_compras_gov_14133_page(
             objeto_compra,
             valor_estimado_brl,
             valor_homologado_brl,
+            valor_homologado_cents,
             data_publicacao,
             year,
             orgao_cnpj,
@@ -488,85 +503,12 @@ pub async fn sync_compras_gov_14133_db(
                 }
             }
 
-            // Só grava em `public_contracts` quando houver `supplier_cnpj` (14 dígitos) real e
-            // `authority_unit_id` existente no schema (Zero Dado Sintético).
-            let auth_opt = resolve_municipality_authority_unit_db(tx, tid)?;
-            if let Some(auth_id) = auth_opt {
-                for item in &mun_items {
-                    let Some(ref sup_cnpj) = item.supplier_cnpj else {
-                        continue;
-                    };
-                    let existing_cid = tx
-                        .query_opt(
-                            "SELECT id FROM contractors
-                             WHERE replace(replace(replace(cnpj, '.', ''), '/', ''), '-', '') = ?1
-                             LIMIT 1",
-                            &[SqlParam::from(sup_cnpj)],
-                        )?
-                        .and_then(|r| r.get_string(0).ok());
-                    let cid = if let Some(eid) = existing_cid {
-                        eid
-                    } else {
-                        let new_cid = format!("cgov-forn-{}", slugify(sup_cnpj));
-                        let sup_name = item
-                            .supplier_name
-                            .as_deref()
-                            .unwrap_or("Fornecedor Compras.gov.br");
-                        tx.execute(
-                            "INSERT INTO contractors (
-                                id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-                             ) VALUES (?1, ?2, ?3, ?3, 'empresa_privada', 'Compras.gov.br (API Oficial)', ?4)
-                             ON CONFLICT(id) DO UPDATE SET legal_name = excluded.legal_name",
-                            &[
-                                SqlParam::from(&new_cid),
-                                SqlParam::from(sup_cnpj),
-                                SqlParam::from(sup_name),
-                                SqlParam::from(&now),
-                            ],
-                        )?;
-                        new_cid
-                    };
-                    let ct_id = format!("cgov-ct-{}", slugify(&item.numero_controle_pncp));
-                    let init_cents = ((item.valor_estimado_brl * 100.0).round() as i64).max(0);
-                    let domain = infer_domain_brief(&item.objeto_compra);
-                    let meta = json!({
-                        "modalidade": item.modalidade_nome,
-                        "orgao_cnpj": item.orgao_cnpj,
-                        "valor_homologado_brl": item.valor_homologado_brl,
-                    })
-                    .to_string();
-                    let start_iso = normalize_iso_date(&item.data_publicacao);
-                    tx.execute(
-                        "INSERT INTO public_contracts (
-                            id, contract_number, contractor_id, authority_unit_id, territory_id,
-                            policy_domain_code, object_summary, initial_value_cents,
-                            amendments_value_cents, paid_value_cents, start_date, end_date,
-                            status, source_name, source_url, metadata_json, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, NULL, 'active', ?10, ?11, ?12, ?13)
-                         ON CONFLICT(id) DO UPDATE SET
-                            initial_value_cents = excluded.initial_value_cents,
-                            start_date = COALESCE(excluded.start_date, public_contracts.start_date),
-                            metadata_json = excluded.metadata_json,
-                            updated_at = excluded.updated_at",
-                        &[
-                            SqlParam::from(&ct_id),
-                            SqlParam::from(&item.numero_controle_pncp),
-                            SqlParam::from(&cid),
-                            SqlParam::from(&auth_id),
-                            SqlParam::from(tid),
-                            SqlParam::from(domain),
-                            SqlParam::from(&item.objeto_compra),
-                            SqlParam::Int(init_cents),
-                            SqlParam::from(start_iso),
-                            SqlParam::from(src_name),
-                            SqlParam::from(&first_url),
-                            SqlParam::from(&meta),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    contracts_upserted += 1;
-                }
-            }
+            // Só grava em `public_contracts` quando houver `supplier_cnpj` (14 dígitos) real,
+            // `authority_unit_id` existente no schema e `valor_homologado_brl > 0.0` (Zero Dado Sintético;
+            // editais apenas estimados permanecem somente nos indicadores agregados `compras_gov_*`).
+            contracts_upserted += persist_compras_gov_contracts_db(
+                tx, tid, &mun_items, src_name, &first_url, &now,
+            )?;
 
             let status_str = if total_qtd > 0 {
                 muns_ingested += 1;
@@ -625,6 +567,160 @@ pub async fn sync_compras_gov_14133_db(
     })
 }
 
+pub fn persist_compras_gov_contracts_db(
+    tx: &impl SqlExec,
+    tid: &str,
+    mun_items: &[ComprasGovItem],
+    src_name: &str,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let Some(auth_id) = resolve_municipality_authority_unit_db(tx, tid)? else {
+        return Ok(0);
+    };
+    let mut contracts_upserted = 0_usize;
+    for item in mun_items {
+        let Some(ref sup_cnpj) = item.supplier_cnpj else {
+            continue;
+        };
+        if !(item.valor_homologado_brl.is_finite() && item.valor_homologado_brl > 0.0) {
+            continue;
+        }
+        let hom_cents_i128 = item
+            .valor_homologado_cents
+            .map(i128::from)
+            .or_else(|| parse_decimal_to_cents(&format!("{:.2}", item.valor_homologado_brl)))
+            .unwrap_or(0);
+        if hom_cents_i128 <= 0 {
+            continue;
+        }
+        let init_cents = i64::try_from(hom_cents_i128).unwrap_or(i64::MAX);
+
+        let existing_cid = tx
+            .query_opt(
+                "SELECT id FROM contractors
+                 WHERE replace(replace(replace(cnpj, '.', ''), '/', ''), '-', '') = ?1
+                 LIMIT 1",
+                &[SqlParam::from(sup_cnpj)],
+            )?
+            .and_then(|r| r.get_string(0).ok());
+        let cid = if let Some(eid) = existing_cid {
+            eid
+        } else {
+            let new_cid = format!("cgov-forn-{}", slugify(sup_cnpj));
+            let sup_name = item
+                .supplier_name
+                .as_deref()
+                .unwrap_or("Fornecedor Compras.gov.br");
+            tx.execute(
+                "INSERT INTO contractors (
+                    id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?3, 'empresa_privada', 'Compras.gov.br (API Oficial)', ?4)
+                 ON CONFLICT(id) DO UPDATE SET legal_name = excluded.legal_name",
+                &[
+                    SqlParam::from(&new_cid),
+                    SqlParam::from(sup_cnpj),
+                    SqlParam::from(sup_name),
+                    SqlParam::from(now),
+                ],
+            )?;
+            new_cid
+        };
+
+        let canonical_id = format!("pncp-ct-{}", slugify(&item.numero_controle_pncp));
+        let existing_row = tx.query_opt(
+            "SELECT id, source_name, COALESCE(metadata_json, '{}')
+             FROM public_contracts
+             WHERE id = ?1 OR contract_number = ?2
+             ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
+             LIMIT 1",
+            &[
+                SqlParam::from(&canonical_id),
+                SqlParam::from(&item.numero_controle_pncp),
+            ],
+        )?;
+
+        let cgov_meta = json!({
+            "modalidade": item.modalidade_nome,
+            "orgao_cnpj": item.orgao_cnpj,
+            "valor_estimado_brl": item.valor_estimado_brl,
+            "valor_homologado_brl": item.valor_homologado_brl,
+            "valor_homologado_cents": init_cents,
+            "contract_stage": "signed_contract",
+        })
+        .to_string();
+        let start_iso = normalize_iso_date(&item.data_publicacao)
+            .unwrap_or_else(|| format!("{}-01-01", item.year));
+
+        if let Some(row) = existing_row {
+            let existing_id = row.get_string(0)?;
+            let existing_src = row.get_string(1)?;
+            let existing_meta = row.get_string(2)?;
+            let merged_meta = merge_json_objects(&existing_meta, &cgov_meta);
+            if existing_src.starts_with("PNCP") {
+                tx.execute(
+                    "UPDATE public_contracts
+                     SET metadata_json = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    &[
+                        SqlParam::from(&merged_meta),
+                        SqlParam::from(now),
+                        SqlParam::from(&existing_id),
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE public_contracts
+                     SET initial_value_cents = ?1,
+                         start_date = COALESCE(?2, start_date),
+                         metadata_json = ?3,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    &[
+                        SqlParam::Int(init_cents),
+                        SqlParam::from(&start_iso),
+                        SqlParam::from(&merged_meta),
+                        SqlParam::from(now),
+                        SqlParam::from(&existing_id),
+                    ],
+                )?;
+            }
+        } else {
+            let domain = infer_domain_brief(&item.objeto_compra);
+            tx.execute(
+                "INSERT INTO public_contracts (
+                    id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    policy_domain_code, object_summary, initial_value_cents,
+                    amendments_value_cents, paid_value_cents, start_date, end_date,
+                    status, source_name, source_url, metadata_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, NULL, 'active', ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    initial_value_cents = excluded.initial_value_cents,
+                    start_date = COALESCE(excluded.start_date, public_contracts.start_date),
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(&canonical_id),
+                    SqlParam::from(&item.numero_controle_pncp),
+                    SqlParam::from(&cid),
+                    SqlParam::from(&auth_id),
+                    SqlParam::from(tid),
+                    SqlParam::from(domain),
+                    SqlParam::from(&item.objeto_compra),
+                    SqlParam::Int(init_cents),
+                    SqlParam::from(&start_iso),
+                    SqlParam::from(src_name),
+                    SqlParam::from(source_url),
+                    SqlParam::from(&cgov_meta),
+                    SqlParam::from(now),
+                ],
+            )?;
+        }
+        contracts_upserted += 1;
+    }
+    Ok(contracts_upserted)
+}
+
 // ============================================================================
 // 2. PGFN Dívida Ativa (SIDA) — Streaming ZIP, PJ-only, Zero-PII
 // ============================================================================
@@ -640,6 +736,8 @@ pub struct PgfnContractorAgg {
     pub corresp_dedup: HashMap<(String, String), i128>,
     pub situacoes: BTreeSet<String>,
     pub sample_inscricoes: Vec<String>,
+    pub principal_earliest_data_inscricao: Option<String>,
+    pub corresponsavel_earliest_data_inscricao: Option<String>,
 }
 
 impl PgfnContractorAgg {
@@ -664,6 +762,14 @@ impl PgfnContractorAgg {
             "principal"
         } else {
             "corresponsavel_only"
+        }
+    }
+
+    pub fn effective_data_inscricao(&self) -> Option<&str> {
+        if self.principal_inscricoes_count > 0 {
+            self.principal_earliest_data_inscricao.as_deref()
+        } else {
+            self.corresponsavel_earliest_data_inscricao.as_deref()
         }
     }
 }
@@ -748,6 +854,7 @@ pub(crate) struct PgfnColMap {
     i_tipo_devedor: Option<usize>,
     i_inscricao: Option<usize>,
     i_situacao: Option<usize>,
+    i_data_inscricao: Option<usize>,
     i_valor: Option<usize>,
     i_uf: Option<usize>,
     i_mun: Option<usize>,
@@ -778,6 +885,12 @@ fn build_pgfn_col_map(header_line: &str) -> Option<PgfnColMap> {
         i_tipo_devedor: find_col(&["tipo_devedor", "tp_devedor"]),
         i_inscricao: find_col(&["numero_inscricao", "nr_inscricao", "inscricao"]),
         i_situacao: find_col(&["situacao_inscricao", "situacao", "indicador_ajuizado"]),
+        i_data_inscricao: find_col(&[
+            "data_inscricao",
+            "dt_inscricao",
+            "data_de_inscricao",
+            "data_da_inscricao",
+        ]),
         i_valor: find_col(&["valor_consolidado", "vl_consolidado", "valor_total"]),
         i_uf: find_col(&["uf_devedor", "uf_unidade_responsavel", "uf"]),
         i_mun: find_col(&["municipio_devedor", "municipio"]),
@@ -840,6 +953,20 @@ fn accumulate_pgfn_contractor_hit(
         && !entry.sample_inscricoes.iter().any(|x| x == insc)
     {
         entry.sample_inscricoes.push(insc.to_owned());
+    }
+    if let Some(dt_iso) = cmap
+        .i_data_inscricao
+        .and_then(|i| cols.get(i))
+        .and_then(|s| normalize_iso_date(s))
+    {
+        let slot = if is_principal {
+            &mut entry.principal_earliest_data_inscricao
+        } else {
+            &mut entry.corresponsavel_earliest_data_inscricao
+        };
+        if slot.as_deref().is_none_or(|cur| dt_iso.as_str() < cur) {
+            *slot = Some(dt_iso);
+        }
     }
 }
 
@@ -1119,50 +1246,95 @@ pub fn persist_pgfn_stats_db(
                 .map(String::as_str)
                 .unwrap_or("SIDA-PJ");
             let total_brl_approx = (debt_cents as f64) / 100.0;
-            let overlay = json!({
-                "cnpj_root_8": root8_opt,
-                "pgfn_divida_ativa": {
-                    "inscricoes_count": eff_cnt,
-                    "principal_inscricoes_count": hit.principal_inscricoes_count,
-                    "principal_consolidado_cents": principal_cents_i64,
-                    "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
-                    "corresponsavel_consolidado_cents": corresp_cents_i64,
-                    "debt_role": debt_role,
-                    "matched_cnpjs_count": hit.matched_cnpjs.len(),
-                    "vintage_period": ref_period,
-                    "total_consolidado_brl": total_brl_approx,
-                    "total_consolidado_cents": debt_cents,
+            let eff_data_inscricao = hit.effective_data_inscricao();
+            let merged = if match_scope == "cnpj_root_8" {
+                // Anti-Gatecrasher (Cap. 35 §5): match exclusivamente por raiz 8 dígitos do grupo
+                // NÃO popula `pgfn_sanctions` nem `pgfn_divida_ativa` (e limpa eventuais chaves antigas).
+                let mut base_map = match serde_json::from_str::<Value>(existing_meta) {
+                    Ok(Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                };
+                base_map.remove("pgfn_sanctions");
+                base_map.remove("pgfn_divida_ativa");
+                if let Some(ref r8) = root8_opt {
+                    base_map.insert(String::from("cnpj_root_8"), json!(r8));
+                }
+                base_map.insert(
+                    String::from("pgfn_group_root8_exposure"),
+                    json!({
+                        "inscricoes_count": eff_cnt,
+                        "principal_inscricoes_count": hit.principal_inscricoes_count,
+                        "principal_consolidado_cents": principal_cents_i64,
+                        "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                        "corresponsavel_consolidado_cents": corresp_cents_i64,
+                        "debt_role": debt_role,
+                        "matched_cnpjs_count": hit.matched_cnpjs.len(),
+                        "vintage_period": ref_period,
+                        "data_inscricao": eff_data_inscricao,
+                        "total_consolidado_brl": total_brl_approx,
+                        "total_consolidado_cents": debt_cents,
+                        "cnpj_root_8": root8_opt,
+                        "match_scope": "cnpj_root_8",
+                        "situacoes": sit_vec,
+                        "sample_inscricoes": hit.sample_inscricoes,
+                        "checked_at": now,
+                        "payload_sha256": payload_sha256,
+                    }),
+                );
+                Value::Object(base_map).to_string()
+            } else {
+                let overlay = json!({
                     "cnpj_root_8": root8_opt,
-                    "match_scope": match_scope,
-                    "situacoes": sit_vec,
-                    "sample_inscricoes": hit.sample_inscricoes,
-                    "checked_at": now,
-                    "payload_sha256": payload_sha256,
-                },
-                "pgfn_sanctions": [{
-                    "issuer": "PGFN",
-                    "registry": "SIDA",
-                    "code": first_code,
-                    "category": format!("Dívida Ativa SIDA ({eff_cnt} inscrições PJ, {debt_role}, {match_scope})"),
-                    "fine_cents": debt_cents,
-                    "principal_inscricoes_count": hit.principal_inscricoes_count,
-                    "principal_consolidado_cents": principal_cents_i64,
-                    "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
-                    "corresponsavel_consolidado_cents": corresp_cents_i64,
-                    "debt_role": debt_role,
-                    "matched_cnpjs_count": hit.matched_cnpjs.len(),
-                    "vintage_period": ref_period,
-                    "cnpj_root_8": root8_opt,
-                    "match_scope": match_scope,
-                }],
-            })
-            .to_string();
-            let merged = merge_json_objects(existing_meta, &overlay);
+                    "pgfn_divida_ativa": {
+                        "inscricoes_count": eff_cnt,
+                        "principal_inscricoes_count": hit.principal_inscricoes_count,
+                        "principal_consolidado_cents": principal_cents_i64,
+                        "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                        "corresponsavel_consolidado_cents": corresp_cents_i64,
+                        "debt_role": debt_role,
+                        "matched_cnpjs_count": hit.matched_cnpjs.len(),
+                        "vintage_period": ref_period,
+                        "start_date": eff_data_inscricao,
+                        "data_inscricao": eff_data_inscricao,
+                        "total_consolidado_brl": total_brl_approx,
+                        "total_consolidado_cents": debt_cents,
+                        "cnpj_root_8": root8_opt,
+                        "match_scope": match_scope,
+                        "situacoes": sit_vec,
+                        "sample_inscricoes": hit.sample_inscricoes,
+                        "checked_at": now,
+                        "payload_sha256": payload_sha256,
+                    },
+                    "pgfn_sanctions": [{
+                        "issuer": "PGFN",
+                        "registry": "SIDA",
+                        "code": first_code,
+                        "category": format!("Dívida Ativa SIDA ({eff_cnt} inscrições PJ, {debt_role}, {match_scope})"),
+                        "fine_cents": debt_cents,
+                        "start_date": eff_data_inscricao,
+                        "data_inscricao": eff_data_inscricao,
+                        "is_principal": hit.principal_inscricoes_count > 0,
+                        "principal_inscricoes_count": hit.principal_inscricoes_count,
+                        "principal_consolidado_cents": principal_cents_i64,
+                        "corresponsavel_inscricoes_count": hit.corresponsavel_inscricoes_count,
+                        "corresponsavel_consolidado_cents": corresp_cents_i64,
+                        "debt_role": debt_role,
+                        "matched_cnpjs_count": hit.matched_cnpjs.len(),
+                        "vintage_period": ref_period,
+                        "cnpj_root_8": root8_opt,
+                        "match_scope": match_scope,
+                    }],
+                })
+                .to_string();
+                merge_json_objects(existing_meta, &overlay)
+            };
             tx.execute(
                 "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
                 &[SqlParam::from(merged), SqlParam::from(cid)],
             )?;
-            if let Some(tids) = terrs_by_contractor.get(cid) {
+            if match_scope == "cnpj_exact"
+                && let Some(tids) = terrs_by_contractor.get(cid)
+            {
                 for tid in tids {
                     flagged_by_terr
                         .entry(tid.clone())
@@ -2332,6 +2504,9 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
             .unwrap();
         assert!(meta.contains("\"cnpj_root_8\":\"12345678\""));
         assert!(meta.contains("\"match_scope\":\"cnpj_root_8\""));
+        assert!(meta.contains("\"pgfn_group_root8_exposure\""));
+        assert!(!meta.contains("\"pgfn_sanctions\""));
+        assert!(!meta.contains("\"pgfn_divida_ativa\""));
     }
 
     #[test]
@@ -2384,5 +2559,263 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert_eq!(hit.corresponsavel_inscricoes_count, 1);
         assert_eq!(hit.corresponsavel_consolidado_cents, 900_000);
         assert_eq!(hit.debt_role(), "corresponsavel_only");
+    }
+
+    #[test]
+    fn pgfn_parses_data_inscricao_iso_and_clears_stale_sanctions_on_root8_only() {
+        let cmap = build_pgfn_col_map(
+            "CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUMERO_INSCRICAO;SITUACAO_INSCRICAO;DATA_INSCRICAO;VALOR_CONSOLIDADO",
+        )
+        .expect("cmap");
+        let known_cnpjs: HashSet<String> = [
+            String::from("12345678000199"),
+            String::from("98765432000110"),
+        ]
+        .into_iter()
+        .collect();
+        let known_roots: HashSet<String> = known_cnpjs
+            .iter()
+            .filter_map(|c| cnpj_root_8(c))
+            .collect();
+        let mut stats = PgfnStreamStats::default();
+        // Match exato com DATA_INSCRICAO BR
+        process_pgfn_csv_line_with_roots(
+            "12.345.678/0001-99;J;Principal;PE;RECIFE;1001;ATIVA;15/03/2023;1000.00",
+            cmap,
+            &known_cnpjs,
+            &known_roots,
+            &mut stats,
+        );
+        // Match apenas por root8 (filial 0002-00)
+        process_pgfn_csv_line_with_roots(
+            "98.765.432/0002-00;J;Principal;PE;RECIFE;2002;ATIVA;20/05/2024;2500.00",
+            cmap,
+            &known_cnpjs,
+            &known_roots,
+            &mut stats,
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-exact', '12345678000199', 'Exata Ltda', 'PNCP', '{}', '2026-01-01T00:00:00Z'),
+                        ('ctr-root8', '98765432000110', 'Matriz Limpa SA', 'PNCP', '{\"pgfn_sanctions\":[{\"code\":\"STALE\"}],\"pgfn_divida_ativa\":{\"inscricoes_count\":1}}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        persist_pgfn_stats_db(
+            &db,
+            &stats,
+            "sha_dates",
+            PGFN_SIDA_ZIP_URL,
+            Path::new("/tmp/2026_trimestre_03_sida.zip"),
+        )
+        .expect("persist");
+
+        let exact_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-exact'", &[])
+                .unwrap()
+                .unwrap()
+                .get_string(0)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            exact_meta["pgfn_sanctions"][0]["start_date"].as_str(),
+            Some("2023-03-15")
+        );
+        assert_eq!(
+            exact_meta["pgfn_sanctions"][0]["data_inscricao"].as_str(),
+            Some("2023-03-15")
+        );
+
+        let root8_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-root8'", &[])
+                .unwrap()
+                .unwrap()
+                .get_string(0)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(root8_meta.get("pgfn_sanctions").is_none());
+        assert!(root8_meta.get("pgfn_divida_ativa").is_none());
+        assert_eq!(
+            root8_meta["pgfn_group_root8_exposure"]["data_inscricao"].as_str(),
+            Some("2024-05-20")
+        );
+        assert_eq!(
+            root8_meta["pgfn_group_root8_exposure"]["match_scope"].as_str(),
+            Some("cnpj_root_8")
+        );
+    }
+
+    #[test]
+    fn compras_gov_persists_only_homologated_and_unifies_canonical_pncp_id() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educacao', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, created_at)
+                 VALUES ('pref-recife', 'Prefeitura', 'executive', 'executive_head', 'municipal', 1, '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id)
+                 VALUES ('pref-recife', 'br-pe-recife')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('pncp-forn-12345678000199', '12345678000199', 'Fornecedor A Ltda', 'PNCP (API Oficial)', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Contrato já ingerido pelo PNCP com mesmo numero_controle_pncp
+            let existing_pncp_id = format!("pncp-ct-{}", slugify("45857439000173-1-000011/2025"));
+            tx.execute(
+                "INSERT INTO public_contracts (
+                    id, contract_number, contractor_id, authority_unit_id, territory_id,
+                    policy_domain_code, object_summary, initial_value_cents,
+                    amendments_value_cents, paid_value_cents, start_date, status, source_name, metadata_json, updated_at
+                 ) VALUES (
+                    ?1, 'CT-11/2025', 'pncp-forn-12345678000199',
+                    'pref-recife', 'br-pe-recife', 'educacao', 'Merenda', 450000, 50000, 0,
+                    '2025-01-05', 'active', 'PNCP — Portal Nacional de Contratações Públicas (Oficial)',
+                    '{\"valor_global_cents\":500000}', '2026-01-01T00:00:00Z'
+                 )",
+                &[SqlParam::from(&existing_pncp_id)],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let payload = br#"{
+            "resultado": [
+                {
+                    "numeroControlePNCP": "45857439000173-1-000011/2025",
+                    "anoCompraPncp": 2025,
+                    "orgaoEntidadeCnpj": "45857439000173",
+                    "unidadeOrgaoCodigoIbge": 2611606,
+                    "codigoModalidade": 6,
+                    "modalidadeNome": "Dispensa",
+                    "objetoCompra": "AQUISICAO DE MERENDA ESCOLAR",
+                    "valorTotalEstimado": 4800.00,
+                    "valorTotalHomologado": 4500.00,
+                    "dataPublicacaoPncp": "2025-01-02T08:29:46",
+                    "niFornecedor": "12345678000199",
+                    "nomeRazaoSocialFornecedor": "Fornecedor A Ltda",
+                    "contratacaoExcluida": false
+                },
+                {
+                    "numeroControlePNCP": "45857439000173-1-000022/2025",
+                    "anoCompraPncp": 2025,
+                    "orgaoEntidadeCnpj": "45857439000173",
+                    "unidadeOrgaoCodigoIbge": 2611606,
+                    "codigoModalidade": 6,
+                    "modalidadeNome": "Pregao",
+                    "objetoCompra": "EDITAL APENAS ESTIMADO",
+                    "valorTotalEstimado": 99000.00,
+                    "valorTotalHomologado": 0.0,
+                    "dataPublicacaoPncp": "2025-02-01T08:00:00",
+                    "niFornecedor": "12345678000199",
+                    "nomeRazaoSocialFornecedor": "Fornecedor A Ltda",
+                    "contratacaoExcluida": false
+                },
+                {
+                    "numeroControlePNCP": "45857439000173-1-000033/2025",
+                    "anoCompraPncp": 2025,
+                    "orgaoEntidadeCnpj": "45857439000173",
+                    "unidadeOrgaoCodigoIbge": 2611606,
+                    "codigoModalidade": 6,
+                    "modalidadeNome": "Dispensa",
+                    "objetoCompra": "SERVICO HOMOLOGADO NOVO",
+                    "valorTotalEstimado": 15000.00,
+                    "valorTotalHomologado": 12345.67,
+                    "dataPublicacaoPncp": "2025-03-10T10:00:00",
+                    "niFornecedor": "12345678000199",
+                    "nomeRazaoSocialFornecedor": "Fornecedor A Ltda",
+                    "contratacaoExcluida": false
+                }
+            ]
+        }"#;
+        let parsed = parse_compras_gov_14133_page(payload, Some("2611606"), 2025).expect("parse");
+        assert_eq!(parsed.items.len(), 3);
+
+        let upserted = db
+            .in_transaction(|tx| {
+                persist_compras_gov_contracts_db(
+                    tx,
+                    "br-pe-recife",
+                    &parsed.items,
+                    "Compras.gov.br — Dados Abertos PNCP Lei 14.133/2021",
+                    COMPRAS_GOV_PNCP_14133_URL,
+                    "2026-12-06T00:00:00Z",
+                )
+            })
+            .expect("persist");
+        // Apenas 2 itens têm valor_homologado > 0; o edital apenas estimado é ignorado em public_contracts.
+        assert_eq!(upserted, 2);
+
+        let total_rows: i64 = db
+            .query_opt("SELECT COUNT(*) FROM public_contracts", &[])
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(total_rows, 2, "must not duplicate existing pncp-ct-* or persist estimate-only");
+
+        let new_ct_id = format!("pncp-ct-{}", slugify("45857439000173-1-000033/2025"));
+        let new_row = db
+            .query_opt(
+                "SELECT id, initial_value_cents, status, metadata_json
+                 FROM public_contracts
+                 WHERE id = ?1",
+                &[SqlParam::from(&new_ct_id)],
+            )
+            .unwrap()
+            .expect("new canonical contract");
+        assert_eq!(new_row.get_i64(1).unwrap(), 1_234_567);
+        assert_eq!(new_row.get_string(2).unwrap(), "active");
+        let meta: Value = serde_json::from_str(&new_row.get_string(3).unwrap()).unwrap();
+        assert_eq!(meta["contract_stage"].as_str(), Some("signed_contract"));
+        assert!((meta["valor_estimado_brl"].as_f64().unwrap() - 15000.0).abs() < 0.01);
+
+        let existing_pncp_id = format!("pncp-ct-{}", slugify("45857439000173-1-000011/2025"));
+        let pncp_row_meta: Value = serde_json::from_str(
+            &db.query_opt(
+                "SELECT metadata_json FROM public_contracts WHERE id = ?1",
+                &[SqlParam::from(&existing_pncp_id)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pncp_row_meta["valor_global_cents"].as_i64(), Some(500_000));
+        assert_eq!(pncp_row_meta["contract_stage"].as_str(), Some("signed_contract"));
     }
 }

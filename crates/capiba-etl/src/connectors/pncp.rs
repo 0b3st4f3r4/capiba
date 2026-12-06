@@ -55,216 +55,6 @@ const PNCP_HTTP_TIMEOUT_SECS: u64 = 30;
 /// Pausa cortês entre consultas externas de QSA (BrasilAPI / Minha Receita).
 const QSA_POLITE_DELAY_MS: u64 = 350;
 
-#[derive(Debug, Clone)]
-pub struct PncpContract {
-    pub pncp_id: String,
-    pub contract_number: String,
-    pub supplier_cnpj: String,
-    pub supplier_name: String,
-    pub object_summary: String,
-    pub policy_domain_code: &'static str,
-    pub initial_value_cents: i64,
-    pub global_value_cents: i64,
-    pub start_date: String,
-    pub end_date: Option<String>,
-}
-
-/// Conector oficial PNCP (`pncp.gov.br/api/consulta/v1/contratos`) — zero contratos sintéticos.
-pub async fn fetch_pncp_contracts(
-    ibge_code: &str,
-    online: bool,
-) -> OfficialFetchOutcome<Vec<PncpContract>> {
-    let today = Utc::now().date_naive();
-    let win = build_valid_pncp_windows(today).into_iter().next().unwrap_or_else(|| {
-        let end_s = today.format("%Y%m%d").to_string();
-        let start_s = (today - chrono::Duration::days(PNCP_DEFAULT_WINDOW_DAYS - 1))
-            .format("%Y%m%d")
-            .to_string();
-        PncpDateWindow {
-            fiscal_year: i64::from(today.year()),
-            start_yyyymmdd: start_s,
-            end_yyyymmdd: end_s,
-        }
-    });
-    let url = format!(
-        "{PNCP_CONTRACTS_BASE}?dataInicial={}&dataFinal={}&codigoMunicipioIbge={ibge_code}&pagina=1&tamanhoPagina={PNCP_FALLBACK_PAGE_SIZE}",
-        win.start_yyyymmdd, win.end_yyyymmdd
-    );
-    if !online || ibge_code.len() != 7 {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("Modo offline ou código IBGE inválido."),
-        };
-    }
-    let Ok(client) = build_http_client(PNCP_HTTP_TIMEOUT_SECS) else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("Falha ao inicializar cliente HTTP PNCP."),
-        };
-    };
-    let resp = match execute_pncp_get_with_retry(
-        &url,
-        |req_url| {
-            let c = client.clone();
-            async move { send_reqwest_pncp(&c, &req_url).await }
-        },
-        tokio::time::sleep,
-        PncpRetryPolicy::default(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return OfficialFetchOutcome::SourceUnavailable {
-                source_url: url,
-                detail: format!(
-                    "API PNCP (pncp.gov.br) excedeu o tempo limite ou está indisponível ({err}) — não penaliza o ente."
-                ),
-            };
-        }
-    };
-    if resp.status == 204 {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from(
-                "Codd A-mark (applicable_unknown): API PNCP respondeu HTTP 204 sem corpo JSON — não é possível afirmar zero medido.",
-            ),
-        };
-    }
-    if !(200..300).contains(&resp.status) {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: format!("API PNCP respondeu HTTP {} — não penaliza o ente.", resp.status),
-        };
-    }
-    let raw_bytes = resp.body;
-    let hash = sha256_hex(&raw_bytes);
-    let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) else {
-        return OfficialFetchOutcome::SourceUnavailable {
-            source_url: url,
-            detail: String::from("JSON inválido retornado pelo PNCP."),
-        };
-    };
-    let items = val
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if items.is_empty() {
-        return OfficialFetchOutcome::MeasuredZero {
-            reference_year: Some(2025),
-            source_url: url,
-            payload_sha256: hash,
-            detail: String::from(
-                "Consulta PNCP por codigoMunicipioIbge retornou HTTP 200 com 0 contratos indexados em 2024–2025 (zero medido).",
-            ),
-        };
-    }
-
-    let mut out = Vec::new();
-    for it in items {
-        let Some(pncp_id) = it
-            .get("numeroControlePNCP")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        let supplier_cnpj = it
-            .get("niFornecedor")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if supplier_cnpj.len() < 11 {
-            continue;
-        }
-        let supplier_name = it
-            .get("nomeRazaoSocialFornecedor")
-            .and_then(Value::as_str)
-            .unwrap_or("Fornecedor PNCP")
-            .trim()
-            .to_owned();
-        let object_summary = it
-            .get("objetoContrato")
-            .and_then(Value::as_str)
-            .unwrap_or("Contrato público registrado no PNCP")
-            .trim()
-            .to_owned();
-        let init_brl = it.get("valorInicial").and_then(Value::as_f64).unwrap_or(0.0);
-        let glob_brl = it
-            .get("valorGlobal")
-            .and_then(Value::as_f64)
-            .unwrap_or(init_brl);
-        let init_c = (init_brl.max(0.0) * 100.0).round() as i64;
-        let glob_c = (glob_brl.max(init_brl.max(0.0)) * 100.0).round() as i64;
-        let contract_number = it
-            .get("numeroContratoEmpenho")
-            .and_then(Value::as_str)
-            .unwrap_or(pncp_id)
-            .to_owned();
-        let start_date = it
-            .get("dataVigenciaInicio")
-            .or_else(|| it.get("dataAssinatura"))
-            .and_then(Value::as_str)
-            .unwrap_or("2024-01-01")
-            .chars()
-            .take(10)
-            .collect();
-        let end_date = it
-            .get("dataVigenciaFim")
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(10).collect());
-
-        out.push(PncpContract {
-            pncp_id: pncp_id.to_owned(),
-            contract_number,
-            supplier_cnpj,
-            supplier_name,
-            policy_domain_code: infer_domain_from_contract_object(&object_summary),
-            object_summary,
-            initial_value_cents: init_c,
-            global_value_cents: glob_c,
-            start_date,
-            end_date,
-        });
-    }
-
-    let cnt = out.len();
-    OfficialFetchOutcome::Ingested {
-        items: out,
-        reference_year: Some(2025),
-        source_url: url,
-        payload_sha256: hash,
-        detail: format!("{cnt} contratos públicos reais ingeridos do PNCP."),
-    }
-}
-
-fn infer_domain_from_contract_object(obj: &str) -> &'static str {
-    let norm = normalize_pt_ascii(obj);
-    if norm.contains("escolar") || norm.contains("merenda") || norm.contains("creche") || norm.contains("educac") {
-        "educacao"
-    } else if norm.contains("saude") || norm.contains("medicament") || norm.contains("hospital") || norm.contains("ubs") || norm.contains("clinic") {
-        "saude"
-    } else if norm.contains("crianca") || norm.contains("adolescent") || norm.contains("conselho tutelar") {
-        "infancia_juventude"
-    } else if norm.contains("assistencia social") || norm.contains("cras") || norm.contains("creas") || norm.contains("suas") {
-        "assistencia_social"
-    } else if norm.contains("cultur") || norm.contains("esport") || norm.contains("lazer") {
-        "cultura_esporte_lazer"
-    } else if norm.contains("paviment") || norm.contains("asfalto") || norm.contains("saneament") || norm.contains("drenag") || norm.contains("obra") {
-        "infraestrutura_saneamento_habitacao"
-    } else if norm.contains("transporte") || norm.contains("onibus") || norm.contains("transito") || norm.contains("mobilid") {
-        "mobilidade_transporte"
-    } else if norm.contains("seguranca") || norm.contains("guarda") || norm.contains("vigilanc") {
-        "seguranca_ordem_publica"
-    } else if norm.contains("meio ambiente") || norm.contains("residuo") || norm.contains("lixo") || norm.contains("defesa civil") {
-        "meio_ambiente_defesa_civil"
-    } else {
-        "orcamento_integridade_administracao"
-    }
-}
-
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PncpDateWindow {
@@ -372,6 +162,26 @@ pub fn clamp_pncp_window(
     })
 }
 
+/// Divide um intervalo `[start, end]` em subjanelas de no máximo `PNCP_HALF_WINDOW_DAYS` (180 dias inclusivos).
+fn split_pncp_window_in_half(
+    fiscal_year: i64,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Vec<PncpDateWindow> {
+    let mut parts = Vec::new();
+    let mut cur = start;
+    while cur <= end {
+        let part_end = (cur + chrono::Duration::days(PNCP_HALF_WINDOW_DAYS - 1)).min(end);
+        parts.push(PncpDateWindow {
+            fiscal_year,
+            start_yyyymmdd: cur.format("%Y%m%d").to_string(),
+            end_yyyymmdd: part_end.format("%Y%m%d").to_string(),
+        });
+        cur = part_end + chrono::Duration::days(1);
+    }
+    parts
+}
+
 /// Divide uma janela PNCP em subjanelas de no máximo `PNCP_HALF_WINDOW_DAYS` (180 dias inclusivos),
 /// garantindo `dataFinal <= today` (usada como fallback automático em respostas `HTTP 422`).
 pub fn split_pncp_window_half(
@@ -383,51 +193,60 @@ pub fn split_pncp_window_half(
         .map_err(|_| String::from("dataInicial inválida"))?;
     let end = NaiveDate::parse_from_str(&clamped.end_yyyymmdd, "%Y%m%d")
         .map_err(|_| String::from("dataFinal inválida"))?;
-    let mut parts = Vec::new();
-    let mut cur = start;
-    while cur <= end {
-        let part_end = (cur + chrono::Duration::days(PNCP_HALF_WINDOW_DAYS - 1)).min(end);
-        parts.push(PncpDateWindow {
-            fiscal_year: clamped.fiscal_year,
-            start_yyyymmdd: cur.format("%Y%m%d").to_string(),
-            end_yyyymmdd: part_end.format("%Y%m%d").to_string(),
-        });
-        cur = part_end + chrono::Duration::days(1);
-    }
-    Ok(parts)
+    Ok(split_pncp_window_in_half(clamped.fiscal_year, start, end))
 }
 
 /// Constrói janelas anuais válidas (`<= 360` dias inclusivos, `dataFinal <= today`) para o ano atual
-/// e os dois anos anteriores (ex.: 2026, 2025, 2024).
+/// e os dois anos anteriores (ex.: 2026, 2025, 2024). Anos fechados (`offset >= 1`) são divididos em
+/// dois semestres exatos (`01/jan..30/jun` e `01/jul..31/dez`) para nunca amputar 1º–6/jan.
 pub fn build_valid_pncp_windows(today: NaiveDate) -> Vec<PncpDateWindow> {
     let current_year = today.year();
-    let mut windows = Vec::with_capacity(3);
+    let mut windows = Vec::with_capacity(6);
 
     for offset in 0..3_i32 {
         let year = current_year - offset;
-        let Some(end_raw) = (if offset == 0 {
-            Some(today)
-        } else {
-            NaiveDate::from_ymd_opt(year, 12, 31)
-        }) else {
+        let fy = i64::from(year);
+        if offset == 0 {
+            let Some(jan1) = NaiveDate::from_ymd_opt(year, 1, 1) else {
+                continue;
+            };
+            let inclusive_days = (today - jan1).num_days() + 1;
+            if inclusive_days <= PNCP_DEFAULT_WINDOW_DAYS {
+                let start_s = jan1.format("%Y%m%d").to_string();
+                let end_s = today.format("%Y%m%d").to_string();
+                if validate_pncp_window(&start_s, &end_s).is_ok() {
+                    windows.push(PncpDateWindow {
+                        fiscal_year: fy,
+                        start_yyyymmdd: start_s,
+                        end_yyyymmdd: end_s,
+                    });
+                }
+            } else {
+                windows.extend(split_pncp_window_in_half(fy, jan1, today));
+            }
             continue;
-        };
-        let end = end_raw.min(today);
-        let Some(jan1) = NaiveDate::from_ymd_opt(year, 1, 1) else {
-            continue;
-        };
-        // Mantém janela padrão <= 360 dias inclusivos para evitar rejeições HTTP 422 no Serpro/PNCP.
-        let min_start = end - chrono::Duration::days(PNCP_DEFAULT_WINDOW_DAYS - 1);
-        let start = if jan1 < min_start { min_start } else { jan1 };
+        }
 
-        let start_s = start.format("%Y%m%d").to_string();
-        let end_s = end.format("%Y%m%d").to_string();
-        if validate_pncp_window(&start_s, &end_s).is_ok() {
-            windows.push(PncpDateWindow {
-                fiscal_year: i64::from(year),
-                start_yyyymmdd: start_s,
-                end_yyyymmdd: end_s,
-            });
+        // Anos históricos fechados: dois semestres exatos (<= 184 dias) cobrindo 1º/jan..31/dez.
+        let semesters = [
+            (NaiveDate::from_ymd_opt(year, 1, 1), NaiveDate::from_ymd_opt(year, 6, 30)),
+            (NaiveDate::from_ymd_opt(year, 7, 1), NaiveDate::from_ymd_opt(year, 12, 31)),
+        ];
+        for (s_opt, e_opt) in semesters {
+            if let (Some(s), Some(e)) = (s_opt, e_opt) {
+                let end = e.min(today);
+                if end >= s {
+                    let start_s = s.format("%Y%m%d").to_string();
+                    let end_s = end.format("%Y%m%d").to_string();
+                    if validate_pncp_window(&start_s, &end_s).is_ok() {
+                        windows.push(PncpDateWindow {
+                            fiscal_year: fy,
+                            start_yyyymmdd: start_s,
+                            end_yyyymmdd: end_s,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -686,18 +505,18 @@ pub fn parse_pncp_contracts_payload(
         let init_brl = it
             .get("valorInicial")
             .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .max(0.0);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         let glob_brl = it
             .get("valorGlobal")
             .and_then(Value::as_f64)
-            .unwrap_or(init_brl)
-            .max(init_brl);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(init_brl);
         let accum_brl = it
             .get("valorAcumulado")
             .and_then(Value::as_f64)
-            .unwrap_or(glob_brl)
-            .max(glob_brl);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(glob_brl);
 
         let initial_value_cents = (init_brl * 100.0).round() as i64;
         let global_value_cents = (accum_brl * 100.0).round() as i64;
@@ -1691,10 +1510,15 @@ pub fn persist_city_pncp_contracts_db(
         } else {
             c.source_url.as_str()
         };
+        let net_amendments_cents = c.global_value_cents - c.initial_value_cents;
+        let suppression_cents = (c.initial_value_cents - c.global_value_cents).max(0);
         let meta_json = serde_json::json!({
             "modalidade": c.modalidade,
             "valor_estimado_cents": c.valor_estimado_cents,
             "valor_homologado_cents": c.valor_homologado_cents,
+            "valor_global_cents": c.global_value_cents,
+            "net_amendments_cents": net_amendments_cents,
+            "suppression_cents": suppression_cents,
             "orgao_cnpj": c.orgao_cnpj,
             "orgao_name": c.orgao_name,
             "unidade_name": c.unidade_name,
@@ -2226,21 +2050,38 @@ mod tests {
     fn builds_leap_safe_windows_for_three_years() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).expect("valid date");
         let wins = build_valid_pncp_windows(today);
-        assert_eq!(wins.len(), 3);
+        assert_eq!(wins.len(), 5);
         assert_eq!(wins[0].fiscal_year, 2026);
         assert_eq!(wins[0].start_yyyymmdd, "20260101");
         assert_eq!(wins[0].end_yyyymmdd, "20261203");
+        // Anos históricos fechados em 2 semestres exatos sem amputar 1º–6/jan
         assert_eq!(wins[1].fiscal_year, 2025);
-        assert_eq!(wins[1].start_yyyymmdd, "20250106");
-        assert_eq!(wins[1].end_yyyymmdd, "20251231");
-        assert_eq!(wins[2].fiscal_year, 2024);
-        assert_eq!(wins[2].start_yyyymmdd, "20240107");
-        assert_eq!(wins[2].end_yyyymmdd, "20241231");
+        assert_eq!(wins[1].start_yyyymmdd, "20250101");
+        assert_eq!(wins[1].end_yyyymmdd, "20250630");
+        assert_eq!(wins[2].fiscal_year, 2025);
+        assert_eq!(wins[2].start_yyyymmdd, "20250701");
+        assert_eq!(wins[2].end_yyyymmdd, "20251231");
+        assert_eq!(wins[3].fiscal_year, 2024);
+        assert_eq!(wins[3].start_yyyymmdd, "20240101");
+        assert_eq!(wins[3].end_yyyymmdd, "20240630");
+        assert_eq!(wins[4].fiscal_year, 2024);
+        assert_eq!(wins[4].start_yyyymmdd, "20240701");
+        assert_eq!(wins[4].end_yyyymmdd, "20241231");
 
         for w in &wins {
             let days = validate_pncp_window(&w.start_yyyymmdd, &w.end_yyyymmdd).expect("valid");
             assert!(days <= PNCP_DEFAULT_WINDOW_DAYS);
             assert!(days <= PNCP_MAX_INCLUSIVE_DAYS);
+        }
+
+        // Ano corrente acima de 360 dias (ex.: 31/dez de ano bissexto) particiona via split_pncp_window_in_half
+        let leap_end = NaiveDate::from_ymd_opt(2024, 12, 31).expect("leap end");
+        let leap_wins = build_valid_pncp_windows(leap_end);
+        assert_eq!(leap_wins[0].start_yyyymmdd, "20240101");
+        assert_eq!(leap_wins.iter().filter(|w| w.fiscal_year == 2024).count(), 3);
+        for w in &leap_wins {
+            let days = validate_pncp_window(&w.start_yyyymmdd, &w.end_yyyymmdd).expect("valid");
+            assert!(days <= PNCP_DEFAULT_WINDOW_DAYS);
         }
     }
 
@@ -2535,6 +2376,66 @@ mod tests {
             omission,
             OfficialFetchOutcome::EntityOmissionVerified { .. }
         ));
+    }
+
+    #[test]
+    fn parses_and_persists_suppression_amendments_without_negative_db_column() {
+        let payload = br#"{
+            "data": [
+                {
+                    "anoContrato": 2026,
+                    "sequencialContrato": 300,
+                    "numeroControlePNCP": "10565000000192-2-000300/2026",
+                    "numeroContratoEmpenho": "300/2026",
+                    "niFornecedor": "57423612000104",
+                    "nomeRazaoSocialFornecedor": "RLIMP SERVICOS LTDA",
+                    "objetoContrato": "Limpeza hospitalar com supressao",
+                    "valorInicial": 100000.00,
+                    "valorGlobal": 80000.00,
+                    "valorAcumulado": null,
+                    "dataVigenciaInicio": "2026-01-03",
+                    "orgaoEntidade": {"cnpj": "10565000000192", "razaoSocial": "MUNICIPIO DO RECIFE"},
+                    "unidadeOrgao": {"codigoIbge": "2611606", "nomeUnidade": "SECRETARIA DE SAUDE"}
+                }
+            ],
+            "totalRegistros": 1
+        }"#;
+        let parsed = parse_pncp_contracts_payload(payload, Some("2611606")).expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].initial_value_cents, 10_000_000);
+        assert_eq!(parsed[0].global_value_cents, 8_000_000);
+        assert_eq!(parsed[0].amendments_value_cents, 0);
+
+        let tmp = std::env::temp_dir().join(format!("capiba-pncp-supp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db = tmp.join("test.db");
+        let stat = tmp.join("static");
+        crate::run_offline_fixture(&db, &stat).expect("seed fixture");
+
+        let mut conn = open_connection(&db).expect("open");
+        let now = utc_now_iso();
+        {
+            let tx = conn.transaction().expect("tx");
+            persist_city_pncp_contracts(&tx, "br-pe-recife", &parsed, PNCP_CONTRACTS_BASE, &now)
+                .expect("persist");
+            tx.commit().expect("commit");
+        }
+        let expected_ct_id = format!("pncp-ct-{}", slugify(&parsed[0].pncp_id));
+        let (amend_col, meta_raw): (i64, String) = conn
+            .query_row(
+                "SELECT amendments_value_cents, metadata_json FROM public_contracts WHERE id = ?1",
+                [&expected_ct_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query");
+        assert_eq!(amend_col, 0);
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["valor_global_cents"].as_i64(), Some(8_000_000));
+        assert_eq!(meta["net_amendments_cents"].as_i64(), Some(-2_000_000));
+        assert_eq!(meta["suppression_cents"].as_i64(), Some(2_000_000));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

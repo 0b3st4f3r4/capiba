@@ -243,9 +243,11 @@ pub fn persist_siconfi_loa_rows_db(
     let upsert_loa_sql = "INSERT INTO budget_execution_loa (
             territory_id, authority_unit_id, policy_domain_code, fiscal_year,
             loa_function_code, authorized_cents, committed_cents, liquidated_cents,
-            paid_cents, source_name, source_url, budget_basis, updated_at
+            paid_cents, source_name, source_url, reference_period, is_provisional,
+            budget_basis, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                   'Tesouro Nacional — SICONFI (DCA-Anexo I-E Oficial)', ?10, 'dca_committed', ?11)
+                   'Tesouro Nacional — SICONFI (DCA-Anexo I-E Oficial)', ?10, ?11, 0,
+                   'dca_committed', ?12)
          ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
             authority_unit_id = EXCLUDED.authority_unit_id,
             loa_function_code = EXCLUDED.loa_function_code,
@@ -253,10 +255,13 @@ pub fn persist_siconfi_loa_rows_db(
             committed_cents = EXCLUDED.committed_cents,
             liquidated_cents = EXCLUDED.liquidated_cents,
             paid_cents = EXCLUDED.paid_cents,
+            reference_period = EXCLUDED.reference_period,
+            is_provisional = 0,
             budget_basis = 'dca_committed',
             updated_at = EXCLUDED.updated_at";
     let mut cnt = 0_usize;
     for l in items {
+        let dca_ref_period = l.fiscal_year.to_string();
         // Se RREO (`budget_basis='loa_authorized'`) já existir para este domínio/ano,
         // apenas enriquece `paid_cents` sem duplicar linha em `SUM(authorized_cents)`.
         let has_loa_auth = tx
@@ -277,7 +282,7 @@ pub fn persist_siconfi_loa_rows_db(
         if has_loa_auth {
             tx.execute(
                 "UPDATE budget_execution_loa
-                 SET paid_cents = CASE WHEN paid_cents = 0 THEN ?1 ELSE paid_cents END,
+                 SET paid_cents = CASE WHEN paid_cents <= 0 AND ?1 > 0 THEN ?1 ELSE paid_cents END,
                      updated_at = ?2
                  WHERE territory_id = ?3 AND policy_domain_code = ?4
                    AND fiscal_year = ?5 AND budget_basis = 'loa_authorized'",
@@ -306,6 +311,7 @@ pub fn persist_siconfi_loa_rows_db(
                 SqlParam::Int(l.liquidated_cents),
                 SqlParam::Int(l.paid_cents),
                 SqlParam::from(source_url),
+                SqlParam::from(&dca_ref_period),
                 SqlParam::from(now),
             ],
         )?;
@@ -706,9 +712,9 @@ pub(crate) fn parse_siconfi_rreo_01_summary(
                     sum.despesa_dotacao_atualizada_brl = Some(v);
                 } else if col_norm.starts_with("despesas empenhadas ate o bimestre") {
                     sum.despesa_empenhada_brl = Some(v);
-                } else if col_norm.starts_with("despesas liquidadas ate o bimestre") {
+                } else if col_norm.starts_with("despesas liquidadas") {
                     sum.despesa_liquidada_brl = Some(v);
-                } else if col_norm.starts_with("despesas pagas ate o bimestre") {
+                } else if col_norm.starts_with("despesas pagas") {
                     sum.despesa_paga_brl = Some(v);
                 }
             }
@@ -1023,7 +1029,11 @@ pub struct RreoYearBundle {
     pub is_provisional: bool,
 }
 
-type RreoWithDcaAbPayload = (Vec<RreoYearBundle>, Vec<(SiconfiDcaAbMetrics, String)>);
+type RreoWithDcaPayload = (
+    Vec<RreoYearBundle>,
+    Vec<(SiconfiDcaAbMetrics, String)>,
+    Vec<(Vec<SiconfiLoaRow>, String)>,
+);
 
 async fn fetch_siconfi_rreo_year_with_client(
     client: &reqwest::Client,
@@ -1241,6 +1251,22 @@ async fn fetch_siconfi_rgf_year_with_client(
     }
 }
 
+fn is_rreo_period_provisional(reference_period: &str, fallback_flag: bool) -> bool {
+    let up = reference_period.trim().to_ascii_uppercase();
+    if up.ends_with("-B1")
+        || up.ends_with("-B2")
+        || up.ends_with("-B3")
+        || up.ends_with("-B4")
+        || up.ends_with("-B5")
+    {
+        return true;
+    }
+    if up.ends_with("-B6") {
+        return false;
+    }
+    fallback_flag
+}
+
 pub fn persist_siconfi_rreo_rows_db(
     tx: &impl SqlExec,
     mun_tid: &str,
@@ -1299,6 +1325,7 @@ pub fn persist_siconfi_rreo_rows_db(
         )?;
 
         let auth_id = find_managing_authority_for_domain_db(tx, mun_tid, r.policy_domain_code);
+        let is_prov = is_rreo_period_provisional(&r.reference_period, r.is_provisional);
         tx.execute(
             upsert_sql,
             &[
@@ -1313,7 +1340,7 @@ pub fn persist_siconfi_rreo_rows_db(
                 SqlParam::Int(dca_paid.max(0)),
                 SqlParam::from(source_url),
                 SqlParam::from(&r.reference_period),
-                SqlParam::Int(if r.is_provisional { 1 } else { 0 }),
+                SqlParam::Int(if is_prov { 1 } else { 0 }),
                 SqlParam::from(now),
             ],
         )?;
@@ -1383,6 +1410,7 @@ pub fn persist_siconfi_rreo_01_indicators_db(
         ("rreo_despesa_empenhada_brl", s.despesa_empenhada_brl),
         ("rreo_despesa_liquidada_brl", s.despesa_liquidada_brl),
         ("rreo_despesa_paga_brl", s.despesa_paga_brl),
+        ("siconfi_rreo_despesa_paga_brl", s.despesa_paga_brl),
     ];
     let mut cnt = 0_usize;
     for (key, val_opt) in pairs {
@@ -1490,6 +1518,22 @@ async fn fetch_siconfi_dca_ab_year_with_client(
     }
     let parsed = parse_siconfi_dca_ab_metrics(&bytes, year).ok()??;
     Some((parsed, url))
+}
+
+async fn fetch_siconfi_dca_ie_year_with_client(
+    client: &reqwest::Client,
+    ibge_code: &str,
+    year: i64,
+) -> Option<(Vec<SiconfiLoaRow>, String)> {
+    let url = format!(
+        "{SICONFI_DCA_BASE}?an_exercicio={year}&no_anexo=DCA-Anexo%20I-E&id_ente={ibge_code}"
+    );
+    let (status, bytes) = get_bytes_with_retry(client, &url, &[], 1).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let rows = parse_siconfi_dca_rows(&bytes, year).ok()?;
+    (!rows.is_empty()).then_some((rows, url))
 }
 
 // --- Tesouro Transparente CKAN Transferências (`tabmun.csv` + FUNDEB/FPM/Mensal) ---
@@ -2181,7 +2225,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
             let client_c = client.clone();
             results.push(async move {
                 if is_distrito_federal_ibge(&ibge_c) {
-                    let df_rreo: OfficialFetchOutcome<RreoWithDcaAbPayload> =
+                    let df_rreo: OfficialFetchOutcome<RreoWithDcaPayload> =
                         OfficialFetchOutcome::Inapplicable {
                             reference_year: None,
                             source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge_c}"),
@@ -2218,6 +2262,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                 let mut rgf_list = Vec::new();
                 let mut rgf_empty: Option<(i64, String, String)> = None;
                 let mut dca_ab_list: Vec<(SiconfiDcaAbMetrics, String)> = Vec::new();
+                let mut dca_ie_list: Vec<(Vec<SiconfiLoaRow>, String)> = Vec::new();
                 let mut latest_pub_at: Option<String> = None;
 
                 for yr in years_c {
@@ -2228,10 +2273,13 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         {
                             latest_pub_at = Some(pub_dt.clone());
                         }
-                        if ext.has_dca
-                            && let Some(ab) = fetch_siconfi_dca_ab_year_with_client(c, &ibge_c, yr).await
-                        {
-                            dca_ab_list.push(ab);
+                        if ext.has_dca {
+                            if let Some(ab) = fetch_siconfi_dca_ab_year_with_client(c, &ibge_c, yr).await {
+                                dca_ab_list.push(ab);
+                            }
+                            if let Some(ie) = fetch_siconfi_dca_ie_year_with_client(c, &ibge_c, yr).await {
+                                dca_ie_list.push(ie);
+                            }
                         }
                     }
                     match fetch_siconfi_rreo_year_with_client(
@@ -2290,7 +2338,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                             rreo_bundles.len(),
                             latest.reference_period
                         ),
-                        items: (rreo_bundles, dca_ab_list),
+                        items: (rreo_bundles, dca_ab_list, dca_ie_list),
                     }
                 } else if let Some((yr, url, hash)) = rreo_empty {
                     OfficialFetchOutcome::EntityOmissionVerified {
@@ -2371,7 +2419,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
             for (tid, rreo_out, rgf_out) in &batch_outcomes {
                 let (rreo_ref_p, rreo_prov) = match rreo_out {
                     OfficialFetchOutcome::Ingested {
-                        items: (items, dca_ab_items),
+                        items: (items, dca_ab_items, dca_ie_items),
                         ..
                     } => {
                         for b in items {
@@ -2387,6 +2435,9 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                                         &now,
                                     )?;
                             }
+                        }
+                        for (ie_rows, ie_url) in dca_ie_items {
+                            let _ = persist_siconfi_loa_rows_db(tx, tid, ie_rows, ie_url, &now)?;
                         }
                         for (ab, ab_url) in dca_ab_items {
                             report.rreo_01_indicators_upserted +=
@@ -2424,7 +2475,7 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                     "siconfi_rreo",
                     "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
                     rreo_out,
-                    |(bundles, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
+                    |(bundles, _, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
                     &now,
                     &rreo_meta,
                 )?;
@@ -2757,6 +2808,152 @@ mod tests {
 
         let limited = select_siconfi_municipality_targets(&db, None, Some(1), true).expect("limited");
         assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn rreo_preserves_paid_cents_across_updates_distinguishes_b1_b5_vs_b6_and_emits_rreo01_paid() {
+        let tmp = std::env::temp_dir().join(format!("capiba-siconfi-dec066-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("test.db");
+        let stat_path = tmp.join("static");
+        crate::run_offline_fixture(&db_path, &stat_path).expect("seed fixture");
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        let now = utc_now_iso();
+
+        // 1. Seed DCA-I-E 2024 com paid_cents = 80_000_000 (is_provisional = 0)
+        db.in_transaction(|tx| {
+            persist_siconfi_loa_rows_db(
+                tx,
+                "br-pe-recife",
+                &[SiconfiLoaRow {
+                    policy_domain_code: "saude",
+                    loa_function_code: "10",
+                    fiscal_year: 2024,
+                    authorized_cents: 90_000_000,
+                    committed_cents: 90_000_000,
+                    liquidated_cents: 85_000_000,
+                    paid_cents: 80_000_000,
+                }],
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/dca",
+                &now,
+            )
+        })
+        .expect("persist dca");
+
+        let dca_prov: i64 = db
+            .query_opt(
+                "SELECT is_provisional FROM budget_execution_loa
+                 WHERE territory_id = 'br-pe-recife' AND policy_domain_code = 'saude' AND fiscal_year = 2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(dca_prov, 0);
+
+        // 2. RREO-02 2024-B5 (provisional) substitui DCA preservando paid_cents = 80_000_000
+        db.in_transaction(|tx| {
+            persist_siconfi_rreo_rows_db(
+                tx,
+                "br-pe-recife",
+                &[SiconfiRreoLoaRow {
+                    policy_domain_code: "saude",
+                    loa_function_code: "10",
+                    fiscal_year: 2024,
+                    authorized_cents: 110_000_000,
+                    committed_cents: 100_000_000,
+                    liquidated_cents: 95_000_000,
+                    reference_period: String::from("2024-B5"),
+                    is_provisional: true,
+                }],
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo",
+                &now,
+            )
+        })
+        .expect("persist b5");
+
+        let b5_row = db
+            .query_opt(
+                "SELECT paid_cents, is_provisional, reference_period FROM budget_execution_loa
+                 WHERE territory_id = 'br-pe-recife' AND policy_domain_code = 'saude' AND fiscal_year = 2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(b5_row.get_i64(0).unwrap(), 80_000_000);
+        assert_eq!(b5_row.get_i64(1).unwrap(), 1);
+        assert_eq!(b5_row.get_opt_string(2).unwrap().as_deref(), Some("2024-B5"));
+
+        // 3. Re-execução com 2024-B6 (encerrado) deve preservar paid_cents = 80_000_000 (mesmo sem dca_committed)
+        // e atualizar is_provisional = 0!
+        db.in_transaction(|tx| {
+            persist_siconfi_rreo_rows_db(
+                tx,
+                "br-pe-recife",
+                &[SiconfiRreoLoaRow {
+                    policy_domain_code: "saude",
+                    loa_function_code: "10",
+                    fiscal_year: 2024,
+                    authorized_cents: 120_000_000,
+                    committed_cents: 105_000_000,
+                    liquidated_cents: 98_000_000,
+                    reference_period: String::from("2024-B6"),
+                    is_provisional: false,
+                }],
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo",
+                &now,
+            )?;
+            let s1 = SiconfiRreo01Summary {
+                fiscal_year: 2024,
+                reference_period: String::from("2024-B6"),
+                is_provisional: false,
+                receita_prevista_atualizada_brl: Some(9_400_000.0),
+                receita_realizada_brl: Some(9_000_000.0),
+                despesa_dotacao_atualizada_brl: Some(9_700_000.0),
+                despesa_empenhada_brl: Some(9_200_000.0),
+                despesa_liquidada_brl: Some(8_800_000.0),
+                despesa_paga_brl: Some(8_500_000.0),
+            };
+            persist_siconfi_rreo_01_indicators_db(
+                tx,
+                "br-pe-recife",
+                &s1,
+                "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/rreo",
+                &now,
+            )?;
+            Ok(())
+        })
+        .expect("persist b6 + rreo01");
+
+        let b6_row = db
+            .query_opt(
+                "SELECT authorized_cents, paid_cents, is_provisional, reference_period FROM budget_execution_loa
+                 WHERE territory_id = 'br-pe-recife' AND policy_domain_code = 'saude' AND fiscal_year = 2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(b6_row.get_i64(0).unwrap(), 120_000_000);
+        assert_eq!(b6_row.get_i64(1).unwrap(), 80_000_000);
+        assert_eq!(b6_row.get_i64(2).unwrap(), 0);
+        assert_eq!(b6_row.get_opt_string(3).unwrap().as_deref(), Some("2024-B6"));
+
+        let rreo01_paid: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'siconfi_rreo_despesa_paga_brl' AND reference_year = 2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(rreo01_paid, 85_000_000_000);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

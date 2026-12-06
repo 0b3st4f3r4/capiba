@@ -52,7 +52,6 @@ pub mod city_detail {
         Censo2022Ages, IBGE_DIVISIONS_FILE, IbgeDivisionsIndex, MunDivisions,
         fetch_all_ibge_divisions, fetch_ibge_censo2022_ages, load_or_fetch_city_divisions,
     };
-    pub use crate::connectors::pncp::{PncpContract, fetch_pncp_contracts};
     pub use crate::connectors::siconfi::{SiconfiLoaRow, fetch_siconfi_loa};
     pub use crate::national::city_detail::*;
 }

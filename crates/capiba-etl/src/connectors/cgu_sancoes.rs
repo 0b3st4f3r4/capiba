@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
@@ -29,7 +30,7 @@ use crate::common::hash::{hash_multiple_files, sha256_hex};
 use crate::common::http::{
     build_http_client, get_bytes_with_retry, source_cache_dir, stream_download_to_cache,
 };
-use crate::common::merge_json_objects;
+use crate::common::{merge_json_objects, normalize_iso_date, parse_decimal_to_cents};
 
 const CGU_PORTAL_BASE: &str = "https://portaldatransparencia.gov.br/download-de-dados";
 
@@ -45,6 +46,10 @@ pub struct CguSanctionRecord {
     pub sanctioning_organ: Option<String>,
     pub uf: Option<String>,
     pub fine_cents: Option<i64>,
+    #[serde(default)]
+    pub situacao: Option<String>,
+    #[serde(default)]
+    pub observacoes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,9 +81,48 @@ fn parse_brl_cents_opt(raw: Option<&str>) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let clean = s.replace('.', "").replace(',', ".");
-    let val = clean.parse::<f64>().ok()?;
-    (val >= 0.0).then(|| (val * 100.0).round() as i64)
+    let cents = parse_decimal_to_cents(s)?;
+    (cents >= 0).then(|| i64::try_from(cents).unwrap_or(i64::MAX))
+}
+
+/// Classifica vigência de uma sanção CGU (`"active" | "expired" | "suspended"`) a partir de
+/// texto de suspensão judicial/situação e comparação `end_date < today_ymd`.
+pub(crate) fn classify_cgu_sanction_status(
+    rec: &CguSanctionRecord,
+    today_ymd: &str,
+) -> &'static str {
+    let text = [
+        rec.situacao.as_deref().unwrap_or(""),
+        rec.observacoes.as_deref().unwrap_or(""),
+        rec.category.as_str(),
+    ]
+    .join(" ");
+    let up = normalize_pt_ascii(&text).to_ascii_uppercase();
+    if up.contains("SUSPENS")
+        || up.contains("LIMINAR")
+        || up.contains("SUB JUDICE")
+        || up.contains("DECISAO JUDICIAL")
+        || up.contains("REVOGAD")
+        || up.contains("ANULAD")
+        || up.contains("CANCELAD")
+    {
+        return "suspended";
+    }
+    if up.contains("CUMPRID")
+        || up.contains("EXPIRAD")
+        || up.contains("VENCID")
+        || up.contains("ENCERRAD")
+        || up.contains("EXTINT")
+        || up.contains("BAIXAD")
+    {
+        return "expired";
+    }
+    if let Some(end_ymd) = rec.end_date.as_deref().and_then(normalize_iso_date)
+        && end_ymd.as_str() < today_ymd
+    {
+        return "expired";
+    }
+    "active"
 }
 
 /// Extrai datas `YYYYMMDD` anunciadas em `arquivos.push({"ano":"2026","mes":"12","dia":"04",...})`
@@ -140,6 +184,13 @@ pub(crate) fn parse_cgu_ceis_cnep_csv(raw_bytes: &[u8], registry: &str) -> Vec<C
     let i_org = find_col(&["orgao_sancionador"]);
     let i_uf = find_col(&["uf_orgao_sancionador", "uf"]);
     let i_multa = find_col(&["valor_da_multa", "valor_multa"]);
+    let i_sit = find_col(&["situacao", "situacao_da_sancao", "situacao_sancao", "status"]);
+    let i_obs = find_col(&[
+        "observacoes",
+        "observacao",
+        "decisao_judicial",
+        "justificativa_decisao_judicial",
+    ]);
 
     let mut out = Vec::new();
     for line in lines {
@@ -170,11 +221,13 @@ pub(crate) fn parse_cgu_ceis_cnep_csv(raw_bytes: &[u8], registry: &str) -> Vec<C
             entity_name,
             sanction_code,
             category,
-            start_date: get(i_ini),
-            end_date: get(i_fim),
+            start_date: get(i_ini).and_then(|s| normalize_iso_date(&s)),
+            end_date: get(i_fim).and_then(|s| normalize_iso_date(&s)),
             sanctioning_organ: get(i_org),
             uf: get(i_uf).map(|u| u.to_uppercase()),
             fine_cents: parse_brl_cents_opt(get(i_multa).as_deref()),
+            situacao: get(i_sit),
+            observacoes: get(i_obs),
         });
     }
     out
@@ -413,6 +466,8 @@ pub(crate) fn parse_cgu_cepim_csv(raw_bytes: &[u8]) -> Vec<CguSanctionRecord> {
             sanctioning_organ: get(i_org),
             uf: None,
             fine_cents: None,
+            situacao: None,
+            observacoes: None,
         });
     }
     out
@@ -464,11 +519,82 @@ async fn download_cgu_registry_zip(
         .map_err(|e| StoreError::BadRequest(format!("Falha download CGU {registry_slug}: {e}")))
 }
 
+fn build_cgu_sanction_overlay(
+    hits: &[&CguSanctionRecord],
+    today_ymd: &str,
+    payload_sha256: Option<&str>,
+    now: &str,
+) -> (bool, String) {
+    let mut classified: Vec<(&CguSanctionRecord, &'static str)> = hits
+        .iter()
+        .map(|&h| (h, classify_cgu_sanction_status(h, today_ymd)))
+        .collect();
+    // Preserva histórico tipado completo, ordenando vigentes primeiro.
+    classified.sort_by_key(|(_, st)| match *st {
+        "active" => 0_u8,
+        "suspended" => 1_u8,
+        _ => 2_u8,
+    });
+
+    let mut active_count = 0_usize;
+    let mut expired_count = 0_usize;
+    let mut suspended_count = 0_usize;
+    let sanctions_json: Vec<Value> = classified
+        .iter()
+        .map(|(h, st)| {
+            match *st {
+                "active" => active_count += 1,
+                "suspended" => suspended_count += 1,
+                _ => expired_count += 1,
+            }
+            json!({
+                "registry": h.registry,
+                "code": h.sanction_code,
+                "category": h.category,
+                "status": *st,
+                "active": *st == "active",
+                "start_date": h.start_date,
+                "end_date": h.end_date,
+                "organ": h.sanctioning_organ,
+                "uf": h.uf,
+                "fine_cents": h.fine_cents,
+                "situacao": h.situacao,
+            })
+        })
+        .collect();
+
+    let has_active = active_count > 0;
+    let mut obj = serde_json::Map::new();
+    obj.insert(String::from("cgu_sanctioned"), json!(has_active));
+    obj.insert(String::from("has_active_sanction"), json!(has_active));
+    obj.insert(String::from("cgu_sanctions_count"), json!(hits.len()));
+    obj.insert(String::from("cgu_active_sanctions_count"), json!(active_count));
+    obj.insert(String::from("cgu_expired_sanctions_count"), json!(expired_count));
+    obj.insert(String::from("cgu_suspended_sanctions_count"), json!(suspended_count));
+    obj.insert(String::from("cgu_sanctions"), Value::Array(sanctions_json));
+    if let Some(sha) = payload_sha256 {
+        obj.insert(String::from("cgu_payload_sha256"), json!(sha));
+    }
+    obj.insert(String::from("cgu_checked_at"), json!(now));
+    (has_active, Value::Object(obj).to_string())
+}
+
 pub fn persist_cgu_sanctions_db(
     db: &CivicSqlDb,
     records: &[CguSanctionRecord],
     payload_sha256: &str,
     source_url: &str,
+) -> StoreResult<CguSanctionsSyncReport> {
+    let today_ymd = Utc::now().format("%Y-%m-%d").to_string();
+    persist_cgu_sanctions_as_of_db(db, records, payload_sha256, source_url, &today_ymd)
+}
+
+pub fn persist_cgu_sanctions_as_of_db(
+    db: &CivicSqlDb,
+    records: &[CguSanctionRecord],
+    payload_sha256: &str,
+    source_url: &str,
+    today_ymd: &str,
 ) -> StoreResult<CguSanctionsSyncReport> {
     let mut ceis_cnt = 0_usize;
     let mut cnep_cnt = 0_usize;
@@ -538,36 +664,16 @@ pub fn persist_cgu_sanctions_db(
             let cnpj_14 = digits_only(cnpj_raw);
             if let Some(hits) = by_cnpj.get(&cnpj_14) {
                 matched_contractors += 1;
-                let sanctions_json: Vec<Value> = hits
-                    .iter()
-                    .take(15)
-                    .map(|h| {
-                        json!({
-                            "registry": h.registry,
-                            "code": h.sanction_code,
-                            "category": h.category,
-                            "start_date": h.start_date,
-                            "end_date": h.end_date,
-                            "organ": h.sanctioning_organ,
-                            "uf": h.uf,
-                            "fine_cents": h.fine_cents,
-                        })
-                    })
-                    .collect();
-                let overlay = json!({
-                    "cgu_sanctioned": true,
-                    "cgu_sanctions_count": hits.len(),
-                    "cgu_sanctions": sanctions_json,
-                    "cgu_payload_sha256": payload_sha256,
-                    "cgu_checked_at": now,
-                })
-                .to_string();
+                let (has_active, overlay) =
+                    build_cgu_sanction_overlay(hits, today_ymd, Some(payload_sha256), &now);
                 let merged = merge_json_objects(existing_meta, &overlay);
                 tx.execute(
                     "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
                     &[SqlParam::from(merged), SqlParam::from(cid)],
                 )?;
-                if let Some(tids) = terrs_by_contractor.get(cid) {
+                if has_active
+                    && let Some(tids) = terrs_by_contractor.get(cid)
+                {
                     for tid in tids {
                         sanctioned_count_by_terr
                             .entry(tid.clone())
@@ -584,34 +690,19 @@ pub fn persist_cgu_sanctions_db(
                 && let Some(hits) = by_cnpj.get(&cnpj_14)
             {
                 matched_osc_facilities += 1;
-                let sanctions_json: Vec<Value> = hits
-                    .iter()
-                    .take(10)
-                    .map(|h| {
-                        json!({
-                            "registry": h.registry,
-                            "code": h.sanction_code,
-                            "category": h.category,
-                            "organ": h.sanctioning_organ,
-                        })
-                    })
-                    .collect();
-                let overlay = json!({
-                    "cgu_sanctioned": true,
-                    "cgu_sanctions_count": hits.len(),
-                    "cgu_sanctions": sanctions_json,
-                    "cgu_checked_at": now,
-                })
-                .to_string();
+                let (has_active, overlay) =
+                    build_cgu_sanction_overlay(hits, today_ymd, None, &now);
                 let merged = merge_json_objects(existing_meta, &overlay);
                 tx.execute(
                     "UPDATE public_facilities SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
                     &[SqlParam::from(merged), SqlParam::from(&now), SqlParam::from(fid)],
                 )?;
-                sanctioned_count_by_terr
-                    .entry(tid.clone())
-                    .or_default()
-                    .insert(fid.clone());
+                if has_active {
+                    sanctioned_count_by_terr
+                        .entry(tid.clone())
+                        .or_default()
+                        .insert(fid.clone());
+                }
             }
         }
 
@@ -927,5 +1018,108 @@ mod tests {
             .get_i64(0)
             .unwrap();
         assert_eq!(pe_cnt, 10_000);
+    }
+
+    #[test]
+    fn cgu_sanctions_classify_active_expired_and_suspended_as_of_today() {
+        let ceis_csv = "\
+\"CADASTRO\";\"CÓDIGO DA SANÇÃO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME DO SANCIONADO\";\"CATEGORIA DA SANÇÃO\";\"DATA INÍCIO SANÇÃO\";\"DATA FINAL SANÇÃO\";\"ÓRGÃO SANCIONADOR\";\"UF ÓRGÃO SANCIONADOR\";\"OBSERVAÇÕES\"\n\
+\"CEIS\";\"EXP-1\";\"J\";\"11.111.111/0001-11\";\"EMPRESA EXPIRADA\";\"IMPEDIMENTO\";\"01/01/2020\";\"31/12/2023\";\"MGI\";\"PE\";\"\"\n\
+\"CEIS\";\"SUSP-1\";\"J\";\"11.111.111/0001-11\";\"EMPRESA EXPIRADA\";\"IMPEDIMENTO\";\"01/01/2025\";\"31/12/2028\";\"MGI\";\"PE\";\"Sanção suspensa por decisão judicial liminar\"\n\
+\"CEIS\";\"EXP-2\";\"J\";\"22.222.222/0001-22\";\"EMPRESA MISTA\";\"IMPEDIMENTO\";\"01/01/2021\";\"31/12/2022\";\"CGU\";\"PE\";\"\"\n\
+\"CEIS\";\"ACT-1\";\"J\";\"22.222.222/0001-22\";\"EMPRESA MISTA\";\"INIDONEIDADE\";\"01/06/2025\";\"01/06/2028\";\"CGU\";\"PE\";\"\"\n";
+
+        let records = parse_cgu_ceis_cnep_csv(ceis_csv.as_bytes(), "CEIS");
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].end_date.as_deref(), Some("2023-12-31"));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br', 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+                 VALUES ('educacao', 'Educacao', '12') ON CONFLICT DO NOTHING",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('pref-recife', 'Prefeitura', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+                 VALUES ('ctr-inact', '11111111000111', 'Empresa Expirada', 'PNCP', '2026-01-01T00:00:00Z'),
+                        ('ctr-mixed', '22222222000122', 'Empresa Mista', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, updated_at)
+                 VALUES ('pc-inact', 'CT-1', 'ctr-inact', 'pref-recife', 'br-pe-recife', 'educacao', 'Obra 1', 10000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z'),
+                        ('pc-mixed', 'CT-2', 'ctr-mixed', 'pref-recife', 'br-pe-recife', 'educacao', 'Obra 2', 10000, '2026-01-01', 'PNCP', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_cgu_sanctions_as_of_db(
+            &db,
+            &records,
+            "sha_cgu_test",
+            "https://portaldatransparencia.gov.br/download-de-dados/ceis",
+            "2026-12-06",
+        )
+        .expect("persist");
+        assert_eq!(rep.matched_contractors, 2);
+        assert_eq!(rep.territories_flagged, 1);
+
+        let inact_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-inact'", &[])
+                .unwrap()
+                .unwrap()
+                .get_string(0)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inact_meta["cgu_sanctioned"].as_bool(), Some(false));
+        assert_eq!(inact_meta["has_active_sanction"].as_bool(), Some(false));
+        assert_eq!(inact_meta["cgu_active_sanctions_count"].as_u64(), Some(0));
+        assert_eq!(inact_meta["cgu_expired_sanctions_count"].as_u64(), Some(1));
+        assert_eq!(inact_meta["cgu_suspended_sanctions_count"].as_u64(), Some(1));
+        assert_eq!(inact_meta["cgu_sanctions"].as_array().unwrap().len(), 2);
+
+        let mixed_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-mixed'", &[])
+                .unwrap()
+                .unwrap()
+                .get_string(0)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mixed_meta["cgu_sanctioned"].as_bool(), Some(true));
+        assert_eq!(mixed_meta["has_active_sanction"].as_bool(), Some(true));
+        assert_eq!(mixed_meta["cgu_active_sanctions_count"].as_u64(), Some(1));
+        assert_eq!(mixed_meta["cgu_expired_sanctions_count"].as_u64(), Some(1));
+        assert_eq!(mixed_meta["cgu_sanctions"][0]["status"].as_str(), Some("active"));
+        assert_eq!(mixed_meta["cgu_sanctions"][1]["status"].as_str(), Some("expired"));
+
+        let terr_flagged_cnt: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'contratadas_sancionadas_cgu_count'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        // Apenas ctr-mixed tem sanção ativa -> 1 entidade (10_000)
+        assert_eq!(terr_flagged_cnt, 10_000);
     }
 }
