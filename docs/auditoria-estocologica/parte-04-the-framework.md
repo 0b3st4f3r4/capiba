@@ -148,3 +148,31 @@ Para manter zero vazamento sem editar arquivos em andamento (`crates/capiba-stor
 1. **`CAP-44-3` (`resolve_territory_silence_threshold`):** filtro `is_provisional = 0` + `"mixed_basis"` em `capital_repo.rs` e `postgres_adapter/capital.rs`.
 2. **`CAP-44-5` (`facility_linkage_status`):** derivação `"linked" | "unlinked_no_match"` em `ContractAuditOut` (`capital_repo.rs` e `postgres_adapter/capital.rs`).
 3. **`CAP-44-1` / `P1-4A1` Store DTO:** propagar `source_name` para `PaidDisbursementState::{Measured, UnknownSourceOmitted}` e expor `paid_disbursement_state` em `ContractAuditOut` (`capital_repo.rs` e `postgres_adapter/capital.rs`).
+
+---
+
+## 6. Cap. 46 — The Non-Identical, Scale Invariance, Convexity, and Heavy Tails (`46-non-identical-asymmetry-heavy-tails.md`)
+
+**Fontes cruzadas:** `@stoch-reader` (`#216`) × `@capiba-architect` (`#217`) × `@cross-verifier` Claude (`#218`) × DeepSeek (`parte4_cap46_deepseek.md`).  
+**Decisões `/grill-me` aprovadas:** `DEC-083` (Wave 4B = `CAP-46-1` + `CAP-46-3` diagnóstico + PODA EVT/`Hill`/cópulas), `DEC-084` (`CAP-46-2` diferido pós-merge `capital_repo` e ETL `contract_links.rs`), `DEC-085` (fila editorial do `stochology` em `46:197` e `46:225-226`), `DEC-086` (handoff ETL §§9–10 + adendo §2 + avanço ao Cap. 47).
+
+### Lente 1 — O que ressoa no Capiba
+- `capiba-stoch/src/math/mod.rs:177-191` (`ScaleKind`), `algedonia.rs:151-208` (codificação lexicográfica ordinal) e `official_index.rs:700-710` (CAPAG ordinal) preservam a hierarquia de Stevens (`46:147-154`) no núcleo Pure-TCB.
+- `comparison_repo.rs` (SQLite + PG) já calcula `median` + `min..max` + `population_weighted_mean` + `kish_deff_ppm` / `kish_effective_n` (`Wave 4A`), permitindo reportar posição central, concentração de pesos e cauda sem assumir simetria gaussiana (`46:163`).
+
+### Lente 2 — O que não cabe (`PODA` — `DEC-083`, `DEC-084`)
+- **PODA de EVT & scoring contínuo:** não implementar estimador de Hill $\hat{\alpha}_{k,n}$ / platô $\chi^2_{2k_{\mathrm{eff}}}$ / $\hat{R}_{\mathrm{deb}}$ (`46:177-201`), GPD Pickands–Balkema–de Haan, CRPS com decomposição de Hersbach/Bröcker, cópulas Fréchet–Hoeffding, Mann–Whitney $\Delta_{\mathrm{MW}}$ nem expandir `capiba-stoch/src/math/vital.rs` (onde 7 de 8 funções permanecem sem caller de produção até avaliação temporal no Cap. 47).
+- **Manter compatibilidade HTTP + evitar contaminação de índice:** `avg_ideb_iniciais`/`avg_renda_per_capita_brl` permanecem por compatibilidade (já subordinados a `median` em `map-br.js:186-208`); os 4 quantis de contratos (`CAP-46-2`: `contracts_value_median_brl`/`p90`/`p99`/`contracts_max_share_pct`) **não** entram em `official_index.rs` (ficam diferidos para `/api/capital/contracts` + `web/js/capital.js` após o merge de `capital_repo.rs` e correção ETL de `contract_links.rs`, `DEC-084`).
+
+### Lente 3 — Candidatos aprovados para a **Wave 4B** no `capiba` (`DEC-083`)
+1. **`CAP-46-1` (`comparison_repo.rs` + `postgres_adapter/territory.rs` + `web/js/map-br.js`):** adicionar `p05: Option<f64>` e `p95: Option<f64>` (`#[serde(default)]`) em `StateMetricSummaryOut` com quórum `n >= 20` (suprimidos em UFs pequenas como RR=15 e AP=16 para não disfarçar `min`/`max` como quantis), renderizar `kish_effective_n`/`kish_deff_ppm` (explicitamente associado à média ponderada) + `n / total_municipalities` + `P05..P95` em `web/js/map-br.js`.
+2. **`CAP-46-3` (`official_index.rs`):** expor `threshold_penumbra_axes: Vec<String>` puramente diagnóstico (eixos dentro de `±50_000 ppm` em torno dos cortes `500_000`/`750_000 ppm`), rotulado explicitamente como banda de sensibilidade de limiar administrativo sem override automático do corte.
+
+### Lente 4 — Fila editorial do `stochology` (`DEC-085` — consolidar ao fim da Parte IV)
+`check_style_and_citations.py` passou (`PASS`, `0 Blocking / 0 Advisory`) com álgebra principal sólida (`46:169, 193-198, 242, 254-260`). Enfileiradas 2 qualificações cirúrgicas para o lote consolidado de fim da Parte IV:
+1. **`46:197`:** explicitar que o intervalo pivotal $\chi^2_{2k_{\mathrm{eff}}}$ é exato apenas para $k$ fixado *a priori* (não selecionado no platô), e que $\hat{R}_{\mathrm{deb}}$ remove o viés até $O(1/k_{\mathrm{eff}}^2)$ (não exato em todas as ordens).
+2. **`46:225-226`:** explicitar que em $\alpha \in (1, 2]$ $\mathrm{CVaR}_p$ é finito e coerente na população, porém seu estimador amostral ainda apresenta variância infinita.
+
+### Lente 5 — Handoff ETL (`DEC-086`) & Próximos passos
+- Estendido [handoff-etl-parte4.md](handoff-etl-parte4.md) com os 4 bugs inéditos em conectores (§9: `ibge_munic_sinisa_s2id.rs` MUNIC Stevens/Recusa + `"Inexistente"->1.0`, SALIC `max_items=500`/erro silencioso/`null->0.0` + nota S2iD, `contract_links.rs:372-464`, `ipea_inpe.rs:289-325, 480-509`), oportunidade **CEMADEN × ANA HIDROWEB/SNIRH** (§10) e adendo de cauda `P50/P90/P99` no SIH/SUS (§2).
+- Avançar para o **Cap. 47 (`47-irreversible-time-vital-margin.md`)**.

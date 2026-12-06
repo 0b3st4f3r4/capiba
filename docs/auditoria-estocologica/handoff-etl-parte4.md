@@ -22,6 +22,7 @@
 1. **DATASUS SIH/SUS (internações mensais AIH por município) × `cnes_leitos_sus`:**
    - **Objetivo estocológico (Cap. 42 §1.4):** Estimar utilização hospitalar empírica $\rho_t = \mathbb{E}[S_t]/C_t$ (parede hiperbólica de Kingman $\rho_t \to 1^-$).
    - **Guarda de uso:** O SIH/SUS apresenta defasagem oficial de publicação de ~2 meses; deve entrar como sinal estrutural/retrospectivo de saturação de rede, jamais como telemetria sub-minuto de corte imediato.
+   - **Adendo Cap. 46 (`DEC-086`):** extrair também quantis de cauda (`P50`, `P90`, `P99`) de dias de permanência/UTI por município (Zero-PII) para detectar sobrecarga convexa ($\Delta_J$) mascarada pela ocupação média.
 
 ---
 
@@ -90,3 +91,36 @@
 
 1. **IBGE Estatísticas do Registro Civil — Tabelas SIDRA de Sub-registro (`Registro Civil × SINASC/SIM`) & razão `registro_civil_nascidos_vivos / sinasc_nascidos_vivos`:**
    - **Objetivo estocológico (Cap. 45 `45:209-222` — captura-recaptura vital sem $\rho_{R,Y}$ sintético):** Quantificar sub-registro empírico de nascimentos e óbitos por município cruzando o Registro Civil com SINASC/SIM, ancorando empiricamente a fração não observada no arquivo vital sem imputar parâmetro de correlação sintético.
+
+---
+
+## 9. Bugs Verificados em Conectores — Bloco Cap. 46 (`DEC-086`)
+
+### 9.1 `[P1/ETL-BUG INÉDITO]` IBGE MUNIC (`ibge_munic_sinisa_s2id.rs:620-652, 710-738`): violação de Stevens, denominador parcial por `Recusa` e inversão `"Inexistente" -> 1.0`
+- **Onde:** [ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L620-L652) e [ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L710-L738).
+- **Problemas (Cap. 46 §5.2 & §5.7.2):**
+  1. **Média ordinal proibida de Stevens (`:638-641, 719-736`):** atribui `0.5` arbitrário a `"em elaboracao"` e calcula `(sum / cnt) * 100.0` sobre rubricas ordinais/nominais em `munic_capacidade_institucional_2024_pct` e `munic_capacidade_social_dh_2023_pct`.
+  2. **Vies de denominador parcial (`:625-630, 725`):** respostas `"Recusa"`, `"Não informou"` e `"Não aplicável"` retornam `None` e encolhem `cnt` sem quórum mínimo de itens respondidos (ex.: `2` itens válidos positivos em `15` fabricam `100%`).
+  3. **Inversão de ausência estrutural (`:632-637`):** em `is_structure_kind == true`, qualquer texto diferente de `"nao possui"` ou `"nao"` retorna `Some(1.0)` — convertendo respostas negativas oficiais como `"Inexistente"`, `"Sem estrutura"` ou `"Não há"` em **`100%` de estrutura presente**.
+- **Ação esperada:** Exigir quórum mínimo de itens respondidos, trocar a média cardinal por contagens explícitas (`munic_itens_atendidos` / `munic_itens_respondidos`) mantendo `"em elaboracao"` separado, e corrigir `:632-637` para reconhecer negações oficiais antes de pontuar estrutura presente.
+
+### 9.2 `[P1/ETL-BUG INÉDITO]` SALIC & nota complementar S2iD (`ibge_munic_sinisa_s2id.rs:1021-1029, 1625-1631, 1716-1755, 1776-1883`): truncamento de cauda Pareto + `null -> 0.0`
+- **Onde:** [ibge_munic_sinisa_s2id.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs#L1776-L1883) (SALIC) e `:1021-1029` (S2iD).
+- **Problemas (Cap. 46 §5.4–5.6 — cauda pesada & arquivo truncado):**
+  1. **SALIC:** `max_items = 500` default trunca >100k projetos em ordem arbitrária; erro HTTP/JSON faz `break` silencioso gravando `"ingested"` (`is_truncated=false` se `_embedded.total` faltar); `parse_json_num` converte `null -> 0.0`; fixa `is_provisional: false` no ano corrente; e omite linhas de proveniência nos demais municípios da UF. *(Sem repetir `scale_metric_x10000` já em [handoff-etl-parte2.md §1.1](handoff-etl-parte2.md).)*
+  2. **S2iD (`:1021-1029`):** `.unwrap_or(0.0)` em `dm`/`pe` converte ausência em `0.0` (`MeasuredZero` — complementar a `handoff-etl-parte3.md §5.4`), e ainda falta persistir o maior evento isolado (`s2id_maior_evento_brl`) para distinguir catástrofe única de pequenas ocorrências.
+
+### 9.3 `[P2/ETL-BUG INÉDITO]` Quantis de Cauda de Contratos (`contract_links.rs:372-464`): mistura plurianual, ausência de quórum e `is_provisional = 0` sob PNCP truncado
+- **Onde:** [contract_links.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/contract_links.rs#L372-L464) (`compute_contract_tail_quantiles_tx`, complementar ao §5.2 sobre `:237-368`).
+- **Problemas (Cap. 46 §5.4, §5.7.1):** soma e agrega contratos de múltiplos anos em um único `vals` gravado com `reference_year = max(yr)`, calcula `P90`/`P99`/`max_share_pct` mesmo para `n = 1` (contradizendo `MIN_CONTRACTS_FOR_CONCENTRATION = 5`), e grava `is_provisional = 0` fixo mesmo quando `pncp_contracts` possui `is_truncated = 1` em `territory_data_provenance`.
+
+### 9.4 `[P2/ETL-BUG INÉDITO]` INPE BDQueimadas (`ipea_inpe.rs:289-325, 480-509`): sobrescrita mensal apaga o pico sazonal anual
+- **Onde:** [ipea_inpe.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ipea_inpe.rs#L289-L325) e [ipea_inpe.rs](file:///home/silvano-neto/Documents/capiba/crates/capiba-etl/src/connectors/ipea_inpe.rs#L480-L509) (distinto de `AQUA_M-T`/`-999` já em [handoff-etl-parte3.md §3.2](handoff-etl-parte3.md)).
+- **Problema:** `sync_ipea_inpe_db` ingere apenas 1 mês por execução (`candidate_inpe_year_months`) e faz `ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE`, apagando o pico sazonal seco (ago–out) ao rodar na estação chuvosa e selando `is_provisional = false` em janeiro para dezembro isolado (`:500`).
+
+---
+
+## 10. Oportunidades de Expansão de Dados Públicos (Bloco Cap. 46 — `DEC-086`)
+
+1. **CEMADEN (Alertas Geo-Hidrológicos Municipais) × ANA HIDROWEB / SNIRH (Cotas Fluviométricas e Eventos Extremos):**
+   - **Objetivo estocológico (Cap. 46 §5.4–5.6):** Medir eventos hidrológicos extremos de cauda pesada ($\alpha \le 2$) diretamente na fonte hidrometeorológica, sem depender exclusivamente de decretação/homologação política tardia no S2iD.
