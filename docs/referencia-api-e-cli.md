@@ -47,7 +47,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE e sinais). |
 | `GET /api/territories/{territory_id}/provenance` | Proveniência oficial dos 6 Eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`) + `payload_sha256`. |
 | `GET /api/territories/{territory_id}/geojson` | Malha GeoJSON oficial do território (RPAs, bairros Censo 2022, distritos, setores urbano/rural). |
-| `GET /api/territories/{territory_id}/hero-image` · `/meta` | Imagem do panorama hero (banco curado local ou silhueta por bioma) e metadados/créditos. |
+| `GET /api/territories/{territory_id}/hero-image` · `/meta` | Imagem do panorama hero em 5 camadas soberanas (curadoria local WebP, cache em disco versionado, Wikidata `P18`/`P373`/`P625`, Wikipedia PT `pageimages`/`images`, Wikimedia Commons categoria e `geosearch`), sem reutilizar foto de outra cidade. |
 | `GET /api/territories/{territory_id}/wiki` | **Enciclopédia Viva do Território** nas 3 Superfícies (`S_vital`, `S_epi`, `S_gov`) + ciclo solar/fuso (`?date=YYYY-MM-DD`). |
 | `GET /api/facilities` | Equipamentos públicos reais (CNES, INEP, SUAS, SIPIA, MinC, IPEA). |
 | `GET /api/authorities` | Órgãos públicos e autoridades cadastradas no território. |

@@ -40,7 +40,7 @@ Ao abrir o Capiba, o aplicativo pode detectar sua cidade automaticamente pela lo
 
 ![Tela Território mostrando o cabeçalho de Recife/PE, saudação solar, resumo em 30s, tema da bandeira estadual e botão ? de ajuda](assets/01-territorio-hero.png)
 
-A interface adapta automaticamente suas cores à **bandeira da Unidade Federativa** ativa (27 temas estaduais) e até expressões locais nos botões de ação (`Voz regional`), mantendo contraste acessível (WCAG AA/AAA) nos modos claro e escuro, **Modo Eco** (economia de dados/energia) e responsividade mobile completa. No canto inferior esquerdo há sempre um botão **`?`** (*Como ler esta tela* + glossário em Linguagem Simples) e, ao rolar a página, um botão **Voltar ao topo** no canto inferior direito:
+A interface adapta automaticamente suas cores à **bandeira da Unidade Federativa** ativa (27 temas estaduais) e até expressões locais nos botões de ação (`Voz regional`), mantendo contraste acessível (WCAG AA/AAA) nos modos claro e escuro, **Modo Eco** (economia de dados/energia) e responsividade mobile completa. Municípios do interior sem fotografia livre catalogada no Wikimedia jamais recebem a foto da capital estadual — exibem uma **paisagem vetorial exclusiva do seu bioma com o contorno geográfico oficial IBGE** da própria cidade e convite para contribuir foto livre. No canto inferior esquerdo há sempre um botão **`?`** (*Como ler esta tela* + glossário em Linguagem Simples) e, ao rolar a página, um botão **Voltar ao topo** no canto inferior direito:
 
 ![Adaptação automática às bandeiras estaduais, modo escuro e versão mobile](assets/temas-uf-e-mobile.gif)
 

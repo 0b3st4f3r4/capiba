@@ -119,10 +119,10 @@ capiba/
 │   └── identity_schema_postgres.sql     # Paridade PostgreSQL 16+ (cofre LGPD)
 ├── web/                                 # PWA mobile-first zero-build (ES Modules nativos + WASM + CSP estrita)
 │   ├── css/                             # 01-tokens.css .. 05-a11y-utilities.css + uf-themes.css (27 UFs)
-│   ├── js/                              # 24 módulos ES (state, api, territory, city-wiki, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
-│   ├── assets/hero/                     # Banco curado de imagens e silhuetas por bioma (manifest.json)
+│   ├── js/                              # 26 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
+│   ├── assets/hero/                     # Banco curado WebP das capitais e paisagens exclusivas por município/bioma (manifest.json)
 │   ├── wasm/capiba_wasm.wasm            # Binário WASM compilado do verificador cliente
-│   └── index.html, app.js, offline-queue.js, sw.js (capiba-shell-v62)
+│   └── index.html, app.js, offline-queue.js, sw.js (capiba-shell-v63)
 ├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/, k3s/, tofu/magalu-cloud/, vps-br/
 ├── data/                                # Banco nacional local (capiba_brasil.db), malhas GeoJSON, merkle_anchors.jsonl (gitignored)
 └── docs/                                # Documentação canônica e capturas reais (docs/assets/)
@@ -228,4 +228,4 @@ O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Co
 | **[Referência de API REST & CLI](docs/referencia-api-e-cli.md)** | Desenvolvedores e integradores | Mapa completo de endpoints `/api/*`, flags/subcomandos do `capiba-etl` e testes. |
 | **[Operação, Hardening e Deploy](docs/operacao-e-deploy.md)** | SREs e mantenedores de nós | VPS BR + Docker + Caddy + S3, OpenTofu Magalu Cloud, Helm/k3s, Canary/mTLS e Postgres 16+. |
 | **[Constituição e Modelo de Negócio](docs/constituicao-e-modelo-de-negocio.md)** | Governança, jurídico e conselhos | 4 Cláusulas Pétreas, B2Counterpower, tripartição de poderes e licença híbrida. |
-| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular, 27 temas UF, 24 módulos ES, `capiba_wasm.wasm`, offline DTN e `sw.js`. |
+| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular (Cobogó Solar), 27 temas UF, Voz Regional, Glossário, 26 módulos ES, `capiba_wasm.wasm`, offline DTN e `sw.js`. |

@@ -28,13 +28,13 @@ flowchart LR
     end
 
     subgraph API["4. capiba-api (Axum 0.8)"]
-        SEC["security.rs + mtls.rs<br/>CSP + 'wasm-unsafe-eval' · HSTS · Rate-Limit"]
+        SEC["security.rs + mtls.rs + CompressionLayer<br/>Brotli/Gzip · CSP + 'wasm-unsafe-eval' · HSTS · Rate-Limit"]
         ROUTES["14 módulos de rotas + scheduler.rs + harness.rs<br/>Wiki 3 Superfícies · Cofre Temporal · IA Estocológica"]
         SEC --> ROUTES
     end
 
     subgraph UX["5. PWA Zero-Build + capiba-wasm (web/)"]
-        PWA["css/01..05 + uf-themes.css (27 UFs) + 24 módulos ES<br/>capiba_wasm.wasm (ABI v1) · offline-queue.js · sw.js (v62)"]
+        PWA["css/01..05 + uf-themes.css (27 UFs) + 26 módulos ES<br/>capiba_wasm.wasm (ABI v1) · offline-queue.js · sw.js (v63)"]
     end
 
     CON --> STORE
@@ -51,7 +51,7 @@ flowchart LR
 - **Segurança por construção**: `#![forbid(unsafe_code)]` em todo o código de aplicação e núcleo (`capiba-wasm/src/abi.rs` concentra e isola a única fronteira FFI linear para WebAssembly, verificada em runtime por `boundary_tests`); tipos opacos `RawCpf` e `RawDeviceCoords` sem `Debug`, `Display`, `Clone` ou `Serialize` (verificados por doctests `compile_fail`); `SanitizedSummary` com construtor privado impondo guardrail ECA/LGPD antes de qualquer persistência.
 - **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (8 tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`37` tabelas) nem para o Lakehouse.
 - **Determinismo e aritmética inteira**: zero ponto flutuante (`#![deny(clippy::float_arithmetic)]`) no núcleo TCB (`capiba-stoch` + `capiba-core`) e nas camadas Prata/Ouro do Lakehouse, usando ponto fixo `SCALE = 1_000_000` (ppm), valores monetários em centavos inteiros (`i64`) e semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`).
-- **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico normativo; integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream (ou PostgreSQL 16+ opcional).
+- **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico normativo; compressão HTTP **Brotli/Gzip** (`tower-http::CompressionLayer`) no `capiba-api`, assets em WebP, Modo Eco (respeito a `saveData`/conexão 2G sem baixar fotos), integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream (ou PostgreSQL 16+ opcional).
 - **Zero Dado Sintético em Produção**: cada dimensão só é pontuada com base em dados oficiais primários carimbados em `territory_data_provenance` (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`). A fixture `offline_fixture/` existe apenas para testes determinísticos locais sem rede e não é executada pela CLI nem pelo `--brasil`.
 
 ---
@@ -258,12 +258,12 @@ Todos os valores financeiros são persistidos em **centavos inteiros (`i64`)** n
 Interface mobile-first servida diretamente pelo `capiba-api` sem bundler, transpilador ou dependência externa de runtime, usando **ES Modules nativos**, **WASM Zero-Trust** e **conformidade total com a CSP estrita**:
 
 - **Orquestrador fino & Estilos Modulares**: `web/app.js` conecta callbacks de navegação e listeners globais; estilos divididos em `web/css/01-tokens.css` .. `05-a11y-utilities.css` + `web/uf-themes.css` (27 temas estaduais × claro/escuro/contraste).
-- **24 Módulos ES em `web/js/`**:
-  - Base compartilhada: `state.js`, `format.js`, `api.js`, `runtime-config.js`, `uf-theme.js`, `logo-theme.js`, `accessibility.js`.
+- **26 Módulos ES em `web/js/`**:
+  - Base compartilhada: `state.js`, `format.js` (inclui notação matemática `<sub>`/`<sup>` via `formatMathHtml`), `api.js`, `runtime-config.js`, `uf-theme.js`, `regional-voice.js` (divisões territoriais reais, saudação solar e variações regionais alinhadas ao VOLP), `glossary.js` (Glossário em Linguagem Simples via HTML Popover API nativo + botões flutuantes `?` / Voltar ao topo), `logo-theme.js`, `accessibility.js` (inclui Modo Explicativo, Voz Regional e Modo Eco).
   - Autenticação, Criptografia & Omnibox: `auth.js`, `device-crypto.js`, `pass-broker.js`, `omnibox.js`, `notifications.js`.
-  - Território & Enciclopédia Viva: `territory.js` (mapa multicamada RPA/Distrito/Bairro/Rural, proveniência dos 6 eixos), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, fotos curadas e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador).
+  - Território & Enciclopédia Viva: `territory.js` (mapa multicamada RPA/Subprefeitura/Região Administrativa/Distrito/Bairro/Rural, Resumo em 30s, Meus Lugares em `localStorage`, proveniência dos 6 eixos), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, curadoria WebP, paisagem exclusiva + contorno geográfico IBGE por cidade, e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador).
   - Controle Social, Capital & Auditoria: `signals.js`, `reputation.js` (Diagnóstico 4D Anti-Goodhart), `capital.js`, `curation.js`, `vault.js` (Cofre Temporal Pré-Retaliação 100% local), `federation.js` e `wasm-verifier.js` (consome `web/wasm/capiba_wasm.wasm` para verificar hash-chain, raízes de Merkle e paridade matemática).
 - **Offline-first sem PII (`web/offline-queue.js` + `web/sw.js`)**:
   - `offline-queue.js` persiste rascunhos pendentes em IndexedDB (fila DTN Kingman) sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
-  - `sw.js` (`capiba-shell-v62`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
+  - `sw.js` (`capiba-shell-v63`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
 - **Segurança no cliente**: CSP `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'`, zero `<script>` inline, zero handlers HTML `on*=`, zero `eval`/`Function` JS e uso obrigatório de `escapeHtml` em todo dado dinâmico renderizado.

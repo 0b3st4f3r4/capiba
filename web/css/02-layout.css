@@ -715,7 +715,7 @@
 
 .split-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
   align-items: start;
 }
@@ -795,7 +795,7 @@
 
 .federation-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
   align-items: start;
 }
@@ -929,6 +929,7 @@
   .top-flag-ribbon,
   .app-topbar,
   .tab-nav,
+  .section-subtabs-bar,
   .section-subtabs,
   .a11y-dock,
   .algedonic-dock,
