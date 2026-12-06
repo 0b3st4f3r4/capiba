@@ -3,7 +3,7 @@
 //! No counter or reader acquires any execution-kernel lock, guaranteeing telemetry polling cannot
 //! induce timing stalls or denial-of-service in `Regime III-B`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Contention-free host metrics registry backed exclusively by `AtomicU64`.
 #[derive(Debug, Default)]
@@ -20,6 +20,8 @@ pub struct LockFreeMetrics {
     pub fleet_brownout_ratio_millionths: AtomicU64,
     /// Total local autonomous `Regime III-B` halts executed.
     pub local_halt_triggers_total: AtomicU64,
+    /// Whether local autonomous `Regime III-B` halt is currently active (unlatches on recovery).
+    pub local_halt_active: AtomicBool,
 }
 
 /// Consistent point-in-time copy of host metric counters for off-shift reporting.
@@ -37,6 +39,8 @@ pub struct MetricsSnapshot {
     pub fleet_brownout_ratio_millionths: u64,
     /// Local autonomous survival halt triggers.
     pub local_halt_triggers_total: u64,
+    /// Whether a local survival halt is currently active.
+    pub local_halt_active: bool,
 }
 
 impl From<MetricsSnapshot> for capiba_stoch::disclosure::MetricsSnapshot {
@@ -63,6 +67,7 @@ impl LockFreeMetrics {
             solar_kappa_scale_millionths: AtomicU64::new(1_000_000),
             fleet_brownout_ratio_millionths: AtomicU64::new(0),
             local_halt_triggers_total: AtomicU64::new(0),
+            local_halt_active: AtomicBool::new(false),
         }
     }
 
@@ -80,6 +85,7 @@ impl LockFreeMetrics {
                 .fleet_brownout_ratio_millionths
                 .load(Ordering::Relaxed),
             local_halt_triggers_total: self.local_halt_triggers_total.load(Ordering::Relaxed),
+            local_halt_active: self.local_halt_active.load(Ordering::Acquire),
         }
     }
 
@@ -101,6 +107,8 @@ impl LockFreeMetrics {
                 "stoch_fleet_brownout_ratio_millionths {}\n",
                 "# TYPE stoch_local_halt_triggers_total counter\n",
                 "stoch_local_halt_triggers_total {}\n",
+                "# TYPE stoch_local_halt_active gauge\n",
+                "stoch_local_halt_active {}\n",
                 "# EOF\n",
             ),
             s.redb_checkpoints_total,
@@ -109,6 +117,7 @@ impl LockFreeMetrics {
             s.solar_kappa_scale_millionths,
             s.fleet_brownout_ratio_millionths,
             s.local_halt_triggers_total,
+            u8::from(s.local_halt_active),
         )
     }
 }

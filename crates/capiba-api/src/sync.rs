@@ -337,8 +337,15 @@ pub fn compute_peer_host_concentration_alert(
     }
 }
 
+const URGENT_OUTBOX_CURSOR_KEY: &str = "__local_dtn_urgent_outbox__";
+
+/// Carrega pares confiáveis e o lote pendente da via rápida DTN (`urgent = 1`).
+/// Eventos não urgentes são entregues aos pares pelo ciclo incremental de pull
+/// (`GET /api/federation/events?since_seq=...` via `federation_peer_cursors`),
+/// mantendo a fila `StoreCarryQueue` dedicada à prioridade algedônica urgente.
 async fn load_peers_and_outbox(
     db: &CivicSqlDb,
+    urgent_since_seq: i64,
 ) -> StoreResult<(
     Vec<FederationPeerRow>,
     Vec<TrustedPeerKey>,
@@ -380,10 +387,10 @@ async fn load_peers_and_outbox(
             "SELECT seq, origin_node_id, origin_seq, event_id, event_type, entity_id,
                     natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
              FROM federation_outbox_events
-             WHERE seq > ?1
+             WHERE urgent = 1 AND seq > ?1
              ORDER BY seq ASC
              LIMIT ?2",
-            &[SqlParam::Int(0), SqlParam::Int(128)],
+            &[SqlParam::Int(urgent_since_seq.max(0)), SqlParam::Int(128)],
         )
         .await?;
     let mut outbox = Vec::with_capacity(outbox_rows.len());
@@ -457,7 +464,8 @@ pub async fn run_s2_sync_cycle_with_store(
     metrics: &Arc<LockFreeMetrics>,
     dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
 ) -> StoreResult<S2SyncCycleStats> {
-    let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db).await?;
+    let urgent_since_seq = get_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY).await?;
+    let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db, urgent_since_seq).await?;
 
     let _ = ed_seed; // reservado para assinaturas de handshake futuro
     let active_peers: Vec<_> = peers
@@ -482,7 +490,7 @@ pub async fn run_s2_sync_cycle_with_store(
     let client = build_federation_http_client(mtls_cfg)?;
     let now_epoch = now_epoch_secs();
     for ev in outbox_events {
-        if ev.urgent {
+        if ev.urgent && !dtn_queue.any(|queued| queued.seq == ev.seq) {
             let _ = dtn_queue.enqueue(
                 StoreCarryBundle {
                     payload: ev,
@@ -596,17 +604,19 @@ pub async fn run_s2_sync_cycle_with_store(
     }
 
     // 2. Push urgente da fila DTN StoreCarryQueue
-    let mut batch = Vec::new();
+    let mut popped_bundles = Vec::new();
     while let Some(bundle) = dtn_queue.pop_ready(now_epoch) {
-        batch.push(bundle.payload);
-        if batch.len() >= 32 {
+        popped_bundles.push(bundle);
+        if popped_bundles.len() >= 32 {
             break;
         }
     }
-    if !batch.is_empty() {
-        let req_payload = RemoteEventsPushReq {
-            events: batch.clone(),
-        };
+    if !popped_bundles.is_empty() {
+        let batch: Vec<FederationOutboxEvent> =
+            popped_bundles.iter().map(|b| b.payload.clone()).collect();
+        let batch_len = batch.len();
+        let req_payload = RemoteEventsPushReq { events: batch };
+        let mut delivered_to_any_peer = false;
         for peer in &active_peers {
             let url = format!(
                 "{}/api/federation/events/push",
@@ -615,7 +625,23 @@ pub async fn run_s2_sync_cycle_with_store(
             if let Ok(resp) = client.post(&url).json(&req_payload).send().await
                 && resp.status().is_success()
             {
-                stats.pushed_events += batch.len();
+                delivered_to_any_peer = true;
+                stats.pushed_events += batch_len;
+            }
+        }
+        // Avança o cursor de push urgente assim que ao menos um par ativo confirmar recepção:
+        // um par isolado/inoperante não bloqueia a fila urgente dos pares saudáveis, e pares
+        // desconectados recuperam integralmente os eventos via pull incremental na reconexão.
+        if delivered_to_any_peer {
+            let max_delivered_seq = popped_bundles
+                .iter()
+                .map(|b| b.payload.seq)
+                .max()
+                .unwrap_or(0);
+            advance_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY, max_delivered_seq).await?;
+        } else {
+            for bundle in popped_bundles {
+                let _ = dtn_queue.enqueue(bundle, now_epoch);
             }
         }
     }
@@ -682,5 +708,156 @@ mod tests {
         assert_eq!(alert.dominant_host, "same-cloud.example.org");
         assert_eq!(alert.peers_on_host, 3);
         assert_eq!(alert.share_ppm, 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn dtn_s2_sync_avoids_starvation_after_150_non_urgent_and_preserves_queue_on_push_failure()
+    {
+        use axum::{Router, routing::{get, post}};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("capiba_dtn_cursor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("node.db");
+        {
+            let conn = capiba_store::db::open_connection(&db_path).expect("open sqlite");
+            capiba_store::db::init_schema(&conn).expect("schema");
+        }
+
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("civic sql db");
+        let push_ok = Arc::new(AtomicBool::new(false));
+        let push_ok_srv = Arc::clone(&push_ok);
+
+        let app = Router::new()
+            .route(
+                "/api/federation/events",
+                get(|| async { axum::Json(serde_json::json!({ "events": [] })) }),
+            )
+            .route(
+                "/api/federation/events/push",
+                post(move || {
+                    let ok = push_ok_srv.load(Ordering::Relaxed);
+                    async move {
+                        if ok {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({ "applied_count": 2 })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({ "detail": "down" })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        db.execute_async(
+            "INSERT INTO federation_peers (node_id, base_url, role, ed25519_pubkey_hex, status, last_seen_at)
+             VALUES (?1, ?2, 'guardian', ?3, 'active', ?4)",
+            &[
+                SqlParam::Text(String::from("peer-1")),
+                SqlParam::Text(format!("http://{addr}")),
+                SqlParam::Text(hex::encode([0x11_u8; 32])),
+                SqlParam::Text(String::from("2026-01-01T00:00:00+00:00")),
+            ],
+        )
+        .await
+        .expect("insert peer");
+
+        // Insert 150 non-urgent outbox rows (seq 1..=150) followed by 2 urgent rows (seq 151, 152).
+        for i in 1..=152_i64 {
+            let urgent = if i >= 151 { 1 } else { 0 };
+            db.execute_async(
+                "INSERT INTO federation_outbox_events (
+                    origin_node_id, origin_seq, event_id, event_type, entity_id,
+                    natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
+                 ) VALUES ('node-a', ?1, ?2, 'signal', ?3, ?4, '{}', '{}', ?5, '2026-01-01T00:00:00+00:00', '')",
+                &[
+                    SqlParam::Int(i),
+                    SqlParam::Text(format!("ev-{i}")),
+                    SqlParam::Text(format!("ent-{i}")),
+                    SqlParam::Text(format!("nk-{i}")),
+                    SqlParam::Int(urgent),
+                ],
+            )
+            .await
+            .expect("insert outbox");
+        }
+
+        let metrics = Arc::new(LockFreeMetrics::new());
+        let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(64, 48).expect("queue");
+
+        // Cycle 1: peer fails HTTP push -> urgent rows seq 151 & 152 must NOT be lost!
+        let stats_fail = run_s2_sync_cycle_db(
+            &db,
+            "node-a",
+            [7_u8; 32],
+            &MtlsConfig::default(),
+            &metrics,
+            &mut dtn_queue,
+        )
+        .await
+        .expect("cycle 1");
+        assert_eq!(stats_fail.pushed_events, 0);
+        assert_eq!(dtn_queue.len(), 2, "failed push must re-enqueue both bundles");
+        assert_eq!(
+            get_peer_cursor_db(&db, URGENT_OUTBOX_CURSOR_KEY)
+                .await
+                .expect("cursor 1"),
+            0,
+            "cursor must not advance when all peers fail"
+        );
+
+        // Cycle 2: still failing -> must NOT duplicate seq 151/152 inside dtn_queue.
+        let stats_fail_2 = run_s2_sync_cycle_db(
+            &db,
+            "node-a",
+            [7_u8; 32],
+            &MtlsConfig::default(),
+            &metrics,
+            &mut dtn_queue,
+        )
+        .await
+        .expect("cycle 2");
+        assert_eq!(stats_fail_2.pushed_events, 0);
+        assert_eq!(
+            dtn_queue.len(),
+            2,
+            "retry cycle must not duplicate already-queued urgent bundles"
+        );
+
+        // Cycle 3: peer recovers -> delivers both urgent rows and advances cursor to 152.
+        push_ok.store(true, Ordering::Relaxed);
+        let stats_ok = run_s2_sync_cycle_db(
+            &db,
+            "node-a",
+            [7_u8; 32],
+            &MtlsConfig::default(),
+            &metrics,
+            &mut dtn_queue,
+        )
+        .await
+        .expect("cycle 3");
+        assert_eq!(stats_ok.pushed_events, 2);
+        assert_eq!(dtn_queue.len(), 0);
+        assert_eq!(
+            get_peer_cursor_db(&db, URGENT_OUTBOX_CURSOR_KEY)
+                .await
+                .expect("cursor 3"),
+            152
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

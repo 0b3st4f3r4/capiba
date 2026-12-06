@@ -274,5 +274,244 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::OK, "vital halt escalate failed: {esc_ok}");
     assert_eq!(esc_ok["payload"]["vital_halt"], true);
 
+    // 4. Wave 2C P1-C1: vital (saude) severity 4 with default multi-day SLA escalates immediately,
+    //    cannot be suppressed by extending sla_due_at far into the future, whereas a genuinely fast
+    //    SLA (< 6h domain TTS) stays buffered, and non-vital (educacao) severity 4 with active SLA
+    //    is still blocked (409).
+    let (st, vital4_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 4,
+            "summary": "Desabastecimento grave de antibióticos essenciais na policlínica."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let vital4_id = vital4_sig["signal_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{vital4_id}/corroborate"),
+        Some(&tok),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("sqlite");
+        let far_future = (chrono::Utc::now() + chrono::Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        conn.execute(
+            "UPDATE algedonic_signals SET sla_due_at = ?1 WHERE id = ?2",
+            rusqlite::params![far_future, vital4_id],
+        )
+        .expect("extend sla_due_at");
+    }
+
+    let (st, esc4_ok) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{vital4_id}/escalate"),
+        Some(&tok),
+        Some(json!({ "summary": "Parada vital grau 4: SLA estendido não pode suprimir." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "vital sev-4 must escalate immediately: {esc4_ok}");
+    assert_eq!(esc4_ok["payload"]["vital_halt"], true);
+
+    // Genuinely fast SLA (1h < 6h domain TTS) stays buffered (409)
+    let (st, fast_vital4_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 4,
+            "summary": "Pane elétrica parcial com janela curta de manutenção na UBS."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let fast_vital4_id = fast_vital4_sig["signal_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{fast_vital4_id}/corroborate"),
+        Some(&tok),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("sqlite");
+        let within_1h = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        conn.execute(
+            "UPDATE algedonic_signals SET sla_due_at = ?1 WHERE id = ?2",
+            rusqlite::params![within_1h, fast_vital4_id],
+        )
+        .expect("set fast sla_due_at");
+    }
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{fast_vital4_id}/escalate"),
+        Some(&tok),
+        Some(json!({ "summary": "Tentativa precoce com SLA rápido < TTS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Non-vital (educacao) severity 4 with active SLA must still reject early escalate (409)
+    let (st, nonvital4_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "educacao",
+            "severity": 4,
+            "summary": "Atraso crônico de livros didáticos na escola municipal."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let nonvital4_id = nonvital4_sig["signal_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{nonvital4_id}/corroborate"),
+        Some(&tok),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{nonvital4_id}/escalate"),
+        Some(&tok),
+        Some(json!({ "summary": "Não vital com SLA vigente" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Default API SLA (without SQL mutation) on vital (saude) severity 4 escalates immediately
+    let (st, default_vital4_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 4,
+            "summary": "Falta grave de soro antitetânico sem ajuste manual de SLA."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let default_vital4_id = default_vital4_sig["signal_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{default_vital4_id}/corroborate"),
+        Some(&tok),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, default_esc_ok) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{default_vital4_id}/escalate"),
+        Some(&tok),
+        Some(json!({ "summary": "Parada vital grau 4 com SLA padrão de API." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "default API SLA vital sev-4 must escalate: {default_esc_ok}");
+    assert_eq!(default_esc_ok["payload"]["vital_halt"], true);
+
+    // `sla_due_at IS NULL` (`None` fail-safe branch -> 172_800 > domain_tts) also triggers vital halt
+    let (st, null_vital4_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "assistencia_social",
+            "severity": 4,
+            "summary": "Abrigo de emergência sem prazo SLA cadastrado."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let null_vital4_id = null_vital4_sig["signal_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{null_vital4_id}/corroborate"),
+        Some(&tok),
+        Some(json!({
+            "corroborator_type": "community_org",
+            "community_org_id": "org-rpa6-ibura-em-rede"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("sqlite");
+        conn.execute(
+            "UPDATE algedonic_signals SET sla_due_at = NULL WHERE id = ?1",
+            rusqlite::params![null_vital4_id],
+        )
+        .expect("clear sla_due_at");
+    }
+
+    let (st, null_esc_ok) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{null_vital4_id}/escalate"),
+        Some(&tok),
+        Some(json!({ "summary": "Parada vital grau 4 sem sla_due_at cadastrado." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "null sla_due_at vital sev-4 must escalate: {null_esc_ok}");
+    assert_eq!(null_esc_ok["payload"]["vital_halt"], true);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

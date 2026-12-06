@@ -123,11 +123,20 @@ pub(crate) fn assess_signal_vital_halt(
         // Emergência vital grau 5: janela de sobrevivência (1h) menor que prazo burocrático restante.
         (3_600, remaining_secs.unwrap_or(86_400).max(7_200))
     } else if domain_is_vital && severity == 4 {
-        // Emergência vital grau 4: usa janela de reparo conservadora (24h) para acionar parada
-        // algedônica antes do vencimento tardio do SLA quando há risco iminente.
-        (remaining_secs.unwrap_or(86_400), 86_400)
+        // Emergência vital grau 4: TTS é a janela de sobrevivência do domínio (não o SLA),
+        // e TTR é o tempo burocrático restante para resposta sem permitir supressão via sla_due_at.
+        // Falha segura (fail-safe): SLA já vencido (`secs < 0`) força `ttr = i64::MAX` (halt imediato)
+        // e SLA ausente (`None`) assume prazo administrativo default de 48h (`172_800 > max domain_tts`).
+        let domain_tts =
+            capiba_core::algedonia::vital_domain_severity4_tts_secs(policy_domain_code).min(86_400);
+        let ttr = match remaining_secs {
+            Some(secs) if secs < 0 => i64::MAX,
+            Some(secs) => secs,
+            None => 172_800,
+        };
+        (domain_tts, ttr)
     } else {
-        (remaining_secs.unwrap_or(86_400), 0)
+        (remaining_secs.unwrap_or(86_400).max(0), 0)
     };
     let vital_assessment = evaluate_vital_halt(tts_secs, ttr_secs, severity, policy_domain_code);
     (sla_overdue, vital_assessment.halt_triggered)

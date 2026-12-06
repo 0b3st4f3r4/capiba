@@ -56,6 +56,8 @@ pub struct SecurityConfig {
     pub trust_proxy: bool,
     pub rate_limit_write_per_min: u32,
     pub rate_limit_read_per_min: u32,
+    pub rate_limit_static_per_min: u32,
+    pub rate_limit_federation_per_min: u32,
     pub allowed_origins: Vec<String>,
 }
 
@@ -66,6 +68,8 @@ impl Default for SecurityConfig {
             trust_proxy: false,
             rate_limit_write_per_min: 60,
             rate_limit_read_per_min: 600,
+            rate_limit_static_per_min: 2400,
+            rate_limit_federation_per_min: 600,
             allowed_origins: DEFAULT_ALLOWED_ORIGINS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -97,6 +101,8 @@ impl SecurityConfig {
             trust_proxy: env.get_bool("CAPIBA_TRUST_PROXY", false),
             rate_limit_write_per_min: env.get_u32("CAPIBA_RATE_LIMIT_WRITE_PER_MIN", 60),
             rate_limit_read_per_min: env.get_u32("CAPIBA_RATE_LIMIT_READ_PER_MIN", 600),
+            rate_limit_static_per_min: env.get_u32("CAPIBA_RATE_LIMIT_STATIC_PER_MIN", 2400),
+            rate_limit_federation_per_min: env.get_u32("CAPIBA_RATE_LIMIT_FEDERATION_PER_MIN", 600),
             allowed_origins,
         }
     }
@@ -146,27 +152,57 @@ pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
         ])
 }
 
-type RateBuckets = HashMap<(String, &'static str), VecDeque<Instant>>;
+#[derive(Clone, Debug)]
+struct BucketEntry {
+    timestamps: VecDeque<Instant>,
+    last_seen: Instant,
+}
+
+type RateBuckets = HashMap<(String, &'static str), BucketEntry>;
+
+/// Classifica a requisição em bucket isolado de rate-limit para impedir que
+/// `ServeDir` (tiles PMTiles/PWA) ou tráfego federado mTLS compartilhe cota com cidadãos.
+#[must_use]
+pub fn classify_rate_limit_category(method: &Method, path: &str) -> &'static str {
+    if path.starts_with("/api/federation/") {
+        "federation"
+    } else if !path.starts_with("/api/")
+        && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+    {
+        "static"
+    } else if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        "read"
+    } else {
+        "write"
+    }
+}
 
 #[derive(Clone)]
 pub struct RateLimiter {
     config: SecurityConfig,
+    max_tracked_keys: usize,
     buckets: Arc<Mutex<RateBuckets>>,
 }
 
 impl RateLimiter {
     pub fn new(config: SecurityConfig) -> Self {
+        Self::with_max_keys(config, MAX_TRACKED_KEYS)
+    }
+
+    pub fn with_max_keys(config: SecurityConfig, max_tracked_keys: usize) -> Self {
         Self {
             config,
+            max_tracked_keys: max_tracked_keys.max(1),
             buckets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     fn limit_for(&self, category: &str) -> u32 {
-        if category == "read" {
-            self.config.rate_limit_read_per_min
-        } else {
-            self.config.rate_limit_write_per_min
+        match category {
+            "read" => self.config.rate_limit_read_per_min,
+            "static" => self.config.rate_limit_static_per_min,
+            "federation" => self.config.rate_limit_federation_per_min,
+            _ => self.config.rate_limit_write_per_min,
         }
     }
 
@@ -179,37 +215,56 @@ impl RateLimiter {
 
         let now = Instant::now();
         let window = Duration::from_secs(WINDOW_SECS);
-        let Ok(mut map) = self.buckets.lock() else {
-            return Ok(());
-        };
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if map.len() > MAX_TRACKED_KEYS {
-            map.retain(|_, q| {
-                while let Some(&front) = q.front() {
+        let key = (client_key.to_owned(), category);
+        if !map.contains_key(&key) && map.len() >= self.max_tracked_keys {
+            map.retain(|_, entry| {
+                while let Some(&front) = entry.timestamps.front() {
                     if now.duration_since(front) >= window {
-                        q.pop_front();
+                        entry.timestamps.pop_front();
                     } else {
                         break;
                     }
                 }
-                !q.is_empty()
+                !entry.timestamps.is_empty()
             });
+
+            if map.len() >= self.max_tracked_keys {
+                let evict_count = (self.max_tracked_keys / 8)
+                    .max(map.len() - self.max_tracked_keys + 1)
+                    .min(map.len());
+                let mut candidates: Vec<((String, &'static str), usize, Instant)> = map
+                    .iter()
+                    .map(|(k, entry)| (k.clone(), entry.timestamps.len(), entry.last_seen))
+                    .collect();
+                candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                for (victim, _, _) in candidates.into_iter().take(evict_count) {
+                    map.remove(&victim);
+                }
+            }
         }
 
-        let entry = map
-            .entry((client_key.to_owned(), category))
-            .or_default();
+        let entry = map.entry(key).or_insert_with(|| BucketEntry {
+            timestamps: VecDeque::new(),
+            last_seen: now,
+        });
+        entry.last_seen = now;
 
-        while let Some(&front) = entry.front() {
+        while let Some(&front) = entry.timestamps.front() {
             if now.duration_since(front) >= window {
-                entry.pop_front();
+                entry.timestamps.pop_front();
             } else {
                 break;
             }
         }
 
-        if entry.len() >= limit as usize {
+        if entry.timestamps.len() >= limit as usize {
             let retry_after = entry
+                .timestamps
                 .front()
                 .map(|oldest| {
                     let elapsed = now.duration_since(*oldest);
@@ -219,7 +274,7 @@ impl RateLimiter {
             return Err(retry_after);
         }
 
-        entry.push_back(now);
+        entry.timestamps.push_back(now);
         Ok(())
     }
 
@@ -874,10 +929,7 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let category: &'static str = match *req.method() {
-        Method::GET | Method::HEAD | Method::OPTIONS => "read",
-        _ => "write",
-    };
+    let category = classify_rate_limit_category(req.method(), req.uri().path());
     let client_ip = limiter.extract_client_ip(&req);
 
     if let Err(retry_after) = limiter.check_and_record(&client_ip, category) {
@@ -1038,5 +1090,106 @@ mod tests {
         let explicit_allow =
             EnvSource::parse("CAPIBA_HSTS_ENABLED=true\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=true\n");
         assert!(validate_startup_secrets("[::1]:8080", &explicit_allow).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_recovers_poisoned_mutex_bounds_keys_and_isolates_categories() {
+        let cfg = SecurityConfig {
+            rate_limit_write_per_min: 2,
+            rate_limit_read_per_min: 2,
+            rate_limit_static_per_min: 3,
+            rate_limit_federation_per_min: 4,
+            ..SecurityConfig::default()
+        };
+        let limiter = RateLimiter::with_max_keys(cfg, 16);
+
+        // Repeat offender crosses 1-entry threshold so it is retained across flood eviction.
+        assert!(limiter.check_and_record("attacker-ip", "write").is_ok());
+        assert!(limiter.check_and_record("attacker-ip", "write").is_ok());
+        assert!(limiter.check_and_record("attacker-ip", "write").is_err());
+
+        // Poison the underlying mutex intentionally; limiter MUST recover active enforcement
+        // rather than panic or bypass quotas, including for brand-new keys arriving post-poison.
+        let buckets_ref = Arc::clone(&limiter.buckets);
+        let _ = std::thread::spawn(move || {
+            let _guard = buckets_ref.lock().expect("lock before panic");
+            panic!("simulated mutex poison");
+        })
+        .join();
+        assert!(
+            limiter.check_and_record("attacker-ip", "write").is_err(),
+            "poisoned mutex must preserve already-saturated blocks"
+        );
+        assert!(limiter.check_and_record("fresh-post-poison", "write").is_ok());
+        assert!(limiter.check_and_record("fresh-post-poison", "write").is_ok());
+        assert!(
+            limiter.check_and_record("fresh-post-poison", "write").is_err(),
+            "fresh key arriving after mutex poison must still hit rate-limit"
+        );
+
+        // Flood 3 * max_tracked_keys distinct spoofed IPs inside < 60s; map must stay bounded
+        // and the active repeat offender must remain tracked and throttled.
+        for i in 0..48 {
+            let spoofed = format!("203.0.113.{i}");
+            assert!(limiter.check_and_record(&spoofed, "read").is_ok());
+        }
+        {
+            let map = limiter
+                .buckets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                map.len() <= 16,
+                "RateLimiter must enforce max_tracked_keys=16, got {}",
+                map.len()
+            );
+        }
+        assert!(
+            limiter.check_and_record("attacker-ip", "write").is_err(),
+            "repeat offender must remain rate-limited despite single-shot IP flood"
+        );
+
+        // Category isolation: static & federation traffic do not burn citizen read/write quotas.
+        assert_eq!(
+            classify_rate_limit_category(&Method::GET, "/static-data/br.pmtiles"),
+            "static"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::GET, "/index.html"),
+            "static"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::POST, "/api/federation/solar/reading"),
+            "federation"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::GET, "/api/signals"),
+            "read"
+        );
+        assert_eq!(
+            classify_rate_limit_category(&Method::POST, "/api/signals"),
+            "write"
+        );
+
+        for _ in 0..3 {
+            assert!(limiter.check_and_record("198.51.100.7", "static").is_ok());
+        }
+        assert!(limiter.check_and_record("198.51.100.7", "static").is_err());
+        assert!(limiter.check_and_record("198.51.100.7", "read").is_ok());
+        assert!(limiter.check_and_record("198.51.100.7", "federation").is_ok());
+
+        // Boundary check: max_tracked_keys = 1 must evict cleanly without underflow or panic.
+        let tiny_cfg = SecurityConfig {
+            rate_limit_write_per_min: 2,
+            ..SecurityConfig::default()
+        };
+        let tiny = RateLimiter::with_max_keys(tiny_cfg, 1);
+        assert!(tiny.check_and_record("only-a", "write").is_ok());
+        assert!(tiny.check_and_record("only-b", "write").is_ok());
+        let tiny_map = tiny
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(tiny_map.len(), 1);
     }
 }

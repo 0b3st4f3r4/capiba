@@ -66,6 +66,37 @@ pub fn is_vital_domain(domain_code: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("energia_critica")
 }
 
+/// Janela crítica de sobrevivência (`TTS`) para emergências vitais de gravidade 4 por domínio.
+///
+/// Domínios de impacto agudo à vida/integridade física têm janela menor (6h); água, saneamento
+/// e infância usam 12h; segurança alimentar e assistência social usam 24h.
+#[must_use]
+pub fn vital_domain_severity4_tts_secs(domain_code: &str) -> i64 {
+    let trimmed = domain_code.trim();
+    if trimmed.eq_ignore_ascii_case("saude")
+        || trimmed.eq_ignore_ascii_case("health")
+        || trimmed.eq_ignore_ascii_case("desastre")
+        || trimmed.eq_ignore_ascii_case("defesa_civil")
+        || trimmed.eq_ignore_ascii_case("meio_ambiente_defesa_civil")
+        || trimmed.eq_ignore_ascii_case("violencia")
+        || trimmed.eq_ignore_ascii_case("energia_critica")
+        || trimmed.eq_ignore_ascii_case("vital")
+    {
+        21_600
+    } else if trimmed.eq_ignore_ascii_case("agua")
+        || trimmed.eq_ignore_ascii_case("water")
+        || trimmed.eq_ignore_ascii_case("saneamento")
+        || trimmed.eq_ignore_ascii_case("sanitation")
+        || trimmed.eq_ignore_ascii_case("infraestrutura_saneamento_habitacao")
+        || trimmed.eq_ignore_ascii_case("infancia_juventude")
+        || trimmed.eq_ignore_ascii_case("eca")
+    {
+        43_200
+    } else {
+        86_400
+    }
+}
+
 /// Avalia determinística e diretamente se um sinal aciona Parada Algedônica Vital
 /// (`TTS < TTR` ou relógio vital inválido) via [`capiba_stoch::math::vital::survival_outcome`].
 #[must_use]
@@ -320,5 +351,15 @@ mod tests {
         assert!(
             algedonic_priority_key(true, 3, false, 0) > algedonic_priority_key(false, 5, true, 100)
         );
+    }
+
+    #[test]
+    fn vital_domain_severity4_tts_is_domain_aware() {
+        assert_eq!(vital_domain_severity4_tts_secs("saude"), 21_600);
+        assert_eq!(vital_domain_severity4_tts_secs("defesa_civil"), 21_600);
+        assert_eq!(vital_domain_severity4_tts_secs("agua"), 43_200);
+        assert_eq!(vital_domain_severity4_tts_secs("infancia_juventude"), 43_200);
+        assert_eq!(vital_domain_severity4_tts_secs("assistencia_social"), 86_400);
+        assert_eq!(vital_domain_severity4_tts_secs("seguranca_alimentar"), 86_400);
     }
 }

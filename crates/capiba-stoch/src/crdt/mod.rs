@@ -936,6 +936,12 @@ impl<T> StoreCarryQueue<T> {
         self.items.is_empty()
     }
 
+    /// Returns `true` if any stored bundle satisfies `pred` without mutating queue order.
+    #[must_use]
+    pub fn any<F: FnMut(&T) -> bool>(&self, mut pred: F) -> bool {
+        self.items.iter().any(|b| pred(&b.payload))
+    }
+
     /// Fixed-point utilization in millionths (`0..=UNIT`).
     pub fn utilization_millionths(&self) -> Result<i64, CrdtError> {
         let len_i = i64::try_from(self.items.len())

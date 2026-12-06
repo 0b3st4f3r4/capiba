@@ -668,6 +668,7 @@ fn metrics_snapshot_json(s: capiba_federation::MetricsSnapshot) -> Value {
         "solar_kappa_scale_millionths": s.solar_kappa_scale_millionths,
         "fleet_brownout_ratio_millionths": s.fleet_brownout_ratio_millionths,
         "local_halt_triggers_total": s.local_halt_triggers_total,
+        "local_halt_active": s.local_halt_active,
     })
 }
 
@@ -721,7 +722,7 @@ pub async fn federation_cue_handler(State(state): State<AppState>) -> Json<Value
     // Equivalente real ao antigo `Thresholds::new(350_000, 150_000)` (accept + band_width = 500_000).
     let interior_ppm: i64 = 500_000;
 
-    let (regime, binding_axis, algedonic) = if snap.local_halt_triggers_total > 0 {
+    let (regime, binding_axis, algedonic) = if snap.local_halt_active {
         (RegimeTag::AlgedonicHalt, BindingAxisTag::Vital, true)
     } else if snap.anchors_configured == 0 {
         // Avalia ausência total de âncoras antes de `vital_ppm == 0` para não mascarar quarentena epistêmica.
@@ -1785,11 +1786,127 @@ mod tests {
         assert_eq!(cue_probe["cue"]["regime"], "ReversibleFractionalProbe");
         assert_eq!(cue_probe["cue"]["binding_axis"], "Epistemic");
 
-        // Com parada local disparada -> AlgedonicHalt
+        // Com parada local ativa -> AlgedonicHalt
+        state.metrics.local_halt_active.store(true, Ordering::Relaxed);
         state.metrics.local_halt_triggers_total.store(1, Ordering::Relaxed);
-        let Json(cue_halt) = federation_cue_handler(State(state)).await;
+        let Json(cue_halt) = federation_cue_handler(State(state.clone())).await;
         assert_eq!(cue_halt["cue"]["regime"], "AlgedonicHalt");
         assert_eq!(cue_halt["cue"]["algedonic"], true);
+
+        // Após recuperação homeostática (active = false, âncoras 5/5), contador monotônico > 0 NÃO trava em Halt!
+        state.metrics.local_halt_active.store(false, Ordering::Relaxed);
+        state.metrics.anchors_active.store(5, Ordering::Relaxed);
+        let Json(cue_recovered) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(cue_recovered["cue"]["regime"], "BufferedAction");
+        assert_eq!(cue_recovered["cue"]["algedonic"], false);
+        assert_eq!(cue_recovered["metrics"]["local_halt_triggers_total"], 1);
+        assert_eq!(cue_recovered["metrics"]["local_halt_active"], false);
+
+        // Segundo disparo reativa Halt normalmente
+        state.metrics.local_halt_active.store(true, Ordering::Relaxed);
+        state.metrics.local_halt_triggers_total.store(2, Ordering::Relaxed);
+        let Json(cue_second_halt) = federation_cue_handler(State(state)).await;
+        assert_eq!(cue_second_halt["cue"]["regime"], "AlgedonicHalt");
+        assert_eq!(cue_second_halt["cue"]["algedonic"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn solar_reading_unlatches_cue_across_schmitt_recovery_and_retrigger() {
+        let (mut state, tmp) = make_test_state("solar_unlatch");
+        state.mtls.mtls_required = false;
+        state.metrics.anchors_configured.store(5, Ordering::Relaxed);
+        state.metrics.anchors_active.store(5, Ordering::Relaxed);
+
+        let headers = HeaderMap::new();
+        let low = SolarReadingApiReq {
+            voltage_scaled: 0,
+            soc_scaled: 100_000,
+            bus_powered: false,
+            valid_ts: None,
+            tx_ts: None,
+            fleet_brownout_ratio_millionths: Some(0),
+            tts: None,
+            ttr_eff: None,
+            vital_floor_breached: Some(false),
+        };
+        let high = SolarReadingApiReq {
+            voltage_scaled: 950_000,
+            soc_scaled: 950_000,
+            bus_powered: true,
+            valid_ts: None,
+            tx_ts: None,
+            fleet_brownout_ratio_millionths: Some(0),
+            tts: Some(100),
+            ttr_eff: Some(10),
+            vital_floor_breached: Some(false),
+        };
+        let mid_hold = SolarReadingApiReq {
+            voltage_scaled: 180_000,
+            soc_scaled: 180_000,
+            bus_powered: true,
+            valid_ts: None,
+            tx_ts: None,
+            fleet_brownout_ratio_millionths: Some(0),
+            tts: None,
+            ttr_eff: None,
+            vital_floor_breached: Some(false),
+        };
+
+        // 1. Nominal
+        let Json(c0) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(c0["cue"]["regime"], "BufferedAction");
+
+        // 2. Two low readings -> PreLvdShutdown -> Halt active (triggers = 1)
+        let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
+            .await
+            .map_err(|e| e.0)
+            .expect("debounce low");
+        let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
+            .await
+            .map_err(|e| e.0)
+            .expect("enter pre_lvd_shutdown");
+        let Json(c1) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(c1["cue"]["regime"], "AlgedonicHalt");
+        assert_eq!(c1["metrics"]["local_halt_active"], true);
+        assert_eq!(c1["metrics"]["local_halt_triggers_total"], 1);
+
+        // 3. Schmitt hysteresis hold below lvd_recover keeps PreLvdShutdown -> Halt stays active
+        let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(mid_hold))
+            .await
+            .map_err(|e| e.0)
+            .expect("schmitt hold");
+        let Json(c2) = federation_cue_handler(State(state.clone())).await;
+        assert_eq!(c2["cue"]["regime"], "AlgedonicHalt");
+
+        // 4. Recovery readings above lvd_recover -> exits PreLvdShutdown -> cue unlatches (triggers STILL >= 1)
+        for _ in 0..8 {
+            let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(high.clone()))
+                .await
+                .map_err(|e| e.0)
+                .expect("recover solar");
+        }
+        let Json(c3) = federation_cue_handler(State(state.clone())).await;
+        assert_ne!(
+            c3["cue"]["regime"], "AlgedonicHalt",
+            "cue must unlatch after solar watchdog recovery: {c3}"
+        );
+        assert_eq!(c3["metrics"]["local_halt_active"], false);
+        assert!(c3["metrics"]["local_halt_triggers_total"].as_u64().unwrap() >= 1);
+
+        // 5. Second brownout triggers Halt again
+        let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
+            .await
+            .map_err(|e| e.0)
+            .expect("second debounce low");
+        let _ = solar_reading_handler(State(state.clone()), headers, Json(low))
+            .await
+            .map_err(|e| e.0)
+            .expect("re-enter pre_lvd_shutdown");
+        let Json(c4) = federation_cue_handler(State(state)).await;
+        assert_eq!(c4["cue"]["regime"], "AlgedonicHalt");
+        assert_eq!(c4["metrics"]["local_halt_active"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

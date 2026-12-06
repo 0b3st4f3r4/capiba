@@ -27,9 +27,12 @@ impl LocalEmergencyController {
             .store(fleet_brownout_ratio_millionths, Ordering::Relaxed);
         let regime = step(state)?;
         if matches!(regime, Regime::AlgedonicHalt { .. }) {
+            metrics.local_halt_active.store(true, Ordering::Release);
             metrics
                 .local_halt_triggers_total
                 .fetch_add(1, Ordering::Relaxed);
+        } else {
+            metrics.local_halt_active.store(false, Ordering::Release);
         }
         Ok(regime)
     }
