@@ -104,6 +104,10 @@ pub struct HarnessReport {
     pub accept_threshold_ppm: i64,
     #[serde(default)]
     pub band_width_ppm: i64,
+    #[serde(default)]
+    pub answer_word_count: usize,
+    #[serde(default)]
+    pub cognitive_budget_exceeded: bool,
     pub receipt_sha256: String,
 }
 
@@ -1074,6 +1078,54 @@ pub fn enrich_bundle_with_gold_diagnostics(
     ));
 }
 
+/// Injeta telemetria perimetral de bacia (`theta_basin_ppm`, `theta_basin_source`) estritamente
+/// fora dos escores da tríade `site_scores` / `M_Leontief`, preservando isolamento anti-falácia ecológica (`DEC-169`).
+pub fn enrich_bundle_with_perimeter_theta(
+    bundle: &mut EvidenceBundle,
+    theta_basin_ppm: Option<i64>,
+    theta_basin_source: Option<&str>,
+) {
+    let Some(src) = theta_basin_source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let should_emit = (src == "direct_environmental"
+        && theta_basin_ppm.is_some_and(|t| t < 500_000))
+        || src.starts_with("uf_sanitation_proxy");
+    if !should_emit {
+        return;
+    }
+
+    let tref = String::from("DIAG:theta_basin");
+    if bundle.valid_ref_ids.insert(tref.clone()) {
+        bundle.sources_consulted.push(EvidenceSourceRef {
+            ref_id: tref.clone(),
+            label: format!("Telemetria perimetral externa theta_basin ({src})"),
+            fde: String::from(FdeState::Neither.as_str()),
+            sha256: None,
+        });
+        bundle.fde_summary.neither_gaps += 1;
+    }
+
+    if src == "direct_environmental" {
+        if let Some(theta) = theta_basin_ppm {
+            bundle.archive_gaps.push(format!(
+                "Degradação ambiental/perimetral direta (theta_basin={theta} ppm < 500_000 ppm, fonte direct_environmental); monitorar pressão exógena sem alterar M_Leontief municipal."
+            ));
+            bundle.context_lines.push(format!(
+                "[{tref}] theta_basin_ppm={theta}, theta_basin_source={src}, perimeter_degradation_advisory=true"
+            ));
+        }
+    } else if src.starts_with("uf_sanitation_proxy") {
+        bundle.archive_gaps.push(format!(
+            "Ausência de telemetria ambiental municipal direta; trajetória usa proxy estadual ({src}) apenas como lacuna contextual, sem atribuir déficit estadual ao município."
+        ));
+        bundle.context_lines.push(format!(
+            "[{tref}] theta_basin_ppm={:?}, theta_basin_source={src}, direct_environmental_telemetry_missing=true",
+            theta_basin_ppm
+        ));
+    }
+}
+
 /// Enriquece `EvidenceBundle` via busca híbrida BM25 + vetorial no Lakehouse sob as 4 travas
 /// estocológicas (Zero PII, `NoGroundedEvidence` -> `FdeState::Neither`, Stevens Ordinal e
 /// `EmbeddingSpec` selado no `receipt_sha256`), sem jamais alterar `step(&State)` ou `Leontief`.
@@ -1485,7 +1537,7 @@ pub fn verify_llm_output(
         && !bundle.fde_conflicts.is_empty()
         && !has_verified_both_coverage;
 
-    let report = build_harness_report_from_bundle(
+    let mut report = build_harness_report_from_bundle(
         prompt,
         bundle,
         elapsed_ms,
@@ -1522,6 +1574,10 @@ pub fn verify_llm_output(
     } else {
         answer_text
     };
+
+    report.answer_word_count = final_answer.split_whitespace().count();
+    report.cognitive_budget_exceeded =
+        report.answer_word_count > 250 || report.evidential_claims.len() > 8;
 
     (final_answer, report)
 }
@@ -1655,6 +1711,8 @@ fn build_harness_report_from_bundle(
         fde_conflict_omission_appended,
         accept_threshold_ppm: DEFAULT_ACCEPT_PPM,
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
+        answer_word_count: 0,
+        cognitive_budget_exceeded: false,
         receipt_sha256,
     }
 }
@@ -1692,7 +1750,7 @@ pub fn build_deterministic_fallback_report(
         String::from("Inspecionar fontes oficiais e lacunas de arquivo no Filtro Estocológico acima."),
         String::from("Repetir a consulta após restabelecer o provedor LLM configurado."),
     ];
-    let report = build_harness_report_from_bundle(
+    let mut report = build_harness_report_from_bundle(
         prompt,
         bundle,
         0,
@@ -1716,6 +1774,9 @@ pub fn build_deterministic_fallback_report(
         bundle.fde_summary.neither_gaps,
         bundle.fde_summary.both_conflicts
     );
+    report.answer_word_count = answer.split_whitespace().count();
+    report.cognitive_budget_exceeded =
+        report.answer_word_count > 250 || report.evidential_claims.len() > 8;
     (answer, report)
 }
 
@@ -1790,6 +1851,8 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         fde_conflict_omission_appended: false,
         accept_threshold_ppm: DEFAULT_ACCEPT_PPM,
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
+        answer_word_count: OFFICIAL_REDIRECT_MESSAGE.split_whitespace().count(),
+        cognitive_budget_exceeded: false,
         receipt_sha256,
     };
 
@@ -2390,6 +2453,113 @@ mod tests {
             });
         enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_watch);
         assert!(s1_bundle.valid_ref_ids.contains("DIAG:s3star"));
+    }
+
+    #[test]
+    fn wave7b_cognitive_budget_and_lateral_perimeter_theta_work_without_mutating_triad() {
+        let mut bundle = EvidenceBundle {
+            territory_id: Some(String::from("br-pe-recife")),
+            territory_label: String::from("Recife"),
+            context_lines: Vec::new(),
+            valid_ref_ids: HashSet::from([String::from("PROV:test")]),
+            sources_consulted: vec![EvidenceSourceRef {
+                ref_id: String::from("PROV:test"),
+                label: String::from("Fonte de teste"),
+                fde: String::from("true"),
+                sha256: None,
+            }],
+            fde_summary: FdeSummary {
+                true_count: 1,
+                false_count: 0,
+                neither_gaps: 0,
+                both_conflicts: 0,
+            },
+            fde_conflicts: Vec::new(),
+            archive_gaps: Vec::new(),
+            site_scores: [
+                Score::Present(700_000),
+                Score::Present(720_000),
+                Score::Present(740_000),
+                Score::Present(750_000),
+                Score::Present(760_000),
+                Score::Present(780_000),
+                Score::Present(790_000),
+            ],
+            instrument: Instrument::Sealed([
+                700_000, 720_000, 740_000, 750_000, 760_000, 780_000, 790_000,
+            ]),
+            bounds: Bounds {
+                lower_ppm: 700_000,
+                upper_ppm: 790_000,
+                capacity_ppm: DEFAULT_ACCEPT_PPM,
+            },
+            gov_channel_ok: true,
+            tools_used: 1,
+            max_tools: DEFAULT_MAX_TOOLS,
+            evidence_hashes: Vec::new(),
+            tts_seconds: 100,
+            ttr_seconds: Some(10),
+            vital_halt_triggered: false,
+            survival_clock: SurvivalClockAssessment::default(),
+            epistemic_blind_spot: None,
+            equivocation_certificates: Vec::new(),
+            seal_error: None,
+            regime: Regime::BufferedAction,
+        };
+        let baseline_scores = bundle.site_scores;
+
+        // 1. Proxy UF jamais atribui degradação perimetral local ao município; apenas registra lacuna de telemetria
+        let mut proxy_bundle = bundle.clone();
+        enrich_bundle_with_perimeter_theta(
+            &mut proxy_bundle,
+            Some(300_000),
+            Some("uf_sanitation_proxy_as_of_2023"),
+        );
+        assert_eq!(proxy_bundle.site_scores, baseline_scores);
+        assert!(proxy_bundle.valid_ref_ids.contains("DIAG:theta_basin"));
+        assert!(proxy_bundle.archive_gaps.iter().any(|g| g.contains("uf_sanitation_proxy_as_of_2023") && g.contains("sem atribuir déficit estadual ao município")));
+        assert!(!proxy_bundle.archive_gaps.iter().any(|g| g.contains("Degradação ambiental/perimetral direta")));
+
+        // 2. Telemetria ambiental direta abaixo de 500_000 ppm emite aviso perimetral sem mutar site_scores
+        enrich_bundle_with_perimeter_theta(
+            &mut bundle,
+            Some(420_000),
+            Some("direct_environmental"),
+        );
+        assert_eq!(bundle.site_scores, baseline_scores);
+        assert!(bundle.archive_gaps.iter().any(|g| g.contains("Degradação ambiental/perimetral direta") && g.contains("420000")));
+
+        // 3. Orçamento cognitivo (> 250 palavras -> cognitive_budget_exceeded = true; resposta concisa -> false)
+        let short_json = serde_json::json!({
+            "answer": "Síntese curta com lastro oficial.",
+            "claims": [{"text": "Fato verificado.", "evidentiality": "official_record", "source_refs": ["PROV:test"]}],
+            "three_question_filter": {
+                "falsifier": "Auditável",
+                "downside_asymmetry": "Irreversível",
+                "archive_blind_spots": "Nenhuma"
+            },
+            "reversible_options": ["Verificar fonte"]
+        })
+        .to_string();
+        let (_, rep_short) = verify_llm_output("Resumo?", &short_json, 5, &bundle);
+        assert!(rep_short.answer_word_count <= 250);
+        assert!(!rep_short.cognitive_budget_exceeded);
+
+        let long_words = vec!["palavra"; 260].join(" ");
+        let long_json = serde_json::json!({
+            "answer": long_words,
+            "claims": [{"text": "Fato longo.", "evidentiality": "official_record", "source_refs": ["PROV:test"]}],
+            "three_question_filter": {
+                "falsifier": "Auditável",
+                "downside_asymmetry": "Irreversível",
+                "archive_blind_spots": "Nenhuma"
+            },
+            "reversible_options": ["Verificar fonte"]
+        })
+        .to_string();
+        let (_, rep_long) = verify_llm_output("Resumo?", &long_json, 5, &bundle);
+        assert!(rep_long.answer_word_count > 250);
+        assert!(rep_long.cognitive_budget_exceeded);
     }
 }
 

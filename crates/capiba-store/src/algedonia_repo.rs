@@ -388,26 +388,30 @@ fn is_burst_anomaly(
     let window_start = (now - Duration::minutes(cfg.burst_window_minutes))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let (cnt, distinct_reporters, same_reporter_cnt): (i64, i64, i64) = conn.query_row(
-        "SELECT
-            COUNT(*),
-            COUNT(DISTINCT reporter_pseudonym_hash),
-            COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = ?4 THEN 1 ELSE 0 END), 0)
-         FROM algedonic_signals
-         WHERE territory_id = ?1
-           AND policy_domain_code = ?2
-           AND trust_tier IN ('logged', 'flagged_anomaly')
-           AND created_at >= ?3",
-        params![
-            territory_id,
-            policy_domain_code,
-            window_start,
-            reporter_pseudonym_hash
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    Ok((cnt >= cfg.burst_max_unverified_signals && distinct_reporters >= 3)
-        || same_reporter_cnt >= cfg.burst_max_unverified_signals)
+    let (cnt, distinct_reporters, same_reporter_cnt, same_reporter_territory_cnt): (i64, i64, i64, i64) =
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN policy_domain_code = ?2 THEN 1 ELSE 0 END), 0),
+                COUNT(DISTINCT CASE WHEN policy_domain_code = ?2 THEN reporter_pseudonym_hash ELSE NULL END),
+                COALESCE(SUM(CASE WHEN policy_domain_code = ?2 AND reporter_pseudonym_hash = ?4 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = ?4 THEN 1 ELSE 0 END), 0)
+             FROM algedonic_signals
+             WHERE territory_id = ?1
+               AND trust_tier IN ('logged', 'flagged_anomaly')
+               AND created_at >= ?3",
+            params![
+                territory_id,
+                policy_domain_code,
+                window_start,
+                reporter_pseudonym_hash
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let limit = cfg.burst_max_unverified_signals.max(1);
+    let cross_domain_limit = limit.saturating_mul(3);
+    Ok((cnt >= limit && distinct_reporters >= 3)
+        || same_reporter_cnt >= limit
+        || same_reporter_territory_cnt >= cross_domain_limit)
 }
 
 pub fn submit_signal(

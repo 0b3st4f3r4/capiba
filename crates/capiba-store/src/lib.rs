@@ -2711,4 +2711,94 @@ mod tests {
         assert_eq!(solv.capag_ind3_liquidez, Some(150.0));
         assert!(solv.soft_budget_dependency_alert, "(12M + 8M) / 50M = 40% >= 30%");
     }
+
+    #[test]
+    fn wave7b_cross_domain_anti_flood_flags_single_reporter_territory_burst_without_penalizing_peers() {
+        use capiba_core::algedonia::AlgedoniaConfig;
+        use crate::db::DEFAULT_POLICY_DOMAINS;
+        let mut conn = setup_mini_recife();
+        let domain_codes: Vec<&str> = DEFAULT_POLICY_DOMAINS
+            .iter()
+            .take(6)
+            .map(|&(code, _, _, _, _, _)| code)
+            .collect();
+        for &dom in &domain_codes {
+            if dom == "educacao" {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes)
+                 VALUES (?1, ?2, 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'sec-educ-recife', 'primary_executor', 1, 0, 'domínio extra teste')",
+                params![format!("r-{dom}"), dom],
+            )
+            .expect("insert rule");
+        }
+        let cfg = Some(AlgedoniaConfig {
+            burst_max_unverified_signals: 3,
+            burst_window_minutes: 60,
+            ..AlgedoniaConfig::default()
+        });
+
+        // Distinct reporters spreading across domains stay "logged" (tested on isolated Coelhos territory)
+        for i in 0..10 {
+            let dom = domain_codes[i % domain_codes.len()];
+            let res = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("recife-bairro-coelhos"),
+                    summary: format!("Relato de cidadão distinto {i} no domínio {dom}."),
+                    severity: 3,
+                    reporter_pseudonym_hash: format!("peer-distinct-{i}"),
+                    policy_domain_code: Some(String::from(dom)),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                cfg,
+            )
+            .expect("distinct peer submit");
+            assert_eq!(res.trust_tier, "logged");
+        }
+
+        // One single reporter sending at most 2 signals per domain (below single-domain limit=3)
+        // hits limit * 3 = 9 territory-wide signals; the 10th cross-domain signal is flagged.
+        for i in 0..9 {
+            let dom = domain_codes[i % 5]; // 5 domains -> at most 2 per domain
+            let res = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("recife-bairro-ibura"),
+                    summary: format!("Flood distribuído #{i} em {dom}."),
+                    severity: 2,
+                    reporter_pseudonym_hash: String::from("cross-domain-flooder"),
+                    policy_domain_code: Some(String::from(dom)),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                cfg,
+            )
+            .expect("flooder pre-cap");
+            assert_eq!(res.trust_tier, "logged", "signal #{i} should still be logged");
+        }
+        let flagged = submit_signal(
+            &mut conn,
+            &SubmitSignalInput {
+                territory_id: String::from("recife-bairro-ibura"),
+                summary: String::from("Décimo sinal em 6º domínio diferente do mesmo remetente."),
+                severity: 2,
+                reporter_pseudonym_hash: String::from("cross-domain-flooder"),
+                policy_domain_code: Some(String::from(domain_codes[5])),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            cfg,
+        )
+        .expect("cross-domain flood flagged");
+        assert_eq!(flagged.trust_tier, "flagged_anomaly");
+    }
 }

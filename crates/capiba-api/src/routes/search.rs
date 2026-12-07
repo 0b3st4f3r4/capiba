@@ -12,6 +12,7 @@ use axum::http::HeaderMap;
 use capiba_core::privacy::sanitize_prompt_text;
 use capiba_etl::common::http::{build_http_client, percent_encode_query};
 use capiba_lakehouse::diagnostics::load_gold_diagnostics_report;
+use capiba_lakehouse::iceberg::IcebergLakehousePort;
 use capiba_store::error::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,7 +21,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::harness::{
     HarnessReport, build_algedonic_redirect_report, build_deterministic_fallback_report,
     build_stochological_system_prompt, build_territory_evidence_bundle,
-    enrich_bundle_with_gold_diagnostics, enrich_bundle_with_vector_lakehouse, verify_llm_output,
+    enrich_bundle_with_gold_diagnostics, enrich_bundle_with_perimeter_theta,
+    enrich_bundle_with_vector_lakehouse, verify_llm_output,
 };
 use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
@@ -467,6 +469,20 @@ pub async fn assistant_ask_handler(
         tokio::task::spawn_blocking(move || load_gold_diagnostics_report(&lk_root)).await
     {
         enrich_bundle_with_gold_diagnostics(&mut bundle, &gold_diag);
+    }
+    if let Some(ref tid) = bundle.territory_id.clone()
+        && let Ok(traj) = state
+            .lakehouse
+            .iceberg
+            .load_territory_trajectory(tid, 2000, 2100)
+            .await
+        && let Some(last) = traj.points.last()
+    {
+        enrich_bundle_with_perimeter_theta(
+            &mut bundle,
+            last.theta_basin_ppm,
+            last.theta_basin_source.as_deref(),
+        );
     }
 
     let system_prompt = build_stochological_system_prompt(

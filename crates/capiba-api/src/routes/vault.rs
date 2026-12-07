@@ -112,7 +112,7 @@ pub async fn verify_vault_handler(
         verification.ledger_seq,
     );
     enum CustodyCheck {
-        Mirrored(u64, u64, u64),
+        Mirrored(u64, u64, u64, Vec<u64>),
         LegacyAbsent,
         Tampered(String),
     }
@@ -123,7 +123,14 @@ pub async fn verify_vault_handler(
         match custody.lookup_vault_seal_record(&seal_id_owned) {
             Ok(Some(rec)) => {
                 if rec.payload == expected_payload.as_bytes() {
-                    return CustodyCheck::Mirrored(rec.seq, rec.valid_ts, rec.tx_ts);
+                    return match custody.reopen_seqs_for_control_seq(rec.seq) {
+                        Ok(reopen_seqs) => {
+                            CustodyCheck::Mirrored(rec.seq, rec.valid_ts, rec.tx_ts, reopen_seqs)
+                        }
+                        Err(err) => CustodyCheck::Tampered(format!(
+                            "falha de integridade em REOPEN_LOG: {err:?}"
+                        )),
+                    };
                 }
                 return CustodyCheck::Tampered(format!(
                     "payload divergente no CustodyLedger (seq={})",
@@ -151,7 +158,17 @@ pub async fn verify_vault_handler(
             match custody.read_control(seq) {
                 Ok(rec) => {
                     if rec.payload == expected_payload.as_bytes() {
-                        return CustodyCheck::Mirrored(rec.seq, rec.valid_ts, rec.tx_ts);
+                        return match custody.reopen_seqs_for_control_seq(rec.seq) {
+                            Ok(reopen_seqs) => CustodyCheck::Mirrored(
+                                rec.seq,
+                                rec.valid_ts,
+                                rec.tx_ts,
+                                reopen_seqs,
+                            ),
+                            Err(err) => CustodyCheck::Tampered(format!(
+                                "falha de integridade em REOPEN_LOG: {err:?}"
+                            )),
+                        };
                     }
                     if String::from_utf8_lossy(&rec.payload).contains(&seal_marker) {
                         return CustodyCheck::Tampered(format!(
@@ -175,12 +192,14 @@ pub async fn verify_vault_handler(
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao serializar verificação: {e}"))))?;
     if let Some(obj) = out.as_object_mut() {
         match custody_check {
-            CustodyCheck::Mirrored(seq, vts, tts) => {
+            CustodyCheck::Mirrored(seq, vts, tts, reopen_seqs) => {
                 obj.insert(String::from("custody_mirrored"), Value::from(true));
                 obj.insert(String::from("custody_tampered"), Value::from(false));
                 obj.insert(String::from("custody_seq"), Value::from(seq));
                 obj.insert(String::from("custody_valid_ts"), Value::from(vts));
                 obj.insert(String::from("custody_tx_ts"), Value::from(tts));
+                obj.insert(String::from("reopen_count"), Value::from(reopen_seqs.len()));
+                obj.insert(String::from("reopen_seqs"), Value::from(reopen_seqs));
             }
             CustodyCheck::LegacyAbsent => {
                 obj.insert(String::from("custody_mirrored"), Value::from(false));

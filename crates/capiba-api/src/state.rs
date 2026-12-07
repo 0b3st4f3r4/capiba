@@ -364,12 +364,17 @@ pub struct FederationPeerRecord {
     pub view: String,
 }
 
+pub const MAX_CARE_LEDGER_KEYS: usize = 256;
+pub const MAX_CARE_LEDGER_KEY_LEN: usize = 128;
+
 pub struct FederationRuntime {
     pub overlay: HyParViewOverlay,
     pub nonce_store: SingleUseNonceStore,
     pub solar_watchdog: SolarWatchdogEngine,
     pub custody_ledger: Arc<CustodyLedger>,
     pub care_ledger: AllostaticCareLedger,
+    pub care_ledgers: BTreeMap<String, AllostaticCareLedger>,
+    pub last_halt_was_survival_and_gov: bool,
     pub metrics: Arc<LockFreeMetrics>,
     pub frost_threshold: u16,
     pub frost_total_signers: u16,
@@ -482,9 +487,11 @@ impl FederationRuntime {
             &metrics,
         )
         .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar SolarWatchdog: {e}")))?;
-        let care_ledger = AllostaticCareLedger::load_from_custody(custody_ledger.as_ref(), "default")
-            .map_err(|e| StoreError::Crypto(format!("Falha ao hidratar AllostaticCareLedger: {e}")))?
-            .unwrap_or_else(|| AllostaticCareLedger::new(1_000_000));
+        let mut care_ledgers = AllostaticCareLedger::load_all_from_custody(custody_ledger.as_ref())
+            .map_err(|e| StoreError::Crypto(format!("Falha ao hidratar AllostaticCareLedger: {e}")))?;
+        let care_ledger = *care_ledgers
+            .entry(String::from("default"))
+            .or_insert_with(|| AllostaticCareLedger::new(1_000_000));
 
         Ok(Self {
             overlay,
@@ -492,6 +499,8 @@ impl FederationRuntime {
             solar_watchdog,
             custody_ledger,
             care_ledger,
+            care_ledgers,
+            last_halt_was_survival_and_gov: false,
             metrics,
             frost_threshold: 3,
             frost_total_signers: 5,
@@ -501,6 +510,20 @@ impl FederationRuntime {
             ed_seed,
             pqc_seed,
         })
+    }
+
+    pub fn any_care_floor_breached(&self, floor_threshold: u64) -> bool {
+        self.care_ledgers
+            .values()
+            .any(|l| l.vital_floor_breached(floor_threshold))
+            || self.care_ledger.vital_floor_breached(floor_threshold)
+    }
+
+    pub fn breached_care_keys_count(&self, floor_threshold: u64) -> usize {
+        self.care_ledgers
+            .values()
+            .filter(|l| l.vital_floor_breached(floor_threshold))
+            .count()
     }
 
     pub fn custody_tip(&self) -> Result<(CustodyHeads, String), FederationError> {

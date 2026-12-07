@@ -88,6 +88,8 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         "binding_axis_inconclusive": oi.map(|o| o.binding_axis_inconclusive),
         "packed_byte": cue.pack(),
         "bits_per_cue": 8,
+        // P2-DOC (DEC-160): certifica largura de pacote síncrono (8 bits <= 10 bits/s a <= 1 cue/s),
+        // não vazão global de requisições HTTP.
         "within_10bps_ceiling": Level1Cue::within_throughput_ceiling(1),
     })
 }

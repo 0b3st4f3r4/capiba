@@ -499,12 +499,12 @@ async fn pg_is_burst_anomaly<C: GenericClient + Sync>(
     let row = client
         .query_one(
             "SELECT
-                COUNT(*)::BIGINT,
-                COUNT(DISTINCT reporter_pseudonym_hash)::BIGINT,
+                COALESCE(SUM(CASE WHEN policy_domain_code = $2 THEN 1 ELSE 0 END), 0)::BIGINT,
+                COUNT(DISTINCT CASE WHEN policy_domain_code = $2 THEN reporter_pseudonym_hash ELSE NULL END)::BIGINT,
+                COALESCE(SUM(CASE WHEN policy_domain_code = $2 AND reporter_pseudonym_hash = $4 THEN 1 ELSE 0 END), 0)::BIGINT,
                 COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = $4 THEN 1 ELSE 0 END), 0)::BIGINT
              FROM algedonic_signals
              WHERE territory_id = $1
-               AND policy_domain_code = $2
                AND trust_tier IN ('logged', 'flagged_anomaly')
                AND created_at >= $3",
             &[
@@ -519,8 +519,12 @@ async fn pg_is_burst_anomaly<C: GenericClient + Sync>(
     let cnt: i64 = row.get(0);
     let distinct_reporters: i64 = row.get(1);
     let same_reporter_cnt: i64 = row.get(2);
-    Ok((cnt >= cfg.burst_max_unverified_signals && distinct_reporters >= 3)
-        || same_reporter_cnt >= cfg.burst_max_unverified_signals)
+    let same_reporter_territory_cnt: i64 = row.get(3);
+    let limit = cfg.burst_max_unverified_signals.max(1);
+    let cross_domain_limit = limit.saturating_mul(3);
+    Ok((cnt >= limit && distinct_reporters >= 3)
+        || same_reporter_cnt >= limit
+        || same_reporter_territory_cnt >= cross_domain_limit)
 }
 
 #[allow(clippy::too_many_arguments)]
