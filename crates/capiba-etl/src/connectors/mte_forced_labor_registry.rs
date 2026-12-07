@@ -1,15 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Conector Oficial MTE — Cadastro de Empregadores ("Lista Suja" do Trabalho Análogo
-//! à Escravidão, Onda 5B-2 / 6B-2, Zero-PII).
+//! Official MTE Employer Registry ("Lista Suja" / Forced Labor Registry — Zero-PII).
 //!
-//! Política estrita **Zero-PII**:
-//! - A coluna `Empregador` e CPFs (11 dígitos) **nunca** são armazenados no banco ou em `metadata_json`;
-//! - Apenas CNPJs completos de 14 dígitos (Pessoa Jurídica) cruzam com `contractors.cnpj`;
-//! - O município é extraído de `Estabelecimento` (`..., CIDADE/UF`) e agregado em contadores
-//!   municipais (`mte_lista_suja_empregadores_total`, `mte_lista_suja_empregadores_pj`,
-//!   `mte_lista_suja_trabalhadores_resgatados`), emitindo `measured_zero` somente quando
-//!   a taxa de não-pareamento é <= 10%.
+//! Employer names and 11-digit CPFs are never stored in SQLite or `metadata_json`;
+//! only 14-digit PJ CNPJs are cross-referenced with `contractors`, while municipality counts
+//! enforce a <=10% unmatched guard before allowing `measured_zero`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

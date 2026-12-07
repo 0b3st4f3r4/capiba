@@ -1,5 +1,5 @@
-//! Conector Oficial do Senado Federal — 81 Senadores Reais em exercício
-//! (`legis.senado.leg.br`, Eixo D / Eixo F com validação estrita `.leg.br`).
+//! Official Federal Senate connector — 81 active Brazilian Senators (`legis.senado.leg.br`, Axis D / Axis F
+//! with strict `.leg.br` institutional domain validation).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

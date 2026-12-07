@@ -8,17 +8,17 @@ use capiba_etl::connectors::anatel::sync_anatel_db;
 use capiba_etl::connectors::aneel_decfec::sync_aneel_decfec_db;
 use capiba_etl::connectors::capag::sync_capag_db;
 use capiba_etl::connectors::cauc::sync_cauc_db;
-use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
-use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
+use capiba_etl::connectors::cgu_amendments::sync_cgu_emendas_db;
+use capiba_etl::connectors::cgu_sanctions::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
 use capiba_etl::connectors::ckan_federated::sync_ckan_catalog_db;
 use capiba_etl::connectors::cnes::{sync_cnes_batch_db, sync_cnes_bulk_db};
-use capiba_etl::connectors::compras_pgfn_tcu::{
+use capiba_etl::connectors::procurement_pgfn_tcu::{
     sync_compras_gov_14133_db, sync_pgfn_divida_ativa_db, sync_tcu_certidoes_db,
     sync_transferegov_extra_db,
 };
 use capiba_etl::connectors::contract_links::sync_contract_facility_links_db;
-use capiba_etl::connectors::eixo_f_ouvidorias::{
+use capiba_etl::connectors::ombudsman_transparency::{
     sync_falabr_lai_db, sync_falabr_ouvidorias_db, sync_querido_diario_db,
     sync_querido_diario_gazettes_db,
 };
@@ -27,33 +27,33 @@ use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
 use capiba_etl::connectors::ibge::{
     ingest_ibge_official_bairros_db, sync_ibge_censo2022_ages_batch_db,
 };
-use capiba_etl::connectors::ibge_biomas::sync_ibge_biomas_db;
+use capiba_etl::connectors::ibge_biomes::sync_ibge_biomas_db;
 use capiba_etl::connectors::ibge_extras::sync_ibge_censo_extras_db;
-use capiba_etl::connectors::ibge_malhas_bairros::{
+use capiba_etl::connectors::ibge_neighborhood_geometries::{
     sync_ibge_bairros_geojson_db, sync_ibge_multilayer_rural_batch_db,
 };
 use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
     sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
 use capiba_etl::connectors::ibge_regic_risk_consortia::sync_ibge_regic_risk_consortia_db;
-use capiba_etl::connectors::ibge_sidra_7b::sync_ibge_sidra_7b_db;
+use capiba_etl::connectors::ibge_sidra_housing_agro::sync_ibge_sidra_7b_db;
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
-use capiba_etl::connectors::inep_indicadores::sync_inep_indicadores_db;
+use capiba_etl::connectors::inep_education_indicators::sync_inep_indicadores_db;
 use capiba_etl::connectors::inep_teacher_management::sync_inep_teacher_management_db;
 use capiba_etl::connectors::infodengue::sync_infodengue_db;
 use capiba_etl::connectors::ipca::sync_ipca_db;
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
-use capiba_etl::connectors::mapas_culturais::{
+use capiba_etl::connectors::cultural_maps::{
     import_mapas_culturais_json_db, sync_mapas_culturais_db,
 };
-use capiba_etl::connectors::mte_lista_suja::sync_mte_lista_suja_db;
+use capiba_etl::connectors::mte_forced_labor_registry::sync_mte_lista_suja_db;
 use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
 use capiba_etl::connectors::pncp::sync_pncp_and_qsa_with_limit_db;
 use capiba_etl::connectors::qsa::{sync_qsa_for_contractors_db, sync_rfb_qsa_bulk_db};
-use capiba_etl::connectors::registro_civil::sync_registro_civil_db;
+use capiba_etl::connectors::civil_registry::sync_registro_civil_db;
 use capiba_etl::connectors::sadipem_pvl::sync_sadipem_pvl_db;
-use capiba_etl::connectors::senado::ingest_senado_mandates_db;
+use capiba_etl::connectors::federal_senate::ingest_senado_mandates_db;
 use capiba_etl::connectors::siconfi::{
     sync_siconfi_batch_with_options_db, sync_siconfi_rreo_batch_with_options_db,
     sync_tesouro_transferencias_db,
@@ -61,7 +61,7 @@ use capiba_etl::connectors::siconfi::{
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::srag_datasus::sync_srag_datasus_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
-use capiba_etl::connectors::tce_captura::{
+use capiba_etl::connectors::state_audit_courts::{
     sync_tce_ce_db, sync_tce_pe_db, sync_tce_rs_db, sync_tce_sp_db, sync_tcm_ba_db,
 };
 use capiba_etl::connectors::tse::{

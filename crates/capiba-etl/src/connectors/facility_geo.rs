@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::connectors::ibge_malhas_bairros::{
+use crate::connectors::ibge_neighborhood_geometries::{
     DecodedGeometry, IBGE_BAIRROS_GPKG_URL, decode_gpkg_geometry,
 };
 

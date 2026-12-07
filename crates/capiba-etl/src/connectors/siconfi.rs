@@ -15,7 +15,7 @@ use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::bairro_match::find_managing_authority_for_domain_db;
+use crate::common::neighborhood_match::find_managing_authority_for_domain_db;
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
     parse_delimited_line,

@@ -1,12 +1,5 @@
-//! Conectores P3 + Onda 1 — Captura-Recaptura TCEs Estaduais/Municipais (Eixo A, Zero-PII).
-//!
-//! Permitem auditar a taxa de captura-recaptura entre o portal nacional PNCP e
-//! os Tribunais de Contas Estaduais/Municipais independentes:
-//! - TCE-PE (`sistemas.tce.pe.gov.br/DadosAbertos/Municipios!json` & `Contratos!json`)
-//! - TCE-SP (`transparencia.tce.sp.gov.br/api/json/municipios` & `/despesas/{slug}/{ano}/{mes}`)
-//! - TCE-RS (`dados.tce.rs.gov.br/dados/licitacon/contrato/ano/{2024,2025,2026}.csv.zip`)
-//! - TCE-CE SIM (`api.tce.ce.gov.br/index.php/sim/1_0/municipios.json` & `licitacoes.json`)
-//! - TCM-BA (`portaltcm-api.tcm.ba.gov.br/api/referencia/*`, `/api/licitacao`, `/api/despesa`)
+//! Subnational State & Municipal Audit Courts capture-recapture connectors (Axis A, Zero-PII):
+//! TCE-PE, TCE-SP, TCE-RS (LicitaCon ZIP), TCE-CE (SIM), and TCM-BA.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;

@@ -1,5 +1,5 @@
-//! Conector Oficial da Câmara dos Deputados (57ª Legislatura — 513 Deputados Federais
-//! em exercício, ciclo 2022, com validação estrita `.camara.leg.br`).
+//! Official Chamber of Deputies connector (57th Legislature — 513 active Federal Deputies,
+//! 2022 cycle, with strict `.camara.leg.br` institutional domain validation).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

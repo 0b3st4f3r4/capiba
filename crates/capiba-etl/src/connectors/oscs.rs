@@ -13,7 +13,7 @@ use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_m
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, TargetMunicipalities, TargetMunicipality, resolve_target_municipalities_db,
 };
 use crate::common::csv::{

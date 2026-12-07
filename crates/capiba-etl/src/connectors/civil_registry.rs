@@ -1,12 +1,7 @@
-//! Conector Oficial IBGE Registro Civil / SIDRA — Saúde Vital Multi-Ano com Denominadores Naturais (Eixo C).
+//! Official IBGE Vital Statistics / Civil Registry SIDRA connector (`2609` live births & `2684` infant/external deaths).
 //!
-//! Fontes oficiais (100% read-only, zero dado sintético):
-//! - `agregados/2609` (Nascidos Vivos registrados no ano, `variaveis/217`, 1 ano por chamada `N6[all]`)
-//! - `agregados/2684` (Óbitos registrados no ano, `variaveis/223`, particionado por UF `N6[N3[{uf}]]`):
-//!   - `classificacoes=260[5922]` -> Menores de 1 ano (`registro_civil_obitos_menores_1ano`)
-//!   - `classificacoes=1836[99818]` -> Natureza não natural / causas externas (`registro_civil_obitos_causas_externas`)
-//! - Denominador natural bruto (`registro_civil_nascidos_vivos`) + taxa derivada (`registro_civil_mortalidade_infantil_1k`),
-//!   marcando `is_provisional = 1` para o ano de 2024 (safra preliminar IBGE).
+//! Maps SIDRA count `"-"` strictly to `MeasuredZero` while keeping `".."`/`"..."`/`"X"` unavailable,
+//! cross-checks coverage against SINASC, and marks provisional 2024 releases.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

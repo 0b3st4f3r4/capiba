@@ -13,7 +13,7 @@ use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde_json::json;
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, TargetMunicipalities, find_managing_authority_for_domain_db,
     resolve_target_municipalities_db,
 };

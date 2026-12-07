@@ -15,7 +15,7 @@ use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     TargetMunicipalities, resolve_target_municipalities_db, slugify,
 };
 use crate::common::csv::digits_only;
@@ -894,7 +894,7 @@ pub async fn sync_transferegov_emendas_batch_db(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::bairro_match::TargetMunicipality;
+    use crate::common::neighborhood_match::TargetMunicipality;
 
     #[test]
     fn empty_transferegov_http_200_returns_measured_zero_never_omission() {

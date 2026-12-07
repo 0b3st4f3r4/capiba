@@ -1,9 +1,7 @@
-//! Conector Oficial CGU — Emendas Parlamentares (ZIP Nacional 2014–2026 — Eixo A + Grafo CSR).
+//! Official CGU Parliamentary Amendments connector (2014-2026 national ZIP — Axis A + CSR graph).
 //!
-//! Baixa o pacote nacional único da CGU (`EmendasParlamentares.zip`), cobre emendas Individuais,
-//! de Bancada, Comissão e Relator com chave `Código Município IBGE` (7 dígitos), grava em
-//! `parliamentary_amendments` (ciclo recente >= 2022) e agrega `emendas_cgu_empenhado_brl` /
-//! `emendas_cgu_pago_brl` em `territory_indicators` com `SHA-256` verificável.
+//! Downloads CGU `EmendasParlamentares.zip`, matches municipal IBGE-7 recipients across
+//! individual/bench/committee/rapporteur amendments, and aggregates committed & paid BRL totals.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -18,7 +16,7 @@ use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_m
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::checked_cents_to_x10000;
 use crate::common::csv::{
     decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,

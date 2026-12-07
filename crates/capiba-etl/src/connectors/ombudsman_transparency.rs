@@ -1,14 +1,9 @@
-//! Conectores Oficiais do Eixo F — Ouvidorias Fala.BR e-Ouv (CGU) e Querido Diário (OKBR).
+//! Official Axis F transparency connectors — CGU Fala.BR Ombudsman/LAI and OKBR Querido Diário.
 //!
-//! Política Zero-PII & Zero Dado Sintético:
-//! - Fala.BR e-Ouv (`manifestacoes-ouvidoria.zip`): streaming linha-a-linha em RAM, filtrando
-//!   `esfera == "Municipal"`, descartando imediatamente qualquer campo demográfico/assunto/texto
-//!   e persistindo exclusivamente agregações numéricas por município/ano em `territory_indicators`
-//!   + `territory_data_provenance`.
-//! - Querido Diário (`https://api.queridodiario.org.br/cities`): valida URLs de publicação
-//!   exclusivamente via [`crate::connectors::channels::is_official_brazilian_domain`], grava
-//!   cobertura de diários oficiais municipais e atualiza canais oficiais validados sem sobrescrever
-//!   chaves de runtime em `authority_units.official_channels_json`.
+//! Strict Zero-PII & Zero Synthetic Data:
+//! - Fala.BR streams `esfera == "Municipal"` rows and LAI records in memory, discarding free-text
+//!   and personal fields before aggregating numeric metrics and censored-queue counts.
+//! - Querido Diário validates official municipal gazette URLs via `is_official_brazilian_domain`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;

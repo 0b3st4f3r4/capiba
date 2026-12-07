@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::common::merge_official_channels_upsert_sql;
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, find_cmdca_for_municipality_db, resolve_target_municipalities_db, slugify,
 };
 use crate::common::csv::{

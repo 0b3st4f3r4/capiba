@@ -15,7 +15,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, percent_encode_query};

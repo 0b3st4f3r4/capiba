@@ -1,9 +1,7 @@
-//! Conector oficial do Eixo E para malhas vetoriais intraurbanas do IBGE Censo 2022:
-//! `BR_bairros_CD2022.gpkg` (53 MB em formato GeoPackage / SQLite).
+//! Official Axis E connector for IBGE Census 2022 intraurban neighborhood geometries (`BR_bairros_CD2022.gpkg`).
 //!
-//! Lê as geometrias WKB (`Polygon` / `MultiPolygon`) em Rust puro (`#![forbid(unsafe_code)]`),
-//! simplifica vértices via Douglas-Peucker para GeoJSON leve por município e atualiza os
-//! centroides reais e a proveniência (`ibge_malhas_bairros_setores`) sem qualquer dado sintético.
+//! Parses WKB `Polygon` / `MultiPolygon` geometries in `#![forbid(unsafe_code)]` Rust,
+//! applies Douglas-Peucker simplification for lightweight GeoJSON, and updates centroids & provenance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -2088,7 +2086,7 @@ async fn ensure_municipality_multilayer_geojson_in(
                     )?;
                     existing_id.clone()
                 } else {
-                    let new_id = format!("{}-dist-{}", mun_tid, crate::common::bairro_match::slugify(&dr.div_name));
+                    let new_id = format!("{}-dist-{}", mun_tid, crate::common::neighborhood_match::slugify(&dr.div_name));
                     let meta_json = json!({
                         "uf": uf,
                         "short_name": dr.div_name,
@@ -2424,7 +2422,7 @@ async fn sync_ibge_multilayer_rural_batch_in(
     online: bool,
 ) -> StoreResult<RuralBatchReport> {
     db.init_schema()?;
-    let targets = crate::common::bairro_match::resolve_target_municipalities_db(db, uf_filter)?;
+    let targets = crate::common::neighborhood_match::resolve_target_municipalities_db(db, uf_filter)?;
 
     let mut ordered = targets.list;
     ordered.sort_by(|a, b| a.uf.cmp(&b.uf).then(a.id.cmp(&b.id)));

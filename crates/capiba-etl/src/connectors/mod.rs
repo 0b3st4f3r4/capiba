@@ -1,50 +1,50 @@
-//! Conectores oficiais primários dos 6 Eixos de Dados Públicos Brasileiros
-//! (Política Absoluta: Zero Dado Sintético em Produção).
+//! Official primary connectors across Brazil's 6 public data axes
+//! (Zero synthetic data policy in production).
 
 pub mod amendments;
 pub mod ana_snisb;
 pub mod anatel;
 pub mod aneel_decfec;
-pub mod camara;
 pub mod capag;
 pub mod cauc;
-pub mod cgu_emendas;
-pub mod cgu_sancoes;
+pub mod cgu_amendments;
+pub mod cgu_sanctions;
+pub mod chamber_deputies;
 pub mod channels;
+pub mod civil_registry;
 pub mod ckan_federated;
 pub mod cnes;
-pub mod compras_pgfn_tcu;
 pub mod contract_links;
-pub mod eixo_f_ouvidorias;
+pub mod cultural_maps;
 pub mod facility_geo;
+pub mod federal_senate;
 pub mod hero_bank;
 pub mod ibge;
-pub mod ibge_biomas;
+pub mod ibge_biomes;
 pub mod ibge_extras;
-pub mod ibge_malhas_bairros;
 pub mod ibge_munic_sinisa_s2id;
+pub mod ibge_neighborhood_geometries;
 pub mod ibge_regic_risk_consortia;
-pub mod ibge_sidra_7b;
+pub mod ibge_sidra_housing_agro;
 pub mod inep;
-pub mod inep_indicadores;
+pub mod inep_education_indicators;
 pub mod inep_teacher_management;
 pub mod infodengue;
 pub mod ipca;
 pub mod ipea_inpe;
-pub mod mapas_culturais;
-pub mod mte_lista_suja;
+pub mod mte_forced_labor_registry;
+pub mod ombudsman_transparency;
 pub mod oscs;
 pub mod outcomes;
 pub mod pncp;
+pub mod procurement_pgfn_tcu;
 pub mod qsa;
-pub mod registro_civil;
 pub mod sadipem_pvl;
-pub mod senado;
 pub mod siconfi;
 pub mod sipia;
 pub mod srag_datasus;
+pub mod state_audit_courts;
 pub mod suas;
-pub mod tce_captura;
 pub mod tse;
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use capiba_store::territory_repo::ProvenanceMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, find_managing_authority_for_domain_db, resolve_target_municipalities_db, slugify,
 };
 use crate::common::csv::{

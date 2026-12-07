@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Conectores IBGE SIDRA Fase 7B (`handoff-etl-parte7.md`, lote `N6[all]`, Zero-PII, fora dos eixos):
-//! 1. Tabela `9856` (Censo 2022) — Domicílios coletivos e particulares improvisados (§1.7B.2)
-//! 2. Tabela `5457` (PAM 2023–2025) — Área plantada × área colhida e perda física agrícola (§2.7B.2)
-//! 3. Tabela `6852` (Censo Agropecuário 2017) — Uso de agrotóxicos & orientação técnica (§4.7B.3)
+//! IBGE SIDRA connectors for collective housing, agricultural crop loss, and 2017 agrochemicals (Zero-PII):
+//! 1. Table `9856` (Census 2022) — Collective and improvised households/residents
+//! 2. Table `5457` (PAM 2023-2025) — Planted vs harvested area and physical crop loss
+//! 3. Table `6852` (Agro Census 2017) — Pesticide usage and technical orientation (resumable 50-mun chunks)
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

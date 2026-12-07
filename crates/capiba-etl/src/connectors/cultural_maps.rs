@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Conector Oficial Rede Mapas Culturais / MinC (Eixo B: Espaços Culturais & Esportivos).
+//! Official Rede Mapas Culturais / MinC connector (Axis B: Cultural & Sports Spaces).
 //!
-//! Consulta a API pública oficial (`https://mapa.cultura.gov.br/api/space/find`) em lote por UF
-//! ou importa dumps JSON locais (`--import-mapas-culturais`), classifica deterministicamente em
-//! `cultural_space` ou `sports_space`, resolve bairros/distritos via `BairroIndex` e registra
-//! proveniência verificável com `payload_sha256` em `territory_data_provenance`.
+//! Queries `mapa.cultura.gov.br/api/space/find` by state or imports local JSON dumps,
+//! resolves neighborhoods via `BairroIndex`, and records SHA-256 provenance.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -17,7 +15,7 @@ use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, TargetMunicipalities, TargetMunicipality, find_managing_authority_for_domain_db,
     resolve_target_municipalities_db,
 };

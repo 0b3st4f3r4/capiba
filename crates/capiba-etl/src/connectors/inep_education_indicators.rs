@@ -1,17 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Conector Oficial INEP / MEC — Indicadores Educacionais Municipais (`TDI 2024`,
-//! `Taxas de Rendimento 2023/2024` e `IED 2024`, Onda 5B-2 / 6B-2, `handoff-etl-parte5.md §4.3`).
+//! Official INEP / MEC connector — Municipal Educational Indicators (`TDI 2024`, Pass/Failure/Dropout
+//! Rates `2023/2024`, and Teacher Effort Index `IED 2024`, outside `s_epi_ppm`).
 //!
-//! Autenticação TLS estrita: `download.inep.gov.br` envia cadeia TLS incompleta sem o
-//! intermediário `RNP ICPEdu GR46 OV TLS CA 2025` da GlobalSign (`e10747d4...`).
-//! Este conector **nunca** desabilita verificação TLS — baixa/carrega o `.crt` oficial
-//! da GlobalSign, valida seu `SHA-256` fixado e injeta-o em `build_http_client_with_extra_der`.
-//!
-//! Travas anti-Campbell (`handoff-etl-parte5.md §4.3`):
-//! - Exposição diagnóstica estritamente lateral (fora de `s_epi_ppm`);
-//! - `TDI` carrega nota metodológica da Resolução CNE/CEB 2/2018 (ruptura pós-2020);
-//! - `Abandono` no Censo Escolar é autodeclarado pela escola (não equivale a evasão medida).
+//! Uses strict TLS verification with the pinned RNP ICPEdu GlobalSign intermediate CA (`e10747d4...`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;

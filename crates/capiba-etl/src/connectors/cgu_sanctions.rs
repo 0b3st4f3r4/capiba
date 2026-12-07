@@ -1,10 +1,9 @@
-//! Conector Oficial CGU — Sanções Federais (CEIS, CNEP e CEPIM — Eixo A + Antifraude).
+//! Official CGU Federal Sanctions connector (CEIS, CNEP, and CEPIM — Axis A + Antifraud).
 //!
-//! Política estrita Zero-PII / LGPD:
-//! - Em CEIS e CNEP, filtra exclusivamente `TIPO DE PESSOA == "J"` (Pessoa Jurídica / CNPJ 14 dígitos),
-//!   descartando integralmente registros de Pessoa Física (`CPF`).
-//! - Cruza CNPJs sancionados contra `contractors` (contratos PNCP) e `public_facilities` (`osc`),
-//!   enriquecendo `metadata_json` e gravando indicadores/proveniência auditável no Eixo A.
+//! Strict Zero-PII / LGPD policy:
+//! - Retains exclusively Legal Entities (14-digit CNPJ), discarding all natural-person CPF rows.
+//! - Cross-references sanctioned entities against PNCP `contractors` and `public_facilities` (`osc`),
+//!   preserving exact 14-digit `cgu_sanctioned` while recording `cnpj_root_8` exposure separately.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;

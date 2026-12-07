@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Pipeline ETL 100% Rust do Capiba: conectores oficiais primários dos 6 Eixos de Dados
-//! Públicos Brasileiros (Política Zero Dado Sintético em Produção), orquestração nacional
-//! (`--brasil`), enriquecimento municipal sob demanda e piloto offline determinístico de Recife.
+//! Pure-Rust ETL pipeline for Capiba: official primary connectors across Brazil's 6 public
+//! data axes (Zero synthetic data in production), national orchestration, on-demand municipal
+//! enrichment, and deterministic offline Recife fixture.
 
 pub mod common;
 pub mod connectors;
@@ -67,7 +67,7 @@ pub mod fase2 {
     pub use crate::connectors::ibge::{
         IbgeBairrosReport, ingest_ibge_official_bairros, ingest_ibge_official_bairros_db,
     };
-    pub use crate::connectors::ibge_malhas_bairros::{
+    pub use crate::connectors::ibge_neighborhood_geometries::{
         IbgeBairrosGeoJsonReport, ensure_municipality_multilayer_geojson,
         ensure_municipality_multilayer_geojson_db, sync_ibge_bairros_geojson,
         sync_ibge_bairros_geojson_db,
@@ -77,7 +77,7 @@ pub mod fase2 {
         QsaCompanyResult, QsaPartner, QsaSyncReport, fetch_rfb_qsa_for_cnpj,
         sync_qsa_for_contractors, sync_qsa_for_contractors_db,
     };
-    pub use crate::connectors::senado::{
+    pub use crate::connectors::federal_senate::{
         SenadoIngestReport, ingest_senado_mandates, ingest_senado_mandates_db,
     };
     pub use crate::connectors::tse::{import_tse_candidates_csv, import_tse_candidates_csv_db};

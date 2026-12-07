@@ -15,7 +15,7 @@ use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::{
+use crate::common::neighborhood_match::{
     BairroIndex, TargetMunicipalities, TargetMunicipality, find_managing_authority_for_domain_db,
     resolve_target_municipalities_db, slugify,
 };
@@ -55,7 +55,7 @@ pub struct CnesFacility {
     pub lon: Option<f64>,
 }
 
-use crate::common::bairro_match::title_case_pt;
+use crate::common::neighborhood_match::title_case_pt;
 
 fn json_str_or_num(v: Option<&Value>) -> Option<String> {
     match v? {

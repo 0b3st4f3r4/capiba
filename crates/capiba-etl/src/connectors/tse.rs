@@ -19,7 +19,7 @@ use capiba_store::territory_repo::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::csv::{
     decode_cp1252_line as decode_tse_line, digits_only, is_valid_zip_file,
     parse_csv_line_semicolon as parse_tse_csv_line,
@@ -31,7 +31,7 @@ use crate::common::{
     checked_cents_to_x10000, checked_scale_non_negative_x10000, merge_json_objects,
     merge_official_channels_upsert_sql,
 };
-use crate::connectors::camara::{
+use crate::connectors::chamber_deputies::{
     CamaraDeputiesReport, ensure_federal_houses_db, sync_camara_deputies_2022_db,
 };
 use crate::national::orchestrator::find_state_by_uf;

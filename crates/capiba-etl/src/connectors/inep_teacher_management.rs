@@ -31,7 +31,7 @@ use crate::common::http::{
     build_http_client, build_http_client_with_extra_der, source_cache_dir, stream_download_to_cache,
 };
 use crate::common::xlsx::stream_xlsx_first_sheet_rows;
-use crate::connectors::inep_indicadores::{RNP_ICPEDU_CA_SHA256, RNP_ICPEDU_CA_URL};
+use crate::connectors::inep_education_indicators::{RNP_ICPEDU_CA_SHA256, RNP_ICPEDU_CA_URL};
 
 pub const INEP_AFD_2024_URL: &str = "https://download.inep.gov.br/informacoes_estatisticas/indicadores_educacionais/2024/AFD_2024_MUNICIPIOS.zip";
 pub const INEP_ATU_2024_URL: &str = "https://download.inep.gov.br/informacoes_estatisticas/indicadores_educacionais/2024/ATU_2024_MUNICIPIOS.zip";

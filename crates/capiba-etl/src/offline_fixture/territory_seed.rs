@@ -282,7 +282,7 @@ pub fn bairros_for_rpa(rpa_id: &str) -> &'static [&'static str] {
     }
 }
 
-pub use crate::common::bairro_match::slugify;
+pub use crate::common::neighborhood_match::slugify;
 
 #[derive(Debug, Clone)]
 pub struct TerritorySeed {

@@ -1,5 +1,5 @@
-//! Normalização territorial PT-ASCII, geração de slugs, resolução de municípios alvo
-//! e matching de bairros oficiais do IBGE (com suporte recursivo a subárvores RPA -> Bairro).
+//! PT-ASCII territorial normalization, slug generation, target municipality resolution,
+//! and official IBGE neighborhood matching (with recursive RPA -> neighborhood subtrees).
 
 use std::collections::{HashMap, HashSet};
 

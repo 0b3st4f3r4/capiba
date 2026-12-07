@@ -19,7 +19,7 @@ use capiba_store::territory_repo::{count_municipalities_catalog_db, upsert_catal
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::http::build_http_client;
 
 pub const IBGE_ALL_MUNICIPALITIES_URL: &str =
@@ -1999,7 +1999,7 @@ async fn run_national_brazil_etl_in(
 
     // 2.5. Fase 2/3 Nacional: 17.576 Bairros Oficiais IBGE + 81 Senadores Reais + Canais Federais Validados
     let bairros_rep = crate::connectors::ibge::ingest_ibge_official_bairros_db(db, online).await?;
-    let senado_rep = crate::connectors::senado::ingest_senado_mandates_db(db, online).await?;
+    let senado_rep = crate::connectors::federal_senate::ingest_senado_mandates_db(db, online).await?;
     let _ = crate::connectors::channels::seed_verified_federal_channels_db(db)?;
     let _outcomes_recife = crate::connectors::outcomes::sync_outcomes_batch_db(db, online, true).await?;
 

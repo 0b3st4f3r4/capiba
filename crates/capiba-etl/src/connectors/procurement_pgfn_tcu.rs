@@ -1,15 +1,5 @@
-//! Conectores Onda 1 — Compras.gov.br (PNCP Lei 14.133), PGFN Dívida Ativa (SIDA),
-//! TCU Certidões Consolidadas (TCU/CNJ/CEIS/CNEP) e TransfereGov Fundo-a-Fundo & TED (Eixo A).
-//!
-//! Política estrita Zero-PII & Zero Dado Sintético:
-//! - PGFN SIDA: leitura em streaming de ZIP sem estourar RAM, filtrando exclusivamente
-//!   Pessoa Jurídica (CNPJ 14 dígitos, descartando integralmente CPF/PF na leitura),
-//!   com semi-join contra CNPJs presentes no banco + agregados municipais.
-//! - TCU Certidões Consolidadas: consulta apenas CNPJs de 14 dígitos (contratadas e eventuais
-//!   sócios PJ no QSA), com pausa educada de 400ms, registrando achados multi-emissor em `metadata_json`.
-//! - Compras.gov.br 14.133 e TransfereGov Fundo-a-Fundo/TED: respeitam FKs do schema
-//!   (`public_contracts.authority_unit_id`, `contractors.id`, `territory_data_provenance`) sem
-//!   inventar entidades sintéticas quando `niFornecedor` não está disponível no endpoint de compras.
+//! Procurement & fiscal enforcement connectors — Compras.gov.br (Law 14.133), PGFN Active Tax Debt
+//! (SIDA PJ-only), TCU Consolidated Clearances (TCU/CNJ/CEIS/CNEP), and TransfereGov TED/Fund-to-Fund.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -26,7 +16,7 @@ use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::csv::{
     decode_cp1252_line, detect_csv_delimiter, digits_only, is_valid_zip_file,
     normalize_header_key, parse_delimited_line,

@@ -12,7 +12,7 @@ use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde_json::json;
 
-use crate::common::bairro_match::slugify;
+use crate::common::neighborhood_match::slugify;
 use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_db};
 use crate::connectors::cnes::fetch_cnes_public_facilities;
 use crate::connectors::ibge::{

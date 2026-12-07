@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Conector Oficial IBGE Biomas Predominantes por Município 2024 (`parte5 §3.5 [P1]`, Eixo C).
+//! Official IBGE Predominant Municipality Biomes 2024 connector (Axis C).
 //!
-//! Baixa e cacheia `Bioma_Predominante_por_Municipio_2024.csv`, persiste o código ordinal
-//! (`ScaleKind::Ordinal`: `1=Amazônia, 2=Caatinga, 3=Cerrado, 4=Mata Atlântica, 5=Pampa, 6=Pantanal`)
-//! e eventual percentual de área como indicadores diagnósticos estritamente laterais em
-//! `territory_indicators` (`checked_scale_metric_x10000`), além de registrar o nome exato do bioma
-//! em `territory_data_provenance.detail` com `source_code = "ibge_biomas_2024"`, `axis_code = "C"`,
-//! `payload_sha256` e `ProvenanceMeta`.
+//! Persists `ScaleKind::Ordinal` biome codes (`1=Amazônia` .. `6=Pantanal`) and coverage shares
+//! strictly outside `s_vital_ppm`/`s_epi_ppm`/`s_gov_ppm`, with SHA-256 provenance.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
