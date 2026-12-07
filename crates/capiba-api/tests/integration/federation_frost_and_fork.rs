@@ -402,3 +402,146 @@ async fn federation_status_hyparview_2pc_frost_3of5_custody_and_peaceful_fork_ma
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn evo_c04_peaceful_fork_reproducible_boot_without_origin_identity_vault() {
+    use capiba_etl::corpus_bundle::{apply_corpus_bundle, export_corpus_bundle};
+    use capiba_store::db::{init_schema, open_connection, open_identity_connection};
+    use capiba_store::pqc::HybridKeypair;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "capiba_evo_c04_fork_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let node_a_dir = tmp.join("node_a");
+    let node_b_dir = tmp.join("node_b");
+    let bundle_dir = tmp.join("corpus_bundle");
+    std::fs::create_dir_all(&node_a_dir).expect("mkdir a");
+    std::fs::create_dir_all(&node_b_dir).expect("mkdir b");
+
+    let db_a = node_a_dir.join("civic_a.db");
+    let id_a = node_a_dir.join("identity_a.db");
+    let custody_a = node_a_dir.join("custody_a.redb");
+    let static_a = node_a_dir.join("static_a");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let seed_a = "evo-c04-node-a-origin-seed";
+
+    capiba_etl::run_offline_fixture(&db_a, &static_a).expect("fixture a");
+
+    let state_a = AppState::new_with_paths(
+        db_a.clone(),
+        id_a.clone(),
+        custody_a,
+        static_a.clone(),
+        web_dir.clone(),
+        String::from("evo-c04-salt-a-0123456"),
+        String::from("evo-c04-pepper-a-012345"),
+        seed_a,
+    )
+    .expect("state a");
+
+    // Seed a citizen record only inside Node A's isolated IdentityVaultStore
+    {
+        let id_conn_a = open_identity_connection(&id_a).expect("id conn a");
+        id_conn_a
+            .execute(
+                "INSERT INTO citizen_accounts (
+                    id, cpf_hash, cpf_masked, display_name, password_hash,
+                    address_neighborhood, home_territory_id, created_at, updated_at
+                 ) VALUES (
+                    'cit-origin-only', 'hash-origin-only', '***0000**', 'Cidadao Origem',
+                    '$argon2id$dummy', 'Santo Amaro', 'br-pe-recife',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                 )",
+                [],
+            )
+            .expect("seed origin citizen");
+    }
+
+    let app_a = create_router(state_a.clone());
+
+    // 1. Origin exposes signed PQC ForkManifest + lakehouse manifest_sha256_hex
+    let (st_fm, _, fork_res) = send(
+        &app_a,
+        Method::POST,
+        "/api/federation/fork-manifest",
+        &[],
+        Some(json!({
+            "fork_id": "fork-coletivo-sertao-v1",
+            "reason": "Operação autônoma comunitária (Cláusula Pétrea IV)",
+            "apply_refusal": false
+        })),
+    )
+    .await;
+    assert_eq!(st_fm, StatusCode::OK, "fork manifest a: {fork_res}");
+    assert_eq!(fork_res["verified"], true);
+    let manifest_a: ForkManifest =
+        serde_json::from_value(fork_res["manifest"].clone()).expect("manifest dto");
+    let _target_id = manifest_a.verify().expect("PQC ForkManifest valid");
+
+    let (st_lm, _, lh_manifest) =
+        send(&app_a, Method::GET, "/api/lakehouse/manifest", &[], None).await;
+    assert_eq!(st_lm, StatusCode::OK, "lakehouse manifest: {lh_manifest}");
+    let lh_hash = lh_manifest["manifest_sha256_hex"]
+        .as_str()
+        .expect("manifest_sha256_hex");
+    assert_eq!(lh_hash.len(), 64);
+
+    // 2. Export zero-PII corpus_bundle signed with Node A PQC keypair
+    let export = export_corpus_bundle(&db_a, &static_a, &bundle_dir, Some(seed_a))
+        .expect("export corpus bundle");
+    assert!(export.signed_pqc);
+    assert_eq!(export.bundle_sha256.len(), 64);
+
+    // 3. Boot completely isolated Fork Node B without access to Node A's IdentityVaultStore
+    let db_b = node_b_dir.join("civic_b.db");
+    let id_b = node_b_dir.join("identity_b.db");
+    let custody_b = node_b_dir.join("custody_b.redb");
+    let static_b = node_b_dir.join("static_b");
+    std::fs::create_dir_all(&static_b).expect("mkdir static_b");
+    {
+        let conn_b = open_connection(&db_b).expect("open db b");
+        init_schema(&conn_b).expect("init schema b");
+    }
+
+    let kp_a = HybridKeypair::from_seed_material(seed_a).expect("kp a");
+    let applied = apply_corpus_bundle(&db_b, &static_b, &bundle_dir, &[kp_a.public_key_info()])
+        .expect("apply signed corpus bundle on fork");
+    assert!(applied.signature_verified);
+    assert!(!applied.tables_merged.is_empty());
+    assert!(applied.tables_merged.iter().all(|t| t != "citizen_accounts"));
+
+    let state_b = AppState::new_with_paths(
+        db_b,
+        id_b.clone(),
+        custody_b,
+        static_b,
+        web_dir,
+        String::from("evo-c04-salt-b-different"),
+        String::from("evo-c04-pepper-b-diff"),
+        "evo-c04-node-b-independent-seed",
+    )
+    .expect("state b");
+    let app_b = create_router(state_b);
+
+    let (st_hb, _, hb) = send(&app_b, Method::GET, "/api/health", &[], None).await;
+    assert_eq!(st_hb, StatusCode::OK, "fork health: {hb}");
+    assert!(hb["municipalities_catalog_count"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(hb["ledger_valid"], true);
+
+    let (st_lb, _, lb) =
+        send(&app_b, Method::GET, "/api/ledger/verify?full=true", &[], None).await;
+    assert_eq!(st_lb, StatusCode::OK, "fork ledger verify: {lb}");
+    assert_eq!(lb["valid"], true);
+
+    // 4. Confirm Fork Node B's IdentityVaultStore has ZERO citizens from Node A
+    let id_conn_b = open_identity_connection(&id_b).expect("id conn b");
+    let count_b: i64 = id_conn_b
+        .query_row("SELECT COUNT(*) FROM citizen_accounts", [], |r| r.get(0))
+        .expect("count b");
+    assert_eq!(count_b, 0, "Fork node must never inherit origin PII vault");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

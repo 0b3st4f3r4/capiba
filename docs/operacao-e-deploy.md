@@ -396,3 +396,41 @@ Por padrão, o `capiba-api` utiliza **SQLite WAL** (`CAPIBA_OLTP_BACKEND=sqlite`
    CAPIBA_IDENTITY_DATABASE_URL=postgres://capiba:SEGREDO@postgres-pii.interno:5432/capiba_identity
    ```
 3. No boot, `capiba-api` inicializa idempotentemente os schemas PostgreSQL (exceto quando `CAPIBA_NODE_ROLE=read_replica`, onde `CAPIBA_IDENTITY_DATABASE_URL` não é exigida e escritas são recusadas).
+
+---
+
+## 11. Governança de Fork Pacífico (Cláusula Pétrea IV), Rotação PQC e Auditoria Multi-Modelo
+
+### 11.1 Fork Pacífico Independente (`ForkManifest` + `corpus_bundle` sem cofre de identidade)
+
+Qualquer coletivo, conselho setorial ou município pode clonar dados públicos e séries estocológicas de um nó Capiba sem jamais herdar o banco privado de cidadãos (`identity_vault.db` / `CAPIBA_IDENTITY_DATABASE_URL`):
+
+1. **Obter manifestos assinados e inteiros no nó de origem (`POST /api/federation/fork-manifest` + `GET /api/lakehouse/manifest`):**
+   - Chame `POST /api/federation/fork-manifest` com `{"fork_id":"...","reason":"...","apply_refusal":false}` para obter o `ForkManifest` assinado por `ed25519+ml-dsa-65`, e `GET /api/lakehouse/manifest` para conferir o `manifest_sha256_hex` do lakehouse público.
+   - Anote a chave pública exibida (`CAPIBA_TRUSTED_CORPUS_PUBKEYS`) via `GET /api/crypto/public-key` para validação estrita no nó destino.
+2. **Exportar apenas o corpus público cívico (zero PII):**
+   ```bash
+   cargo run -p capiba-etl -- --export-corpus-bundle /srv/capiba/fork_bundle
+   ```
+   O pacote gerado exclui tabelas de `identity`, relatos locais em apuração e qualquer segredo HMAC/Argon2id.
+3. **Subir o nó fork independente com identidade e sementes próprias:**
+   - Gere novas variáveis exclusivas para o nó fork (`CAPIBA_NODE_ID`, `CAPIBA_SIGNING_SEED`, `CAPIBA_IDENTITY_PEPPER`, `CAPIBA_SALT`) e um `identity_vault.db` limpo.
+   - Aplique o corpus verificando criptograficamente a assinatura PQC de origem:
+     ```bash
+     CAPIBA_TRUSTED_CORPUS_PUBKEYS='[...JSON de /api/crypto/public-key do nó de origem...]' \
+       cargo run -p capiba-etl -- --apply-corpus-bundle /srv/capiba/fork_bundle
+     ```
+   - Em seguida, valide `GET /api/health` e `GET /api/ledger/verify?full=true` no novo nó.
+
+### 11.2 Rotação Multi-Época de Chaves PQC (`ed25519+ml-dsa-65`) e Embeddings Locais (`EVO-B13`)
+
+- **Rotação de chave PQC com continuidade histórica:** registre a janela de sequências da época anterior (`valid_from_seq..valid_until_seq`) e a nova época no `audit_ledger` (`event_type = 'pqc_signing_key_epoch'`). A verificação completa em `GET /api/ledger/verify?full=true` e `GET /api/vault/verify/{seal_id}` resolve automaticamente chaves históricas registradas e continua recusando assinaturas de chaves não registradas.
+- **Perfil opcional de embeddings semânticos locais:** configure `CAPIBA_EMBEDDING_PROFILE=ollama_nomic` (ou `ollama_bge_m3` / `lmstudio_local`) quando quiser substituir o fallback lexical (`DeterministicHashEmbedder`) sem enviar documentos para nuvem externa. Quando o `EmbeddingSpec` mudar em relação ao `manifest.json`, `ParquetVectorStore::detect_reindex_needed` sinaliza `reindex_required: true` até a execução explícita da reindexação (`reindex_collection_sync`).
+
+### 11.3 Perfil de Auditoria Adversarial Cruzada Multi-Modelo (`LlmProvider`)
+
+Operadores podem parear provedores heterogêneos já homologados em `crates/capiba-api/src/llm.rs` (por exemplo, consulta primária via nuvem configurada + revisão contraditória local em `ollama` ou `lmstudio`):
+
+1. Execute o parecer primário no harness preservando as 4 travas estocológicas (zero PII, `NoGroundedEvidence -> FdeState::Neither`, `rank_ordinal` não cardinal e travamento estrito de `EmbeddingSpec`).
+2. Submeta os mesmos `SanitizedVectorChunk`s e referências verificadas a um segundo `LlmProvider` independente (ex.: `ollama` local soberano) exigindo identificação de lacunas documentais e contradições.
+3. Preserve o falsificador determinístico e as ressalvas metodológicas imutáveis no dossiê final, sem nunca alterar os índices determinísticos `s_vital`, `s_epi` ou `s_gov`.

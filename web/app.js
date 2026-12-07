@@ -94,7 +94,7 @@ import {
 import { bindVaultEvents } from "./js/vault.js";
 import { bindFederationEvents, loadFederationAndLakehousePanel } from "./js/federation.js";
 import { loadCapibaWasm, verifyWasmAbiHandshake } from "./js/wasm-verifier.js";
-import { bindGlossaryEvents } from "./js/glossary.js";
+import { bindGlossaryEvents, initCivicJourneySelector } from "./js/glossary.js";
 import { bindHeroEcoControls, refreshCityHeroEcoState } from "./js/city-hero-bank.js";
 import { applyRegionalMicrocopy } from "./js/regional-voice.js";
 
@@ -759,6 +759,7 @@ async function init() {
   bindFederationEvents();
   bindMapBrEvents();
   bindGlossaryEvents();
+  initCivicJourneySelector(switchTab);
   bindHeroEcoControls();
   updateHousingFieldsVisibility();
   updateEditHousingFieldsVisibility();

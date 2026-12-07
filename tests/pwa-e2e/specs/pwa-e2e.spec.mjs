@@ -59,6 +59,24 @@ test.describe("Capiba PWA E2E & Accessibility Gate", () => {
       await expect(page.locator(`#panel-${tab}`)).toBeVisible();
     }
 
+    // 3.5 Verify civic journey selector (EVO-C04) via keyboard navigation
+    const btnOsc = page.locator("#journey-btn-osc");
+    const btnFork = page.locator("#journey-btn-fork");
+    const btnCidadao = page.locator("#journey-btn-cidadao");
+    const journeyHint = page.locator("#civic-journey-hint");
+    await expect(btnCidadao).toHaveAttribute("aria-pressed", "true");
+    await btnOsc.focus();
+    await page.keyboard.press("Enter");
+    await expect(btnOsc).toHaveAttribute("aria-pressed", "true");
+    await expect(journeyHint).toContainText(/RACI/i);
+    await btnFork.focus();
+    await page.keyboard.press("Space");
+    await expect(btnFork).toHaveAttribute("aria-pressed", "true");
+    await expect(journeyHint).toContainText(/PQC|Fork Pacífico/i);
+    await btnCidadao.focus();
+    await page.keyboard.press("Enter");
+    await expect(btnCidadao).toHaveAttribute("aria-pressed", "true");
+
     // 4. Open glossary popover including inverse-reporting / methodological guides
     const guideBtn = page.locator("#fab-screen-guide");
     if (await guideBtn.count()) {

@@ -3,6 +3,7 @@
  */
 
 import { escapeHtml, formatMathHtml, normalizeSearchText } from "./format.js";
+import { getTerritoryDivisionLabels, isRegionalVoiceEnabled } from "./regional-voice.js";
 import { state } from "./state.js";
 
 export const GLOSSARY_ENTRIES = [
@@ -158,6 +159,15 @@ export const GLOSSARY_ENTRIES = [
       "Todo indicador público tem denominador, periodicidade e limites de cobertura. As fichas mostram a fonte, o ano-base e evitam confundir variação estatística em cidades pequenas com mudança estrutural.",
     example: "Mortalidade infantil em cidade com menos de 100 nascidos vivos recebe selo de baixa estabilidade.",
     keywords: "ficha metodologica indicadores ideb mortalidade saneamento ano base"
+  },
+  {
+    id: "fork-pacifico",
+    term: "Fork Pacífico (Cláusula Pétrea IV)",
+    shortTitle: "Qualquer coletivo pode clonar os dados públicos com soberania",
+    summary:
+      "Qualquer comunidade ou conselho pode subir um nó Capiba próprio usando o ForkManifest e o corpus_bundle assinado por PQC, levando apenas dados públicos e verificáveis — sem jamais ter acesso ao banco privado de CPF (IdentityVaultStore) do nó de origem.",
+    example: "Um conselho estadual ou coletivo local opera seu próprio servidor independente mantendo trilha Merkle auditável.",
+    keywords: "fork pacifico clausula petrea iv autonomia corpus bundle pqc manifest"
   }
 ];
 
@@ -431,4 +441,87 @@ export function bindGlossaryEvents() {
       }
     }
   });
+}
+
+const JOURNEY_STORAGE_KEY = "capiba:civic-journey";
+
+function describeCivicJourney(profileId) {
+  const uf = state.activeMunicipality?.uf || "";
+  const city = state.activeMunicipality?.name || "";
+  const div = getTerritoryDivisionLabels(uf, city);
+  const regionalOn = isRegionalVoiceEnabled();
+
+  if (profileId === "osc") {
+    return {
+      tab: "reputation",
+      subtab: "overview",
+      glossaryTerm: "raci",
+      hint: regionalOn
+        ? `Jornada OSC / Conselho: acompanhe gargalos reais por ${div.unit}, conselhos setoriais paritários, matriz RACI e contratos S3* para instruir ofícios coletivos sem exposição de menores.`
+        : "Jornada OSC / Conselho: analise gargalos territoriais, matriz RACI e auditorias S3* para embasar ofícios coletivos e proteção institucional."
+    };
+  }
+  if (profileId === "fork") {
+    return {
+      tab: "curation",
+      subtab: "federation",
+      glossaryTerm: "fork-pacifico",
+      hint: "Jornada Auditor / Fork Pacífico: inspecione provas Merkle, épocas de chave PQC (Ed25519+ML-DSA-65) e manifestos de clonagem independente (sem cofre de CPF alheio)."
+    };
+  }
+  return {
+    tab: "territory",
+    subtab: null,
+    glossaryTerm: "piso-leontief",
+    hint: regionalOn
+      ? `Jornada Morador / Território: explore sua cidade por ${div.unit} em 3 frentes (Vida, Memória e Governo) ou registre relatos protegidos pela LGPD mesmo sem internet.`
+      : "Jornada Morador / Território: acompanhe sua vizinhança em 3 frentes simples (Vida, Memória e Governo) e envie relatos protegidos pela LGPD mesmo sem internet."
+  };
+}
+
+export function initCivicJourneySelector(switchTabFn) {
+  if (typeof document === "undefined") return;
+  const bar = document.getElementById("civic-journey-bar");
+  if (!bar) return;
+
+  const buttons = [
+    document.getElementById("journey-btn-cidadao"),
+    document.getElementById("journey-btn-osc"),
+    document.getElementById("journey-btn-fork")
+  ].filter(Boolean);
+  const hintEl = document.getElementById("civic-journey-hint");
+  const glossaryBtn = document.getElementById("journey-glossary-link");
+
+  const applyJourney = (profileId, { navigate = false } = {}) => {
+    const valid = profileId === "osc" || profileId === "fork" ? profileId : "cidadao";
+    const meta = describeCivicJourney(valid);
+    for (const btn of buttons) {
+      btn.setAttribute("aria-pressed", btn.dataset.journey === valid ? "true" : "false");
+    }
+    if (hintEl) hintEl.textContent = meta.hint;
+    if (glossaryBtn) glossaryBtn.setAttribute("data-glossary-term", meta.glossaryTerm);
+    try {
+      window.localStorage?.setItem(JOURNEY_STORAGE_KEY, valid);
+    } catch {
+      // ignore private storage restrictions
+    }
+    if (navigate && typeof switchTabFn === "function") {
+      switchTabFn(meta.tab, meta.subtab ? { subtab: meta.subtab } : undefined);
+    }
+  };
+
+  let saved = "cidadao";
+  try {
+    const raw = window.localStorage?.getItem(JOURNEY_STORAGE_KEY);
+    if (raw === "osc" || raw === "fork" || raw === "cidadao") saved = raw;
+  } catch {
+    saved = "cidadao";
+  }
+  applyJourney(saved, { navigate: false });
+
+  for (const btn of buttons) {
+    btn.addEventListener("click", () => {
+      applyJourney(btn.dataset.journey || "cidadao", { navigate: true });
+    });
+  }
 }
