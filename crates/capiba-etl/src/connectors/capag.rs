@@ -54,6 +54,9 @@ pub struct CapagRecord {
     pub ind2_poupanca: Option<f64>,
     pub ind3_liquidez: Option<f64>,
     pub ranking_cconf: Option<f64>,
+    /// Nota ordinal ICF (A=5, B=4, C=3, D=2, E=1) — estritamente `ScaleKind::Ordinal` (nunca multiplicador cardinal de variância).
+    pub icf_grade: Option<f64>,
+    pub icf_sem_nota_flag: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +95,34 @@ pub fn capag_grade_plus_flag(grade: &str) -> Option<f64> {
         "A+" | "B+" => Some(1.0),
         "A" | "B" | "C" | "D" => Some(0.0),
         _ => None,
+    }
+}
+
+/// Converte nota oficial ICF (Qualidade da Informação Contábil e Fiscal — `A..=E` ou `Aicf..=Eicf`)
+/// para escala estritamente ordinal `ScaleKind::Ordinal` (`5.0..=1.0`, `unit = "nota_ordinal_1_5"`).
+/// Nunca deve ser usada como multiplicador cardinal de variância ou média aritmética.
+pub fn icf_grade_to_ordinal(raw: &str) -> Option<f64> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "A" | "AICF" => Some(5.0),
+        "B" | "BICF" => Some(4.0),
+        "C" | "CICF" => Some(3.0),
+        "D" | "DICF" => Some(2.0),
+        "E" | "EICF" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Retorna `1.0` quando ICF é explicitamente `"Sem ICF"`, `0.0` quando há nota ordinal (`A..=E`),
+/// e `None` quando a coluna está ausente, vazia, `"n.d."` ou contém score numérico legado.
+pub fn icf_sem_nota_flag(raw: &str) -> Option<f64> {
+    if icf_grade_to_ordinal(raw).is_some() {
+        return Some(0.0);
+    }
+    let norm = normalize_pt_ascii(raw);
+    if norm == "sem icf" || norm == "sem_icf" || norm == "semicf" {
+        Some(1.0)
+    } else {
+        None
     }
 }
 
@@ -143,6 +174,13 @@ pub(crate) fn parse_capag_municipios_rows(rows: &[Vec<String>]) -> Vec<CapagReco
     let i_i2 = find_col(|k| k == "indicador_2" || k.contains("indicador_2_"));
     let i_i3 = find_col(|k| k == "indicador_3" || k.contains("indicador_3_"));
     let i_cconf = find_col(|k| k.contains("ranking_da_cconf") || k.contains("cconf"));
+    let i_icf = find_col(|k| {
+        k == "icf"
+            || k.contains("ranking_icf")
+            || k.contains("nota_icf")
+            || k.contains("qualidade_da_informacao_contabil")
+    })
+    .or(i_cconf);
 
     let mut out = Vec::new();
     for row in rows.iter().skip(hdr_idx + 1) {
@@ -154,6 +192,7 @@ pub(crate) fn parse_capag_municipios_rows(rows: &[Vec<String>]) -> Vec<CapagReco
             continue;
         }
         let grade = get(i_capag).unwrap_or("n.d.").trim().to_owned();
+        let raw_icf = get(i_icf).unwrap_or("");
         out.push(CapagRecord {
             ibge_or_uf: ibge,
             capag_score: capag_grade_to_score(&grade),
@@ -164,6 +203,8 @@ pub(crate) fn parse_capag_municipios_rows(rows: &[Vec<String>]) -> Vec<CapagReco
             ind2_poupanca: parse_pt_number(get(i_i2)),
             ind3_liquidez: parse_pt_number(get(i_i3)),
             ranking_cconf: parse_pt_number(get(i_cconf)),
+            icf_grade: icf_grade_to_ordinal(raw_icf),
+            icf_sem_nota_flag: icf_sem_nota_flag(raw_icf),
         });
     }
     out
@@ -191,6 +232,13 @@ pub(crate) fn parse_capag_estados_csv(raw_bytes: &[u8]) -> Vec<CapagRecord> {
     let i_i1 = find_col(|k| k.contains("indicador_1"));
     let i_i2 = find_col(|k| k.contains("indicador_2"));
     let i_i3 = find_col(|k| k.contains("indicador_3"));
+    let i_icf = find_col(|k| {
+        k == "icf"
+            || k.contains("ranking_icf")
+            || k.contains("nota_icf")
+            || k.contains("ranking_da_cconf")
+            || k.contains("qualidade_da_informacao_contabil")
+    });
 
     let mut out = Vec::new();
     for line in lines {
@@ -213,6 +261,7 @@ pub(crate) fn parse_capag_estados_csv(raw_bytes: &[u8]) -> Vec<CapagRecord> {
             continue;
         };
         let grade = get(i_capag).unwrap_or("n.d.").to_owned();
+        let raw_icf = get(i_icf).unwrap_or("");
         out.push(CapagRecord {
             ibge_or_uf: uf,
             capag_score: capag_grade_to_score(&grade),
@@ -223,6 +272,8 @@ pub(crate) fn parse_capag_estados_csv(raw_bytes: &[u8]) -> Vec<CapagRecord> {
             ind2_poupanca: parse_pt_number(get(i_i2)),
             ind3_liquidez: parse_pt_number(get(i_i3)),
             ranking_cconf: None,
+            icf_grade: icf_grade_to_ordinal(raw_icf),
+            icf_sem_nota_flag: icf_sem_nota_flag(raw_icf),
         });
     }
     out
@@ -840,6 +891,8 @@ pub fn persist_capag_records_with_datalake_db(
                 ("capag_indicador_2_poupanca", rec.ind2_poupanca, "ratio"),
                 ("capag_indicador_3_liquidez", rec.ind3_liquidez, "ratio"),
                 ("capag_ranking_cconf", rec.ranking_cconf, "nota"),
+                ("siconfi_icf_grade_ordinal", rec.icf_grade, "nota_ordinal_1_5"),
+                ("siconfi_icf_sem_nota_flag", rec.icf_sem_nota_flag, "flag"),
             ] {
                 if let Some(scaled) = val_opt.and_then(checked_scale_metric_x10000) {
                     tx.execute(
@@ -980,6 +1033,8 @@ pub fn persist_capag_records_with_datalake_db(
                 ("capag_indicador_1_endividamento", st.ind1_endividamento, "ratio"),
                 ("capag_indicador_2_poupanca", st.ind2_poupanca, "ratio"),
                 ("capag_indicador_3_liquidez", st.ind3_liquidez, "ratio"),
+                ("siconfi_icf_grade_ordinal", st.icf_grade, "nota_ordinal_1_5"),
+                ("siconfi_icf_sem_nota_flag", st.icf_sem_nota_flag, "flag"),
             ] {
                 if let Some(scaled) = val_opt.and_then(checked_scale_metric_x10000) {
                     tx.execute(
@@ -1274,6 +1329,8 @@ mod tests {
             ind2_poupanca: None,
             ind3_liquidez: None,
             ranking_cconf: None,
+            icf_grade: None,
+            icf_sem_nota_flag: None,
         }];
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
         db.init_schema().expect("schema");
@@ -1389,5 +1446,155 @@ mod tests {
             .get_string(0)
             .unwrap();
         assert_eq!(olinda_status, "source_unavailable");
+    }
+
+    #[test]
+    fn parses_and_persists_siconfi_icf_ordinal_grades_and_sem_icf_flag() {
+        assert_eq!(icf_grade_to_ordinal("A"), Some(5.0));
+        assert_eq!(icf_grade_to_ordinal("B"), Some(4.0));
+        assert_eq!(icf_grade_to_ordinal("C"), Some(3.0));
+        assert_eq!(icf_grade_to_ordinal("D"), Some(2.0));
+        assert_eq!(icf_grade_to_ordinal("E"), Some(1.0));
+        assert_eq!(icf_grade_to_ordinal("Aicf"), Some(5.0));
+        assert_eq!(icf_grade_to_ordinal("Bicf"), Some(4.0));
+        assert_eq!(icf_grade_to_ordinal("Cicf"), Some(3.0));
+        assert_eq!(icf_grade_to_ordinal("Dicf"), Some(2.0));
+        assert_eq!(icf_grade_to_ordinal("Eicf"), Some(1.0));
+        assert_eq!(icf_grade_to_ordinal("Sem ICF"), None);
+        assert_eq!(icf_grade_to_ordinal(""), None);
+        assert_eq!(icf_grade_to_ordinal("n.d."), None);
+        assert_eq!(icf_grade_to_ordinal("98,5"), None);
+
+        assert_eq!(icf_sem_nota_flag("Aicf"), Some(0.0));
+        assert_eq!(icf_sem_nota_flag("E"), Some(0.0));
+        assert_eq!(icf_sem_nota_flag("Sem ICF"), Some(1.0));
+        assert_eq!(icf_sem_nota_flag(""), None);
+        assert_eq!(icf_sem_nota_flag("n.d."), None);
+        assert_eq!(icf_sem_nota_flag("98,5"), None);
+
+        // Testa tanto coluna real 2026 ("Ranking da CCONF" com "Bicf"/"Sem ICF") quanto coluna explícita "ICF"
+        let xlsx_rows = vec![
+            vec![
+                String::from("Código Município Completo"),
+                String::from("Ranking da CCONF"),
+                String::from("CAPAG"),
+            ],
+            vec![
+                String::from("2611606"),
+                String::from("Aicf"),
+                String::from("A"),
+            ],
+            vec![
+                String::from("2609600"),
+                String::from("Sem ICF"),
+                String::from("C"),
+            ],
+            vec![
+                String::from("2607901"),
+                String::from("n.d."),
+                String::from("B"),
+            ],
+        ];
+        let mun_recs = parse_capag_municipios_rows(&xlsx_rows);
+        assert_eq!(mun_recs.len(), 3);
+        assert_eq!(mun_recs[0].icf_grade, Some(5.0));
+        assert_eq!(mun_recs[0].icf_sem_nota_flag, Some(0.0));
+        assert_eq!(mun_recs[1].icf_grade, None);
+        assert_eq!(mun_recs[1].icf_sem_nota_flag, Some(1.0));
+        assert_eq!(mun_recs[2].icf_grade, None);
+        assert_eq!(mun_recs[2].icf_sem_nota_flag, None);
+
+        // Coluna explícita ICF sobrepõe-se ao score numérico em Ranking da CCONF
+        let xlsx_explicit = vec![
+            vec![
+                String::from("Código Município Completo"),
+                String::from("Ranking da CCONF"),
+                String::from("ICF"),
+                String::from("CAPAG"),
+            ],
+            vec![
+                String::from("3550308"),
+                String::from("96,2"),
+                String::from("E"),
+                String::from("B"),
+            ],
+        ];
+        let sp_recs = parse_capag_municipios_rows(&xlsx_explicit);
+        assert_eq!(sp_recs[0].ranking_cconf, Some(96.2));
+        assert_eq!(sp_recs[0].icf_grade, Some(1.0));
+        assert_eq!(sp_recs[0].icf_sem_nota_flag, Some(0.0));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                        ('br-pe-jaboatao', 'br-pe', 'municipality', 'Jaboatão', '2607901', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        persist_capag_records_with_datalake_db(
+            &db,
+            &mun_recs,
+            &[],
+            &[],
+            "sha-icf-test",
+            CAPAG_MUN_FALLBACK_URL,
+        )
+        .expect("persist icf");
+
+        let recife_icf = db
+            .query_opt(
+                "SELECT metric_value_x10000, unit FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'siconfi_icf_grade_ordinal'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(recife_icf.get_i64(0).unwrap(), 50_000);
+        assert_eq!(recife_icf.get_string(1).unwrap(), "nota_ordinal_1_5");
+
+        let recife_sem = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'siconfi_icf_sem_nota_flag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(recife_sem, 0);
+
+        let olinda_sem = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-olinda' AND metric_key = 'siconfi_icf_sem_nota_flag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(olinda_sem, 10_000);
+
+        let olinda_grade_cnt: i64 = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territory_indicators
+                 WHERE territory_id = 'br-pe-olinda' AND metric_key = 'siconfi_icf_grade_ordinal'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(olinda_grade_cnt, 0);
     }
 }

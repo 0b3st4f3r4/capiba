@@ -578,6 +578,26 @@ pub struct SiconfiRgfMetrics {
     pub is_provisional: bool,
     pub despesa_pessoal_rcl_pct: Option<f64>,
     pub dcl_rcl_pct: Option<f64>,
+    pub rgf_05: Option<(SiconfiRgf05Metrics, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiconfiRreo07Summary {
+    pub fiscal_year: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+    pub rp_proc_pagar_cents: Option<i128>,
+    pub rp_nao_proc_pagar_cents: Option<i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiconfiRgf05Metrics {
+    pub fiscal_year: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+    pub caixa_bruta_cents: Option<i128>,
+    pub obrigacoes_fin_cents: Option<i128>,
+    pub caixa_liquida_cents: Option<i128>,
 }
 
 fn current_utc_year() -> i64 {
@@ -860,6 +880,248 @@ pub(crate) fn parse_siconfi_rgf_metrics(
         is_provisional,
         despesa_pessoal_rcl_pct: dtp_pct,
         dcl_rcl_pct: dcl_pct,
+        rgf_05: None,
+    }))
+}
+
+fn rreo_07_conta_priority(conta_norm: &str) -> u8 {
+    if conta_norm.starts_with("total iii") || conta_norm == "total" {
+        4
+    } else if conta_norm.contains("exceto intra-orcamentarios") {
+        3
+    } else if conta_norm == "poder executivo" {
+        2
+    } else if conta_norm.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Interpreta o payload JSON do `RREO-Anexo 07` (Demonstrativo dos Restos a Pagar) em centavos `i128` exatos.
+pub(crate) fn parse_siconfi_rreo_07_summary(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    current_year: i64,
+) -> Result<Option<SiconfiRreo07Summary>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RREO-07: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut proc_best: Option<(u8, i128)> = None;
+    let mut nao_proc_best: Option<(u8, i128)> = None;
+    let mut saw_proc_section = false;
+    let mut saw_nao_proc_section = false;
+
+    for it in items {
+        let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("").trim();
+        if cod.starts_with("RestosAPagarProcessados") {
+            saw_proc_section = true;
+        } else if cod.starts_with("RestosAPagarNaoProcessados") {
+            saw_nao_proc_section = true;
+        }
+
+        let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
+        let prio = rreo_07_conta_priority(&conta_norm);
+        if prio == 0 {
+            continue;
+        }
+        let Some(cents) = json_value_to_cents(it.get("valor")) else {
+            continue;
+        };
+
+        if cod == "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar"
+            && proc_best.is_none_or(|(p, _)| prio > p)
+        {
+            proc_best = Some((prio, cents));
+        } else if cod == "RestosAPagarNaoProcessadosAPagar"
+            && nao_proc_best.is_none_or(|(p, _)| prio > p)
+        {
+            nao_proc_best = Some((prio, cents));
+        }
+    }
+
+    let rp_proc_pagar_cents = proc_best
+        .map(|(_, c)| c)
+        .or(if saw_proc_section { Some(0) } else { None });
+    let rp_nao_proc_pagar_cents = nao_proc_best
+        .map(|(_, c)| c)
+        .or(if saw_nao_proc_section { Some(0) } else { None });
+
+    if rp_proc_pagar_cents.is_none() && rp_nao_proc_pagar_cents.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(SiconfiRreo07Summary {
+        fiscal_year: year,
+        reference_period: format!("{year}-B{periodo}"),
+        is_provisional: periodo < 6 || year > current_year,
+        rp_proc_pagar_cents,
+        rp_nao_proc_pagar_cents,
+    }))
+}
+
+fn rgf_05_conta_priority(conta_norm: &str) -> u8 {
+    if conta_norm.starts_with("total iv") || conta_norm == "total" {
+        3
+    } else if conta_norm.starts_with("total dos recursos nao vinculados") {
+        2
+    } else if conta_norm.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+fn update_best_cents(slot: &mut Option<(u8, i128)>, prio: u8, cents: i128) {
+    if slot.is_none_or(|(p, _)| prio > p) {
+        *slot = Some((prio, cents));
+    }
+}
+
+/// Interpreta o payload JSON do `RGF-Anexo 05` (Disponibilidade de Caixa e Restos a Pagar, LRF art. 42)
+/// em centavos `i128` exatos, filtrando Poder Executivo (`co_poder = E`) quando preenchido.
+pub(crate) fn parse_siconfi_rgf_05_metrics(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    periodicidade: &str,
+    current_year: i64,
+) -> Result<Option<SiconfiRgf05Metrics>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RGF-05: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut caixa_bruta: Option<(u8, i128)> = None;
+    let mut caixa_liq_apos_rp: Option<(u8, i128)> = None;
+    let mut caixa_liq_antes_rp: Option<(u8, i128)> = None;
+    let mut explicit_obrig: Option<(u8, i128)> = None;
+    let mut rp_proc_ant: Option<(u8, i128)> = None;
+    let mut rp_proc_ex: Option<(u8, i128)> = None;
+    let mut rp_nao_proc_ant: Option<(u8, i128)> = None;
+    let mut demais_obrig: Option<(u8, i128)> = None;
+    let mut rp_nao_proc_ex: Option<(u8, i128)> = None;
+
+    for it in items {
+        if let Some(co_poder) = it
+            .get("co_poder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !co_poder.eq_ignore_ascii_case("E")
+        {
+            continue;
+        }
+        if let Some(inst) = it
+            .get("instituicao")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_executive_siconfi_institution(inst)
+        {
+            continue;
+        }
+        let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
+        let prio = rgf_05_conta_priority(&conta_norm);
+        if prio == 0 {
+            continue;
+        }
+        let Some(cents) = json_value_to_cents(it.get("valor")) else {
+            continue;
+        };
+        let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("").trim();
+        match cod {
+            "DisponibilidadeDeCaixaBruta" => update_best_cents(&mut caixa_bruta, prio, cents),
+            "DisponibilidadeDeCaixaLiquidaAposRP" => {
+                update_best_cents(&mut caixa_liq_apos_rp, prio, cents);
+            }
+            "DisponibilidadeDeCaixaLiquida" => {
+                update_best_cents(&mut caixa_liq_antes_rp, prio, cents);
+            }
+            "ObrigacoesFinanceiras" => update_best_cents(&mut explicit_obrig, prio, cents),
+            "RestosAPagarLiquidadosENaoPagosDeExerciciosAnteriores" => {
+                update_best_cents(&mut rp_proc_ant, prio, cents);
+            }
+            "RestosAPagarLiquidadosENaoPagosDoExercicio" => {
+                update_best_cents(&mut rp_proc_ex, prio, cents);
+            }
+            "RestosAPagarEmpenhadosENaoLiquidadosDeExerciciosAnteriores" => {
+                update_best_cents(&mut rp_nao_proc_ant, prio, cents);
+            }
+            "DemaisObrigacoesFinanceiras" => update_best_cents(&mut demais_obrig, prio, cents),
+            "RestosAPagarEmpenhadosENaoLiquidadosDoExercicio" => {
+                update_best_cents(&mut rp_nao_proc_ex, prio, cents);
+            }
+            _ => {}
+        }
+    }
+
+    let caixa_bruta_cents = caixa_bruta.map(|(_, c)| c);
+    let caixa_liquida_cents = caixa_liq_apos_rp
+        .or(caixa_liq_antes_rp)
+        .map(|(_, c)| c);
+
+    let obrigacoes_fin_cents = if let Some((_, c)) = explicit_obrig {
+        Some(c)
+    } else if rp_proc_ant.is_some()
+        || rp_proc_ex.is_some()
+        || rp_nao_proc_ant.is_some()
+        || demais_obrig.is_some()
+        || rp_nao_proc_ex.is_some()
+    {
+        let mut sum: Option<i128> = Some(0);
+        let include_h = caixa_liq_apos_rp.is_some() || caixa_liq_antes_rp.is_none();
+        let parts = [
+            rp_proc_ant.map(|(_, c)| c),
+            rp_proc_ex.map(|(_, c)| c),
+            rp_nao_proc_ant.map(|(_, c)| c),
+            demais_obrig.map(|(_, c)| c),
+            if include_h {
+                rp_nao_proc_ex.map(|(_, c)| c)
+            } else {
+                None
+            },
+        ];
+        for c in parts.into_iter().flatten() {
+            sum = sum.and_then(|acc| acc.checked_add(c));
+        }
+        sum
+    } else if caixa_bruta_cents.is_some() && caixa_liquida_cents.is_some() {
+        Some(0)
+    } else {
+        None
+    };
+
+    if caixa_bruta_cents.is_none()
+        && obrigacoes_fin_cents.is_none()
+        && caixa_liquida_cents.is_none()
+    {
+        return Ok(None);
+    }
+
+    let is_provisional = match periodicidade {
+        "S" => periodo < 2 || year > current_year,
+        _ => periodo < 3 || year > current_year,
+    };
+
+    Ok(Some(SiconfiRgf05Metrics {
+        fiscal_year: year,
+        reference_period: format!("{year}-{periodicidade}{periodo}"),
+        is_provisional,
+        caixa_bruta_cents,
+        obrigacoes_fin_cents,
+        caixa_liquida_cents,
     }))
 }
 
@@ -1176,6 +1438,7 @@ async fn fetch_siconfi_extrato_entregas(
 pub struct RreoYearBundle {
     pub rows: Vec<SiconfiRreoLoaRow>,
     pub summary_01: Option<SiconfiRreo01Summary>,
+    pub summary_07: Option<(SiconfiRreo07Summary, String)>,
     pub source_url: String,
     pub payload_sha256: String,
     pub reference_period: String,
@@ -1257,7 +1520,7 @@ async fn fetch_siconfi_rreo_year_with_client(
             continue;
         }
 
-        // Consulta também RREO-Anexo 01 para o mesmo exercício/bimestre.
+        // Consulta também RREO-Anexo 01 e RREO-Anexo 07 para o mesmo exercício/bimestre.
         let url_01 = format!(
             "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo={periodo}&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2001&id_ente={ibge_code}"
         );
@@ -1272,6 +1535,20 @@ async fn fetch_siconfi_rreo_year_with_client(
             _ => None,
         };
 
+        let url_07 = format!(
+            "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo={periodo}&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2007&id_ente={ibge_code}"
+        );
+        let summary_07 = match get_bytes_with_retry(client, &url_07, &[], 1).await {
+            Ok((st, b7)) if (200..300).contains(&st) => {
+                combined.extend_from_slice(&b7);
+                parse_siconfi_rreo_07_summary(&b7, year, periodo, current_year)
+                    .ok()
+                    .flatten()
+                    .map(|s| (s, url_07))
+            }
+            _ => None,
+        };
+
         let ref_period = rows[0].reference_period.clone();
         let is_prov = rows[0].is_provisional;
         let cnt = rows.len();
@@ -1279,6 +1556,7 @@ async fn fetch_siconfi_rreo_year_with_client(
             items: RreoYearBundle {
                 rows,
                 summary_01,
+                summary_07,
                 source_url: url_02.clone(),
                 payload_sha256: sha256_hex(&combined),
                 reference_period: ref_period.clone(),
@@ -1378,13 +1656,26 @@ async fn fetch_siconfi_rgf_year_with_client(
         let Ok(parsed) = parse_siconfi_rgf_metrics(&bytes, year, num, per, current_year) else {
             continue;
         };
-        if let Some(metrics) = parsed {
+        if let Some(mut metrics) = parsed {
+            // Consulta RGF-Anexo 05 (Disponibilidade de Caixa × RP) no mesmo período; falha/omissão é ignorada sem quebrar RGF-01.
+            let url_05 = format!(
+                "{SICONFI_RGF_BASE}?an_exercicio={year}&in_periodicidade={per}&nr_periodo={num}&co_tipo_demonstrativo=RGF&no_anexo=RGF-Anexo%2005&co_poder=E&id_ente={ibge_code}"
+            );
+            let mut combined = bytes;
+            if let Ok((st5, b5)) = get_bytes_with_retry(client, &url_05, &[], 1).await
+                && (200..300).contains(&st5)
+                && let Ok(Some(m05)) = parse_siconfi_rgf_05_metrics(&b5, year, num, per, current_year)
+            {
+                combined.extend_from_slice(&b5);
+                metrics.rgf_05 = Some((m05, url_05));
+            }
+            let combined_hash = sha256_hex(&combined);
             let ref_p = metrics.reference_period.clone();
             return OfficialFetchOutcome::Ingested {
                 items: metrics,
                 reference_year: Some(year),
                 source_url: url,
-                payload_sha256: hash,
+                payload_sha256: combined_hash,
                 detail: format!("SICONFI RGF Poder Executivo ({ref_p}) ingerido."),
             };
         }
@@ -1532,6 +1823,35 @@ fn upsert_indicator_with_meta_db(
     let Some(scaled) = checked_scale_metric_x10000(value) else {
         return Ok(());
     };
+    upsert_scaled_indicator_with_meta_db(
+        tx,
+        territory_id,
+        metric_key,
+        scaled,
+        unit,
+        reference_year,
+        source_name,
+        source_url,
+        is_provisional,
+        reference_period,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_scaled_indicator_with_meta_db(
+    tx: &impl SqlExec,
+    territory_id: &str,
+    metric_key: &str,
+    scaled: i64,
+    unit: &str,
+    reference_year: i64,
+    source_name: &str,
+    source_url: &str,
+    is_provisional: bool,
+    reference_period: &str,
+    now: &str,
+) -> StoreResult<()> {
     tx.execute(
         INDICATOR_WITH_META_UPSERT_SQL,
         &[
@@ -1548,6 +1868,40 @@ fn upsert_indicator_with_meta_db(
         ],
     )?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_cents_metrics_with_meta_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    pairs: &[(&str, Option<i128>)],
+    fiscal_year: i64,
+    source_name: &str,
+    source_url: &str,
+    is_provisional: bool,
+    reference_period: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let mut cnt = 0_usize;
+    for &(key, cents_opt) in pairs {
+        if let Some(scaled) = cents_opt.and_then(checked_cents_to_x10000) {
+            upsert_scaled_indicator_with_meta_db(
+                tx,
+                mun_tid,
+                key,
+                scaled,
+                "BRL",
+                fiscal_year,
+                source_name,
+                source_url,
+                is_provisional,
+                reference_period,
+                now,
+            )?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
 }
 
 pub fn persist_siconfi_rreo_01_indicators_db(
@@ -1620,6 +1974,53 @@ pub fn persist_siconfi_rgf_indicators_db(
         }
     }
     Ok(cnt)
+}
+
+pub fn persist_siconfi_rreo_07_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    s: &SiconfiRreo07Summary,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    persist_cents_metrics_with_meta_db(
+        tx,
+        mun_tid,
+        &[
+            ("siconfi_rreo07_rp_proc_pagar_brl", s.rp_proc_pagar_cents),
+            ("siconfi_rreo07_rp_nao_proc_pagar_brl", s.rp_nao_proc_pagar_cents),
+        ],
+        s.fiscal_year,
+        "Tesouro Nacional — SICONFI (RREO Anexo 07 Oficial)",
+        source_url,
+        s.is_provisional,
+        &s.reference_period,
+        now,
+    )
+}
+
+pub fn persist_siconfi_rgf_05_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    m: &SiconfiRgf05Metrics,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    persist_cents_metrics_with_meta_db(
+        tx,
+        mun_tid,
+        &[
+            ("siconfi_rgf05_caixa_bruta_brl", m.caixa_bruta_cents),
+            ("siconfi_rgf05_obrigacoes_fin_brl", m.obrigacoes_fin_cents),
+            ("siconfi_rgf05_caixa_liquida_brl", m.caixa_liquida_cents),
+        ],
+        m.fiscal_year,
+        "Tesouro Nacional — SICONFI (RGF Anexo 05 Oficial)",
+        source_url,
+        m.is_provisional,
+        &m.reference_period,
+        now,
+    )
 }
 
 /// Persiste métricas laterais de entrega SICONFI (`siconfi_retificacoes_count` e `siconfi_atraso_entrega_dias`),
@@ -2643,6 +3044,16 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                                         &now,
                                     )?;
                             }
+                            if let Some((ref s7, ref url_07)) = b.summary_07 {
+                                report.rreo_01_indicators_upserted +=
+                                    persist_siconfi_rreo_07_indicators_db(
+                                        tx,
+                                        tid,
+                                        s7,
+                                        url_07,
+                                        &now,
+                                    )?;
+                            }
                         }
                         for (ie_rows, ie_url) in dca_ie_items {
                             let _ = persist_siconfi_loa_rows_db(tx, tid, ie_rows, ie_url, &now)?;
@@ -2699,6 +3110,16 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         for m in items {
                             report.rgf_indicators_upserted +=
                                 persist_siconfi_rgf_indicators_db(tx, tid, m, source_url, &now)?;
+                            if let Some((ref m05, ref url_05)) = m.rgf_05 {
+                                report.rgf_indicators_upserted +=
+                                    persist_siconfi_rgf_05_indicators_db(
+                                        tx,
+                                        tid,
+                                        m05,
+                                        url_05,
+                                        &now,
+                                    )?;
+                            }
                         }
                         report.rgf_municipalities_ingested += 1;
                         let latest = items.iter().max_by_key(|m| m.fiscal_year).unwrap();
@@ -3267,6 +3688,126 @@ mod tests {
             .unwrap();
         assert_eq!(ret_val, 30_000);
         assert_eq!(atr_val, 100_000);
+    }
+
+    #[test]
+    fn parses_and_persists_rreo_07_and_rgf_05_exact_cents_and_provisional() {
+        // 1. RREO Anexo 07 com valores em string e float + seleção de TOTAL (III) sem dupla contagem
+        let rreo07_json = br#"{
+            "items": [
+                {"cod_conta":"RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar","conta":"PODER EXECUTIVO","coluna":"Saldo e = (a+ b) - (c + d)","valor":31493408.01},
+                {"cod_conta":"RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar","conta":"PODER LEGISLATIVO","coluna":"Saldo e = (a+ b) - (c + d)","valor":100000.00},
+                {"cod_conta":"RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar","conta":"TOTAL (III) = (I + II)","coluna":"Saldo e = (a+ b) - (c + d)","valor":"31593408.01"},
+                {"cod_conta":"RestosAPagarNaoProcessadosAPagar","conta":"PODER EXECUTIVO","coluna":"Saldo k = (f + g) - (i + j)","valor":1223559.65},
+                {"cod_conta":"RestosAPagarNaoProcessadosAPagar","conta":"TOTAL (III) = (I + II)","coluna":"Saldo k = (f + g) - (i + j)","valor":1374779.44}
+            ]
+        }"#;
+        let s7 = parse_siconfi_rreo_07_summary(rreo07_json, 2024, 6, 2026)
+            .expect("rreo07")
+            .expect("some rreo07");
+        assert_eq!(s7.rp_proc_pagar_cents, Some(3_159_340_801));
+        assert_eq!(s7.rp_nao_proc_pagar_cents, Some(137_477_944));
+        assert!(!s7.is_provisional);
+        assert_eq!(s7.reference_period, "2024-B6");
+
+        // RREO Anexo 07 onde saldos a pagar são 0 e omitidos pela API (apenas linhas de inscritos/pagos)
+        let rreo07_zero = br#"{
+            "items": [
+                {"cod_conta":"RestosAPagarProcessadosENaoProcessadosLiquidadosPagos","conta":"TOTAL (III) = (I + II)","valor":1000.00},
+                {"cod_conta":"RestosAPagarNaoProcessadosPagos","conta":"TOTAL (III) = (I + II)","valor":500.00}
+            ]
+        }"#;
+        let s7_z = parse_siconfi_rreo_07_summary(rreo07_zero, 2026, 2, 2026)
+            .expect("rreo07 zero")
+            .expect("some rreo07 zero");
+        assert_eq!(s7_z.rp_proc_pagar_cents, Some(0));
+        assert_eq!(s7_z.rp_nao_proc_pagar_cents, Some(0));
+        assert!(s7_z.is_provisional);
+
+        // 2. RGF Anexo 05 com insuficiência de caixa negativa (LRF art. 42) e filtro co_poder=E
+        let rgf05_json = r#"{
+            "items": [
+                {"co_poder":"L","instituicao":"Câmara Municipal","cod_conta":"DisponibilidadeDeCaixaBruta","conta":"TOTAL (IV) = (I + II + III)","valor":999999.00},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DisponibilidadeDeCaixaBruta","conta":"Recursos Não Vinculados de Impostos","valor":-2000.00},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DisponibilidadeDeCaixaBruta","conta":"TOTAL (IV) = (I + II + III)","valor":76700735.34},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"RestosAPagarLiquidadosENaoPagosDeExerciciosAnteriores","conta":"TOTAL (IV) = (I + II + III)","valor":3105866.87},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"RestosAPagarLiquidadosENaoPagosDoExercicio","conta":"TOTAL (IV) = (I + II + III)","valor":62475115.17},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DemaisObrigacoesFinanceiras","conta":"TOTAL (IV) = (I + II + III)","valor":20663884.46},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"RestosAPagarEmpenhadosENaoLiquidadosDoExercicio","conta":"TOTAL (IV) = (I + II + III)","valor":3432024.66},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DisponibilidadeDeCaixaLiquidaAposRP","conta":"TOTAL (IV) = (I + II + III)","valor":-12976155.82}
+            ]
+        }"#
+        .as_bytes();
+        let m05 = parse_siconfi_rgf_05_metrics(rgf05_json, 2026, 2, "Q", 2026)
+            .expect("rgf05")
+            .expect("some rgf05");
+        assert_eq!(m05.caixa_bruta_cents, Some(7_670_073_534));
+        assert_eq!(m05.obrigacoes_fin_cents, Some(8_967_689_116));
+        assert_eq!(m05.caixa_liquida_cents, Some(-1_297_615_582));
+        assert!(m05.is_provisional);
+        assert_eq!(m05.reference_period, "2026-Q2");
+
+        // Payload vazio retorna Ok(None) graciosamente
+        assert_eq!(
+            parse_siconfi_rreo_07_summary(br#"{"items":[]}"#, 2024, 6, 2026).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_siconfi_rgf_05_metrics(br#"{"items":[]}"#, 2024, 3, "Q", 2026).unwrap(),
+            None
+        );
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            let c7 = persist_siconfi_rreo_07_indicators_db(
+                tx,
+                "br-pe-olinda",
+                &s7,
+                SICONFI_RREO_BASE,
+                "2026-01-01T00:00:00Z",
+            )?;
+            let c5 = persist_siconfi_rgf_05_indicators_db(
+                tx,
+                "br-pe-olinda",
+                &m05,
+                SICONFI_RGF_BASE,
+                "2026-01-01T00:00:00Z",
+            )?;
+            assert_eq!(c7, 2);
+            assert_eq!(c5, 3);
+            Ok(())
+        })
+        .expect("persist rreo07 rgf05");
+
+        let proc_x10000: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-olinda' AND metric_key = 'siconfi_rreo07_rp_proc_pagar_brl'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(proc_x10000, 315_934_080_100);
+
+        let liq_row = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional, reference_period FROM territory_indicators WHERE territory_id = 'br-pe-olinda' AND metric_key = 'siconfi_rgf05_caixa_liquida_brl'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(liq_row.get_i64(0).unwrap(), -129_761_558_200);
+        assert_eq!(liq_row.get_i64(1).unwrap(), 1);
+        assert_eq!(liq_row.get_string(2).unwrap(), "2026-Q2");
     }
 }
 
