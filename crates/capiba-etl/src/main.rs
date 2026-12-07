@@ -16,7 +16,8 @@ use capiba_etl::connectors::compras_pgfn_tcu::{
 };
 use capiba_etl::connectors::contract_links::sync_contract_facility_links_db;
 use capiba_etl::connectors::eixo_f_ouvidorias::{
-    sync_falabr_ouvidorias_db, sync_querido_diario_db,
+    sync_falabr_lai_db, sync_falabr_ouvidorias_db, sync_querido_diario_db,
+    sync_querido_diario_gazettes_db,
 };
 use capiba_etl::connectors::facility_geo::sync_facility_geo_db;
 use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
@@ -499,7 +500,9 @@ async fn main() {
     let mut sync_anatel = false;
     let mut anatel_fixa_only = false;
     let mut sync_falabr_ouvidorias = false;
+    let mut sync_falabr_lai = false;
     let mut sync_querido_diario = false;
+    let mut sync_qd_gazettes = false;
     let mut sync_ibge_munic = false;
     let mut sync_atlas_s2id = false;
     let mut sync_sinisa = false;
@@ -594,7 +597,9 @@ async fn main() {
             "--sync-anatel" => sync_anatel = true,
             "--anatel-fixa-only" => anatel_fixa_only = true,
             "--sync-falabr-ouvidorias" => sync_falabr_ouvidorias = true,
+            "--sync-falabr-lai" => sync_falabr_lai = true,
             "--sync-querido-diario" => sync_querido_diario = true,
+            "--sync-qd-gazettes" => sync_qd_gazettes = true,
             "--sync-ibge-munic" => sync_ibge_munic = true,
             "--sync-atlas-s2id" => sync_atlas_s2id = true,
             "--sync-sinisa" => sync_sinisa = true,
@@ -1215,6 +1220,19 @@ async fn main() {
         }
     }
 
+    if sync_falabr_lai {
+        match sync_falabr_lai_db(&db, city_uf.as_deref(), &tse_years, opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Fala.BR e-SIC / LAI: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if sync_querido_diario {
         match sync_querido_diario_db(
             &db,
@@ -1230,6 +1248,31 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar Querido Diário: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_qd_gazettes {
+        let lakehouse_dir = lakehouse_dir_arg
+            .as_deref()
+            .unwrap_or_else(|| Path::new("data/lakehouse"));
+        let limit = batch_limit.unwrap_or(30);
+        match sync_querido_diario_gazettes_db(
+            &db,
+            lakehouse_dir,
+            city_uf.as_deref(),
+            limit,
+            opts.online,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar Querido Diário Gazettes: {err}");
                 std::process::exit(1);
             }
         }
