@@ -1070,6 +1070,164 @@ pub(crate) fn parse_munic_council_quality(
     out
 }
 
+pub(crate) fn parse_munic_recursos_humanos(
+    sheets: &BTreeMap<String, Vec<Vec<String>>>,
+    year: i64,
+    source_url: &'static str,
+) -> Vec<MunicPoint> {
+    let Some(rows) = sheets
+        .get("Recursos humanos")
+        .or_else(|| {
+            sheets
+                .iter()
+                .find(|(k, _)| normalize_pt_ascii(k) == "recursos humanos")
+                .map(|(_, v)| v)
+        })
+    else {
+        return Vec::new();
+    };
+    let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
+        let map: HashMap<String, usize> = row
+            .iter()
+            .enumerate()
+            .map(|(c, v)| (normalize_header_key(v), c))
+            .collect();
+        let has_cod = map.contains_key("codmun") || map.contains_key("cod_munic");
+        has_cod.then_some((idx, map))
+    }) else {
+        return Vec::new();
+    };
+    let i_cod = headers
+        .get("codmun")
+        .or_else(|| headers.get("cod_munic"))
+        .copied()
+        .unwrap_or(0);
+
+    let find_col = |keys: &[&str]| keys.iter().find_map(|k| headers.get(*k).copied());
+    let (d_cols, i_cols) = if year <= 2023 {
+        (
+            (
+                find_col(&["mreh0111", "mreh011"]),
+                find_col(&["mreh0112", "mreh012"]),
+                find_col(&["mreh0113", "mreh013"]),
+                find_col(&["mreh0115", "mreh015"]),
+                find_col(&["mreh0116", "mreh016"]),
+            ),
+            (
+                find_col(&["mreh0311", "mreh031"]),
+                find_col(&["mreh0312", "mreh032"]),
+                find_col(&["mreh0313", "mreh033"]),
+                find_col(&["mreh0315", "mreh035"]),
+                find_col(&["mreh0316", "mreh036"]),
+            ),
+        )
+    } else {
+        (
+            (
+                find_col(&["mreh011", "mreh0111"]),
+                find_col(&["mreh012", "mreh0112"]),
+                find_col(&["mreh013", "mreh0113"]),
+                find_col(&["mreh015", "mreh0115"]),
+                find_col(&["mreh016", "mreh0116"]),
+            ),
+            (
+                find_col(&["mreh031", "mreh0311"]),
+                find_col(&["mreh032", "mreh0312"]),
+                find_col(&["mreh033", "mreh0313"]),
+                find_col(&["mreh035", "mreh0315"]),
+                find_col(&["mreh036", "mreh0316"]),
+            ),
+        )
+    };
+    let i_ind_exists = find_col(&["mreh02"]);
+
+    let parse_int_cell = |row: &[String], col: Option<usize>| -> Option<f64> {
+        let raw = col.and_then(|i| row.get(i))?.trim();
+        if raw.is_empty() || raw == "-" {
+            return None;
+        }
+        let norm = normalize_pt_ascii(raw);
+        if norm.contains("recus") || norm.contains("nao inform") || norm.contains("nao aplic") {
+            return None;
+        }
+        let cleaned = raw.replace(',', ".");
+        cleaned
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && (*v - v.round()).abs() < 1e-4)
+            .map(f64::round)
+    };
+
+    let mut out = Vec::new();
+    for row in rows.iter().skip(hdr_idx + 1) {
+        let Some(ibge7) = row.get(i_cod).and_then(|c| parse_ibge7_cell(c)) else {
+            continue;
+        };
+        let d_est = parse_int_cell(row, d_cols.0);
+        let d_clt = parse_int_cell(row, d_cols.1);
+        let d_com = parse_int_cell(row, d_cols.2);
+        let d_sem = parse_int_cell(row, d_cols.3);
+        let d_tot = parse_int_cell(row, d_cols.4);
+
+        for (metric_key, val_opt) in [
+            ("munic_rh_direta_estatutarios", d_est),
+            ("munic_rh_direta_clt", d_clt),
+            ("munic_rh_direta_comissionados", d_com),
+            ("munic_rh_direta_sem_vinculo", d_sem),
+            ("munic_rh_direta_total", d_tot),
+        ] {
+            if let Some(value) = val_opt {
+                out.push(MunicPoint {
+                    ibge7: ibge7.clone(),
+                    year,
+                    metric_key,
+                    value,
+                    unit: "servidores",
+                    source_url,
+                });
+            }
+        }
+        if let (Some(com), Some(sem), Some(tot)) = (d_com, d_sem, d_tot)
+            && tot > 0.0
+        {
+            out.push(MunicPoint {
+                ibge7: ibge7.clone(),
+                year,
+                metric_key: "munic_rh_direta_precarios_pct",
+                value: ((com + sem) / tot) * 100.0,
+                unit: "%",
+                source_url,
+            });
+        }
+
+        let ind_explicit_no = i_ind_exists
+            .and_then(|i| row.get(i))
+            .map(|s| normalize_pt_ascii(s))
+            .is_some_and(|n| n.starts_with("nao"));
+        if !ind_explicit_no {
+            for (metric_key, col) in [
+                ("munic_rh_indireta_estatutarios", i_cols.0),
+                ("munic_rh_indireta_clt", i_cols.1),
+                ("munic_rh_indireta_comissionados", i_cols.2),
+                ("munic_rh_indireta_sem_vinculo", i_cols.3),
+                ("munic_rh_indireta_total", i_cols.4),
+            ] {
+                if let Some(value) = parse_int_cell(row, col) {
+                    out.push(MunicPoint {
+                        ibge7: ibge7.clone(),
+                        year,
+                        metric_key,
+                        value,
+                        unit: "servidores",
+                        source_url,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn persist_munic_points_db(
     db: &CivicSqlDb,
     points: &[MunicPoint],
@@ -1167,6 +1325,7 @@ pub async fn sync_ibge_munic_db(
         let sheets = read_xlsx_named_sheets_from_path(
             &path,
             &[
+                "Recursos humanos",
                 "Governanca",
                 "Informática e comunicação",
                 "Transporte e mobilidade urbana",
@@ -1187,6 +1346,11 @@ pub async fn sync_ibge_munic_db(
             2024,
             IBGE_MUNIC_2024_URL,
         ));
+        all_points.extend(parse_munic_recursos_humanos(
+            &sheets,
+            2024,
+            IBGE_MUNIC_2024_URL,
+        ));
         sheets_read.extend(s_names);
         used_files.push(path);
     }
@@ -1197,6 +1361,7 @@ pub async fn sync_ibge_munic_db(
         let sheets = read_xlsx_named_sheets_from_path(
             &path,
             &[
+                "Recursos humanos",
                 "Direitos Humanos",
                 "Primeira Infância",
                 "Assistência Social",
@@ -1215,6 +1380,11 @@ pub async fn sync_ibge_munic_db(
         all_points.extend(parse_munic_council_quality(
             &sheets,
             MUNIC_2023_COUNCIL_QUALITY_SPECS,
+            2023,
+            IBGE_MUNIC_2023_URL,
+        ));
+        all_points.extend(parse_munic_recursos_humanos(
+            &sheets,
             2023,
             IBGE_MUNIC_2023_URL,
         ));
@@ -3946,5 +4116,69 @@ P2;Recife;PE;12/05/2024;10/05/2024;2611606;Reconhecido;Hidrológico;12100;10;200
         assert!(st.has_decree_type_col);
         assert_eq!(st.decretos_se, 1);
         assert_eq!(st.decretos_ecp, 1);
+    }
+
+    #[test]
+    fn parses_munic_recursos_humanos_2023_and_2024_separating_direta_and_indireta() {
+        let mut s24 = BTreeMap::new();
+        s24.insert(
+            String::from("Recursos humanos"),
+            vec![
+                vec![
+                    String::from("CodMun"),
+                    String::from("MREH011"),
+                    String::from("MREH012"),
+                    String::from("MREH013"),
+                    String::from("MREH015"),
+                    String::from("MREH016"),
+                    String::from("MREH02"),
+                    String::from("MREH031"),
+                    String::from("MREH032"),
+                    String::from("MREH033"),
+                    String::from("MREH035"),
+                    String::from("MREH036"),
+                ],
+                vec![
+                    String::from("2611606"),
+                    String::from("700"),
+                    String::from("50"),
+                    String::from("150"),
+                    String::from("100"),
+                    String::from("1000"),
+                    String::from("Sim"),
+                    String::from("20"),
+                    String::from("10"),
+                    String::from("5"),
+                    String::from("0"),
+                    String::from("35"),
+                ],
+                vec![
+                    String::from("2609600"),
+                    String::from("500"),
+                    String::from("0"),
+                    String::from("100"),
+                    String::from("100"),
+                    String::from("700"),
+                    String::from("Não"),
+                    String::from("-"),
+                    String::from("-"),
+                    String::from("-"),
+                    String::from("-"),
+                    String::from("-"),
+                ],
+            ],
+        );
+        let pts24 = parse_munic_recursos_humanos(&s24, 2024, IBGE_MUNIC_2024_URL);
+        let get = |ibge: &str, key: &str| -> Option<f64> {
+            pts24
+                .iter()
+                .find(|p| p.ibge7 == ibge && p.metric_key == key)
+                .map(|p| p.value)
+        };
+        assert_eq!(get("2611606", "munic_rh_direta_estatutarios"), Some(700.0));
+        assert_eq!(get("2611606", "munic_rh_direta_total"), Some(1000.0));
+        assert_eq!(get("2611606", "munic_rh_direta_precarios_pct"), Some(25.0));
+        assert_eq!(get("2611606", "munic_rh_indireta_total"), Some(35.0));
+        assert_eq!(get("2609600", "munic_rh_indireta_total"), None);
     }
 }
