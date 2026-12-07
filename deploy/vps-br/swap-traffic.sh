@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 cd "$REPO_ROOT"
 
 ENV_FILE="$REPO_ROOT/.env"
@@ -137,44 +139,7 @@ else
     fi
 fi
 
-if [[ ! -f "$ENV_FILE" ]]; then
-    echo "Erro: arquivo .env não encontrado em '$ENV_FILE'." >&2
-    exit 1
-fi
-
-read_env_kv() {
-    local file="$1"
-    local key="$2"
-    awk -v k="$key" '
-        $0 ~ "^" k "=" {
-            sub("^" k "=", "")
-            gsub(/^["'\'']|["'\'']$/, "")
-            print
-            exit
-        }
-    ' "$file"
-}
-
-upsert_env_kv() {
-    local file="$1"
-    local key="$2"
-    local value="$3"
-    local tmp
-    tmp="$(mktemp)"
-    awk -v k="$key" -v v="$value" '
-        BEGIN { found = 0 }
-        $0 ~ "^" k "=" {
-            print k "=" v
-            found = 1
-            next
-        }
-        { print }
-        END {
-            if (!found) print k "=" v
-        }
-    ' "$file" > "$tmp"
-    mv "$tmp" "$file"
-}
+[[ -f "$ENV_FILE" ]] || capiba_die 1 "arquivo .env não encontrado em '$ENV_FILE'."
 
 if [[ -z "$PREPROD_UPSTREAM" ]]; then
     PREPROD_UPSTREAM="$(read_env_kv "$ENV_FILE" "CAPIBA_PREPROD_UPSTREAM" || true)"

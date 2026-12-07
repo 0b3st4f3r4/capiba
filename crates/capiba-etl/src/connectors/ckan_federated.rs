@@ -19,17 +19,7 @@ use serde_json::Value;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, get_bytes_with_retry, source_cache_dir};
 use crate::common::checked_scale_metric_x10000;
-
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CkanPortalSpec {

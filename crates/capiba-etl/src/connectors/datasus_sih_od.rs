@@ -26,24 +26,13 @@ use crate::common::dbc::{DbcTable, is_valid_dbc_file, read_dbc_file};
 use crate::common::hash::hash_multiple_files;
 use crate::common::http::{list_ftp_dir_curl, source_cache_dir, stream_download_ftp_curl};
 use crate::common::privacy::{apply_k_anonymity_count, apply_k_anonymity_rate_pct};
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 pub const SIHSUS_FTP_DIR_URL: &str = "ftp://ftp.datasus.gov.br/dissemin/publicos/SIHSUS/200801_/Dados/";
 
 const SRC_SIH_CODE: &str = "datasus_sih_od_regic";
 const SRC_SIH_NAME: &str =
     "DATASUS SIH/SUS — Matriz Origem × Destino (Pareada com IBGE REGIC 2018)";
-
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
 
 const VALID_UFS: &[&str] = &[
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT", "PA", "PB",

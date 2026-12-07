@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 OUT_DIR="./certs/mtls"
 DOMAIN="capiba.org"
 CA_CN="Capiba Federation Root CA"
@@ -126,14 +130,10 @@ if [[ ${#NODES[@]} -eq 0 ]]; then
     NODES=("primary" "idp" "replica-ne" "guardian-1")
 fi
 
-if ! command -v openssl >/dev/null 2>&1; then
-    echo "Erro: comando 'openssl' não encontrado no PATH." >&2
-    exit 1
-fi
+capiba_require_cmd openssl
 
 if ! [[ "$CA_DAYS" =~ ^[0-9]+$ ]] || ! [[ "$NODE_DAYS" =~ ^[0-9]+$ ]]; then
-    echo "Erro: --ca-days e --node-days devem ser inteiros positivos." >&2
-    exit 2
+    capiba_die 2 "--ca-days e --node-days devem ser inteiros positivos."
 fi
 
 build_san_list() {

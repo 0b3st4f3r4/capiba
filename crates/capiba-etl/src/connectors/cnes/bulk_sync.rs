@@ -25,17 +25,10 @@ use super::bulk_parse::{
     prescan_sus_links_in_zip,
 };
 use super::{CnesFacility, persist_cnes_facilities_with_extra_db};
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL;
 
 const CNES_FTP_DIR_URL: &str = "ftp://ftp.datasus.gov.br/cnes/";
 const CNES_DEFAULT_BULK_ZIP: &str = "BASE_DE_DADOS_CNES_202610.ZIP";
-
-const BULK_INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, 'CNES/DataSUS — Base Nacional Bulk (Oficial)', ?6, ?7)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = excluded.metric_value_x10000,
-        updated_at = excluded.updated_at";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CnesBulkReport {
@@ -275,14 +268,16 @@ fn persist_cnes_bulk_chunk(
                     continue;
                 };
                 tx.execute(
-                    BULK_INDICATOR_UPSERT_SQL,
+                    INDICATOR_UPSERT_NONPROVISIONAL_SQL,
                     &[
                         SqlParam::from(mun.id.as_str()),
                         SqlParam::from(key),
                         SqlParam::Int(scaled),
                         SqlParam::from(unit),
                         SqlParam::Int(ctx.ref_year),
+                        SqlParam::from("CNES/DataSUS — Base Nacional Bulk (Oficial)"),
                         SqlParam::from(ctx.source_url),
+                        ctx.ref_period.map_or(SqlParam::Null, SqlParam::from),
                         SqlParam::from(ctx.now),
                     ],
                 )?;

@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 cd "$REPO_ROOT"
 
 DOMAIN="capiba.org"
@@ -60,44 +62,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for cmd in docker openssl; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "Erro: comando obrigatório '$cmd' não encontrado no PATH." >&2
-        exit 1
-    fi
-done
+capiba_require_cmd docker openssl
 
 if ! docker compose version >/dev/null 2>&1; then
-    echo "Erro: plugin 'docker compose' não disponível." >&2
-    exit 1
+    capiba_die 1 "plugin 'docker compose' não disponível."
 fi
 
-upsert_env_kv() {
-    local file="$1"
-    local key="$2"
-    local value="$3"
-    local tmp
-    tmp="$(mktemp)"
-    awk -v k="$key" -v v="$value" '
-        BEGIN { found = 0 }
-        $0 ~ "^" k "=" {
-            print k "=" v
-            found = 1
-            next
-        }
-        { print }
-        END {
-            if (!found) print k "=" v
-        }
-    ' "$file" > "$tmp"
-    mv "$tmp" "$file"
-}
-
 if [[ ! -f .env ]]; then
-    if [[ ! -f .env.example ]]; then
-        echo "Erro: .env.example não encontrado em $REPO_ROOT." >&2
-        exit 1
-    fi
+    [[ -f .env.example ]] || capiba_die 1 ".env.example não encontrado em $REPO_ROOT."
     cp .env.example .env
     chmod 600 .env
 

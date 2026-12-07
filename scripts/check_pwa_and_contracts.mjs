@@ -366,3 +366,28 @@ for (const line of vectorLines) {
   }
 }
 console.log(`OK: All ${vectorLines.length}/57 normative vectors verified across WASM & JS fallback`);
+
+// 8. EVO-B01 / EVO-B04 / EVO-B05 frontend guards: zero Math.random(), zero document.write(),
+//    single clipboard helper in web/js/state.js, and isolated createAppContext().
+let clipboardWriteCount = 0;
+for (const absPath of esmFiles) {
+  const rel = path.relative(ROOT, absPath);
+  const src = fs.readFileSync(absPath, "utf8");
+  assert.equal(/\bMath\.random\s*\(/.test(src), false, `Banned Math.random() found in ${rel}`);
+  assert.equal(/\bdocument\.write\s*\(/.test(src), false, `Banned document.write() found in ${rel}`);
+  const clipMatches = src.match(/clipboard\.writeText\s*\(/g);
+  if (clipMatches) {
+    clipboardWriteCount += clipMatches.length;
+    assert.equal(rel, "web/js/state.js", `clipboard.writeText() outside state.js in ${rel}`);
+  }
+}
+assert.equal(clipboardWriteCount, 1, "clipboard.writeText() should live solely in web/js/state.js");
+
+const stateMod = await import(pathToFileURL(path.join(JS_DIR, "state.js")).href);
+const ctxA = stateMod.createAppContext({ storagePrefix: "test-a:" });
+const ctxB = stateMod.createAppContext({ storagePrefix: "test-b:" });
+ctxA.state.selectedOverviewUf = "PE";
+ctxA.storage.set("city", "recife");
+assert.equal(ctxB.state.selectedOverviewUf, null, "createAppContext must isolate state");
+assert.equal(ctxB.storage.get("city"), null, "createAppContext must isolate storage namespace");
+console.log("OK: Frontend DI isolation (createAppContext) and security guards passed");

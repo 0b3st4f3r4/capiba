@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 TPL_PATH="$SCRIPT_DIR/cloud-init.yaml.tpl"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 
 ENV_FILE="$REPO_ROOT/.env"
 ENVIRONMENT="dev"
@@ -103,15 +105,9 @@ case "$ETL_MODE" in
         ;;
 esac
 
-if [[ ! -f "$ENV_FILE" ]]; then
-    echo "Erro: arquivo .env não encontrado em '$ENV_FILE'." >&2
-    exit 1
-fi
+[[ -f "$ENV_FILE" ]] || capiba_die 1 "arquivo .env não encontrado em '$ENV_FILE'."
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "Erro: python3 é obrigatório para renderizar o cloud-init." >&2
-    exit 1
-fi
+capiba_require_cmd python3
 
 mkdir -p "$(dirname "$OUT_PATH")"
 

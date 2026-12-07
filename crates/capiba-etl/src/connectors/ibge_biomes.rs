@@ -22,24 +22,13 @@ use crate::common::csv::{
 };
 use crate::common::hash::sha256_file;
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
 pub const IBGE_BIOMAS_2024_URL: &str =
     "https://geoftp.ibge.gov.br/informacoes_ambientais/estudos_ambientais/biomas/documentos/Bioma_Predominante_por_Municipio_2024.csv";
 pub const IBGE_BIOMAS_SOURCE_NAME: &str = "IBGE Biomas Municipais 2024";
 pub const IBGE_BIOMAS_SOURCE_CODE: &str = "ibge_biomas_2024";
 pub const IBGE_BIOMAS_REF_YEAR: i64 = 2024;
-
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, '2024', ?8)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = excluded.metric_value_x10000,
-        unit = excluded.unit,
-        source_url = excluded.source_url,
-        is_provisional = 0,
-        reference_period = '2024',
-        updated_at = excluded.updated_at";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IbgeBiomaRecord {
@@ -223,6 +212,7 @@ pub(crate) fn persist_ibge_biomas_records_db(
                     SqlParam::Int(IBGE_BIOMAS_REF_YEAR),
                     SqlParam::from(IBGE_BIOMAS_SOURCE_NAME),
                     SqlParam::from(IBGE_BIOMAS_2024_URL),
+                    SqlParam::from("2024"),
                     SqlParam::from(&now),
                 ],
             )?;
@@ -242,6 +232,7 @@ pub(crate) fn persist_ibge_biomas_records_db(
                         SqlParam::Int(IBGE_BIOMAS_REF_YEAR),
                         SqlParam::from(IBGE_BIOMAS_SOURCE_NAME),
                         SqlParam::from(IBGE_BIOMAS_2024_URL),
+                        SqlParam::from("2024"),
                         SqlParam::from(&now),
                     ],
                 )?;
