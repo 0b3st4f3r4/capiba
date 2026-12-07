@@ -13,9 +13,11 @@ mod risk;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
+use capiba_core::sha256::sha256;
 use capiba_store::sql_db::CivicSqlDb;
 use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
@@ -147,10 +149,334 @@ pub struct CsrCivicGraph {
     pub(super) inner: Arc<RwLock<CsrInner>>,
 }
 
+const CSR_SNAPSHOT_MAGIC: &[u8; 10] = b"CAPIBACSR\x01";
+
+impl GraphEntityKind {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Contractor => 0,
+            Self::Partner => 1,
+            Self::Contract => 2,
+            Self::Amendment => 3,
+            Self::Mandate => 4,
+            Self::Territory => 5,
+            Self::Sanction => 6,
+        }
+    }
+
+    fn from_u8(v: u8) -> LakehouseResult<Self> {
+        match v {
+            0 => Ok(Self::Contractor),
+            1 => Ok(Self::Partner),
+            2 => Ok(Self::Contract),
+            3 => Ok(Self::Amendment),
+            4 => Ok(Self::Mandate),
+            5 => Ok(Self::Territory),
+            6 => Ok(Self::Sanction),
+            _ => Err(LakehouseError::BadRequest(format!(
+                "Snapshot CSR corrompido: GraphEntityKind inválido ({v})"
+            ))),
+        }
+    }
+}
+
+impl GraphEdgeKind {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::PartnerOf => 0,
+            Self::ContractedBy => 1,
+            Self::ContractInTerritory => 2,
+            Self::FundedByAmendment => 3,
+            Self::AmendmentToTerritory => 4,
+            Self::MandateInTerritory => 5,
+            Self::NominalMatchHomonymyCheck => 6,
+            Self::SanctionedBy => 7,
+        }
+    }
+
+    fn from_u8(v: u8) -> LakehouseResult<Self> {
+        match v {
+            0 => Ok(Self::PartnerOf),
+            1 => Ok(Self::ContractedBy),
+            2 => Ok(Self::ContractInTerritory),
+            3 => Ok(Self::FundedByAmendment),
+            4 => Ok(Self::AmendmentToTerritory),
+            5 => Ok(Self::MandateInTerritory),
+            6 => Ok(Self::NominalMatchHomonymyCheck),
+            7 => Ok(Self::SanctionedBy),
+            _ => Err(LakehouseError::BadRequest(format!(
+                "Snapshot CSR corrompido: GraphEdgeKind inválido ({v})"
+            ))),
+        }
+    }
+}
+
+fn push_u32_le(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_len_str(buf: &mut Vec<u8>, s: &str) -> LakehouseResult<()> {
+    let b = s.as_bytes();
+    let len = u32::try_from(b.len())
+        .map_err(|_| LakehouseError::BadRequest(String::from("String CSR excede u32")))?;
+    push_u32_le(buf, len);
+    buf.extend_from_slice(b);
+    Ok(())
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> LakehouseResult<u8> {
+    let b = *data
+        .get(*pos)
+        .ok_or_else(|| LakehouseError::BadRequest(String::from("Snapshot CSR truncado (u8)")))?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_u32_le(data: &[u8], pos: &mut usize) -> LakehouseResult<u32> {
+    let end = pos
+        .checked_add(4)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| LakehouseError::BadRequest(String::from("Snapshot CSR truncado (u32)")))?;
+    let mut arr = [0_u8; 4];
+    arr.copy_from_slice(&data[*pos..end]);
+    *pos = end;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_i64_le(data: &[u8], pos: &mut usize) -> LakehouseResult<i64> {
+    let end = pos
+        .checked_add(8)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| LakehouseError::BadRequest(String::from("Snapshot CSR truncado (i64)")))?;
+    let mut arr = [0_u8; 8];
+    arr.copy_from_slice(&data[*pos..end]);
+    *pos = end;
+    Ok(i64::from_le_bytes(arr))
+}
+
+fn read_len_string(data: &[u8], pos: &mut usize) -> LakehouseResult<String> {
+    let len = usize::try_from(read_u32_le(data, pos)?)
+        .map_err(|_| LakehouseError::BadRequest(String::from("Tamanho CSR inválido")))?;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| LakehouseError::BadRequest(String::from("Snapshot CSR truncado (str)")))?;
+    let s = std::str::from_utf8(&data[*pos..end])
+        .map_err(|e| LakehouseError::BadRequest(format!("Snapshot CSR UTF-8 inválido: {e}")))?
+        .to_owned();
+    *pos = end;
+    Ok(s)
+}
+
 impl CsrCivicGraph {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn default_snapshot_path(lakehouse_root: &Path) -> PathBuf {
+        lakehouse_root.join("graph").join("csr_snapshot_v1.bin")
+    }
+
+    pub fn save_binary_snapshot(&self, path: &Path) -> LakehouseResult<GraphBuildStats> {
+        let g = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut buf = Vec::with_capacity(
+            64 + g.nodes.len() * 32 + g.neighbors.len() * 13 + g.root8_to_contractors.len() * 16,
+        );
+        buf.extend_from_slice(CSR_SNAPSHOT_MAGIC);
+        push_len_str(&mut buf, &g.graph_sha256_hex)?;
+
+        let node_cnt = u32::try_from(g.nodes.len())
+            .map_err(|_| LakehouseError::BadRequest(String::from("Grafo excede u32 nós")))?;
+        push_u32_le(&mut buf, node_cnt);
+        for n in &g.nodes {
+            buf.push(n.kind.to_u8());
+            push_len_str(&mut buf, &n.id)?;
+            push_len_str(&mut buf, &n.label)?;
+        }
+
+        let off_cnt = u32::try_from(g.offsets.len())
+            .map_err(|_| LakehouseError::BadRequest(String::from("Offsets CSR excede u32")))?;
+        push_u32_le(&mut buf, off_cnt);
+        for &o in &g.offsets {
+            push_u32_le(&mut buf, o);
+        }
+
+        let edge_cnt = u32::try_from(g.neighbors.len())
+            .map_err(|_| LakehouseError::BadRequest(String::from("Arestas CSR excede u32")))?;
+        push_u32_le(&mut buf, edge_cnt);
+        for &n in &g.neighbors {
+            push_u32_le(&mut buf, n);
+        }
+        for &k in &g.edge_kinds {
+            buf.push(k.to_u8());
+        }
+        for &w in &g.edge_weights_cents {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let r8_cnt = u32::try_from(g.root8_to_contractors.len())
+            .map_err(|_| LakehouseError::BadRequest(String::from("Root8 CSR excede u32")))?;
+        push_u32_le(&mut buf, r8_cnt);
+        for (root8, indices) in &g.root8_to_contractors {
+            push_len_str(&mut buf, root8)?;
+            let idx_cnt = u32::try_from(indices.len())
+                .map_err(|_| LakehouseError::BadRequest(String::from("Root8 lista excede u32")))?;
+            push_u32_le(&mut buf, idx_cnt);
+            for &idx in indices {
+                push_u32_le(&mut buf, idx);
+            }
+        }
+
+        let digest = sha256(&buf);
+        buf.extend_from_slice(&digest);
+
+        let stats = GraphBuildStats {
+            node_count: g.nodes.len(),
+            directed_edge_count: g.neighbors.len(),
+            graph_sha256_hex: g.graph_sha256_hex.clone(),
+        };
+        drop(g);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("bin.tmp");
+        std::fs::write(&tmp, &buf)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(stats)
+    }
+
+    pub fn load_binary_snapshot(&self, path: &Path) -> LakehouseResult<GraphBuildStats> {
+        let raw = std::fs::read(path)?;
+        if raw.len() < CSR_SNAPSHOT_MAGIC.len() + 32 || !raw.starts_with(CSR_SNAPSHOT_MAGIC) {
+            return Err(LakehouseError::BadRequest(String::from(
+                "Cabeçalho ou tamanho de snapshot CSR inválido.",
+            )));
+        }
+        let split_at = raw.len() - 32;
+        let payload = &raw[..split_at];
+        let expected = &raw[split_at..];
+        let actual = sha256(payload);
+        if actual.as_slice() != expected {
+            return Err(LakehouseError::IntegrityMismatch(String::from(
+                "Adulteração detectada no snapshot binário CSR (SHA-256 divergente).",
+            )));
+        }
+
+        let mut pos = CSR_SNAPSHOT_MAGIC.len();
+        let graph_sha256_hex = read_len_string(payload, &mut pos)?;
+
+        let node_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
+            .map_err(|_| LakehouseError::BadRequest(String::from("node_cnt overflow")))?;
+        let mut nodes = Vec::with_capacity(node_cnt.min(65_536));
+        let mut node_index = BTreeMap::new();
+        for idx in 0..node_cnt {
+            let kind = GraphEntityKind::from_u8(read_u8(payload, &mut pos)?)?;
+            let id = read_len_string(payload, &mut pos)?;
+            let label = read_len_string(payload, &mut pos)?;
+            let idx_u32 = u32::try_from(idx)
+                .map_err(|_| LakehouseError::BadRequest(String::from("node idx overflow")))?;
+            node_index.insert((kind, id.clone()), idx_u32);
+            nodes.push(GraphNode { kind, id, label });
+        }
+
+        let off_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
+            .map_err(|_| LakehouseError::BadRequest(String::from("off_cnt overflow")))?;
+        if (nodes.is_empty() && off_cnt > 1) || (!nodes.is_empty() && off_cnt != nodes.len() + 1) {
+            return Err(LakehouseError::BadRequest(String::from(
+                "Dimensão de offsets inconsistente com nós CSR.",
+            )));
+        }
+        let mut offsets = Vec::with_capacity(off_cnt.min(65_536));
+        for _ in 0..off_cnt {
+            offsets.push(read_u32_le(payload, &mut pos)?);
+        }
+
+        let edge_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
+            .map_err(|_| LakehouseError::BadRequest(String::from("edge_cnt overflow")))?;
+        let mut neighbors = Vec::with_capacity(edge_cnt.min(65_536));
+        for _ in 0..edge_cnt {
+            let n = read_u32_le(payload, &mut pos)?;
+            if usize::try_from(n).unwrap_or(usize::MAX) >= node_cnt {
+                return Err(LakehouseError::BadRequest(String::from(
+                    "Vizinho CSR fora dos limites de nós.",
+                )));
+            }
+            neighbors.push(n);
+        }
+        let mut edge_kinds = Vec::with_capacity(edge_cnt.min(65_536));
+        for _ in 0..edge_cnt {
+            edge_kinds.push(GraphEdgeKind::from_u8(read_u8(payload, &mut pos)?)?);
+        }
+        let mut edge_weights_cents = Vec::with_capacity(edge_cnt.min(65_536));
+        for _ in 0..edge_cnt {
+            edge_weights_cents.push(read_i64_le(payload, &mut pos)?);
+        }
+
+        if let Some(&last_off) = offsets.last()
+            && usize::try_from(last_off).unwrap_or(usize::MAX) != edge_cnt
+        {
+            return Err(LakehouseError::BadRequest(String::from(
+                "Offset final CSR diverge de neighbors.len().",
+            )));
+        }
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err(LakehouseError::BadRequest(String::from(
+                "Offsets CSR não são monotônicos.",
+            )));
+        }
+
+        let r8_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
+            .map_err(|_| LakehouseError::BadRequest(String::from("r8_cnt overflow")))?;
+        let mut root8_to_contractors = BTreeMap::new();
+        for _ in 0..r8_cnt {
+            let root8 = read_len_string(payload, &mut pos)?;
+            let list_len = usize::try_from(read_u32_le(payload, &mut pos)?)
+                .map_err(|_| LakehouseError::BadRequest(String::from("r8 len overflow")))?;
+            let mut list = Vec::with_capacity(list_len.min(1024));
+            for _ in 0..list_len {
+                let idx = read_u32_le(payload, &mut pos)?;
+                if usize::try_from(idx).unwrap_or(usize::MAX) >= node_cnt {
+                    return Err(LakehouseError::BadRequest(String::from(
+                        "Índice root8 fora dos limites CSR.",
+                    )));
+                }
+                list.push(idx);
+            }
+            root8_to_contractors.insert(root8, list);
+        }
+
+        if pos != payload.len() {
+            return Err(LakehouseError::BadRequest(String::from(
+                "Bytes excedentes no snapshot binário CSR.",
+            )));
+        }
+
+        let stats = GraphBuildStats {
+            node_count: nodes.len(),
+            directed_edge_count: neighbors.len(),
+            graph_sha256_hex: graph_sha256_hex.clone(),
+        };
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *g = CsrInner {
+            nodes,
+            node_index,
+            root8_to_contractors,
+            offsets,
+            neighbors,
+            edge_kinds,
+            edge_weights_cents,
+            graph_sha256_hex,
+        };
+        Ok(stats)
     }
 }
 

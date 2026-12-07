@@ -836,3 +836,74 @@ fn shared_cnpj_root8_index_surfaces_sanctioned_branch_first_without_clique_edges
     assert!(report.shared_cnpj_root_branches[0].contains("filial com sanção ativa"));
     assert!(report.shared_cnpj_root_branches[1].contains("mesma raiz CNPJ"));
 }
+
+#[test]
+fn csr_binary_snapshot_roundtrip_preserves_sha256_and_detects_tampering() {
+    let graph = CsrCivicGraph::new();
+    let nodes = vec![
+        GraphNode {
+            kind: GraphEntityKind::Territory,
+            id: String::from("br-pe-recife"),
+            label: String::from("Recife"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contractor,
+            id: String::from("c1"),
+            label: String::from("Empresa Alfa (12345678000195)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("k1"),
+            label: String::from("CT-1"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Sanction,
+            id: String::from("cgu:ceis:99"),
+            label: String::from("CEIS Inidônea"),
+        },
+    ];
+    let edges = vec![
+        GraphEdgeInput {
+            from_kind: GraphEntityKind::Contractor,
+            from_id: String::from("c1"),
+            to_kind: GraphEntityKind::Contract,
+            to_id: String::from("k1"),
+            edge_kind: GraphEdgeKind::ContractedBy,
+            weight_cents: 1_500_000,
+        },
+        GraphEdgeInput {
+            from_kind: GraphEntityKind::Contractor,
+            from_id: String::from("c1"),
+            to_kind: GraphEntityKind::Sanction,
+            to_id: String::from("cgu:ceis:99"),
+            edge_kind: GraphEdgeKind::SanctionedBy,
+            weight_cents: 500_000,
+        },
+    ];
+    let orig_stats = graph.rebuild_from_edges(&nodes, &edges).expect("rebuild");
+    let orig_rep = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Contractor, "c1", 2)
+        .expect("rep");
+
+    let tmp_path = std::env::temp_dir().join(format!("capiba_csr_snap_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    graph.save_binary_snapshot(&tmp_path).expect("save snapshot");
+
+    let reloaded = CsrCivicGraph::new();
+    let loaded_stats = reloaded
+        .load_binary_snapshot(&tmp_path)
+        .expect("load snapshot");
+    assert_eq!(loaded_stats, orig_stats);
+    let loaded_rep = reloaded
+        .analyze_entity_neighborhood(GraphEntityKind::Contractor, "c1", 2)
+        .expect("loaded rep");
+    assert_eq!(loaded_rep, orig_rep);
+
+    // Flip 1 byte inside payload and assert SHA-256 verification fails
+    let mut tampered = std::fs::read(&tmp_path).expect("read snap");
+    tampered[12] ^= 0x01;
+    std::fs::write(&tmp_path, tampered).expect("write tampered");
+    assert!(reloaded.load_binary_snapshot(&tmp_path).is_err());
+
+    let _ = std::fs::remove_file(&tmp_path);
+}

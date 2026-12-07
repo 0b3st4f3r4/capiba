@@ -116,6 +116,20 @@ capiba-api:
     limits:
       cpu: 1000m
       memory: 512Mi
+  monitoring:
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    path: "/metrics"
+    labels: {}
+    rules:
+      enabled: true
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
 
 capiba-etl:
   enabled: true

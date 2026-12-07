@@ -18,9 +18,16 @@ pub mod sql_custody;
 pub mod state;
 pub mod sync;
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
 use axum::Router;
-use axum::middleware;
+use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post};
+use capiba_federation::LockFreeMetrics;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 
@@ -36,6 +43,30 @@ use crate::security::{
     read_replica_guard_middleware, security_headers_middleware,
 };
 
+struct InflightRequestGuard(Arc<LockFreeMetrics>);
+
+impl Drop for InflightRequestGuard {
+    fn drop(&mut self) {
+        self.0
+            .http_inflight_requests
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn http_red_metrics_middleware(
+    State(metrics): State<Arc<LockFreeMetrics>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    metrics.http_inflight_requests.fetch_add(1, Ordering::Relaxed);
+    let _guard = InflightRequestGuard(Arc::clone(&metrics));
+    let started = Instant::now();
+    let res = next.run(req).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    metrics.record_http_response(res.status().as_u16(), elapsed_ms);
+    res
+}
+
 pub fn create_router(state: AppState) -> Router {
     let sec = state.security.clone();
     create_router_with_security(state, sec)
@@ -45,12 +76,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
     let static_dir = state.static_data_dir.clone();
     let web_dir = state.web_dir.clone();
     let role = state.role;
+    let metrics_red = Arc::clone(&state.metrics);
     let limiter = RateLimiter::new(security_cfg.clone());
 
     let mut router = Router::new()
-        // Health, Kubernetes Probes & Post-Quantum Cryptography
+        // Health, Kubernetes Probes, OpenMetrics & Post-Quantum Cryptography
         .route("/livez", get(health::livez_handler))
         .route("/readyz", get(health::readyz_handler))
+        .route("/metrics", get(federation::federation_metrics_handler))
         .route("/api/health", get(health::health_handler))
         .route("/api/crypto/public-key", get(health::crypto_public_key_handler))
         // Buscador Web (DuckDuckGo) & Assistente IA (DeepSeek)
@@ -382,5 +415,9 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .layer(middleware::from_fn_with_state(
             security_cfg,
             security_headers_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            metrics_red,
+            http_red_metrics_middleware,
         ))
 }

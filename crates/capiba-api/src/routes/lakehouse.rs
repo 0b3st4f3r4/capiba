@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use capiba_lakehouse::diagnostics::{GoldDiagnosticsReport, load_gold_diagnostics_report};
 use capiba_lakehouse::error::LakehouseError;
 use capiba_lakehouse::geo::GeoLakehousePort;
-use capiba_lakehouse::graph::{CivicGraphPort, GraphEntityKind, GraphRiskReport};
+use capiba_lakehouse::graph::{CivicGraphPort, CsrCivicGraph, GraphEntityKind, GraphRiskReport};
 use capiba_lakehouse::iceberg::{
     GoldTerritorySnapshot, IcebergLakehousePort, LakehouseForkManifest, TerritoryTrajectoryReport,
 };
@@ -123,16 +123,21 @@ pub async fn lakehouse_graph_handler(
 ) -> ApiResult<Json<GraphRiskReport>> {
     let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
     if state.lakehouse.graph.stats().node_count == 0 {
-        let db = state.civic_sql_db().map_err(ApiError)?;
-        let graph = state.lakehouse.graph.clone();
-        tokio::task::spawn_blocking(move || {
-            graph
-                .rebuild_from_sql(&db)
-                .map_err(|e| StoreError::BadRequest(e.to_string()))
-        })
-        .await
-        .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
-        .map_err(ApiError)?;
+        let snap_path = CsrCivicGraph::default_snapshot_path(state.lakehouse.root_dir());
+        let loaded_from_snap = snap_path.is_file()
+            && state.lakehouse.graph.load_binary_snapshot(&snap_path).is_ok();
+        if !loaded_from_snap {
+            let db = state.civic_sql_db().map_err(ApiError)?;
+            let graph = state.lakehouse.graph.clone();
+            tokio::task::spawn_blocking(move || {
+                graph
+                    .rebuild_from_sql(&db)
+                    .map_err(|e| StoreError::BadRequest(e.to_string()))
+            })
+            .await
+            .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+            .map_err(ApiError)?;
+        }
     }
     let hops = q.max_hops.unwrap_or(3);
     let report = state

@@ -23,6 +23,7 @@ pub mod s3_bronze;
 pub mod vector;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use capiba_store::ledger_repo::utc_now_iso;
 
@@ -36,7 +37,7 @@ use crate::vector::{HybridVectorLakehousePort, LocalHybridVectorStore};
 #[derive(Clone, Debug)]
 pub struct CapibaLakehouse {
     pub root_dir: PathBuf,
-    pub bronze: LocalFsBronzeCas,
+    pub bronze: Arc<dyn BronzeCasPort>,
     pub iceberg: FileIcebergCatalog,
     pub geo: LocalGeoLakehouse,
     pub graph: CsrCivicGraph,
@@ -46,8 +47,14 @@ pub struct CapibaLakehouse {
 impl CapibaLakehouse {
     #[must_use]
     pub fn open_local(root_dir: PathBuf) -> Self {
+        let bronze: Arc<dyn BronzeCasPort> = Arc::new(LocalFsBronzeCas::new(root_dir.clone()));
+        Self::open_with_bronze(root_dir, bronze)
+    }
+
+    #[must_use]
+    pub fn open_with_bronze(root_dir: PathBuf, bronze: Arc<dyn BronzeCasPort>) -> Self {
         Self {
-            bronze: LocalFsBronzeCas::new(root_dir.clone()),
+            bronze,
             iceberg: FileIcebergCatalog::new(root_dir.clone()),
             geo: LocalGeoLakehouse::new(root_dir.clone()),
             graph: CsrCivicGraph::new(),
@@ -90,5 +97,26 @@ impl CapibaLakehouse {
             vector_collections,
             manifest_sha256_hex,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_with_bronze_accepts_custom_port_and_builds_manifest() {
+        let dir = std::env::temp_dir().join(format!("capiba_lk_port_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bronze: Arc<dyn BronzeCasPort> = Arc::new(LocalFsBronzeCas::new(dir.clone()));
+        let lk = CapibaLakehouse::open_with_bronze(dir.clone(), bronze);
+        let obj = lk
+            .bronze
+            .put_immutable_sync("A", "pncp_contracts", br#"{"ok":true}"#)
+            .expect("put_immutable_sync via Arc<dyn BronzeCasPort>");
+        assert_eq!(obj.axis, "A");
+        let manifest = lk.build_full_fork_manifest().await.expect("manifest");
+        assert_eq!(manifest.bronze_objects_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

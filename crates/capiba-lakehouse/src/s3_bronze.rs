@@ -137,6 +137,32 @@ impl ObjectStoreBronzeCas {
 }
 
 impl BronzeCasPort for ObjectStoreBronzeCas {
+    fn put_immutable_sync(
+        &self,
+        axis: &str,
+        source_code: &str,
+        bytes: &[u8],
+    ) -> LakehouseResult<BronzeObjectRef> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    h.block_on(self.put_immutable(axis, source_code, bytes))
+                })
+            }
+            _ => std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(LakehouseError::Io)?;
+                    rt.block_on(self.put_immutable(axis, source_code, bytes))
+                })
+                .join()
+                .map_err(|_| LakehouseError::BadRequest(String::from("Bronze S3 sync worker panic")))?
+            }),
+        }
+    }
+
     fn put_immutable<'a>(
         &'a self,
         axis: &'a str,

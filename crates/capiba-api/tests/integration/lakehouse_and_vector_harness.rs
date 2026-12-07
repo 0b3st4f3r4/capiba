@@ -9,7 +9,6 @@ use capiba_api::harness::{build_territory_evidence_bundle, enrich_bundle_with_ve
 use capiba_api::{AppState, create_router};
 use capiba_core::sha256::sha256_hex;
 use capiba_etl::run_offline_fixture;
-use capiba_lakehouse::bronze::BronzeCasPort;
 use capiba_lakehouse::geo::{GeoLakehousePort, GeoTerritoryFeature};
 use capiba_lakehouse::iceberg::{
     CoddMetricCell, IcebergLakehousePort, SilverRow, SilverTable,

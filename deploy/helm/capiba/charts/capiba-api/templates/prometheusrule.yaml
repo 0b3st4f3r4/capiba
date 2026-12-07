@@ -1,0 +1,55 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.rules.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "capiba-api.fullname" . }}
+  labels:
+    {{- include "capiba-api.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: capiba.slo
+      rules:
+        - alert: CapibaApiHighErrorRate
+          expr: |
+            (
+              sum(rate(capiba_http_responses_total{class="5xx"}[5m]))
+              / clamp_min(sum(rate(capiba_http_requests_total[5m])), 1)
+            ) > 0.005
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Taxa de erros 5xx acima do SLO de 99.95% na capiba-api"
+            description: "A fração de respostas 5xx ultrapassou 0.5% nos últimos 5 minutos."
+        - alert: CapibaApiHighLatencyAvg
+          expr: |
+            (
+              sum(rate(capiba_http_request_duration_ms_sum[5m]))
+              / clamp_min(sum(rate(capiba_http_requests_total[5m])), 1)
+            ) > 250
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Latência média HTTP acima de 250ms na capiba-api"
+            description: "A latência média excedeu 250ms por 10 minutos consecutivos."
+        - alert: CapibaLocalSurvivalHaltActive
+          expr: stoch_local_halt_active == 1
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Regime III-B local halt ativo em instância Capiba"
+            description: "Watchdog alostático/solar acionou pausa de proteção energética local."
+        - alert: CapibaDtnSheddingActive
+          expr: increase(stoch_dtn_shed_total[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Descarte de pacotes DTN sob saturação de fila"
+            description: "Bundles não urgentes descartados por sobrecarga na fila DTN."
+{{- end }}

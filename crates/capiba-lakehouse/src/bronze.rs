@@ -21,7 +21,14 @@ pub struct BronzeObjectRef {
     pub stored_at: String,
 }
 
-pub trait BronzeCasPort: Send + Sync {
+pub trait BronzeCasPort: Send + Sync + std::fmt::Debug {
+    fn put_immutable_sync(
+        &self,
+        axis: &str,
+        source_code: &str,
+        bytes: &[u8],
+    ) -> LakehouseResult<BronzeObjectRef>;
+
     fn put_immutable<'a>(
         &'a self,
         axis: &'a str,
@@ -178,6 +185,15 @@ impl LocalFsBronzeCas {
 }
 
 impl BronzeCasPort for LocalFsBronzeCas {
+    fn put_immutable_sync(
+        &self,
+        axis: &str,
+        source_code: &str,
+        bytes: &[u8],
+    ) -> LakehouseResult<BronzeObjectRef> {
+        LocalFsBronzeCas::put_immutable_sync(self, axis, source_code, bytes)
+    }
+
     fn put_immutable<'a>(
         &'a self,
         axis: &'a str,

@@ -32,7 +32,7 @@ use capiba_lakehouse::diagnostics::{
 };
 use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
-    CivicGraphPort, extract_multi_issuer_sanctions_as_of, has_active_sanction_as_of,
+    CivicGraphPort, CsrCivicGraph, extract_multi_issuer_sanctions_as_of, has_active_sanction_as_of,
 };
 use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
@@ -2737,10 +2737,15 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     // -------------------------------------------------------------------------
     let db_graph = db.clone();
     let lk_graph = lakehouse.graph.clone();
-    let graph_stats = tokio::task::spawn_blocking(move || lk_graph.rebuild_from_sql(&db_graph))
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao reconstruir grafo CSR: {e}")))?
-        .map_err(map_lk_err)?;
+    let snap_path = CsrCivicGraph::default_snapshot_path(lakehouse.root_dir());
+    let graph_stats = tokio::task::spawn_blocking(move || {
+        let stats = lk_graph.rebuild_from_sql(&db_graph)?;
+        let _ = lk_graph.save_binary_snapshot(&snap_path);
+        Ok::<_, capiba_lakehouse::error::LakehouseError>(stats)
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao reconstruir grafo CSR: {e}")))?
+    .map_err(map_lk_err)?;
     let manifest = lakehouse
         .build_full_fork_manifest()
         .await
