@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Cliente/orquestrador HTTP ativo da Federação Capiba (DEC-002 Parte 3):
-//! - Orquestração distribuída de cerimônias FROST `t-of-n` (`round1` -> `round2` -> `super-checkpoint`)
-//!   entre pares HTTP reais, reutilizando `MtlsConfig` / `build_federation_http_client` de `mtls.rs`;
-//! - Poller ativo do watchdog solar/alostático que lê telemetria física real (via URL configurada
-//!   ou arquivo local explícito, sem fabricar números sintéticos) e submete ao endpoint
-//!   `/api/federation/solar/reading` dos pares.
+//! Active Capiba Federation HTTP client/orchestrator (DEC-002 Part 3):
+//! - Distributed orchestration of `t-of-n` FROST ceremonies (`round1` -> `round2` -> `super-checkpoint`)
+//!   across real HTTP peers, reusing `MtlsConfig` / `build_federation_http_client` from `mtls.rs`;
+//! - Active solar/allostatic watchdog poller reading real physical telemetry (via configured URL
+//!   or explicit local file, without fabricating synthetic numbers) and submitting to peers'
+//!   `/api/federation/solar/reading` endpoint.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::error::federation_err_to_store;
 use crate::mtls::{MtlsConfig, build_federation_http_client};
 
-/// Endpoint HTTP de um par guardião da federação Capiba.
+/// HTTP endpoint of a Capiba federation guardian peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FederationPeerEndpoint {
     pub guardian_id: u16,
@@ -53,8 +53,8 @@ fn validate_http_url(raw: &str, field: &str) -> StoreResult<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Faz o parsing de `CAPIBA_FEDERATION_PEERS` a partir de JSON array ou CSV
-/// (`<guardian_id>=<url>`, `<guardian_id>|<node_id>|<url>` ou `<url>`).
+/// Parses `CAPIBA_FEDERATION_PEERS` from JSON array or CSV
+/// (`<guardian_id>=<url>`, `<guardian_id>|<node_id>|<url>`, or `<url>`).
 pub fn parse_federation_peers(raw: &str) -> StoreResult<Vec<FederationPeerEndpoint>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -141,14 +141,14 @@ pub fn parse_federation_peers(raw: &str) -> StoreResult<Vec<FederationPeerEndpoi
     Ok(normalized)
 }
 
-/// Fonte explícita de telemetria física solar/alostática (nunca sintetiza valores fictícios).
+/// Explicit source of solar/allostatic physical telemetry (never synthesizes fictitious values).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolarTelemetrySource {
     HttpUrl(String),
     LocalFile(PathBuf),
 }
 
-/// Leitura física real de telemetria solar/alostática obtida da fonte configurada.
+/// Real physical solar/allostatic telemetry reading obtained from the configured source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolarTelemetrySample {
     pub voltage_scaled: i64,
@@ -200,7 +200,7 @@ impl SolarTelemetrySample {
     }
 }
 
-/// Configuração do cliente ativo de federação FROST/Solar carregada de variáveis de ambiente.
+/// Active FROST/Solar federation client configuration loaded from environment variables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FederationClientConfig {
     pub peers: Vec<FederationPeerEndpoint>,
@@ -312,7 +312,7 @@ impl FederationClientConfig {
         Self::from_env_source(&EnvSource::load_default())
     }
 
-    /// Resolve URLs alvo para submissão de telemetria solar.
+    /// Resolves target URLs for solar telemetry submission.
     pub fn resolved_solar_targets(&self, local_base_url: Option<&str>) -> Vec<String> {
         if !self.solar_target_urls.is_empty() {
             return self.solar_target_urls.clone();
@@ -326,7 +326,7 @@ impl FederationClientConfig {
     }
 }
 
-/// Resultado do provisionamento de época DKG FROST em múltiplos pares HTTP.
+/// Outcome of FROST DKG epoch provisioning across multiple HTTP peers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DkgProvisionOutcome {
     pub epoch: u64,
@@ -337,7 +337,7 @@ pub struct DkgProvisionOutcome {
     pub provisioned_guardians: Vec<u16>,
 }
 
-/// Entrada de uma cerimônia distribuída FROST `t-of-n` + `SuperCheckpointEnvelope`.
+/// Input for a distributed `t-of-n` FROST + `SuperCheckpointEnvelope` ceremony.
 #[derive(Clone, Debug)]
 pub struct DistributedFrostCeremonyInput {
     pub coordinator_url: String,
@@ -357,7 +357,7 @@ pub struct DistributedFrostCeremonyInput {
     pub verify_on_peers: bool,
 }
 
-/// Resultado completo de uma cerimônia distribuída FROST executada via HTTP real.
+/// Full outcome of a distributed FROST ceremony executed over live HTTP.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DistributedFrostCeremonyOutcome {
     pub draft: SuperCheckpointEnvelope,
@@ -367,7 +367,7 @@ pub struct DistributedFrostCeremonyOutcome {
     pub verified_peer_urls: Vec<String>,
 }
 
-/// Resposta estruturada de `POST /api/federation/solar/reading`.
+/// Structured response from `POST /api/federation/solar/reading`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolarWatchdogSummary {
     pub state: String,
@@ -445,14 +445,14 @@ fn map_http_error(status: reqwest::StatusCode, url: &str, body_text: &str) -> St
     }
 }
 
-/// Cliente HTTP ativo para orquestração de cerimônias FROST distribuídas e watchdog solar/alostático.
+/// Active HTTP client for orchestrating distributed FROST ceremonies and solar/allostatic watchdog.
 #[derive(Clone)]
 pub struct FederationHttpClient {
     http: reqwest::Client,
 }
 
 impl FederationHttpClient {
-    /// Constrói cliente HTTP com suporte a mTLS reutilizando [`build_federation_http_client`].
+    /// Builds an mTLS-capable HTTP client reusing [`build_federation_http_client`].
     pub fn new(mtls: &MtlsConfig) -> StoreResult<Self> {
         let http = build_federation_http_client(mtls)?;
         Ok(Self { http })
@@ -502,8 +502,8 @@ impl FederationHttpClient {
         serde_json::from_slice::<Resp>(&bytes).map_err(StoreError::Serialization)
     }
 
-    /// Executa DKG distribuído no coordenador e provisiona o `GuardianEpochState` de cada guardião
-    /// via `POST /api/federation/frost/dkg/init` nos respectivos pares HTTP.
+    /// Runs distributed DKG on the coordinator and provisions each guardian's `GuardianEpochState`
+    /// via `POST /api/federation/frost/dkg/init` on the respective HTTP peers.
     pub async fn init_and_provision_dkg(
         &self,
         coordinator_url: &str,
@@ -555,13 +555,13 @@ impl FederationHttpClient {
         })
     }
 
-    /// Orquestra cerimônia FROST distribuída completa via HTTP:
-    /// 1) `POST /api/federation/frost/super-checkpoint` (prepara rascunho em `CONTROL_TAPE`)
-    /// 2) `POST /api/federation/frost/round1` nos pares guardiões (seleciona quórum `threshold`)
+    /// Orchestrates a full distributed FROST ceremony over HTTP:
+    /// 1) `POST /api/federation/frost/super-checkpoint` (prepares draft on `CONTROL_TAPE`)
+    /// 2) `POST /api/federation/frost/round1` on guardian peers (selects `threshold` quorum)
     /// 3) `build_frost_signing_package`
-    /// 4) `POST /api/federation/frost/round2` nos guardiões selecionados (queima `SPENT_UCANS` + co-assinatura ML-DSA-65)
-    /// 5) `POST /api/federation/frost/super-checkpoint` (agrega e verifica `SuperCheckpointEnvelope`)
-    /// 6) Opcionalmente verifica o envelope final em todos os pares configurados.
+    /// 4) `POST /api/federation/frost/round2` on selected guardians (burns `SPENT_UCANS` + ML-DSA-65 co-signature)
+    /// 5) `POST /api/federation/frost/super-checkpoint` (aggregates and verifies `SuperCheckpointEnvelope`)
+    /// 6) Optionally verifies the final envelope on all configured peers.
     pub async fn run_distributed_frost_ceremony(
         &self,
         input: &DistributedFrostCeremonyInput,
@@ -612,7 +612,7 @@ impl FederationHttpClient {
             )));
         }
 
-        // Round 1 em paralelo entre os pares configurados.
+        // Round 1 in parallel across configured peers.
         let mut r1_tasks = Vec::with_capacity(input.peers.len());
         for peer in &input.peers {
             let client = self.clone();
@@ -666,7 +666,7 @@ impl FederationHttpClient {
             build_frost_signing_package(&round1_responses, &canonical_msg)
                 .map_err(federation_err_to_store)?;
 
-        // Round 2 exatamente nos guardiões selecionados no SigningPackage.
+        // Round 2 strictly on the guardians selected in the SigningPackage.
         let mut r2_tasks = Vec::with_capacity(selected.len());
         for (peer, _) in &selected {
             let client = self.clone();
@@ -759,8 +759,8 @@ impl FederationHttpClient {
         })
     }
 
-    /// Lê telemetria solar/alostática real a partir de URL configurada ou arquivo local explícito.
-    /// Nunca fabrica números sintéticos quando a leitura está ausente ou malformada.
+    /// Reads real solar/allostatic telemetry from a configured URL or explicit local file.
+    /// Never fabricates synthetic numbers when the reading is missing or malformed.
     pub async fn fetch_solar_telemetry(
         &self,
         source: &SolarTelemetrySource,
@@ -773,7 +773,7 @@ impl FederationHttpClient {
         Ok(sample)
     }
 
-    /// Submete leitura física real ao endpoint `POST /api/federation/solar/reading` de um par.
+    /// Submits a real physical reading to a peer's `POST /api/federation/solar/reading` endpoint.
     pub async fn submit_solar_reading(
         &self,
         peer_base_url: &str,
@@ -785,8 +785,8 @@ impl FederationHttpClient {
         self.post_json(&url, sample).await
     }
 
-    /// Executa um ciclo completo de polling solar: lê telemetria real da fonte e submete aos
-    /// pares alvo, atualizando `metrics.fleet_brownout_ratio_millionths` quando informado.
+    /// Executes a complete solar polling cycle: reads real telemetry from source and submits to
+    /// target peers, updating `metrics.fleet_brownout_ratio_millionths` when provided.
     pub async fn run_solar_poll_cycle(
         &self,
         source: &SolarTelemetrySource,

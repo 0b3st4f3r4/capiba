@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Transporte de e-mail transacional para verificação e 2FA via OTP (SMTP TLS/STARTTLS,
-//! Webhook HTTP ou modo console local em desenvolvimento).
+//! Transactional email transport for verification and OTP 2FA (SMTP TLS/STARTTLS,
+//! HTTP webhook, or local console mode in development).
 
 use std::net::SocketAddr;
 use std::sync::Arc;

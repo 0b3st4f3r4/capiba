@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! DTOs de requisição, consulta (query params) e resposta da REST API Capiba.
+//! Request, query parameter, and response DTOs for the Capiba REST API.
 
 use capiba_store::auth_repo::TerritorialEligibilityPass;
 use capiba_store::capital_repo::CitizenAuditWitness;

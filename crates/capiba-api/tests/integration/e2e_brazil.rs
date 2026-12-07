@@ -57,7 +57,7 @@ async fn send_json(
 }
 
 #[tokio::test]
-async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract() {
+async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract() {
     let tmp = std::env::temp_dir().join(format!("capiba_api_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let db_path = tmp.join("brasil.db");
@@ -142,7 +142,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert!(terr_dossier["signals"].is_array());
     assert!(terr_dossier["indicators"].as_array().unwrap().len() >= 10);
 
-    // 3. Cadastro cidadão em situação de rua (sem CEP obrigatório) + Login Argon2id + Cookie HttpOnly + CPF único
+    // 3. Unhoused citizen registration (no required ZIP) + Argon2id Login + HttpOnly Cookie + unique CPF
     let (st, reg_headers, reg1) = send_json_with_headers(
         &app,
         Method::POST,
@@ -184,7 +184,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK, "cookie auth failed: {me_cookie}");
     assert_eq!(me_cookie["cpf_masked"], "***.***.***-25");
 
-    // CPF duplicado deve retornar 409
+    // Duplicate CPF must return 409
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -221,7 +221,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(me["housing_status"], "unhoused_vulnerability");
 
-    // 4. Localização em memória (/api/location/resolve)
+    // 4. In-memory location resolution (/api/location/resolve)
     let (st, loc) = send_json(
         &app,
         Method::POST,
@@ -238,7 +238,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(loc["within_recife"], true);
     assert_eq!(loc["nearest_rpa"]["id"], "br-pe-recife-rpa6");
 
-    // 5. Bloqueio de território fora da região base (403) + desbloqueio via Estadia Temporária
+    // 5. Out-of-base territory block (403) + unlock via Temporary Stay
     let (st, denied) = send_json(
         &app,
         Method::POST,
@@ -255,7 +255,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(denied["code"], "territory_not_eligible");
 
-    // Declara estadia temporária na RPA 6
+    // Declare temporary stay in RPA 6
     let (st, stay) = send_json(
         &app,
         Method::POST,
@@ -288,7 +288,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(priv_err["requires_official_redirect"], true);
 
-    // 7. Preview Matriz 3D + Submissão de sinal com GPS (zero gravação de lat/lon)
+    // 7. 3D Matrix preview + Signal submission with GPS (zero lat/lon persisted)
     let (st, prev) = send_json(
         &app,
         Method::POST,
@@ -327,7 +327,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::CREATED, "submit signal failed: {sig}");
     let signal_id = sig["signal_id"].as_str().unwrap().to_owned();
 
-    // Verifica que GPS nunca foi salvo no audit_ledger nem no sinal
+    // Verify that GPS was never persisted in audit_ledger or in the signal
     let (st, detail) = send_json(
         &app,
         Method::GET,
@@ -344,7 +344,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert!(!detail_str.contains("-8.1264"));
     assert!(!detail_str.contains("-34.9381"));
 
-    // 8. Similar signals + Me-too por 2º cidadão + Corroboração por OSC
+    // 8. Similar signals + Me-too by 2nd citizen + CSO corroboration
     let (st, sim) = send_json(
         &app,
         Method::GET,
@@ -401,7 +401,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(org_corr["trust_tier"], "alert_ready");
 
-    // 9. Sistema 3* (Silêncio de Alto Valor) + Vistoria + Alerta de Divergência Financeira
+    // 9. System 3* (High-Value Silence) + Field Audit + Financial Divergence Alert
     let (st, silent_q) =
         send_json(&app, Method::GET, "/api/audit/silent-high-value", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -439,7 +439,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(loa.as_array().unwrap().len(), 5);
 
-    // 10. Dossiê verificável com assinatura PQC híbrida (ed25519+ml-dsa-65) verificada publicamente!
+    // 10. Verifiable dossier with publicly verified hybrid PQC signature (ed25519+ml-dsa-65)!
     let (st, dossier) = send_json(
         &app,
         Method::POST,
@@ -464,7 +464,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         true
     );
 
-    // 11. Anti-maquiagem: resposta oficial assinada -> contestação (stage 2) -> nova resposta assinada -> confirmação comunitária
+    // 11. Anti-greenwashing: signed official response -> contestation (stage 2) -> new signed response -> community confirmation
     use ed25519_dalek::Signer;
     let auth_n1 = "e2e-auth-resp-1";
     let auth_m1 = format!("capiba:respond:v1|{signal_id}|sec-educ-recife|{auth_n1}");
@@ -503,7 +503,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Após contestação (escalated), nova resposta oficial assinada coloca em response_under_review antes da confirmação
+    // After contestation (escalated), new signed official response moves to response_under_review before confirmation
     let auth_n2 = "e2e-auth-resp-2";
     let auth_m2 = format!("capiba:respond:v1|{signal_id}|sec-educ-recife|{auth_n2}");
     let auth_s2 = hex::encode(auth_sk.sign(auth_m2.as_bytes()).to_bytes());
@@ -540,7 +540,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 11b. Fase 3 — Eixo F: curadoria auditada de canal oficial (rejeita .com, aceita .gov.br) + pacote PQC de protocolo
+    // 11b. Phase 3 — Axis F: audited official channel curation (rejects .com, accepts .gov.br) + PQC protocol pack
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -591,7 +591,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(dpack["payload_sha256"].as_str().unwrap().len(), 64);
     assert!(!dpack["signature_hex"].as_str().unwrap().is_empty());
 
-    // 12. Reputação 4D Anti-Sombra nos 5 perfis
+    // 12. 4D Anti-Shadow Reputation across all 5 entity profiles
     for etype in ["authority", "facility", "territory", "mandate", "contractor"] {
         let (st, rank) = send_json(
             &app,
@@ -617,7 +617,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         assert!(prof["reputation"]["axis_verdicts"].is_object());
     }
 
-    // 13. Cancelar estadia + Logout + Checkpoint Merkle PQC + Verify Ledger
+    // 13. Cancel stay + Logout + PQC Merkle Checkpoint + Verify Ledger
     let (st, _) = send_json(
         &app,
         Method::DELETE,
@@ -659,7 +659,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ver_out["valid"], true);
 
-    // 14. Static GeoJSON & PWA index.html servidos pelo próprio Axum
+    // 14. Static GeoJSON & PWA index.html served directly by Axum
     let req_index = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp_index = app.clone().oneshot(req_index).await.unwrap();
     assert_eq!(resp_index.status(), StatusCode::OK);
@@ -691,15 +691,15 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         .expect("read web/js/uf-theme.js");
     assert!(
         uf_theme_js.contains("export function getSignalTerm"),
-        "web/js/uf-theme.js deveria exportar getSignalTerm"
+        "web/js/uf-theme.js should export getSignalTerm"
     );
     assert!(
         uf_theme_js.contains("export function applyUfSignalLabels"),
-        "web/js/uf-theme.js deveria exportar applyUfSignalLabels"
+        "web/js/uf-theme.js should export applyUfSignalLabels"
     );
     assert!(
         uf_theme_js.contains("export const SIGNAL_TAB_ICONS"),
-        "web/js/uf-theme.js deveria exportar SIGNAL_TAB_ICONS"
+        "web/js/uf-theme.js should export SIGNAL_TAB_ICONS"
     );
     for uf in [
         "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT", "PA",
@@ -708,22 +708,22 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         let needle = format!(":root[data-uf=\"{uf}\"]");
         assert!(
             uf_themes_css.contains(&needle),
-            "web/uf-themes.css deveria definir tema para {uf} ({needle})"
+            "web/uf-themes.css should define theme for {uf} ({needle})"
         );
         let uf_prefix = format!("  {uf}: {{");
         let uf_line = uf_theme_js
             .lines()
             .find(|line| line.starts_with(&uf_prefix))
-            .unwrap_or_else(|| panic!("web/js/uf-theme.js deveria definir {uf} em UF_THEMES"));
+            .unwrap_or_else(|| panic!("web/js/uf-theme.js should define {uf} in UF_THEMES"));
         assert!(
             uf_line.contains("signalTerm:")
                 && uf_line.contains("tabLabel:")
                 && uf_line.contains("tabIcon:"),
-            "web/js/uf-theme.js deveria definir signalTerm, tabLabel e tabIcon para {uf}"
+            "web/js/uf-theme.js should define signalTerm, tabLabel, and tabIcon for {uf}"
         );
     }
 
-    // 15. Auditoria automatizada de contrato PWA: concatena web/app.js + web/js/*.js + web/offline-queue.js
+    // 15. Automated PWA contract audit: concatenate web/app.js + web/js/*.js + web/offline-queue.js
     let mut pwa_js = std::fs::read_to_string(web_dir.join("app.js")).expect("read web/app.js");
     let web_js_dir = web_dir.join("js");
     if web_js_dir.is_dir() {
@@ -780,7 +780,7 @@ async fn full_brasil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     ] {
         assert!(
             pwa_js.contains(expected_path),
-            "PWA (web/app.js + web/js/*.js + web/offline-queue.js) deveria referenciar {expected_path}"
+            "PWA (web/app.js + web/js/*.js + web/offline-queue.js) should reference {expected_path}"
         );
     }
 
@@ -805,12 +805,12 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     .expect("state");
     let app = create_router(state);
 
-    // 1. 27 UFs brasileiras
+    // 1. 27 Brazilian states (UFs)
     let (st, states) = send_json(&app, Method::GET, "/api/states", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(states.as_array().unwrap().len(), 27);
 
-    // 2. Busca no catálogo nacional (offline fallback já inclui 27 capitais + polos)
+    // 2. Search national catalog (offline fallback already includes 27 capitals + regional hubs)
     let (st, search) = send_json(
         &app,
         Method::GET,
@@ -825,7 +825,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(arr[0]["ibge_code"], "2927408");
     assert_eq!(arr[0]["uf"], "BA");
 
-    // 3. Registra cidadã nacional inicial para ativar municípios sob demanda (Salvador/BA, Manaus/AM, Xique-Xique/BA)!
+    // 3. Register initial national citizen to activate municipalities on demand (Salvador/BA, Manaus/AM, Xique-Xique/BA)!
     let (st, admin_reg) = send_json(
         &app,
         Method::POST,
@@ -877,7 +877,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(st, StatusCode::CREATED, "activate interior failed: {xq}");
     assert_eq!(xq["territory_id"], "br-ba-xique-xique");
 
-    // 4. Lista de municípios ativos ordenada por população decrescente + GeoJSON de Salvador
+    // 4. Active municipalities list sorted by descending population + Salvador GeoJSON
     let (st, muns) = send_json(&app, Method::GET, "/api/municipalities", None, None).await;
     assert_eq!(st, StatusCode::OK);
     let muns_arr = muns.as_array().unwrap();
@@ -888,7 +888,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(muns_arr[0]["population"].as_i64().unwrap() > muns_arr[1]["population"].as_i64().unwrap());
     assert!(muns_arr[2]["population"].is_null());
 
-    // 4.1 Busca por UF ordenada por população decrescente com campo population preenchido
+    // 4.1 Search by UF sorted by descending population with population field populated
     let (st, ba_search) = send_json(
         &app,
         Method::GET,
@@ -914,7 +914,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(geo["type"], "FeatureCollection");
     assert!(!geo["features"].as_array().unwrap().is_empty());
 
-    // 4.5. Auditoria de proveniência oficial dos 6 eixos (política zero dado sintético)
+    // 4.5. Official provenance audit across all 6 axes (zero synthetic data policy)
     let (st, prov) = send_json(
         &app,
         Method::GET,
@@ -928,7 +928,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(prov["axes_summary"].as_array().unwrap().len(), 6);
     assert!(prov["pending_connectors"].as_u64().unwrap() > 0);
 
-    // 5. Cidadã se cadastra em Salvador/BA (sem precisar informar cidade/UF — derivado automaticamente!)
+    // 5. Citizen registers in Salvador/BA (without specifying city/UF — derived automatically!)
     let (st, reg) = send_json(
         &app,
         Method::POST,
@@ -948,7 +948,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(reg["citizen"]["address_state"], "BA");
     let token = reg["access_token"].as_str().unwrap().to_owned();
 
-    // 6. Sinal em Salvador roteia automaticamente para SMS Salvador + MPBA + TCE-BA + TJBA (reference_only)
+    // 6. Signal in Salvador automatically routes to SMS Salvador + MPBA + TCE-BA + TJBA (reference_only)
     let (st, sig_ssa) = send_json(
         &app,
         Method::POST,
@@ -970,8 +970,8 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(targets.iter().any(|t| t["authority_unit_id"] == "tce-ba"));
     assert!(targets.iter().any(|t| t["status"] == "reference_only" && t["authority_unit_id"] == "vara-comarca-ba-salvador"));
 
-    // 7. Elegibilidade territorial estrita: cidadã de Salvador NÃO pode enviar em Manaus
-    //    mesmo enviando GPS (bypass removido -> 403), mas ao declarar Estadia Temporária é autorizada!
+    // 7. Strict territorial eligibility: Salvador citizen CANNOT submit in Manaus
+    //    even with GPS coordinates (bypass removed -> 403), but declaring Temporary Stay authorizes it!
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -1040,7 +1040,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(mao_targets.iter().any(|t| t["authority_unit_id"] == "sec-educ-am-manaus"));
     assert!(mao_targets.iter().any(|t| t["authority_unit_id"] == "tce-am"));
 
-    // 8. Dossiê PQC para Salvador + ranking escopado a Salvador
+    // 8. PQC Dossier for Salvador + ranking scoped to Salvador
     let sig_id = sig_ssa["signal_id"].as_str().unwrap();
     let (st, dossier) = send_json(
         &app,
@@ -1068,8 +1068,8 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(r_arr.iter().any(|r| r["entity_id"] == "sec-saude-ba-salvador"));
     assert!(!r_arr.iter().any(|r| r["entity_id"] == "sec-educ-am-manaus"));
 
-    // 9. Auto-detecção da cidade na Home por localização: usuário abre a home em Porto Alegre/RS
-    //    (ainda não ativada!) -> detecta, ativa automaticamente e retorna br-rs-porto-alegre sem gravar GPS!
+    // 9. Home auto-detection by location: user opens home in Porto Alegre/RS
+    //    (not yet activated!) -> detects, auto-activates, and returns br-rs-porto-alegre without storing GPS!
     let (st, auto_poa) = send_json(
         &app,
         Method::POST,
@@ -1089,7 +1089,7 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert_eq!(auto_poa["municipality_id"], "br-rs-porto-alegre");
     assert_eq!(auto_poa["uf"], "RS");
 
-    // Segunda chamada na mesma cidade retorna already active (auto_activated = false)
+    // Second call on the same city returns already active (auto_activated = false)
     let (st, auto_poa2) = send_json(
         &app,
         Method::POST,
@@ -1131,7 +1131,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     .expect("state");
     let app = create_router(state);
 
-    // Registra cidadão em Recife para ativar Salvador/BA
+    // Register citizen in Recife to activate Salvador/BA
     let (st, reg_p5) = send_json(
         &app,
         Method::POST,
@@ -1149,7 +1149,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     assert_eq!(st, StatusCode::CREATED);
     let p5_token = reg_p5["access_token"].as_str().unwrap().to_owned();
 
-    // Ativa Salvador/BA para comparar 2 cidades
+    // Activate Salvador/BA to compare 2 cities
     let (st, ssa) = send_json(
         &app,
         Method::POST,
@@ -1169,7 +1169,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     assert!(pe["active_municipalities"].as_i64().unwrap() >= 1);
     assert!(pe["facilities_count"].as_i64().unwrap() > 0);
 
-    // 2. GET /api/municipalities/compare (validação 400 + comparação 2 cidades)
+    // 2. GET /api/municipalities/compare (400 validation + 2-city comparison)
     let (st, _) = send_json(
         &app,
         Method::GET,
@@ -1207,8 +1207,8 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     assert!(cmp_arr[0]["facilities_count"].as_i64().unwrap() > 0);
     assert!(cmp_arr[0]["pncp_contracts_count"].as_i64().unwrap() > 0);
 
-    // 3. official_outcome_index no ranking e perfil de reputação:
-    //    connector_pending NÃO penaliza (opacity_penalty_ppm == 0, opacity_alert == false)
+    // 3. official_outcome_index in reputation rankings and profile:
+    //    connector_pending does NOT penalize (opacity_penalty_ppm == 0, opacity_alert == false)
     let (st, rank_terr) = send_json(
         &app,
         Method::GET,
@@ -1234,7 +1234,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     assert_eq!(ssa_rank["official_outcome_index"]["opacity_penalty_ppm"], 0);
     assert_eq!(ssa_rank["official_outcome_index"]["opacity_alert"], false);
 
-    // Perfil de território antes e depois de entity_omission_verified
+    // Territory profile before and after entity_omission_verified
     let (st, prof_before) = send_json(
         &app,
         Method::GET,
@@ -1247,7 +1247,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
     assert_eq!(prof_before["official_outcome_index"]["opacity_penalty_ppm"], 0);
     assert_eq!(prof_before["official_outcome_index"]["opacity_alert"], false);
 
-    // Insere uma omissão verificada de ente público em territory_data_provenance
+    // Insert a verified public-entity omission in territory_data_provenance
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("open db");
         capiba_store::territory_repo::upsert_data_provenance(
@@ -1286,7 +1286,7 @@ async fn phase5_states_overview_municipality_compare_and_official_outcome_index(
         1
     );
 
-    // 4. Capital endpoints filtrados por território (incluindo bairro -> fallback município!)
+    // 4. Capital endpoints filtered by territory (including neighborhood -> municipality fallback!)
     let (st, contracts_sub) = send_json(
         &app,
         Method::GET,
@@ -1344,7 +1344,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
     .expect("state");
     state.scheduler.merkle_anchor_path = anchor_path.clone();
 
-    // Grava uma entrada extra no ledger para testar run_merkle_anchor_once -> JSONL
+    // Write an extra ledger entry to test run_merkle_anchor_once -> JSONL
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("open db");
         capiba_store::ledger_repo::append_event(
@@ -1361,7 +1361,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
         .expect("anchor record");
     assert_eq!(anchored.signature_scheme, "ed25519+ml-dsa-65");
 
-    // 1. Cabeçalhos de segurança padrão (HSTS desligado por padrão)
+    // 1. Default security headers (HSTS disabled by default)
     let app_default = create_router(state.clone());
     let req = Request::builder()
         .uri("/api/health")
@@ -1376,7 +1376,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
     assert!(resp.headers().contains_key("permissions-policy"));
     assert!(!resp.headers().contains_key("strict-transport-security"));
 
-    // 2. GET /api/ledger/anchors com assinatura PQC verificável (manifesto + entrada JSONL)
+    // 2. GET /api/ledger/anchors with verifiable PQC signature (manifest + JSONL entry)
     let (st, anchors_val) =
         send_json(&app_default, Method::GET, "/api/ledger/anchors", None, None).await;
     assert_eq!(st, StatusCode::OK, "anchors failed: {anchors_val}");
@@ -1404,7 +1404,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
         &item_env
     ));
 
-    // 3. GET /api/auth/govbr/config (nunca vaza segredos)
+    // 3. GET /api/auth/govbr/config (never leaks secrets)
     let (st, gov_cfg) =
         send_json(&app_default, Method::GET, "/api/auth/govbr/config", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1412,7 +1412,7 @@ async fn phase6_security_headers_rate_limit_merkle_anchors_and_govbr_config() {
     assert_eq!(gov_cfg["csrf_state_supported"], true);
     assert!(gov_cfg.get("client_secret").is_none());
 
-    // 4. Hardening estrito: HSTS habilitado + rate-limit determinístico 429 + Retry-After + trust_proxy
+    // 4. Strict hardening: HSTS enabled + deterministic 429 rate-limit + Retry-After + trust_proxy
     let strict_app = create_router_with_security(
         state,
         SecurityConfig {
@@ -1483,7 +1483,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
 
     let app_default = create_router(state.clone());
 
-    // 1. Config do assistente sem chave configurada no servidor (não vaza segredos)
+    // 1. Assistant config with no server key configured (does not leak secrets)
     let (st, cfg) = send_json(&app_default, Method::GET, "/api/assistant/config", None, None).await;
     assert_eq!(st, StatusCode::OK, "assistant config failed: {cfg}");
     assert_eq!(cfg["provider"], "deepseek");
@@ -1492,7 +1492,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
     assert!(cfg.get("api_key").is_none());
     assert!(cfg.get("deepseek_api_key").is_none());
 
-    // 2. Validação de entradas vazias / ausentes (400)
+    // 2. Validation of empty / missing inputs (400)
     let (st, _) = send_json(&app_default, Method::GET, "/api/search/web?q=", None, None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
@@ -1522,7 +1522,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
             .contains("DeepSeek")
     );
 
-    // 3. Sobe mock HTTP local para DuckDuckGo Instant Answer e DeepSeek Chat Completions
+    // 3. Start local HTTP mock for DuckDuckGo Instant Answer and DeepSeek Chat Completions
     let mock_router = Router::new()
         .route(
             "/",
@@ -1605,7 +1605,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
     state.search.deepseek_base_url = mock_base;
     let app_mocked = create_router(state);
 
-    // 4. GET /api/search/web?q=Recife -> prévia DuckDuckGo + URL de busca completa
+    // 4. GET /api/search/web?q=Recife -> DuckDuckGo preview + full search URL
     let (st, web_res) = send_json(
         &app_mocked,
         Method::GET,
@@ -1623,7 +1623,7 @@ async fn phase7_omnibox_web_search_and_deepseek_assistant_api() {
     );
     assert_eq!(web_res["related_topics"].as_array().unwrap().len(), 1);
 
-    // 5. POST /api/assistant/ask com X-DeepSeek-Api-Key de sessão
+    // 5. POST /api/assistant/ask with session X-DeepSeek-Api-Key
     let req_ai = Request::builder()
         .method(Method::POST)
         .uri("/api/assistant/ask")
@@ -1673,7 +1673,7 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
     let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
     let env_path = tmp.join(".env");
 
-    // Sobe mock DeepSeek local para validar que a chave vinda do arquivo .env é enviada como Bearer
+    // Start local DeepSeek mock to validate that the .env key is sent as Bearer
     let mock_router = Router::new().route(
         "/chat/completions",
         post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
@@ -1742,7 +1742,7 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
 
     let app = create_router(state);
 
-    // 1. GET /api/assistant/config confirma servidor configurado via .env sem vazar a chave
+    // 1. GET /api/assistant/config confirms server configured via .env without leaking the key
     let (st, cfg) = send_json(&app, Method::GET, "/api/assistant/config", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cfg["server_key_configured"], true);
@@ -1750,7 +1750,7 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
     assert!(cfg.get("api_key").is_none());
     assert!(cfg.get("deepseek_api_key").is_none());
 
-    // 2. Anônimo sem BYOK não pode consumir chave do servidor (401); com sessão cidadã funciona
+    // 2. Anonymous without BYOK cannot consume server key (401); works with citizen session
     let (st, anon_err) = send_json(
         &app,
         Method::POST,
@@ -1778,7 +1778,7 @@ async fn phase7_dotenv_file_configures_deepseek_and_runtime_keys() {
     assert_eq!(st, StatusCode::CREATED);
     let ai_token = reg_ai["access_token"].as_str().unwrap().to_owned();
 
-    // 3. POST /api/assistant/ask autenticado funciona SEM cabeçalho X-DeepSeek-Api-Key
+    // 3. Authenticated POST /api/assistant/ask works WITHOUT X-DeepSeek-Api-Key header
     let (st, ai_res) = send_json(
         &app,
         Method::POST,
@@ -1831,7 +1831,7 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     assert_eq!(state.profile_update_policy.window_days, 30);
     let app = create_router(state);
 
-    // 1. Registra cidadão em residência fixa (RPA 4 - Várzea)
+    // 1. Register citizen in fixed residence (RPA 4 - Várzea)
     let (st, reg) = send_json(
         &app,
         Method::POST,
@@ -1856,13 +1856,13 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     assert_eq!(reg["citizen"]["profile_update_quota"]["remaining"], 2);
     assert_eq!(reg["citizen"]["profile_update_quota"]["allowed_now"], true);
 
-    // 2. GET /api/auth/me também reflete a cota configurada
+    // 2. GET /api/auth/me also reflects configured quota
     let (st, me0) = send_json(&app, Method::GET, "/api/auth/me", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(me0["profile_update_quota"]["used_in_window"], 0);
     assert_eq!(me0["profile_update_quota"]["remaining"], 2);
 
-    // 3. Atualização sem alterações retorna 422 e NÃO consome cota
+    // 3. No-op update returns 422 and does NOT consume quota
     let (st, noop) = send_json(
         &app,
         Method::PATCH,
@@ -1873,7 +1873,7 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 noop: {noop}");
 
-    // 4. 1ª atualização válida (nome + CEP) -> restam 1/2
+    // 4. 1st valid update (name + CEP) -> 1/2 remaining
     let (st, up1) = send_json(
         &app,
         Method::PATCH,
@@ -1892,7 +1892,7 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     assert_eq!(up1["profile_update_quota"]["remaining"], 1);
     assert_eq!(up1["profile_update_quota"]["allowed_now"], true);
 
-    // 5. 2ª atualização (PUT também aceito): muda território base para Boa Viagem (RPA 6) e altera senha -> restam 0/2
+    // 5. 2nd update (PUT also accepted): moves base territory to Boa Viagem (RPA 6) and changes password -> 0/2 remaining
     let (st, up2) = send_json(
         &app,
         Method::PUT,
@@ -1913,7 +1913,7 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     assert_eq!(up2["profile_update_quota"]["allowed_now"], false);
     assert!(up2["profile_update_quota"]["next_available_at"].is_string());
 
-    // Confirma login com a nova senha
+    // Confirm login with the new password
     let (st, login_new) = send_json(
         &app,
         Method::POST,
@@ -1927,7 +1927,7 @@ async fn phase7_citizen_profile_update_and_configurable_monthly_quota() {
     .await;
     assert_eq!(st, StatusCode::OK, "login with new password failed: {login_new}");
 
-    // 6. 3ª tentativa dentro da janela de 30 dias deve ser bloqueada com HTTP 429 Too Many Requests
+    // 6. 3rd attempt within 30-day window must be blocked with HTTP 429 Too Many Requests
     let (st, blocked) = send_json(
         &app,
         Method::PATCH,
@@ -1964,7 +1964,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
             let user_msg = payload["messages"][1]["content"].as_str().unwrap_or("");
             assert!(
                 sys_msg.contains("DOSSIER:br-pe-recife"),
-                "system prompt deveria conter grounding do SQLite: {sys_msg}"
+                "system prompt should contain SQLite grounding: {sys_msg}"
             );
 
             let content = if user_msg.contains("fabricada") {
@@ -2051,13 +2051,13 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     assert_eq!(st, StatusCode::CREATED);
     let h_token = reg_h["access_token"].as_str().unwrap().to_owned();
 
-    // 0. /api/assistant/config informa harness stochology-v1 e 7 sítios de guarda
+    // 0. /api/assistant/config advertises stochology-v1 harness and 7 guard sites
     let (st, cfg) = send_json(&app, Method::GET, "/api/assistant/config", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cfg["harness"], "stochology-v1");
     assert_eq!(cfg["guard_sites"].as_array().unwrap().len(), 7);
 
-    // 1. Portão T1 bloqueia CPF antes de chamar DeepSeek (422)
+    // 1. T1 Gate blocks CPF before calling DeepSeek (422)
     let (st, pii_err) = send_json(
         &app,
         Method::POST,
@@ -2071,7 +2071,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "expected 422: {pii_err}");
 
-    // 2. Preempção vital ECA (AlgedonicHalt) sem chamar DeepSeek
+    // 2. ECA vital preemption (AlgedonicHalt) without calling DeepSeek
     let (st, eca_res) = send_json(
         &app,
         Method::POST,
@@ -2094,7 +2094,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     );
     assert_eq!(eca_res["harness"]["receipt_sha256"].as_str().unwrap().len(), 64);
 
-    // 3. Resposta estruturada com citação real verificada no SQLite
+    // 3. Structured response with real citation verified in SQLite
     let (st, ok_res) = send_json(
         &app,
         Method::POST,
@@ -2130,7 +2130,7 @@ async fn phase8_stochology_harness_grounding_paraconsistent_and_guardrails() {
     assert!(ok_res["harness"]["ttr_seconds"].as_i64().unwrap() > 0);
     assert_eq!(ok_res["harness"]["receipt_sha256"].as_str().unwrap().len(), 64);
 
-    // 4. Citação fabricada é bloqueada pelo verificador -> Unparsable(unverified_citation)
+    // 4. Fabricated citation is blocked by verifier -> Unparsable(unverified_citation)
     let (st, bad_res) = send_json(
         &app,
         Method::POST,
@@ -2175,7 +2175,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     )
     .expect("state");
 
-    // 1. Detecção de servidor online vs local no /api/assistant/config e bloqueio 503 no backend
+    // 1. Online vs local server detection in /api/assistant/config and backend 503 block
     let app_default = create_router(state.clone());
 
     let (st, _, local_cfg) = send_json_with_headers(
@@ -2213,7 +2213,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     assert_eq!(online_cfg["ai_enabled"], false);
     assert_eq!(online_cfg["supports_session_key"], false);
 
-    // Servidor online sem API configurada bloqueia POST /api/assistant/ask com 503 mesmo com BYOK
+    // Online server with no API configured blocks POST /api/assistant/ask with 503 even with BYOK
     let (st, _, blocked_res) = send_json_with_headers(
         &app_default,
         Method::POST,
@@ -2384,7 +2384,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
         let _ = axum::serve(listener, mock_router).await;
     });
 
-    // Rejeita Ollama local quando CAPIBA_ALLOW_LOCAL_LLM=false
+    // Rejects local Ollama when CAPIBA_ALLOW_LOCAL_LLM=false
     let (st, _, err_local) = send_json_with_headers(
         &app_default,
         Method::POST,
@@ -2399,7 +2399,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err_local}");
 
-    // Habilita allow_local_llm para testar BYOK local apontando ao mock 127.0.0.1
+    // Enables allow_local_llm to test local BYOK pointing to mock 127.0.0.1
     state.search.allow_local_llm = true;
     let app_local = create_router(state.clone());
 
@@ -2423,7 +2423,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     assert_eq!(ant_res["total_tokens"], 23);
     assert!(ant_res["answer"].as_str().unwrap().contains("Anthropic OK (sys=true)"));
 
-    // Google Gemini REST (cabeçalho x-goog-api-key, sem chave em query string)
+    // Google Gemini REST (x-goog-api-key header, no key in query string)
     let (st, _, gem_res) = send_json_with_headers(
         &app_local,
         Method::POST,
@@ -2445,7 +2445,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     assert!(gem_ans.contains("Gemini OK (sys=true)"));
     assert!(!gem_ans.contains("raciocinio interno"));
 
-    // Bloqueia path injection em x-llm-model no Gemini
+    // Blocks path injection in x-llm-model for Gemini
     let (st, _, bad_model) = send_json_with_headers(
         &app_local,
         Method::POST,
@@ -2481,7 +2481,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     assert_eq!(oai_res["provider"], "openai");
     assert!(oai_res["answer"].as_str().unwrap().contains("OpenAI o3 OK"));
 
-    // Ollama sem chave em loopback com allow_local_llm=true
+    // Keyless Ollama on loopback with allow_local_llm=true
     let (st, _, oll_res) = send_json_with_headers(
         &app_local,
         Method::POST,
@@ -2499,7 +2499,7 @@ async fn phase7_online_ai_blocking_and_multi_api_llm_compatibility() {
     assert_eq!(oll_res["provider"], "ollama");
     assert!(oll_res["answer"].as_str().unwrap().contains("Local/Chat OK (auth=)"));
 
-    // 3. Auto-detecção por .env para OpenAI, Anthropic e Gemini
+    // 3. .env auto-detection for OpenAI, Anthropic, and Gemini
     let openai_env = EnvSource::parse("OPENAI_API_KEY=sk-auto-openai\n");
     let cfg_openai = capiba_api::state::SearchConfig::from_env_source(&openai_env);
     assert_eq!(cfg_openai.llm_provider, capiba_api::llm::LlmProvider::OpenAi);
@@ -2559,7 +2559,7 @@ async fn phase7_permanent_algedonic_notifications_api_and_pwa_contract() {
     .expect("state");
     let app = create_router(state);
 
-    // 1. Feed permanente populado automaticamente a partir dos dados reais
+    // 1. Permanent feed automatically populated from real data
     let (st, feed) = send_json(
         &app,
         Method::GET,
@@ -2575,7 +2575,7 @@ async fn phase7_permanent_algedonic_notifications_api_and_pwa_contract() {
     let items = feed["items"].as_array().unwrap();
     assert!(!items.is_empty());
 
-    // 2. Paginação via before_id e filtro por polaridade
+    // 2. Pagination via before_id and polarity filter
     let first_id = items[0]["id"].as_i64().unwrap();
     let (st, page2) = send_json(
         &app,
@@ -2600,9 +2600,13 @@ async fn phase7_permanent_algedonic_notifications_api_and_pwa_contract() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_pol}");
 
-    // 3. Contrato PWA (modal macOS/Linux, desativação online, multi-API e sino topo direito)
+    // 3. PWA contract (macOS/Linux modal, online disable, multi-API, and top-right bell)
     let index_html = std::fs::read_to_string(web_dir.join("index.html")).expect("read index.html");
-    let omnibox_js = std::fs::read_to_string(web_dir.join("js/omnibox.js")).expect("read omnibox.js");
+    let mut omnibox_js =
+        std::fs::read_to_string(web_dir.join("js/omnibox.js")).expect("read omnibox.js");
+    omnibox_js.push_str(
+        &std::fs::read_to_string(web_dir.join("js/omnibox-ai.js")).expect("read omnibox-ai.js"),
+    );
     let notif_js =
         std::fs::read_to_string(web_dir.join("js/notifications.js")).expect("read notifications.js");
     let sw_js = std::fs::read_to_string(web_dir.join("sw.js")).expect("read sw.js");

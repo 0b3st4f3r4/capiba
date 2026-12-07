@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Rotas do Motor de Reputação 4D Anti-Sombra e Índice de Resultado & Transparência Oficial.
+//! 4D Anti-Shadow Reputation Engine and Official Outcomes & Transparency Index routes.
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -88,8 +88,8 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         "binding_axis_inconclusive": oi.map(|o| o.binding_axis_inconclusive),
         "packed_byte": cue.pack(),
         "bits_per_cue": 8,
-        // P2-DOC (DEC-160): certifica largura de pacote síncrono (8 bits <= 10 bits/s a <= 1 cue/s),
-        // não vazão global de requisições HTTP.
+        // P2-DOC (DEC-160): certifies synchronous packet width (8 bits <= 10 bits/s at <= 1 cue/s),
+        // not global HTTP request throughput.
         "within_10bps_ceiling": Level1Cue::within_throughput_ceiling(1),
     })
 }
@@ -276,7 +276,7 @@ mod tests {
         let unpacked_v = Level1Cue::unpack(u8::try_from(dv["packed_byte"].as_u64().unwrap()).unwrap()).unwrap();
         assert!(!unpacked_v.algedonic);
 
-        // P1-3B1: Quando governança está abaixo de vital (0 vs 450k), argmin elege Governance mesmo com critical_vital_alert
+        // P1-3B1: When governance is below vital (0 vs 450k), argmin selects Governance even with critical_vital_alert
         let mut mixed_prof = sample_profile("collapse", Some("vital"), true);
         if let Some(ref mut oi) = mixed_prof.official_outcome_index {
             oi.s_vital_ppm = Some(450_000);
@@ -289,20 +289,20 @@ mod tests {
         let unpacked_m = Level1Cue::unpack(u8::try_from(dm["packed_byte"].as_u64().unwrap()).unwrap()).unwrap();
         assert!(!unpacked_m.algedonic);
 
-        // DEC-040(a): colapso retrospectivo sem violação vital -> InwardAction (não AlgedonicHalt)
+        // DEC-040(a): retrospective collapse without vital violation -> InwardAction (not AlgedonicHalt)
         let collapse_prof = sample_profile("collapse", Some("governance"), false);
         let dc = build_level1_disclosure(&collapse_prof);
         assert_eq!(dc["binding_axis"], "governance");
         assert_eq!(dc["regime"], "inward_action");
 
-        // Round 3 P2: `min_oi_pair` é None quando official_outcome_index está ausente mesmo com alerta em reputation
+        // Round 3 P2: `min_oi_pair` is None when official_outcome_index is absent even with alert in reputation
         let mut no_oi_prof = sample_profile("collapse", None, false);
         no_oi_prof.official_outcome_index = None;
         let dn = build_level1_disclosure(&no_oi_prof);
         assert_eq!(dn["binding_axis"], "governance");
         assert_eq!(dn["regime"], "inward_action");
 
-        // DEC-144: perfil vazio sem índice oficial cai em Quarantine (não NoAction)
+        // DEC-144: empty profile without official index falls into Quarantine (not NoAction)
         let mut empty_prof = sample_profile("insufficient_data", None, false);
         empty_prof.reputation.total_signals = 0;
         empty_prof.reputation.eligible_signals = 0;

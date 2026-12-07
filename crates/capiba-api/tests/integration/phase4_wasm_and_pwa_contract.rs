@@ -197,7 +197,7 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
     .expect("state");
     let app = create_router(state);
 
-    // 1. Registra cidadã e cria checkpoint Merkle assinado via API real
+    // 1. Register citizen and create signed Merkle checkpoint via real API
     let (st, reg) = send_json(
         &app,
         Method::POST,
@@ -226,7 +226,7 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
     assert_eq!(st, StatusCode::CREATED, "checkpoint failed: {cp}");
     let cp_id = cp["id"].as_i64().expect("cp id");
 
-    // 2. Verifica /api/ledger/verify e /api/ledger/proof/{checkpoint_id}
+    // 2. Verify /api/ledger/verify and /api/ledger/proof/{checkpoint_id}
     let (st, ver_out) = send_json(&app, Method::GET, "/api/ledger/verify", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ver_out["valid"], true);
@@ -239,7 +239,7 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
     assert_eq!(proof["chain_valid"], true);
     assert!(!proof["entries"].as_array().expect("entries").is_empty());
 
-    // 3. Verifica rotas de Federação, Lakehouse e RehabLattice
+    // 3. Verify Federation, Lakehouse, and RehabLattice routes
     let (st, fed_status) = send_json(&app, Method::GET, "/api/federation/status", None, None).await;
     assert_eq!(st, StatusCode::OK, "federation status failed: {fed_status}");
 
@@ -272,7 +272,7 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
     assert_eq!(st, StatusCode::OK, "rehab failed: {rehab}");
     assert_eq!(rehab["org_id"], first_org_id);
 
-    // 4. Constrói vetores de paridade Rust -> WASM ABI v1 -> JS Fallback
+    // 4. Build Rust -> WASM ABI v1 -> JS Fallback parity vectors
     let step_state = StochState::seal(
         ControlTape::Attested,
         Bounds::new(100, 400, 1000, 0),
@@ -522,7 +522,7 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
     });
     std::fs::write(&payload_path, parity_payload.to_string()).expect("write parity payload");
 
-    // 5. Executa verificação real em Node.js: WASM ABI v1 + JS fallback + Kingman queue
+    // 5. Run real verification in Node.js: WASM ABI v1 + JS fallback + Kingman queue
     let node_script = r#"
 import fs from "node:fs";
 import assert from "node:assert/strict";
@@ -552,7 +552,7 @@ assert.equal(loadRes.verified_by, "wasm");
 assert.equal(loadRes.abi_version, 1);
 assert.equal(loadRes.vectors_hash_hex, EXPECTED_VECTORS_HASH_HEX);
 
-// Checkpoint Proof (servidor -> WASM) + detecção de adulteração
+// Checkpoint Proof (server -> WASM) + tamper detection
 const proofOk = await wasmVerifyCheckpointProof(input.proof);
 assert.equal(proofOk.valid, true, proofOk.error || "proofOk failed");
 assert.equal(proofOk.verified_by, "wasm");
@@ -567,7 +567,7 @@ tamperedLeaf.leaf_hashes[0] = "0".repeat(64);
 const proofBadLeaf = await wasmVerifyCheckpointProof(tamperedLeaf);
 assert.equal(proofBadLeaf.valid, false);
 
-// Level1Cue 8 bits/cue bit-a-bit
+// Level1Cue 8 bits/cue bit-by-bit
 const decodedCue = decodeLevel1PackedByte(input.cue.packed_byte);
 assert.equal(decodedCue.bits, 8);
 assert.equal(decodedCue.within_10bps_ceiling, true);
@@ -668,7 +668,7 @@ const absorbedBadWasm = await wasmDiagnoseTrajectory([
 ]);
 assert.equal(absorbedBadWasm.ok, false);
 
-// Modo fallback explícito (carregamento de URL inexistente zera wasmState.core)
+// Explicit fallback mode (loading nonexistent URL zeroes wasmState.core)
 const fallbackLoad = await loadCapibaWasm("file:///nonexistent-capiba.wasm");
 assert.equal(fallbackLoad.loaded, false);
 assert.equal(fallbackLoad.verified_by, "js-fallback");
@@ -786,7 +786,7 @@ console.log("PHASE4_NODE_OK");
     );
     assert!(stdout.contains("PHASE4_NODE_OK"), "stdout: {stdout}");
 
-    // 6. Auditoria estática de contrato PWA & Mobile-First CSS
+    // 6. Static PWA & Mobile-First CSS contract audit
     let sw_js = std::fs::read_to_string(web_dir.join("sw.js")).expect("read sw.js");
     assert!(sw_js.contains("./js/federation.js"));
     assert!(sw_js.contains("./wasm/capiba_wasm.wasm"));
@@ -825,21 +825,27 @@ console.log("PHASE4_NODE_OK");
     ] {
         assert!(
             all_js.contains(required_endpoint),
-            "PWA JS deveria referenciar {required_endpoint}"
+            "PWA JS should reference {required_endpoint}"
         );
     }
 
-    // Wave 1D contratos de honestidade epistêmica e zero rótulo falso Chao2
-    for js_file in ["js/reputation.js", "js/map-br.js", "js/territory.js"] {
+    // Wave 1D epistemic honesty contracts and zero false Chao2 labels
+    for js_file in [
+        "js/reputation.js",
+        "js/map-br.js",
+        "js/territory.js",
+        "js/territory-map.js",
+        "js/territory-dossier.js",
+    ] {
         let src = std::fs::read_to_string(web_dir.join(js_file)).expect("read js file");
         assert!(
             !src.contains("Chao2"),
-            "DEC-029: {js_file} não deve exibir rótulo falso 'Chao2'"
+            "DEC-029: {js_file} must not display false 'Chao2' label"
         );
     }
     let map_js = std::fs::read_to_string(web_dir.join("js/map-br.js")).expect("read map-br.js");
     for marker in [
-        "ideb_iniciais_summary",
+        "ideb_early_years_summary",
         "population_weighted_mean",
         "Não ingerido",
         "pncp_contracts",
@@ -848,12 +854,12 @@ console.log("PHASE4_NODE_OK");
         "sinisa_saneamento_2023",
         "siconfi_mun",
     ] {
-        assert!(map_js.contains(marker), "map-br.js deveria conter {marker}");
+        assert!(map_js.contains(marker), "map-br.js should contain {marker}");
     }
     let sig_js = std::fs::read_to_string(web_dir.join("js/signals.js")).expect("read signals.js");
     assert!(
         !sig_js.contains("Kingman"),
-        "DEC-021: signals.js não deve exibir rótulo 'Kingman' na UI"
+        "DEC-021: signals.js must not display 'Kingman' label in UI"
     );
     let cap_js = std::fs::read_to_string(web_dir.join("js/capital.js")).expect("read capital.js");
     for marker in [
@@ -864,9 +870,18 @@ console.log("PHASE4_NODE_OK");
         "omitted_count",
         "is_truncated",
     ] {
-        assert!(cap_js.contains(marker), "capital.js deveria conter {marker}");
+        assert!(cap_js.contains(marker), "capital.js should contain {marker}");
     }
-    let terr_js = std::fs::read_to_string(web_dir.join("js/territory.js")).expect("read territory.js");
+    let mut terr_js =
+        std::fs::read_to_string(web_dir.join("js/territory.js")).expect("read territory.js");
+    terr_js.push_str(
+        &std::fs::read_to_string(web_dir.join("js/territory-map.js"))
+            .expect("read territory-map.js"),
+    );
+    terr_js.push_str(
+        &std::fs::read_to_string(web_dir.join("js/territory-dossier.js"))
+            .expect("read territory-dossier.js"),
+    );
     for marker in [
         "data_resolution_note",
         "flagged_anomaly_count",
@@ -875,18 +890,21 @@ console.log("PHASE4_NODE_OK");
         "dca_committed",
         "/api/lakehouse/trajectories/",
     ] {
-        assert!(terr_js.contains(marker), "territory.js deveria conter {marker}");
+        assert!(
+            terr_js.contains(marker),
+            "territory modules should contain {marker}"
+        );
     }
 
-    // DEC-003 Anti-Goodhart: listagem em reputation.js não exibe Piso % competitivo
+    // DEC-003 Anti-Goodhart: listing in reputation.js does not display competitive Floor %
     let rep_js = std::fs::read_to_string(web_dir.join("js/reputation.js")).expect("read reputation.js");
     assert!(
         rep_js.contains("Number(subDisp.worst_floor_pct) < 45"),
-        "DEC-017: limiar de colapso em subunidade deve ser < 45% (450_000 ppm)"
+        "DEC-017: subunit collapse threshold must be < 45% (450_000 ppm)"
     );
     assert!(
         !rep_js.contains("Piso ${rep.leontief_floor_pct}%"),
-        "DEC-003: listagem não deve exibir Piso % competitivo"
+        "DEC-003: listing must not display competitive Floor %"
     );
     for marker in [
         "structural_load",
@@ -904,22 +922,22 @@ console.log("PHASE4_NODE_OK");
     ] {
         assert!(
             rep_js.contains(marker),
-            "DEC-003: reputation.js deveria exibir marcador diagnóstico {marker}"
+            "DEC-003: reputation.js should display diagnostic marker {marker}"
         );
     }
 
     let index_html = std::fs::read_to_string(web_dir.join("index.html")).expect("read index.html");
     assert!(
         index_html.contains("Diagnóstico Territorial &amp; de Entidades"),
-        "DEC-003: index.html deveria usar título de Diagnóstico Territorial & de Entidades"
+        "DEC-003: index.html should use 'Diagnóstico Territorial & de Entidades' heading"
     );
     assert!(
         index_html.contains("id=\"rep-territory-scope\""),
-        "DEC-003: index.html deveria incluir filtro territorial #rep-territory-scope"
+        "DEC-003: index.html should include #rep-territory-scope territorial filter"
     );
     assert!(
         !index_html.contains("Ranking &amp; Perfis"),
-        "DEC-003: index.html não deve manter título competitivo Ranking & Perfis"
+        "DEC-003: index.html must not keep competitive 'Ranking & Perfis' heading"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

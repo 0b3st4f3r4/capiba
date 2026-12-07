@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Proxy seguro para busca web (DuckDuckGo Instant Answer) e assistente IA multi-provedor
+//! Secure proxy for web search (DuckDuckGo Instant Answer) and multi-provider AI assistant
 //! (DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio),
-//! mantendo `connect-src 'self'` na CSP e protegendo chaves de API no backend.
+//! preserving `connect-src 'self'` in CSP and protecting API keys on the backend.
 
 use std::time::Duration;
 
@@ -410,7 +410,7 @@ pub async fn assistant_ask_handler(
         state.search.deepseek_model.clone()
     };
 
-    // Precedência BYOK: chave do usuário tem prioridade; fallback para chave do servidor exige sessão cidadã!
+    // BYOK precedence: user key takes priority; fallback to server key requires citizen session!
     let api_key: Option<String> = if let Some(sk) = session_key {
         Some(sk)
     } else if provider.local_only() && allow_local_for_request && is_loopback_url(&base_url) {
@@ -429,7 +429,7 @@ pub async fn assistant_ask_handler(
         ))));
     };
 
-    // 1. Portão T1 (ECA / LGPD): bloqueia PII e redireciona violação individual infantil antes do LLM
+    // 1. T1 Gate (ECA / LGPD): blocks PII and redirects individual child violation before calling LLM
     if let Err(violation) = sanitize_prompt_text(&prompt) {
         if violation.requires_official_redirect {
             let (answer, harness) = build_algedonic_redirect_report(&prompt, violation.reasons);
@@ -505,7 +505,7 @@ pub async fn assistant_ask_handler(
     .await
     {
         Ok(llm_resp) => {
-            // 3. Verificação pós-geração + predicado de aceitação (`accept`) + recibo SHA-256
+            // 3. Post-generation verification + acceptance predicate (`accept`) + SHA-256 receipt
             let (answer, harness) =
                 verify_llm_output(&prompt, &llm_resp.content, llm_resp.elapsed_ms, &bundle);
 
@@ -524,7 +524,7 @@ pub async fn assistant_ask_handler(
                 provider = %provider.as_str(),
                 "invoke_llm indisponível; degradando para fallback determinístico"
             );
-            // DEC-067: falha externa degrada deterministicamente para o bundle verificado sem silenciar nem vazar erro bruto
+            // DEC-067: external failure degrades deterministically to verified bundle without silencing or leaking raw error
             let (answer, harness) = build_deterministic_fallback_report(
                 &prompt,
                 &bundle,

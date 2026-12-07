@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Rotas de saúde do servidor, chave pública PQC (`ed25519+ml-dsa-65`) e macrocampos LOA.
+//! Server health, hybrid PQC public key (`ed25519+ml-dsa-65`), and LOA macro-domain routes.
 
 use axum::Json;
 use axum::extract::State;

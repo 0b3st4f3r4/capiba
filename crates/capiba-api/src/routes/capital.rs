@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Rotas de Rastreabilidade do Capital (contratos PNCP, LOA, emendas parlamentares, alertas QSA)
-//! e Sistema 3* (fila de silêncio de alto valor e vistorias presenciais).
+//! Capital Traceability routes (PNCP contracts, LOA, parliamentary amendments, QSA alerts)
+//! and System 3* (high-value silence queue and field audits).
 
 use std::collections::BTreeMap;
 

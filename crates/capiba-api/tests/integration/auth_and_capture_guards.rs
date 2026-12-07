@@ -553,7 +553,7 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
     let static_dir = tmp.join("static");
     let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
 
-    // 1. validate_llm_base_url é fail-closed quando DNS falha e retorna IPs resolvidos
+    // 1. validate_llm_base_url is fail-closed when DNS fails and returns resolved IPs
     let dns_err = validate_llm_base_url("https://nonexistent-ssrf-check.invalid/v1", false).await;
     assert!(
         dns_err.is_err(),
@@ -596,7 +596,7 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
         let _ = axum::serve(listener, mock_router).await;
     });
 
-    // 2. Host: localhost NÃO dribla online_server quando CAPIBA_BIND é não-loopback (bind_is_non_loopback == true)
+    // 2. Host: localhost does NOT bypass online_server when CAPIBA_BIND is non-loopback (bind_is_non_loopback == true)
     let env_non_loopback = EnvSource::parse(&format!(
         "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_BIND=0.0.0.0:8000\nCAPIBA_ALLOW_LOCAL_LLM=true\nCAPIBA_DEEPSEEK_API_KEY=sk-srv-configured\n",
         db_path.display(),
@@ -625,7 +625,7 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
         "Host: localhost cannot bypass online_server on non-loopback bind: {cfg}"
     );
 
-    // 3. BYOK apontando para loopback com CAPIBA_ALLOW_LOCAL_LLM=true é bloqueado em modo online_server sem operador válido
+    // 3. BYOK pointing to loopback with CAPIBA_ALLOW_LOCAL_LLM=true is blocked in online_server mode without valid operator
     let local_byok_url = format!("http://{addr}/v1");
     let (st, _, err_no_op) = send(
         &app,
@@ -647,7 +647,7 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
         "BYOK loopback in online_server without operator must be blocked: {err_no_op}"
     );
 
-    // 4. Assinatura de operador inválida também é rejeitada (401)
+    // 4. Invalid operator signature is also rejected (401)
     let (st, _, err_bad_op) = send(
         &app,
         Method::POST,
@@ -671,7 +671,7 @@ async fn online_server_bind_and_byok_local_llm_operator_and_dns_fail_closed() {
         "Invalid operator sig must return 401: {err_bad_op}"
     );
 
-    // 5. Operador válido libera BYOK local mesmo em modo online_server
+    // 5. Valid operator unlocks local BYOK even in online_server mode
     let op_nonce = "byok-local-op-nonce-1";
     let op_msg = format!("capiba:assistant-local-llm:v1|{local_byok_url}|{op_nonce}");
     let op_sig = hex::encode(op_sk.sign(op_msg.as_bytes()).to_bytes());

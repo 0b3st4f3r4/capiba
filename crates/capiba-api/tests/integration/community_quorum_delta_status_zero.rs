@@ -648,7 +648,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
 
     let auth_ok_nonce = "auth-sub-ok-1";
     let auth_ok_sig = hex::encode(auth_sk.sign(auth_msg(auth_ok_nonce).as_bytes()).to_bytes());
-    let valid_oficio_ev = sha256_hex(b"oficio-educ-manutencao-2026-8801");
+    let valid_notice_ev = sha256_hex(b"oficio-educ-manutencao-2026-8801");
     let (st, sub_ok_res) = send_with_headers(
         &app,
         Method::POST,
@@ -662,7 +662,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Manutenção programada para esta semana.",
-            "evidence_hash": valid_oficio_ev
+            "evidence_hash": valid_notice_ev
         })),
     )
     .await;
@@ -969,7 +969,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     // 7. New authority-signed response -> 3 citizen witnesses confirm resolution -> resolved_confirmed with delta_status_zero=true
     let auth_ok_nonce_2 = "auth-sub-ok-2";
     let auth_ok_sig_2 = hex::encode(auth_sk.sign(auth_msg(auth_ok_nonce_2).as_bytes()).to_bytes());
-    let valid_oficio_ev_2 = sha256_hex(b"oficio-educ-manutencao-2026-8802");
+    let valid_notice_ev_2 = sha256_hex(b"oficio-educ-manutencao-2026-8802");
     let (st, resp_2_ok) = send_with_headers(
         &app,
         Method::POST,
@@ -983,7 +983,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
         Some(json!({
             "authority_unit_id": "sec-educ-recife",
             "summary": "Telhado efetivamente reparado após contestação.",
-            "evidence_hash": valid_oficio_ev_2
+            "evidence_hash": valid_notice_ev_2
         })),
     )
     .await;

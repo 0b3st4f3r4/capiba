@@ -1,0 +1,775 @@
+use std::collections::HashSet;
+
+use capiba_core::harness::{Bounds, FdeState, GuardSite, HarnessError, Instrument, Regime, Score};
+use capiba_store::ports::SurvivalClockInputs;
+use chrono::Utc;
+
+use super::filter::{evaluate_survival_clock_inputs, seal_evidence_bundle};
+use super::*;
+
+#[test]
+fn unsealed_evidence_bundle_propagates_unparsable_without_synthetic_seal() {
+    let bundle = EvidenceBundle {
+        territory_id: None,
+        territory_label: String::from("Teste"),
+        context_lines: Vec::new(),
+        valid_ref_ids: HashSet::new(),
+        sources_consulted: Vec::new(),
+        fde_summary: FdeSummary {
+            true_count: 0,
+            false_count: 0,
+            neither_gaps: 1,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: vec![String::from("Estado não selado")],
+        site_scores: [Score::Missing; 7],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 800_000,
+            upper_ppm: 500_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: false,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(10),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 100,
+            ttr_seconds: Some(10),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: Some(HarnessError::BoundsInverted),
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+
+    let (_answer, report) = verify_llm_output("Resumo", "Resposta teste", 50, &bundle);
+    assert_eq!(report.verdict, "unparsable");
+    assert_eq!(report.unparsable_reason.as_deref(), Some("skeleton"));
+    assert_eq!(report.regime, "quarantine");
+    assert!(!bundle.gov_channel_ok);
+}
+
+#[test]
+fn survival_clock_removes_synthetic_15d_uses_p90_and_separates_backlog() {
+    let now = Utc::now();
+
+    // 1. Empty inputs -> ttr_seconds is None (never synthetic 15d!)
+    let empty = evaluate_survival_clock_inputs(SurvivalClockInputs::default(), now);
+    assert_eq!(empty.ttr_seconds, None);
+    assert_eq!(empty.ttr_source, "none");
+    assert!(!empty.ttr_censored_underestimate_warning);
+    assert_eq!(empty.ttr_sample_n, 0);
+    assert!(!empty.halt_triggered);
+
+    // 2. n = 3 (< 5) uses median for display without statistical-tail AlgedonicHalt
+    let mk_pair = |days_ago: i64, latency_days: i64| {
+        let sig = (now - chrono::Duration::days(days_ago + latency_days)).to_rfc3339();
+        let resp = (now - chrono::Duration::days(days_ago)).to_rfc3339();
+        (sig, resp)
+    };
+    let small = evaluate_survival_clock_inputs(
+        SurvivalClockInputs {
+            response_latencies: vec![mk_pair(5, 2), mk_pair(4, 10), mk_pair(3, 50)],
+            open_signals: vec![(3, String::from("educacao"), None)],
+            ..SurvivalClockInputs::default()
+        },
+        now,
+    );
+    assert_eq!(small.ttr_sample_n, 3);
+    assert_eq!(small.ttr_source, "empirical_median_low_n");
+    assert_eq!(small.ttr_p90_seconds, None);
+    assert_eq!(small.ttr_median_seconds, Some(10 * 86_400));
+    assert!(!small.halt_triggered);
+
+    // 3. Sanity filter drops <= 0 and > 365d; n >= 5 computes p90 + corroborated backlog alert
+    let mut latencies = vec![
+        mk_pair(20, 0),    // invalid 0s -> filtered
+        mk_pair(19, 500),  // > 365d -> filtered
+        mk_pair(10, 2),
+        mk_pair(9, 4),
+        mk_pair(8, 6),
+        mk_pair(7, 8),
+        mk_pair(6, 20),
+    ];
+    // Add 5 more so p90 = 20d
+    latencies.extend(vec![mk_pair(5, 10), mk_pair(4, 12), mk_pair(3, 14), mk_pair(2, 16), mk_pair(1, 20)]);
+    let full = evaluate_survival_clock_inputs(
+        SurvivalClockInputs {
+            response_latencies: latencies,
+            contested_or_unanswered_count: 3,
+            total_responded_or_open_count: 10,
+            corroborated_open_created_at: vec![(now - chrono::Duration::days(45)).to_rfc3339()],
+            ..SurvivalClockInputs::default()
+        },
+        now,
+    );
+    assert_eq!(full.ttr_sample_n, 10);
+    assert_eq!(full.ttr_source, "empirical_p90");
+    assert_eq!(full.ttr_p90_seconds, Some(20 * 86_400));
+    assert_eq!(full.censored_ratio_ppm, Some(300_000));
+    assert!(full.backlog_age_alert);
+    assert!(!full.ttr_censored_underestimate_warning);
+    assert!(!full.halt_triggered);
+
+    // 4. Expired SLA on routine signal (sev = 2) must not collapse TTS to 0 or trigger AlgedonicHalt;
+    //    small sample (n = 3 < 5) with tts < ttr on non-vital signal keeps halt_triggered == false.
+    let routine_overdue = evaluate_survival_clock_inputs(
+        SurvivalClockInputs {
+            response_latencies: vec![mk_pair(5, 2), mk_pair(4, 35), mk_pair(3, 50)],
+            open_signals: vec![(
+                2,
+                String::from("educacao"),
+                Some((now - chrono::Duration::days(5)).to_rfc3339()),
+            )],
+            ..SurvivalClockInputs::default()
+        },
+        now,
+    );
+    assert!(routine_overdue.tts_seconds > 0);
+    assert!(!routine_overdue.halt_triggered);
+
+    // 5. Wave 3A P1-3A2: vital (saude) sev-4 uses 6h (21_600s) domain TTS -> 12h TTR triggers halt
+    let health_sev4 = evaluate_survival_clock_inputs(
+        SurvivalClockInputs {
+            response_latencies: vec![
+                mk_pair(10, 1),
+                mk_pair(9, 1),
+                mk_pair(8, 1),
+                mk_pair(7, 1),
+                mk_pair(6, 1),
+            ],
+            open_signals: vec![(
+                4,
+                String::from("saude"),
+                Some((now + chrono::Duration::hours(12)).to_rfc3339()),
+            )],
+            ..SurvivalClockInputs::default()
+        },
+        now,
+    );
+    assert_eq!(health_sev4.tts_seconds, 21_600);
+    assert!(health_sev4.halt_triggered);
+
+    // 6. `CAP-47-5`: sla_nominal_fallback and censoring >= 50% + old backlog underestimate warning
+    let censored_fallback = evaluate_survival_clock_inputs(
+        SurvivalClockInputs {
+            active_sla_days: vec![7],
+            contested_or_unanswered_count: 5,
+            total_responded_or_open_count: 10,
+            corroborated_open_created_at: vec![(now - chrono::Duration::days(40)).to_rfc3339()],
+            ..SurvivalClockInputs::default()
+        },
+        now,
+    );
+    assert_eq!(censored_fallback.ttr_source, "sla_nominal_fallback");
+    assert_eq!(censored_fallback.ttr_seconds, Some(7 * 86_400));
+    assert!(censored_fallback.ttr_censored_underestimate_warning);
+}
+
+#[test]
+fn verify_llm_output_blocks_unanchored_claims_empty_claims_and_free_text() {
+    let mut valid_ref_ids = HashSet::new();
+    valid_ref_ids.insert(String::from("DOSSIER:br-pe-recife"));
+    let bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-recife")),
+        territory_label: String::from("Recife"),
+        context_lines: vec![String::from("[DOSSIER:br-pe-recife] Recife ok")],
+        valid_ref_ids,
+        sources_consulted: Vec::new(),
+        fde_summary: FdeSummary {
+            true_count: 1,
+            false_count: 0,
+            neither_gaps: 0,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: Vec::new(),
+        site_scores: [Score::Present(850_000); 7],
+        instrument: Instrument::Sealed([850_000; 7]),
+        bounds: Bounds {
+            lower_ppm: 500_000,
+            upper_ppm: 850_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 3600,
+        ttr_seconds: Some(60),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 3600,
+            ttr_seconds: Some(60),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::BufferedAction,
+    };
+
+    // 1. JSON with claims[0].source_refs == []
+    let empty_refs_json = r#"{"answer":"Afirmação sem lastro.","claims":[{"text":"Sem fonte.","evidentiality":"official_record","source_refs":[]}]}"#;
+    let (ans1, rep1) = verify_llm_output("Pergunta", empty_refs_json, 40, &bundle);
+    assert_eq!(rep1.verdict, "unparsable");
+    assert_eq!(rep1.unparsable_reason.as_deref(), Some("unverified_citation"));
+    assert_eq!(rep1.unverified_citations_blocked, 1);
+    assert!(!rep1.evidential_claims[0].verified);
+    assert!(!ans1.contains("Afirmação sem lastro."));
+
+    // 2. JSON with claims == [] and non-empty answer -> unverified_citation (precedes missing margin)
+    let no_claims_json = r#"{"answer":"Resposta sem vetor de claims.","claims":[]}"#;
+    let (ans2, rep2) = verify_llm_output("Pergunta", no_claims_json, 40, &bundle);
+    assert_eq!(rep2.verdict, "unparsable");
+    assert_eq!(rep2.unparsable_reason.as_deref(), Some("unverified_citation"));
+    assert_eq!(rep2.unverified_citations_blocked, 1);
+    assert!(!rep2.evidential_claims[0].verified);
+    assert!(!ans2.contains("Resposta sem vetor de claims."));
+
+    // 2b. JSON with empty answer + empty claims is blocked as skeleton
+    let empty_ans_json = r#"{"answer":"   ","claims":[]}"#;
+    let (_ans2b, rep2b) = verify_llm_output("Pergunta", empty_ans_json, 40, &bundle);
+    assert_eq!(rep2b.verdict, "unparsable");
+    assert_eq!(rep2b.unparsable_reason.as_deref(), Some("skeleton"));
+    assert_eq!(rep2b.unverified_citations_blocked, 1);
+
+    // 3. Free text outside JSON
+    let (ans3, rep3) = verify_llm_output("Pergunta", "Texto livre inventado fora de JSON.", 40, &bundle);
+    assert_eq!(rep3.verdict, "unparsable");
+    assert_eq!(rep3.unverified_citations_blocked, 1);
+    assert_eq!(rep3.evidential_claims[0].evidentiality, "unverified");
+    assert!(!rep3.evidential_claims[0].verified);
+    assert!(!ans3.contains("Texto livre inventado"));
+
+    // 4. Valid grounded JSON passes, and LLM CANNOT overwrite archive_blind_spots / downside_asymmetry
+    let grounded_json = r#"{
+        "answer":"Recife possui dossiê ativo.",
+        "claims":[{"text":"Dossiê oficial consultado.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}],
+        "three_question_filter":{
+            "falsifier":"Conferência presencial na UBS.",
+            "downside_asymmetry":"Sem risco.",
+            "archive_blind_spots":"Nenhuma lacuna."
+        }
+    }"#;
+    let (ans4, rep4) = verify_llm_output("Pergunta", grounded_json, 40, &bundle);
+    assert_eq!(ans4, "Recife possui dossiê ativo.");
+    assert_eq!(rep4.unverified_citations_blocked, 0);
+    assert!(rep4.evidential_claims[0].verified);
+    assert_ne!(rep4.verdict, "unparsable");
+    assert_eq!(rep4.three_question_filter.falsifier, "Conferência presencial na UBS.");
+    assert_ne!(rep4.three_question_filter.downside_asymmetry, "Sem risco.");
+    assert_ne!(rep4.three_question_filter.archive_blind_spots, "Nenhuma lacuna.");
+}
+
+#[tokio::test]
+async fn build_territory_evidence_bundle_uses_neither_for_unaudited_contracts_and_no_magic_250k() {
+    let tmp = std::env::temp_dir().join(format!("capiba_harness_fde_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("capiba.db");
+    let static_dir = tmp.join("static");
+    capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let conn = capiba_store::db::open_connection(&db_path).expect("open db");
+    let existing_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM public_contracts", [], |r| r.get(0))
+        .expect("cnt");
+    assert!(existing_cnt >= 1);
+    conn.execute(
+        "UPDATE public_contracts SET initial_value_cents = 1_000_000, paid_value_cents = 500_000",
+        [],
+    )
+    .expect("upd contracts");
+    drop(conn);
+
+    let store = capiba_store::sqlite_adapter::SqliteCivicStore::new(db_path.clone(), true);
+    let mut bundle = build_territory_evidence_bundle(&store, Some("br-pe-recife"), None, None, None)
+        .await
+        .expect("bundle");
+
+    // Unmeasured sites T1, T2, T4, T7 stay Score::Missing and Instrument is Incomplete
+    assert_eq!(bundle.site_scores[0], Score::Missing);
+    assert_eq!(bundle.site_scores[1], Score::Missing);
+    assert_eq!(bundle.site_scores[3], Score::Missing);
+    assert_eq!(bundle.site_scores[6], Score::Missing);
+    assert!(matches!(bundle.instrument, Instrument::Incomplete(_)));
+
+    // Real enrich_bundle_with_vector_lakehouse dynamically raises max_tools without duplicating widen notes
+    let sync_rep = capiba_etl::sync_lakehouse(&db_path, &static_dir, None)
+        .await
+        .expect("sync_lakehouse");
+    let lk = capiba_lakehouse::CapibaLakehouse::open_local(
+        std::path::PathBuf::from(&sync_rep.lakehouse_dir),
+    );
+    let embedder = capiba_lakehouse::vector::DeterministicHashEmbedder::default();
+    let initial_max_tools = bundle.max_tools;
+    let widen_before = bundle
+        .context_lines
+        .iter()
+        .filter(|l| l.starts_with("[SYS:epistemic-widen]"))
+        .count();
+    enrich_bundle_with_vector_lakehouse(&mut bundle, "Recife", &lk.vector, &embedder).await;
+    assert!(
+        bundle.max_tools > initial_max_tools,
+        "enrich_bundle_with_vector_lakehouse must expand max_tools beyond {initial_max_tools}, got {}",
+        bundle.max_tools
+    );
+    let widen_after = bundle
+        .context_lines
+        .iter()
+        .filter(|l| l.starts_with("[SYS:epistemic-widen]"))
+        .count();
+    assert_eq!(widen_after, widen_before, "re-seal after vector enrichment must not duplicate widen notes");
+
+    let (_a, rep_budget) = verify_llm_output(
+        "Pergunta",
+        r#"{"answer":"Recife consultado.","claims":[{"text":"Dossiê oficial.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}]}"#,
+        30,
+        &bundle,
+    );
+    assert_ne!(
+        rep_budget.unparsable_reason.as_deref(),
+        Some("budget_exceeded")
+    );
+
+    let contract_refs: Vec<&EvidenceSourceRef> = bundle
+        .sources_consulted
+        .iter()
+        .filter(|s| s.ref_id.starts_with("CONTRACT:"))
+        .collect();
+    assert!(!contract_refs.is_empty());
+    assert!(
+        contract_refs.iter().all(|s| s.fde == "neither"),
+        "unaudited contracts without S3* must be FdeState::Neither, got {contract_refs:?}"
+    );
+    assert!(bundle.fde_summary.neither_gaps >= contract_refs.len());
+
+    // Wave 4A: build_deterministic_fallback_report preserves grounding and seal_evidence_bundle never widens bounds
+    let present_scores: Vec<i64> = bundle
+        .site_scores
+        .iter()
+        .filter_map(|s| match s {
+            Score::Present(v) => Some(*v),
+            Score::Missing => None,
+        })
+        .collect();
+    if let (Some(&min_s), Some(&max_s)) = (present_scores.iter().min(), present_scores.iter().max()) {
+        assert_eq!(bundle.bounds.lower_ppm, min_s);
+        assert_eq!(bundle.bounds.upper_ppm, max_s.max(min_s));
+    }
+    let (fb_answer, fb_report) = build_deterministic_fallback_report(
+        "Pergunta fallback",
+        &bundle,
+        "Provedor LLM externo indisponível.",
+    );
+    assert!(fb_answer.contains("Provedor LLM externo indisponível."));
+    assert_eq!(fb_report.unverified_citations_blocked, 0);
+    assert_eq!(fb_report.fde_summary.true_count, bundle.fde_summary.true_count);
+
+    // CAP-50-1: echo deduplication (delta K_j = 0) and deterministic appendix for FDE=both omission
+    let mut conflict_bundle = bundle.clone();
+    conflict_bundle.valid_ref_ids.insert(String::from("CONFLICT:qsa-1"));
+    conflict_bundle.sources_consulted.push(EvidenceSourceRef {
+        ref_id: String::from("CONFLICT:qsa-1"),
+        label: String::from("Alerta QSA conflitante"),
+        fde: String::from("both"),
+        sha256: None,
+    });
+    conflict_bundle.fde_conflicts = vec![String::from("Sócios em comum detectados no QSA.")];
+    let echo_and_omit_json = r#"{
+        "answer":"Dossiê consultado sem mencionar o conflito societário.",
+        "claims":[
+            {"text":"Dossiê oficial válido.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife","DOSSIER:br-pe-recife"]},
+            {"text":"Repetição do mesmo ref_id em segundo claim.","evidentiality":"official_record","source_refs":["DOSSIER:br-pe-recife"]}
+        ]
+    }"#;
+    let (ans_omit, rep_omit) = verify_llm_output("Pergunta", echo_and_omit_json, 25, &conflict_bundle);
+    assert_eq!(rep_omit.unverified_citations_blocked, 0);
+    assert_eq!(rep_omit.evidential_claims[0].source_refs.len(), 1);
+    assert_eq!(rep_omit.distinct_verified_refs_count, 1);
+    assert_eq!(rep_omit.echo_claims_count, 1);
+    assert!(rep_omit.fde_conflict_omission_appended);
+    assert!(ans_omit.contains("Conflitos FDE=both omitidos na síntese"));
+    assert!(ans_omit.contains("Sócios em comum detectados no QSA."));
+
+    // CAP-48-5 / P1-4C2: enrich_bundle_with_gold_diagnostics injects lateral context without mutating scores
+    // and does NOT leak national `bunching_alert` to a municipality below BUNCHING_MIN_QUORUM (20).
+    let before_sites = conflict_bundle.site_scores;
+    let before_conflicts_len = conflict_bundle.fde_conflicts.len();
+    let mut fake_diag = capiba_lakehouse::diagnostics::build_gold_diagnostics_report(
+        &[],
+        "2026-12",
+        50_000,
+        &[],
+    );
+    fake_diag.threshold_bunching.bunching_alert = true;
+    enrich_bundle_with_gold_diagnostics(&mut conflict_bundle, &fake_diag);
+    assert_eq!(conflict_bundle.site_scores, before_sites);
+    assert_eq!(
+        conflict_bundle.fde_conflicts.len(),
+        before_conflicts_len,
+        "national bunching_alert must not leak into municipal scope without local quorum"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn canonical_refs_dedup_aliases_and_enforce_evidentiality_ceiling() {
+    assert_eq!(canonical_evidence_ref_id("VEC:CTR:c-10"), "CONTRACT:c-10");
+    assert_eq!(canonical_evidence_ref_id("CTR:c-10"), "CONTRACT:c-10");
+    assert_eq!(canonical_evidence_ref_id("CONTRACT:c-10"), "CONTRACT:c-10");
+    assert_eq!(canonical_evidence_ref_id("VEC:PROV:br-pe-recife:siconfi"), "PROV:siconfi");
+    assert_eq!(canonical_evidence_ref_id("PROV:br-pe-recife:siconfi"), "PROV:siconfi");
+
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-recife")),
+        territory_label: String::from("Recife"),
+        context_lines: Vec::new(),
+        valid_ref_ids: [
+            "CONTRACT:c-10",
+            "VEC:CTR:c-10",
+            "SIG:CAP-001",
+            "DOSSIER:br-pe-recife",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        sources_consulted: vec![
+            EvidenceSourceRef {
+                ref_id: String::from("CONTRACT:c-10"),
+                label: String::from("Contrato c-10"),
+                fde: String::from("both"),
+                sha256: None,
+            },
+            EvidenceSourceRef {
+                ref_id: String::from("VEC:CTR:c-10"),
+                label: String::from("Vetor c-10"),
+                fde: String::from("both"),
+                sha256: None,
+            },
+            EvidenceSourceRef {
+                ref_id: String::from("SIG:CAP-001"),
+                label: String::from("Sinal não corroborado"),
+                fde: String::from("neither"),
+                sha256: None,
+            },
+            EvidenceSourceRef {
+                ref_id: String::from("DOSSIER:br-pe-recife"),
+                label: String::from("Dossiê Recife"),
+                fde: String::from("true"),
+                sha256: None,
+            },
+        ],
+        fde_summary: FdeSummary {
+            true_count: 1,
+            false_count: 0,
+            neither_gaps: 1,
+            both_conflicts: 1,
+        },
+        fde_conflicts: vec![String::from("Conflito em c-10")],
+        archive_gaps: Vec::new(),
+        site_scores: [
+            Score::Missing,
+            Score::Missing,
+            Score::Present(800_000),
+            Score::Missing,
+            Score::Present(800_000),
+            Score::Present(800_000),
+            Score::Missing,
+        ],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 800_000,
+            upper_ppm: 800_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 2,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    seal_evidence_bundle(&mut bundle, false);
+
+    let llm_json = r#"{
+        "answer":"Contrato em conflito e sinal comunitário analisados.",
+        "claims":[
+            {"text":"Contrato c-10 pago vs campo.","evidentiality":"official_record","source_refs":["CONTRACT:c-10"]},
+            {"text":"Mesmo contrato via índice vetorial.","evidentiality":"official_record","source_refs":["VEC:CTR:c-10"]},
+            {"text":"Sinal cidadão rotulado incorretamente como registro oficial.","evidentiality":"official_record","source_refs":["SIG:CAP-001"]},
+            {"text":"Lacuna preservada.","evidentiality":"archive_gap","source_refs":["SIG:CAP-001"]}
+        ]
+    }"#;
+    let (_ans, rep) = verify_llm_output("Pergunta", llm_json, 15, &bundle);
+    assert_eq!(rep.distinct_verified_refs_count, 2, "CONTRACT:c-10 == VEC:CTR:c-10");
+    assert_eq!(rep.echo_claims_count, 2, "VEC:CTR:c-10 and duplicate SIG:CAP-001 are echoes");
+    assert_eq!(rep.evidential_claims[0].evidentiality, "contested_both");
+    assert_eq!(rep.evidential_claims[2].evidentiality, "community_signal");
+    assert_eq!(rep.evidential_claims[3].evidentiality, "archive_gap");
+    assert!(!rep.fde_conflict_omission_appended);
+
+    // `web_external` must be blocked as unverified!
+    let bad_web_json = r#"{
+        "answer":"Fonte externa.",
+        "claims":[{"text":"Web externa","evidentiality":"web_external","source_refs":["DOSSIER:br-pe-recife"]}]
+    }"#;
+    let (_ans_w, rep_w) = verify_llm_output("Pergunta", bad_web_json, 10, &bundle);
+    assert_eq!(rep_w.unverified_citations_blocked, 1);
+    assert!(!rep_w.evidential_claims[0].verified);
+
+    // DEC-147 S1: isolated `spot_check_reconstructed_ex_post = true` does NOT inject DIAG:s3star;
+    // `cross_unit_domain_watches` or `spot_check_low_sample_warning` inject it properly.
+    let mut s1_bundle = bundle.clone();
+    s1_bundle.valid_ref_ids.remove("DIAG:s3star");
+    let mut diag_ex_post = capiba_lakehouse::diagnostics::build_gold_diagnostics_report(
+        &[],
+        "2026-12",
+        50_000,
+        &[],
+    );
+    diag_ex_post.s3star_brier = Some(capiba_lakehouse::diagnostics::MurphyBrierReport {
+        sample_n: 10,
+        bins_n: 2,
+        base_rate_ppm: 200_000,
+        brier_ppm: 100_000,
+        reliability_ppm: 0,
+        resolution_ppm: 100_000,
+        uncertainty_ppm: 160_000,
+        rounding_residual_ppm: 0,
+        low_sample_warning: false,
+        binary_alert_regime: true,
+        positive_n: 2,
+        spot_check_n: 10,
+        targeted_n: 0,
+        verification_bias_warning: false,
+        lookahead_excluded_n: 0,
+        beats_climatology: true,
+        spot_check_brier_ppm: Some(100_000),
+        spot_check_positive_n: 2,
+        spot_check_low_sample_warning: false,
+        spot_check_zero_event_upper_ppm: None,
+        spot_check_reconstructed_ex_post: true,
+        excluded_share_ppm: 0,
+        brier_manski_lower_ppm: 100_000,
+        brier_manski_upper_ppm: 100_000,
+        support_censoring_warning: false,
+    });
+    enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_ex_post);
+    assert!(
+        !s1_bundle.valid_ref_ids.contains("DIAG:s3star"),
+        "S1: spot_check_reconstructed_ex_post alone must not inject DIAG:s3star"
+    );
+
+    let mut diag_watch = diag_ex_post;
+    diag_watch
+        .cross_unit_domain_watches
+        .push(capiba_lakehouse::diagnostics::CrossUnitDomainWatch {
+            territory_id: String::from("br-pe-recife"),
+            uf: String::from("PE"),
+            contractor_cnpj: String::from("12345678000199"),
+            policy_domain_code: String::from("saude"),
+            fiscal_year: 2026,
+            distinct_authority_units_n: 3,
+            below_threshold_contracts_n: 3,
+            cumulative_value_cents: 60_000_000,
+            silence_threshold_cents: 50_000_000,
+            excess_over_threshold_cents: 10_000_000,
+            contract_ids: vec![String::from("c1"), String::from("c2"), String::from("c3")],
+        });
+    enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_watch);
+    assert!(s1_bundle.valid_ref_ids.contains("DIAG:s3star"));
+}
+
+#[test]
+fn wave7b_cognitive_budget_and_lateral_perimeter_theta_work_without_mutating_triad() {
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-recife")),
+        territory_label: String::from("Recife"),
+        context_lines: Vec::new(),
+        valid_ref_ids: HashSet::from([String::from("PROV:test")]),
+        sources_consulted: vec![EvidenceSourceRef {
+            ref_id: String::from("PROV:test"),
+            label: String::from("Fonte de teste"),
+            fde: String::from("true"),
+            sha256: None,
+        }],
+        fde_summary: FdeSummary {
+            true_count: 1,
+            false_count: 0,
+            neither_gaps: 0,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: Vec::new(),
+        site_scores: [
+            Score::Present(700_000),
+            Score::Present(720_000),
+            Score::Present(740_000),
+            Score::Present(750_000),
+            Score::Present(760_000),
+            Score::Present(780_000),
+            Score::Present(790_000),
+        ],
+        instrument: Instrument::Sealed([
+            700_000, 720_000, 740_000, 750_000, 760_000, 780_000, 790_000,
+        ]),
+        bounds: Bounds {
+            lower_ppm: 700_000,
+            upper_ppm: 790_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(10),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment::default(),
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::BufferedAction,
+    };
+    let baseline_scores = bundle.site_scores;
+
+    // 1. State proxy never attributes local perimeter degradation to municipality; only records telemetry gap
+    let mut proxy_bundle = bundle.clone();
+    enrich_bundle_with_perimeter_theta(
+        &mut proxy_bundle,
+        Some(300_000),
+        Some("uf_sanitation_proxy_as_of_2023"),
+    );
+    assert_eq!(proxy_bundle.site_scores, baseline_scores);
+    assert!(proxy_bundle.valid_ref_ids.contains("DIAG:theta_basin"));
+    assert!(proxy_bundle.archive_gaps.iter().any(|g| g.contains("uf_sanitation_proxy_as_of_2023") && g.contains("sem atribuir déficit estadual ao município")));
+    assert!(!proxy_bundle.archive_gaps.iter().any(|g| g.contains("Degradação ambiental/perimetral direta")));
+
+    // 2. Direct environmental telemetry below 500_000 ppm emits perimeter advisory without mutating site_scores
+    enrich_bundle_with_perimeter_theta(
+        &mut bundle,
+        Some(420_000),
+        Some("direct_environmental"),
+    );
+    assert_eq!(bundle.site_scores, baseline_scores);
+    assert!(bundle.archive_gaps.iter().any(|g| g.contains("Degradação ambiental/perimetral direta") && g.contains("420000")));
+
+    // 3. Cognitive budget (> 250 words -> cognitive_budget_exceeded = true; concise answer -> false)
+    let short_json = serde_json::json!({
+        "answer": "Síntese curta com lastro oficial.",
+        "claims": [{"text": "Fato verificado.", "evidentiality": "official_record", "source_refs": ["PROV:test"]}],
+        "three_question_filter": {
+            "falsifier": "Auditável",
+            "downside_asymmetry": "Irreversível",
+            "archive_blind_spots": "Nenhuma"
+        },
+        "reversible_options": ["Verificar fonte"]
+    })
+    .to_string();
+    let (_, rep_short) = verify_llm_output("Resumo?", &short_json, 5, &bundle);
+    assert!(rep_short.answer_word_count <= 250);
+    assert!(!rep_short.cognitive_budget_exceeded);
+
+    let long_words = vec!["palavra"; 260].join(" ");
+    let long_json = serde_json::json!({
+        "answer": long_words,
+        "claims": [{"text": "Fato longo.", "evidentiality": "official_record", "source_refs": ["PROV:test"]}],
+        "three_question_filter": {
+            "falsifier": "Auditável",
+            "downside_asymmetry": "Irreversível",
+            "archive_blind_spots": "Nenhuma"
+        },
+        "reversible_options": ["Verificar fonte"]
+    })
+    .to_string();
+    let (_, rep_long) = verify_llm_output("Resumo?", &long_json, 5, &bundle);
+    assert!(rep_long.answer_word_count > 250);
+    assert!(rep_long.cognitive_budget_exceeded);
+}
+
+#[test]
+fn verify_llm_output_clamps_unverified_lead_from_official_record_to_archive_gap() {
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-recife")),
+        territory_label: String::from("Recife"),
+        context_lines: vec![String::from("[VEC:DOC:lead-1] Pista preliminar sem auditoria")],
+        valid_ref_ids: HashSet::from([String::from("VEC:DOC:lead-1")]),
+        sources_consulted: vec![EvidenceSourceRef {
+            ref_id: String::from("VEC:DOC:lead-1"),
+            label: String::from("pista_sem_auditoria"),
+            fde: String::from(FdeState::Neither.as_str()),
+            sha256: Some(String::from("abcd")),
+        }],
+        fde_summary: FdeSummary {
+            true_count: 0,
+            false_count: 0,
+            neither_gaps: 1,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: Vec::new(),
+        site_scores: [
+            Score::Missing,
+            Score::Missing,
+            Score::Present(800_000),
+            Score::Missing,
+            Score::Present(800_000),
+            Score::Present(800_000),
+            Score::Missing,
+        ],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 800_000,
+            upper_ppm: 800_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    seal_evidence_bundle(&mut bundle, false);
+
+    let llm_json = serde_json::json!({
+        "answer": "Há pista preliminar registrada para verificação em campo.",
+        "claims": [{
+            "text": "Pista citada incorretamente como registro oficial.",
+            "evidentiality": "official_record",
+            "source_refs": ["VEC:DOC:lead-1"]
+        }]
+    })
+    .to_string();
+    let (_ans, rep) = verify_llm_output("Pergunta", &llm_json, 10, &bundle);
+    assert_eq!(rep.evidential_claims[0].evidentiality, "archive_gap");
+}

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Agendador interno leve (ETL incremental sobre SQLite/PostgreSQL + âncora periódica Merkle PQC)
-//! e utilitário de `PRAGMA wal_checkpoint(TRUNCATE)` no graceful shutdown (somente SQLite).
+//! Lightweight internal scheduler (incremental ETL on SQLite/PostgreSQL + periodic PQC Merkle anchor)
+//! and `PRAGMA wal_checkpoint(TRUNCATE)` helper on graceful shutdown (SQLite only).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -163,8 +163,8 @@ fn write_merkle_anchor_record(
     Ok(record)
 }
 
-/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) via [`CivicOltpStore`] caso existam
-/// novas entradas no `audit_ledger` e anexa uma linha JSONL auditável em `anchor_path`.
+/// Creates a PQC Merkle checkpoint (`ed25519+ml-dsa-65`) via [`CivicOltpStore`] if there are
+/// new entries in `audit_ledger` and appends an auditable JSONL line to `anchor_path`.
 pub async fn run_merkle_anchor_once_store(
     oltp: &dyn CivicOltpStore,
     anchor_path: &Path,
@@ -182,8 +182,8 @@ pub async fn run_merkle_anchor_once_store(
     write_merkle_anchor_record(anchor_path, &keypair, cp).map(Some)
 }
 
-/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) sobre [`CivicSqlDb`] (SQLite ou PostgreSQL)
-/// caso existam novas entradas no `audit_ledger` e anexa uma linha JSONL auditável em `anchor_path`.
+/// Creates a PQC Merkle checkpoint (`ed25519+ml-dsa-65`) on [`CivicSqlDb`] (SQLite or PostgreSQL)
+/// if there are new entries in `audit_ledger` and appends an auditable JSONL line to `anchor_path`.
 pub fn run_merkle_anchor_once_db(
     db: &CivicSqlDb,
     anchor_path: &Path,
@@ -219,8 +219,8 @@ pub fn run_merkle_anchor_once_db(
     write_merkle_anchor_record(anchor_path, keypair, cp).map(Some)
 }
 
-/// Cria um checkpoint Merkle PQC (`ed25519+ml-dsa-65`) caso existam novas entradas no `audit_ledger`
-/// e anexa uma linha JSONL auditável em `anchor_path` (wrapper SQLite por caminho).
+/// Creates a PQC Merkle checkpoint (`ed25519+ml-dsa-65`) if there are new entries in `audit_ledger`
+/// and appends an auditable JSONL line to `anchor_path` (path-based SQLite wrapper).
 pub fn run_merkle_anchor_once(
     db_path: &Path,
     anchor_path: &Path,
@@ -230,7 +230,7 @@ pub fn run_merkle_anchor_once(
     run_merkle_anchor_once_db(&db, anchor_path, keypair)
 }
 
-/// Lê as últimas `max_entries` âncoras válidas do arquivo JSONL público (se existir).
+/// Reads the last `max_entries` valid anchors from the public JSONL file (if it exists).
 pub fn read_merkle_anchors(anchor_path: &Path, max_entries: usize) -> Vec<MerkleAnchorRecord> {
     let Ok(raw) = fs::read_to_string(anchor_path) else {
         return Vec::new();
@@ -252,7 +252,7 @@ pub fn read_merkle_anchors(anchor_path: &Path, max_entries: usize) -> Vec<Merkle
     parsed
 }
 
-/// Inicia os jobs periódicos internos em background (desabilitados quando `hours == 0`).
+/// Starts internal periodic background jobs (disabled when `hours == 0`).
 pub fn spawn_background_jobs(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -321,7 +321,7 @@ async fn read_ledger_head_from_db(db: &CivicSqlDb) -> StoreResult<(String, u64)>
     }
 }
 
-/// Lê a cabeça atual do ledger via [`CivicOltpStore`] e dispara uma cerimônia distribuída FROST.
+/// Reads the current ledger head via [`CivicOltpStore`] and triggers a distributed FROST ceremony.
 pub async fn run_distributed_frost_ceremony_once_store(
     client: &FederationHttpClient,
     oltp: &dyn CivicOltpStore,
@@ -351,8 +351,8 @@ pub async fn run_distributed_frost_ceremony_once_store(
         .await
 }
 
-/// Lê a cabeça atual do ledger via [`CivicSqlDb`] (SQLite ou PostgreSQL) e dispara uma cerimônia
-/// distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
+/// Reads the current ledger head via [`CivicSqlDb`] (SQLite or PostgreSQL) and triggers a
+/// distributed FROST `round1 -> round2 -> super-checkpoint` ceremony via [`FederationHttpClient`].
 pub async fn run_distributed_frost_ceremony_once_db(
     client: &FederationHttpClient,
     db: &CivicSqlDb,
@@ -382,8 +382,8 @@ pub async fn run_distributed_frost_ceremony_once_db(
         .await
 }
 
-/// Lê a cabeça atual do ledger SQLite (`latest_checkpoint` / `verify_chain`) e dispara uma
-/// cerimônia distribuída FROST `round1 -> round2 -> super-checkpoint` via [`FederationHttpClient`].
+/// Reads the current SQLite ledger head (`latest_checkpoint` / `verify_chain`) and triggers a
+/// distributed FROST `round1 -> round2 -> super-checkpoint` ceremony via [`FederationHttpClient`].
 pub async fn run_distributed_frost_ceremony_once(
     client: &FederationHttpClient,
     db_path: &Path,
@@ -396,8 +396,8 @@ pub async fn run_distributed_frost_ceremony_once(
         .await
 }
 
-/// Inicia os jobs periódicos internos em background + sincronizador S2 (pull periódico +
-/// push urgente via `StoreCarryQueue`) quando `s2_sync_interval_secs > 0`.
+/// Starts internal periodic background jobs + S2 synchronizer (periodic pull +
+/// urgent push via `StoreCarryQueue`) when `s2_sync_interval_secs > 0`.
 pub fn spawn_background_jobs_with_sync(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -407,8 +407,8 @@ pub fn spawn_background_jobs_with_sync(
     spawn_background_jobs_with_federation(db_path, keypair, cfg, s2_ctx, None)
 }
 
-/// Inicia os jobs periódicos internos + sincronizador S2 + orquestrador ativo FROST e poller
-/// solar/alostático sobre [`CivicSqlDb`] e [`CivicOltpStore`] (SQLite ou PostgreSQL).
+/// Starts internal periodic jobs + S2 synchronizer + active FROST orchestrator and
+/// solar/allostatic poller on [`CivicSqlDb`] and [`CivicOltpStore`] (SQLite or PostgreSQL).
 pub fn spawn_background_jobs_with_store(
     db: CivicSqlDb,
     oltp: Arc<dyn CivicOltpStore>,
@@ -591,8 +591,8 @@ pub fn spawn_background_jobs_with_store(
     handles
 }
 
-/// Inicia os jobs periódicos internos + sincronizador S2 + orquestrador ativo FROST e poller
-/// solar/alostático quando configurados via variáveis de ambiente (wrapper SQLite por caminho).
+/// Starts internal periodic jobs + S2 synchronizer + active FROST orchestrator and
+/// solar/allostatic poller when configured via environment variables (path-based SQLite wrapper).
 pub fn spawn_background_jobs_with_federation(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -764,7 +764,7 @@ fn spawn_frost_orchestrator_job_with_store(
     }));
 }
 
-/// Recibo de backup atômico in-process de `capiba_custody.redb` e `merkle_anchors.jsonl`.
+/// In-process atomic backup receipt for `capiba_custody.redb` and `merkle_anchors.jsonl`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodyAndAnchorsBackupReceipt {
     pub backed_up_at: String,
@@ -815,8 +815,8 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> StoreResult<String> {
     Ok(digest)
 }
 
-/// Verifica e realiza snapshot atômico in-process da custódia `redb` (sob o `Mutex<FederationRuntime>`)
-/// via `CustodyLedger::snapshot_verified_to` e copia `merkle_anchors.jsonl` atomicamente para `backup_dir`.
+/// Verifies and performs an atomic in-process snapshot of `redb` custody (under `Mutex<FederationRuntime>`)
+/// via `CustodyLedger::snapshot_verified_to` and atomically copies `merkle_anchors.jsonl` to `backup_dir`.
 pub fn backup_custody_and_anchors_once(
     federation: &Arc<Mutex<FederationRuntime>>,
     custody_path: &Path,
@@ -867,8 +867,8 @@ pub fn backup_custody_and_anchors_once(
     })
 }
 
-/// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do
-/// servidor apenas quando `!db.is_postgres()` (no-op seguro em PostgreSQL).
+/// Runs `PRAGMA optimize;` and `PRAGMA wal_checkpoint(TRUNCATE)` on graceful server shutdown
+/// only when `!db.is_postgres()` (safe no-op on PostgreSQL).
 pub fn checkpoint_wal_on_shutdown_db(db: &CivicSqlDb, label: Option<&Path>) {
     if db.is_postgres() {
         return;
@@ -886,7 +886,7 @@ pub fn checkpoint_wal_on_shutdown_db(db: &CivicSqlDb, label: Option<&Path>) {
     }
 }
 
-/// Executa `PRAGMA optimize;` e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento gracioso do servidor.
+/// Runs `PRAGMA optimize;` and `PRAGMA wal_checkpoint(TRUNCATE)` on graceful server shutdown.
 pub fn checkpoint_wal_on_shutdown(db_path: &Path) {
     match CivicSqlDb::open_sqlite(db_path) {
         Ok(db) => checkpoint_wal_on_shutdown_db(&db, Some(db_path)),

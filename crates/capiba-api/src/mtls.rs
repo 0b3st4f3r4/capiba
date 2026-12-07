@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Configuração e verificação de mTLS sobre HTTPS para comunicação S2/P3 entre nós Capiba.
+//! mTLS configuration and verification over HTTPS for S2/P3 communication between Capiba nodes.
 //!
-//! - Cliente HTTP (`build_federation_http_client`): carrega CA raiz (`reqwest::Certificate::from_pem`)
-//!   e identidade cliente (`reqwest::Identity::from_pem`) para conexões mTLS de saída.
-//! - Servidor HTTP (`verify_inbound_mtls`): valida cabeçalhos de identidade mTLS injetados pelo
-//!   proxy reverso Caddy (`X-Capiba-Mtls-Fingerprint` e `X-Capiba-Mtls-Subject`) somente quando
-//!   `trust_proxy == true`, aplicando fail-closed (`401`/`403`) quando `mtls_required == true`.
+//! - HTTP client (`build_federation_http_client`): loads root CA (`reqwest::Certificate::from_pem`)
+//!   and client identity (`reqwest::Identity::from_pem`) for outbound mTLS connections.
+//! - HTTP server (`verify_inbound_mtls`): validates mTLS identity headers injected by the
+//!   Caddy reverse proxy (`X-Capiba-Mtls-Fingerprint` and `X-Capiba-Mtls-Subject`) only when
+//!   `trust_proxy == true`, enforcing fail-closed (`401`/`403`) when `mtls_required == true`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub struct MtlsPeerIdentity {
     pub subject: String,
 }
 
-/// Normaliza uma impressão digital SHA-256 (`AB:CD:...` -> `abcd...`).
+/// Normalizes a SHA-256 fingerprint (`AB:CD:...` -> `abcd...`).
 pub fn normalize_fingerprint_hex(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -91,8 +91,8 @@ impl MtlsConfig {
     }
 }
 
-/// Constrói cliente `reqwest::Client` configurado com CA raiz da federação e certificado cliente mTLS
-/// (quando configurados), sem proxy para loopback e com timeouts explícitos.
+/// Builds a `reqwest::Client` configured with the federation root CA and mTLS client certificate
+/// (when configured), bypassing proxy for loopback and with explicit timeouts.
 pub fn build_federation_http_client(cfg: &MtlsConfig) -> StoreResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -156,12 +156,12 @@ pub fn build_federation_http_client(cfg: &MtlsConfig) -> StoreResult<reqwest::Cl
         .map_err(|e| StoreError::Crypto(format!("Falha ao construir cliente HTTP mTLS: {e}")))
 }
 
-/// Verifica identidade mTLS de entrada propagada pelo Caddy (`X-Capiba-Mtls-Fingerprint` + `X-Capiba-Mtls-Subject`).
+/// Verifies inbound mTLS identity propagated by Caddy (`X-Capiba-Mtls-Fingerprint` + `X-Capiba-Mtls-Subject`).
 ///
-/// Quando `cfg.mtls_required == true`:
-/// - Exige `trust_proxy == true` (senão `401`, impedindo spoofing direto sem proxy confiável);
-/// - Exige `X-Capiba-Mtls-Fingerprint` válido (SHA-256 hex 64 chars) e `X-Capiba-Mtls-Subject` não vazio;
-/// - Exige que o fingerprint esteja em `cfg.allowed_fingerprints` (senão `403`, fail-closed se lista vazia).
+/// When `cfg.mtls_required == true`:
+/// - Requires `trust_proxy == true` (otherwise `401`, preventing direct spoofing without trusted proxy);
+/// - Requires valid `X-Capiba-Mtls-Fingerprint` (64-char SHA-256 hex) and non-empty `X-Capiba-Mtls-Subject`;
+/// - Requires fingerprint to be in `cfg.allowed_fingerprints` (otherwise `403`, fail-closed if list empty).
 pub fn verify_inbound_mtls(
     cfg: &MtlsConfig,
     trust_proxy: bool,

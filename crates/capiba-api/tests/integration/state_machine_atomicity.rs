@@ -330,7 +330,8 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::OK, "vital sev-4 must escalate immediately: {esc4_ok}");
     assert_eq!(esc4_ok["payload"]["vital_halt"], true);
 
-    // Genuinely fast SLA (1h < 6h domain TTS) stays buffered (409)
+    // DEC-144: vital (saude) severity 4 cannot be suppressed even by a shorter bureaucratic SLA (1h)
+    // and triggers vital_halt immediately (200 OK).
     let (st, fast_vital4_sig) = send(
         &app,
         Method::POST,
@@ -372,15 +373,20 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
         .expect("set fast sla_due_at");
     }
 
-    let (st, _) = send(
+    let (st, esc_fast4) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{fast_vital4_id}/escalate"),
         Some(&tok),
-        Some(json!({ "summary": "Tentativa precoce com SLA rápido < TTS" })),
+        Some(json!({ "summary": "Escalonamento vital grau 4 mesmo com SLA curto (DEC-144)" })),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "DEC-144 vital sev-4 must escalate ahead of 1h SLA: {esc_fast4}"
+    );
+    assert_eq!(esc_fast4["payload"]["vital_halt"], true);
 
     // Non-vital (educacao) severity 4 with active SLA must still reject early escalate (409)
     let (st, nonvital4_sig) = send(

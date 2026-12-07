@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Estado compartilhado da aplicação (`AppState`), executor bloqueante de SQLite (`run_db`)
-//! e utilitários de autenticação por token Bearer.
+//! Shared application state (`AppState`), blocking SQLite runner (`run_db`),
+//! and Bearer token authentication helpers.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -445,8 +445,8 @@ fn normalize_custody_path(path: &Path) -> PathBuf {
 }
 
 impl FederationRuntime {
-    /// Abre ou reutiliza o `FederationRuntime` compartilhado no processo para `custody_path`,
-    /// evitando contenção do lock exclusivo do `redb` entre instâncias de `AppState`.
+    /// Opens or reuses the process-shared `FederationRuntime` for `custody_path`,
+    /// avoiding exclusive `redb` lock contention across `AppState` instances.
     pub fn open_shared(custody_path: &Path, signing_seed: &str) -> StoreResult<Arc<Mutex<Self>>> {
         let key = normalize_custody_path(custody_path);
         let mut registry = federation_registry()
@@ -958,7 +958,7 @@ impl AppState {
             .map(str::as_bytes)
     }
 
-    /// Inicializa schemas OLTP adicionais quando um backend PostgreSQL está configurado.
+    /// Initializes additional OLTP schemas when a PostgreSQL backend is configured.
     pub async fn ensure_oltp_schema(&self) -> StoreResult<()> {
         #[cfg(feature = "postgres")]
         {
@@ -1057,7 +1057,7 @@ where
     .map_err(ApiError)
 }
 
-/// Extrai token de sessão priorizando cookie `capiba_session=...` e fazendo fallback para `Authorization: Bearer ...`.
+/// Extracts session token prioritizing `capiba_session=...` cookie and falling back to `Authorization: Bearer ...`.
 pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     for raw_cookie in headers.get_all("cookie") {
         if let Ok(cookie_str) = raw_cookie.to_str() {

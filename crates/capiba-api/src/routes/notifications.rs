@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Rotas de Notificações Algedônicas Permanentes geradas a partir de atualizações de dados.
+//! Permanent Algedonic Notifications routes generated from real data updates.
 
 use axum::Json;
 use axum::extract::{Query, State};

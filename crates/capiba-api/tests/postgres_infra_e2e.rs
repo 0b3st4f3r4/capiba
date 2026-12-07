@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "postgres")]
 
-//! Teste E2E real contra PostgreSQL 16 (`CAPIBA_REQUIRE_PG_TESTS=1`) validando:
-//! - `AppState::civic_sql_db()` em modo `CAPIBA_OLTP_BACKEND=postgres`;
-//! - `GET /api/lakehouse/graph/{kind}/{id}` usando `CsrCivicGraph::rebuild_from_sql` sem `run_db`;
+//! Real PostgreSQL 16 E2E test (`CAPIBA_REQUIRE_PG_TESTS=1`) validating:
+//! - `AppState::civic_sql_db()` in `CAPIBA_OLTP_BACKEND=postgres` mode;
+//! - `GET /api/lakehouse/graph/{kind}/{id}` using `CsrCivicGraph::rebuild_from_sql` without `run_db`;
 //! - `scheduler.rs`: `run_merkle_anchor_once_store`, `run_merkle_anchor_once_db`,
-//!   `run_distributed_frost_ceremony_once_db` (lendo ledger do Postgres) e `checkpoint_wal_on_shutdown_db`;
-//! - `sync.rs`: `emit_outbox_event_db` + `run_s2_sync_cycle_with_store` sincronizando eventos
-//!   de um nó HTTP TCP real para dentro do PostgreSQL.
+//!   `run_distributed_frost_ceremony_once_db` (reading ledger from Postgres), and `checkpoint_wal_on_shutdown_db`;
+//! - `sync.rs`: `emit_outbox_event_db` + `run_s2_sync_cycle_with_store` syncing events
+//!   from a live HTTP TCP node into PostgreSQL.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     let db = state.civic_sql_db().expect("civic_sql_db");
     assert!(db.is_postgres());
 
-    // Limpa e semeia base mínima no PostgreSQL real
+    // Clean and seed minimal baseline in real PostgreSQL
     let pool = db.pg_pool().expect("pg pool");
     let client = pool.get().await.expect("pg client");
     client
@@ -154,7 +154,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     })
     .expect("seed pg api");
 
-    // 1. Rota /api/lakehouse/graph/* reconstrói CSR via CivicSqlDb (Postgres) sem run_db
+    // 1. /api/lakehouse/graph/* route rebuilds CSR via CivicSqlDb (Postgres) without run_db
     let app = create_router(state.clone());
     let req = Request::builder()
         .method(Method::GET)
@@ -170,7 +170,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     assert_eq!(graph_json["homonymy_verification_required"], true);
     assert!(!graph_json["shared_partner_rings"].as_array().unwrap().is_empty());
 
-    // 2. Scheduler: Merkle Anchor PQC (store + db) + WAL checkpoint no-op em Postgres
+    // 2. Scheduler: PQC Merkle Anchor (store + db) + WAL checkpoint no-op on Postgres
     let anchor_path = tmp.join("pg_merkle_anchors.jsonl");
     state
         .oltp
@@ -279,7 +279,7 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
         h.abort();
     }
 
-    // 4. Sync S2: emit_outbox_event_db em Postgres + run_s2_sync_cycle_with_store puxando de par HTTP real para Postgres
+    // 4. Sync S2: emit_outbox_event_db on Postgres + run_s2_sync_cycle_with_store pulling from live HTTP peer to Postgres
     let peer_dir = tmp.join("peer_sqlite_a");
     std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
     let peer_db_path = peer_dir.join("peer_a.db");
@@ -441,7 +441,7 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
     std::fs::create_dir_all(&static_dir).expect("mkdir static");
     std::fs::create_dir_all(&lakehouse_dir).expect("mkdir lakehouse");
 
-    // Caminhos SQLite inexistentes (diretório pai não existe) garantem falha imediata se houver qualquer abertura SQLite.
+    // Nonexistent SQLite paths (parent directory missing) guarantee immediate failure if any SQLite open occurs.
     let never_sqlite_pub = tmp.join("forbidden_sqlite_dir").join("public.db");
     let never_sqlite_id = tmp.join("forbidden_sqlite_dir").join("identity.db");
 
@@ -470,7 +470,7 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
     let pg_db = state.civic_sql_db().expect("civic_sql_db");
     assert!(pg_db.is_postgres());
 
-    // Limpa bancos público e de identidade antes de executar o pipeline completo
+    // Clean public and identity databases before running the full pipeline
     let pool = pg_db.pg_pool().expect("pg pool");
     let client = pool.get().await.expect("pg client");
     client
@@ -504,7 +504,7 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
         .expect("truncate pg identity");
     drop(id_client);
 
-    // 1. ETL completo em Postgres (zero SQLite): offline fixture + fundação nacional
+    // 1. Full ETL on Postgres (zero SQLite): offline fixture + national foundation
     let etl_rep = capiba_etl::run_offline_fixture_db_with_seed(
         &pg_db,
         &static_dir,
@@ -525,7 +525,7 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
     assert!(lk_rep.graph_nodes_count > 0);
     assert!(lk_rep.gold_snapshots_count > 0);
 
-    // 3. Exercita todas as principais rotas REST da capiba-api em modo Postgres
+    // 3. Exercises all major REST routes of capiba-api in Postgres mode
     let app = create_router(state.clone());
 
     async fn call_json(
@@ -614,7 +614,7 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "login pg identity: {login}");
 
-    // Rota auto-city migrada de run_db para state.civic_sql_db() + *_db
+    // auto-city route migrated from run_db to state.civic_sql_db() + *_db
     let (st, auto_city) = call_json(
         &app,
         Method::POST,

@@ -102,7 +102,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
 
     let app = create_router(state);
 
-    // 1. Registro com e-mail exige 2FA por e-mail e NÃO emite cookie antes da confirmação
+    // 1. Registration with email requires email 2FA and does NOT issue cookie before confirmation
     let (st, hdrs, reg) = send(
         &app,
         Method::POST,
@@ -136,7 +136,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
         guard[0]["code"].as_str().unwrap().to_owned()
     };
 
-    // 2. Código incorreto falha com 401
+    // 2. Wrong code fails with 401
     let (st_bad, _, err_bad) = send(
         &app,
         Method::POST,
@@ -150,7 +150,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
     .await;
     assert_eq!(st_bad, StatusCode::UNAUTHORIZED, "expected 401: {err_bad}");
 
-    // 3. Código correto conclui verificação, emite cookie SameSite=Strict e ativa email_verified
+    // 3. Correct code completes verification, issues SameSite=Strict cookie, and enables email_verified
     let (st_ok, hdrs_ok, verified) = send(
         &app,
         Method::POST,
@@ -174,7 +174,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
     assert!(cookie.contains("capiba_session="));
     assert!(cookie.contains("SameSite=Strict"));
 
-    // 4. Replay do mesmo código 2FA é rejeitado
+    // 4. Replay of the same 2FA code is rejected
     let (st_rep, _, _) = send(
         &app,
         Method::POST,
@@ -188,7 +188,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
     .await;
     assert_eq!(st_rep, StatusCode::UNAUTHORIZED);
 
-    // 5. E-mail duplicado no cadastro retorna 409 Conflict
+    // 5. Duplicate e-mail on registration returns 409 Conflict
     let (st_dup, _, _) = send(
         &app,
         Method::POST,
@@ -245,7 +245,7 @@ async fn email_registration_and_login_2fa_via_webhook_and_profile_verification()
     assert_eq!(st_v2, StatusCode::OK, "login 2fa verify failed: {v2}");
     let bearer = v2["access_token"].as_str().unwrap().to_owned();
 
-    // 7. Atualizar e-mail no perfil reseta email_verified=false e permite nova verificação autenticada
+    // 7. Updating email in profile resets email_verified=false and allows new authenticated verification
     let (st_upd, _, upd) = send(
         &app,
         Method::PATCH,
@@ -416,7 +416,7 @@ async fn govbr_oidc_pkce_full_flow_new_and_existing_citizen() {
 
     let app = create_router(state);
 
-    // 1. Config nunca vaza client_secret
+    // 1. Config never leaks client_secret
     let (st_cfg, _, cfg) = send(&app, Method::GET, "/api/auth/govbr/config", None, None).await;
     assert_eq!(st_cfg, StatusCode::OK);
     assert_eq!(cfg["enabled"], true);
@@ -446,7 +446,7 @@ async fn govbr_oidc_pkce_full_flow_new_and_existing_citizen() {
     *expected_challenge.lock().expect("lock") = challenge;
     *expected_nonce.lock().expect("lock") = nonce;
 
-    // 3. Callback para CPF ainda não cadastrado retorna pending_registration
+    // 3. Callback for unregistered CPF returns pending_registration
     let cb_uri = format!(
         "/api/auth/govbr/callback?code=auth-code-1&state={}&mode=json",
         oauth_state
@@ -456,11 +456,11 @@ async fn govbr_oidc_pkce_full_flow_new_and_existing_citizen() {
     assert_eq!(cb["status"], "pending_registration");
     let pending_tok = cb["pending_token"].as_str().unwrap().to_owned();
 
-    // 4. Replay do state é rejeitado com 400
+    // 4. State replay is rejected with 400
     let (st_replay, _, _) = send(&app, Method::GET, &cb_uri, None, None).await;
     assert_eq!(st_replay, StatusCode::BAD_REQUEST);
 
-    // 5. Preview + conclusão de vínculo territorial criam a conta e emitem cookie de sessão
+    // 5. Preview + completion of territorial binding create the account and issue session cookie
     let (st_prev, _, prev) = send(
         &app,
         Method::GET,
@@ -494,7 +494,7 @@ async fn govbr_oidc_pkce_full_flow_new_and_existing_citizen() {
     assert_eq!(comp["citizen"]["two_factor_email_enabled"], true);
     assert!(hdrs_comp.contains_key("set-cookie"));
 
-    // 6. Segundo login via Gov.br autentica diretamente sem etapa pending
+    // 6. Second login via Gov.br authenticates directly without pending step
     let (_, _, start2) =
         send(&app, Method::GET, "/api/auth/govbr/start?mode=json", None, None).await;
     let auth_url2 = Url::parse(start2["authorize_url"].as_str().unwrap()).expect("url2");

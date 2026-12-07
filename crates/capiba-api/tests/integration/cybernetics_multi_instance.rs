@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Suíte E2E multi-instância para os fluxos cibernéticos P0, P1, P2, P3 e mTLS:
-//! - P0/DR: `fork-manifest` auth, `backup_custody_and_anchors_once`, `CEREMONY_ATTEMPTS` durável,
-//!   e `GET /api/federation/metrics` estritamente lock-free mesmo com `Mutex<FederationRuntime>` travado.
-//! - P1: boot por papel (`ReadReplica`, `RegionalS1`, `FrostGuardian`) sem `CAPIBA_IDENTITY_PEPPER`
-//!   e sem `capiba_identity.db`; verificação de passe `TerritorialEligibilityPass` emitido por IdP externo.
-//! - P2: sincronização S2 ao vivo entre 2 nós `capiba-api` TCP com conflito paraconsistente
-//!   (`contest` vs `confirm_resolution` -> `EquivocationCertificate`, mantendo sinal `escalated`);
-//!   telemetria S4 (`metrics`, `cue`, `audit-drilldown`) e Pass-Broker primeiro-partido.
-//! - P3 + mTLS: FROST 3-de-5 multi-nó + >= 3 co-assinaturas ML-DSA-65 (`SuperCheckpointEnvelope`),
-//!   `EmergencyLease` (separação de poderes), `AllostaticCareLedger`, `SolarWatchdogEngine` +
-//!   `LocalEmergencyController`, `s3star/reconcile`, e rejeição mTLS (`401`/`403`) + `build_federation_http_client`.
+//! Multi-instance E2E suite for cybernetic flows P0, P1, P2, P3, and mTLS:
+//! - P0/DR: `fork-manifest` auth, `backup_custody_and_anchors_once`, durable `CEREMONY_ATTEMPTS`,
+//!   and `GET /api/federation/metrics` strictly lock-free even with `Mutex<FederationRuntime>` held.
+//! - P1: role-aware boot (`ReadReplica`, `RegionalS1`, `FrostGuardian`) without `CAPIBA_IDENTITY_PEPPER`
+//!   and without `capiba_identity.db`; verification of `TerritorialEligibilityPass` issued by external IdP.
+//! - P2: live S2 synchronization between 2 `capiba-api` TCP nodes with paraconsistent conflict
+//!   (`contest` vs `confirm_resolution` -> `EquivocationCertificate`, keeping signal `escalated`);
+//!   S4 telemetry (`metrics`, `cue`, `audit-drilldown`) and first-party Pass-Broker.
+//! - P3 + mTLS: multi-node 3-of-5 FROST + >= 3 ML-DSA-65 co-signatures (`SuperCheckpointEnvelope`),
+//!   `EmergencyLease` (separation of powers), `AllostaticCareLedger`, `SolarWatchdogEngine` +
+//!   `LocalEmergencyController`, `s3star/reconcile`, and mTLS rejection (`401`/`403`) + `build_federation_http_client`.
 
 use std::path::PathBuf;
 use std::sync::Arc;

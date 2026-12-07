@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Rotas de autenticação cidadã soberana (CPF único + Argon2id + inclusão habitacional +
-//! estadias temporárias + Gov.br OIDC) e resolução de localização em memória (zero GPS salvo).
+//! Sovereign citizen authentication routes (unique CPF + Argon2id + housing inclusion +
+//! temporary stays + Gov.br OIDC) and in-memory location resolution (zero GPS stored).
 
 use std::sync::Arc;
 
@@ -830,8 +830,8 @@ pub async fn resolve_location_handler(
     Ok(Json(res))
 }
 
-/// Detecta automaticamente o município brasileiro do usuário na home a partir da localização do
-/// dispositivo (em memória, sem jamais salvar GPS), ativando a cidade sob demanda se necessário.
+/// Automatically detects the user's Brazilian municipality on the home screen from device
+/// location (in memory, never storing GPS), activating the city on demand if needed.
 pub async fn auto_city_location_handler(
     State(state): State<AppState>,
     Json(body): Json<AutoCityLocationReq>,
@@ -839,7 +839,7 @@ pub async fn auto_city_location_handler(
     let coords_for_active = parse_device_coords(body.lat, body.lon, body.accuracy_m)?;
     let coords_for_catalog = parse_device_coords(body.lat, body.lon, body.accuracy_m)?;
 
-    // 1. Verifica primeiro nos municípios carregados na porta OLTP (incluindo os 5.570 da base nacional)
+    // 1. Check first among municipalities loaded in the OLTP port (including the 5,570 national base)
     let active_res = state.oltp.resolve_device_location(coords_for_active).await?;
     if active_res.within_supported_area
         && let Some(ref mun) = active_res.nearest_municipality
@@ -849,7 +849,7 @@ pub async fn auto_city_location_handler(
         let ibge_code_opt = muni_info.as_ref().and_then(|i| i.ibge_code.clone());
         let uf_opt = muni_info.and_then(|i| i.uf);
 
-        // Checa readiness de detalhe completo no backend SQL ativo (SQLite ou PostgreSQL) antes de acionar activate_municipality_db.
+        // Check full detail readiness on the active SQL backend (SQLite or PostgreSQL) before invoking activate_municipality_db.
         let sql_db = state.civic_sql_db()?;
         let mun_id_for_detail = mun_id.clone();
         let db_for_detail = sql_db.clone();
@@ -912,7 +912,7 @@ pub async fn auto_city_location_handler(
         }));
     }
 
-    // 2. Procura no catálogo IBGE com centroides conhecidos (raio de 65 km)
+    // 2. Search IBGE catalog with known centroids (65 km radius)
     let catalog_match = state
         .oltp
         .find_nearest_catalog_municipality(coords_for_catalog, 65_000)
@@ -948,7 +948,7 @@ pub async fn auto_city_location_handler(
         }));
     }
 
-    // 3. Se online, geocodificação reversa grosseira (~1 km, nível municipal) para qualquer dos 5.570 municípios
+    // 3. If online, coarse reverse geocoding (~1 km, municipal level) for any of the 5,570 municipalities
     if body.online
         && let Some((city_name, city_uf)) = reverse_lookup_brazil_city(body.lat, body.lon).await
     {

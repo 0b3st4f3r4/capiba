@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Rotas do Audit Ledger encadeado SHA-256, checkpoints Merkle PQC e manifesto de âncoras.
+//! SHA-256 hash-chained Audit Ledger, PQC Merkle checkpoints, and anchor manifest routes.
 
 use std::sync::Arc;
 

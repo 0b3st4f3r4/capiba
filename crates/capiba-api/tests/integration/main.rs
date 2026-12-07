@@ -7,7 +7,7 @@ mod city_wiki_surfaces;
 mod codd_and_leontief_reputation;
 mod community_quorum_delta_status_zero;
 mod cybernetics_multi_instance;
-mod e2e_brasil;
+mod e2e_brazil;
 mod federation_active_client_e2e;
 mod federation_frost_and_fork;
 mod hero_image_bank;

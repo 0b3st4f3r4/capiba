@@ -312,7 +312,7 @@ async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
     assert_eq!(st, StatusCode::CREATED, "create signal failed: {created_sig}");
     let signal_id = created_sig["signal_id"].as_str().expect("signal_id").to_owned();
 
-    // Replay com mesmo nonce deve retornar 401
+    // Replay with the same nonce must return 401
     let (st_replay, _) = send(&app, Method::POST, "/api/signals", Some(signal_payload)).await;
     assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
 
@@ -401,7 +401,7 @@ async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
     assert_eq!(st, StatusCode::OK, "vault verify failed: {ver_seal}");
     assert_eq!(ver_seal["valid"], true);
 
-    // 4. Logout revoga sessão
+    // 4. Logout revokes session
     let (st, _) = send_with_auth(&app, Method::POST, "/api/auth/logout", Some(&tok), None).await;
     assert_eq!(st, StatusCode::OK);
     let (st_after, _) = send_with_auth(&app, Method::GET, "/api/auth/me", Some(&tok), None).await;

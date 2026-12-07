@@ -253,7 +253,7 @@ async fn federation_status_hyparview_2pc_frost_3of5_custody_and_peaceful_fork_ma
     );
 
     // 4. Peaceful ForkManifest export:
-    // 4a. Read/export (apply_refusal: false) stays open per Cláusula Pétrea IV
+    // 4a. Read/export (apply_refusal: false) stays open per Entrenched Clause IV
     let fork_id = "capiba-recife-community-fork";
     let fork_reason = "Auditoria popular independente sem aprisionamento (Cláusula Pétrea 4)";
     let (st, _, fork_read_res) = send(

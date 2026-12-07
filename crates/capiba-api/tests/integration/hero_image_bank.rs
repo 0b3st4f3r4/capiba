@@ -74,7 +74,7 @@ async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
     state.search.online_server_override = Some(false);
     let app = create_router(state);
 
-    // 1. Metadados do município curado (Recife - IBGE 2611606)
+    // 1. Curated municipality metadata (Recife - IBGE 2611606)
     let meta_req = Request::builder()
         .method(Method::GET)
         .uri("/api/territories/br-pe-recife/hero-image/meta")
@@ -93,7 +93,7 @@ async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
     assert_eq!(meta["license"], "CC BY 4.0");
     assert_eq!(meta["image_url"], "/api/territories/br-pe-recife/hero-image");
 
-    // 2. Sub-território (RPA/bairro de Recife) herda automaticamente a foto do município-pai
+    // 2. Sub-territory (Recife RPA/neighborhood) automatically inherits parent municipality photo
     let sub_meta_req = Request::builder()
         .method(Method::GET)
         .uri("/api/territories/br-pe-recife-rpa4/hero-image/meta")
@@ -113,7 +113,7 @@ async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
     assert_eq!(sub_meta["source"], "local-curated");
     assert_eq!(sub_meta["city_name"], "Recife");
 
-    // 3. Binário servido em mesma origem com Content-Type correto
+    // 3. Binary served from same origin with correct Content-Type
     let img_req = Request::builder()
         .method(Method::GET)
         .uri("/api/territories/br-pe-recife/hero-image")
@@ -140,7 +140,7 @@ async fn local_curated_city_hero_image_serves_meta_and_bytes_with_fallback() {
         .expect("img bytes");
     assert_eq!(&img_bytes[..], TINY_PNG);
 
-    // 4. Cidade sem imagem local com fetch remoto desligado -> fallback por bioma limpo (200 meta / 404 img)
+    // 4. City without local image and remote fetch disabled -> clean biome fallback (200 meta / 404 img)
     let miss_meta_req = Request::builder()
         .method(Method::GET)
         .uri("/api/territories/3550308/hero-image/meta")
@@ -199,7 +199,7 @@ async fn repository_curated_hero_manifest_covers_all_27_capitals_and_ufs_offline
         );
     }
 
-    // Valida resolução offline 100% pelo endpoint HTTP usando o web/ real para Palmas/TO e Recife/PE
+    // Validates 100% offline resolution via HTTP endpoint using real web/ for Palmas/TO and Recife/PE
     let tmp = setup_test_dir("repo_27_ufs");
     let db_path = tmp.join("brasil.db");
     let static_dir = tmp.join("static");

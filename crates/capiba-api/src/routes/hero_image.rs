@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Banco híbrido soberano de imagens para o hero territorial de cada município (5.570 cidades).
+//! Sovereign hybrid image bank for each municipality's territorial hero (5,570 cities).
 //!
-//! Prioridade de resolução (tudo servido via mesma origem `'self'` para preservar CSP `img-src 'self'`
-//! e privacidade cidadã sem vazamento de IP para terceiros):
-//! 1. Curadoria local (`<static_data_dir>/hero/` ou `web/assets/hero/cities/` + `manifest.json`)
-//! 2. Cache persistente em disco (`<dir_do_db>/hero-cache/`) com TTL (30d acerto / 7d ausência)
-//! 3. Proxy backend sob demanda (Wikidata P1585 -> P18 -> ptwiki pageimages -> Wikimedia Commons 960px)
-//! 4. Fallback vetorial editorial offline por bioma/UF no frontend (sem falha visual)
+//! Resolution priority (everything served from same-origin `'self'` to preserve CSP `img-src 'self'`
+//! and citizen privacy without leaking IPs to third parties):
+//! 1. Local curation (`<static_data_dir>/hero/` or `web/assets/hero/cities/` + `manifest.json`)
+//! 2. Persistent disk cache (`<db_dir>/hero-cache/`) with TTL (30d hit / 7d miss)
+//! 3. On-demand backend proxy (Wikidata P1585 -> P18 -> ptwiki pageimages -> Wikimedia Commons 960px)
+//! 4. Offline editorial vector fallback by biome/UF on the frontend (zero visual failure)
 
 use std::collections::HashMap;
 use std::fs;
@@ -673,7 +673,7 @@ async fn fetch_commons_image_info(
         if let (Some(w), Some(h)) = (width, height)
             && h > w.saturating_mul(2)
         {
-            // Evita retratos muito verticais para fundo horizontal do hero
+            // Avoid overly vertical portraits for horizontal hero background
             continue;
         }
 
@@ -985,7 +985,7 @@ async fn fetch_wikimedia_hero(
     let mut coords: Option<(f64, f64)> = None;
     let mut candidate: Option<CommonsCandidate> = None;
 
-    // Camada 1: Wikidata P18 (coleta também sitelink ptwiki, P373 Commons category e P625 coords)
+    // Layer 1: Wikidata P18 (also collects ptwiki sitelink, P373 Commons category, and P625 coords)
     if let Some(ref ibge) = info.ibge_code
         && let Ok(wd) = lookup_wikidata_city_media(&api_client, ibge).await
     {
@@ -1021,7 +1021,7 @@ async fn fetch_wikimedia_hero(
         }
     }
 
-    // Camada 3: ptwiki prop=images embutidas no artigo do município
+    // Layer 3: ptwiki prop=images embedded in the municipality article
     if candidate.is_none() {
         for title in &title_attempts {
             if let Ok(files) = lookup_ptwiki_article_images(&api_client, title).await {
@@ -1127,7 +1127,7 @@ async fn resolve_hero_image(
     let cache_dir = hero_cache_dir(state);
     let cache_key = cache_key_for(&info).unwrap_or_else(|| String::from("brasil"));
 
-    // 2. Cache em disco (hit ou miss recente)
+    // 2. Disk cache (recent hit or miss)
     if let Some((meta, cached_bytes, _fresh)) =
         read_cached_hero(&cache_dir, &cache_key, include_bytes, &info, territory_id)
     {
@@ -1138,7 +1138,7 @@ async fn resolve_hero_image(
         return Ok((meta, payload));
     }
 
-    // 3. Descoberta remota soberana (se habilitada) com lock por cidade
+    // 3. Sovereign remote discovery (if enabled) with per-city lock
     if !remote_fetch_enabled(state) || info.municipality_id == "br" || info.municipality_id.starts_with("br-") && info.municipality_id.len() == 5 {
         return Ok((
             HeroImageMetaResp {
@@ -1162,7 +1162,7 @@ async fn resolve_hero_image(
     let lock = city_fetch_lock(&cache_key);
     let _guard = lock.lock().await;
 
-    // Revalida cache após adquirir o lock (outro request paralelo pode ter populado)
+    // Revalidate cache after acquiring the lock (another parallel request may have populated it)
     if let Some((meta, cached_bytes, _fresh)) =
         read_cached_hero(&cache_dir, &cache_key, include_bytes, &info, territory_id)
     {
@@ -1218,7 +1218,7 @@ async fn resolve_hero_image(
             ))
         }
         Err(_) => {
-            // Em erro transitório de rede, NÃO grava "miss" permanente para permitir retry futuro
+            // On transient network error, do NOT write permanent "miss" so future retries remain possible
             Ok((
                 HeroImageMetaResp {
                     territory_id: territory_id.to_owned(),

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Cliente OAuth2 / OIDC + PKCE (S256) para integração oficial com o Login Único Gov.br.
+//! OAuth2 / OIDC + PKCE (S256) client for official Gov.br Single Sign-On integration.
 
 use std::time::Duration;
 

@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Teste E2E multi-instância (servidores Axum reais em `127.0.0.1:0`) comprovando:
-//! 1) Cliente HTTP ativo `FederationHttpClient` orquestrando DKG + cerimônia FROST `3-de-5`
+//! Multi-instance E2E test (real Axum servers on `127.0.0.1:0`) proving:
+//! 1) Active HTTP client `FederationHttpClient` orchestrating DKG + `3-of-5` FROST ceremony
 //!    (`super-checkpoint` draft -> `round1` -> `round2` -> `super-checkpoint` finalize + verify)
-//!    entre 5 guardiões reais em portas efêmeras, com proteção anti-replay e métricas limpas (DEC-005);
-//! 2) Poller ativo solar/alostático lendo telemetria real de URL HTTP (`CAPIBA_SOLAR_TELEMETRY_URL`)
-//!    e arquivo local explícito (`CAPIBA_SOLAR_TELEMETRY_PATH`), sem fabricar números sintéticos;
-//! 3) Integração com `FederationClientConfig::from_env_source` e `scheduler::run_distributed_frost_ceremony_once`.
+//!    across 5 real guardians on ephemeral ports, with anti-replay protection and clean metrics (DEC-005);
+//! 2) Active solar/allostatic poller reading real telemetry from HTTP URL (`CAPIBA_SOLAR_TELEMETRY_URL`)
+//!    and explicit local file (`CAPIBA_SOLAR_TELEMETRY_PATH`), without fabricating synthetic numbers;
+//! 3) Integration with `FederationClientConfig::from_env_source` and `scheduler::run_distributed_frost_ceremony_once`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
-    // 1. Subir 5 nós FrostGuardian Axum reais em portas efêmeras 127.0.0.1:0
+    // 1. Start 5 real FrostGuardian Axum nodes on ephemeral 127.0.0.1:0 ports
     let mut guardian_infos = Vec::new();
     let mut peer_endpoints = Vec::new();
     let mut server_handles = Vec::new();
@@ -121,7 +121,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         });
     }
 
-    // 2. Subir servidor HTTP real de telemetria solar em 127.0.0.1:0
+    // 2. Start live HTTP solar telemetry server on 127.0.0.1:0
     let telemetry_payload = Arc::new(Mutex::new(json!({
         "voltage_scaled": 880_000,
         "soc_scaled": 840_000,
@@ -144,7 +144,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
             .expect("serve telemetry");
     }));
 
-    // 3. Validar carregamento de configuração via variáveis de ambiente
+    // 3. Validate loading configuration from environment variables
     let peers_env = peer_endpoints
         .iter()
         .map(|p| format!("{}={}", p.guardian_id, p.base_url))
@@ -168,7 +168,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
 
     let client = FederationHttpClient::new(&MtlsConfig::default()).expect("http client");
 
-    // 4. Provisionar DKG 3-de-5 via HTTP em todos os 5 guardiões
+    // 4. Provision 3-of-5 DKG over HTTP on all 5 guardians
     let dkg_outcome = client
         .init_and_provision_dkg(
             &peer_endpoints[0].base_url,
@@ -185,7 +185,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
     assert_eq!(dkg_outcome.total_signers, 5);
     assert_eq!(dkg_outcome.provisioned_guardians, vec![1, 2, 3, 4, 5]);
 
-    // 5. Orquestrar cerimônia FROST distribuída completa via HTTP (round1 -> round2 -> super-checkpoint)
+    // 5. Orchestrate full distributed FROST ceremony over HTTP (round1 -> round2 -> super-checkpoint)
     let assembly_hex = hex::encode([0x12_u8; 32]);
     let ucan_hex = hex::encode([0x34_u8; 32]);
     let ceremony = client
@@ -215,7 +215,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
     assert_eq!(ceremony.finalized_envelope.guardian_cosignatures.len(), 3);
     assert_eq!(ceremony.verified_peer_urls.len(), 5);
 
-    // 6. Garantir que replay na mesma tentativa=1 é rejeitado com erro explícito (409 Conflict)
+    // 6. Ensure replay on the same attempt=1 is rejected with an explicit error (409 Conflict)
     let replay_err = client
         .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
             coordinator_url: peer_endpoints[0].base_url.clone(),
@@ -258,7 +258,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         3
     );
 
-    // Verificar também métricas OpenMetrics no coordenador (sem contadores mortos DEC-005)
+    // Also verify OpenMetrics output on coordinator (zero dead counters DEC-005)
     let metrics_text = client
         .http_client()
         .get(format!("{}/api/federation/metrics", peer_endpoints[0].base_url))
@@ -273,7 +273,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
     assert!(!metrics_text.contains("stoch_hsm_fault_injections_total"));
     assert!(!metrics_text.contains("stoch_ocap_violations_total"));
 
-    // 8. Poller solar/alostático via URL real (nominal -> pre_lvd_shutdown + brownout 75%)
+    // 8. Solar/allostatic poller via real URL (nominal -> pre_lvd_shutdown + 75% brownout)
     let local_metrics = Arc::new(LockFreeMetrics::new());
     let targets = vec![peer_endpoints[0].base_url.clone()];
     let source = SolarTelemetrySource::HttpUrl(telemetry_url);
@@ -292,7 +292,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         1_000_000
     );
 
-    // Atualiza a fonte real para queda crítica / desconexão de barramento (brownout 75%)
+    // Update real source to critical drop / bus disconnection (75% brownout)
     *telemetry_payload.lock().expect("lock telemetry") = json!({
         "voltage_scaled": 0,
         "soc_scaled": 100_000,
@@ -328,7 +328,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         750_000
     );
 
-    // 9. Poller solar via leitura local explícita e recusa estrita de payload incompleto (zero fabricação)
+    // 9. Solar poller via explicit local file and strict rejection of incomplete payload (zero fabrication)
     let local_tel_path = tmp.join("solar_sensor.json");
     let real_sample = SolarTelemetrySample {
         voltage_scaled: 520_000,
@@ -353,7 +353,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         .expect("local file solar poll");
     assert_eq!(local_poll.submitted_peers[0].1.watchdog.state, "caution");
 
-    // Telemetria ausente/incompleta na URL NÃO fabrica números sintéticos: falha explicitamente
+    // Missing/incomplete URL telemetry does NOT fabricate synthetic numbers: fails explicitly
     *telemetry_payload.lock().expect("lock telemetry") = json!({
         "note": "sensor_disconnected"
     });
@@ -362,7 +362,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         .await;
     assert!(bad_poll.is_err(), "incomplete telemetry must fail without synthetic defaults");
 
-    // Verificação independente do SuperCheckpoint finalizado usando estado da época
+    // Independent verification of finalized SuperCheckpoint using epoch state
     let status_resp = client
         .http_client()
         .get(format!("{}/api/federation/status", peer_endpoints[0].base_url))
@@ -371,7 +371,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
         .expect("status");
     assert!(status_resp.status().is_success());
 
-    // 10. Validar suporte mTLS no cliente (rejeição explícita de cert sem key)
+    // 10. Validate mTLS support in client (explicit rejection of cert without key)
     let bad_mtls = FederationHttpClient::new(&MtlsConfig {
         mtls_required: true,
         ca_cert_path: None,
@@ -382,7 +382,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
     assert!(bad_mtls.is_err());
 
     // 11. Validar loop agendado real (`spawn_background_jobs_with_federation`) executando
-    //     ao menos 1 ciclo automático de telemetria solar + cerimônia FROST distribuída.
+    //     at least 1 automatic cycle of solar telemetry + distributed FROST ceremony.
     *telemetry_payload.lock().expect("lock telemetry") = json!({
         "voltage_scaled": 920_000,
         "soc_scaled": 900_000,

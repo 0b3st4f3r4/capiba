@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Hardening HTTP da API Capiba: cabeçalhos de segurança (CSP, HSTS, Permissions-Policy)
-//! e rate-limiting leve em memória por IP + categoria (`read` vs `write`).
+//! Capiba API HTTP hardening: security headers (CSP, HSTS, Permissions-Policy)
+//! and lightweight in-memory rate-limiting per IP + category (`read` vs `write`).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -197,7 +197,7 @@ impl SecurityConfig {
     }
 }
 
-/// Constrói `CorsLayer` com lista explícita de origens, credenciais e cabeçalhos permitidos.
+/// Builds `CorsLayer` with an explicit list of allowed origins, credentials, and headers.
 pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
     let origins: Vec<HeaderValue> = cfg
         .allowed_origins
@@ -245,8 +245,8 @@ struct BucketEntry {
 
 type RateBuckets = HashMap<(String, &'static str), BucketEntry>;
 
-/// Classifica a requisição em bucket isolado de rate-limit para impedir que
-/// `ServeDir` (tiles PMTiles/PWA) ou tráfego federado mTLS compartilhe cota com cidadãos.
+/// Classifies the request into an isolated rate-limit bucket so `ServeDir` (PMTiles/PWA tiles)
+/// or mTLS federated traffic never shares quota with citizens.
 #[must_use]
 pub fn classify_rate_limit_category(method: &Method, path: &str) -> &'static str {
     if path == "/api/assistant/ask" {
@@ -297,7 +297,7 @@ impl RateLimiter {
         }
     }
 
-    /// Registra uma requisição e retorna `Ok(())` se permitida ou `Err(retry_after_secs)`.
+    /// Records a request and returns `Ok(())` if allowed or `Err(retry_after_secs)`.
     pub fn check_and_record(&self, client_key: &str, category: &'static str) -> Result<(), u64> {
         let limit = self.limit_for(category);
         if limit == 0 {
@@ -402,7 +402,7 @@ impl RateLimiter {
     }
 }
 
-/// Retorna `true` se o endereço de bind (`host:port` ou IP) apontar exclusivamente para loopback.
+/// Returns `true` if the bind address (`host:port` or IP) points exclusively to loopback.
 pub fn is_loopback_bind(bind_addr: &str) -> bool {
     let trimmed = bind_addr.trim();
     if trimmed.is_empty() {
@@ -422,9 +422,9 @@ pub fn is_loopback_bind(bind_addr: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-/// Valida que segredos de desenvolvimento não sejam usados em bind não-loopback nem em
-/// loopback exposto via proxy reverso (`CAPIBA_TRUST_PROXY=true`) ou HSTS
-/// (`CAPIBA_HSTS_ENABLED=true`), salvo se `CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true` for explícito.
+/// Validates that development secrets are not used on non-loopback binds or on
+/// loopback exposed via reverse proxy (`CAPIBA_TRUST_PROXY=true`) or HSTS
+/// (`CAPIBA_HSTS_ENABLED=true`), unless `CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true` is explicit.
 pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), String> {
     if env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false) {
         return Ok(());
@@ -524,8 +524,8 @@ pub fn has_operator_headers(headers: &HeaderMap) -> bool {
         || header_str(headers, "x-capiba-operator-sig").is_some()
 }
 
-/// Verifica passe territorial efêmero PQC (chave local ou IdPs confiáveis), janela de `epoch_day` (+/-1),
-/// território alvo, assinatura Ed25519 estrita e consome o nonce em `consumed_capabilities` (anti-replay).
+/// Verifies PQC ephemeral territorial pass (local key or trusted IdPs), `epoch_day` (+/-1) window,
+/// target territory, strict Ed25519 signature, and consumes nonce in `consumed_capabilities` (anti-replay).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_and_consume_ephemeral_pass(
     pub_conn: &Connection,
@@ -603,7 +603,7 @@ pub fn verify_and_consume_ephemeral_pass(
     Ok(ephem_pk)
 }
 
-/// Versão assíncrona via `CivicOltpStore` de [`verify_and_consume_ephemeral_pass`].
+/// Async version via `CivicOltpStore` of [`verify_and_consume_ephemeral_pass`].
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_and_consume_ephemeral_pass_async(
     state: &AppState,
@@ -687,8 +687,8 @@ pub async fn verify_and_consume_ephemeral_pass_async(
     Ok(ephem_pk)
 }
 
-/// Verifica assinatura Ed25519 de operador (`x-capiba-operator-pubkey` + `x-capiba-operator-sig`)
-/// contra `operator_pubkeys_hex` e consome nonce anti-replay.
+/// Verifies operator Ed25519 signature (`x-capiba-operator-pubkey` + `x-capiba-operator-sig`)
+/// against `operator_pubkeys_hex` and consumes anti-replay nonce.
 pub fn verify_operator_headers(
     pub_conn: &Connection,
     headers: &HeaderMap,
@@ -753,7 +753,7 @@ pub fn verify_operator_headers(
     Ok(Some(op_pk))
 }
 
-/// Autoriza chamada administrativa/curadoria exigindo operador assinado ou sessão cidadã autenticada.
+/// Authorizes an admin/curation call requiring a signed operator or authenticated citizen session.
 #[allow(clippy::too_many_arguments)]
 pub fn authorize_operator_or_citizen(
     id_conn: &Connection,
@@ -793,7 +793,7 @@ pub fn authorize_operator_or_citizen(
     Ok(())
 }
 
-/// Versão assíncrona via `CivicOltpStore` de [`verify_operator_headers`].
+/// Async version via `CivicOltpStore` of [`verify_operator_headers`].
 pub async fn verify_operator_headers_async(
     state: &AppState,
     headers: &HeaderMap,
@@ -862,7 +862,7 @@ pub async fn verify_operator_headers_async(
     Ok(Some(op_pk))
 }
 
-/// Versão assíncrona via `CivicOltpStore` + `IdentityVaultStore` de [`authorize_operator_or_citizen`].
+/// Async version via `CivicOltpStore` + `IdentityVaultStore` of [`authorize_operator_or_citizen`].
 pub async fn authorize_operator_or_citizen_async(
     state: &AppState,
     headers: &HeaderMap,
@@ -899,8 +899,8 @@ pub async fn authorize_operator_or_citizen_async(
     Ok(())
 }
 
-/// Exige que um `TerritorialEligibilityPass` usado em ações de quórum/atestação esteja vinculado
-/// ao `expected_scope` e carregue `action_nullifier` não vazio emitido pelo IdP (`DEC-035`).
+/// Requires a `TerritorialEligibilityPass` used in quorum/attestation actions to be bound
+/// to `expected_scope` and carry a non-empty `action_nullifier` issued by the IdP (`DEC-035`).
 pub fn require_scoped_pass_nullifier(
     pass: &TerritorialEligibilityPass,
     expected_scope: &str,
@@ -951,8 +951,8 @@ pub fn is_forbidden_llm_ip(ip: IpAddr, allow_local_llm: bool) -> bool {
     }
 }
 
-/// Resultado validado de [`validate_llm_base_url`] contendo a URL normalizada,
-/// o hostname e os endereços socket resolvidos para pinagem anti-TOCTOU no cliente HTTP.
+/// Validated result of [`validate_llm_base_url`] containing the normalized URL,
+/// hostname, and resolved socket addresses for anti-TOCTOU pinning in the HTTP client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedLlmEndpoint {
     pub url: String,
@@ -960,9 +960,9 @@ pub struct ValidatedLlmEndpoint {
     pub resolved_addrs: Vec<SocketAddr>,
 }
 
-/// Valida `x-llm-base-url` contra SSRF (HTTPS obrigatório, bloqueando IPs privados/link-local/loopback
-/// exceto loopback explícito quando `allow_local_llm == true`), com resolução DNS fail-closed e
-/// retorno dos IPs resolvidos para pinagem no `reqwest::Client`.
+/// Validates `x-llm-base-url` against SSRF (HTTPS required, blocking private/link-local/loopback IPs
+/// except explicit loopback when `allow_local_llm == true`), with fail-closed DNS resolution and
+/// returning resolved IPs for pinning in `reqwest::Client`.
 pub async fn validate_llm_base_url(
     raw_url: &str,
     allow_local_llm: bool,

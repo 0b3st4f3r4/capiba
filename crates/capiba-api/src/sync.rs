@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Camada de sincronização S2 entre nós Capiba: emissão assinada no outbox dual-SQL (SQLite/Postgres),
-//! pull periódico (`GET /api/federation/events`) e push urgente via `StoreCarryQueue` (DTN).
+//! S2 synchronization layer between Capiba nodes: signed emission to dual-SQL outbox (SQLite/Postgres),
+//! periodic pull (`GET /api/federation/events`), and urgent push via `StoreCarryQueue` (DTN).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -309,8 +309,8 @@ fn extract_peer_host(base_url: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
-/// Detecta concentração de múltiplos pares federados no mesmo domínio/provedor (`DEC-020`)
-/// para alertar risco de ponto único de falha/FROST sem acionar `AlgedonicHalt` cego por DNS local.
+/// Detects concentration of multiple federated peers on the same domain/provider (`DEC-020`)
+/// to warn on single-point-of-failure/FROST risk without triggering blind `AlgedonicHalt` over local DNS.
 pub fn compute_peer_host_concentration_alert(
     peers: &[FederationPeerRow],
 ) -> Option<PeerConcentrationAlert> {
@@ -341,10 +341,10 @@ pub fn compute_peer_host_concentration_alert(
 
 const URGENT_OUTBOX_CURSOR_KEY: &str = "__local_dtn_urgent_outbox__";
 
-/// Carrega pares confiáveis e o lote pendente da via rápida DTN (`urgent = 1`).
-/// Eventos não urgentes são entregues aos pares pelo ciclo incremental de pull
+/// Loads trusted peers and pending fast-path DTN batch (`urgent = 1`).
+/// Non-urgent events are delivered to peers by the incremental pull cycle
 /// (`GET /api/federation/events?since_seq=...` via `federation_peer_cursors`),
-/// mantendo a fila `StoreCarryQueue` dedicada à prioridade algedônica urgente.
+/// keeping `StoreCarryQueue` dedicated to urgent algedonic priority.
 async fn load_peers_and_outbox(
     db: &CivicSqlDb,
     urgent_since_seq: i64,
@@ -458,7 +458,7 @@ async fn advance_peer_cursor_db(
 const MAX_DTN_PUSH_RETRIES: u32 = 6;
 const MAX_DTN_BACKOFF_SECS: u64 = 300;
 
-/// Estado de retentativa e backoff por sequência `FederationOutboxEvent.seq` na fila DTN S2.
+/// Retry and backoff state per `FederationOutboxEvent.seq` in the S2 DTN queue.
 #[derive(Clone, Debug, Default)]
 pub struct DtnRetryTracker {
     entries: HashMap<i64, (u32, u64)>,
@@ -478,8 +478,8 @@ impl DtnRetryTracker {
     }
 }
 
-/// Executa um ciclo completo de pull S2 e push urgente DTN reutilizando cliente HTTP mTLS
-/// já construído e aplicando orçamento de retentativas + `dtn_shed_total`.
+/// Runs a full S2 pull and urgent DTN push cycle reusing a pre-built mTLS HTTP client
+/// and applying retry budget + `dtn_shed_total`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_s2_sync_cycle_with_client_and_retries(
     db: &CivicSqlDb,
@@ -494,7 +494,7 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     let urgent_since_seq = get_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY).await?;
     let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db, urgent_since_seq).await?;
 
-    let _ = ed_seed; // reservado para assinaturas de handshake futuro
+    let _ = ed_seed; // reserved for future handshake signatures
     let active_peers: Vec<_> = peers
         .into_iter()
         .filter(|p| {
@@ -526,20 +526,21 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
 
     let now_epoch = now_epoch_secs();
     for ev in outbox_events {
-        if ev.urgent && !dtn_queue.any(|queued| queued.seq == ev.seq) {
-            if let Err(err) = dtn_queue.enqueue(
+        if ev.urgent
+            && !dtn_queue.any(|queued| queued.seq == ev.seq)
+            && let Err(err) = dtn_queue.enqueue(
                 StoreCarryBundle {
                     payload: ev,
                     expiry_epoch: now_epoch.saturating_add(3600),
                     urgent: true,
                 },
                 now_epoch,
-            ) && matches!(err, CrdtError::CapacityFull)
-            {
-                metrics
-                    .dtn_shed_total
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            )
+            && matches!(err, CrdtError::CapacityFull)
+        {
+            metrics
+                .dtn_shed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -553,7 +554,7 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     let pull_limit: usize = if conserve_solar { 50 } else { 200 };
     let push_batch_cap: usize = if throttled_by_solar { 8 } else { 32 };
 
-    // 1. Pull incremental de cada par ativo (suspenso em PreLvdShutdown solar para poupar energia)
+    // 1. Incremental pull from each active peer (paused during solar PreLvdShutdown to save power)
     if !pre_lvd_shutdown {
         for peer in &active_peers {
             let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
@@ -636,8 +637,8 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
             stats.equivocations_detected += eqs;
         }
 
-        // Só atualiza telemetria de alcance dos pares quando a sondagem pull de fato rodou
-        // (`Não sondado != Inacessível`, Codd / `P1-4B2` — evita falso colapso `s_epi = 0` durante `PreLvdShutdown`).
+        // Only update peer reachability telemetry when pull probing actually ran
+        // (`Not probed != Unreachable`, Codd / `P1-4B2` — prevents false `s_epi = 0` collapse during `PreLvdShutdown`).
         metrics
             .anchors_active
             .store(healthy_count, std::sync::atomic::Ordering::Relaxed);
@@ -652,8 +653,8 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
         }
     }
 
-    // 2. Push urgente da fila DTN StoreCarryQueue (lote reduzido sob restrição solar,
-    // respeitando janela de backoff e orçamento de retentativas)
+    // 2. Urgent push from DTN StoreCarryQueue (reduced batch under solar constraint,
+    // respecting backoff window and retry budget)
     let mut popped_bundles = Vec::new();
     let mut deferred_bundles = Vec::new();
     let max_scan = dtn_queue.len();
@@ -700,9 +701,9 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
                 stats.pushed_events += batch_len;
             }
         }
-        // Avança o cursor de push urgente assim que ao menos um par ativo confirmar recepção:
-        // um par isolado/inoperante não bloqueia a fila urgente dos pares saudáveis, e pares
-        // desconectados recuperam integralmente os eventos via pull incremental na reconexão.
+        // Advance urgent push cursor as soon as at least one active peer confirms receipt:
+        // an isolated/unreachable peer does not block the urgent queue for healthy peers, and disconnected
+        // peers recover all events via incremental pull on reconnect.
         if delivered_to_any_peer {
             let mut max_delivered_seq = 0_i64;
             for b in &popped_bundles {
@@ -762,7 +763,7 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     Ok(stats)
 }
 
-/// Wrapper que reutiliza um `reqwest::Client` já construído sem rastreamento explícito de backoff DTN.
+/// Wrapper reusing a pre-built `reqwest::Client` without explicit DTN backoff tracking.
 pub async fn run_s2_sync_cycle_with_client(
     db: &CivicSqlDb,
     oltp: Option<&dyn CivicOltpStore>,
@@ -778,8 +779,8 @@ pub async fn run_s2_sync_cycle_with_client(
     .await
 }
 
-/// Executa um ciclo completo de pull S2 de pares configurados e push urgente via `StoreCarryQueue`
-/// sobre [`CivicSqlDb`] e (opcionalmente) [`CivicOltpStore`].
+/// Runs a full S2 pull from configured peers and urgent push via `StoreCarryQueue`
+/// on [`CivicSqlDb`] and (optionally) [`CivicOltpStore`].
 pub async fn run_s2_sync_cycle_with_store(
     db: &CivicSqlDb,
     oltp: Option<&dyn CivicOltpStore>,
@@ -796,7 +797,7 @@ pub async fn run_s2_sync_cycle_with_store(
     .await
 }
 
-/// Executa um ciclo S2 usando apenas [`CivicSqlDb`] (SQLite ou PostgreSQL).
+/// Runs an S2 cycle using only [`CivicSqlDb`] (SQLite or PostgreSQL).
 pub async fn run_s2_sync_cycle_db(
     db: &CivicSqlDb,
     node_id: &str,
@@ -808,7 +809,7 @@ pub async fn run_s2_sync_cycle_db(
     run_s2_sync_cycle_with_store(db, None, node_id, ed_seed, mtls_cfg, metrics, dtn_queue).await
 }
 
-/// Wrapper de compatibilidade SQLite por caminho de arquivo (`run_s2_sync_cycle`).
+/// File-path SQLite compatibility wrapper (`run_s2_sync_cycle`).
 pub async fn run_s2_sync_cycle(
     db_path: &Path,
     node_id: &str,

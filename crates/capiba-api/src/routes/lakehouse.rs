@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Rotas do Lakehouse Estocológico: manifesto de Fork Pacífico, Grafo CSR e tiles PMTiles (HTTP 206).
+//! Stochological Lakehouse routes: Peaceful Fork manifest, CSR Graph, and PMTiles tiles (HTTP 206).
 
 use axum::Json;
 use axum::body::Body;

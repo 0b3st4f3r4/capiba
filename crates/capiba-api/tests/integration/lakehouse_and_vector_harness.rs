@@ -51,7 +51,7 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
 
-    // Injeta sócio compartilhado + homonímia nominal com mandato real para validar CSR via SQLite
+    // Inject shared partner + nominal homonymy with a real mandate to validate CSR via SQLite
     let contractor_id: String = {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         let cid: String = conn
@@ -86,7 +86,7 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
     )
     .expect("state");
 
-    // 1. Popula Bronze CAS, Iceberg Prata/Ouro, PMTiles e Vetor Híbrido
+    // 1. Populate Bronze CAS, Silver/Gold Iceberg, PMTiles, and Hybrid Vector store
     let bronze_ref = state
         .lakehouse
         .bronze
@@ -235,7 +235,7 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
     assert_eq!(graph_rep["homonymy_verification_required"], true);
     assert!(!graph_rep["shared_partner_rings"].as_array().unwrap().is_empty());
 
-    // 5. GET /api/tiles/br.pmtiles com HTTP 206 Partial Content e 416 fora dos limites
+    // 5. GET /api/tiles/br.pmtiles with HTTP 206 Partial Content and 416 out of bounds
     let (st, hdr) = send_raw(&app, Method::GET, "/api/tiles/br.pmtiles", Some("bytes=0-7")).await;
     assert_eq!(st, StatusCode::PARTIAL_CONTENT);
     assert_eq!(&hdr, b"PMTiles\x03");
@@ -249,7 +249,7 @@ async fn lakehouse_manifest_csr_graph_pmtiles_206_and_vector_harness_work() {
     .await;
     assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
 
-    // 6. Time-travel snapshots & trajetórias Iceberg e 404 antes de sincronizar diagnostics
+    // 6. Iceberg time-travel snapshots & trajectories and 404 before syncing diagnostics
     let (st, s_bytes) = send_raw(
         &app,
         Method::GET,
@@ -297,7 +297,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
 
     run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
 
-    // Injeta sinal coletivo sanitizado para exercitar também SanitizedSignals + CivicEventsPublic
+    // Inject sanitized collective signal to also exercise SanitizedSignals + CivicEventsPublic
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         let auth_id: String = conn
@@ -335,7 +335,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     assert!(sync_rep.vector_chunks_upserted > 0);
     assert!(!sync_rep.vector_collections_updated.is_empty());
 
-    // Verifica que os Parquets Silver e Gold gravados em disco obedecem zero-float e Codd 4-estados
+    // Verify that Silver and Gold Parquets written to disk enforce zero-float and Codd 4-state semantics
     let silver_pq = lakehouse_dir.join("warehouse/capiba/silver_official_indicators/latest.parquet");
     let gold_pq = lakehouse_dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.parquet");
     assert!(silver_pq.exists());
@@ -351,7 +351,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
             .is_empty()
     );
 
-    // Re-execução idempotente não deve duplicar snapshots Silver quando o SQLite não mudou
+    // Idempotent re-run must not duplicate Silver snapshots when SQLite has not changed
     let sync_rep_2 = capiba_etl::sync_lakehouse(&db_path, &static_dir, Some(&lakehouse_dir))
         .await
         .expect("sync_lakehouse idempotent");
@@ -366,7 +366,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     )
     .expect("state");
 
-    // 1. Busca vetorial híbrida via harness encontra evidências reais do sync_lakehouse
+    // 1. Hybrid vector search via harness finds real evidence from sync_lakehouse
     let mut bundle = build_territory_evidence_bundle(
         state.oltp.as_ref(),
         Some("br-pe-recife"),
@@ -412,7 +412,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     );
     assert!(!manifest["vector_collections"].as_object().unwrap().is_empty());
 
-    // 3. GET /api/tiles/br.pmtiles retorna 200 OK completo com cabeçalho PMTiles v3 gzip válido
+    // 3. GET /api/tiles/br.pmtiles returns full 200 OK with valid gzip PMTiles v3 header
     let (st, full_pmtiles) = send_raw(&app, Method::GET, "/api/tiles/br.pmtiles", None).await;
     assert_eq!(st, StatusCode::OK);
     let hdr = capiba_lakehouse::geo::parse_pmtiles_v3_header(&full_pmtiles).expect("pmtiles v3");
@@ -423,14 +423,14 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
     );
     assert!(hdr.tile_data_bytes > 0);
 
-    // 4. GET /api/lakehouse/diagnostics após sync_lakehouse
+    // 4. GET /api/lakehouse/diagnostics after sync_lakehouse
     let (st, d_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/diagnostics", None).await;
     assert_eq!(st, StatusCode::OK);
     let diag: Value = serde_json::from_slice(&d_bytes).unwrap();
     assert_eq!(diag["spot_check_rate_ppm"], 50_000);
     assert!(diag["threshold_bunching"]["min_quorum"].as_u64() == Some(20));
 
-    // 5. GET /api/lakehouse/snapshots é estritamente read-only em disco (não sobrescreve latest.json)
+    // 5. GET /api/lakehouse/snapshots is strictly read-only on disk (does not overwrite latest.json)
     let gold_json_path = lakehouse_dir.join("warehouse/capiba/gold_territory_stoch_snapshots/latest.json");
     let gold_json_before = std::fs::read(&gold_json_path).expect("read gold latest.json");
     let (st, snap_pe_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/snapshots?uf=PE", None).await;
@@ -453,7 +453,7 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
         gold_json_before
     );
 
-    // 6. GET /api/lakehouse/trajectories/{id}: 200 OK, 400 em faixa invertida, 404 para desconhecido
+    // 6. GET /api/lakehouse/trajectories/{id}: 200 OK, 400 on inverted range, 404 for unknown
     let (st, traj_bytes) = send_raw(&app, Method::GET, "/api/lakehouse/trajectories/br-pe-recife", None).await;
     assert_eq!(st, StatusCode::OK);
     let traj: Value = serde_json::from_slice(&traj_bytes).unwrap();

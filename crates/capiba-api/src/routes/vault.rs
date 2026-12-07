@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Rotas do Cofre Temporal Anti-Retaliação (`temporal_vault_seals`):
-//! selagem anônima de hash SHA-256 de evidências (ZERO login, ZERO PII, ZERO conteúdo de arquivo)
-//! com espelhamento bitemporal em `CustodyLedger` e verificação criptográfica PQC.
+//! Anti-Retaliation Temporal Vault (`temporal_vault_seals`) routes:
+//! anonymous SHA-256 evidence sealing (ZERO login, ZERO PII, ZERO file contents)
+//! with bitemporal mirroring in `CustodyLedger` and PQC cryptographic verification.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,8 +27,8 @@ pub struct SealVaultApiReq {
     pub valid_ts: Option<u64>,
 }
 
-/// `POST /api/vault/seal`: sela hash SHA-256 de evidência no Cofre Temporal Anti-Retaliação
-/// sem login cidadão e sem PII, espelhando o digest do recibo na fita bitemporal `CustodyLedger`.
+/// `POST /api/vault/seal`: seals an evidence SHA-256 hash in the Anti-Retaliation Temporal Vault
+/// without citizen login or PII, mirroring the receipt digest onto the bitemporal `CustodyLedger` tape.
 pub async fn seal_vault_handler(
     State(state): State<AppState>,
     Json(req): Json<SealVaultApiReq>,
@@ -92,8 +92,8 @@ pub async fn seal_vault_handler(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
-/// `GET /api/vault/verify/{seal_id}`: verifica a integridade do recibo do cofre temporal,
-/// assinatura PQC híbrida (`ed25519+ml-dsa-65`), âncora no `audit_ledger` e espelhamento no `CustodyLedger`.
+/// `GET /api/vault/verify/{seal_id}`: verifies the temporal vault receipt integrity,
+/// hybrid PQC signature (`ed25519+ml-dsa-65`), `audit_ledger` anchor, and `CustodyLedger` mirror.
 pub async fn verify_vault_handler(
     State(state): State<AppState>,
     AxumPath(seal_id): AxumPath<String>,

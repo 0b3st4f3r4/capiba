@@ -281,7 +281,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         .expect("seed ssa indicators");
     }
 
-    // Sem Eixo B ingerido e sem LOA -> Codd rigoroso: unknown / null (nunca v_struct=100% nem v_op=0)
+    // Without ingested Axis B and without LOA -> strict Codd: unknown / null (never v_struct=100% or v_op=0)
     let (st, ssa_prof_before) = send(
         &app,
         Method::GET,
@@ -295,7 +295,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     assert!(ssa_prof_before["structural_load"]["v_struct_ppm"].is_null());
     assert!(ssa_prof_before["structural_load"]["v_op_ppm"].is_null());
 
-    // Após carimbo oficial de Eixo B (`ingested`), 0 equipamentos gera v_struct, mas v_op (sem LOA) continua null
+    // After official Axis B stamp (`ingested`), 0 facilities yields v_struct, while v_op (without LOA) stays null
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         upsert_data_provenance(
@@ -375,7 +375,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         "Zero signals must preserve observed official score without synthetic debiasing ({debiased} == {observed})"
     );
 
-    // 6. Decisão Normativa 2-A: co-alvo com >= 3 sinais confirmados (>= 75% nos 2 eixos) e 0 respostas próprias -> limitado a "boundary"
+    // 6. Normative Decision 2-A: co-target with >= 3 confirmed signals (>= 75% on both axes) and 0 own responses -> capped at "boundary"
     let co_target_id: String = {
         let mut conn = capiba_store::db::open_connection(&db_path).expect("db");
         let mut chosen_co_target: Option<String> = None;
@@ -435,7 +435,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
             )
             .expect("confirm saude");
         }
-        // Materializa snapshot de Salvador para validar ranking sem truncamento
+        // Materialize Salvador snapshot to validate untruncated ranking
         capiba_store::reputation_repo::refresh_territory_stoch_snapshot(&conn, "br-ba-salvador")
             .expect("refresh salvador snapshot");
         chosen_co_target.expect("at least one co-target on saude signal")
@@ -458,7 +458,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     );
     assert_eq!(co_prof["reputation"]["verdict"], "boundary");
 
-    // 7. Snapshot materializado em ranking territorial + packed_byte Level-1 válido
+    // 7. Materialized snapshot in territorial ranking + valid Level-1 packed_byte
     let (st, ssa_rank) = send(
         &app,
         Method::GET,
@@ -477,8 +477,8 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     let cue = capiba_stoch::disclosure::Level1Cue::unpack(packed).expect("valid Level1Cue byte");
     assert_eq!(cue.binding_axis, capiba_stoch::disclosure::BindingAxisTag::Vital);
 
-    // 8. DEC-003: Ordenação diagnóstica não-comparativa em /api/reputation/rankings
-    //    e preservação da comparação par-a-par em /api/municipalities/compare
+    // 8. DEC-003: Non-comparative diagnostic ordering in /api/reputation/rankings
+    //    and preservation of peer-to-peer comparison in /api/municipalities/compare
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("db");
         capiba_store::reputation_repo::refresh_territory_stoch_snapshot(&conn, "br-pe-recife")
@@ -502,7 +502,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         .iter()
         .position(|x| x["entity_id"] == "br-ba-salvador")
         .expect("salvador present");
-    // Recife (vital + opacidade) e Salvador (vital + ponto cego) devem preceder territórios sem alertas
+    // Recife (vital + opacity) and Salvador (vital + blind spot) must precede territories without alerts
     assert!(
         rec_pos < ssa_pos,
         "Recife (vital+opacity) should precede Salvador (vital+blind_spot) in diagnostic priority"
@@ -533,7 +533,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
         .iter()
         .position(|x| x["entity_id"] == co_target_id)
         .expect("co_target present");
-    // sec-educ-recife e co_target (Boundary / Decisão 2-A A-mark) devem preceder entidades sem sinais
+    // sec-educ-recife and co_target (Boundary / Decision 2-A A-mark) must precede entities without signals
     if let Some(zero_pos) = auth_arr
         .iter()
         .position(|x| x["reputation"]["total_signals"] == 0)
@@ -553,7 +553,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     assert_eq!(st, StatusCode::OK, "compare failed: {cmp}");
     assert_eq!(cmp.as_array().unwrap().len(), 2);
 
-    // 7. DEC-032(c) paginação de /api/signals e DEC-037(b) k-anonimato público (sem vazar reporter_pseudonym_hash)
+    // 7. DEC-032(c) pagination of /api/signals and DEC-037(b) public k-anonymity (without leaking reporter_pseudonym_hash)
     use tower::ServiceExt;
     let pg_req = axum::http::Request::builder()
         .method(Method::GET)
@@ -579,7 +579,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     let (st_bad_cur, _) = send(&app, Method::GET, "/api/signals?cursor=not_an_int", None, None).await;
     assert_eq!(st_bad_cur, StatusCode::BAD_REQUEST);
 
-    // k-anonimato (DEC-037(b)): rotas públicas não vazam reporter_pseudonym_hash nem pseudônimos crus
+    // k-anonymity (DEC-037(b)): public routes do not leak reporter_pseudonym_hash or raw pseudonyms
     let (_, sigs_pub) = send(&app, Method::GET, "/api/signals?territory_id=br-pe-recife", None, None).await;
     let sigs_str = serde_json::to_string(&sigs_pub).unwrap();
     assert!(!sigs_str.contains("reporter_pseudonym_hash"));
@@ -590,7 +590,7 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
     assert!(!led_str.contains("reporter_pseudonym_hash"));
     assert!(!led_str.contains("codd-2a-rep-"));
 
-    // 8. DEC-023 filtro mandate_status + rejeição 400
+    // 8. DEC-023 mandate_status filter + 400 rejection
     let (st_bad_ms, _) = send(
         &app,
         Method::GET,

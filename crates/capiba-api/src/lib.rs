@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Servidor HTTP Axum do Capiba: REST API completa, chave pública PQC híbrida
-//! (`ed25519+ml-dsa-65`), hardening HTTP, agendador interno, artefatos GeoJSON estáticos e PWA.
+//! Capiba Axum HTTP server: full REST API, hybrid PQC public key
+//! (`ed25519+ml-dsa-65`), HTTP hardening, internal scheduler, static GeoJSON artifacts, and PWA.
 
 pub mod dto;
 pub mod email;
@@ -47,14 +47,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
     let limiter = RateLimiter::new(security_cfg.clone());
 
     let mut router = Router::new()
-        // Saúde & Criptografia Pós-Quântica
+        // Health & Post-Quantum Cryptography
         .route("/api/health", get(health::health_handler))
         .route("/api/crypto/public-key", get(health::crypto_public_key_handler))
         // Buscador Web (DuckDuckGo) & Assistente IA (DeepSeek)
         .route("/api/search/web", get(search::web_search_handler))
         .route("/api/assistant/config", get(search::assistant_config_handler))
         .route("/api/assistant/ask", post(search::assistant_ask_handler))
-        // Autenticação cidadã soberana (CPF + Argon2id + Inclusão Habitacional + Estadias + Gov.br)
+        // Sovereign citizen authentication (CPF + Argon2id + Housing Inclusion + Stays + Gov.br)
         .route("/api/auth/register", post(auth::auth_register_handler))
         .route("/api/auth/login", post(auth::auth_login_handler))
         .route("/api/auth/2fa/verify", post(auth::auth_verify_2fa_handler))
@@ -96,10 +96,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/auth/govbr/complete-registration",
             post(auth::auth_govbr_complete_registration_handler),
         )
-        // Localização em memória (zero gravação de GPS)
+        // In-memory location (zero GPS persistence)
         .route("/api/location/resolve", post(auth::resolve_location_handler))
         .route("/api/location/auto-city", post(auth::auto_city_location_handler))
-        // Catálogo Nacional (27 UFs + 5.570 municípios IBGE + ativação sob demanda)
+        // National Catalog (27 UFs + 5,570 IBGE municipalities + on-demand activation)
         .route("/api/states", get(territories::list_states_handler))
         .route("/api/states/overview", get(territories::states_overview_handler))
         .route("/api/municipalities", get(territories::list_municipalities_handler))
@@ -115,7 +115,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/municipalities/activate",
             post(territories::activate_municipality_handler),
         )
-        // Inteligência Territorial & Catálogo Institucional
+        // Territorial Intelligence & Institutional Catalog
         .route("/api/domains", get(health::list_domains_handler))
         .route("/api/territories", get(territories::list_territories_handler))
         .route(
@@ -164,7 +164,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/community-orgs/{org_id}/rehab-vote",
             post(territories::community_org_rehab_vote_handler),
         )
-        // Motor Algedônico + Matriz 3D + Anti-Maquiagem
+        // Algedonic Engine + 3D Matrix + Anti-Greenwashing
         .route(
             "/api/signals/preview-routing",
             post(signals::preview_routing_handler),
@@ -216,7 +216,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/signals/{signal_id}/retract",
             post(signals::retract_signal_handler),
         )
-        // Reputação 4D Anti-Sombra (5 perfis: authority, facility, territory, mandate, contractor)
+        // 4D Anti-Shadow Reputation (5 profiles: authority, facility, territory, mandate, contractor)
         .route(
             "/api/reputation/rankings",
             get(reputation::reputation_rankings_handler),
@@ -225,7 +225,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/reputation/{entity_type}/{entity_id}",
             get(reputation::reputation_profile_handler),
         )
-        // Rastreabilidade do Capital & Sistema 3*
+        // Capital Traceability & System 3*
         .route("/api/capital/contracts", get(capital::capital_contracts_handler))
         .route("/api/capital/loa", get(capital::capital_loa_handler))
         .route(
@@ -259,7 +259,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             post(ledger::ledger_checkpoint_handler),
         )
         .route("/api/ledger/anchors", get(ledger::ledger_anchors_handler))
-        // Lakehouse Público Estocológico (Manifesto Fork Pacífico, Time-Travel, Trajetórias, Diagnósticos, Grafo CSR e PMTiles HTTP 206)
+        // Public Stochological Lakehouse (Peaceful Fork Manifest, Time-Travel, Trajectories, Diagnostics, CSR Graph, and HTTP 206 PMTiles)
         .route(
             "/api/lakehouse/manifest",
             get(lakehouse::lakehouse_manifest_handler),
@@ -281,7 +281,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(lakehouse::lakehouse_graph_handler),
         )
         .route("/api/tiles/br.pmtiles", get(lakehouse::pmtiles_archive_handler))
-        // Federação HyParView 2PC, FROST t-of-n, Custódia Bitemporal & Fork Pacífico
+        // HyParView 2PC Federation, FROST t-of-n, Bitemporal Custody & Peaceful Fork
         .route("/api/federation/status", get(federation::federation_status_handler))
         .route(
             "/api/federation/peers/announce",
@@ -351,10 +351,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/federation/events/push",
             post(federation::federation_events_push_handler),
         )
-        // Cofre Temporal Anti-Retaliação (Zero PII, Zero Login)
+        // Anti-Retaliation Temporal Vault (Zero PII, Zero Login)
         .route("/api/vault/seal", post(vault::seal_vault_handler))
         .route("/api/vault/verify/{seal_id}", get(vault::verify_vault_handler))
-        // Notificações Algedônicas Permanentes (geradas por atualizações reais dos dados)
+        // Permanent Algedonic Notifications (generated from real data updates)
         .route(
             "/api/notifications/algedonic",
             get(notifications::list_algedonic_notifications_handler),

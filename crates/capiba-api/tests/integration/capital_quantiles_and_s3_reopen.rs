@@ -165,8 +165,8 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
 
-    // Seed: LOA 2026 provisório vs 2025 fechado com mixed_basis, contrato extra sem vínculo,
-    // e quantis de cauda em territory_indicators (fora de official_index.rs).
+    // Seed: provisional 2026 LOA vs closed 2025 with mixed_basis, extra unlinked contract,
+    // and tail quantiles in territory_indicators (outside official_index.rs).
     {
         let conn = open_connection(&db_path).expect("open db");
         conn.execute_batch(
@@ -211,7 +211,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     .expect("state");
     let app = create_router(state);
 
-    // 1. GET /api/capital/contracts (array default) preserva compatibilidade e expõe CAP-44-3, CAP-44-5, CAP-44-1
+    // 1. GET /api/capital/contracts (default array) preserves compatibility and exposes CAP-44-3, CAP-44-5, CAP-44-1
     let (st, arr_val) = send(
         &app,
         Method::GET,
@@ -249,7 +249,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         .expect("ct-rec-edu-merenda-2025");
     assert_eq!(linked["facility_linkage_status"], "linked");
 
-    // 2. GET /api/capital/contracts?include_quantiles=true expõe os 4 quantis + by_year fora de official_index.rs
+    // 2. GET /api/capital/contracts?include_quantiles=true exposes the 4 quantiles + by_year outside official_index.rs
     let (st, env_val) = send(
         &app,
         Method::GET,
@@ -273,7 +273,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     assert_eq!(by_year[0]["reference_year"], 2026);
     assert_eq!(by_year[0]["is_provisional"], true);
 
-    // DEC-084: official_outcome_index não pode ser contaminado com quantis de contratos
+    // DEC-084: official_outcome_index must not be contaminated with contract quantiles
     let (st_rep, rep) = send(
         &app,
         Method::GET,
@@ -289,7 +289,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     assert!(!oi_str.contains("contracts_value_p99_brl"));
     assert!(!oi_str.contains("contracts_max_share_pct"));
 
-    // 3. Anti-SLAPP: URL .gov.br bruta no lugar de evidence_hash é rejeitada
+    // 3. Anti-SLAPP: raw .gov.br URL instead of evidence_hash is rejected
     let tok1 = register_ibura_citizen(&app, 1001, "Cidadã Um").await;
     let tok2 = register_ibura_citizen(&app, 1002, "Cidadão Dois").await;
     let tok3 = register_ibura_citizen(&app, 1003, "Cidadã Três").await;
@@ -314,7 +314,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     .await;
     assert_eq!(st_slapp, StatusCode::BAD_REQUEST, "expected 400: {res_slapp}");
 
-    // 4. DEC-048: S3* regular_verified (quórum 2/2) tira contrato da fila S3*
+    // 4. DEC-048: S3* regular_verified (2/2 quorum) removes contract from S3* queue
     let sum1 = "Vistoria inicial confirmou entrega regular dos equipamentos.";
     let ev1 = sha256_hex(b"evidencia-s3-reopen-1");
     let (st1, res1) = submit_citizen_audit(
@@ -362,7 +362,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         "ct-unlinked-silent deve sair da fila após regular_verified: {q1}"
     );
 
-    // 5. Novo aditivo contratual reabre S3* e devolve o contrato para a fila!
+    // 5. New contract amendment reopens S3* and returns contract to queue!
     {
         let conn = open_connection(&db_path).expect("open db");
         conn.execute(
@@ -393,7 +393,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         "unverified_high_value_silence"
     );
 
-    // 6. Apenas 1 nova testemunha pós-reabertura NÃO auto-sela (atestados pré-reabertura não são reutilizados)
+    // 6. Only 1 new post-reopen witness does NOT auto-seal (pre-reopen attestations are not reused)
     let sum2 = "Nova vistoria pós-aditivo confirmou entrega adicional.";
     let ev2 = sha256_hex(b"evidencia-s3-reopen-2");
     let (st3, res3) = submit_citizen_audit(
@@ -427,7 +427,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     assert_eq!(st4, StatusCode::CREATED, "4th witness should seal: {res4}");
     assert_eq!(res4["sealed"], true);
 
-    // 7. Novo desembolso posterior também reabre S3*
+    // 7. Subsequent new disbursement also reopens S3*
     {
         let conn = open_connection(&db_path).expect("open db");
         conn.execute(

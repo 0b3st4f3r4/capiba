@@ -29,7 +29,7 @@ fn make_gpkg_polygon_blob(ring: &[[f64; 2]]) -> Vec<u8> {
     buf
 }
 
-fn create_synthetic_distritos_gpkg(path: &std::path::Path) {
+fn create_synthetic_districts_gpkg(path: &std::path::Path) {
     let conn = Connection::open(path).expect("open dist gpkg");
     conn.execute_batch(
         "CREATE TABLE gpkg_contents (table_name TEXT, data_type TEXT);
@@ -46,7 +46,7 @@ fn create_synthetic_distritos_gpkg(path: &std::path::Path) {
     )
     .expect("dist schema");
 
-    let sede_poly = make_gpkg_polygon_blob(&[
+    let seat_poly = make_gpkg_polygon_blob(&[
         [-36.51, -7.99],
         [-36.48, -7.99],
         [-36.48, -7.97],
@@ -64,10 +64,10 @@ fn create_synthetic_distritos_gpkg(path: &std::path::Path) {
         "INSERT INTO PE_distritos_CD2022 (CD_MUN, CD_DIST, NM_DIST, geom) VALUES
          ('2608008', '260800805', 'Jataúba', ?1),
          ('2608008', '260800810', 'Passagem do Tó', ?2)",
-        [sede_poly, rural_dist_poly],
+        [seat_poly, rural_dist_poly],
     )
     .expect("insert dists");
-    // Padding para superar o limiar mínimo de 10KB de cache GPKG válido
+    // Padding to exceed the 10KB minimum threshold for valid GPKG cache
     conn.execute_batch(
         "CREATE TABLE _pad (data BLOB);
          INSERT INTO _pad VALUES (zeroblob(12000));",
@@ -75,7 +75,7 @@ fn create_synthetic_distritos_gpkg(path: &std::path::Path) {
     .expect("pad dist gpkg");
 }
 
-fn create_synthetic_setores_gpkg(path: &std::path::Path) {
+fn create_synthetic_sectors_gpkg(path: &std::path::Path) {
     let conn = Connection::open(path).expect("open set gpkg");
     conn.execute_batch(
         "CREATE TABLE gpkg_contents (table_name TEXT, data_type TEXT);
@@ -174,7 +174,7 @@ async fn on_demand_geojson_enriches_districts_and_rural_sectors_for_interior_cit
         .expect("seed jatauba");
     }
 
-    // Arquivo GeoJSON antigo contendo só bairros urbanos da sede (ex.: Centro e Boa Vista)
+    // Legacy GeoJSON file containing only urban seat neighborhoods (e.g., Centro and Boa Vista)
     let legacy_gj = json!({
         "type": "FeatureCollection",
         "name": "br-pe-jatauba",
@@ -220,10 +220,10 @@ async fn on_demand_geojson_enriches_districts_and_rural_sectors_for_interior_cit
     )
     .expect("write legacy gj");
 
-    create_synthetic_distritos_gpkg(&raw_ibge_dir.join("PE_distritos_CD2022.gpkg"));
-    create_synthetic_setores_gpkg(&raw_ibge_dir.join("PE_setores_CD2022.gpkg"));
+    create_synthetic_districts_gpkg(&raw_ibge_dir.join("PE_distritos_CD2022.gpkg"));
+    create_synthetic_sectors_gpkg(&raw_ibge_dir.join("PE_setores_CD2022.gpkg"));
 
-    // Garante arquivos acima do limiar mínimo de 10KB para cache local
+    // Ensure files exceed the 10KB minimum threshold for local cache
     let dist_file = raw_ibge_dir.join("PE_distritos_CD2022.gpkg");
     let set_file = raw_ibge_dir.join("PE_setores_CD2022.gpkg");
     assert!(fs::metadata(&dist_file).expect("meta").len() > 10_000);
@@ -247,7 +247,7 @@ async fn on_demand_geojson_enriches_districts_and_rural_sectors_for_interior_cit
     assert_eq!(gj["layers"]["districts"].as_array().expect("districts").len(), 2);
     assert_eq!(gj["layers"]["neighborhoods"].as_array().expect("neighborhoods").len(), 2);
     assert_eq!(gj["layers"]["rural"].as_array().expect("rural").len(), 1);
-    assert_eq!(gj["features"].as_array().expect("features").len(), 3); // Centro + Boa Vista + setor rural Passagem do Tó
+    assert_eq!(gj["features"].as_array().expect("features").len(), 3); // Centro + Boa Vista + rural sector Passagem do Tó
     assert_eq!(
         gj["layers"]["rural"][0]["properties"]["district_id"],
         "br-pe-jatauba-dist-passagem-do-to"
@@ -257,7 +257,7 @@ async fn on_demand_geojson_enriches_districts_and_rural_sectors_for_interior_cit
         "br-pe-jatauba-dist-jatauba"
     );
 
-    // Confirma persistência do setor rural na API de territórios
+    // Confirm persistence of rural sector in territories API
     let tracts_req = Request::builder()
         .method(Method::GET)
         .uri("/api/territories?root_id=br-pe-jatauba&level=census_tract")
@@ -277,7 +277,7 @@ async fn on_demand_geojson_enriches_districts_and_rural_sectors_for_interior_cit
 }
 
 #[tokio::test]
-#[ignore = "Executa enriquecimento real do IBGE GPKG no banco local para Jataúba"]
+#[ignore = "Runs live IBGE GPKG enrichment against local DB for Jataúba"]
 async fn enrich_real_jatauba_local_db() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let db_path = root.join("data/capiba_brasil.db");

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Mapeamento padronizado de erros de domínio (`StoreError`) para respostas HTTP JSON,
-//! preservando códigos semânticos (ex.: `422` ECA/LGPD e `403` elegibilidade territorial).
+//! Standardized mapping from domain errors (`StoreError`) to HTTP JSON responses,
+//! preserving semantic status codes (e.g., `422` ECA/LGPD and `403` territorial eligibility).
 
 use axum::Json;
 use axum::http::StatusCode;

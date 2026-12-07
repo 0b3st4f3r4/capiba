@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Adaptadores unificados para APIs de IA compatíveis com o Capiba:
-//! - Protocolo OpenAI Chat Completions (`deepseek`, `openai`, `openrouter`, `groq`, `mistral`, `xai`, `ollama`, `lmstudio`, `openai_compatible`)
-//! - Protocolo Anthropic Messages (`anthropic` / Claude)
-//! - Protocolo Google Gemini REST (`gemini` / `generateContent`)
+//! Unified adapters for Capiba-compatible AI APIs:
+//! - OpenAI Chat Completions protocol (`deepseek`, `openai`, `openrouter`, `groq`, `mistral`, `xai`, `ollama`, `lmstudio`, `openai_compatible`)
+//! - Anthropic Messages protocol (`anthropic` / Claude)
+//! - Google Gemini REST protocol (`gemini` / `generateContent`)
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::security::ValidatedLlmEndpoint;
 
-/// Lê resposta HTTP JSON em streaming com teto estrito de bytes (`max_bytes`) antes de desserializar.
+/// Streams an HTTP JSON response with a strict byte cap (`max_bytes`) before deserializing.
 pub(crate) async fn read_json_response_capped(
     mut resp: reqwest::Response,
     max_bytes: usize,

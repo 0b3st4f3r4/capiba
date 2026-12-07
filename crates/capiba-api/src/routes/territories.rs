@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Rotas territoriais e institucionais: 27 UFs, 5.570 municípios IBGE, ativação sob demanda,
-//! comparador intermunicipal, dossiê territorial, proveniência dos 6 eixos, GeoJSON,
-//! equipamentos públicos, autoridades, canais oficiais (.gov.br) e organizações populares.
+//! Territorial and institutional routes: 27 UFs, 5,570 IBGE municipalities, on-demand activation,
+//! inter-municipal comparison, territorial dossier, 6-axis provenance, GeoJSON,
+//! public facilities, authorities, official channels (.gov.br), and community organizations.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -78,12 +78,12 @@ pub async fn states_overview_handler(
                     total_municipalities: 0,
                     active_municipalities: 0,
                     facilities_count: 0,
-                    avg_ideb_iniciais: None,
-                    avg_ideb_finais: None,
-                    avg_renda_per_capita_brl: None,
-                    ideb_iniciais_summary: None,
-                    ideb_finais_summary: None,
-                    renda_per_capita_summary: None,
+                    avg_ideb_early_years: None,
+                    avg_ideb_late_years: None,
+                    avg_per_capita_income_brl: None,
+                    ideb_early_years_summary: None,
+                    ideb_late_years_summary: None,
+                    per_capita_income_summary: None,
                     ingested_sources: 0,
                     entity_omissions_verified: 0,
                     measured_zero_sources: 0,
@@ -281,7 +281,7 @@ pub async fn territory_geojson_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    // 1. Malha GeoJSON multi-camada (distritos + bairros + setores rurais) em cache gravável ou static_data_dir
+    // 1. Multi-layer GeoJSON mesh (districts + neighborhoods + rural sectors) in writable cache or static_data_dir
     let safe_id = territory_id.replace(['/', '\\', '.'], "");
     let db_dir = state
         .db_path
@@ -305,7 +305,7 @@ pub async fn territory_geojson_handler(
         }
     }
 
-    // 1.5. Enriquecimento oficial sob demanda (distritos + setores rurais do IBGE GPKG)
+    // 1.5. On-demand official enrichment (districts + rural sectors from IBGE GPKG)
     let enrich_disabled = capiba_store::env_file::get_env_var("CAPIBA_GEOJSON_ON_DEMAND_ENRICH")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
     if !enrich_disabled {
@@ -333,7 +333,7 @@ pub async fn territory_geojson_handler(
         return Ok(Json(v));
     }
 
-    // 2.5. Extrai o polígono oficial IBGE direto da malha estadual (data/static/states/br-{uf}.geojson)
+    // 2.5. Extract official IBGE polygon directly from state mesh (data/static/states/br-{uf}.geojson)
     let territory_opt = state.oltp.get_territory_by_id(&territory_id).await?;
     let state_geo_meta: Option<(String, String, String)> = territory_opt.as_ref().and_then(|t| {
         let ibge = t.ibge_code.as_ref()?;
@@ -364,7 +364,7 @@ pub async fn territory_geojson_handler(
         return Ok(Json(v));
     }
 
-    // 3. Fallback dinâmico a partir dos centroides cadastrados na porta OLTP
+    // 3. Dynamic fallback from centroids registered in the OLTP port
     let children = state
         .oltp
         .list_territories(Some("rpa_or_district"), Some(&territory_id))
@@ -531,8 +531,8 @@ pub async fn list_community_orgs_handler(
     Ok(Json(items))
 }
 
-/// Curadoria auditada do Eixo F: registra canal oficial (.gov.br / .leg.br / .mp.br / .jus.br /
-/// .def.br / .tc.br) mediante organização comunitária verificada e grava prova no `audit_ledger`.
+/// Axis F audited curation: registers official channel (.gov.br / .leg.br / .mp.br / .jus.br /
+/// .def.br / .tc.br) via verified community organization and records proof in `audit_ledger`.
 pub async fn register_official_channel_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -614,7 +614,7 @@ pub async fn community_org_rehab_handler(
     Ok(Json(rehab))
 }
 
-/// Decodifica chave pública Ed25519 em hexadecimal (64 chars) ou PEM SubjectPublicKeyInfo (RFC 8410).
+/// Decodes an Ed25519 public key from hex (64 chars) or SubjectPublicKeyInfo PEM (RFC 8410).
 fn parse_ed25519_pubkey_material(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {

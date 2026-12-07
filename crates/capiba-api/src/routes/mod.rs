@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Handlers HTTP organizados por domínio funcional da API Capiba.
+//! HTTP handlers organized by Capiba API functional domain.
 
 pub mod auth;
 pub mod capital;
