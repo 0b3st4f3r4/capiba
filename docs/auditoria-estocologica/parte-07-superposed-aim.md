@@ -233,3 +233,39 @@
 ### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §6, `DEC-171`)
 - **Fase 7A:** `ipea_inpe.rs:382-449` (`[P1]` proibido renomear chaves existentes `C1`; adicionar chaves aditivas `queimadas_risco_fogo_pico_anual` e `queimadas_risco_fogo_multisat_pico_anual` via `MAX(...)` com filtro `[0, 1]`) e `ibge.rs:22, 185-235` (`[P2]` 2ª chamada `N6[all]` SIDRA `9514` para `8` faixas `65+` abaixo do teto de células + razão oficial `(pop_0_14 + pop_65_mais)/pop_15_64 * 100` `C3`).
 - **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **DATASUS `SIH/SUS` Matriz Origem × Destino (`MUNIC_RES × MUNIC_MOV`) pareado obrigatoriamente com IBGE `REGIC 2018`** (`[P1]`, separando evasão `ICSAP` de média/alta complexidade pactuada em polos `REGIC` `C4`, `as_of_competencia` + `is_provisional = 1` `C5`, fora de `s_vital`); **podado** `Censo 2022 % Responsável Feminino` (`C6`).
+
+---
+
+## Unidade VII.7 — `Cap. 99` (*Unsealing the Vault After Impact*) + `part-vii-conclusion.md`
+
+**Foco estocológico:** $T_7 \oplus \bigoplus_{j=1}^6 T_j$ · horizonte $t > t_1$ · impasses binários de omissão letal vs recusa irreversível (`Manski 2026`, `Montiel Olea, Qiu & Stoye 2025`, `Aradillas Fernández et al. 2025`), limite de não-identificabilidade de Macondo ($\mathrm{LR} = 1$, $W_{\mathrm{deciban}} = 0$), desgaste alostático cumulativo $W_{\mathrm{allostatic},t}$ compatível com $R_1$ (`Huang et al. 2026`), abertura constitucional em dois passos, dobra pré-absorção $\mathcal{T}_{\mathrm{pre}}$, matriz de interferência ex-post $\Lambda_{ab}$ em $\mathcal{D}_{\mathrm{diag}}^{\mathrm{eff}}$ sob Freio Reflexivo 4, e fechamento da Parte VII (`Kant 1790`, `Adorno 1966`).
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#349`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u7_cap99_stoch_reader.md`
+- Claude (`@capiba-architect`, `#350`; `@cross-verifier`, `#352`): `/home/silvano-neto/.gemini/antigravity/brain/ce56e06d-404e-429a-8829-d536ce61378c/scratch/parte7_u7_cap99_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u7_cap99_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u7_cap99_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Dobra pré-absorção $\mathcal{T}_{\mathrm{pre}}$ e `Diagnosis` opaco (`capiba-stoch/src/core/diagnose.rs:187-208, 254-295`, `iceberg.rs:1440-1496`):** `s_vital` dobra exclusivamente sobre passos não absorvidos sem sintetizar zeros pós-absorção, e `absorbed`/`ruin_step`/`terminal_reserve` permanecem separados sob Freio Reflexivo 4 (`99:121-139`).
+2. **Separação sem moeda aleatória (`capiba-stoch/src/core/step.rs:198-214`):** `HaltCause::LethalOmissionImpasse` vs `HaltCause::IrreversibleProbeRefused` (`99:79-87`).
+3. **Imutabilidade PQC + histerese Schmitt (`vault_repo.rs:119-420`, `routes/vault.rs`, `governance.rs:517-652`):** assinatura híbrida + espelhamento em custódia (com `reopen_count`/`reopen_seqs` em `DEC-154`) e `AllostaticCareLedger` com recuperação assimétrica (`99:89-103`).
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero matriz de interferência $\Lambda_{ab}$ / $\lambda_{a \to \mathrm{basin}}$ / $\mathcal{D}_{\mathrm{diag}}^{\mathrm{eff}}$ em runtime (`99:121-139`), zero motor aleatorizado $\Gamma$-MMR / $\Gamma$-PER (`99:87`), zero `W_deciban` / `LR` (`99:91`) e zero vigilância biométrica/individual (`$R_1$`, `99:99`).**
+2. **Podas cirúrgicas da arbitragem (`#352`):**
+   - Podada rejeição `400` para `recovery_units > ledger.r0_care` (`record_shift_wear` acumula `w_allostatic` acima de `r0_care` e `saturating_sub` já limita `s_vital_care() <= r0_care`);
+   - Podada `VaultVerificationOut.verification_scope` constante estática (redundante frente a `reason` e `DEC-154` `reopen_count`/`reopen_seqs`);
+   - Podados microdados nominais `RAIS`/`CAGED`/`SIAPE` burnout e `SINAN` Transtornos Mentais do Trabalho na Fase 7B.
+
+### Lente 3 — O que avançamos no Capiba (`DEC-172` para Wave 7, módulos limpos)
+1. **`[P1 — redesenho em memória O(1)]` Multi-chave de `AllostaticCareLedger` (`routes/federation.rs:803-828, 1409-1443, 1518-1520`, `state.rs:372, 485-504`, `custody/mod.rs:1080-1120`, `governance.rs:506-652`):**
+   - `CARE_LEDGER_STATE` já é um mapa mutável `key -> snapshot HMAC`, mas `care_ledger_handler` só sincroniza `rt.care_ledger` quando `key == "default"`.
+   - Hidratar `pub care_ledgers: BTreeMap<String, AllostaticCareLedger>` **1× no boot** via `load_all_from_custody`, impor `key.len() <= 128` e `MAX_CARE_LEDGER_KEYS = 256`, manter `rt.care_ledgers` sincronizado em `care_ledger_handler`, e avaliar `rt.any_care_floor_breached(200_000)` em memória (zero `redb`/HMAC por request) em `solar_reading_handler`, `emergency_lease_handler` e `federation_audit_handler` (expondo aditivamente `active_ledger_keys` e `breached_ledger_keys_count`).
+
+### Lente 4 — O que questionamos e enfileiramos no `stochology` (`DEC-173`)
+1. **`book-src/99-unsealing-the-vault-after-impact.md` 100% `KEEP-CLEAN`:** todos os 6 ataques `BLOCO A #1–#6` refutados em `#352` e paridade integral confirmada com `diagnose.rs:188-297`, `stoch-custody` e `Lean`.
+2. **`[P2-EDITORIAL]` `book-src/part-vii-conclusion.md:25`:** linkar `(Appendix B)`..`(Appendix G)` aos alvos de `SUMMARY.md:202-207`, zerando os 6 Advisories de `check_crossrefs.py`.
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §7, `DEC-174`)
+- **Fase 7A (`[P2]`):** `cnes.rs:924, 1376-1441, 1672-1692` (`tbCargaHorariaSus` em ZIP único: filtro anti-sentinela rejeitando `"0"`/`"000000"`/`"NA"`, digest SHA-256 128-bit efêmero, chaves aditivas `cnes_carga_horaria_outros_h` / `cnes_carga_horaria_sus_total_h` e `cnes_horas_sus_por_profissional_local` para `>= 10` profissionais válidos distintos, fora de `s_vital_ppm`).
+- **Fase 7B:** **INEP `Indicadores Educacionais Municipais` (`IRD`, `AFD`, `ATU`, `ICG`)** exclusivamente na planilha oficial `ibge7` (`Dependência = Municipal`), fatiada por etapa e sob `ScaleKind::Ordinal`, fora de `s_epi_ppm`; podados `RAIS`/`SINAN` burnout.

@@ -221,3 +221,31 @@
 
 2. **`[PODA EXPLÍCITA — NÃO COLETAR (`C6`)]` IBGE Censo 2022 `% Responsável Feminino`**
    - **Motivo:** Convenção autodeclarada de chefia domiciliar (~50% nacional, mais elevada em centros urbanos de maior renda e anti-correlacionada com déficit público de cuidado).
+
+---
+
+## §7 — Unidade VII.7 (`Cap. 99` + Conclusão: Proxies Estruturais $R_1$-Compatíveis de Desgaste & Fechamento da Parte VII)
+
+### Fase 7A — Bugs / Lacunas em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P2 | Anti-Sentinela & Sobrecarga Horária Multivínculo R_1-Compatível no CNES]` `crates/capiba-etl/src/connectors/cnes.rs:924, 1376-1441, 1672-1692`**
+   - **Achado:** `ingest_cnes_bulk_zip_db` já processa 1 ZIP de 1 competência (sem somar meses distintos), porém `tbCargaHorariaSus` (`:1419-1438`) omite `qt_carga_horaria_outros` e não filtra valores sentinela em `co_profissional_sus` / `co_equipe` (`""`, `"0"`, `"000000"`, `"NA"` colidiriam todos no mesmo hash).
+   - **Correção especificada:**
+     - Rejeitar strings vazias e sentinelas (`"0"`, `"000000"`, `"NA"`) antes de calcular hash efêmero em memória (`sha256` truncado a 128 bits, **descartado** ao fim do passe bulk — Zero-PII);
+     - Emitir chaves aditivas `cnes_carga_horaria_outros_h` e `cnes_carga_horaria_sus_total_h` (`amb + hosp + outros`);
+     - Emitir `cnes_horas_sus_por_profissional_local` estritamente quando `profissionais_distintos_validos >= 10`, rotulado explicitamente pelo município-sede do estabelecimento SUS e isolado fora de `s_vital_ppm`.
+
+### Fase 7B — Oportunidades Finais de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1/P2]` INEP / MEC — `Indicadores Educacionais Municipais` (`IRD`, `AFD`, `ATU`, `ICG`)** *(distintos de `IED` em `parte6:125` e `TDI` em `parte5:150`)*
+   - **Acesso:** Planilhas oficiais abertas do INEP (`download.inep.gov.br`), **exclusivamente na versão agregada por Município (`ibge7`)** (**PROIBIDO** ingerir a planilha desagregada por escola para eliminar qualquer risco de reidentificação de professores).
+   - **Valor estocológico:**
+     - `IRD` (`Regularidade do Corpo Docente`) & `AFD` (`Adequação da Formação Docente`): proxies estruturais $R_1$-compatíveis de rotatividade/atrito de equipe em janela de 5 anos e adequação técnica (`99:99`);
+     - `ATU` (`Média de Alunos por Turma`) & `ICG` (`Complexidade de Gestão Escolar`): carga de atendimento e complexidade organizacional em sala/escola (`99:99`).
+   - **Guardrails obrigatórios (anti-Simpson & Ordinal):**
+     - Filtrar estritamente `Dependência = Municipal` no `ibge7`;
+     - Em `ATU`, **fatiar obrigatoriamente por etapa de ensino** (`atu_creche`, `atu_pre_escola`, `atu_ef_anos_iniciais`, `atu_ef_anos_finais`), evitando Paradoxo de Simpson ao promediar etapas heterogêneas;
+     - Tratar `AFD` (`Grupos 1..5`) e `ICG` (`Níveis 1..6`) como composições sob `ScaleKind::Ordinal` (ingerir apenas proporções `%` por estrato — **PROIBIDO** calcular média de códigos numéricos), estritamente fora de `s_epi_ppm`.
+
+2. **`[PODA EXPLÍCITA — NÃO COLETAR]` Microdados nominais `RAIS`/`CAGED`/`SIAPE` CID-burnout e `SINAN` Transtornos Mentais do Trabalho**
+   - **Motivo:** Microdados de afastamento individual conflitam com `Zero-PII` / Recusa Ética $R_1$, enquanto notificações `SINAN` de saúde mental no trabalho sofrem subnotificação extrema fora dos municípios com `CEREST` ativo.
