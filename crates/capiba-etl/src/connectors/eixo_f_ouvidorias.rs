@@ -1125,12 +1125,28 @@ enum TextEncoding {
     Utf8OrCp1252,
 }
 
+fn decode_cp1252_byte(b: u8) -> char {
+    const CP1252_EXTRA: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    if (0x80..=0x9F).contains(&b) {
+        CP1252_EXTRA[(b - 0x80) as usize]
+    } else {
+        b as char
+    }
+}
+
 /// Leitor CSV streaming compatível com UTF-16LE (BOM `\xFF\xFE`, padrão CGU Fala.BR LAI)
-/// e UTF-8/CP1252, respeitando quebras de linha dentro de campos entre aspas sem carregar o CSV inteiro em RAM.
+/// e UTF-8/CP1252, preservando `\r`/`\n` e sequências multi-byte entre fronteiras de leitura,
+/// respeitando quebras de linha dentro de campos entre aspas sem carregar o CSV inteiro em RAM.
 struct StreamingCsvRecordReader<R: Read> {
     reader: R,
     encoding: TextEncoding,
-    pending_byte: Option<u8>,
+    pending_bytes: Vec<u8>,
     char_buf: Vec<char>,
     char_pos: usize,
     eof: bool,
@@ -1142,7 +1158,7 @@ impl<R: Read> StreamingCsvRecordReader<R> {
         Self {
             reader,
             encoding: TextEncoding::Undecided,
-            pending_byte: None,
+            pending_bytes: Vec::new(),
             char_buf: Vec::new(),
             char_pos: 0,
             eof: false,
@@ -1150,19 +1166,85 @@ impl<R: Read> StreamingCsvRecordReader<R> {
         }
     }
 
+    fn push_filtered_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if c != '\u{FEFF}' && c != '\0' {
+                self.char_buf.push(c);
+            }
+        }
+    }
+
+    fn decode_utf8_or_cp1252_chunk(&mut self, data: &[u8], at_eof: bool) {
+        let mut pos = 0_usize;
+        while pos < data.len() {
+            match std::str::from_utf8(&data[pos..]) {
+                Ok(valid) => {
+                    self.push_filtered_str(valid);
+                    pos = data.len();
+                }
+                Err(err) => {
+                    let valid_end = pos + err.valid_up_to();
+                    if valid_end > pos
+                        && let Ok(valid) = std::str::from_utf8(&data[pos..valid_end])
+                    {
+                        self.push_filtered_str(valid);
+                    }
+                    match err.error_len() {
+                        None if !at_eof => {
+                            // Sequência UTF-8 incompleta no fim do chunk; preserva para a próxima leitura.
+                            self.pending_bytes.extend_from_slice(&data[valid_end..]);
+                            break;
+                        }
+                        Some(bad_len) => {
+                            for &b in &data[valid_end..valid_end + bad_len] {
+                                let c = decode_cp1252_byte(b);
+                                if c != '\0' {
+                                    self.char_buf.push(c);
+                                }
+                            }
+                            pos = valid_end + bad_len;
+                        }
+                        None => {
+                            for &b in &data[valid_end..] {
+                                let c = decode_cp1252_byte(b);
+                                if c != '\0' {
+                                    self.char_buf.push(c);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn refill_chars(&mut self) -> StoreResult<bool> {
         self.char_buf.clear();
         self.char_pos = 0;
+
+        let mut combined = std::mem::take(&mut self.pending_bytes);
         let mut raw = [0_u8; 64 * 1024];
-        let n = self
-            .reader
-            .read(&mut raw)
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler stream CSV Fala.BR LAI: {e}")))?;
-        if n == 0 {
-            self.eof = true;
+        loop {
+            let n = self.reader.read(&mut raw).map_err(|e| {
+                StoreError::BadRequest(format!("Erro ao ler stream CSV Fala.BR LAI: {e}"))
+            })?;
+            if n == 0 {
+                self.eof = true;
+                break;
+            }
+            combined.extend_from_slice(&raw[..n]);
+            // Aguarda ao menos 4 bytes antes de decidir UTF-16LE vs UTF-8/CP1252.
+            if !matches!(self.encoding, TextEncoding::Undecided) || combined.len() >= 4 {
+                break;
+            }
+        }
+
+        if combined.is_empty() {
             return Ok(false);
         }
-        let mut slice = &raw[..n];
+
+        let mut slice = combined.as_slice();
         if matches!(self.encoding, TextEncoding::Undecided) {
             if slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xFE {
                 self.encoding = TextEncoding::Utf16Le;
@@ -1179,19 +1261,12 @@ impl<R: Read> StreamingCsvRecordReader<R> {
 
         match self.encoding {
             TextEncoding::Utf16Le => {
-                let mut combined = Vec::with_capacity(slice.len() + 1);
-                if let Some(prev) = self.pending_byte.take() {
-                    combined.push(prev);
+                let even_len = (slice.len() / 2) * 2;
+                if !self.eof && even_len < slice.len() {
+                    self.pending_bytes.extend_from_slice(&slice[even_len..]);
                 }
-                combined.extend_from_slice(slice);
-                let even_len = (combined.len() / 2) * 2;
-                if even_len < combined.len() {
-                    self.pending_byte = Some(combined[even_len]);
-                }
-                let (pairs, _) = combined[..even_len].as_chunks::<2>();
-                let units = pairs
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c));
+                let (pairs, _) = slice[..even_len].as_chunks::<2>();
+                let units = pairs.iter().map(|c| u16::from_le_bytes(*c));
                 for ch in char::decode_utf16(units) {
                     let c = ch.unwrap_or('\u{FFFD}');
                     if c != '\u{FEFF}' && c != '\0' {
@@ -1200,12 +1275,7 @@ impl<R: Read> StreamingCsvRecordReader<R> {
                 }
             }
             TextEncoding::Utf8OrCp1252 | TextEncoding::Undecided => {
-                let text = decode_cp1252_line(slice);
-                for c in text.chars() {
-                    if c != '\u{FEFF}' && c != '\0' {
-                        self.char_buf.push(c);
-                    }
-                }
+                self.decode_utf8_or_cp1252_chunk(slice, self.eof);
             }
         }
         Ok(!self.char_buf.is_empty() || !self.eof)
@@ -2934,5 +3004,84 @@ Municipal;OLINDA;PE;05/03/2024;07/03/2024;Acesso Negado;Informação sigilosa de
         assert_eq!(prov.get_string(1).unwrap(), "F");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_csv_reader_preserves_newlines_and_multibyte_utf8_across_chunk_boundaries() {
+        struct FixedChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk_sizes: &'a [usize],
+            step: usize,
+        }
+        impl<'a> Read for FixedChunkReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let want = self.chunk_sizes.get(self.step).copied().unwrap_or(3);
+                self.step += 1;
+                let n = want.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let csv_utf8 = "\
+Esfera;Município do Órgão;UF do Órgão;DataRegistro;DataResposta;Decisao;EspecificacaoDecisao
+Municipal;SÃO PAULO;SP;01/02/2025;11/02/2025;Acesso Negado;Informação sigilosa de acordo com legislação específica
+Municipal;JABOATÃO DOS GUARARAPES;PE;05/02/2025;07/02/2025;Acesso Concedido;Resposta solicitada inserida no Fala.Br
+";
+        let bytes = csv_utf8.as_bytes();
+        // Posiciona corte exatamente no fim da linha 1 (logo após `\n`) e no meio de `ÃO`/`ÇÃ` UTF-8.
+        let first_nl = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let sao_pos = csv_utf8.find("SÃO").unwrap() + 2; // corta no meio do UTF-8 de 'Ã' (2 bytes)
+        let second_nl = bytes[first_nl..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap()
+            + first_nl
+            + 1;
+        let chunks = [
+            first_nl,
+            sao_pos - first_nl,
+            second_nl - sao_pos,
+            3,
+            3,
+        ];
+        let reader = FixedChunkReader {
+            data: bytes,
+            pos: 0,
+            chunk_sizes: &chunks,
+            step: 0,
+        };
+
+        let mut mun_agg = BTreeMap::new();
+        let mut br_agg = BTreeMap::new();
+        let (rows, mun_rows, fed_rows) = stream_parse_falabr_lai_csv(
+            reader,
+            Some(2025),
+            None,
+            &[2025],
+            &mut mun_agg,
+            &mut br_agg,
+            None,
+        )
+        .expect("chunked utf8 parse");
+
+        assert_eq!(rows, 2);
+        assert_eq!(mun_rows, 2);
+        assert_eq!(fed_rows, 0);
+        let sp = mun_agg
+            .get(&((String::from("sao paulo"), String::from("SP")), 2025))
+            .expect("sao paulo preservado sem corromper UTF-8 nem fundir linha");
+        assert_eq!(sp.total, 1);
+        assert_eq!(sp.sigilo_denials, 1);
+        let jab = mun_agg
+            .get(&((String::from("jaboatao dos guararapes"), String::from("PE")), 2025))
+            .expect("jaboatao preservado");
+        assert_eq!(jab.total, 1);
+        assert_eq!(jab.attended, 1);
     }
 }
