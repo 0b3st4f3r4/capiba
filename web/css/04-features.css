@@ -74,6 +74,94 @@
   display: none;
 }
 
+.section-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0 0.75rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.section-subtabs-bar .section-subtabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+
+.subtabs-refresh-btn {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 38px;
+  padding: 0.35rem 0.78rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-control);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.subtabs-refresh-btn[hidden] {
+  display: none;
+}
+
+.subtabs-refresh-btn:hover:not(:disabled) {
+  border-color: var(--primary-ui);
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+}
+
+.subtabs-refresh-btn:disabled,
+.subtabs-refresh-btn[aria-busy="true"] {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.subtabs-refresh-btn.is-loading svg {
+  animation: subtabs-refresh-spin 0.85s linear infinite;
+}
+
+@keyframes subtabs-refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .subtabs-refresh-btn {
+    min-height: var(--touch-min);
+  }
+}
+
+@media (max-width: 639px) {
+  .subtabs-refresh-btn {
+    width: var(--touch-min);
+    padding: 0;
+  }
+
+  .subtabs-refresh-label {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .subtabs-refresh-btn.is-loading svg {
+    animation: none;
+  }
+}
+
 /* ============================================================================
    EDITORIAL CITY HERO STAGE + 4 BENTO KPIs
    ============================================================================ */
@@ -1359,6 +1447,39 @@
 .ledger-banner.invalid {
   border-left-color: var(--danger-fill);
   background: var(--danger-bg);
+}
+
+.ledger-banner.is-verified-pulse {
+  animation: ledger-verify-pulse 0.85s ease-out;
+}
+
+.ledger-banner.is-error-pulse {
+  animation: ledger-error-pulse 0.85s ease-out;
+}
+
+@keyframes ledger-verify-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary-ui) 45%, transparent), var(--shadow-sm);
+  }
+  100% {
+    box-shadow: 0 0 0 8px transparent, var(--shadow-sm);
+  }
+}
+
+@keyframes ledger-error-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger-fill) 45%, transparent), var(--shadow-sm);
+  }
+  100% {
+    box-shadow: 0 0 0 8px transparent, var(--shadow-sm);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ledger-banner.is-verified-pulse,
+  .ledger-banner.is-error-pulse {
+    animation: none;
+  }
 }
 
 .subtab-bar {

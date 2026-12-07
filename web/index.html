@@ -960,11 +960,26 @@
         </div>
       </article>
 
-      <div class="section-subtabs" role="tablist" aria-label="Áreas de curadoria, proteção e auditoria">
-        <button type="button" role="tab" id="subtab-cur-sinais" class="chip active js-cur-subtab" data-cur-subtab="sinais" aria-selected="true" aria-controls="cur-subpanel-sinais" tabindex="0">Sinais &amp; Peças</button>
-        <button type="button" role="tab" id="subtab-cur-cofre" class="chip js-cur-subtab" data-cur-subtab="cofre" aria-selected="false" aria-controls="cur-subpanel-cofre" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
-        <button type="button" role="tab" id="subtab-cur-canais" class="chip js-cur-subtab" data-cur-subtab="canais" aria-selected="false" aria-controls="cur-subpanel-canais" tabindex="-1">Canais .gov.br</button>
-        <button type="button" role="tab" id="subtab-cur-federacao" class="chip js-cur-subtab" data-cur-subtab="federacao" aria-selected="false" aria-controls="cur-subpanel-federacao" tabindex="-1">Federação &amp; Lakehouse</button>
+      <div class="section-subtabs-bar">
+        <div class="section-subtabs" role="tablist" aria-label="Áreas de curadoria, proteção e auditoria">
+          <button type="button" role="tab" id="subtab-cur-sinais" class="chip active js-cur-subtab" data-cur-subtab="sinais" aria-selected="true" aria-controls="cur-subpanel-sinais" tabindex="0">Sinais &amp; Peças</button>
+          <button type="button" role="tab" id="subtab-cur-cofre" class="chip js-cur-subtab" data-cur-subtab="cofre" aria-selected="false" aria-controls="cur-subpanel-cofre" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
+          <button type="button" role="tab" id="subtab-cur-canais" class="chip js-cur-subtab" data-cur-subtab="canais" aria-selected="false" aria-controls="cur-subpanel-canais" tabindex="-1">Canais .gov.br</button>
+          <button type="button" role="tab" id="subtab-cur-federacao" class="chip js-cur-subtab" data-cur-subtab="federacao" aria-selected="false" aria-controls="cur-subpanel-federacao" tabindex="-1">Federação &amp; Lakehouse</button>
+        </div>
+        <button
+          type="button"
+          id="btn-refresh-federation-panel"
+          class="subtabs-refresh-btn"
+          aria-label="Atualizar Federação e Lakehouse"
+          title="Atualizar Federação &amp; Lakehouse"
+          hidden
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span class="subtabs-refresh-label">Atualizar</span>
+        </button>
       </div>
 
       <div id="cur-subpanel-sinais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-sinais">
@@ -1176,12 +1191,6 @@
 
       <!-- FEDERAÇÃO HYPARVIEW/FROST, MANIFESTO LAKEHOUSE, GRAFO CSR & REHABLATTICE -->
       <div id="cur-subpanel-federacao" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-federacao" hidden>
-        <div class="btn-row u-mt-0 u-mb-md">
-          <button type="button" id="btn-refresh-federation-panel" class="btn btn-secondary btn-sm">
-            Atualizar Federação &amp; Lakehouse
-          </button>
-        </div>
-
         <div class="federation-grid">
           <article class="card" id="federation-status-card" aria-live="polite">
             <h2 class="card-title">Federação &amp; Custódia Bitemporal</h2>

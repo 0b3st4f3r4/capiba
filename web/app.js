@@ -245,6 +245,11 @@ export function switchCurSubtab(subtabName, { updateHash = true } = {}) {
     if (panel) panel.hidden = key !== normalized;
   });
 
+  const fedRefreshBtn = $("#btn-refresh-federation-panel");
+  if (fedRefreshBtn) {
+    fedRefreshBtn.hidden = normalized !== "federacao";
+  }
+
   ensureCurSubtabData(normalized);
   if (updateHash) updateUrlHash("curadoria", normalized);
 }

@@ -42,6 +42,32 @@ import {
 } from "./wasm-verifier.js";
 
 const attestationProgress = new Map();
+let ledgerAuditRunId = 0;
+let ledgerManualInFlight = false;
+
+function formatAuditClock(date = new Date()) {
+  try {
+    return date.toLocaleTimeString("pt-BR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit"
+    });
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+function flashLedgerBanner(banner, ok) {
+  if (!banner) return;
+  window.clearTimeout(banner._pulseTimer);
+  banner.classList.remove("is-verified-pulse", "is-error-pulse");
+  void banner.offsetWidth;
+  const cls = ok ? "is-verified-pulse" : "is-error-pulse";
+  banner.classList.add(cls);
+  banner._pulseTimer = window.setTimeout(() => {
+    banner.classList.remove("is-verified-pulse", "is-error-pulse");
+  }, 900);
+}
 
 function renderWasmVerificationBadge(meta) {
   const isWasm = meta?.verified_by === "wasm" && meta?.ok !== false && meta?.valid !== false;
@@ -56,18 +82,51 @@ function renderWasmVerificationBadge(meta) {
   return `${badge} ${vHashChip}`;
 }
 
-export async function refreshLedgerAudit() {
+export async function refreshLedgerAudit(options = {}) {
+  const opts = options && typeof options === "object" && !(options instanceof Event) ? options : {};
+  const manual = Boolean(opts.manual);
+  const full = Boolean(opts.full);
+  if (manual && ledgerManualInFlight) return;
+
+  const runId = ++ledgerAuditRunId;
+  const nowFn = typeof performance !== "undefined" && typeof performance.now === "function"
+    ? () => performance.now()
+    : () => Date.now();
+  const startedAt = nowFn();
+
   const headerDot = $("#header-ledger-dot");
   const headerText = $("#header-ledger-text");
   const banner = $("#ledger-audit-card");
   const summaryEl = $("#ledger-audit-summary");
   const hashesEl = $("#ledger-audit-hashes");
   const wasmStatusEl = $("#ledger-wasm-status");
+  const verifyBtn = $("#btn-verify-ledger");
+
+  if (manual) {
+    ledgerManualInFlight = true;
+    if (verifyBtn) {
+      verifyBtn.disabled = true;
+      verifyBtn.setAttribute("aria-busy", "true");
+      verifyBtn.textContent = "Verificando…";
+    }
+    if (banner) {
+      banner.setAttribute("aria-busy", "true");
+      banner.classList.remove("is-verified-pulse", "is-error-pulse");
+    }
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        `<span class="badge badge-muted">Verificando cadeia…</span> · Recalculando integridade SHA-256 e prova Merkle…`;
+    }
+  }
 
   try {
+    const signal = createSlotSignal("ledger-verify");
     await loadCapibaWasm("./wasm/capiba_wasm.wasm");
     const handshake = await verifyWasmAbiHandshake();
-    const res = await apiRequest("/api/ledger/verify");
+    const res = await apiRequest(full ? "/api/ledger/verify?full=true" : "/api/ledger/verify", {
+      signal,
+      timeoutMs: full ? 25000 : 12000
+    });
 
     let localChainResult = null;
     let localMerkleResult = null;
@@ -79,11 +138,14 @@ export async function refreshLedgerAudit() {
 
     if (proofUrl) {
       try {
-        const proofBundle = await apiRequest(proofUrl);
+        const proofBundle = await apiRequest(proofUrl, { signal });
         localProofResult = await wasmVerifyCheckpointProof(proofBundle);
         localChainResult = localProofResult.chain;
         localMerkleResult = localProofResult.merkle;
-      } catch {
+      } catch (proofErr) {
+        if (proofErr?.kind === "aborted") {
+          throw proofErr;
+        }
         localProofResult = null;
       }
     }
@@ -108,12 +170,22 @@ export async function refreshLedgerAudit() {
       `${res.last_entry_hash || ""}|${cp?.merkle_root || ""}`
     );
 
+    if (runId !== ledgerAuditRunId) return;
+
+    const elapsedMs = Math.max(1, Math.round(nowFn() - startedAt));
+    const checkedAt = formatAuditClock();
     const serverValid = Boolean(res.valid);
     const localValid = localProofResult
       ? Boolean(localProofResult.valid)
       : (localChainResult ? localChainResult.valid : true) &&
         (localMerkleResult ? localMerkleResult.valid : true);
     const valid = serverValid && localValid;
+    const failureReason =
+      localProofResult?.error ||
+      localChainResult?.error ||
+      localMerkleResult?.error ||
+      res.error ||
+      "Divergência detectada";
 
     if (headerDot) {
       headerDot.classList.toggle("ok", valid);
@@ -133,8 +205,8 @@ export async function refreshLedgerAudit() {
           ? `verificação incremental desde checkpoint #${cp?.id ?? "?"}`
           : "verificação completa";
       summaryEl.innerHTML = valid
-        ? `<span class="badge badge-success">Cadeia SHA-256 Íntegra</span> · ${escapeHtml(res.checked_entries)} registros verificados (${escapeHtml(modeLabel)}).`
-        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(localProofResult?.error || localChainResult?.error || localMerkleResult?.error || res.error || "Divergência detectada")}`;
+        ? `<span class="badge badge-success">Cadeia SHA-256 Íntegra</span> · ${escapeHtml(res.checked_entries)} registros verificados (${escapeHtml(modeLabel)} · verificado às ${escapeHtml(checkedAt)}${manual ? ` em ${escapeHtml(elapsedMs)} ms` : ""}).`
+        : `<span class="badge badge-danger">Falha de Integridade</span> · ${escapeHtml(failureReason)} (verificado às ${escapeHtml(checkedAt)}).`;
     }
     if (hashesEl) {
       hashesEl.textContent = cp
@@ -166,14 +238,34 @@ export async function refreshLedgerAudit() {
         <span class="badge badge-muted">${escapeHtml(checkDetails.join(" · "))}</span>
       `;
     }
+    if (manual) {
+      flashLedgerBanner(banner, valid);
+      if (valid) {
+        const modeText = res.verify_mode === "full" ? "verificação completa" : "incremental";
+        const engineText = handshake?.verified_by === "wasm" ? "WASM" : "JS";
+        showToast(
+          `Cadeia íntegra: ${res.checked_entries} eventos verificados (${modeText} · ${engineText} · ${elapsedMs} ms).`
+        );
+      } else {
+        showToast(`Falha de integridade no ledger: ${failureReason}`);
+      }
+    }
   } catch (err) {
-    if (headerDot) headerDot.classList.add("err");
+    if (err?.kind === "aborted" || runId !== ledgerAuditRunId) return;
+    const checkedAt = formatAuditClock();
+    const msg =
+      err?.kind === "static_no_api"
+        ? "Modo estático: conecte um servidor capiba-api para auditar eventos."
+        : `Erro ao verificar ledger: ${err.message}`;
+
+    if (headerDot) {
+      headerDot.classList.remove("ok");
+      headerDot.classList.add("err");
+    }
     if (headerText) headerText.textContent = "Ledger indisponível";
+    if (banner) banner.classList.add("invalid");
     if (summaryEl) {
-      summaryEl.textContent =
-        err?.kind === "static_no_api"
-          ? "Modo estático: conecte um servidor capiba-api para auditar eventos."
-          : `Erro ao verificar ledger: ${err.message}`;
+      summaryEl.textContent = `${msg} (${checkedAt})`;
     }
     if (wasmStatusEl) {
       const handshake = await verifyWasmAbiHandshake().catch(() => null);
@@ -181,6 +273,22 @@ export async function refreshLedgerAudit() {
         ${renderWasmVerificationBadge(handshake)}
         <span class="badge badge-danger">API Ledger indisponível</span>
       `;
+    }
+    if (manual) {
+      flashLedgerBanner(banner, false);
+      showToast(msg);
+    }
+  } finally {
+    if (manual) {
+      ledgerManualInFlight = false;
+      if (verifyBtn) {
+        verifyBtn.disabled = false;
+        verifyBtn.removeAttribute("aria-busy");
+        verifyBtn.textContent = "Verificar cadeia";
+      }
+    }
+    if (runId === ledgerAuditRunId && banner) {
+      banner.removeAttribute("aria-busy");
     }
   }
 }
@@ -1107,7 +1215,9 @@ export function bindCurationEvents() {
   $("#btn-cur-back-to-list")?.addEventListener("click", () => {
     $("#signals-list")?.closest("article")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
-  $("#btn-verify-ledger")?.addEventListener("click", refreshLedgerAudit);
+  $("#btn-verify-ledger")?.addEventListener("click", () => {
+    refreshLedgerAudit({ manual: true, full: true });
+  });
   $("#btn-create-checkpoint")?.addEventListener("click", handleCreateCheckpoint);
   $("#btn-refresh-signals")?.addEventListener("click", loadSignalsList);
   ["#filter-territory", "#filter-tier", "#filter-stage"].forEach((sel) => {

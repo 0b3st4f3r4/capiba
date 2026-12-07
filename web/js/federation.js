@@ -510,7 +510,11 @@ async function renderRehabLatticeCard(orgsRes) {
   `;
 }
 
-export async function loadFederationAndLakehousePanel() {
+export async function loadFederationAndLakehousePanel(options = {}) {
+  const opts = options && typeof options === "object" && !(options instanceof Event) ? options : {};
+  const manual = Boolean(opts.manual);
+
+  const refreshBtn = $("#btn-refresh-federation-panel");
   const statusCard = $("#federation-status-card");
   const manifestCard = $("#lakehouse-manifest-card");
   const rehabCard = $("#rehab-lattice-card");
@@ -518,29 +522,53 @@ export async function loadFederationAndLakehousePanel() {
   if (manifestCard) renderSkeletonRows(manifestCard, 3);
   if (rehabCard) renderSkeletonRows(rehabCard, 3);
 
-  const munId = state.activeMunicipality?.id || "";
-  const orgsPath = munId
-    ? `/api/community-orgs?territory_id=${encodeURIComponent(munId)}`
-    : "/api/community-orgs";
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.setAttribute("aria-busy", "true");
+    refreshBtn.classList.add("is-loading");
+  }
 
-  const [statusRes, cueRes, drillRes, manifestRes, orgsRes] = await Promise.allSettled([
-    apiRequest("/api/federation/status", { signal: createSlotSignal("fed-status") }),
-    apiRequest("/api/federation/cue", { signal: createSlotSignal("fed-cue") }),
-    apiRequest("/api/federation/audit-drilldown", { signal: createSlotSignal("fed-drilldown") }),
-    apiRequest("/api/lakehouse/manifest", { signal: createSlotSignal("lh-manifest") }),
-    apiRequest(orgsPath, { signal: createSlotSignal("fed-orgs") })
-  ]);
+  try {
+    const munId = state.activeMunicipality?.id || "";
+    const orgsPath = munId
+      ? `/api/community-orgs?territory_id=${encodeURIComponent(munId)}`
+      : "/api/community-orgs";
 
-  await Promise.all([
-    renderFederationCard(statusRes, cueRes, drillRes),
-    renderLakehouseCard(manifestRes),
-    renderRehabLatticeCard(orgsRes)
-  ]);
+    const results = await Promise.allSettled([
+      apiRequest("/api/federation/status", { signal: createSlotSignal("fed-status") }),
+      apiRequest("/api/federation/cue", { signal: createSlotSignal("fed-cue") }),
+      apiRequest("/api/federation/audit-drilldown", { signal: createSlotSignal("fed-drilldown") }),
+      apiRequest("/api/lakehouse/manifest", { signal: createSlotSignal("lh-manifest") }),
+      apiRequest(orgsPath, { signal: createSlotSignal("fed-orgs") })
+    ]);
+    const [statusRes, cueRes, drillRes, manifestRes, orgsRes] = results;
+
+    await Promise.all([
+      renderFederationCard(statusRes, cueRes, drillRes),
+      renderLakehouseCard(manifestRes),
+      renderRehabLatticeCard(orgsRes)
+    ]);
+
+    if (manual) {
+      const anyOk = results.some((r) => r.status === "fulfilled");
+      showToast(
+        anyOk
+          ? "Federação e Lakehouse atualizados."
+          : "Não foi possível atualizar Federação e Lakehouse."
+      );
+    }
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.removeAttribute("aria-busy");
+      refreshBtn.classList.remove("is-loading");
+    }
+  }
 }
 
 export function bindFederationEvents() {
   $("#btn-refresh-federation-panel")?.addEventListener("click", () => {
-    loadFederationAndLakehousePanel();
+    loadFederationAndLakehousePanel({ manual: true });
   });
   $("#csr-graph-form")?.addEventListener("submit", runCsrGraphInspection);
 }
