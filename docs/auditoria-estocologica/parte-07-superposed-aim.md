@@ -196,3 +196,40 @@
 ### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §5, `DEC-168`)
 - **Fase 7A:** `ibge_munic_sinisa_s2id.rs:1179-1188, 1285-1289` (`[P1]` *whitelist* estrita de reconhecimento federal + recusas explícitas `s2id_decretos_nao_reconhecidos` separadas de `"em analise"/"aguardando"` + `SE`/`ECP` só de coluna explícita) e `pncp.rs:550-615` + `compras_pgfn_tcu.rs:480-510` (`[P2]` `amparoLegal` `art_75_viii` + dedup `numero_controle_pncp` com `dispensas_valor_brl`/`inexigibilidades` sem somar com `pncp.rs`).
 - **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **MDS/SAGI `BPC`** (`[P1]`, Idosos normalizados por `pop_65_plus >= 100` Censo 2022 vs PCD, fora de `s_vital`), **FNDE `PNAE`** (`[P2]`, `Esfera = Municipal` estrita, `% AF` ausente = `NULL` Codd); **podado** `TSE Eleições Suplementares`.
+
+---
+
+## Unidade VII.6 — `Cap. 98` (*When the Target Draws Its Bow*)
+
+**Foco estocológico:** $[T_1 \dots T_7]_A \otimes [T_1 \dots T_7]_B$ · horizonte $t_1$ · por que alteridade relacional não vira 4º plano $P_4$ nem 4º eixo em $M_{\mathrm{Leontief}}$ ($P=3, n=7, \binom{7}{3}=35$, $n(4)=13, \binom{13}{3}=286$), Teorema da Externalização Inter-Triádica de Dois Arqueiros ($B_A^{\mathrm{crit}}$, $\Theta_{\mathrm{basin}}^{(B)} = 0$ com $M_{\mathrm{Leontief}}^{(A)} > \tau$), duplo fracasso da precificação unilateral ($B_{\mathrm{solvency}}$, $p_{\mathrm{inst}}^\ast / p_{\mathrm{affected}}^\ast$), externalização do cuidado e *selective labels* (`Robust RRM`), Quinto Falsificador $F_5$ e acoplamento policêntrico `CARE`/`FPIC`.
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#344`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u6_cap98_stoch_reader.md`
+- Claude (`@capiba-architect`, `#345`; `@cross-verifier`, `#347`): `/home/silvano-neto/.gemini/antigravity/brain/ce56e06d-404e-429a-8829-d536ce61378c/scratch/parte7_u6_cap98_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u6_cap98_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u6_cap98_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Isolamento estrito dos 3 planos e 3 eixos (`capiba-lakehouse/src/iceberg.rs:946-1110, 1787-1820`, `iceberg_parquet.rs:90, 125`):** `theta_basin_ppm` permanece estritamente ex-post fora de `min(s_epi_ppm, s_vital_ppm, s_gov_ppm)` (`theta_basin_ppm = 0` não rebaixa a tríade nem aciona `AlgedonicHalt`), e Silver/Gold no Parquet já persistem `theta_basin_source` (`98:91-95`).
+2. **Recusa Ética $R_1$ / Zero-PII CARE (`capiba-core/src/privacy.rs:1-230`):** bloqueio prévio de PII e relatos individuais infantis antes de gravação ou LLM (`98:131`).
+3. **Transparência de *selective labels* (`comparison_repo.rs:25-120`, `diagnostics.rs:646`):** exposição de `coverage_ppm`, `tail_p05_p95_mnar_saturated`, `kish_deff_ppm`, `mixed_vintages` e `verification_bias_warning` (`98:123`).
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero 4º plano ($P_4$ Alteridade) ou 4º eixo de Leontief (`98:91-95`).**
+2. **Zero motor de precificação unilateral ($B_{\mathrm{solvency}} = E_{\mathrm{harm}}\gamma_{\mathrm{consent}}\gamma_{\mathrm{voice}}$, `98:109-111`, `DEC-013`).**
+3. **Zero simulador bilateral de dois arqueiros ($B_A^{\mathrm{crit}}$, dinâmica $d_{B,t}$), zero motor online do Quinto Falsificador $F_5$ (`98:127`) e zero `Robust RRM` / escore judicial (`98:123`).**
+4. **Poda ETL (`C6`):** podado IBGE Censo 2022 `% Responsável Feminino` por viés urbano/renda anti-correlacionado com déficit público de cuidado.
+
+### Lente 3 — O que avançamos no Capiba (`DEC-169` para Wave 7, módulos limpos)
+1. **`[P1]` Proveniência de $\Theta_{\mathrm{basin}}$ em trajetórias multi-ano (`crates/capiba-lakehouse/src/iceberg.rs:351-383, 1310-1495`):**
+   - Refutada a crítica Parquet `B5` (`iceberg_parquet.rs:90, 125` já persiste `theta_basin_source`) e incorporada `B4`: propagar `#[serde(default)] pub theta_basin_source: Option<String>` em `TrajectoryPoint` (origem exata de cada ano) e `TerritoryTrajectoryReport` (`Some(s)` quando homogênea nos anos com leitura e `Some("mixed")` quando misturar `"direct_environmental"` e `"uf_sanitation_proxy*"`).
+2. **`[P1]` Multissatélite + *carry-forward* com *vintage* em `compute_external_theta` (`crates/capiba-etl/src/lakehouse_sync.rs:932-988`):**
+   - Refutadas `B1`–`B2` no código real (`ipea_inpe.rs:419` grava escala `x10000` -> `v * 100` em ppm, e `:958` calcula folga `1_000_000 - risk_ppm`, onde `.min` seleciona o pior risco) e incorporado `B3`: incluir `queimadas_risco_fogo_multisat_medio` (+ `*_pico_anual`) na dobra `.min(c)` e buscar `src_yr` mais recente em `(yr - 3)..=yr` (`>= 3` pares) em `uf_saneamento_by_year`, mantendo `"uf_sanitation_proxy"` quando `src_yr == yr` e carimbando `format!("uf_sanitation_proxy_as_of_{src_yr}")` quando defasado.
+3. **`[P2]` Aviso perimetral lateral no harness sem falácia ecológica (`crates/capiba-api/src/harness.rs:956-1065`):**
+   - Incorporada `B6`, estritamente fora de `site_scores` e `M_Leontief`: emitir aviso de degradação perimetral (`theta_basin_ppm < 500_000`) **somente quando `theta_basin_source == Some("direct_environmental")`**; quando iniciar por `"uf_sanitation_proxy"`, registrar apenas em `archive_gaps` que falta telemetria ambiental direta (nunca atribuindo déficit estadual ao município).
+
+### Lente 4 — O que questionamos no `stochology` (`DEC-170`)
+- **`book-src/98-when-the-target-draws-its-bow.md`, `diagnose.rs`, `stoch-vectors/tests/separation.rs:259-289` e `Lean` 100% `KEEP-CLEAN`:** ataques `A1`–`A6` do DeepSeek refutados literalmente em `#347` (`98:105` fixa explicitamente $d_B$ estático no Teorema antes de `:107, 133`; `:111` fixa `"at equal \gamma >= 1"` e $p_{\mathrm{inst}}^\ast / p_{\mathrm{affected}}^\ast > 1$ prova exatamente que $A$ exige probabilidade maior para agir; `:123` estipula $L_G < 1$; `:127` combina margem determinística $\Delta_{\mathrm{sel}}(\bar\rho)$ com erro amostral).
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §6, `DEC-171`)
+- **Fase 7A:** `ipea_inpe.rs:382-449` (`[P1]` proibido renomear chaves existentes `C1`; adicionar chaves aditivas `queimadas_risco_fogo_pico_anual` e `queimadas_risco_fogo_multisat_pico_anual` via `MAX(...)` com filtro `[0, 1]`) e `ibge.rs:22, 185-235` (`[P2]` 2ª chamada `N6[all]` SIDRA `9514` para `8` faixas `65+` abaixo do teto de células + razão oficial `(pop_0_14 + pop_65_mais)/pop_15_64 * 100` `C3`).
+- **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **DATASUS `SIH/SUS` Matriz Origem × Destino (`MUNIC_RES × MUNIC_MOV`) pareado obrigatoriamente com IBGE `REGIC 2018`** (`[P1]`, separando evasão `ICSAP` de média/alta complexidade pactuada em polos `REGIC` `C4`, `as_of_competencia` + `is_provisional = 1` `C5`, fora de `s_vital`); **podado** `Censo 2022 % Responsável Feminino` (`C6`).

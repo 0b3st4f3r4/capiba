@@ -191,3 +191,33 @@
 
 3. **`[PODA EXPLÍCITA — NÃO COLETAR]` TSE `Eleições Suplementares Municipais`**
    - **Motivo:** Mistura falecimento e renúncia de prefeitos com cassação judicial/inelegibilidade sem coluna uniforme Zero-PII de causa no corte municipal-anual.
+
+---
+
+## §6 — Unidade VII.6 (`Cap. 98`: Externalização Intermunicipal, Topologia Regional & Demografia de Dependência)
+
+### Fase 7A — Bugs em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P1 | Picos Anuais Aditivos de Queimadas sem Sobrescrita Chuvosa]` `crates/capiba-etl/src/connectors/ipea_inpe.rs:382-449`**
+   - **Achado:** `persist_inpe_queimadas_with_period_db` usa `ON CONFLICT(..., reference_year, source_name) DO UPDATE` (`:376`), fazendo meses chuvosos (`2025-12`) sobrescreverem `queimadas_risco_fogo_medio` da estação seca (`2025-08/09`) dentro do mesmo `reference_year`, apagando os picos que alimentam `compute_external_theta`.
+   - **Correção especificada (`C1`–`C2`):**
+     - **PROIBIDO** renomear `queimadas_risco_fogo_medio` ou `queimadas_risco_fogo_multisat_medio` (lidas por `lakehouse_sync.rs:955`);
+     - Adicionar **chaves aditivas** `queimadas_risco_fogo_pico_anual` e `queimadas_risco_fogo_multisat_pico_anual` atualizadas com upsert monotônico `MAX(...)` dentro do mesmo `reference_year`, validando `0.0 <= risco <= 1.0`.
+
+2. **`[P2 | 2ª Chamada SIDRA 9514 (65+) & Razão de Dependência Oficial]` `crates/capiba-etl/src/connectors/ibge.rs:22, 185-235`**
+   - **Achado:** A chamada nacional única `N6[all]` da tabela Censo 2022 `9514` limita `classificacao=287[...]` à faixa jovem, omitindo `populacao_65_mais` (indispensável inclusive para normalizar `BPC Idosos` em §5) e `razao_dependencia_demografica_pct`.
+   - **Correção especificada (`C3`):**
+     - Executar **2ª chamada `N6[all]` separada** na tabela `9514` para as `8` faixas etárias `65+` (`44.560` células < `100.000` teto da API SIDRA), persistindo `populacao_65_mais`;
+     - Separar `pop_0_14` de `pop_0_17` nas faixas já baixadas e computar `razao_dependencia_demografica_pct` pela definição demográfica oficial **`(pop_0_14 + pop_65_mais) / pop_15_64 * 100`** (com guarda `pop_15_64 > 0`).
+
+### Fase 7B — Oportunidades de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1 — PAREAMENTO OBRIGATÓRIO]` DATASUS `SIH/SUS` Matriz Intermunicipal Origem × Destino (`MUNIC_RES` × `MUNIC_MOV`) + IBGE `REGIC 2018` (Saúde Média/Alta Complexidade & Arranjos Populacionais)**
+   - **Acesso:** FTP aberto OpenDataSUS (`RD*.dbc`/CSV sem chave) + CSV/XLSX aberto IBGE `REGIC 2018` sem chave, granularidade nativa `ibge7`, Zero-PII (estritamente distinto da taxa local de ocupação de leitos listada em `parte4:22`).
+   - **Valor estocológico:** Mede fluxos bilaterais reais de internação (`MUNIC_RES != MUNIC_MOV`, `98:101-107`) ancorados à topologia hierárquica oficial de polos regionais (`REGIC 2018`, `98:87, 129`).
+   - **Guardrails obrigatórios (`C4`–`C5`):**
+     - **Pareamento obrigatório:** separar evasão de **Atenção Primária / `ICSAP`** de internações de **Média/Alta Complexidade pactuadas em polos `REGIC`** — proibindo classificar polos virtuosos do SUS (ex.: Barretos, Sobral) como "predadores" pela alta fração de AIHs de não-residentes;
+     - Carimbar `REGIC` como **safra estática `2018`** e `SIH/SUS` com `as_of_competencia` explícito + **`is_provisional = 1`** nas últimas 2 competências; estritamente fora de `s_vital_ppm`.
+
+2. **`[PODA EXPLÍCITA — NÃO COLETAR (`C6`)]` IBGE Censo 2022 `% Responsável Feminino`**
+   - **Motivo:** Convenção autodeclarada de chefia domiciliar (~50% nacional, mais elevada em centros urbanos de maior renda e anti-correlacionada com déficit público de cuidado).
