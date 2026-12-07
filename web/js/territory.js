@@ -2095,9 +2095,19 @@ export function renderActiveCitiesChips() {
     .join("");
   container.querySelectorAll("button[data-city-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const cityId = btn.dataset.cityId;
+      const targetMun = state.municipalities.find((m) => m.id === cityId);
+      const loadingLabel = targetMun
+        ? `Carregando ${targetMun.name}/${targetMun.uf}…`
+        : "Carregando dados do território…";
       window.sessionStorage.setItem("capiba_manual_city", "1");
-      await selectActiveMunicipality(btn.dataset.cityId);
       closeModalDialog($("#city-drawer"));
+      beginAppLoading(loadingLabel);
+      try {
+        await selectActiveMunicipality(cityId);
+      } finally {
+        endAppLoading();
+      }
     });
   });
 }
@@ -2150,22 +2160,28 @@ export async function searchNationalCities() {
     listEl.querySelectorAll("button[data-activate-ibge]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const activeId = btn.dataset.activeId || "";
+        const cityName = btn.dataset.activateName || "";
+        const cityUf = btn.dataset.activateUf || "";
+        const cityLabel = cityName && cityUf ? `${cityName}/${cityUf}` : cityName || "cidade";
         if (activeId) {
           btn.disabled = true;
           btn.textContent = "Abrindo…";
+          window.sessionStorage.setItem("capiba_manual_city", "1");
+          closeModalDialog($("#city-drawer"));
+          beginAppLoading(`Carregando ${cityLabel}…`);
           try {
-            window.sessionStorage.setItem("capiba_manual_city", "1");
             if (!state.municipalities.some((m) => m.id === activeId)) {
               state.municipalities = await apiRequest("/api/municipalities");
               renderActiveCitiesChips();
             }
             await selectActiveMunicipality(activeId);
-            closeModalDialog($("#city-drawer"));
-            showToast(`${btn.dataset.activateName}/${btn.dataset.activateUf} aberto no Capiba.`);
+            showToast(`${cityLabel} aberto no Capiba.`);
           } catch (err) {
             showToast(`Erro ao abrir cidade: ${err.message}`);
             btn.disabled = false;
             btn.textContent = "Abrir cidade";
+          } finally {
+            endAppLoading();
           }
           return;
         }
@@ -2178,13 +2194,15 @@ export async function searchNationalCities() {
 
         btn.disabled = true;
         btn.textContent = "Ativando…";
+        closeModalDialog($("#city-drawer"));
+        beginAppLoading(`Ativando e carregando ${cityLabel}…`);
         try {
           const rep = await apiRequest("/api/municipalities/activate", {
             method: "POST",
             body: {
               ibge_code: btn.dataset.activateIbge,
-              name: btn.dataset.activateName,
-              uf: btn.dataset.activateUf
+              name: cityName,
+              uf: cityUf
             }
           });
           showToast(`${rep.name}/${rep.uf} pronto no Capiba!`);
@@ -2192,11 +2210,12 @@ export async function searchNationalCities() {
           state.municipalities = await apiRequest("/api/municipalities");
           renderActiveCitiesChips();
           await selectActiveMunicipality(rep.territory_id);
-          closeModalDialog($("#city-drawer"));
         } catch (err) {
           showToast(`Erro ao ativar cidade: ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Tentar novamente";
+        } finally {
+          endAppLoading();
         }
       });
     });
@@ -2223,33 +2242,33 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
   if (!previewUf) {
     applyUfTheme(mun.uf);
   }
-  document.title = `Capiba · ${mun.name}/${mun.uf} — Comuns de Contrapoder Cívico`;
-  window.localStorage.setItem("capiba_active_municipality", mun.id);
-
-  const titleEl = $("#brand-city-title");
-  if (titleEl) titleEl.textContent = `Capiba · ${mun.name}/${mun.uf}`;
-  const dockToggle = $("#service-dock-toggle");
-  if (dockToggle) {
-    const label = `Capiba · ${mun.name}/${mun.uf} — Serviços`;
-    dockToggle.setAttribute("aria-label", `Abrir serviços de ${mun.name}/${mun.uf}`);
-    dockToggle.setAttribute("title", label);
-  }
-  const headerCityTxt = $("#header-city-text");
-  if (headerCityTxt) headerCityTxt.textContent = `${mun.name}/${mun.uf} ▾`;
-  const topbarCityLabel = $("#topbar-city-label");
-  if (topbarCityLabel) topbarCityLabel.textContent = `${mun.name}/${mun.uf}`;
-  const recifeOpt = $("#opt-conecta-recife-156");
-  if (recifeOpt) {
-    recifeOpt.hidden = mun.id !== "br-pe-recife";
-    if (recifeOpt.hidden && $("#signal-ext-channel")?.value === "conecta_recife_156") {
-      $("#signal-ext-channel").value = "ouvidoria_156";
-    }
-  }
-  const mapTitle = $("#map-card-title");
-  if (mapTitle) mapTitle.textContent = `Mapa de ${mun.name}/${mun.uf}`;
-
   beginAppLoading(`Carregando ${mun.name}/${mun.uf}…`);
   try {
+    document.title = `Capiba · ${mun.name}/${mun.uf} — Comuns de Contrapoder Cívico`;
+    window.localStorage.setItem("capiba_active_municipality", mun.id);
+
+    const titleEl = $("#brand-city-title");
+    if (titleEl) titleEl.textContent = `Capiba · ${mun.name}/${mun.uf}`;
+    const dockToggle = $("#service-dock-toggle");
+    if (dockToggle) {
+      const label = `Capiba · ${mun.name}/${mun.uf} — Serviços`;
+      dockToggle.setAttribute("aria-label", `Abrir serviços de ${mun.name}/${mun.uf}`);
+      dockToggle.setAttribute("title", label);
+    }
+    const headerCityTxt = $("#header-city-text");
+    if (headerCityTxt) headerCityTxt.textContent = `${mun.name}/${mun.uf} ▾`;
+    const topbarCityLabel = $("#topbar-city-label");
+    if (topbarCityLabel) topbarCityLabel.textContent = `${mun.name}/${mun.uf}`;
+    const recifeOpt = $("#opt-conecta-recife-156");
+    if (recifeOpt) {
+      recifeOpt.hidden = mun.id !== "br-pe-recife";
+      if (recifeOpt.hidden && $("#signal-ext-channel")?.value === "conecta_recife_156") {
+        $("#signal-ext-channel").value = "ouvidoria_156";
+      }
+    }
+    const mapTitle = $("#map-card-title");
+    if (mapTitle) mapTitle.textContent = `Mapa de ${mun.name}/${mun.uf}`;
+
     const [rpasRes, nbRes, tractsRes, orgsRes, geoRes, refFacRes] = await Promise.allSettled([
       apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=rpa_or_district`),
       apiRequest(`/api/territories?root_id=${encodeURIComponent(mun.id)}&level=neighborhood`),
@@ -2374,6 +2393,9 @@ export function autoDetectHomeCityFromLocation({
       const lon = pos.coords.longitude;
       const accuracy_m = pos.coords.accuracy;
       state.deviceLocation = { lat, lon, accuracy_m };
+      if (!silent) {
+        beginAppLoading("Detectando e carregando sua cidade…");
+      }
       try {
         const res = await apiRequest("/api/location/auto-city", {
           method: "POST",
@@ -2388,6 +2410,7 @@ export function autoDetectHomeCityFromLocation({
           const changedSub = Boolean(
             res.preferred_territory_id && state.selectedTerritoryId !== res.preferred_territory_id
           );
+          if (!silent && $("#city-drawer")) closeModalDialog($("#city-drawer"));
           if (changedCity || changedSub) {
             await selectActiveMunicipality(res.municipality_id, res.preferred_territory_id);
           } else {
@@ -2399,7 +2422,6 @@ export function autoDetectHomeCityFromLocation({
             : `Localização detectada: ${label} (GPS não armazenado).`;
           if (statusEl) statusEl.textContent = msg;
           if (!silent || changedCity) showToast(msg);
-          if (!silent && $("#city-drawer")) closeModalDialog($("#city-drawer"));
           if (onDetected) onDetected(res);
         } else if (!silent) {
           const msg = res.detail || "Não foi possível identificar sua cidade automaticamente.";
@@ -2413,6 +2435,10 @@ export function autoDetectHomeCityFromLocation({
           statusEl.textContent = msg;
         }
         if (onFailed) onFailed(msg);
+      } finally {
+        if (!silent) {
+          endAppLoading();
+        }
       }
     },
     (geoErr) => {
@@ -2703,6 +2729,9 @@ export function bindTerritoryEvents() {
       confirmBtn.disabled = true;
       confirmBtn.textContent = "Abrindo cidade…";
     }
+    const cityLabel = name && uf ? `${name}/${uf}` : name || "cidade";
+    closeModalDialog($("#onboarding-modal"));
+    beginAppLoading(targetTerritoryId ? `Carregando ${cityLabel}…` : `Ativando e carregando ${cityLabel}…`);
     try {
       if (!targetTerritoryId) {
         const rep = await apiRequest("/api/municipalities/activate", {
@@ -2719,11 +2748,11 @@ export function bindTerritoryEvents() {
         // Storage opcional
       }
       await selectActiveMunicipality(targetTerritoryId);
-      closeModalDialog($("#onboarding-modal"));
       showToast(`${name}/${uf} selecionado.`);
     } catch (err) {
       showToast(`Erro ao abrir cidade: ${err.message}`);
     } finally {
+      endAppLoading();
       if (confirmBtn) {
         confirmBtn.disabled = !citySel?.value;
         confirmBtn.textContent = "Abrir cidade selecionada";

@@ -179,10 +179,17 @@ export function showToast(message) {
 }
 
 let loadingDepth = 0;
+let loadingStartedAt = 0;
+let loadingMinTimer = null;
 let loadingHideTimer = null;
+const MIN_LOADING_VISIBLE_MS = 300;
 
 export function beginAppLoading(label = "Carregando dados do território…") {
+  if (loadingDepth === 0) {
+    loadingStartedAt = performance.now();
+  }
   loadingDepth += 1;
+  window.clearTimeout(loadingMinTimer);
   window.clearTimeout(loadingHideTimer);
   const overlay = $("#app-loading-overlay");
   const labelEl = $("#app-loading-label");
@@ -193,6 +200,18 @@ export function beginAppLoading(label = "Carregando dados do território…") {
     overlay.hidden = false;
     overlay.classList.remove("is-hidden");
     overlay.setAttribute("aria-busy", "true");
+    if (typeof overlay.showPopover === "function") {
+      if (!overlay.hasAttribute("popover")) {
+        overlay.setAttribute("popover", "manual");
+      }
+      try {
+        if (!overlay.matches(":popover-open")) {
+          overlay.showPopover();
+        }
+      } catch {
+        // Fallback silencioso para position: fixed com z-index
+      }
+    }
   }
 }
 
@@ -201,14 +220,35 @@ export function endAppLoading() {
   if (loadingDepth > 0) return;
   const overlay = $("#app-loading-overlay");
   if (!overlay) return;
-  overlay.classList.add("is-hidden");
-  overlay.setAttribute("aria-busy", "false");
-  window.clearTimeout(loadingHideTimer);
-  loadingHideTimer = window.setTimeout(() => {
-    if (loadingDepth === 0) {
-      overlay.hidden = true;
-    }
-  }, 220);
+
+  const finishHide = () => {
+    if (loadingDepth > 0) return;
+    overlay.classList.add("is-hidden");
+    overlay.setAttribute("aria-busy", "false");
+    window.clearTimeout(loadingHideTimer);
+    loadingHideTimer = window.setTimeout(() => {
+      if (loadingDepth === 0) {
+        if (typeof overlay.hidePopover === "function") {
+          try {
+            if (overlay.matches(":popover-open")) {
+              overlay.hidePopover();
+            }
+          } catch {
+            // Ignorar se popover já foi fechado
+          }
+        }
+        overlay.hidden = true;
+      }
+    }, 220);
+  };
+
+  const remaining = Math.max(0, MIN_LOADING_VISIBLE_MS - (performance.now() - loadingStartedAt));
+  window.clearTimeout(loadingMinTimer);
+  if (remaining > 0) {
+    loadingMinTimer = window.setTimeout(finishHide, remaining);
+  } else {
+    finishHide();
+  }
 }
 
 /* Helpers nativos para <dialog> com restauração de foco e fallback */

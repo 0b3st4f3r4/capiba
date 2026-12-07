@@ -282,9 +282,9 @@ export function renderSelectedUfDetail(uf, info) {
   `;
 
   detailEl.querySelectorAll(".js-switch-uf-city").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       window.sessionStorage.setItem("capiba_manual_city", "1");
-      nav.selectActiveMunicipality(btn.dataset.munId);
+      await nav.selectActiveMunicipality(btn.dataset.munId);
       showToast("Cidade ativa alterada.");
     });
   });
