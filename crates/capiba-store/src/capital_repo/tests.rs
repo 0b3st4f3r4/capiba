@@ -44,8 +44,8 @@
     }
 
     fn setup_capital_test_db() -> Connection {
-        let mut conn = Connection::open_in_memory().expect("mem");
-        crate::db::init_schema(&mut conn).expect("schema");
+        let conn = Connection::open_in_memory().expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
         conn.execute_batch(
             "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
              VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),

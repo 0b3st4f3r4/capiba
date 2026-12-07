@@ -1543,9 +1543,22 @@ fn sanitize_exported_corpus_sqlite(snapshot_path: &Path) -> StoreResult<()> {
     for tbl in tables {
         if !CORPUS_EXPORT_TABLES.contains(&tbl.as_str()) {
             let escaped = tbl.replace('"', "\"\"");
+            let triggers: Vec<String> = {
+                let mut tstmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1",
+                )?;
+                tstmt
+                    .query_map([&tbl], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for trg in triggers {
+                let trg_escaped = trg.replace('"', "\"\"");
+                conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trg_escaped}\";"))?;
+            }
             conn.execute_batch(&format!("DELETE FROM \"{escaped}\";"))?;
         }
     }
+    capiba_store::db::init_schema(&conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON; VACUUM;")?;
     Ok(())
 }
@@ -1924,6 +1937,14 @@ mod tests {
                     'service_or_infrastructure_gap', 'state', 'sec-pe', 5,
                     'Denúncia sensível não deve vazar no corpus', 'sensitive-reporter-hash-999',
                     'logged', 500, '2026-04-05T14:23:11+00:00', '2026-04-05T14:23:11+00:00'
+                 );
+                 CREATE TABLE IF NOT EXISTS citizen_accounts (
+                    id TEXT PRIMARY KEY,
+                    email_hash TEXT,
+                    password_hash TEXT,
+                    pseudonym_salt TEXT,
+                    display_label TEXT,
+                    created_at TEXT
                  );
                  INSERT INTO citizen_accounts (id, email_hash, password_hash, pseudonym_salt, display_label, created_at) VALUES
                     ('cit-1', 'email-hash-1', 'argon2-hash-1', 'salt-1', 'Cidadão 1', '2026-04-05T14:23:11+00:00');",

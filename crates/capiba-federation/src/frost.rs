@@ -628,7 +628,7 @@ mod tests {
         let mut store = SingleUseNonceStore::new();
         for i in 1..=(MAX_PENDING_NONCES as u64 + 10) {
             let key = CeremonyKey {
-                assembly_id: [i as u8; 32],
+                assembly_id: [i.to_le_bytes()[0]; 32],
                 ucan_cid: [1_u8; 32],
                 attempt: i,
             };

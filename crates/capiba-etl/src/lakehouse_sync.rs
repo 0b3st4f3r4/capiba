@@ -21,8 +21,8 @@ use capiba_core::capital::{
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::reputation::{
-    LoaFunctionExecution, OfficialOutcomeInput, PNE_IDEB_ANOS_FINAIS_TARGET_X10,
-    PNE_IDEB_ANOS_INICIAIS_TARGET_X10, compute_loa_material_floor, compute_official_outcome_index,
+    LoaFunctionExecution, OfficialOutcomeInput, PNE_IDEB_EARLY_YEARS_TARGET_X10,
+    PNE_IDEB_LATE_YEARS_TARGET_X10, compute_loa_material_floor, compute_official_outcome_index,
 };
 use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
@@ -1052,12 +1052,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .get("meta_ideb_anos_iniciais")
                 .filter(|&&(v, _, _, _)| v >= 10_000)
                 .map(|(v, _, _, _)| (v + 500) / 1_000)
-                .or(Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10));
+                .or(Some(PNE_IDEB_EARLY_YEARS_TARGET_X10));
             let target_af = latest_by_key
                 .get("meta_ideb_anos_finais")
                 .filter(|&&(v, _, _, _)| v >= 10_000)
                 .map(|(v, _, _, _)| (v + 500) / 1_000)
-                .or(Some(PNE_IDEB_ANOS_FINAIS_TARGET_X10));
+                .or(Some(PNE_IDEB_LATE_YEARS_TARGET_X10));
             let loa_exec_ppm = loa_by_tid_year
                 .range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
                 .filter(|((t, _), _)| t == tid)
