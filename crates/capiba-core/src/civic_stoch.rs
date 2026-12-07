@@ -1,9 +1,9 @@
-//! Integração estocológica cívica do Capiba sobre [`capiba_stoch`] (`#![no_std]` + `alloc`, zero float).
+//! Capiba civic stochology integration over [`capiba_stoch`] (`#![no_std]` + `alloc`, float-free).
 //!
-//! Substitui a antiga cópia manual de 1.078 linhas em `harness.rs` delegando `step`, `accept`,
-//! `probe_fraction`, lógica paraconsistente `FDE`/`LFI`, semântica de Codd (`CoddValue`),
-//! cegueira amostral (Meng / Chao2), CRDTs causais-conservadores e interface de divulgação
-//! em 2 níveis (`<= 10 bits/s`) diretamente ao kernel verificado `capiba-stoch`.
+//! Replaces the legacy 1,078-line manual copy in `harness.rs` by delegating `step`, `accept`,
+//! `probe_fraction`, paraconsistent logic `FDE`/`LFI`, Codd semantics (`CoddValue`),
+//! sample-blindness bounds (Meng / Chao2), causal-conservative CRDTs, and the two-level
+//! disclosure interface (`<= 10 bits/s`) directly to the verified `capiba-stoch` kernel.
 
 use alloc::format;
 use alloc::string::String;
@@ -23,7 +23,7 @@ pub use capiba_stoch::math::{
 
 use crate::sha256::sha256_hex;
 
-/// Unidade inteira de ponto fixo (`1.000000 = 100%`).
+/// Fixed-point integer unit (`1.000000 = 100%`).
 pub const HARNESS_SCALE: i64 = core::SCALE;
 
 pub use capiba_stoch::core::{Axis, ControlTape, Score};
@@ -31,7 +31,7 @@ pub use capiba_stoch::math::paraconsistent::{
     AnnotatedEvidence, FdeState, Filter1Claim as StochFilter1Claim, LocalConsistency,
 };
 
-/// Avaliação determinística de ponto cego de arquivo (Chao2 + equação de Meng + Kish DEFF).
+/// Deterministic archive blind-spot assessment (Chao2 + Meng equation + Kish DEFF).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlindSpotAssessment {
     pub chao2_total_lower_bound: i64,
@@ -43,18 +43,18 @@ pub struct BlindSpotAssessment {
     pub debiased_level_ppm: i64,
 }
 
-/// Regime escolhido para captura-recaptura em duas listas (`DEC-034`, Cap. 06 / Cap. 34).
+/// Estimator regime selected for two-list capture-recapture (`DEC-034`, Ch. 06 / Ch. 34).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CaptureRecaptureEstimator {
-    /// Listas dependentes/subconjunto (ex.: PNCP x S3*) ou sobreposição nula: cálculo recusado.
+    /// Dependent/subset lists (e.g., PNCP x S3*) or zero overlap: estimation refused.
     RefusedDependentOrZeroOverlap,
-    /// Heterogeneidade simétrica ($M_h$, coberturas comparáveis `max <= 2*min`): usa `Chao2`.
+    /// Symmetric heterogeneity ($M_h$, comparable coverages `max <= 2*min`): uses `Chao2`.
     Chao2LowerBound,
-    /// Assimetria entre listas ($M_t$, `max > 2*min`): usa estimador de Chapman sem superestimar via Chao2.
+    /// Cross-list asymmetry ($M_t$, `max > 2*min`): uses Chapman estimator without Chao2 overestimation.
     ChapmanAsymmetricMt,
 }
 
-/// Resultado da captura-recaptura com guarda contra listas dependentes ou assimétricas (`DEC-034`).
+/// Capture-recapture result guarded against dependent or asymmetric lists (`DEC-034`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SafeCaptureRecaptureOut {
     pub estimator: CaptureRecaptureEstimator,
@@ -64,9 +64,9 @@ pub struct SafeCaptureRecaptureOut {
     pub asymmetry_warning: bool,
 }
 
-/// Wrapper seguro sobre [`chao2_two_list_lower_bound`] (`DEC-034`):
-/// recusa listas dependentes ou `n11 == 0`, aplica `Chao2` apenas quando as coberturas são
-/// comparáveis (`max(n10, n01) <= 2 * min(n10, n01)` ou ambos 0) e usa Chapman quando há assimetria $M_t$.
+/// Safe wrapper over [`chao2_two_list_lower_bound`] (`DEC-034`):
+/// refuses dependent lists or `n11 == 0`, applies `Chao2` only when coverages are
+/// comparable (`max(n10, n01) <= 2 * min(n10, n01)` or both 0), and uses Chapman under $M_t$ asymmetry.
 pub fn safe_two_list_capture_recapture(
     list_a_only: u64,
     list_b_only: u64,
@@ -109,7 +109,7 @@ pub fn safe_two_list_capture_recapture(
         });
     }
 
-    // Assimetria severa (Modelo M_t): estimador de Chapman ((n_a + 1)(n_b + 1))/(n_11 + 1) - 1
+    // Severe asymmetry (Model M_t): Chapman estimator ((n_a + 1)(n_b + 1))/(n_11 + 1) - 1
     let denom = u128::from(both_lists).saturating_add(1);
     let chapman_num = (n_a + 1)
         .checked_mul(n_b + 1)
@@ -128,10 +128,9 @@ pub fn safe_two_list_capture_recapture(
     })
 }
 
-/// Motivo de falha em captura-recaptura / verificação de arquivo (`DEC-034`, `Cap. 45`).
-// `evaluate_archive_blind_spot` foi removida em `Wave 4A` (`DEC-079`) por contornar `DEC-034`
-// e aplicar `corrected_level` pontual sem caller em produção; manter `safe_two_list_capture_recapture`.
-/// Afirmação pré-decisional no Filtro I antes da selagem, respaldada por [`StochFilter1Claim`].
+// `evaluate_archive_blind_spot` was removed in `Wave 4A` (`DEC-079`) because it bypassed `DEC-034`
+// and applied a pointwise `corrected_level` with no production caller; keep `safe_two_list_capture_recapture`.
+/// Pre-decisional claim in Filter I prior to sealing, backed by [`StochFilter1Claim`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Filter1Claim {
     pub fde: FdeState,
@@ -153,7 +152,7 @@ impl Filter1Claim {
         }
     }
 
-    /// Converte para o contêiner canônico `StochFilter1Claim` com semântica de Codd.
+    /// Converts to the canonical `StochFilter1Claim` container with Codd semantics.
     #[must_use]
     pub const fn into_stoch_claim(self) -> StochFilter1Claim {
         let value = match self.margin_ppm {
@@ -163,7 +162,7 @@ impl Filter1Claim {
         StochFilter1Claim::new(value, self.fde, self.consistency)
     }
 
-    /// Reconcilia duas fontes pré-decisionalmente via [`StochFilter1Claim::merge_claim`].
+    /// Reconciles two sources pre-decisionally via [`StochFilter1Claim::merge_claim`].
     #[must_use]
     pub const fn merge_claim(self, other: Self) -> Self {
         let merged = self.into_stoch_claim().merge_claim(other.into_stoch_claim());
@@ -180,14 +179,14 @@ impl Filter1Claim {
         }
     }
 
-    /// Só pode ser selada diretamente sem mediação se for consistente e determinada (`True` ou `False`).
+    /// Can only be sealed directly without mediation if consistent and determined (`True` or `False`).
     #[must_use]
     pub const fn can_seal(self) -> bool {
         self.into_stoch_claim().can_seal()
     }
 }
 
-/// Os sete sítios de guarda (`T1`–`T7`), particionados 3 / 2 / 2 sobre `(S_epi, S_vital, S_gov)`.
+/// The seven guard sites (`T1`–`T7`), partitioned 3 / 2 / 2 across `(S_epi, S_vital, S_gov)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GuardSite {
     T1Framing,
@@ -301,14 +300,14 @@ impl GuardSite {
     }
 }
 
-/// Estado do instrumento de observação nos 7 sítios.
+/// Observation instrument state across the 7 guard sites.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Instrument {
     Incomplete(GuardSite),
     Sealed([i64; 7]),
 }
 
-/// Limites de identificação `(L, U)` contra capacidade `C` em partes por milhão (`0..=HARNESS_SCALE`).
+/// Identification bounds `(L, U)` against capacity `C` in parts per million (`0..=HARNESS_SCALE`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bounds {
     pub lower_ppm: i64,
@@ -316,14 +315,14 @@ pub struct Bounds {
     pub capacity_ppm: i64,
 }
 
-/// Limiares selados no registro (`accept_ppm` e banda de fronteira `band_width_ppm`).
+/// Sealed thresholds in the record (`accept_ppm` and boundary band `band_width_ppm`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Thresholds {
     pub accept_ppm: i64,
     pub band_width_ppm: i64,
 }
 
-/// Orçamento de derivação da chamada ao LLM (`limit_ms`, `elapsed_ms`, `max_tools`, `used_tools`).
+/// Derivation budget for an LLM call (`limit_ms`, `elapsed_ms`, `max_tools`, `used_tools`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Budget {
     pub limit_ms: i64,
@@ -332,7 +331,7 @@ pub struct Budget {
     pub used_tools: u8,
 }
 
-/// Causa de interrupção algedônica imediata por latência vital ou falha de canal/operação irreversível.
+/// Cause of immediate algedonic halt due to vital latency, governance-channel corruption, or irreversible operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HaltCause {
     SurvivalLatency,
@@ -355,7 +354,7 @@ impl HaltCause {
     }
 }
 
-/// Os 6 regimes operacionais emitidos exclusivamente pelo operador [`step`] de `capiba-stoch`.
+/// The 6 operating regimes emitted exclusively by `capiba-stoch`'s [`step`] operator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Regime {
     BufferedAction,
@@ -392,7 +391,7 @@ impl Regime {
     }
 }
 
-/// Erros estruturais na selagem ou cálculo de fração de sonda.
+/// Structural errors during sealing or probe-fraction computation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HarnessError {
     TapeUnsealed,
@@ -420,7 +419,7 @@ impl From<core::Error> for HarnessError {
     }
 }
 
-/// Estado selado de entrada para o operador canônico `step`.
+/// Sealed input state for the canonical `step` operator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealedState {
     bounds: Bounds,
@@ -434,7 +433,7 @@ pub struct SealedState {
 }
 
 impl SealedState {
-    /// Sela um estado assumindo sonda reversível (`reversible = true`).
+    /// Seals a state assuming a reversible probe (`reversible = true`).
     pub fn seal(
         tape: ControlTape,
         bounds: Bounds,
@@ -456,7 +455,7 @@ impl SealedState {
         )
     }
 
-    /// Sela um estado verificando atestação, inversão de limites, escala (`band_width_ppm > 0`), relógios e reversibilidade explícita.
+    /// Seals a state after checking attestation, bound inversion, scale (`band_width_ppm > 0`), clocks, and explicit reversibility.
     #[allow(clippy::too_many_arguments)]
     pub fn seal_with_reversibility(
         tape: ControlTape,
@@ -505,7 +504,7 @@ impl SealedState {
         })
     }
 
-    /// Marca reabertura contra-indutiva atestada no quadro (`T1`).
+    /// Marks an attested counter-inductive reopening on the board (`T1`).
     #[must_use]
     pub const fn with_reopen_sealed(mut self, reopen_sealed: bool) -> Self {
         self.reopen_sealed = reopen_sealed;
@@ -518,17 +517,17 @@ impl SealedState {
     }
 }
 
-/// Fração de sonda reversível `a*_MMR = (U - C) / (U - L)` delegada a [`core::probe_fraction`].
+/// Reversible probe fraction `a*_MMR = (U - C) / (U - L)` delegated to [`core::probe_fraction`].
 pub fn probe_fraction(bounds: Bounds) -> Result<i64, HarnessError> {
     let core_bounds = core::Bounds::new(bounds.lower_ppm, bounds.upper_ppm, 1_000, 0);
     core::probe_fraction(core_bounds, bounds.capacity_ppm).map_err(HarnessError::from)
 }
 
-/// Operador canônico `SealedState -> Regime` delegado ao kernel [`core::step`] de `capiba-stoch`.
+/// Canonical operator `SealedState -> Regime` delegated to `capiba-stoch`'s [`core::step`] kernel.
 #[must_use]
 pub fn step(state: &SealedState) -> Regime {
-    // Shift uniforme (+1) apenas quando capacity_ppm == 0 para satisfazer Capacity > 0 em core::State::seal
-    // preservando exatamente toda relação de ordem (L, C, U) e (U - C) / (U - L).
+    // Uniform (+1) shift only when capacity_ppm == 0 to satisfy Capacity > 0 in core::State::seal
+    // while preserving every order relation (L, C, U) and (U - C) / (U - L) identically.
     let shift = i64::from(state.bounds.capacity_ppm == 0);
     let core_bounds = core::Bounds::new(
         state.bounds.lower_ppm + shift,
@@ -555,9 +554,9 @@ pub fn step(state: &SealedState) -> Regime {
         }
     };
 
-    // Preserva exatamente a precedência do kernel `capiba_stoch::core::step`:
-    // `!gov_channel_ok` sempre aciona `AlgedonicHalt(GovernanceChannel)` (ou `SurvivalAndGovernance`
-    // se `tts_ms < ttr_eff_ms`).
+    // Preserves the exact precedence of `capiba_stoch::core::step`:
+    // `!gov_channel_ok` always triggers `AlgedonicHalt(GovernanceChannel)` (or `SurvivalAndGovernance`
+    // if `tts_ms < ttr_eff_ms`).
     let params = core::Params::new(
         state.tts_ms.min(core::MAX_ABS),
         state.ttr_eff_ms.min(core::MAX_ABS),
@@ -606,7 +605,7 @@ pub fn step(state: &SealedState) -> Regime {
     }
 }
 
-/// Leitura de um eixo da Tríade para o predicado de aceitação.
+/// Single Triad axis reading for the acceptance predicate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AxisReading {
     pub count: usize,
@@ -625,7 +624,7 @@ impl AxisReading {
     }
 }
 
-/// As três leituras axiais na ordem fixa da dobra de Leontief.
+/// The three axial readings in the fixed order of the Leontief fold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AxialReadings {
     pub epi: AxisReading,
@@ -640,7 +639,7 @@ impl AxialReadings {
     }
 }
 
-/// Motivo de recusa estrutural em `Verdict::Unparsable`.
+/// Structural refusal reason in `Verdict::Unparsable`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnparsableReason {
     Skeleton,
@@ -677,7 +676,7 @@ impl UnparsableReason {
     }
 }
 
-/// Os 4 vereditos do predicado de aceitação em precedência estrita.
+/// The 4 verdicts of the acceptance predicate in strict precedence order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
     Interior {
@@ -738,7 +737,7 @@ impl Verdict {
     }
 }
 
-/// Transcrição selada após execução do modelo para julgamento por `accept`.
+/// Post-execution sealed transcript judged by `accept`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealedTranscript {
     budget: Budget,
@@ -790,7 +789,7 @@ impl SealedTranscript {
         })
     }
 
-    /// Marca reabertura contra-indutiva atestada (`CounterInductiveReopen`, `T1`).
+    /// Marks an attested counter-inductive reopening (`CounterInductiveReopen`, `T1`).
     #[must_use]
     pub const fn with_reopen_sealed(mut self, reopen_sealed: bool) -> Self {
         self.reopen_sealed = reopen_sealed;
@@ -798,10 +797,10 @@ impl SealedTranscript {
     }
 }
 
-/// Predicado de aceitação em 5 estágios não-comutativos delegado a [`core::accept`].
+/// 5-stage non-commuting acceptance predicate delegated to [`core::accept`].
 #[must_use]
 pub fn accept(transcript: &SealedTranscript) -> Verdict {
-    // Estágio 1: checagens preliminares de esqueleto/ferramentas/citações do domínio Capiba
+    // Stage 1: preliminary Capiba-domain skeleton/tool/citation checks
     if !transcript.skeleton_ok {
         return Verdict::Unparsable(UnparsableReason::Skeleton);
     }
@@ -824,7 +823,7 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
         core::AxisReading::new(r.gov.count, r.gov.weakest),
     );
 
-    // Determina eixo/sítio mais fraco caso todas as leituras estejam presentes
+    // Determine weakest axis/site when all readings are present
     let (fold_ppm, weakest_site, prop) = match (
         r.epi.weakest.value(),
         r.vital.weakest.value(),
@@ -849,8 +848,8 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
         _ => (None, None, None),
     };
 
-    // Preserva estágios não-comutativos 2 (AxialCoverage) e 3 (MarginMissing) antes de tratar
-    // `band_width_ppm == 0` para nunca emitir `Interior` indevidamente.
+    // Preserve non-commuting stages 2 (AxialCoverage) and 3 (MarginMissing) before handling
+    // `band_width_ppm == 0` so `Interior` is never erroneously emitted.
     let core_band_width = if transcript.thresholds.band_width_ppm == 0 {
         if r.epi.count == 0 || r.vital.count == 0 || r.gov.count == 0 {
             return Verdict::Unparsable(UnparsableReason::AxialCoverage);
@@ -926,14 +925,14 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
     }
 }
 
-/// Visão somente-leitura do diagnóstico emitido por `diagnose`.
+/// Read-only view of the diagnosis emitted by `diagnose`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DiagnosisView {
     pub regime: Regime,
     pub verdict: Verdict,
 }
 
-/// Diagnóstico opaco: relata apenas estado e veredito sem jamais acionar ações.
+/// Opaque diagnosis: reports state and verdict only, without ever triggering actions.
 pub struct Diagnosis {
     regime: Regime,
     verdict: Verdict,
@@ -949,13 +948,13 @@ impl Diagnosis {
     }
 }
 
-/// Observação de turno único estritamente separada de ação e de `core::diagnose(&Trajectory)` (`DEC-068`).
+/// Single-turn observation strictly separated from actions and `core::diagnose(&Trajectory)` (`DEC-068`).
 #[must_use]
 pub const fn observe_turn(regime: Regime, verdict: Verdict) -> Diagnosis {
     Diagnosis { regime, verdict }
 }
 
-/// Gera o hash SHA-256 canônico do recibo da execução do harness (sem armazenar PII).
+/// Generates the canonical SHA-256 hash of a harness execution receipt (storing no PII).
 #[must_use]
 pub fn compute_harness_receipt_hash(
     regime_code: &str,
@@ -972,7 +971,7 @@ pub fn compute_harness_receipt_hash(
     sha256_hex(canonical.as_bytes())
 }
 
-/// Constrói `AxialReadings` a partir dos 7 escores de sítios `T1`–`T7`.
+/// Builds `AxialReadings` from the 7 guard-site scores `T1`–`T7`.
 #[must_use]
 pub fn axial_readings_from_sites(scores: [Score; 7]) -> AxialReadings {
     fn fold_slice(pairs: &[(GuardSite, Score)]) -> AxisReading {
@@ -1052,7 +1051,7 @@ mod tests {
         };
         let sealed_ok = Instrument::Sealed([700_000; 7]);
 
-        // Preempção por latência vence até instrumento incompleto
+        // Latency preemption beats even an incomplete instrument
         let halt = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1069,7 +1068,7 @@ mod tests {
         .unwrap();
         assert_eq!(step(&halt), Regime::AlgedonicHalt(HaltCause::SurvivalLatency));
 
-        // Q1: instrumento incompleto -> Quarantine
+        // Q1: incomplete instrument -> Quarantine
         let q = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1086,7 +1085,7 @@ mod tests {
         .unwrap();
         assert_eq!(step(&q), Regime::Quarantine(GuardSite::T3ArchiveOmission));
 
-        // Q2: governança / vital abaixo do piso -> InwardAction
+        // Q2: governance / vital below floor -> InwardAction
         let inward = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1120,7 +1119,7 @@ mod tests {
         .unwrap();
         assert_eq!(step(&buffered), Regime::BufferedAction);
 
-        // Q3b: L < C < U -> ReversibleProbe com truncamento exato
+        // Q3b: L < C < U -> ReversibleProbe with exact truncation
         let probe = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1142,7 +1141,7 @@ mod tests {
             }
         );
 
-        // Canal de governança corrompido com folga de latência -> AlgedonicHalt(GovernanceCorruption)
+        // Corrupted governance channel with latency headroom -> AlgedonicHalt(GovernanceCorruption)
         let gov_corrupt = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1162,7 +1161,7 @@ mod tests {
             Regime::AlgedonicHalt(HaltCause::GovernanceCorruption)
         );
 
-        // Canal de governança corrompido + latência expirada -> SurvivalAndGovernance
+        // Corrupted governance channel + expired latency -> SurvivalAndGovernance
         let gov_and_lat = SealedState::seal(
             ControlTape::Attested,
             Bounds {
@@ -1222,7 +1221,7 @@ mod tests {
             Score::Present(850_000),
         ]);
 
-        // Estágio 1: citação não verificada ganha até de colapso
+        // Stage 1: unverified citation beats even collapse
         let readings_collapse = axial_readings_from_sites([
             Score::Present(900_000),
             Score::Present(800_000),
@@ -1246,7 +1245,7 @@ mod tests {
             Verdict::Unparsable(UnparsableReason::UnverifiedCitation)
         );
 
-        // Estágio 2 com band_width == 0 nunca pode bypassar AxialCoverage
+        // Stage 2 with band_width == 0 must never bypass AxialCoverage
         let th_zero_band = Thresholds {
             accept_ppm: 400_000,
             band_width_ppm: 0,
@@ -1270,7 +1269,7 @@ mod tests {
             Verdict::Unparsable(UnparsableReason::AxialCoverage)
         );
 
-        // Estágio 3: ausência não é zero -> MarginMissing
+        // Stage 3: absence is not zero -> MarginMissing
         let missing = axial_readings_from_sites([
             Score::Present(900_000),
             Score::Present(800_000),
@@ -1288,7 +1287,7 @@ mod tests {
             Verdict::Unparsable(UnparsableReason::MarginMissing)
         );
 
-        // Estágio 4: dobra de Leontief < accept -> Collapse no sítio T3
+        // Stage 4: Leontief fold < accept -> Collapse at site T3
         let col_tx = SealedTranscript::seal(
             ControlTape::Attested,
             budget_ok,
@@ -1307,7 +1306,7 @@ mod tests {
             }
         );
 
-        // Estágio 5: banda de fronteira vs Interior
+        // Stage 5: boundary band vs Interior
         let boundary_readings = axial_readings_from_sites([
             Score::Present(900_000),
             Score::Present(800_000),

@@ -1,14 +1,14 @@
-//! Checagem territorial de localização do dispositivo em aritmética inteira pura (micrograus).
+//! Territorial device-location check in pure integer arithmetic (microdegrees).
 //!
-//! [`RawDeviceCoords`] é opaco (sem `Debug`, `Display` nem `Clone`), impedindo que
-//! coordenadas GPS do cidadão vazem para logs, JSON ou banco de dados.
+//! [`RawDeviceCoords`] is opaque (without `Debug`, `Display`, or `Clone`), preventing
+//! citizen GPS coordinates from leaking into logs, JSON, or the database.
 
 pub const MAX_ACCEPTABLE_ACCURACY_M: u32 = 3_000;
-/// Raio máximo padrão (45 km) para vincular coordenadas GPS a um município brasileiro ativo.
+/// Default maximum radius (45 km) for binding GPS coordinates to an active Brazilian municipality.
 pub const MUNICIPALITY_MAX_RADIUS_M: u64 = 45_000;
-/// Alias mantido por compatibilidade com testes legados do piloto Recife.
+/// Alias retained for compatibility with legacy Recife pilot tests.
 pub const RECIFE_MAX_RADIUS_M: u64 = MUNICIPALITY_MAX_RADIUS_M;
-/// Passo da grade grosseira para envelope de busca territorial (`0.1° = 100_000` micrograus).
+/// Coarse grid step for territorial search envelope (`0.1° = 100_000` microdegrees).
 pub const COARSE_ENVELOPE_GRID_MICRO: i64 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +24,9 @@ impl GeoError {
     }
 }
 
-/// Coordenadas GPS em micrograus inteiros (`1 grau = 1_000_000 micrograus`).
+/// GPS coordinates in integer microdegrees (`1 degree = 1_000_000 microdegrees`).
 ///
-/// Tipo opaco: não implementa `Debug`, `Display` nem `Clone`.
+/// Opaque type: does not implement `Debug`, `Display`, or `Clone`.
 pub struct RawDeviceCoords {
     lat_micro: i64,
     lon_micro: i64,
@@ -34,7 +34,7 @@ pub struct RawDeviceCoords {
 }
 
 impl RawDeviceCoords {
-    /// Constrói a partir de micrograus inteiros validados.
+    /// Constructs from validated integer microdegrees.
     pub const fn from_microdegrees(
         lat_micro: i64,
         lon_micro: i64,
@@ -61,9 +61,9 @@ impl RawDeviceCoords {
         }
     }
 
-    /// Retorna um envelope de busca `(min_lat_micro, max_lat_micro, min_lon_micro, max_lon_micro)`
-    /// fechado e quantizado em grade grosseira de `0.1°` (`100_000` micrograus) que engloba o raio
-    /// `radius_m` sem revelar a coordenada fina dentro da célula `0.1° × 0.1°`.
+    /// Returns a closed search envelope `(min_lat_micro, max_lat_micro, min_lon_micro, max_lon_micro)`
+    /// quantized on a coarse `0.1°` (`100_000` microdegrees) grid enclosing `radius_m` without
+    /// revealing the fine coordinate inside the `0.1° × 0.1°` cell.
     pub fn coarse_search_envelope_micro(&self, radius_m: u64) -> (i64, i64, i64, i64) {
         let cell_lat_lo =
             self.lat_micro.div_euclid(COARSE_ENVELOPE_GRID_MICRO) * COARSE_ENVELOPE_GRID_MICRO;
@@ -106,7 +106,7 @@ impl RawDeviceCoords {
         (min_lat, max_lat, min_lon, max_lon)
     }
 
-    /// Verifica em aritmética inteira se o ponto alvo está dentro de `radius_m` metros.
+    /// Checks in integer arithmetic whether the target point lies within `radius_m` meters.
     pub fn within_radius_m(
         &self,
         target_lat_micro: i64,
@@ -121,7 +121,7 @@ impl RawDeviceCoords {
         ) <= radius_m
     }
 
-    /// Distância grosseira arredondada em quilômetros inteiros (evita oráculo de triangulação métrica).
+    /// Coarse distance rounded to whole kilometers (avoids a metric triangulation oracle).
     pub fn coarse_distance_km(&self, target_lat_micro: i64, target_lon_micro: i64) -> u64 {
         approx_distance_meters(
             self.lat_micro,
@@ -144,7 +144,7 @@ impl RawDeviceCoords {
     }
 }
 
-/// Selo categórico seguro para persistência no banco e no `audit_ledger`.
+/// Categorical stamp safe for persistence in the database and `audit_ledger`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationVerificationStatus {
     NotProvided,
@@ -162,7 +162,7 @@ impl LocationVerificationStatus {
     }
 }
 
-/// Raiz quadrada inteira exata (`floor(sqrt(n))`) via método de Newton sem float.
+/// Exact integer square root (`floor(sqrt(n))`) via float-free Newton's method.
 const fn isqrt_u128(n: u128) -> u128 {
     if n < 2 {
         return n;
@@ -177,7 +177,7 @@ const fn isqrt_u128(n: u128) -> u128 {
     }
 }
 
-/// `round(cos(deg) * 1000)` para `deg = 0..=36` (cobre todo o Brasil: +5,3°N a -33,8°S).
+/// `round(cos(deg) * 1000)` for `deg = 0..=36` (covers all of Brazil: +5.3°N to -33.8°S).
 const COS_MILLI_LUT: [u128; 37] = [
     1000, 1000, 999, 999, 998, 996, 995, 993, 990, 988, // 0..9
     985, 982, 978, 974, 970, 966, 961, 956, 951, 946,   // 10..19
@@ -195,7 +195,7 @@ const fn cos_milli_for_lat_deg(abs_lat_deg: usize) -> u128 {
     }
 }
 
-/// Distância equiretangular inteira em metros (1 grau ≈ 111.132 m; `cos(lat)` inteiro por LUT).
+/// Integer equirectangular distance in meters (1 degree ≈ 111,132 m; integer `cos(lat)` via LUT).
 pub fn approx_distance_meters(
     lat1_micro: i64,
     lon1_micro: i64,
@@ -204,7 +204,7 @@ pub fn approx_distance_meters(
 ) -> u64 {
     let dlat = lat1_micro.abs_diff(lat2_micro) as u128;
     let dlon = lon1_micro.abs_diff(lon2_micro) as u128;
-    // 1 micrograu de latitude ≈ 0.111132 metros -> (dlat * 111_132) / 1_000_000
+    // 1 microdegree of latitude ≈ 0.111132 meters -> (dlat * 111_132) / 1_000_000
     let dy_m = (dlat.saturating_mul(111_132)) / 1_000_000;
     let avg_lat_deg = ((lat1_micro / 2 + lat2_micro / 2).unsigned_abs() / 1_000_000) as usize;
     let cos_milli = cos_milli_for_lat_deg(avg_lat_deg);
@@ -251,7 +251,7 @@ mod tests {
         let p1 = RawDeviceCoords::from_microdegrees(-8_063_123, -34_871_456, Some(20)).expect("ok");
         let p2 = RawDeviceCoords::from_microdegrees(-8_012_999, -34_899_001, Some(20)).expect("ok");
 
-        // Ambos pertencem à mesma célula 0.1° (-8.1..-8.0, -34.9..-34.8) -> envelope idêntico
+        // Both belong to the same 0.1° cell (-8.1..-8.0, -34.9..-34.8) -> identical envelope
         for radius in [0_u64, 2_500, 15_000, 45_000, 65_000] {
             let e1 = p1.coarse_search_envelope_micro(radius);
             let e2 = p2.coarse_search_envelope_micro(radius);
@@ -262,7 +262,7 @@ mod tests {
             assert_eq!(e1.3 % COARSE_ENVELOPE_GRID_MICRO, 0);
         }
 
-        // Qualquer alvo dentro de radius_m deve estar contido no envelope retornado
+        // Any target within radius_m must be contained inside the returned envelope
         let poa = RawDeviceCoords::from_microdegrees(-30_034_600, -51_217_700, Some(10)).expect("ok");
         let env = poa.coarse_search_envelope_micro(45_000);
         for dlat in (-600_000..=600_000).step_by(50_000) {

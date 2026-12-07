@@ -1,13 +1,13 @@
-//! Núcleo determinístico Pure-TCB do Capiba (`#![no_std]` + `alloc`, zero dependências externas).
+//! Deterministic Pure-TCB kernel of Capiba (`#![no_std]` + `alloc`, zero external dependencies).
 //!
-//! Garantias impostas em tempo de compilação:
-//! - `#![forbid(unsafe_code)]` e `#![deny(clippy::float_arithmetic)]` em todo o crate.
-//! - [`cpf::RawCpf`] e [`geo::RawDeviceCoords`] são tipos opacos que **não** implementam
-//!   `Debug`, `Display` nem `Clone`: é erro de compilação logar ou serializar CPF em claro
-//!   ou coordenadas GPS do cidadão.
-//! - [`privacy::SanitizedSummary`] não possui construtor público e só nasce via
-//!   [`privacy::sanitize_signal_text`], obrigando todo relato a passar pelo guardrail ECA/LGPD.
-//! - Compila nativamente para Linux/ARM e para `wasm32-unknown-unknown`.
+//! Compile-time enforced guarantees:
+//! - `#![forbid(unsafe_code)]` and `#![deny(clippy::float_arithmetic)]` across the entire crate.
+//! - [`cpf::RawCpf`] and [`geo::RawDeviceCoords`] are opaque types that do **not** implement
+//!   `Debug`, `Display`, or `Clone`: logging or serializing a plaintext CPF or citizen GPS
+//!   coordinates is a compile-time error.
+//! - [`privacy::SanitizedSummary`] has no public constructor and can only be created via
+//!   [`privacy::sanitize_signal_text`], forcing every report through the ECA/LGPD guardrail.
+//! - Compiles natively for Linux/ARM and for `wasm32-unknown-unknown`.
 //!
 //! ```compile_fail
 //! use capiba_core::cpf::RawCpf;

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Serialização colunar Arrow + Apache Parquet para as camadas Prata/Ouro
-//! (`feature = "iceberg-arrow"`, política zero-float estrita) e camada Vetorial
-//! colunar (`ParquetVectorStore`).
+//! Arrow + Apache Parquet columnar serialization for Silver/Gold layers
+//! (`feature = "iceberg-arrow"`, strict zero-float policy) and the columnar Vector layer
+//! (`ParquetVectorStore`).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -38,7 +38,7 @@ fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
     LakehouseError::BadRequest(format!("Parquet/Arrow ({ctx}): {err}"))
 }
 
-/// Garante que tabelas Prata e Ouro nunca utilizem `Float16`, `Float32` ou `Float64`.
+/// Ensures Silver and Gold tables never use `Float16`, `Float32`, or `Float64`.
 pub fn verify_zero_float_schema(schema: &Schema) -> LakehouseResult<()> {
     fn check_dt(name: &str, dt: &DataType) -> LakehouseResult<()> {
         match dt {
@@ -201,7 +201,7 @@ fn push_opt_i64(b: &mut Int64Builder, v: Option<i64>) {
     }
 }
 
-/// Escreve linhas [`SilverRow::OfficialIndicator`] em Parquet colunar estrito sem floats.
+/// Writes [`SilverRow::OfficialIndicator`] rows into strict float-free columnar Parquet.
 pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> LakehouseResult<u64> {
     let schema = silver_indicators_schema();
     verify_zero_float_schema(&schema)?;
@@ -309,7 +309,7 @@ pub fn write_silver_indicators_parquet(rows: &[SilverRow], path: &Path) -> Lakeh
     write_batch_parquet(&batch, path)
 }
 
-/// Lê [`SilverRow::OfficialIndicator`] de Parquet validando ausência total de colunas float.
+/// Reads [`SilverRow::OfficialIndicator`] from Parquet while validating the total absence of float columns.
 pub fn read_silver_indicators_parquet(path: &Path) -> LakehouseResult<Vec<SilverRow>> {
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| pq_err("open", e))?;
@@ -645,7 +645,7 @@ pub fn write_gold_snapshots_parquet(
     write_batch_parquet(&batch, path)
 }
 
-/// Lê [`GoldTerritorySnapshot`] de Parquet verificando ausência de floats.
+/// Reads [`GoldTerritorySnapshot`] from Parquet while verifying the absence of floats.
 pub fn read_gold_snapshots_parquet(path: &Path) -> LakehouseResult<Vec<GoldTerritorySnapshot>> {
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| pq_err("open", e))?;
@@ -791,8 +791,8 @@ struct ParquetVectorEntry {
     vector: Vec<f32>,
 }
 
-/// Armazenamento vetorial colunar nativo em Arrow/Parquet (`feature = "iceberg-arrow"`),
-/// preservando as 4 travas estocológicas de [`HybridVectorLakehousePort`].
+/// Native columnar Arrow/Parquet vector store (`feature = "iceberg-arrow"`),
+/// preserving the 4 stochological locks of [`HybridVectorLakehousePort`].
 #[derive(Clone, Debug)]
 pub struct ParquetVectorStore {
     root_dir: PathBuf,
@@ -1329,7 +1329,7 @@ mod tests {
         let bad_schema = Schema::new(vec![Field::new("bad_score", DataType::Float64, false)]);
         assert!(verify_zero_float_schema(&bad_schema).is_err());
 
-        // Retrocompatibilidade Parquet: schema legado de 24 colunas lê com reserve_brl=None / bools=false
+        // Parquet backward compatibility: legacy 24-column schema reads with reserve_brl=None / bools=false
         let batch_full = ParquetRecordBatchReaderBuilder::try_new(File::open(&gold_path).unwrap())
             .unwrap()
             .build()
@@ -1393,7 +1393,7 @@ mod tests {
             .unwrap();
         assert_eq!(ver, 1);
 
-        // Recria instância do disco para comprovar persistência Parquet
+        // Recreate instance from disk to prove Parquet persistence
         let reopened = ParquetVectorStore::new(dir.clone());
         let qv = embedder.embed_sync("abastecimento medicamentos municipal");
         let out = reopened
@@ -1423,7 +1423,7 @@ mod tests {
             HybridRetrievalOutcome::NoGroundedEvidence { .. } => panic!("esperava Hit Parquet"),
         }
 
-        // Trava 2: ausência de evidência retorna NoGroundedEvidence
+        // Lock 2: absence of evidence returns NoGroundedEvidence
         let miss = reopened
             .hybrid_search(
                 VectorCollection::PncpContracts,
@@ -1440,7 +1440,7 @@ mod tests {
             HybridRetrievalOutcome::NoGroundedEvidence { .. }
         ));
 
-        // Trava 4: divergência de EmbeddingSpec retorna erro explícito
+        // Lock 4: EmbeddingSpec mismatch returns an explicit error
         let wrong_spec = EmbeddingSpec::new("other", "other-model", 64, true);
         let err = reopened
             .hybrid_search(

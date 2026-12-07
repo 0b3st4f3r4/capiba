@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Lakehouse Público Estocológico do Capiba (`crates/capiba-lakehouse`).
+//! Capiba Stochological Public Lakehouse (`crates/capiba-lakehouse`).
 //!
-//! Implementa as 5 camadas públicas zero-PII sobre armazenamento aberto baseado em arquivos:
-//! - [`bronze`]: CAS imutável endereçado por `payload_sha256`.
-//! - [`iceberg`]: Tabelas Prata/Ouro compatíveis com Apache Iceberg v2 (`INT64`, Codd 4-estados) e
-//!   operadores Pure-TCB de [`capiba_stoch`] (`Bitemporal`, `LPA2v`, `core::diagnose`, `Level1Cue`).
-//! - [`geo`]: GeoParquet/Hilbert em micrograus inteiros + pacotes byte-range PMTiles v3 (`HTTP 206`).
-//! - [`graph`]: Grafo societário CSR determinístico em Rust puro (`QSA × PNCP × TSE × Emendas`).
-//! - [`vector`]: Busca híbrida BM25 + vetorial sob as 4 travas estocológicas para LLM conectada.
+//! Implements the 5 zero-PII public layers over open file-based storage:
+//! - [`bronze`]: Immutable CAS addressed by `payload_sha256`.
+//! - [`iceberg`]: Silver/Gold tables compatible with Apache Iceberg v2 (`INT64`, 4-state Codd) and
+//!   Pure-TCB operators from [`capiba_stoch`] (`Bitemporal`, `LPA2v`, `core::diagnose`, `Level1Cue`).
+//! - [`geo`]: GeoParquet/Hilbert in integer microdegrees + PMTiles v3 byte-range packages (`HTTP 206`).
+//! - [`graph`]: Deterministic CSR corporate graph in pure Rust (`QSA × PNCP × TSE × Amendments`).
+//! - [`vector`]: Hybrid BM25 + vector search under the 4 stochological locks for connected LLM usage.
 
 pub mod bronze;
 pub mod diagnostics;

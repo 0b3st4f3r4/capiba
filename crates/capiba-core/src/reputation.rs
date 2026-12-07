@@ -1,10 +1,10 @@
-//! Observabilidade 4D Anti-Sombra & Reputação Não-Compensatória (Piso de Leontief).
+//! Anti-Shadow 4D Observability & Non-Compensatory Reputation (Leontief Floor).
 //!
-//! Aritmética 100% inteira em ponto fixo (`SCALE = 1_000_000`, zero float):
-//! - Impede maquiagem por médias (Piso de Leontief)
-//! - Impede zona de sombra acima do piso (`axis_verdicts`, `shadow_masking_risk`, `spread_ppm`)
-//! - Impede degradação silenciosa (`rapid_degradation_alert` por derivada temporal Δ)
-//! - Distingue rigorosamente `Missing != 0` (`CoddValue::ApplicableUnknown` e `InsufficientData`)
+//! 100% integer fixed-point arithmetic (`SCALE = 1_000_000`, zero float):
+//! - Prevents average-based masking (Leontief Floor)
+//! - Prevents shadow zones above the floor (`axis_verdicts`, `shadow_masking_risk`, `spread_ppm`)
+//! - Prevents silent degradation (`rapid_degradation_alert` via temporal derivative Δ)
+//! - Strictly distinguishes `Missing != 0` (`CoddValue::ApplicableUnknown` and `InsufficientData`)
 
 use alloc::vec::Vec;
 use capiba_stoch::math::CoddValue;
@@ -16,24 +16,30 @@ pub const SHADOW_SPREAD_THRESHOLD_PPM: i64 = 300_000;
 pub const RAPID_DROP_THRESHOLD_PPM: i64 = 150_000;
 pub const DEFAULT_MIN_QUORUM: i64 = 3;
 
-/// Penalidade explícita de opacidade por cada `entity_omission_verified` (12,0 pontos percentuais).
+/// Explicit opacity penalty per `entity_omission_verified` (12.0 percentage points).
 pub const OPACITY_PENALTY_PER_OMISSION_PPM: i64 = 120_000;
-/// Teto máximo da penalidade explícita de opacidade (60,0 pontos percentuais).
+/// Maximum ceiling for explicit opacity penalty (60.0 percentage points).
 pub const MAX_OPACITY_PENALTY_PPM: i64 = 600_000;
-/// Faixas de classificação do Índice de Resultado & Transparência Oficial.
+/// Classification bands for the Official Outcome & Transparency Index.
 pub const STRONG_OUTCOMES_THRESHOLD_PPM: i64 = 750_000;
 pub const MODERATE_OUTCOMES_THRESHOLD_PPM: i64 = 500_000;
-/// Limite crítico superior para mortalidade infantil (40,00 óbitos por 1.000 NV -> 0 ppm).
+/// Upper critical limit for infant mortality (40.00 deaths per 1,000 live births -> 0 ppm).
 pub const INFANT_MORTALITY_CRITICAL_X100: i64 = 4_000;
-/// Meta normativa PNE (Meta 7) para IDEB Anos Iniciais (`6.0` em décimos = `60`).
-pub const PNE_IDEB_ANOS_INICIAIS_TARGET_X10: i64 = 60;
-/// Meta normativa PNE (Meta 7) para IDEB Anos Finais (`5.5` em décimos = `55`).
-pub const PNE_IDEB_ANOS_FINAIS_TARGET_X10: i64 = 55;
-/// Meta normativa para cobertura de equipamentos públicos SUS/CNES (25,00 por 100 mil hab. -> SCALE).
+/// Normative PNE (Goal 7) target for IDEB Early Years (`6.0` in tenths = `60`).
+pub const PNE_IDEB_EARLY_YEARS_TARGET_X10: i64 = 60;
+/// Normative PNE (Goal 7) target for IDEB Late Years (`5.5` in tenths = `55`).
+pub const PNE_IDEB_LATE_YEARS_TARGET_X10: i64 = 55;
+/// Deprecated PT-BR alias for [`PNE_IDEB_EARLY_YEARS_TARGET_X10`].
+#[deprecated(note = "Use PNE_IDEB_EARLY_YEARS_TARGET_X10")]
+pub const PNE_IDEB_ANOS_INICIAIS_TARGET_X10: i64 = PNE_IDEB_EARLY_YEARS_TARGET_X10;
+/// Deprecated PT-BR alias for [`PNE_IDEB_LATE_YEARS_TARGET_X10`].
+#[deprecated(note = "Use PNE_IDEB_LATE_YEARS_TARGET_X10")]
+pub const PNE_IDEB_ANOS_FINAIS_TARGET_X10: i64 = PNE_IDEB_LATE_YEARS_TARGET_X10;
+/// Normative target for SUS/CNES public health facility coverage (25.00 per 100k pop. -> SCALE).
 pub const CNES_TARGET_PER_100K_X100: i64 = 2_500;
-/// Meta normativa para cobertura de escolas/creches públicas (20,00 por 10 mil jovens 0–17 -> SCALE).
+/// Normative target for public schools/daycare coverage (20.00 per 10k youth ages 0–17 -> SCALE).
 pub const SCHOOLS_TARGET_PER_10K_YOUTH_X100: i64 = 2_000;
-/// Meta normativa para espaços públicos de cultura e esporte (10,00 por 100 mil hab. -> SCALE).
+/// Normative target for public culture and sports spaces (10.00 per 100k pop. -> SCALE).
 pub const CULTURAL_SPORTS_TARGET_PER_100K_X100: i64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +126,7 @@ pub struct ReputationMetrics {
     pub overdue_or_escalated: i64,
     pub open_within_sla_signals: i64,
     pub resolution_confirmed_ppm: Option<i64>,
-    /// Cota superior não-censurada (Peterson/Manski) de resolução confirmada incluindo sinais no prazo.
+    /// Uncensored (Peterson/Manski) upper bound of confirmed resolution including within-SLA signals.
     pub resolution_confirmed_upper_ppm: Option<i64>,
     pub sla_compliance_ppm: Option<i64>,
     pub response_integrity_ppm: Option<i64>,
@@ -139,7 +145,7 @@ pub struct ReputationMetrics {
 }
 
 impl ReputationMetrics {
-    /// Representação Codd 4-estados da integridade de resposta (`responses_total == 0` -> `ApplicableUnknown`).
+    /// 4-state Codd representation of response integrity (`responses_total == 0` -> `ApplicableUnknown`).
     #[must_use]
     pub const fn response_integrity_codd(&self) -> CoddValue {
         match self.response_integrity_ppm {
@@ -165,7 +171,7 @@ fn classify_axis(ppm: Option<i64>, eligible: i64, min_quorum: i64) -> Reputation
     }
 }
 
-/// Converte `ppm` (`0..=1_000_000`) para décimos de ponto percentual (`0..=1000`, ex.: `755` = `75.5%`).
+/// Converts `ppm` (`0..=1_000_000`) to tenths of a percentage point (`0..=1000`, e.g., `755` = `75.5%`).
 pub const fn ppm_to_tenths_pct(ppm: i64) -> i64 {
     (ppm + 500) / 1_000
 }
@@ -224,8 +230,8 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         .saturating_mul(SCALE)
         / eligible;
     let sla_ppm = on_time.saturating_mul(SCALE) / eligible;
-    // Semântica Codd rigorosa: sem respostas oficiais (`responses_total <= 0`), o eixo é
-    // `ApplicableUnknown` (`None`), NUNCA `SCALE` (100% sintético).
+    // Strict Codd semantics: without official responses (`responses_total <= 0`), the axis is
+    // `ApplicableUnknown` (`None`), NEVER synthetic 100% (`SCALE`).
     let int_ppm = if input.responses_total > 0 {
         let uncontested = (input.responses_total - input.contested_responses.max(0)).max(0);
         Some(uncontested.saturating_mul(SCALE) / input.responses_total)
@@ -268,10 +274,10 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
     let raw_verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum);
     let uncensored_collapse = sla_ppm < BOUNDARY_THRESHOLD_PPM
         || int_ppm.is_some_and(|v| v < BOUNDARY_THRESHOLD_PPM);
-    // Decisão Normativa 2-A + Censura à direita de Peterson (`44:189-190`, `DEC-075`):
-    // - sem resposta oficial (`int_ppm == None`), nunca emite `Interior`;
-    // - se nenhum eixo não-censurado colapsou (`sla_ppm >= 50%` e `int_ppm` não colapsado),
-    //   a travessia `[res_ppm, sla_ppm]` ao redor de 50% por sinais ainda no SLA limita `Collapse` a `Boundary`.
+    // Normative Decision 2-A + Peterson Right-Censoring (`44:189-190`, `DEC-075`):
+    // - without an official response (`int_ppm == None`), never emit `Interior`;
+    // - if no uncensored axis collapsed (`sla_ppm >= 50%` and `int_ppm` uncollapsed),
+    //   straddling `[res_ppm, sla_ppm]` around 50% due to within-SLA open signals caps `Collapse` to `Boundary`.
     let peterson_straddle_boundary = raw_verdict == ReputationVerdict::Collapse
         && !uncensored_collapse
         && open_within_sla_signals > 0
@@ -320,7 +326,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
     }
 }
 
-/// Registo de função orçamentária da LOA para regra de materialidade (`>= 5%` da dotação total).
+/// LOA budget function record for the materiality rule (`>= 5%` of total authorized budget).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaFunctionExecution {
     pub code: alloc::string::String,
@@ -329,7 +335,7 @@ pub struct LoaFunctionExecution {
     pub is_vital: bool,
 }
 
-/// Resumo de uma função orçamentária individual (exposta na UI mesmo quando `< 5%`).
+/// Summary of a single budget function (exposed in the UI even when `< 5%`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaFunctionSummary {
     pub code: alloc::string::String,
@@ -341,10 +347,10 @@ pub struct LoaFunctionSummary {
     pub is_material: bool,
 }
 
-/// Diagnóstico material da execução LOA (`DEC-014`):
-/// - `worst_loa_function` expõe a função de menor execução (mesmo se residual `< 5%`) para transparência.
-/// - `material_vital_floor_ppm` e `material_vital_alert` consideram apenas funções vitais com `>= 5%`
-///   da dotação total autorizada.
+/// Materiality diagnosis of LOA execution (`DEC-014`):
+/// - `worst_loa_function` exposes the lowest-execution function (even if residual `< 5%`) for transparency.
+/// - `material_vital_floor_ppm` and `material_vital_alert` consider only vital functions with `>= 5%`
+///   of total authorized budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaMaterialityReport {
     pub total_authorized_cents: i64,
@@ -353,7 +359,7 @@ pub struct LoaMaterialityReport {
     pub material_vital_alert: bool,
 }
 
-/// Avalia execução por função da LOA separando transparência total da regra material `>= 5%` (`DEC-014`).
+/// Evaluates LOA execution by function, separating full transparency from the `>= 5%` materiality rule (`DEC-014`).
 #[must_use]
 pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMaterialityReport {
     let total_authorized_cents: i128 = functions
@@ -385,7 +391,7 @@ pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMate
         let budget_share_ppm = i64::try_from((auth * i128::from(SCALE)) / total_authorized_cents)
             .unwrap_or(SCALE)
             .clamp(0, SCALE);
-        // >= 5% da dotação total (exato sem float: auth * 20 >= total)
+        // >= 5% of total authorized budget (exact float-free: auth * 20 >= total)
         let is_material = auth.saturating_mul(20) >= total_authorized_cents;
 
         let candidate = LoaFunctionSummary {
@@ -424,7 +430,7 @@ pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMate
     }
 }
 
-/// Faixa de incerteza conjunta de um eixo da Tríade Nuclear para propagação de mínimo (`08:232`, `DEC-041`).
+/// Joint uncertainty band for a Nuclear Triad axis used for minimum propagation (`08:232`, `DEC-041`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AxisBand {
     pub axis: &'static str,
@@ -433,7 +439,7 @@ pub struct AxisBand {
     pub floor_breached: bool,
 }
 
-/// Diagnóstico de intervalo da dobra de Leontief sob incerteza ou sobreposição entre eixos (`DEC-041`).
+/// Interval diagnosis of the Leontief fold under uncertainty or cross-axis overlap (`DEC-041`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriadBandDiagnosis {
     pub min_lo_ppm: Option<i64>,
@@ -444,7 +450,7 @@ pub struct TriadBandDiagnosis {
     pub inverted_axes: Vec<&'static str>,
 }
 
-/// Propaga bandas `[min lo_k, min hi_k]` sem ocultar sobreposição, inversão nem rebaixar pisos individuais (`DEC-041`, `DEC-157`).
+/// Propagates `[min lo_k, min hi_k]` bands without hiding overlap, inversion, or lowering individual floors (`DEC-041`, `DEC-157`).
 #[must_use]
 pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
     if bands.is_empty() {
@@ -497,7 +503,7 @@ pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
         min_hi = min_hi.min(b.hi_ppm);
     }
 
-    // Todos os eixos cuja extremidade inferior entra no intervalo `[min_lo, min_hi]` podem ser o verdadeiro mínimo.
+    // Every axis whose lower bound falls into `[min_lo, min_hi]` may be the true minimum.
     let overlapping: Vec<&'static str> = bands
         .iter()
         .filter(|b| b.lo_ppm <= min_hi)
@@ -515,58 +521,58 @@ pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
     }
 }
 
-/// Entrada 100% inteira para o 2º Índice Transparente (Resultado & Transparência Oficial).
+/// 100% integer input for the 2nd Transparent Index (Official Outcomes & Transparency).
 ///
-/// Política Zero Dado Sintético + Codd 4-estados:
-/// - `pending_connectors`, `unavailable_sources`, `measured_zero_sources` e
-///   `inapplicable_sources` NUNCA penalizam o ente público.
-/// - Apenas `entity_omissions_verified` gera penalidade explícita de opacidade.
+/// Zero Synthetic Data Policy + 4-state Codd:
+/// - `pending_connectors`, `unavailable_sources`, `measured_zero_sources`, and
+///   `inapplicable_sources` NEVER penalize the public entity.
+/// - Only `entity_omissions_verified` generates an explicit opacity penalty.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OfficialOutcomeInput {
-    /// IDEB anos iniciais (0.0..=10.0) em décimos (ex.: 5.5 -> 55).
+    /// IDEB early years (0.0..=10.0) in tenths (e.g., 5.5 -> 55).
     pub ideb_anos_iniciais_x10: Option<i64>,
-    /// IDEB anos finais (0.0..=10.0) em décimos (ex.: 4.9 -> 49).
+    /// IDEB late years (0.0..=10.0) in tenths (e.g., 4.9 -> 49).
     pub ideb_anos_finais_x10: Option<i64>,
-    /// Meta normativa INEP/PNE para IDEB anos iniciais em décimos (ex.: 60 = 6.0; None usa 10.0).
+    /// Normative INEP/PNE target for IDEB early years in tenths (e.g., 60 = 6.0; None uses 10.0).
     pub ideb_anos_iniciais_target_x10: Option<i64>,
-    /// Meta normativa INEP/PNE para IDEB anos finais em décimos (ex.: 55 = 5.5; None usa 10.0).
+    /// Normative INEP/PNE target for IDEB late years in tenths (e.g., 55 = 5.5; None uses 10.0).
     pub ideb_anos_finais_target_x10: Option<i64>,
-    /// Taxa de mortalidade infantil (óbitos/1.000 NV) em centésimos (ex.: 10.93 -> 1093).
+    /// Infant mortality rate (deaths per 1,000 live births) in hundredths (e.g., 10.93 -> 1093).
     pub infant_mortality_x100: Option<i64>,
-    /// Sinaliza baixa estabilidade amostral (< 100 nascidos vivos), suprimindo alerta crítico
-    /// falso por volatilidade pontual de mortalidade infantil em pequenos municípios.
+    /// Signals low sample stability (< 100 live births), suppressing false critical
+    /// infant-mortality alerts caused by small-municipality point volatility.
     pub small_live_births_lt_100: bool,
-    /// Saneamento adequado (%) em décimos (ex.: 79.4% -> 794).
+    /// Adequate sanitation (%) in tenths (e.g., 79.4% -> 794).
     pub sanitation_pct_x10: Option<i64>,
-    /// Taxa de alfabetização (%) em décimos (ex.: 94.5% -> 945).
+    /// Literacy rate (%) in tenths (e.g., 94.5% -> 945).
     pub literacy_pct_x10: Option<i64>,
-    /// Execução orçamentária da LOA (pago/autorizado) em ppm (`0..=1_000_000`).
+    /// LOA budget execution (paid/authorized) in ppm (`0..=1_000_000`).
     pub loa_execution_ppm: Option<i64>,
-    /// Cobertura de equipamentos públicos SUS/CNES por 100 mil hab. em centésimos (25,00 -> 2500).
+    /// Public SUS/CNES health facility coverage per 100k population in hundredths (25.00 -> 2500).
     pub cnes_per_100k_x100: Option<i64>,
-    /// Cobertura de escolas/creches públicas por 10 mil jovens (0–17) em centésimos (20,00 -> 2000).
+    /// Public schools/daycare coverage per 10k youth (ages 0–17) in hundredths (20.00 -> 2000).
     pub schools_per_10k_youth_x100: Option<i64>,
-    /// Cobertura de proveniência oficial auditável em ppm (zero penalidade para `pending`/`unavailable`).
+    /// Auditable official provenance coverage in ppm (zero penalty for `pending`/`unavailable`).
     pub official_provenance_coverage_ppm: Option<i64>,
-    /// Transparência de contratos PNCP em ppm (`SCALE` se ingerido/zero-medido, `None` se pendente).
+    /// PNCP contract transparency in ppm (`SCALE` if ingested/measured zero, `None` if pending).
     pub pncp_transparency_ppm: Option<i64>,
-    /// Espaços públicos de cultura & esporte por 100 mil hab. em centésimos (10,00 -> 1000).
+    /// Public culture & sports spaces per 100k population in hundredths (10.00 -> 1000).
     pub cultural_sports_per_100k_x100: Option<i64>,
-    /// Fontes oficiais efetivamente ingeridas.
+    /// Official sources actually ingested.
     pub ingested_sources: u32,
-    /// Omissões verificadas do ente público (única origem de penalidade de opacidade).
+    /// Verified public-entity omissions (sole source of opacity penalty).
     pub entity_omissions_verified: u32,
-    /// Conectores ainda pendentes no Capiba (não penalizam o ente).
+    /// Connectors still pending in Capiba (never penalize the entity).
     pub pending_connectors: u32,
-    /// Fontes externas temporariamente indisponíveis (não penalizam o ente).
+    /// External sources temporarily unavailable (never penalize the entity).
     pub unavailable_sources: u32,
-    /// Fontes medidas legitimamente com valor zero (`0 != missing`, não penalizam).
+    /// Sources legitimately measured with value zero (`0 != missing`, never penalize).
     pub measured_zero_sources: u32,
-    /// Fontes estruturalmente inaplicáveis (`CoddValue::Inapplicable`, não penalizam).
+    /// Structurally inapplicable sources (`CoddValue::Inapplicable`, never penalize).
     pub inapplicable_sources: u32,
 }
 
-/// Resultado determinístico do 2º Índice Transparente (Resultado & Transparência Oficial).
+/// Deterministic output of the 2nd Transparent Index (Official Outcomes & Transparency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfficialOutcomeScore {
     pub base_outcome_ppm: Option<i64>,
@@ -578,12 +584,12 @@ pub struct OfficialOutcomeScore {
     pub verdict_code: &'static str,
     pub binding_axis: Option<&'static str>,
     pub binding_axis_inconclusive: bool,
-    /// `true` somente quando os três eixos compartilham calibração OLC ancorada (`Cap. 41 §6`).
+    /// `true` only when all three axes share anchored OLC calibration (`Ch. 41 §6`).
     pub olc_calibrated: bool,
     pub s_vital_ppm: Option<i64>,
     pub s_epi_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
-    /// Déficits nativos não-agregados frente ao piso moderado (`500_000` ppm) por eixo (`Cap. 41 §6`).
+    /// Unaggregated native shortfalls against the moderate floor (`500_000` ppm) per axis (`Ch. 41 §6`).
     pub vital_shortfall_ppm: Option<i64>,
     pub epistemic_shortfall_ppm: Option<i64>,
     pub governance_shortfall_ppm: Option<i64>,
@@ -618,29 +624,29 @@ fn min_present<I: IntoIterator<Item = Option<i64>>>(items: I) -> Option<i64> {
     best
 }
 
-/// Computa o 2º Índice Transparente (Resultado & Transparência Oficial) em aritmética 100% inteira
-/// via dobra de Leontief em 3 eixos não-compensáveis (`vital`, `epistemic`, `governance`).
+/// Computes the 2nd Transparent Index (Official Outcomes & Transparency) in 100% integer arithmetic
+/// via a Leontief fold across 3 non-compensable axes (`vital`, `epistemic`, `governance`).
 ///
-/// Regras:
-/// 1. Normaliza cada indicador real presente para `0..=SCALE` (`1_000_000`).
-/// 2. `s_vital_ppm` = mínimo dos indicadores vitais presentes (`infant_mortality`, `sanitation`, `cnes_per_100k`).
-/// 3. `s_epi_ppm` = mínimo dos indicadores epistêmicos presentes (`ideb_iniciais`, `ideb_finais`, `literacy`, `schools_per_10k_youth`, `official_provenance_coverage`).
-/// 4. `s_gov_ppm` = `min(loa_execution, pncp_transparency, cultural_sports_per_100k) - opacity_penalty_ppm` (truncado `>= 0`).
-///    Se nenhum indicador de governança estiver auditado, `s_gov_ppm` permanece `None` (sem dado sintético)
-///    e a penalidade incide explicitamente sobre `final_score_ppm` sem apagar os eixos `vital` e `epistemic`.
-/// 5. Co-diagnóstico não-colapsável: `opacity_alert == true` NUNCA sobrescreve `"critical_outcomes"`
-///    quando `final_score_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM` ou `critical_vital_alert == true`.
+/// Rules:
+/// 1. Normalizes each present real indicator to `0..=SCALE` (`1_000_000`).
+/// 2. `s_vital_ppm` = minimum of present vital indicators (`infant_mortality`, `sanitation`, `cnes_per_100k`).
+/// 3. `s_epi_ppm` = minimum of present epistemic indicators (`ideb_early_years`, `ideb_late_years`, `literacy`, `schools_per_10k_youth`, `official_provenance_coverage`).
+/// 4. `s_gov_ppm` = `min(loa_execution, ...) - opacity_penalty_ppm` (clamped `>= 0`).
+///    If no governance indicator is audited, `s_gov_ppm` remains `None` (no synthetic data)
+///    and the penalty is applied explicitly to `final_score_ppm` without erasing `vital` and `epistemic`.
+/// 5. Non-collapsible co-diagnosis: `opacity_alert == true` NEVER overwrites `"critical_outcomes"`
+///    when `final_score_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM` or `critical_vital_alert == true`.
 pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialOutcomeScore {
     let mut count: u32 = 0;
 
-    let ideb_ai_norm = input.ideb_anos_iniciais_x10.map(|v| {
+    let ideb_early_norm = input.ideb_anos_iniciais_x10.map(|v| {
         count = count.saturating_add(1);
         match input.ideb_anos_iniciais_target_x10.filter(|&t| t > 0) {
             Some(target) => (v.clamp(0, target).saturating_mul(SCALE)) / target,
             None => v.clamp(0, 100).saturating_mul(SCALE / 100),
         }
     });
-    let ideb_af_norm = input.ideb_anos_finais_x10.map(|v| {
+    let ideb_late_norm = input.ideb_anos_finais_x10.map(|v| {
         count = count.saturating_add(1);
         match input.ideb_anos_finais_target_x10.filter(|&t| t > 0) {
             Some(target) => (v.clamp(0, target).saturating_mul(SCALE)) / target,
@@ -684,9 +690,9 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         count = count.saturating_add(1);
         v.clamp(0, SCALE)
     });
-    // `pncp_transparency_ppm` (binário 1M/None) e `cultural_sports_per_100k_x100` (cadastro
-    // colaborativo esparso `mapas_culturais`) ficam apenas em diagnósticos/proveniência para
-    // não distorcer `s_gov_ppm` nem fabricar 100% de governança quando a LOA está ausente.
+    // `pncp_transparency_ppm` (binary 1M/None) and `cultural_sports_per_100k_x100` (sparse
+    // collaborative `mapas_culturais` registry) stay in diagnostics/provenance only so they never
+    // distort `s_gov_ppm` or fabricate 100% governance when LOA is absent.
     let _pncp_diag = input.pncp_transparency_ppm;
     let _cultural_diag = input.cultural_sports_per_100k_x100;
 
@@ -700,8 +706,8 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
 
     let s_vital_ppm = min_present([mort_norm, sanitation_norm, cnes_norm]);
     let s_epi_ppm = min_present([
-        ideb_ai_norm,
-        ideb_af_norm,
+        ideb_early_norm,
+        ideb_late_norm,
         literacy_norm,
         schools_norm,
         provenance_cov_norm,
@@ -711,9 +717,9 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
 
     let base_outcome_ppm = min_present([s_vital_ppm, s_epi_ppm, base_gov_ppm]);
 
-    // Dobra de Leontief pós-opacidade sobre os eixos presentes.
-    // Se LOA estiver ausente e houver penalidade de opacidade > 0, aplicamos a penalidade
-    // explicitamente sobre o mínimo dos eixos presentes sem fabricar LOA sintética.
+    // Post-opacity Leontief fold over present axes.
+    // If LOA is absent and opacity_penalty_ppm > 0, apply the penalty explicitly
+    // to the minimum of present axes without fabricating synthetic LOA.
     let mut binding_axis: Option<&'static str> = None;
     let mut final_min: Option<i64> = None;
     let mut tied_min_axes: usize = 0;
@@ -791,24 +797,24 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
     }
 }
 
-/// Entrada 100% inteira (zero float, Codd 4-estados) para o Selo de Carga Estrutural.
+/// 100% integer input (float-free, 4-state Codd) for the Structural Load Seal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StructuralLoadInput {
-    /// Habitantes por Conselho Tutelar em centésimos (`100_000.0` -> `10_000_000`).
+    /// Residents per Tutelary Council in hundredths (`100_000.0` -> `10_000_000`).
     pub hab_por_ct_x100: Option<i64>,
-    /// Cobertura da rede de proteção em centésimos de % (`65.0%` -> `6_500`).
+    /// Protection network coverage in hundredths of % (`65.0%` -> `6_500`).
     pub cobertura_pct_x100: Option<i64>,
-    /// População total do território em habitantes inteiros (`> 0`).
+    /// Total territory population in integer residents (`> 0`).
     pub population_total: Option<i64>,
-    /// Contagem de equipamentos públicos conhecidos (`None` se Eixo B não ingerido e contagem 0).
+    /// Known public facilities count (`None` if Axis B is not ingested and count is 0).
     pub facilities_count: Option<i64>,
-    /// Valor autorizado na LOA em centavos inteiros (`> 0`).
+    /// LOA authorized budget in integer cents (`> 0`).
     pub loa_authorized_cents: Option<i64>,
-    /// Valor pago na LOA em centavos inteiros.
+    /// LOA paid budget in integer cents.
     pub loa_paid_cents: Option<i64>,
 }
 
-/// Saída determinística inteira para o Selo de Carga Estrutural (`v_struct` × `v_op`).
+/// Deterministic integer output for the Structural Load Seal (`v_struct` × `v_op`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructuralLoadMetrics {
     pub level: &'static str,
@@ -820,9 +826,9 @@ pub struct StructuralLoadMetrics {
     pub loa_authorized_per_capita_cents: Option<i64>,
 }
 
-/// Calcula `v_struct` e `v_op` em ponto fixo (`SCALE = 1_000_000`, zero float),
-/// preservando estritamente `None` (Codd `ApplicableUnknown`) quando LOA ou Eixo B
-/// ainda não foram ingeridos.
+/// Computes `v_struct` and `v_op` in fixed-point (`SCALE = 1_000_000`, zero float),
+/// strictly preserving `None` (Codd `ApplicableUnknown`) when LOA or Axis B
+/// has not yet been ingested.
 #[must_use]
 pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> StructuralLoadMetrics {
     let loa_execution_ppm = match (input.loa_authorized_cents, input.loa_paid_cents) {
@@ -841,7 +847,7 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
         _ => None,
     };
 
-    // Ramo piloto (CONANDA / rede de proteção): usa exatamente aritmética inteira
+    // Pilot branch (CONANDA / protection network): exact integer arithmetic
     if input.hab_por_ct_x100.is_some() || input.cobertura_pct_x100.is_some() {
         let mut v_struct: i64 = 0;
         if let Some(h) = input.hab_por_ct_x100
@@ -886,7 +892,7 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
         };
     }
 
-    // Ramo nacional: Codd estrito — sem equipamentos conhecidos nem LOA per capita -> v_struct_ppm = None
+    // National branch: strict Codd — without known facilities or per-capita LOA -> v_struct_ppm = None
     let facilities_per_100k_x100 = match (input.facilities_count, input.population_total) {
         (Some(fc), Some(pop)) if pop > 0 => {
             let num = i128::from(fc.max(0)).saturating_mul(10_000_000);
@@ -984,7 +990,7 @@ mod tests {
         );
         assert_eq!(m.spread_ppm, Some(700_000));
 
-        // Sem sinais abertos no SLA (restante fechado sem resolução), o colapso não-censurado dispara.
+        // Without open signals within SLA (remaining closed without resolution), uncensored collapse fires.
         let closed_collapse = compute_anti_shadow_reputation(ReputationInput {
             total_signals: 10,
             eligible_signals: 10,
@@ -1036,14 +1042,14 @@ mod tests {
         assert_eq!(m.response_integrity_ppm, None);
         assert_eq!(m.response_integrity_codd(), CoddValue::ApplicableUnknown);
         assert_eq!(m.integrity_verdict, ReputationVerdict::InsufficientData);
-        // Piso de Leontief sobre os eixos presentes: min(800_000, 1_000_000) = 800_000,
-        // mas Decisão Normativa 2-A limita teto a Boundary enquanto responses_total == 0 (A-mark).
+        // Leontief floor over present axes: min(800_000, 1_000_000) = 800_000,
+        // but Normative Decision 2-A caps ceiling at Boundary while responses_total == 0 (A-mark).
         assert_eq!(m.leontief_floor_ppm, Some(800_000));
         assert_eq!(m.binding_axis, Some(ReputationAxis::ResolutionConfirmed));
         assert_eq!(m.spread_ppm, Some(200_000));
         assert_eq!(m.verdict, ReputationVerdict::Boundary);
 
-        // Quando há colapso real (< 450_000) com zero respostas, mantém Collapse (não mascara)
+        // When there is a real collapse (< 450_000) with zero responses, preserve Collapse (do not mask)
         let collapsed = compute_anti_shadow_reputation(ReputationInput {
             total_signals: 5,
             eligible_signals: 5,
@@ -1060,7 +1066,7 @@ mod tests {
 
     #[test]
     fn structural_load_metrics_respects_codd_and_zero_float() {
-        // Sem Eixo B ingerido e sem LOA -> tudo unknown/None (nunca v_struct=100% nem v_op=0)
+        // Without Axis B ingested and without LOA -> everything unknown/None (never v_struct=100% or v_op=0)
         let missing_all = compute_structural_load_metrics(&StructuralLoadInput {
             population_total: Some(100_000),
             facilities_count: None,
@@ -1073,7 +1079,7 @@ mod tests {
         assert_eq!(missing_all.v_struct_ppm, None);
         assert_eq!(missing_all.v_op_ppm, None);
 
-        // Eixo B ingerido com 0 equipamentos e sem LOA -> v_struct conhecido, v_op continua None
+        // Axis B ingested with 0 facilities and no LOA -> v_struct known, v_op stays None
         let axis_b_zero_only = compute_structural_load_metrics(&StructuralLoadInput {
             population_total: Some(160_000),
             facilities_count: Some(0),
@@ -1085,7 +1091,7 @@ mod tests {
         assert_eq!(axis_b_zero_only.v_struct_ppm, Some(1_000_000));
         assert_eq!(axis_b_zero_only.v_op_ppm, None);
 
-        // Ramo piloto sem LOA -> v_struct conhecido e v_op = None (nunca Some(0))
+        // Pilot branch without LOA -> v_struct known and v_op = None (never Some(0))
         let pilot_no_loa = compute_structural_load_metrics(&StructuralLoadInput {
             hab_por_ct_x100: Some(15_000_000),
             cobertura_pct_x100: Some(8_000),
@@ -1146,7 +1152,7 @@ mod tests {
 
     #[test]
     fn official_outcome_leontief_fold_prevents_compensatory_masking_and_co_diagnoses_opacity() {
-        // Caso 1: IDEB/alfabetização/LOA altos, porém mortalidade infantil crítica -> NÃO compensa e opacidade NÃO sobrescreve!
+        // Case 1: High IDEB/literacy/LOA, but critical infant mortality -> NO compensation and opacity does NOT overwrite!
         let critical_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(85),
             ideb_anos_finais_x10: Some(80),
@@ -1155,7 +1161,7 @@ mod tests {
             literacy_pct_x10: Some(950),
             loa_execution_ppm: Some(900_000),
             ingested_sources: 6,
-            entity_omissions_verified: 2, // 240_000 ppm de opacidade
+            entity_omissions_verified: 2, // 240_000 ppm opacity penalty
             ..OfficialOutcomeInput::default()
         });
         assert_eq!(critical_with_opacity.s_vital_ppm, Some(300_000));
@@ -1167,7 +1173,7 @@ mod tests {
         assert!(critical_with_opacity.opacity_alert);
         assert_eq!(critical_with_opacity.verdict_code, "critical_outcomes");
 
-        // Caso 2: Resultados bons, porém 1 omissão verificada rebaixa governança sem ser crítico -> opacity_penalized
+        // Case 2: Strong outcomes, but 1 verified omission degrades governance without becoming critical -> opacity_penalized
         let healthy_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(80),
             ideb_anos_finais_x10: Some(78),
@@ -1186,7 +1192,7 @@ mod tests {
         assert!(healthy_with_opacity.opacity_alert);
         assert_eq!(healthy_with_opacity.verdict_code, "opacity_penalized");
 
-        // Caso 3: LOA ausente + opacidade > 0 não apaga s_vital_ppm / s_epi_ppm
+        // Case 3: Absent LOA + opacity > 0 does not erase s_vital_ppm / s_epi_ppm
         let missing_loa_with_opacity = compute_official_outcome_index(&OfficialOutcomeInput {
             infant_mortality_x100: Some(1000), // 750_000
             sanitation_pct_x10: Some(800),     // 800_000 -> vital = 750_000
@@ -1286,7 +1292,7 @@ mod tests {
         assert_eq!(low_cnes_high_sanitation.verdict_code, "critical_outcomes");
         assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 7);
 
-        // Cadastro cultural esparso não derruba s_gov_ppm e PNCP binário sem LOA não fabrica 100%.
+        // Sparse cultural registry does not drag down s_gov_ppm, and binary PNCP without LOA does not fabricate 100%.
         let low_culture_keeps_loa_gov = compute_official_outcome_index(&OfficialOutcomeInput {
             infant_mortality_x100: Some(800),
             ideb_anos_iniciais_x10: Some(80),
@@ -1312,9 +1318,9 @@ mod tests {
             "binary pncp_transparency_ppm without LOA must not fabricate 100% governance"
         );
 
-        // Baixa estabilidade (<100 nascidos vivos) suprime falso critical_vital_alert por mortalidade
+        // Low sample stability (<100 live births) suppresses false mortality critical_vital_alert
         let small_births_suppressed = compute_official_outcome_index(&OfficialOutcomeInput {
-            infant_mortality_x100: Some(3_000), // 30/1k por amostra mínima
+            infant_mortality_x100: Some(3_000), // 30/1k from minimal sample
             small_live_births_lt_100: true,
             sanitation_pct_x10: Some(850),
             ..OfficialOutcomeInput::default()
@@ -1322,7 +1328,7 @@ mod tests {
         assert!(!small_births_suppressed.critical_vital_alert);
         assert_eq!(small_births_suppressed.s_vital_ppm, Some(850_000));
 
-        // Mesmo com <100 nascidos vivos, saneamento crítico ainda dispara critical_vital_alert
+        // Even with <100 live births, critical sanitation still triggers critical_vital_alert
         let small_births_low_san = compute_official_outcome_index(&OfficialOutcomeInput {
             infant_mortality_x100: Some(3_000),
             small_live_births_lt_100: true,
@@ -1458,7 +1464,7 @@ mod tests {
     fn ideb_target_anchor_scales_against_pne_or_municipal_target() {
         let pne_scaled = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(58),
-            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10),
+            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_EARLY_YEARS_TARGET_X10),
             ..OfficialOutcomeInput::default()
         });
         assert_eq!(pne_scaled.s_epi_ppm, Some(966_666));
@@ -1466,7 +1472,7 @@ mod tests {
 
         let exceeded_target = compute_official_outcome_index(&OfficialOutcomeInput {
             ideb_anos_iniciais_x10: Some(65),
-            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_ANOS_INICIAIS_TARGET_X10),
+            ideb_anos_iniciais_target_x10: Some(PNE_IDEB_EARLY_YEARS_TARGET_X10),
             ..OfficialOutcomeInput::default()
         });
         assert_eq!(exceeded_target.s_epi_ppm, Some(SCALE));
@@ -1475,9 +1481,9 @@ mod tests {
     #[test]
     fn official_outcome_discloses_uncalibrated_olc_and_native_shortfalls() {
         let score = compute_official_outcome_index(&OfficialOutcomeInput {
-            sanitation_pct_x10: Some(350),   // 350_000 -> déficit 150_000
-            literacy_pct_x10: Some(620),     // 620_000 -> déficit 0
-            loa_execution_ppm: Some(410_000), // 410_000 -> déficit 90_000
+            sanitation_pct_x10: Some(350),   // 350_000 -> shortfall 150_000
+            literacy_pct_x10: Some(620),     // 620_000 -> shortfall 0
+            loa_execution_ppm: Some(410_000), // 410_000 -> shortfall 90_000
             ..OfficialOutcomeInput::default()
         });
         assert!(!score.olc_calibrated);
@@ -1506,7 +1512,7 @@ mod tests {
         assert_eq!(within_sla.verdict, ReputationVerdict::Boundary);
         assert_eq!(within_sla.resolution_verdict, ReputationVerdict::Boundary);
 
-        // Quando SLA vence (>50% vencidos), o colapso real dispara normalmente.
+        // When SLA expires (>50% overdue), true collapse fires as expected.
         let expired = compute_anti_shadow_reputation(ReputationInput {
             total_signals: 5,
             eligible_signals: 5,

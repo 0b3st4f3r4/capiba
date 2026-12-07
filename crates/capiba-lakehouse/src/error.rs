@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Tipos de erro do Lakehouse Estocológico (`capiba-lakehouse`).
+//! Error types for the Stochological Lakehouse (`capiba-lakehouse`).
 
 use capiba_core::privacy::PrivacyViolation;
 use capiba_store::error::StoreError;

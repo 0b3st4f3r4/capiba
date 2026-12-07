@@ -1,6 +1,6 @@
-//! Detector determinístico de Divergência Financeira × Campo e Sistema 3* (Silêncio de Alto Valor).
+//! Deterministic Financial vs. Field Divergence and System 3* (High-Value Silence) detector.
 //!
-//! Todos os valores monetários em centavos inteiros (`i64`) e razões em `ppm` (`SCALE = 1_000_000`).
+//! All monetary values are integer cents (`i64`) and ratios are in `ppm` (`SCALE = 1_000_000`).
 
 use alloc::format;
 use alloc::string::String;
@@ -9,14 +9,14 @@ use alloc::vec::Vec;
 use crate::reputation::{SCALE, ppm_to_tenths_pct};
 use crate::sha256::sha256_hex;
 
-pub const HIGH_PAID_RATIO_PPM: i64 = 600_000;        // >= 60% pago
-pub const HIGH_AMENDMENT_RATIO_PPM: i64 = 150_000;   // >= 15% aditivo
-pub const HIGH_VALUE_SILENCE_CENTS: i64 = 50_000_000; // R$ 500.000,00
-pub const MIN_HIGH_VALUE_SILENCE_CENTS: i64 = 5_000_000; // R$ 50.000,00
+pub const HIGH_PAID_RATIO_PPM: i64 = 600_000;        // >= 60% paid
+pub const HIGH_AMENDMENT_RATIO_PPM: i64 = 150_000;   // >= 15% amendment
+pub const HIGH_VALUE_SILENCE_CENTS: i64 = 50_000_000; // R$ 500,000.00
+pub const MIN_HIGH_VALUE_SILENCE_CENTS: i64 = 5_000_000; // R$ 50,000.00
 pub const MIN_CONTRACTS_FOR_CONCENTRATION: usize = 5;
-pub const DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM: i64 = 50_000; // 5% sorteio auditável abaixo do corte
+pub const DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM: i64 = 50_000; // 5% auditable draw below threshold
 
-/// Participação de concentração (`C1` / `C3`) em pontos por milhão, condicionada a `n >= 5` (`DEC-017`).
+/// Concentration share (`C1` / `C3`) in parts per million, gated on `n >= 5` (`DEC-017`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcentrationShares {
     pub c1_ppm: i64,
@@ -25,8 +25,8 @@ pub struct ConcentrationShares {
     pub total_cents: i64,
 }
 
-/// Calcula `C1` e `C3` inteiros em ppm para contratos de uma jurisdição, retornando `None` quando
-/// `n < 5` ou soma total `<= 0` para evitar concentração ilusória em amostra minúscula (`DEC-017`).
+/// Computes integer `C1` and `C3` concentration shares in ppm for contracts in a jurisdiction,
+/// returning `None` when `n < 5` or total sum `<= 0` to prevent illusory concentration on tiny samples (`DEC-017`).
 #[must_use]
 pub fn compute_concentration_shares_ppm(values_cents: &[i64]) -> Option<ConcentrationShares> {
     let positives: Vec<i64> = values_cents.iter().copied().filter(|&v| v > 0).collect();
@@ -50,8 +50,8 @@ pub fn compute_concentration_shares_ppm(values_cents: &[i64]) -> Option<Concentr
     })
 }
 
-/// Seleção aleatória determinística e auditável por época para *spot-checks* S3* abaixo do corte
-/// contra *threshold bunching* (`DEC-036`, `07:213`). Reprodutível por qualquer auditor externo.
+/// Deterministic, auditable per-epoch random selection for below-threshold S3* spot-checks
+/// against threshold bunching (`DEC-036`, `07:213`). Reproducible by any external auditor.
 #[must_use]
 pub fn is_s3star_random_spot_check(
     contract_id: &str,
@@ -74,9 +74,9 @@ pub fn is_s3star_random_spot_check(
     bucket < (rate as u64)
 }
 
-/// Resolve o limiar efetivo de silêncio de alto valor (Sistema 3*) em centavos a partir da
-/// LOA municipal autorizada (0,5% clamped entre R$ 50 mil e R$ 500 mil), com fallback por
-/// faixa populacional IBGE e piso nacional padrão de R$ 500 mil.
+/// Resolves the effective high-value silence threshold (System 3*) in cents from the authorized
+/// municipal LOA (0.5% clamped between R$ 50k and R$ 500k), with fallback to IBGE population band
+/// and a R$ 500k national default floor.
 #[must_use]
 pub fn effective_high_value_silence_cents(
     municipal_loa_authorized_cents: Option<i64>,
@@ -185,8 +185,8 @@ pub fn evaluate_contract_audit_with_disbursement(
     evaluate_contract_audit_with_reopen(input, silence_threshold_cents, disbursement, false)
 }
 
-/// Avalia auditoria contratual considerando estado de desembolso e eventual reabertura Sistema 3*
-/// após novo aditivo ou pagamento posterior à última vistoria regular (`DEC-048`).
+/// Evaluates contract audit considering disbursement state and any System 3* reopening
+/// triggered by a new amendment or payment after the last regular field audit (`DEC-048`).
 pub fn evaluate_contract_audit_with_reopen(
     input: ContractAuditInput,
     silence_threshold_cents: i64,
@@ -433,7 +433,7 @@ mod tests {
             field_audits_count: 0,
             field_audit_irregularities: 0,
         };
-        // Fonte medida (ex.: TCE/LicitaCon/SICONFI) com paid=0 não deve ser rotulada como UnknownSourceOmitted
+        // Measured source (e.g., TCE/LicitaCon/SICONFI) with paid=0 must not be labeled UnknownSourceOmitted
         let measured_zero = evaluate_contract_audit(input);
         assert_eq!(
             measured_zero.paid_disbursement_state,
@@ -441,7 +441,7 @@ mod tests {
         );
         assert!(!measured_zero.capital_divergence_alert);
 
-        // Fonte com desembolso omitido (ex.: PNCP) recebe Explicit UnknownSourceOmitted
+        // Source with omitted disbursement (e.g., PNCP) receives explicit UnknownSourceOmitted
         let pncp = evaluate_contract_audit_with_disbursement(
             input,
             HIGH_VALUE_SILENCE_CENTS,

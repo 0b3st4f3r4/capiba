@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Diagnósticos determinísticos zero-float para a camada Ouro do Lakehouse (`DEC-036(a)`, `DEC-037(c)`):
-//! - Seleção aleatória auditável (hash determinístico por época) de contratos abaixo do corte S3* (`spot-checks`).
-//! - Detecção de possível fracionamento contratual acumulado abaixo do corte (`(cnpj, órgão, domínio, ano)`).
-//! - Métrica diagnóstica de *bunching* na banda `[80%..120%]` do limiar S3* (com quórum Codd `n >= 5`).
-//! - Decomposição de Murphy (1973) do escore de Brier (`REL - RES + UNC`) para calibração de alertas binários S3*.
+//! Deterministic zero-float diagnostics for the Lakehouse Gold layer (`DEC-036(a)`, `DEC-037(c)`):
+//! - Auditable random selection (per-epoch deterministic hash) of below-threshold S3* contracts (`spot-checks`).
+//! - Detection of potential cumulative contract splitting below the threshold (`(cnpj, authority, domain, year)`).
+//! - Diagnostic bunching metric in the `[80%..120%]` band around the S3* threshold (with Codd quorum `n >= 5`).
+//! - Murphy (1973) decomposition of the Brier score (`REL - RES + UNC`) for S3* binary alert calibration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LakehouseResult;
 
 pub const DEFAULT_SPOT_CHECK_RATE_PPM: i64 = DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM;
-/// Quórum mínimo para snapshot descritivo de *bunching* (`DEC-071`, reduzindo falso positivo sob H0 de 18,75% em n=5 para 5,77% em n=20).
+/// Minimum quorum for descriptive bunching snapshot (`DEC-071`, reducing false positives under H0 from 18.75% at n=5 to 5.77% at n=20).
 pub const BUNCHING_MIN_QUORUM: usize = 20;
 pub const BUNCHING_ALERT_SHARE_PPM: i64 = 700_000;
 
@@ -76,7 +76,7 @@ pub struct ThresholdBunchingReport {
     pub evaluated_band_n: usize,
     pub just_below_n: usize,
     pub just_above_n: usize,
-    /// `None` quando `evaluated_band_n < min_quorum` (Codd `ApplicableUnknown`).
+    /// `None` when `evaluated_band_n < min_quorum` (Codd `ApplicableUnknown`).
     pub just_below_share_ppm: Option<i64>,
     pub bunching_alert: bool,
     pub min_quorum: usize,
@@ -116,7 +116,7 @@ pub struct MurphyBrierReport {
     #[serde(default)]
     pub rounding_residual_ppm: i64,
     pub low_sample_warning: bool,
-    /// Metadado puramente descritivo (não altera a fórmula de Murphy): `true` quando todas as previsões observadas pertencem a `{0, SCALE}`.
+    /// Purely descriptive metadata (does not alter Murphy's formula): `true` when all observed forecasts belong to `{0, SCALE}`.
     #[serde(default)]
     pub binary_alert_regime: bool,
     #[serde(default)]
@@ -132,8 +132,8 @@ pub struct MurphyBrierReport {
     /// `true` iff `brier_ppm < uncertainty_ppm && resolution_ppm > 0` (Brake 1, `48:151`).
     #[serde(default)]
     pub beats_climatology: bool,
-    /// Escore de Brier restrito exclusivamente aos sorteios aleatórios S3* (`is_spot_check`), evitando contaminação por seleção direcionada (`48:317`).
-    /// Suprimido (`None`) quando `spot_check_n < 10 && spot_check_positive_n == 0` (`DEC-115`).
+    /// Brier score restricted exclusively to random S3* spot-checks (`is_spot_check`), avoiding contamination from targeted selection (`48:317`).
+    /// Suppressed (`None`) when `spot_check_n < 10 && spot_check_positive_n == 0` (`DEC-115`).
     #[serde(default)]
     pub spot_check_brier_ppm: Option<i64>,
     #[serde(default)]
@@ -155,7 +155,7 @@ pub struct MurphyBrierReport {
 }
 
 impl MurphyBrierReport {
-    /// Marca que os rótulos/sorteios S3* deste relatório foram reconstruídos *ex post* (`DEC-123`).
+    /// Marks that S3* labels/spot-checks in this report were reconstructed *ex post* (`DEC-123`).
     #[must_use]
     pub const fn with_reconstructed_ex_post(mut self, reconstructed: bool) -> Self {
         self.spot_check_reconstructed_ex_post = reconstructed;
@@ -193,8 +193,8 @@ pub struct GoldDiagnosticsReport {
     pub unattributed_authority_unit_contracts_n: usize,
 }
 
-/// Cota superior exata de zero-eventos com 95% de confiança: `round((1 - 0.05^(1/n)) * 1_000_000)` para `n = 1..=30`,
-/// usando limite inteiro de Regra dos Três (`min(SCALE, round(3_000_000 / n))`) para `n > 30`.
+/// Exact zero-event 95% confidence upper bound: `round((1 - 0.05^(1/n)) * 1_000_000)` for `n = 1..=30`,
+/// using the Rule-of-Three integer bound (`min(SCALE, round(3_000_000 / n))`) for `n > 30`.
 const ZERO_EVENT_UPPER_LUT_PPM: [i64; 30] = [
     950_000, 776_393, 631_597, 527_129, 450_720, 393_038, 348_164, 312_344, 283_129, 258_866,
     238_404, 220_922, 205_817, 192_636, 181_036, 170_750, 161_566, 153_318, 145_869, 139_108,
@@ -225,7 +225,7 @@ fn div_round_nonneg(num: i128, den: i128) -> i64 {
     i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX)
 }
 
-/// Seleciona contratos abaixo do corte S3* via hash SHA-256 determinístico por época (`DEC-036(a)`).
+/// Selects below-threshold S3* contracts via deterministic per-epoch SHA-256 hash (`DEC-036(a)`).
 #[must_use]
 pub fn select_below_threshold_spot_checks(
     contracts: &[ContractDiagnosticInput],
@@ -274,8 +274,8 @@ pub fn select_below_threshold_spot_checks(
     out
 }
 
-/// Normaliza CNPJ de Pessoa Jurídica (14 dígitos) pela raiz de 8 dígitos (`cnpj_root_8`),
-/// capturando fracionamento coordenado entre matriz e filiais (`CAP-48-4`).
+/// Normalizes a 14-digit legal-entity CNPJ to its 8-digit root (`cnpj_root_8`),
+/// capturing coordinated splitting across headquarters and branches (`CAP-48-4`).
 fn normalize_cnpj_splitting_key(raw: &str) -> String {
     let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     if digits.len() == 14 {
@@ -287,13 +287,13 @@ fn normalize_cnpj_splitting_key(raw: &str) -> String {
     }
 }
 
-/// Detecta fracionamento agregado por `(territory_id, cnpj_root_8, authority_unit_id, policy_domain_code, fiscal_year)`
-/// sobre contratos individualmente abaixo do limiar S3* cuja soma atinge ou supera o corte (`DEC-036(a)`, `CAP-48-4`).
+/// Detects aggregate contract splitting by `(territory_id, cnpj_root_8, authority_unit_id, policy_domain_code, fiscal_year)`
+/// over contracts individually below the S3* threshold whose sum meets or exceeds the cutoff (`DEC-036(a)`, `CAP-48-4`).
 ///
-/// Escopo normativo: o agrupamento por `fiscal_year` segue o recorte de exercício financeiro da
-/// Lei 14.133/2021, art. 75, § 1º, I ("no exercício financeiro"). O filtro `below_threshold_contracts_n >= 2`
-/// é invariante defensivo explícito (um único contrato estritamente abaixo do corte não soma `>= corte`).
-/// Janelas deslizantes interanuais (ano N / N+1) dependem da ingestão de datas ISO completas em `SilverRow::ContractPncp`.
+/// Normative scope: grouping by `fiscal_year` follows the fiscal-year boundary of Brazilian Law 14.133/2021,
+/// Art. 75, § 1, I ("within the fiscal year"). The `below_threshold_contracts_n >= 2` filter
+/// is an explicit defensive invariant (a single contract strictly below the cutoff cannot sum `>= cutoff`).
+/// Cross-year sliding windows (year N / N+1) depend on full ISO date ingestion in `SilverRow::ContractPncp`.
 #[must_use]
 pub fn detect_contract_splitting(
     contracts: &[ContractDiagnosticInput],
@@ -367,8 +367,8 @@ pub fn detect_contract_splitting(
     clusters
 }
 
-/// Detecta watchlist informativa cross-órgão (separada de `detect_contract_splitting`) restrita ao mesmo
-/// `policy_domain_code` específico (`!= "orcamento_integridade_administracao"`) quando `distinct_authority_units_n >= 2` (`DEC-124`).
+/// Detects an informational cross-authority watchlist (separate from `detect_contract_splitting`) restricted to the same
+/// specific `policy_domain_code` (`!= "orcamento_integridade_administracao"`) when `distinct_authority_units_n >= 2` (`DEC-124`).
 #[must_use]
 pub fn detect_cross_unit_domain_watches(
     contracts: &[ContractDiagnosticInput],
@@ -448,7 +448,7 @@ pub fn detect_cross_unit_domain_watches(
     watches
 }
 
-/// Snapshot descritivo de razão de *bunching* na janela `[80%, 100%)` vs `[100%, 120%]` do limiar S3* (`DEC-036(a)`, `DEC-076`: não constitui teste sequencial anytime-valid).
+/// Descriptive bunching ratio snapshot in `[80%, 100%)` vs `[100%, 120%]` of the S3* threshold (`DEC-036(a)`, `DEC-076`: not an anytime-valid sequential test).
 #[must_use]
 pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
     let mut just_below_n = 0_usize;
@@ -546,13 +546,13 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     }
 }
 
-/// Decomposição de Murphy (1973) do Brier Score quantizado em decís (`BS = REL - RES + UNC`), em aritmética inteira exata ppm (`DEC-037(c)`).
+/// Murphy (1973) decomposition of the decile-quantized Brier Score (`BS = REL - RES + UNC`) in exact integer ppm (`DEC-037(c)`).
 #[must_use]
 pub fn compute_murphy_brier(samples: &[BinaryCalibrationSample]) -> Option<MurphyBrierReport> {
     compute_murphy_brier_with_excluded(samples, 0)
 }
 
-/// Variante com registro explícito de vistorias excluídas por *lookahead* contratual (`P1-3B3`).
+/// Variant explicitly recording inspections excluded due to contract lookahead (`P1-3B3`).
 #[must_use]
 pub fn compute_murphy_brier_with_excluded(
     samples: &[BinaryCalibrationSample],
@@ -721,8 +721,8 @@ pub fn build_gold_diagnostics_report_with_excluded(
     }
 }
 
-/// Persiste arquivo imutável da época em `epochs/` antes do `rename` atômico de `latest.json`
-/// (em caso de queda entre os dois `rename`, `latest.json` nunca fica corrompido: permanece íntegro na época anterior).
+/// Persists an immutable epoch file under `epochs/` before atomically renaming `latest.json`
+/// (on crash between the two renames, `latest.json` is never corrupted and remains intact at the prior epoch).
 pub fn save_gold_diagnostics_report(
     root_dir: &Path,
     report: &GoldDiagnosticsReport,
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(splits.len(), 2);
         assert!(splits.iter().any(|cl| cl.contractor_cnpj == "11111111" && cl.below_threshold_contracts_n == 3));
 
-        // n = 6 < BUNCHING_MIN_QUORUM (20): evita falso alarme em amostra sub-poder (Cap. 43, `DEC-071`)
+        // n = 6 < BUNCHING_MIN_QUORUM (20): avoids false alarms on underpowered samples (Ch. 43, `DEC-071`)
         let small_bunch = compute_threshold_bunching(&contracts);
         assert_eq!(small_bunch.evaluated_band_n, 6);
         assert_eq!(small_bunch.just_below_share_ppm, None);
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(rep.rounding_residual_ppm, 0);
         assert!((rep.brier_ppm - (rep.reliability_ppm - rep.resolution_ppm + rep.uncertainty_ppm)).abs() <= 2);
 
-        // Contraexemplo N=3 (@cross-verifier P1-5): res_diff = -1 em n_1 = 2 não deve truncar resolution_ppm
+        // Counterexample N=3 (@cross-verifier P1-5): res_diff = -1 at n_1 = 2 must not truncate resolution_ppm
         let n3_samples = vec![
             BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: true, is_spot_check: false },
             BinaryCalibrationSample { forecast_ppm: 500_000, observed_positive: false, is_spot_check: false },
@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(r3.resolution_ppm, 55_556);
         assert!(r3.rounding_residual_ppm.abs() <= 2);
 
-        // N=7 primo com bins coprimos (n_k = 2, 3, 2)
+        // Prime N=7 with coprime bins (n_k = 2, 3, 2)
         let n7_samples = vec![
             BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: false, is_spot_check: false },
             BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true, is_spot_check: false },
@@ -956,7 +956,7 @@ mod tests {
         assert!(!r7.binary_alert_regime);
         assert!(r7.rounding_residual_ppm.abs() <= 2);
 
-        // N=7 assimétrico e desbalanceado (n_k = 1, 4, 2): valida base_rate, UNC, REL>0, RES>0 e identidade
+        // Asymmetric and unbalanced N=7 (n_k = 1, 4, 2): validates base_rate, UNC, REL>0, RES>0, and identity
         let n7_asym = vec![
             BinaryCalibrationSample { forecast_ppm: 100_000, observed_positive: true, is_spot_check: false },
             BinaryCalibrationSample { forecast_ppm: 600_000, observed_positive: true, is_spot_check: false },
@@ -974,7 +974,7 @@ mod tests {
         assert!(r7a.resolution_ppm > 0);
         assert!(r7a.rounding_residual_ppm.abs() <= 2);
 
-        // Alertas binários determinísticos {0, SCALE}: binary_alert_regime = true, BS = taxa de erro (2/5 = 400k)
+        // Deterministic binary alerts {0, SCALE}: binary_alert_regime = true, BS = error rate (2/5 = 400k)
         let hard_binary = vec![
             BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true, is_spot_check: false },
             BinaryCalibrationSample { forecast_ppm: SCALE, observed_positive: true, is_spot_check: false },
@@ -1017,7 +1017,7 @@ mod tests {
         assert_eq!(r_fn.uncertainty_ppm, 222_222);
         assert!(r_fn.rounding_residual_ppm.abs() <= 2);
 
-        // Climatologia pura (mesma previsão = taxa base 40%): RES = 0
+        // Pure climatology (constant forecast = 40% base rate): RES = 0
         let clima: Vec<BinaryCalibrationSample> = (0..5)
             .map(|i| BinaryCalibrationSample {
                 forecast_ppm: 400_000,
@@ -1033,7 +1033,7 @@ mod tests {
         assert_eq!(crep.brier_ppm, crep.uncertainty_ppm);
         assert!(!crep.beats_climatology);
         assert_eq!(crep.spot_check_brier_ppm, Some(crep.brier_ppm));
-        // Em `hard_binary`, BS=400k >= UNC=240k (não supera climatologia apesar de RES>0)
+        // Under `hard_binary`, BS=400k >= UNC=240k (does not beat climatology despite RES>0)
         assert!(!rb.beats_climatology);
         assert_eq!(rb.spot_check_brier_ppm, Some(500_000));
         assert!(!r_fp.beats_climatology);

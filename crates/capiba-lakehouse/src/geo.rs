@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Camada Geoespacial do Lakehouse — GeoParquet-compatível com ordenação espacial por curva
-//! de Hilbert em micrograus inteiros + empacotador/leitor byte-range PMTiles v3 (HTTP 206).
+//! Lakehouse Geospatial Layer — GeoParquet-compatible with Hilbert curve spatial sorting
+//! in integer microdegrees + PMTiles v3 byte-range packager/reader (HTTP 206).
 
 #[cfg(feature = "mvt-pmtiles")]
 use std::io::Write as _;
@@ -20,7 +20,7 @@ const BR_MAX_LAT_MICRODEG: i64 = 6_000_000;
 const BR_MIN_LON_MICRODEG: i64 = -75_000_000;
 const BR_MAX_LON_MICRODEG: i64 = -32_000_000;
 
-/// Índice espacial 1D na curva de Hilbert (ordem 16x16=32 bits) em aritmética inteira pura.
+/// 1D spatial index on the Hilbert curve (order 16x16=32 bits) in pure integer arithmetic.
 #[must_use]
 pub fn hilbert_index_u64(lat_microdeg: i64, lon_microdeg: i64) -> u64 {
     let norm_y = ((lat_microdeg.clamp(BR_MIN_LAT_MICRODEG, BR_MAX_LAT_MICRODEG)
@@ -129,7 +129,7 @@ pub const PMTILES_V3_TILE_TYPE_MVT: u8 = 1;
 pub const PMTILES_V3_COMPRESSION_NONE: u8 = 1;
 pub const PMTILES_V3_COMPRESSION_GZIP: u8 = 2;
 
-/// Cabeçalho binário oficial PMTiles v3 (exatos 127 bytes em little-endian).
+/// Official PMTiles v3 binary header (exact 127 bytes in little-endian).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PmtilesV3Header {
     pub spec_version: u8,
@@ -260,8 +260,8 @@ fn zigzag_i32(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
-/// Codificador MVT v2.1 (Mapbox Vector Tile protobuf em Rust puro) para um tile `(z, x, y)`.
-/// Projeta micrograus inteiros para coordenadas locais do tile `[0..4096]`.
+/// MVT v2.1 encoder (pure-Rust Mapbox Vector Tile protobuf) for a `(z, x, y)` tile.
+/// Projects integer microdegrees into local tile coordinates `[0..4096]`.
 #[must_use]
 pub fn encode_mvt_v2_tile(
     features: &[GeoTerritoryFeature],
@@ -436,7 +436,7 @@ pub trait GeoLakehousePort: Send + Sync {
         features: &'a [GeoTerritoryFeature],
     ) -> BoxFuture<'a, LakehouseResult<usize>>;
 
-    /// Resolve ponto em memória (`RawDeviceCoords` em micrograus — nunca persistido!).
+    /// Resolves a point in memory (`RawDeviceCoords` in microdegrees — never persisted!).
     fn resolve_microdeg_in_memory(
         &self,
         lat_microdeg: i64,
@@ -457,7 +457,7 @@ pub trait GeoLakehousePort: Send + Sync {
     fn pmtiles_meta<'a>(&'a self) -> BoxFuture<'a, LakehouseResult<Option<PmtilesArtifactMeta>>>;
 }
 
-/// Ray-casting em aritmética inteira pura `i128` (zero float, zero gravação de coordenadas).
+/// Pure `i128` integer ray-casting (zero float, zero coordinate persistence).
 fn point_in_ring_microdeg(lat: i64, lon: i64, ring: &[(i64, i64)]) -> bool {
     if ring.len() < 3 {
         return false;
@@ -568,7 +568,7 @@ impl LocalGeoLakehouse {
         let dir = self.geo_dir();
         std::fs::create_dir_all(&dir)?;
 
-        // Cabeçalho oficial PMTiles v3 (127 bytes) + diretório varint + JSON metadata + tiles MVT v2.1
+        // Official PMTiles v3 header (127 bytes) + varint directory + JSON metadata + MVT v2.1 tiles
         let mvt_z0_raw = encode_mvt_v2_tile(&sorted, 0, 0, 0);
         let (mvt_z0, compression_code) = maybe_gzip_compress(&mvt_z0_raw)?;
         let mut tile_entries = vec![PmtilesDirEntry {
@@ -578,7 +578,7 @@ impl LocalGeoLakehouse {
         }];
         let mut tile_data = mvt_z0;
 
-        // Adiciona tile regional zoom 4 cobrindo o centróide brasileiro (tile_id = base(4) + 8 = 93)
+        // Add regional zoom-4 tile covering the Brazilian centroid (tile_id = base(4) + 8 = 93)
         let mvt_z4_raw = encode_mvt_v2_tile(&sorted, 4, 5, 8);
         let (mvt_z4, _) = maybe_gzip_compress(&mvt_z4_raw)?;
         let z4_offset = tile_data.len() as u64;

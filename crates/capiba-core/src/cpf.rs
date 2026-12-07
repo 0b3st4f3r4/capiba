@@ -1,14 +1,14 @@
-//! Tipos opacos de identidade cidadã (CPF único, CEP, endereço em hash e pseudônimo).
+//! Opaque citizen-identity types (unique CPF, CEP, hashed address, and pseudonym).
 //!
-//! `RawCpf` não implementa `Debug`, `Display` nem `Clone`, impedindo vazamento acidental
-//! em logs, JSON ou banco de dados.
+//! `RawCpf` does not implement `Debug`, `Display`, or `Clone`, preventing accidental leaks
+//! into logs, JSON, or the database.
 
 use alloc::format;
 use alloc::string::String;
 
 use crate::sha256::hmac_sha256_hex;
 
-/// Erro de validação de CPF ou CEP.
+/// CPF or CEP validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityError {
     InvalidCpfLength,
@@ -30,15 +30,15 @@ impl IdentityError {
     }
 }
 
-/// CPF validado pelos dois dígitos verificadores oficiais (módulo 11).
+/// CPF validated by the two official modulo-11 check digits.
 ///
-/// Tipo opaco: não implementa `Debug`, `Display` nem `Clone`.
+/// Opaque type: does not implement `Debug`, `Display`, or `Clone`.
 pub struct RawCpf {
     digits: [u8; 11],
 }
 
 impl RawCpf {
-    /// Valida e constrói um `RawCpf` a partir de texto com ou sem pontuação.
+    /// Validates and constructs a `RawCpf` from formatted or unformatted input text.
     pub fn parse(raw: &str) -> Result<Self, IdentityError> {
         let mut digits = [0u8; 11];
         let mut count = 0usize;
@@ -58,7 +58,7 @@ impl RawCpf {
             return Err(IdentityError::RepeatedCpfDigits);
         }
 
-        // 1º dígito verificador (módulo 11)
+        // 1st check digit (modulo 11)
         let mut sum1: u32 = 0;
         for (i, &d) in digits[..9].iter().enumerate() {
             sum1 += u32::from(d) * (10 - i as u32);
@@ -69,7 +69,7 @@ impl RawCpf {
             return Err(IdentityError::InvalidCpfCheckDigit);
         }
 
-        // 2º dígito verificador (módulo 11)
+        // 2nd check digit (modulo 11)
         let mut sum2: u32 = 0;
         for (i, &d) in digits[..10].iter().enumerate() {
             sum2 += u32::from(d) * (11 - i as u32);
@@ -83,7 +83,7 @@ impl RawCpf {
         Ok(Self { digits })
     }
 
-    /// Deriva o `CpfHash` único via HMAC-SHA256 — único identificador persistido no banco.
+    /// Derives the unique `CpfHash` via HMAC-SHA256 — the only identifier persisted in the database.
     pub fn to_hmac_hash(&self, secret_salt: &str) -> CpfHash {
         let mut msg = [0u8; 15];
         msg[..4].copy_from_slice(b"cpf:");
@@ -93,13 +93,13 @@ impl RawCpf {
         CpfHash(hmac_sha256_hex(secret_salt.as_bytes(), &msg))
     }
 
-    /// Retorna apenas os dois dígitos verificadores mascarados (`***.***.***-XX`).
+    /// Returns only the two trailing check digits masked (`***.***.***-XX`).
     pub fn to_masked(&self) -> MaskedCpf {
         MaskedCpf(format!("***.***.***-{}{}", self.digits[9], self.digits[10]))
     }
 }
 
-/// Digest HMAC-SHA256 do CPF (seguro para persistência e índice `UNIQUE`).
+/// HMAC-SHA256 digest of a CPF (safe for persistence and `UNIQUE` indexing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpfHash(String);
 
@@ -109,7 +109,7 @@ impl CpfHash {
     }
 }
 
-/// Representação mascarada segura para o titular reconhecer sua conta (`***.***.***-XX`).
+/// Safe masked representation for the holder to recognize their account (`***.***.***-XX`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaskedCpf(String);
 
@@ -119,7 +119,7 @@ impl MaskedCpf {
     }
 }
 
-/// Normaliza texto português para ASCII minúsculo sem acentos e espaços colapsados.
+/// Normalizes Portuguese text to lowercase ASCII without diacritics and with collapsed spaces.
 pub fn normalize_pt_ascii(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = true;
@@ -156,7 +156,7 @@ pub fn normalize_pt_ascii(input: &str) -> String {
     out
 }
 
-/// Normaliza CEP brasileiro para `XXXXX-XXX`.
+/// Normalizes a Brazilian CEP postal code to `XXXXX-XXX`.
 pub fn normalize_cep(raw: &str) -> Result<String, IdentityError> {
     let mut digits = String::with_capacity(8);
     for ch in raw.chars() {
@@ -170,7 +170,7 @@ pub fn normalize_cep(raw: &str) -> Result<String, IdentityError> {
     Ok(format!("{}-{}", &digits[..5], &digits[5..]))
 }
 
-/// Calcula HMAC-SHA256 do logradouro/CEP para nunca guardar endereço completo em claro (LGPD).
+/// Computes HMAC-SHA256 of street/CEP so full plaintext addresses are never stored (LGPD).
 pub fn hash_address(cep: &str, street: &str, neighborhood: &str, secret_salt: &str) -> String {
     let canonical = format!(
         "addr:{}|{}|{}",
@@ -181,13 +181,13 @@ pub fn hash_address(cep: &str, street: &str, neighborhood: &str, secret_salt: &s
     hmac_sha256_hex(secret_salt.as_bytes(), canonical.as_bytes())
 }
 
-/// Pseudonimização HMAC-SHA256 escopada ao território (usada no `audit_ledger` e corroborações).
+/// Territory-scoped HMAC-SHA256 pseudonymization (used in `audit_ledger` and corroborations).
 pub fn pseudonymize_actor(raw_actor_id: &str, territory_id: &str, secret_salt: &str) -> String {
     let msg = format!("{territory_id}:{raw_actor_id}");
     hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
 }
 
-/// Normaliza (trim + lowercase ASCII) e valida um endereço de e-mail (`#![no_std]`).
+/// Normalizes (trim + lowercase ASCII) and validates an e-mail address (`#![no_std]`).
 pub fn normalize_and_validate_email(raw: &str) -> Result<String, IdentityError> {
     let trimmed = raw.trim();
     if !(5..=254).contains(&trimmed.len()) {
@@ -242,13 +242,13 @@ pub fn normalize_and_validate_email(raw: &str) -> Result<String, IdentityError> 
     Ok(normalized)
 }
 
-/// Calcula HMAC-SHA256 do e-mail normalizado para busca indexada e unicidade sem exposição em índices.
+/// Computes HMAC-SHA256 of the normalized e-mail for indexed lookup and uniqueness without plaintext exposure.
 pub fn hash_email(normalized_email: &str, secret_salt: &str) -> String {
     let msg = format!("email:{normalized_email}");
     hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
 }
 
-/// Mascara um endereço de e-mail para exibição segura (ex.: `maria@capiba.org` -> `ma***@capiba.org`).
+/// Masks an e-mail address for safe display (e.g., `maria@capiba.org` -> `ma***@capiba.org`).
 pub fn mask_email(normalized_email: &str) -> String {
     let Some((local, domain)) = normalized_email.split_once('@') else {
         return String::from("***");
@@ -264,11 +264,11 @@ mod tests {
 
     #[test]
     fn valid_and_invalid_cpfs() {
-        let cpf = RawCpf::parse("529.982.247-25").expect("CPF oficial válido");
+        let cpf = RawCpf::parse("529.982.247-25").expect("valid official CPF");
         assert_eq!(cpf.to_masked().as_str(), "***.***.***-25");
         let h1 = cpf.to_hmac_hash("salt-a");
         let h2 = RawCpf::parse("52998224725")
-            .expect("mesmo CPF sem pontuação")
+            .expect("same CPF without punctuation")
             .to_hmac_hash("salt-a");
         assert_eq!(h1, h2);
         assert!(!h1.as_str().contains("52998224725"));
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn pt_ascii_normalization_and_cep() {
         assert_eq!(normalize_pt_ascii("  Várzea  —  São José  "), "varzea sao jose");
-        assert_eq!(normalize_cep("50740000").expect("CEP válido"), "50740-000");
+        assert_eq!(normalize_cep("50740000").expect("valid CEP"), "50740-000");
         assert_eq!(normalize_cep("123").err(), Some(IdentityError::InvalidCep));
     }
 
@@ -299,7 +299,7 @@ mod tests {
 
         for bad in [
             "",
-            "sem-arroba.com",
+            "missing-at.com",
             "a@b",
             "@capiba.org",
             "user@.capiba.org",

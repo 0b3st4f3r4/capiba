@@ -1,4 +1,4 @@
-//! SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104) e comparação em tempo constante em Rust puro.
+//! SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), and constant-time comparison in pure Rust.
 
 use alloc::string::String;
 
@@ -17,7 +17,7 @@ const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// Digest SHA-256 incremental em `#![no_std]`.
+/// Incremental SHA-256 digest in `#![no_std]`.
 #[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -169,7 +169,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(data))
 }
 
-/// HMAC-SHA256 (RFC 2104) em Rust puro.
+/// HMAC-SHA256 (RFC 2104) in pure Rust.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut block_key = [0u8; 64];
     if key.len() > 64 {
@@ -201,7 +201,7 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex_encode(&hmac_sha256(key, msg))
 }
 
-/// Comparação em tempo constante contra ataques de timing.
+/// Constant-time comparison to prevent timing side-channel attacks.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Camada Bronze — Armazenamento Imutável Endereçado por Conteúdo (CAS SHA-256).
+//! Bronze Layer — Immutable Content-Addressed Storage (SHA-256 CAS).
 
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ impl LocalFsBronzeCas {
         std::fs::write(&tmp_meta, meta_json)?;
         std::fs::rename(&tmp_meta, &abs_meta)?;
 
-        // Índice leve por hash para lookup direto O(1) por sha256_hex
+        // Lightweight hash index for direct O(1) lookup by sha256_hex
         let index_dir = self.root_dir.join("bronze").join("_by_sha256");
         std::fs::create_dir_all(&index_dir)?;
         let idx_file = index_dir.join(format!("{digest}.json"));
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(loaded, payload);
         assert_eq!(cas.list_objects().await.unwrap().len(), 1);
 
-        // Simula adulteração em disco
+        // Simulate on-disk tampering
         std::fs::write(dir.join(&r1.relative_path), b"tampered").unwrap();
         let err = cas.get_verified(&r1.sha256_hex).await.unwrap_err();
         assert!(matches!(err, LakehouseError::IntegrityMismatch(_)));

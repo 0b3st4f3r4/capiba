@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Camada Vetorial + BM25 Híbrida do Lakehouse (JSONL + adaptador colunar Arrow/Parquet)
-//! com as 4 travas estocológicas para LLM conectada:
-//! 1. Zero PII (`SanitizedVectorChunk` exige `SanitizedSummary` ou passagem por guardrail);
-//! 2. Sem Top-K forçado (`NoGroundedEvidence` alimenta `FdeState::Neither`);
-//! 3. Similaridade pertence a `ScaleKind::Ordinal` (`rank_ordinal`, nunca entra no Leontief);
-//! 4. Versionamento estrito de `EmbeddingSpec` impedindo mistura silenciosa de modelos.
+//! Hybrid Vector + BM25 Lakehouse Layer (JSONL + Arrow/Parquet columnar adapter)
+//! enforcing the 4 stochological locks for connected LLM usage:
+//! 1. Zero PII (`SanitizedVectorChunk` requires `SanitizedSummary` or guardrail validation);
+//! 2. No forced Top-K (`NoGroundedEvidence` feeds `FdeState::Neither`);
+//! 3. Similarity belongs to `ScaleKind::Ordinal` (`rank_ordinal`, never enters Leontief);
+//! 4. Strict `EmbeddingSpec` versioning preventing silent model mixing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -97,8 +97,8 @@ impl EvidenceProvenanceClass {
     }
 }
 
-/// Chunk vetorial com texto privado — impossível construir sem passar por `SanitizedSummary`
-/// ou pelo guardrail ECA/LGPD.
+/// Vector chunk with private text — impossible to construct without passing through `SanitizedSummary`
+/// or the ECA/LGPD privacy guardrail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedVectorChunk {
     pub chunk_id: String,
@@ -185,7 +185,7 @@ pub struct RetrievedEvidenceHit {
     pub ref_id: String,
     pub source_sha256_hex: String,
     pub dataset_version: u64,
-    /// Stevens `ScaleKind::Ordinal`: ordem de recuperação (`1..=top_k`), nunca entra em média cardinal.
+    /// Stevens `ScaleKind::Ordinal`: retrieval rank (`1..=top_k`), never enters any cardinal average.
     pub rank_ordinal: u16,
     pub provenance: EvidenceProvenanceClass,
     pub territory_id: Option<String>,
@@ -275,7 +275,7 @@ pub(crate) fn l2_normalize(vec: &mut [f32]) {
     }
 }
 
-/// Embedder local determinístico e offline (hashing de tokens + trigramas de caracteres PT-ASCII).
+/// Deterministic offline local embedder (token hashing + PT-ASCII character trigrams).
 #[derive(Clone, Debug)]
 pub struct DeterministicHashEmbedder {
     spec: EmbeddingSpec,
@@ -347,7 +347,7 @@ pub enum HttpEmbeddingDialect {
     Gemini,
 }
 
-/// Adaptador HTTP para embeddings reais (Ollama soberano local, OpenAI/LM Studio ou Gemini).
+/// HTTP adapter for real embeddings (local sovereign Ollama, OpenAI/LM Studio, or Gemini).
 #[derive(Clone, Debug)]
 pub struct HttpEmbeddingAdapter {
     dialect: HttpEmbeddingDialect,
@@ -983,8 +983,8 @@ pub(crate) fn score_hybrid_hits(
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    // Deduplica por documento de origem `(source_ref_id, source_sha256_hex)` ANTES de `truncate(top_k)`
-    // mantendo apenas o chunk de maior pontuação RRF (`DEC-119`, `L25`).
+    // Deduplicate by source document `(source_ref_id, source_sha256_hex)` BEFORE `truncate(top_k)`,
+    // keeping only the highest RRF-scoring chunk (`DEC-119`, `L25`).
     let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
     let mut deduped: Vec<(usize, f32)> = Vec::with_capacity(ranked.len());
     for (idx, score) in ranked {
@@ -1122,7 +1122,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("capiba_vec_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 1. Trava ECA/LGPD recusa PII antes de criar SanitizedVectorChunk
+        // 1. ECA/LGPD lock rejects PII before constructing SanitizedVectorChunk
         let pii_err = SanitizedVectorChunk::from_official_public_text(
             String::from("c1"),
             String::from("SIG:1"),
@@ -1159,7 +1159,7 @@ mod tests {
             .unwrap();
         assert_eq!(ver, 1);
 
-        // 2. Busca aderente retorna Hit ordinal
+        // 2. Grounded search returns an ordinal Hit
         let qv = embedder
             .embed_batch(&["falta merenda escolar na creche"])
             .await
@@ -1187,7 +1187,7 @@ mod tests {
             other => panic!("esperado Hits, obtido {other:?}"),
         }
 
-        // 3. Busca fora de escopo / sem relevância retorna NoGroundedEvidence (zero Top-K forçado!)
+        // 3. Out-of-scope / irrelevant search returns NoGroundedEvidence (zero forced Top-K!)
         let qv_unrelated = embedder
             .embed_batch(&["zzzzqwkjhf exploracao espacial lunar"])
             .await
@@ -1208,7 +1208,7 @@ mod tests {
             HybridRetrievalOutcome::NoGroundedEvidence { codd_status: 1, .. }
         ));
 
-        // 4. Troca silenciosa de EmbeddingSpec é bloqueada
+        // 4. Silent EmbeddingSpec swap is blocked
         let wrong_spec = EmbeddingSpec::new("openai", "text-embedding-3-small", 64, true);
         let spec_err = store
             .hybrid_search(
@@ -1223,7 +1223,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(spec_err, LakehouseError::EmbeddingSpecMismatch(_)));
 
-        // 5. Subconjunto pequeno (<3 docs): termo cívico genérico ("contrato prefeitura") não fura corte de cosseno
+        // 5. Small subset (<3 docs): generic civic term ("contrato prefeitura") does not bypass cosine cutoff
         let qv_generic = embedder
             .embed_batch(&["contrato prefeitura zzzzqwkjhf"])
             .await
@@ -1247,7 +1247,7 @@ mod tests {
             HybridRetrievalOutcome::NoGroundedEvidence { .. }
         ));
 
-        // Round 3 P2: sigla cívica curta específica (`sus`) em subconjunto < 3 docs passa quando aderente
+        // Round 3 P2: specific short civic acronym (`sus`) in <3-doc subset passes when grounded
         let sus_chunk = SanitizedVectorChunk::from_official_public_text(
             String::from("c-pncp-sus"),
             String::from("CTR:CT-SUS"),
@@ -1282,7 +1282,7 @@ mod tests {
             .unwrap();
         assert!(matches!(sus_hit, HybridRetrievalOutcome::Hits { .. }));
 
-        // 6. DEC-119: tokens de 3 letras significativos (`tce`, `lai`, `uti`) funcionam e docs repetidos dedupam antes de top_k
+        // 6. DEC-119: meaningful 3-letter tokens (`tce`, `lai`, `uti`) work and duplicate docs deduplicate before top_k
         let chunk_tce_a = SanitizedVectorChunk::from_official_public_text(
             String::from("c-tce-1"),
             String::from("DOC:TCE-01"),
@@ -1338,9 +1338,9 @@ mod tests {
         match tce_hits {
             HybridRetrievalOutcome::Hits { hits, .. } => {
                 let tce_count = hits.iter().filter(|h| h.ref_id == "DOC:TCE-01").count();
-                assert_eq!(tce_count, 1, "chunks do mesmo documento devem dedupar antes do corte");
+                assert_eq!(tce_count, 1, "chunks from the same document must deduplicate before cutoff");
             }
-            other => panic!("esperado Hits para 'tce lai uti', obtido {other:?}"),
+            other => panic!("expected Hits for 'tce lai uti', got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);

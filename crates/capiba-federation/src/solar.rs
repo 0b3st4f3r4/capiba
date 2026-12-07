@@ -239,10 +239,10 @@ impl SolarWatchdogEngine {
             self.consecutive_lvd_raw_readings = 0;
         }
 
-        // Debounce de 2 leituras consecutivas (`DEC-020`):
-        // - 2 leituras brutas seguidas < lvd_enter entram imediatamente em PreLvdShutdown (sem lag de 7 ticks da EMA)
-        //   e ajustam `ema_floor` para baixo preservando a histerese de Schmitt até `lvd_recover`.
-        // - 1 única leitura ruidosa I2C não dispara flapping para PreLvdShutdown.
+        // 2-reading consecutive debounce (`DEC-020`):
+        // - 2 consecutive raw readings < lvd_enter enter PreLvdShutdown immediately (without the 7-tick EMA lag)
+        //   and pull `ema_floor` down while preserving Schmitt hysteresis until `lvd_recover`.
+        // - A single noisy I2C reading does not trigger flapping into PreLvdShutdown.
         self.state = if self.consecutive_lvd_raw_readings >= 2 {
             ema = ema.min(raw_vital_floor);
             SolarState::PreLvdShutdown

@@ -1,4 +1,4 @@
-//! Hash-chain criptográfica append-only e árvore binária de Merkle em SHA-256 puro.
+//! Append-only cryptographic hash-chain and binary Merkle tree in pure SHA-256.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,7 +8,7 @@ use crate::sha256::sha256_hex;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Registro materializado do `audit_ledger` para verificação determinística da cadeia.
+/// Materialized `audit_ledger` record for deterministic chain verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerRecord {
     pub seq: i64,
@@ -41,13 +41,13 @@ pub fn compute_entry_hash(
     sha256_hex(preimage.as_bytes())
 }
 
-/// Verifica integralmente uma sequência de registros do `audit_ledger` desde o gênesis.
+/// Verifies an entire sequence of `audit_ledger` records starting from genesis.
 pub fn verify_records(records: &[LedgerRecord]) -> ChainVerification {
     verify_records_from(records, 1, GENESIS_HASH)
 }
 
-/// Verifica uma fatia contígua de registros do `audit_ledger` a partir de `start_seq` e
-/// `expected_prev_hash` (usado para auditoria incremental a partir de checkpoints e provas Merkle).
+/// Verifies a contiguous slice of `audit_ledger` records starting from `start_seq` and
+/// `expected_prev_hash` (used for incremental verification from checkpoints and Merkle proofs).
 pub fn verify_records_from(
     records: &[LedgerRecord],
     start_seq: i64,
@@ -117,7 +117,7 @@ pub fn verify_records_from(
     }
 }
 
-/// Calcula a raiz binária de Merkle SHA-256 (compatível bit-a-bit com a especificação).
+/// Computes the binary SHA-256 Merkle root (bit-for-bit compatible with the specification).
 pub fn compute_merkle_root(hashes: &[String]) -> Option<String> {
     if hashes.is_empty() {
         return None;
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(ok.checked_entries, 2);
         assert_eq!(compute_merkle_root(&[h1.clone(), h2.clone()]).expect("root").len(), 64);
 
-        // Verifica sufixo a partir de seq=2 usando expected_prev_hash=h1
+        // Verify suffix starting at seq=2 using expected_prev_hash=h1
         let suffix_ok = verify_records_from(&recs[1..], 2, &h1);
         assert!(suffix_ok.valid);
         assert_eq!(suffix_ok.checked_entries, 1);
@@ -189,10 +189,10 @@ mod tests {
         let suffix_bad = verify_records_from(&recs[1..], 2, GENESIS_HASH);
         assert!(!suffix_bad.valid);
 
-        // Simula adulteração em seq=1
+        // Simulate tampering at seq=1
         recs[0].payload_json = String::from(r#"{"a":999}"#);
         let bad = verify_records(&recs);
         assert!(!bad.valid);
-        assert!(bad.error.expect("erro").contains("seq=1"));
+        assert!(bad.error.expect("error").contains("seq=1"));
     }
 }

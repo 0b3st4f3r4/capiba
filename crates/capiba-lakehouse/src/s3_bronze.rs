@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Camada Bronze em Object Storage S3/R2/Magalu (`feature = "s3-object-store"`).
+//! Bronze Layer on S3/R2/Magalu Object Storage (`feature = "s3-object-store"`).
 //!
-//! Implementa [`BronzeCasPort`] sobre qualquer backend [`object_store::ObjectStore`]
-//! (Amazon S3, Cloudflare R2, Magalu Cloud Object Storage, MinIO ou [`InMemory`]),
-//! mantendo endereçamento imutável por SHA-256 e verificação criptográfica na leitura.
+//! Implements [`BronzeCasPort`] over any [`object_store::ObjectStore`] backend
+//! (Amazon S3, Cloudflare R2, Magalu Cloud Object Storage, MinIO, or [`InMemory`]),
+//! preserving immutable SHA-256 addressing and cryptographic verification on read.
 
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ fn normalize_prefix(prefix: &str) -> String {
     prefix.trim().trim_matches('/').to_owned()
 }
 
-/// Armazenamento imutável Bronze CAS respaldado por `object_store::ObjectStore`.
+/// Immutable Bronze CAS storage backed by `object_store::ObjectStore`.
 #[derive(Clone, Debug)]
 pub struct ObjectStoreBronzeCas {
     store: Arc<dyn ObjectStore>,
@@ -80,7 +80,7 @@ impl ObjectStoreBronzeCas {
         Self::new(Arc::new(InMemory::new()), prefix)
     }
 
-    /// Constrói adaptador compatível com AWS S3, Cloudflare R2, Magalu Cloud e MinIO.
+    /// Constructs an adapter compatible with AWS S3, Cloudflare R2, Magalu Cloud, and MinIO.
     pub fn from_s3_config(
         bucket: &str,
         region: &str,
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].sha256_hex, r1.sha256_hex);
 
-        // Sobrescreve blob diretamente no ObjectStore simulando adulteração de bucket
+        // Overwrite blob directly in ObjectStore to simulate bucket tampering
         let blob_path = cas.key(&r1.relative_path);
         cas.store()
             .put(&blob_path, Bytes::from_static(b"corrupted").into())

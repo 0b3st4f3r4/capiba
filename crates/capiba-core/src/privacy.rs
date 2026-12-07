@@ -1,7 +1,7 @@
-//! Guardrail determinístico de privacidade (ECA e LGPD) sem dependências externas.
+//! Deterministic privacy guardrail (ECA and LGPD) with zero external dependencies.
 //!
-//! [`SanitizedSummary`] não tem construtor público: qualquer relato só pode ser gravado
-//! após aprovação explícita em [`sanitize_signal_text`].
+//! [`SanitizedSummary`] has no public constructor: any report can only be stored
+//! after explicit approval by [`sanitize_signal_text`].
 
 use alloc::format;
 use alloc::string::String;
@@ -11,7 +11,7 @@ use crate::cpf::normalize_pt_ascii;
 
 pub const OFFICIAL_REDIRECT_MESSAGE: &str = "O Capiba não armazena denúncias individuais envolvendo crianças ou adolescentes para garantir sigilo absoluto (ECA/LGPD). Em caso de violação ou risco imediato, acione o Disque 100 (Direitos Humanos), a Polícia Militar (190) ou o atendimento sigiloso do Conselho Tutelar do seu município.";
 
-/// Política explícita de retenção mínima / expiração de capacidades anti-replay e rate-limit (`DEC-048`).
+/// Explicit minimum retention / expiration policy for anti-replay capabilities and rate limits (`DEC-048`).
 pub const CAPABILITY_RETENTION_HOURS: u64 = 24;
 pub const MEDIATED_RATE_LIMIT_WINDOW_HOURS: u64 = 1;
 pub const AUDIT_RETENTION_POLICY_LABEL: &str = "zero_pii_immutable_custody_v1";
@@ -44,7 +44,7 @@ const INDIVIDUAL_VIOLATION_TERMS: &[&str] = &[
     "carcere privado",
 ];
 
-/// Texto coletivo/estrutural comprovadamente livre de PII e indícios de caso individual infantil.
+/// Collective/structural text verified free of PII and individual child-case indicators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedSummary {
     text: String,
@@ -56,7 +56,7 @@ impl SanitizedSummary {
     }
 }
 
-/// Motivos detalhados do bloqueio ECA/LGPD.
+/// Detailed reasons for an ECA/LGPD privacy block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivacyViolation {
     pub reasons: Vec<String>,
@@ -146,7 +146,7 @@ fn contains_phone_pattern(text: &str) -> bool {
                     break;
                 }
             }
-            // Telefone brasileiro: 8-9 dígitos com separador ou 10-13 dígitos com DDD/+55
+            // Brazilian phone number: 8-9 digits with separator or 10-13 digits with area code/+55
             if (digit_cnt == 8 || digit_cnt == 9) && has_sep {
                 return true;
             }
@@ -264,8 +264,8 @@ fn contains_pix_or_bank_pattern(raw_lower: &str, normalized: &str) -> bool {
     false
 }
 
-/// Valida um prompt de IA sem exigir tamanho mínimo de relato coletivo, bloqueando PII e casos
-/// individuais contra crianças/adolescentes antes de qualquer envio a provedor externo.
+/// Validates an AI prompt without enforcing a minimum collective-report length, blocking PII
+/// and individual child/adolescent violation cases before sending to any external provider.
 pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
     let cleaned = raw.trim();
     let mut reasons = Vec::new();
@@ -333,7 +333,7 @@ pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
     Ok(())
 }
 
-/// Valida um relato coletivo de forma determinística antes de qualquer persistência.
+/// Deterministically validates a collective report before any persistence.
 pub fn sanitize_signal_text(raw: &str) -> Result<SanitizedSummary, PrivacyViolation> {
     let cleaned = raw.trim();
     let mut reasons = Vec::new();
@@ -412,19 +412,19 @@ mod tests {
     #[test]
     fn blocks_pii_and_redirects_eca_individual_cases() {
         let cpf_err = sanitize_signal_text("Falta vaga na creche, meu CPF é 123.456.789-00.")
-            .expect_err("deve bloquear CPF");
+            .expect_err("must block CPF");
         assert!(!cpf_err.requires_official_redirect);
 
         assert!(sanitize_signal_text("Contato em maria@exemplo.com.br sobre fila.").is_err());
         assert!(sanitize_signal_text("Ligar no (81) 99999-8888 sobre o posto.").is_err());
 
         let eca_err = sanitize_signal_text("Suspeita de maus-tratos contra criança na rua.")
-            .expect_err("deve bloquear caso individual infantil");
+            .expect_err("must block individual child case");
         assert!(eca_err.requires_official_redirect);
         assert!(eca_err.guidance.expect("guidance").contains("Disque 100"));
 
         let ok = sanitize_signal_text("Falta água e merenda na creche municipal da Várzea há 5 dias.")
-            .expect("relato coletivo válido");
+            .expect("valid collective report");
         assert!(ok.as_str().contains("creche municipal"));
     }
 

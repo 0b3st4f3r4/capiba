@@ -1,4 +1,4 @@
-//! Regras determinísticas de pontuação algedônica e camadas de confiança (sem float).
+//! Deterministic algedonic scoring and trust-tier rules (float-free).
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -10,19 +10,19 @@ const ALGEDONIC_SEVERITY_BAND_STRIDE: i64 = 100_000;
 const ALGEDONIC_CORR_POINTS_CAP: i64 = 9_000;
 const ALGEDONIC_SLA_CAP: i64 = 499;
 
-/// Cooldown mínimo obrigatório (7 dias) antes de reabrir sinal em `resolved_confirmed` (`DEC-025`).
+/// Minimum mandatory cooldown (7 days) before reopening a signal in `resolved_confirmed` (`DEC-025`).
 pub const DEFAULT_REOPEN_COOLDOWN_SECS: i64 = 7 * 86_400;
-/// Janela padrão (em minutos) para rate-limit por entidade mediadora (`DEC-033`).
+/// Default window (in minutes) for per-mediating-entity rate limiting (`DEC-033`).
 pub const MEDIATED_RATE_LIMIT_WINDOW_MINUTES: i64 = 60;
-/// Teto máximo de relatos mediados por entidade dentro da janela (`DEC-033`).
+/// Maximum ceiling of mediated reports per entity within the window (`DEC-033`).
 pub const MEDIATED_RATE_LIMIT_MAX_SIGNALS: i64 = 5;
-/// Prazo padrão (em dias) da janela de revisão comunitária para `response_under_review` (`DEC-048`).
+/// Default deadline (in days) for the community review window in `response_under_review` (`DEC-048`).
 pub const RESPONSE_REVIEW_SLA_DAYS: i64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
     pub citizen_corroboration_threshold: i64,
-    pub alert_score_x100_threshold: i64, // 301_500 == banda severidade >= 3 com >= 3 cidadãos ou OSC, ou severidade >= 4 corroborado (`DEC-060`)
+    pub alert_score_x100_threshold: i64, // 301_500 == severity band >= 3 with >= 3 citizens or OSC, or corroborated severity >= 4 (`DEC-060`)
     pub burst_window_minutes: i64,
     pub burst_max_unverified_signals: i64,
     pub citizen_score_cap: i64,
@@ -40,8 +40,8 @@ impl Default for AlgedoniaConfig {
     }
 }
 
-/// Avaliação determinística de Parada Algedônica por latência de sobrevivência (`TTS < TTR`)
-/// respaldada por [`capiba_stoch::math::vital`].
+/// Deterministic Algedonic Halt assessment by survival latency (`TTS < TTR`),
+/// backed by [`capiba_stoch::math::vital`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VitalHaltAssessment {
     pub halt_triggered: bool,
@@ -53,8 +53,8 @@ pub struct VitalHaltAssessment {
     pub regime: Regime,
 }
 
-/// Verifica se um código de macrocampo LOA ou alias pertence a domínio vital (saúde, infância,
-/// saneamento/habitação, assistência social, defesa civil e segurança alimentar).
+/// Checks whether a LOA macro-field code or alias belongs to a vital domain (health, childhood,
+/// sanitation/housing, social assistance, civil defense, and food security).
 #[must_use]
 pub fn is_vital_domain(domain_code: &str) -> bool {
     let trimmed = domain_code.trim();
@@ -78,10 +78,10 @@ pub fn is_vital_domain(domain_code: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("energia_critica")
 }
 
-/// Janela crítica de sobrevivência (`TTS`) para emergências vitais de gravidade 4 por domínio.
+/// Critical survival window (`TTS`) for severity-4 vital emergencies by domain.
 ///
-/// Domínios de impacto agudo à vida/integridade física têm janela menor (6h); água, saneamento
-/// e infância usam 12h; segurança alimentar e assistência social usam 24h.
+/// Acute life/physical-integrity domains use a tighter 6h window; water, sanitation,
+/// and childhood use 12h; food security and social assistance use 24h.
 #[must_use]
 pub fn vital_domain_severity4_tts_secs(domain_code: &str) -> i64 {
     let trimmed = domain_code.trim();
@@ -109,8 +109,8 @@ pub fn vital_domain_severity4_tts_secs(domain_code: &str) -> i64 {
     }
 }
 
-/// Avalia determinística e diretamente se um sinal aciona Parada Algedônica Vital
-/// (`TTS < TTR` ou relógio vital inválido) via [`capiba_stoch::math::vital::survival_outcome`].
+/// Deterministically and directly evaluates whether a signal triggers a Vital Algedonic Halt
+/// (`TTS < TTR` or invalid vital clock) via [`capiba_stoch::math::vital::survival_outcome`].
 #[must_use]
 pub fn evaluate_vital_halt(
     tts_seconds: i64,
@@ -157,8 +157,8 @@ pub fn evaluate_vital_halt(
     }
 }
 
-/// Tabela monotônica explícita para severidade em escala `ScaleKind::Ordinal` (`1..=5`),
-/// evitando tratar graus ordinais como razão cardinal sem calibração declarada.
+/// Explicit monotonic table for severity on `ScaleKind::Ordinal` (`1..=5`),
+/// avoiding treating ordinal ranks as cardinal ratios without declared calibration.
 #[must_use]
 pub const fn ordinal_severity_weight(severity: i64) -> i64 {
     match severity {
@@ -170,7 +170,7 @@ pub const fn ordinal_severity_weight(severity: i64) -> i64 {
     }
 }
 
-/// Chave lexicográfica estrita em escala ordinal (`ScaleKind::Ordinal`) para priorização de sinais.
+/// Strict lexicographic key on ordinal scale (`ScaleKind::Ordinal`) for signal prioritization.
 #[must_use]
 pub const fn algedonic_priority_key(
     vital_halt: bool,
@@ -190,14 +190,14 @@ pub const fn algedonic_priority_key(
     )
 }
 
-/// Calcula o score algedônico em codificação lexicográfica aditiva por bandas monotônicas
-/// (zero float, zero multiplicação cruzada ordinal × cardinal), alinhada a `algedonic_priority_key`:
-/// - Banda primária: `ordinal_severity_weight(severity) * 100_000` (`100_000..=500_000`)
-/// - Banda secundária: corroborações cidadãs/OSC (`0..=90_000`, passo mínimo `500` por cidadão)
-/// - Banda terciária: atraso percentual de SLA (`0..=499`)
+/// Computes the algedonic score in additive lexicographic encoding by monotonic bands
+/// (zero float, zero ordinal x cardinal cross-multiplication), aligned with `algedonic_priority_key`:
+/// - Primary band: `ordinal_severity_weight(severity) * 100_000` (`100_000..=500_000`)
+/// - Secondary band: citizen/OSC corroborations (`0..=90_000`, minimum step `500` per citizen)
+/// - Tertiary band: SLA overdue percentage (`0..=499`)
 ///
-/// Qualquer severidade ordinal maior sempre supera estritamente qualquer combinação de
-/// corroborações e SLA de severidade menor.
+/// Any higher ordinal severity always strictly outweighs any combination of
+/// corroborations and SLA overdue percentage at a lower severity.
 pub fn compute_algedonic_score_x100(
     severity: i64,
     citizen_corroborations: i64,
@@ -219,7 +219,7 @@ pub fn compute_algedonic_score_x100(
         .saturating_add(sla_band)
 }
 
-/// Classificação institucional para trilha mediada (`DEC-033` + `DEC-096`).
+/// Institutional classification for the mediated reporting track (`DEC-033` + `DEC-096`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MediatedEntityKind {
     Osc,
@@ -256,7 +256,7 @@ impl MediatedEntityKind {
     }
 }
 
-/// Classifica o tipo institucional a partir de `kind_hint`, `entity_id` e `entity_name`.
+/// Classifies the institutional kind from `kind_hint`, `entity_id`, and `entity_name`.
 #[must_use]
 pub fn classify_institutional_kind(
     kind_hint: Option<&str>,
@@ -289,7 +289,7 @@ pub fn classify_institutional_kind(
     MediatedEntityKind::Osc
 }
 
-/// Alegação institucional vinculada a um sinal, com município de origem.
+/// Institutional claim linked to a signal, with originating municipality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstitutionalSourceClaim {
     pub entity_id: String,
@@ -297,7 +297,7 @@ pub struct InstitutionalSourceClaim {
     pub municipality_id: String,
 }
 
-/// Resultado da verificação anti-colusão para relatos mediados e `AlgedonicHalt` (`DEC-033` + `DEC-096`).
+/// Anti-collusion check outcome for mediated reports and `AlgedonicHalt` (`DEC-033` + `DEC-096`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediatedHaltEligibility {
     pub independent_institutional_sources: usize,
@@ -306,29 +306,32 @@ pub struct MediatedHaltEligibility {
     pub halt_eligible: bool,
 }
 
-/// Conta fontes institucionais verdadeiramente independentes:
-/// SUAS e Conselho Tutelar do **mesmo município** colapsam para uma única fonte dependente (`DEC-033`/`DEC-096`).
+/// Counts truly independent institutional sources:
+/// SUAS and Conselho Tutelar (Tutelary Council) from the **same municipality** collapse to a single
+/// dependent source (`DEC-033`/`DEC-096`).
 #[must_use]
 pub fn count_independent_institutional_sources(claims: &[InstitutionalSourceClaim]) -> usize {
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for claim in claims {
-        let eid = claim.entity_id.trim();
-        let mun = claim.municipality_id.trim();
-        if eid.is_empty() {
+        let entity_id = claim.entity_id.trim();
+        let municipality = claim.municipality_id.trim();
+        if entity_id.is_empty() {
             continue;
         }
         let key = match claim.kind {
-            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar if !mun.is_empty() => {
-                format!("municipal_suas_ct:{mun}")
+            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar
+                if !municipality.is_empty() =>
+            {
+                format!("municipal_suas_ct:{municipality}")
             }
-            other => format!("{}:{eid}", other.as_str()),
+            other => format!("{}:{entity_id}", other.as_str()),
         };
         keys.insert(key);
     }
     keys.len()
 }
 
-/// Avalia se fontes institucionais mediadas podem sustentar `AlgedonicHalt` sem colusão municipal.
+/// Evaluates whether mediated institutional sources can sustain `AlgedonicHalt` without municipal collusion.
 #[must_use]
 pub fn evaluate_mediated_halt_eligibility(
     claims: &[InstitutionalSourceClaim],
@@ -337,9 +340,9 @@ pub fn evaluate_mediated_halt_eligibility(
 ) -> MediatedHaltEligibility {
     let mut distinct_entities: BTreeSet<&str> = BTreeSet::new();
     for claim in claims {
-        let eid = claim.entity_id.trim();
-        if !eid.is_empty() {
-            distinct_entities.insert(eid);
+        let entity_id = claim.entity_id.trim();
+        if !entity_id.is_empty() {
+            distinct_entities.insert(entity_id);
         }
     }
     let independent_institutional_sources = count_independent_institutional_sources(claims);
@@ -355,8 +358,8 @@ pub fn evaluate_mediated_halt_eligibility(
     }
 }
 
-/// Avalia a próxima camada de confiança protegendo contra enxames de bots (`flagged_anomaly`)
-/// e exigindo corroboração cidadã/externa para promover `mediated_institutional` (`DEC-033`).
+/// Evaluates the next trust tier while defending against bot swarms (`flagged_anomaly`)
+/// and requiring citizen/external corroboration to promote `mediated_institutional` (`DEC-033`).
 pub fn evaluate_next_trust_tier(
     current_tier: &str,
     citizen_corroborations: i64,
@@ -418,26 +421,26 @@ mod tests {
         let score = compute_algedonic_score_x100(4, 3, 0, 0, cfg.citizen_score_cap);
         assert_eq!(score, 401_500);
         assert_eq!(evaluate_next_trust_tier("logged", 3, 0, score, cfg), "alert_ready");
-        // Abaixo do quórum cidadão e sem OSC verificada, mantém flagged_anomaly (`DEC-037`).
+        // Below citizen quorum and without verified OSC, keep flagged_anomaly (`DEC-037`).
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 2, 0, score, cfg),
             "flagged_anomaly"
         );
 
-        // DEC-060: quórum cidadão independente (>= 3 em sev=3) atinge alert_ready mesmo sem OSC
-        let sev3_3cit = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
-        assert_eq!(sev3_3cit, 301_500);
+        // DEC-060: independent citizen quorum (>= 3 at sev=3) reaches alert_ready even without an OSC
+        let sev3_3_citizens = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(sev3_3_citizens, 301_500);
         assert_eq!(
-            evaluate_next_trust_tier("logged", 3, 0, sev3_3cit, cfg),
+            evaluate_next_trust_tier("logged", 3, 0, sev3_3_citizens, cfg),
             "alert_ready"
         );
-        let sev3_2cit = compute_algedonic_score_x100(3, 2, 0, 0, cfg.citizen_score_cap);
-        assert_eq!(sev3_2cit, 301_000);
+        let sev3_2_citizens = compute_algedonic_score_x100(3, 2, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(sev3_2_citizens, 301_000);
         assert_eq!(
-            evaluate_next_trust_tier("logged", 2, 0, sev3_2cit, cfg),
+            evaluate_next_trust_tier("logged", 2, 0, sev3_2_citizens, cfg),
             "logged"
         );
-        // Quórum cidadão distinto (>= threshold) também pode limpar flagged_anomaly sem monopólio de OSC.
+        // Distinct citizen quorum (>= threshold) can also clear flagged_anomaly without an OSC monopoly.
         assert_eq!(
             evaluate_next_trust_tier("flagged_anomaly", 5, 0, score, cfg),
             "alert_ready"
@@ -457,7 +460,7 @@ mod tests {
             low_sev_swarm < sev2_base,
             "severity 1 swarm ({low_sev_swarm}) must never overtake severity 2 ({sev2_base})"
         );
-        // DEC-060: 3 cidadãos independentes em sev=3 atingem 301_500 -> alert_ready sem monopólio de OSC
+        // DEC-060: 3 independent citizens at sev=3 reach 301_500 -> alert_ready without an OSC monopoly
         let sev3_citizens = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
         assert_eq!(
             evaluate_next_trust_tier("logged", 3, 0, sev3_citizens, cfg),
@@ -513,7 +516,7 @@ mod tests {
         assert_eq!(safe.survival_outcome, SurvivalOutcome::RecoversInTime);
         assert_eq!(safe.halt_cause, None);
 
-        // Relógios negativos não-calibrados entram em quarentena `T5`, alinhado a `core::step`.
+        // Uncalibrated negative clocks enter `T5` quarantine, aligned with `core::step`.
         let uncal = evaluate_vital_halt(-1, 600, 4, "saude");
         assert!(!uncal.halt_triggered);
         assert_eq!(uncal.survival_outcome, SurvivalOutcome::NoCrossingWithinHorizon);
@@ -560,9 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn dec033_suas_and_conselho_tutelar_same_municipality_collapse_to_one_source() {
+    fn dec033_suas_and_tutelary_council_same_municipality_collapse_to_one_source() {
         let cfg = AlgedoniaConfig::default();
-        let same_mun = [
+        let same_municipality = [
             InstitutionalSourceClaim {
                 entity_id: String::from("suas-recife-1"),
                 kind: MediatedEntityKind::Suas,
@@ -574,36 +577,36 @@ mod tests {
                 municipality_id: String::from("br-pe-recife"),
             },
         ];
-        let elig = evaluate_mediated_halt_eligibility(&same_mun, 0, cfg);
-        assert_eq!(elig.independent_institutional_sources, 1);
-        assert!(elig.suas_ct_same_municipality_collusion_blocked);
-        assert!(!elig.halt_eligible);
+        let eligibility = evaluate_mediated_halt_eligibility(&same_municipality, 0, cfg);
+        assert_eq!(eligibility.independent_institutional_sources, 1);
+        assert!(eligibility.suas_ct_same_municipality_collusion_blocked);
+        assert!(!eligibility.halt_eligible);
 
-        // Sem corroboração cidadã nem fonte externa independente, tier permanece mediated_institutional
+        // Without citizen corroboration or an independent external source, tier stays mediated_institutional
         assert_eq!(
             evaluate_next_trust_tier("mediated_institutional", 0, 0, 400_000, cfg),
             "mediated_institutional"
         );
-        // Com 1 cidadão ou 1 OSC externa independente, promove e libera elegibilidade
-        let with_cit = evaluate_mediated_halt_eligibility(&same_mun, 1, cfg);
-        assert!(with_cit.halt_eligible);
+        // With 1 citizen or 1 independent external OSC, promote and unlock halt eligibility
+        let with_citizen = evaluate_mediated_halt_eligibility(&same_municipality, 1, cfg);
+        assert!(with_citizen.halt_eligible);
         assert_eq!(
             evaluate_next_trust_tier("mediated_institutional", 1, 0, 400_500, cfg),
             "alert_ready"
         );
 
         let with_external_osc = [
-            same_mun[0].clone(),
-            same_mun[1].clone(),
+            same_municipality[0].clone(),
+            same_municipality[1].clone(),
             InstitutionalSourceClaim {
                 entity_id: String::from("org-rpa6-ibura-em-rede"),
                 kind: MediatedEntityKind::Osc,
                 municipality_id: String::from("br-pe-recife"),
             },
         ];
-        let elig_ext = evaluate_mediated_halt_eligibility(&with_external_osc, 0, cfg);
-        assert_eq!(elig_ext.independent_institutional_sources, 2);
-        assert!(elig_ext.halt_eligible);
+        let external_eligibility = evaluate_mediated_halt_eligibility(&with_external_osc, 0, cfg);
+        assert_eq!(external_eligibility.independent_institutional_sources, 2);
+        assert!(external_eligibility.halt_eligible);
     }
 
     #[test]
