@@ -763,6 +763,37 @@ Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -
   - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`295.974`** `vector_chunks_upserted`, **`304.713`** registros indexados em **`v16.parquet`** (`dataset_version = 16`: `vec_public_documents = 250.126`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
   - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`ca4c6fb012eba6893d0301300bf14fe2b2bdd098abc5b62f5b8de9e4a8fcab32`**.
 
+---
+
+### 10.14 Onda 7B-2 ETL — INEP Docentes/Gestão 2024 (`AFD/ATU/ICG/IRD`), IBGE MUNIC Riscos/Consórcios & `REGIC 2018` + Padronização de Nomes em Inglês (`acfac78` & `32fd612`)
+
+Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -D warnings` com `0` avisos, `cargo check -p capiba-api` limpo, `--lib -- --skip corpus_bundle::tests::export_corpus_bundle_excludes_runtime_signals_and_pii_tables`: `199 passed / 0 failed` [1 teste externo pré-existente de `corpus_bundle` filtrado em função de regressão do commit `038728a`], build `release`) e ingestão estritamente serial em cgroup v2 (`DEC-007`) executada em `2026-12-07` sobre `data/capiba_brasil.db` (**`4/4` etapas concluídas com `rc = 0`**). Adicionalmente, o commit `32fd612` padronizou os `15` nomes de arquivos em português/`_7b` e cabeçalhos `//!` de `crates/capiba-etl/src/` para inglês (`neighborhood_match.rs`, `chamber_deputies.rs`, `cgu_amendments.rs`, `cgu_sanctions.rs`, `procurement_pgfn_tcu.rs`, `ombudsman_transparency.rs`, `ibge_biomes.rs`, `ibge_neighborhood_geometries.rs`, `ibge_sidra_housing_agro.rs`, `inep_education_indicators.rs`, `cultural_maps.rs`, `mte_forced_labor_registry.rs`, `civil_registry.rs`, `federal_senate.rs`, `state_audit_courts.rs`), preservando integralmente `source_code`, `metric_key`, flags CLI e caches existentes.
+
+#### Conectores Entregues & Recibos de Ingestão Serial (`4/4` `rc = 0`)
+- **INEP / MEC — Docentes & Gestão Escolar Municipal (`--sync-inep-teacher-management`, `inep_teacher_management.rs`, `1m08s`)**: download TLS estrito com `NO_PROXY=download.inep.gov.br` e CA intermediário RNP ICPEdu (`SHA-256 = e10747d4...`) dos `4/4` arquivos agregados estritamente por município (`is_truncated = false`, `payload_sha256 = 09387d9c...`, proibido nível escola), filtrando `NO_CATEGORIA == "Total"` e `NO_DEPENDENCIA == "Municipal"`, gravando **`115.052` indicadores** em **`5.568` municípios `ingested`** (`+ 3` `source_unavailable`):
+  - `ATU 2024` fatiado por etapa (anti-Simpson, unit `alunos/turma`): `inep_atu_creche` (`5.451` muns, `3,0..82,0`), `inep_atu_pre_escola` (`5.566`, `4,9..31,5`), `inep_atu_ef_anos_iniciais` (`5.558`, `3,1..32,5`), `inep_atu_ef_anos_finais` (`3.872`, `2,0..43,7`).
+  - `AFD 2024` (`ScaleKind::Ordinal`, `0..100%`, sem média sintética): `inep_afd_inf_grupo{1,5}_pct` (`5.567` muns) e `inep_afd_ef_grupo{1..5}_pct` (`5.559` muns).
+  - `ICG 2024` (`ScaleKind::Ordinal`, `0..100%`): `inep_icg_nivel{1..6}_pct` (`5.568` muns).
+  - `IRD 2024` (`ScaleKind::Ordinal`, `0..100%`): `inep_ird_{baixa,media_baixa,media_alta,alta}_pct` (`5.567` muns).
+- **IBGE `MUNIC 2020`, `MUNIC 2019` & `REGIC 2018` (`--sync-ibge-regic-risk-consortia`, `ibge_regic_risk_consortia.rs`, `45s`, `149.879` indicadores totais)**:
+  - **MUNIC `2020` Gestão de Riscos / COMPDEC (`ibge_munic_2020_risk_management`)**: `Base_MUNIC_2020.xlsx` (`sha256 = 8b89371d...`), **`62.659` indicadores** em **`5.465` municípios `ingested` + `106` `source_unavailable`**: `12` flags individuais Codd binárias (`munic_grd_{compdec_exists,nudec_exists,plano_reducao_riscos,mapeamento_enchentes,plano_contingencia_enchentes,alerta_antecipado_enchentes,mapeamento_escorregamentos,plano_contingencia_escorregamentos,alerta_antecipado_escorregamentos,plano_contingencia_seca,alerta_antecipado_compdec,recursos_loa_defesa_civil}`, sem média de Stevens).
+  - **MUNIC `2019` Articulação Interinstitucional / Consórcios (`ibge_munic_2019_consortia`)**: `Base_MUNIC_2019_20210817.xlsx` (`sha256 = a8ca1e21...`), **`44.536` indicadores** em **`5.567` municípios `ingested` + `4` `source_unavailable`**: `8` flags binárias individuais de consórcio intermunicipal (`munic_consorcio_{educacao,saude,assistencia,meio_ambiente,transporte,saneamento,aguas,residuos}_intermun`).
+  - **IBGE `REGIC 2018` (`ibge_regic_2018`)**: pareamento estrutural `REGIC2018_Municipios_Hierarquia_e_regiao.xlsx` + `REGIC2018_Cidades_v2.xlsx` via `codcid` (`sha256 = 0ba3305f...`), **`42.684` indicadores** em **`5.570` municípios `ingested`**: `regic2018_arranjo_populacional_flag` (`5.570`), `regic2018_atracao_geral_idx` (`5.570`, `0..4.515.193,84`), `regic2018_saude_{baixa_media,alta_complexidade}_atracao_idx` (`5.570`), `regic2018_saude_{centralidade,complexidade}_classe` (`5.570`, `1..6`) e `regic2018_hierarquia_{grupo,nivel}` (`4.632` municípios com célula `Hierarquia 3` explícita; arranjos populacionais retêm os índices urbanos completos).
+- **Higiene (`dedupe-indicators`, `19s`) & Lakehouse (`--sync-lakehouse`, `6m37s`)**: **`0` duplicatas** e materialização completa em **`v17.parquet`**.
+
+#### Estado Auditado Pós-Onda 7B-2 (`data/capiba_brasil.db` & `data/lakehouse/`)
+- **SQLite (`data/capiba_brasil.db`, `572M` em disco, `PRAGMA integrity_check = ok`)**:
+  - `territory_indicators`: **`3.067.735`** linhas (**`414`** `metric_key`s distintos, **`0` duplicatas**).
+  - `territory_data_provenance`: **`263.991`** linhas (**`90`** `source_code`s distintos).
+  - `mandates`: **`306.463`** linhas; `mandate_territory_votes`: **`298.844`** linhas; `public_facilities`: **`658.036`** linhas.
+- **Lakehouse 5 Camadas (`data/lakehouse/`, `1,8G` em disco)**:
+  - **Bronze CAS (`bronze/`)**: **`370`** objetos totais (**`98`** escritos na sincronização).
+  - **Prata & Ouro (`warehouse/capiba/`)**: **`55.620`** `silver_rows_written`, **`3.067.735`** linhas em `silver_territory_indicators/latest.parquet`, **`23.560`** snapshots Ouro (`spot_checks_count = 2`, `splitting_clusters_count = 0`).
+  - **Geoespacial (`geo/` + `tiles/`)**: **`42.503`** features (`3.070.488 B`).
+  - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`318.144`** `vector_chunks_upserted`, **`326.883`** registros indexados em **`v17.parquet`** (`dataset_version = 17`: `vec_public_documents = 272.296`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
+  - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`3552b984435b72f11fec7f40c78b33b6dd925f0c86636eb1aea58db81b020aa5`**.
+
+
 
 
 
