@@ -23,6 +23,7 @@ use capiba_etl::connectors::hero_bank::sync_capitals_hero_bank;
 use capiba_etl::connectors::ibge::{
     ingest_ibge_official_bairros_db, sync_ibge_censo2022_ages_batch_db,
 };
+use capiba_etl::connectors::ibge_biomas::sync_ibge_biomas_db;
 use capiba_etl::connectors::ibge_extras::sync_ibge_censo_extras_db;
 use capiba_etl::connectors::ibge_malhas_bairros::{
     sync_ibge_bairros_geojson_db, sync_ibge_multilayer_rural_batch_db,
@@ -31,6 +32,7 @@ use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
     sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
+use capiba_etl::connectors::infodengue::sync_infodengue_db;
 use capiba_etl::connectors::ipca::sync_ipca_db;
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
 use capiba_etl::connectors::mapas_culturais::{
@@ -505,6 +507,8 @@ async fn main() {
     let mut sync_isp_rj = false;
     let mut sync_ckan_catalog = false;
     let mut sync_ipca = false;
+    let mut sync_biomas = false;
+    let mut sync_infodengue = false;
     let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
@@ -598,6 +602,8 @@ async fn main() {
             "--sync-isp-rj" => sync_isp_rj = true,
             "--sync-ckan-catalog" => sync_ckan_catalog = true,
             "--sync-ipca" => sync_ipca = true,
+            "--sync-biomas" => sync_biomas = true,
+            "--sync-infodengue" => sync_infodengue = true,
             "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
@@ -1344,6 +1350,41 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar série IPCA oficial: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_biomas {
+        match sync_ibge_biomas_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar IBGE Biomas Municipais 2024: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_infodengue {
+        let current_year = i64::from(chrono::Datelike::year(&chrono::Utc::now()));
+        let years_window = if tse_years.is_empty() {
+            (current_year - 1, current_year)
+        } else {
+            let y0 = *tse_years.iter().min().unwrap_or(&(current_year - 1));
+            let y1 = *tse_years.iter().max().unwrap_or(&current_year);
+            (y0, y1)
+        };
+        let limit = batch_limit.unwrap_or(100);
+        match sync_infodengue_db(&db, city_uf.as_deref(), limit, years_window, opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar InfoDengue / Fiocruz: {err}");
                 std::process::exit(1);
             }
         }
