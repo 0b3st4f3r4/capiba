@@ -123,3 +123,41 @@
 ### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §3, `DEC-162`)
 - **Fase 7A:** `eixo_f_ouvidorias.rs:1486-1600` (`[P1]` LAI e-SIC com `lai_pedidos_abertos`, `lai_taxa_censura_pct`, `lai_pedidos_acima_30d` e `lai_tempo_p90_resposta_dias` p/ `n >= 10`) e `amendments.rs:307-377` (`[P1]` `ob_complete = false` em erro HTTP/JSON e teto de páginas + paginação `offset` por bloco de 50 planos + `acc.is_complete &= ob_complete`).
 - **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **IBGE `MUNIC` `Recursos Humanos`** (`[P1]`, Adm. Direta vs Indireta separadas, `reference_year` exato), **IBGE `MUNIC` `Gestão de Riscos / COMPDEC`** (`[P1]`, flags separadas com `reference_year` exato, sem média de Stevens, rótulo de autodeclaração p/ `FdeState::Both`), e **`CNES` Bulk `SAMU 192`** (`[P2]`, `tp_unidade = 42, 76`, dedup `(co_cnes, competencia)`, rotulado estritamente como infraestrutura/frota sediada — ausência local = `Inapplicable`, jamais afirmando "cobertura municipal 192").
+
+---
+
+## Unidade VII.4 — `Cap. 96` (*Arrows That Bend the Strata*)
+
+**Foco estocológico:** $T_4 \oplus T_3 \oplus T_5 \oplus T_6$ · horizonte $(t_0, t_1)$ · causalidade descendente e mapa acoplado recorrente $\Phi(H_t, \eta_t)$, transferência de variância de Jensen ($\Delta_J$) e bifurcação em dobra ($\Delta_{\mathrm{fold}}$), disjuntores sacrificiais (*nilpotent islanding* vs *subcritical contractive damping*, Wirtinger–RCC / Anderson–Morley, histerese *half-open* canária + *sunsets* Brake 3), *shell-splitting* / *veil-piercing*, e limite anti-Pitagórico ($P=3, n=7, \binom{7}{3}=35$, processos trans-estratificados sem 4º eixo).
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#334`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u4_cap96_stoch_reader.md`
+- Claude (`@capiba-architect`, `#335`; `@cross-verifier`, `#337`): `/home/silvano-neto/.gemini/antigravity/brain/ce56e06d-404e-429a-8829-d536ce61378c/scratch/parte7_u4_cap96_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u4_cap96_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u4_cap96_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Paridade estrita *kernel-only* (`DEC-104`, `capiba-stoch/src/math/mod.rs:252-317, 555-585`):** `thm3_max_delay` (com $\rho_{\mathrm{sec}}$ bruto, Doppler e $\sqrt{2}$ basal) e `anderson_morley_utilization` (orçamento global uniforme $B$ com arredondamento `div_ceil`) preservam paridade exata com `stoch-math` sem vazar controle espectral ao runtime HTTP (`96:79`).
+2. ***Sacrificial breaker*, histerese *half-open* e *sunsets* Brake 3 (`solar.rs:246-260, 331-342`, `governance.rs:35-165`, `routes/federation.rs:1256-1355`):** debounce de 2 ticks + `CONTINGENCY_TAPE` + recuperação gradual impedindo salto direto de `PreLvdShutdown` a `Nominal`, combinados ao teto de 30 dias e *cooldown* de 1h em `EmergencyLease` (`96:81`).
+3. **Fracionamento `cnpj_root_8` + anti-Gatecrasher `P1-3B2` + limite anti-Pitagórico (`diagnostics.rs:269-430`, `graph.rs:499-504, 1821-1836`, `official_index.rs`):** 3 eixos nucleares com `theta_basin_ppm` estritamente *ex post* e sem 4º eixo sintético (`96:83, 89-101`).
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero simulador live de mapa acoplado recorrente $\Phi(H_t, \eta_t)$ (`96:39`), solver de bifurcação $\Delta_{\mathrm{fold}}$/Jacobiano (`96:63-67`) ou amplificador $(1 - J(\bar d_-)^2)^{-1}$.**
+2. **Zero controlador topológico Wirtinger–RCC / Anderson–Morley fora do espelho *kernel-only* (`DEC-104`).**
+3. **Zero 4º eixo de Leontief, 36º estrato ou motor falimentar de subordinação societária (`96:81-83, 89-101`).**
+4. **Podas técnicas da arbitragem (`B1`–`B4`, `C4`, `C7`):** podadas arestas clique `SameCnpjRoot` $O(k^2)$/`weight=0` (`B1`–`B3`), guarda `#[cfg(test)]` em `routes/federation.rs` (`B4`), `tcu_group_root8_exposure` em `compras_pgfn_tcu.rs:1892-1915` (`C4`) e `ANA CNARH` (`C7`).
+
+### Lente 3 — O que avançamos no Capiba (`DEC-163` para Wave 7, módulos limpos)
+1. **`[P1]` Índice $O(N)$ de grupos econômicos `cnpj_root_8` no `CsrCivicGraph` (`crates/capiba-lakehouse/src/graph.rs:127-135, 1013-1172`):**
+   - Incorporando `B1`–`B3` sem criar cliques $O(k^2)$ nem mutar `GraphEdgeKind`/`graph_sha256_hex`, manter índice auxiliar `root8_to_contractors: BTreeMap<String, Vec<u32>>` em `CsrInner` e popular `#[serde(default)] pub shared_cnpj_root_branches: Vec<String>` em `GraphRiskReport` (priorizando irmãs com `SanctionedBy`, `.take(32)` + contagem excedente, sem contaminar `sanctioned_entities` / `P1-3B2`).
+2. **`[P1]` Runtime puro anti-bypass de relógio futuro em `emergency_lease_handler` (`crates/capiba-api/src/routes/federation.rs:1241, 1311-1345`):**
+   - Incorporando `B4` (pois `tests/cybernetics_multi_instance.rs:1360` compila sem `#[cfg(test)]`): em `"issue"`, executar o loop `existing_leases` primeiro checando `existing.is_active(server_now) || existing.is_active(now_epoch) || server_now < existing.sunset_epoch.saturating_add(MIN_LEASE_COOLDOWN_SECS) || signed.lease.issued_epoch < existing.sunset_epoch.saturating_add(MIN_LEASE_COOLDOWN_SECS)` (preservando `StoreError::Conflict` em `:2349-2363`), e logo após o loop rejeitar pré-emissão futura `signed.lease.issued_epoch > server_now.saturating_add(60)` com `BadRequest`, mantendo `"renew"` (`:1360`) intacto.
+3. **`[P2]` Limpeza + contador de omissão em `detect_contract_splitting` (`crates/capiba-lakehouse/src/diagnostics.rs:288-326`):**
+   - Ignorar `authority_unit_id.trim().is_empty()` na agregação por unidade gestora (evitando falso-positivo legal do art. 75 §1º I) **e** expor `#[serde(default)] pub unattributed_authority_unit_contracts_n: usize` em `GoldDiagnosticsReport` (`B6`).
+
+### Lente 4 — O que questionamos e enfileiramos no `stochology` (`DEC-164`)
+1. **`[P2-EDITORIAL]` `book-src/96-arrows-that-bend-the-strata.md:67` (`A1` calibrado em `#337`):** explicitar `whenever \Delta_{\mathrm{fold}} \ge 0` antes dos dois-pontos na caracterização de raízes reais em `[0, 1]` (`2a\gamma_{\mathrm{conv}} \ge 1 - a` e `L_{\mathrm{eff}} \ge 1 - a(1 + \gamma_{\mathrm{conv}})` exigem existência real $\Delta_{\mathrm{fold}} \ge 0 \iff L_{\mathrm{eff}} \le (1-a)^2/(4a\gamma_{\mathrm{conv}})$).
+2. **Ataques `A3`–`A8` refutados & paridade `KEEP-CLEAN`:** $J(\bar d_+) = 1 + \sqrt{\Delta_{\mathrm{fold}}} > 1$ e `separatrix` já explicitados (`96:65-67`), `M_cyc` exato para 1 seta descendente (`96:29`), guardas interior/pré-clamp já impressas (`96:57-81`), paridade integral em `stoch-math/src/lib.rs:260-325` e `StochologyInvariants.lean:130, 180-184`.
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §4, `DEC-165`)
+- **Fase 7A:** `cgu_sancoes.rs:613-718` (`[P1]` objeto idempotente `cgu_group_root8_exposure` com `"match_scope": "cnpj_root_8"` sem booleano de culpa herdada e limpeza pós-expiração + remover sobrescrita `updated_at = ?2` em `:708` sobre `public_facilities`); **podado (`C4`)** `tcu_group_root8_exposure` (`compras_pgfn_tcu.rs:1892-1915`).
+- **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **IBGE `MUNIC` `Consórcios Públicos`** (`[P1]`, binárias por área, `reference_year` exato, proibido somar municípios membros em contagem na UF `C5`), **MPT-OIT / INSS `SmartLab / AEAT`** (`[P1]`, `CAT` separada de **novas concessões** `B91` com caveat formal/estabelecimento `C6`), **IBGE `Censo Agro 2017` SIDRA `6898`** (`[P2]`, safra estática `2017`, proibida tendência vs 2006 `C8`); **podado (`C7`)** `ANA CNARH` (viés federal).

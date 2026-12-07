@@ -121,3 +121,39 @@
    - **Acesso:** Já presente no Bulk ZIP FTP aberto do CNES (`tbEstabelecimento`), hoje descartado em `cnes.rs:80-86`, granularidade `ibge7`, Zero-PII.
    - **Valor estocológico:** Proxy físico de infraestrutura de atuação pré-hospitalar móvel (`42`) e centrais de regulação de urgências (`76`) ligado a $\tau_{\mathrm{actuate}}$ (`95:29, 77`).
    - **Guardrails obrigatórios (`C4`):** Deduplicar por `(co_cnes, competencia)` exclusivamente no passe *bulk* (sem misturar com API parcial); e rotular estritamente como **infraestrutura/frota sediada no `ibge7`** (**JAMAIS** `"cobertura municipal 192"` em razão de consórcios intermunicipais; ausência de base sediada = `Inapplicable`), estritamente fora de `s_vital_ppm`.
+
+---
+
+## §4 — Unidade VII.4 (`Cap. 96`: Causalidade Descendente, Grupos Econômicos & Processos Trans-Estratificados)
+
+### Fase 7A — Bugs em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P1 | Blindagem CNPJ Raiz CGU sem Contaminação de timestamp OSC]` `crates/capiba-etl/src/connectors/cgu_sancoes.rs:613-718`**
+   - **Achado:** O conector carrega o dump nacional completo `CEIS+CNEP+CEPIM` (sem viés de lote parcial), porém em `persist_cgu_sanctions_as_of_db` (`:675-702`) faz match estritamente por CNPJ 14 dígitos exato (`by_cnpj.get(&cnpj_14)`), invisibilizando sanções ativas na matriz `/0001` quando a prefeitura contrata filial `/0002+` (ao contrário de `compras_pgfn_tcu.rs:1229-1290`). Além disso, na linha `:708` (`WHERE facility_type = 'osc'`), sobrescreve `public_facilities.updated_at = ?2` com o instante da execução do sync CGU.
+   - **Correção especificada (com guardrails `C1`–`C3`):**
+     - Preservar `cgu_sanctioned` / `cgu_sanctions` estritamente em `cnpj14_exact` (`P1-3B2`);
+     - Gravar objeto idempotente separado `cgu_group_root8_exposure` com `"match_scope": "cnpj_root_8"` e lista explícita de ligações/referências (jamais booleano genérico de culpa herdada), limpando/removendo a chave quando expirar na base nacional;
+     - Remover `updated_at = ?2` do `UPDATE public_facilities` em `:708`.
+
+2. **`[PODA EXPLÍCITA — NÃO IMPLEMENTAR (`C4`)]` `crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs:1892-1915` (`tcu_group_root8_exposure`)**
+   - **Motivo:** A certidão consolidada do TCU é consultada sob demanda exclusivamente para os CNPJs locais já presentes em `contractors`; projetar `tcu_consta` por `cnpj_root_8` apenas no subconjunto local criaria falso negativo estrutural sempre que a matriz `/0001` sancionada não figurar como contratada direta no município. Manter o campo estritamente em `tcu_match_scope = "cnpj_exact"`.
+
+### Fase 7B — Oportunidades de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1]` IBGE `MUNIC` — Módulo `Articulação Interinstitucional / Consórcios Públicos Intermunicipais` (Lei 11.107/2005)**
+   - **Acesso:** XLSX aberto sem chave, granularidade nativa `ibge7`, Zero-PII (participação municipal em consórcios de saúde, saneamento, resíduos sólidos, educação e meio ambiente).
+   - **Valor estocológico:** Mapeia acoplamentos intermunicipais estruturais $A_{ij}$ e contágio compartilhado (`96:29-41, 83`), além de elucidar cobertura regionalizada de serviços como `SAMU 192` e aterros sanitários consorciados.
+   - **Guardrails obrigatórios (`C5`):** Manter variáveis binárias separadas por área temática com `reference_year` exato do suplemento (proibida média de Stevens); **PROIBIDO** somar contagens de municípios consorciados para inferir total de consórcios na UF (dupla contagem).
+
+2. **`[P1]` MPT-OIT / INSS — `SmartLab / AEAT` (`CAT` e Auxílios por Incapacidade Acidentária `B91`)**
+   - **Acesso:** CSV aberto sem chave (`Observatório de Segurança e Saúde no Trabalho`), agregado por `ibge7`/ano, Zero-PII.
+   - **Valor estocológico:** Mede o processo trans-estratificado de desgaste físico e laboral sob pressões produtivas ($S_6 \to S_3/S_4$, `96:99`), estritamente fora de `s_vital_ppm`.
+   - **Guardrails obrigatórios (`C6`):** Separar estritamente contagem anual de `CAT` registrada vs **novas concessões anuais** de `B91` (**PROIBIDO** somar `CAT + B91` ou misturar estoques multi-ano); explicitar caveat de cobertura restrita ao **mercado formal e ao município do estabelecimento empregador** ($\ne$ residência, com subnotificação informal); selo diagnóstico lateral.
+
+3. **`[P2]` IBGE `Censo Agropecuário 2017` — SIDRA tabela `6898` (Uso de Agrotóxicos / Orientação Técnica)**
+   - **Acesso:** API SIDRA aberta (`N6` `ibge7`), cobertura censitária homogênea nos 5.570 municípios, Zero-PII.
+   - **Valor estocológico:** Pressão química/agrária estrutural ($S_6 \to S_1/S_3$, `96:19, 83, 99`) associada a vulnerabilidades de solo e bacia hídrica fora dos eixos oficiais.
+   - **Guardrails obrigatórios (`C8`):** Carimbar explicitamente como **atributo estrutural de safra estática `2017`** (**PROIBIDO** calcular série temporal ou tendência contra Censo 2006 por quebra de classificação).
+
+4. **`[PODA EXPLÍCITA — NÃO COLETAR (`C7`)]` ANA `CNARH` (Cadastro Nacional de Usuários de Recursos Hídricos)**
+   - **Motivo:** Registra majoritariamente outorgas de rios de domínio da União, sub-representando outorgas estaduais (`DAEE-SP`, `IGAM-MG`, `INEA-RJ`, etc.) e enviesando a comparação por `ibge7`; a cobertura nacional homogênea dos 5.570 municípios já está endereçada por `ANA Atlas Águas` e `ANA Atlas Esgotos` em `handoff-etl-parte6.md §4`.
