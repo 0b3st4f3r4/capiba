@@ -1138,8 +1138,11 @@ pub(crate) struct FalabrLaiAgg {
     pub total: usize,
     pub attended: usize,
     pub sigilo_denials: usize,
+    pub open: usize,
+    pub over_30d: usize,
     pub sum_response_days: f64,
     pub count_response_days: usize,
+    pub response_days_samples: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1547,6 +1550,7 @@ pub(crate) fn stream_parse_falabr_lai_csv<R: Read>(
 
         let attended = is_lai_attended(decisao, situacao, i_decisao.is_some());
         let sigilo = is_lai_sigilo_denial(decisao, especificacao);
+        let open = is_lai_open(decisao, situacao, attended, sigilo, resp_str, response_days);
 
         let Some(year) = extract_year_from_date_or_name(reg_str, fallback_year) else {
             continue;
@@ -1589,9 +1593,16 @@ pub(crate) fn stream_parse_falabr_lai_csv<R: Read>(
             if sigilo {
                 e.sigilo_denials += 1;
             }
+            if open {
+                e.open += 1;
+            }
             if let Some(d) = response_days {
                 e.sum_response_days += d;
                 e.count_response_days += 1;
+                if d > 30.0 {
+                    e.over_30d += 1;
+                }
+                e.response_days_samples.push(d);
             }
         } else {
             if !years_filter.is_empty() && !years_filter.contains(&year) {
@@ -1606,9 +1617,16 @@ pub(crate) fn stream_parse_falabr_lai_csv<R: Read>(
             if sigilo {
                 e.sigilo_denials += 1;
             }
+            if open {
+                e.open += 1;
+            }
             if let Some(d) = response_days {
                 e.sum_response_days += d;
                 e.count_response_days += 1;
+                if d > 30.0 {
+                    e.over_30d += 1;
+                }
+                e.response_days_samples.push(d);
             }
         }
     }
@@ -1617,6 +1635,53 @@ pub(crate) fn stream_parse_falabr_lai_csv<R: Read>(
 }
 
 const FALABR_LAI_SOURCE_NAME: &str = "CGU / Fala.BR e-SIC (LAI Dados Abertos)";
+
+fn is_lai_open(
+    decisao: &str,
+    situacao: &str,
+    attended: bool,
+    sigilo: bool,
+    resp_str: &str,
+    response_days: Option<f64>,
+) -> bool {
+    if attended || sigilo {
+        return false;
+    }
+    let sit_norm = normalize_pt_ascii(situacao);
+    if sit_norm.contains("abert")
+        || sit_norm.contains("tramit")
+        || sit_norm.contains("analis")
+        || sit_norm.contains("aguard")
+        || sit_norm.contains("prorrog")
+        || sit_norm.contains("andament")
+        || sit_norm.contains("cadastrad")
+    {
+        return true;
+    }
+    let dec_norm = normalize_pt_ascii(decisao);
+    dec_norm.is_empty()
+        && resp_str.trim().is_empty()
+        && response_days.is_none()
+        && !sit_norm.contains("concluid")
+        && !sit_norm.contains("respondid")
+        && !sit_norm.contains("encerrad")
+        && !sit_norm.contains("arquivad")
+}
+
+fn lai_p90_response_days(samples: &[f64]) -> Option<f64> {
+    if samples.len() < 10 {
+        return None;
+    }
+    let mut vals: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite() && *v >= 0.0).collect();
+    if vals.len() < 10 {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((0.90 * (vals.len() as f64)).ceil() as usize)
+        .saturating_sub(1)
+        .min(vals.len() - 1);
+    vals.get(idx).copied()
+}
 
 fn upsert_lai_metrics_for_territory_db(
     tx: &impl capiba_store::sql_db::SqlExec,
@@ -1628,18 +1693,28 @@ fn upsert_lai_metrics_for_territory_db(
     now: &str,
 ) -> StoreResult<usize> {
     let ref_period = year.to_string();
-    let (taxa_atend, neg_sigilo) = if stats.total > 0 {
+    let (taxa_atend, neg_sigilo, taxa_censura) = if stats.total > 0 {
+        let responded = stats.total.saturating_sub(stats.open);
+        let denom = (responded + stats.open) as f64;
         (
             (stats.attended as f64 / stats.total as f64) * 100.0,
             (stats.sigilo_denials as f64 / stats.total as f64) * 100.0,
+            if denom > 0.0 {
+                (stats.open as f64 / denom) * 100.0
+            } else {
+                0.0
+            },
         )
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0)
     };
     let mut metrics = vec![
         ("lai_pedidos_total", stats.total as f64, "pedidos"),
         ("lai_taxa_atendimento_pct", taxa_atend, "%"),
         ("lai_negativas_sigilo_pct", neg_sigilo, "%"),
+        ("lai_pedidos_abertos", stats.open as f64, "pedidos"),
+        ("lai_taxa_censura_pct", taxa_censura, "%"),
+        ("lai_pedidos_acima_30d", stats.over_30d as f64, "pedidos"),
     ];
     if stats.count_response_days > 0 {
         metrics.push((
@@ -1647,6 +1722,9 @@ fn upsert_lai_metrics_for_territory_db(
             stats.sum_response_days / (stats.count_response_days as f64),
             "dias",
         ));
+    }
+    if let Some(p90) = lai_p90_response_days(&stats.response_days_samples) {
+        metrics.push(("lai_tempo_p90_resposta_dias", p90, "dias"));
     }
 
     let mut upserted = 0_usize;
@@ -2875,7 +2953,7 @@ data registro;município manifestante;uf do município manifestante;município m
         )
         .expect("persist federal lai");
         assert_eq!(upd, 1);
-        assert_eq!(ind_cnt, 4);
+        assert_eq!(ind_cnt, 7);
         assert_eq!(yrs, vec![2025]);
 
         let br_total = db
@@ -3163,5 +3241,42 @@ Municipal;JABOATÃO DOS GUARARAPES;PE;05/02/2025;07/02/2025;Acesso Concedido;Res
             .expect("jaboatao preservado");
         assert_eq!(jab.total, 1);
         assert_eq!(jab.attended, 1);
+    }
+
+    #[test]
+    fn falabr_lai_tracks_open_censura_over_30d_and_p90_only_with_quorum_10() {
+        let mut csv = String::from(
+            "Esfera;Municipio do Orgao;UF do Orgao;Situacao;Data Registro;Data Resposta;Dias para Resolucao;Decisao;Especificacao Decisao\n",
+        );
+        for d in [2, 4, 6, 8, 10, 12, 15, 20, 35, 45] {
+            csv.push_str(&format!(
+                "Municipal;Recife;PE;Concluida;01/02/2025;15/02/2025;{d};Acesso Concedido;\n"
+            ));
+        }
+        csv.push_str("Municipal;Recife;PE;Em Tramitacao;01/03/2025;;;;\n");
+        csv.push_str("Municipal;Recife;PE;Em Analise;05/03/2025;;;;\n");
+
+        let mut mun_agg = BTreeMap::new();
+        let mut br_agg = BTreeMap::new();
+        let (rows, mun_rows, _) = stream_parse_falabr_lai_csv(
+            csv.as_bytes(),
+            Some(2025),
+            None,
+            &[2025],
+            &mut mun_agg,
+            &mut br_agg,
+            None,
+        )
+        .expect("parse");
+        assert_eq!(rows, 12);
+        assert_eq!(mun_rows, 12);
+        let rec = mun_agg
+            .get(&((String::from("recife"), String::from("PE")), 2025))
+            .expect("recife");
+        assert_eq!(rec.total, 12);
+        assert_eq!(rec.open, 2);
+        assert_eq!(rec.over_30d, 2);
+        assert_eq!(lai_p90_response_days(&rec.response_days_samples), Some(35.0));
+        assert_eq!(lai_p90_response_days(&[1.0, 2.0, 3.0]), None);
     }
 }

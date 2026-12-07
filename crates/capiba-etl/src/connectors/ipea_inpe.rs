@@ -393,6 +393,20 @@ pub fn persist_inpe_queimadas_with_period_db(
                 ELSE territory_indicators.reference_period
             END";
 
+    let risco_pico_sql = "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, updated_at
+         ) VALUES (?1, ?2, ?3, 'indice_0_1', ?4, 'INPE — BDQueimadas / Programa Queimadas (Oficial)', ?5, ?6, ?7, ?8)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = MAX(territory_indicators.metric_value_x10000, excluded.metric_value_x10000),
+            is_provisional = excluded.is_provisional,
+            updated_at = excluded.updated_at,
+            reference_period = CASE
+                WHEN excluded.metric_value_x10000 >= territory_indicators.metric_value_x10000
+                THEN excluded.reference_period
+                ELSE territory_indicators.reference_period
+            END";
+
     db.in_transaction(|tx| {
         for (ibge7, tid) in &mun_by_ibge {
             touched += 1;
@@ -404,6 +418,8 @@ pub fn persist_inpe_queimadas_with_period_db(
                 ("focos_queimadas_mes", focos_aqua as f64, "focos"),
                 ("focos_queimadas_multisat_mes", focos_multisat as f64, "focos"),
             ];
+            let mut risco_pico_aqua: Option<f64> = None;
+            let mut risco_pico_ms: Option<f64> = None;
 
             if let Some(m) = m_opt {
                 if m.focos_count > 0 {
@@ -417,6 +433,9 @@ pub fn persist_inpe_queimadas_with_period_db(
                     if m.valid_risco_count > 0 {
                         let avg_risco = m.sum_risco_fogo / (m.valid_risco_count as f64);
                         metrics.push(("queimadas_risco_fogo_medio", avg_risco, "indice_0_1"));
+                        if avg_risco.is_finite() && (0.0..=1.0).contains(&avg_risco) {
+                            risco_pico_aqua = Some(avg_risco);
+                        }
                     }
                     if m.has_valid_frp {
                         metrics.push(("queimadas_frp_total_mw", m.total_frp, "MW"));
@@ -438,6 +457,9 @@ pub fn persist_inpe_queimadas_with_period_db(
                             avg_risco_ms,
                             "indice_0_1",
                         ));
+                        if avg_risco_ms.is_finite() && (0.0..=1.0).contains(&avg_risco_ms) {
+                            risco_pico_ms = Some(avg_risco_ms);
+                        }
                     }
                     if m.multisat_has_valid_frp {
                         metrics.push((
@@ -468,6 +490,30 @@ pub fn persist_inpe_queimadas_with_period_db(
                     ],
                 )?;
                 upserted += 1;
+            }
+
+            for (pico_key, pico_val_opt) in [
+                ("queimadas_risco_fogo_pico_anual", risco_pico_aqua),
+                ("queimadas_risco_fogo_multisat_pico_anual", risco_pico_ms),
+            ] {
+                if let Some(pico_val) = pico_val_opt
+                    && let Some(pico_scaled) = crate::common::checked_scale_metric_x10000(pico_val)
+                {
+                    tx.execute(
+                        risco_pico_sql,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(pico_key),
+                            SqlParam::Int(pico_scaled),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(source_url),
+                            SqlParam::Int(is_prov_flag),
+                            SqlParam::from(ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    upserted += 1;
+                }
             }
 
             // Preserva o pico sazonal anual no exercício sem sobrescrita destrutiva por meses chuvosos.
@@ -811,7 +857,7 @@ lat,lon,data_pas,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,frp
             INPE_QUEIMADAS_MENSAL_BASE,
         )
         .expect("persist inpe");
-        assert_eq!((qt, qu), (1, 9));
+        assert_eq!((qt, qu), (1, 11));
     }
 
     #[test]
@@ -1087,5 +1133,63 @@ lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,fr
             .get_string(0)
             .unwrap();
         assert!(car_detail.contains("data_provenance=observed"));
+    }
+
+    #[test]
+    fn inpe_risco_pico_anual_monotonic_survives_rainy_month_and_bounds_check() {
+        let dry = InpeMunAgg {
+            focos_count: 10,
+            multisat_focos_count: 12,
+            sum_risco_fogo: 9.2,
+            valid_risco_count: 10, // 0.92
+            multisat_sum_risco_fogo: 11.4,
+            multisat_valid_risco_count: 12, // 0.95
+            ..Default::default()
+        };
+        let mut dry_map = HashMap::new();
+        dry_map.insert(String::from("2611606"), dry);
+
+        let rainy = InpeMunAgg {
+            focos_count: 1,
+            multisat_focos_count: 1,
+            sum_risco_fogo: 0.15,
+            valid_risco_count: 1,
+            multisat_sum_risco_fogo: 1.5, // > 1.0 inválido deve ser rejeitado no pico!
+            multisat_valid_risco_count: 1,
+            ..Default::default()
+        };
+        let mut rainy_map = HashMap::new();
+        rainy_map.insert(String::from("2611606"), rainy);
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        persist_inpe_queimadas_with_period_db(&db, &dry_map, 2025, "2025-09", false, "sha1", "https://inpe.br").unwrap();
+        persist_inpe_queimadas_with_period_db(&db, &rainy_map, 2025, "2025-12", true, "sha2", "https://inpe.br").unwrap();
+
+        let get_k = |k: &str| -> i64 {
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key=?1 AND reference_year=2025",
+                &[SqlParam::from(k)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        assert_eq!(get_k("queimadas_risco_fogo_medio"), 1_500);
+        assert_eq!(get_k("queimadas_risco_fogo_pico_anual"), 9_200);
+        assert_eq!(get_k("queimadas_risco_fogo_multisat_pico_anual"), 9_500);
     }
 }

@@ -615,6 +615,52 @@ fn build_cgu_sanction_overlay(
     (has_active, Value::Object(obj).to_string())
 }
 
+fn cnpj_root8(cnpj_digits: &str) -> Option<&str> {
+    (cnpj_digits.len() == 14).then(|| &cnpj_digits[..8])
+}
+
+fn build_cgu_root8_exposure_value(
+    own_cnpj_14: &str,
+    root8: &str,
+    root_hits: Option<&Vec<&CguSanctionRecord>>,
+    today_ymd: &str,
+    now: &str,
+) -> (bool, Value) {
+    let mut sibling_cnpjs: BTreeSet<&str> = BTreeSet::new();
+    let mut registries: BTreeSet<&str> = BTreeSet::new();
+    let mut active_hits_count = 0_usize;
+    if let Some(hits) = root_hits {
+        for &rec in hits {
+            if rec.cnpj != own_cnpj_14 && classify_cgu_sanction_status(rec, today_ymd) == "active" {
+                active_hits_count += 1;
+                sibling_cnpjs.insert(rec.cnpj.as_str());
+                registries.insert(rec.registry.as_str());
+            }
+        }
+    }
+    let exposed = active_hits_count > 0;
+    let val = json!({
+        "exposed": exposed,
+        "root8": root8,
+        "active_hits_count": active_hits_count,
+        "sibling_cnpjs_count": sibling_cnpjs.len(),
+        "registries": registries.into_iter().collect::<Vec<_>>(),
+        "checked_at": now,
+    });
+    (exposed, val)
+}
+
+fn json_root8_exposure_is_true(raw_json: &str) -> bool {
+    serde_json::from_str::<Value>(raw_json)
+        .ok()
+        .and_then(|v| {
+            v.get("cgu_group_root8_exposure")
+                .and_then(|g| g.get("exposed"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
 pub fn persist_cgu_sanctions_db(
     db: &CivicSqlDb,
     records: &[CguSanctionRecord],
@@ -636,6 +682,7 @@ pub fn persist_cgu_sanctions_as_of_db(
     let mut cnep_cnt = 0_usize;
     let mut cepim_cnt = 0_usize;
     let mut by_cnpj: HashMap<String, Vec<&CguSanctionRecord>> = HashMap::new();
+    let mut by_root8: HashMap<String, Vec<&CguSanctionRecord>> = HashMap::new();
 
     for rec in records {
         match rec.registry.as_str() {
@@ -645,6 +692,9 @@ pub fn persist_cgu_sanctions_as_of_db(
             _ => {}
         }
         by_cnpj.entry(rec.cnpj.clone()).or_default().push(rec);
+        if let Some(r8) = cnpj_root8(&rec.cnpj) {
+            by_root8.entry(r8.to_owned()).or_default().push(rec);
+        }
     }
 
     let now = utc_now_iso();
@@ -711,11 +761,29 @@ pub fn persist_cgu_sanctions_as_of_db(
 
         for (cid, cnpj_raw, existing_meta) in &contractors {
             let cnpj_14 = digits_only(cnpj_raw);
+            let root8_overlay = cnpj_root8(&cnpj_14).and_then(|r8| {
+                let (exposed, val) = build_cgu_root8_exposure_value(
+                    &cnpj_14,
+                    r8,
+                    by_root8.get(r8),
+                    today_ymd,
+                    &now,
+                );
+                if exposed || json_root8_exposure_is_true(existing_meta) {
+                    Some(json!({ "cgu_group_root8_exposure": val }).to_string())
+                } else {
+                    None
+                }
+            });
+
             if let Some(hits) = by_cnpj.get(&cnpj_14) {
                 matched_contractors += 1;
                 let (has_active, overlay) =
                     build_cgu_sanction_overlay(hits, today_ymd, Some(payload_sha256), &now);
-                let merged = merge_json_objects(existing_meta, &overlay);
+                let mut merged = merge_json_objects(existing_meta, &overlay);
+                if let Some(ref r8_ov) = root8_overlay {
+                    merged = merge_json_objects(&merged, r8_ov);
+                }
                 tx.execute(
                     "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
                     &[SqlParam::from(merged), SqlParam::from(cid)],
@@ -733,10 +801,19 @@ pub fn persist_cgu_sanctions_as_of_db(
             } else if json_flag_is_true(existing_meta, "cgu_sanctioned")
                 || json_flag_is_true(existing_meta, "has_active_sanction")
             {
-                let cleared = merge_json_objects(existing_meta, &clear_overlay);
+                let mut cleared = merge_json_objects(existing_meta, &clear_overlay);
+                if let Some(ref r8_ov) = root8_overlay {
+                    cleared = merge_json_objects(&cleared, r8_ov);
+                }
                 tx.execute(
                     "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
                     &[SqlParam::from(cleared), SqlParam::from(cid)],
+                )?;
+            } else if let Some(ref r8_ov) = root8_overlay {
+                let merged = merge_json_objects(existing_meta, r8_ov);
+                tx.execute(
+                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(merged), SqlParam::from(cid)],
                 )?;
             }
         }
@@ -751,8 +828,8 @@ pub fn persist_cgu_sanctions_as_of_db(
                     build_cgu_sanction_overlay(hits, today_ymd, None, &now);
                 let merged = merge_json_objects(existing_meta, &overlay);
                 tx.execute(
-                    "UPDATE public_facilities SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
-                    &[SqlParam::from(merged), SqlParam::from(&now), SqlParam::from(fid)],
+                    "UPDATE public_facilities SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(merged), SqlParam::from(fid)],
                 )?;
                 if has_active {
                     sanctioned_count_by_terr
@@ -1370,7 +1447,7 @@ mod tests {
             situacao: None,
             observacoes: None,
         };
-        persist_cgu_sanctions_as_of_db(&db, &[other_rec], "sha-reconcile", "https://cgu", "2026-12-07")
+        persist_cgu_sanctions_as_of_db(&db, std::slice::from_ref(&other_rec), "sha-reconcile", "https://cgu", "2026-12-07")
             .expect("reconcile");
         let ctr_meta: Value = serde_json::from_str(
             &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-stale'", &[])
@@ -1400,6 +1477,73 @@ mod tests {
             &[],
         ).unwrap().unwrap().get_string(0).unwrap();
         assert_eq!(st, "source_unavailable");
+
+        // 4. Exposição de grupo econômico (CNPJ raiz 8 dígitos) sem contaminar cgu_sanctioned + reconciliação e imutabilidade de updated_at em public_facilities
+        let db2 = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem2");
+        db2.init_schema().expect("schema2");
+        db2.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-matriz', '11222333000199', 'Grupo Matriz Ltda', 'PNCP', '{}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_facilities (id, territory_id, facility_type, name, source_name, external_id, managing_sphere, metadata_json, updated_at)
+                 VALUES ('osc-keep', 'br', 'osc', 'OSC Teste', 'IPEA', '33333333000133', 'community_nonprofit', '{}', '2020-05-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        }).expect("seed2");
+        let rec_filial = CguSanctionRecord {
+            registry: String::from("CEIS"),
+            sanction_code: String::from("S-FILIAL"),
+            cnpj: String::from("11222333000277"),
+            entity_name: String::from("Filial Sancionada Ltda"),
+            category: String::from("Inidoneidade"),
+            start_date: Some(String::from("2025-01-01")),
+            end_date: Some(String::from("2028-01-01")),
+            sanctioning_organ: Some(String::from("CGU")),
+            uf: Some(String::from("SP")),
+            fine_cents: None,
+            situacao: None,
+            observacoes: None,
+        };
+        let rec_osc = CguSanctionRecord {
+            registry: String::from("CEPIM"),
+            sanction_code: String::from("OSC-1"),
+            cnpj: String::from("33333333000133"),
+            entity_name: String::from("OSC Teste"),
+            category: String::from("Impedimento"),
+            start_date: None,
+            end_date: None,
+            sanctioning_organ: None,
+            uf: None,
+            fine_cents: None,
+            situacao: None,
+            observacoes: None,
+        };
+        persist_cgu_sanctions_as_of_db(&db2, &[rec_filial, rec_osc], "sha-r8", "https://cgu", "2026-12-07").expect("persist r8");
+        let matriz_meta: Value = serde_json::from_str(
+            &db2.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-matriz'", &[]).unwrap().unwrap().get_string(0).unwrap()
+        ).unwrap();
+        assert!(matriz_meta.get("cgu_sanctioned").is_none());
+        assert_eq!(matriz_meta["cgu_group_root8_exposure"]["exposed"].as_bool(), Some(true));
+        assert_eq!(matriz_meta["cgu_group_root8_exposure"]["active_hits_count"].as_i64(), Some(1));
+        assert_eq!(matriz_meta["cgu_group_root8_exposure"]["sibling_cnpjs_count"].as_i64(), Some(1));
+        let osc_updated: String = db2.query_opt("SELECT updated_at FROM public_facilities WHERE id = 'osc-keep'", &[]).unwrap().unwrap().get_string(0).unwrap();
+        assert_eq!(osc_updated, "2020-05-01T00:00:00Z");
+
+        persist_cgu_sanctions_as_of_db(&db2, &[other_rec], "sha-r8-clear", "https://cgu", "2026-12-07").expect("clear r8");
+        let matriz_cleared: Value = serde_json::from_str(
+            &db2.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-matriz'", &[]).unwrap().unwrap().get_string(0).unwrap()
+        ).unwrap();
+        assert_eq!(matriz_cleared["cgu_group_root8_exposure"]["exposed"].as_bool(), Some(false));
+        assert_eq!(matriz_cleared["cgu_group_root8_exposure"]["active_hits_count"].as_i64(), Some(0));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

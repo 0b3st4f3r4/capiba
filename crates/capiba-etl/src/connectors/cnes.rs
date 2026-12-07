@@ -2,10 +2,9 @@
 //! UBS, CAPS, UPAs e Hospitais via `cnes.datasus.gov.br/services/estabelecimentos`
 //! com fallback para `apidadosabertos.saude.gov.br`).
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -866,29 +865,46 @@ pub struct CnesBulkReport {
     pub total_leitos_uti_sus: i64,
     #[serde(default)]
     pub total_leitos_uti_total: i64,
+    #[serde(default)]
+    pub private_sus_facilities_ingested: usize,
+    #[serde(default)]
+    pub private_2xxx_excluded: usize,
 }
 
 fn classify_cnes_bulk_facility_type(tp_unidade: i64, name: &str) -> &'static str {
     classify_cnes_unit_type(tp_unidade, None, name).unwrap_or("other")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_bulk_cnes_sphere(
     nat_jur: &str,
     esfera: &str,
     gestao: &str,
     razao: &str,
-    is_sus_eligible_nonprofit: bool,
-) -> Option<&'static str> {
+    has_sus_beds_or_equip: bool,
+    has_sus_workload: bool,
+    tp_unidade: i64,
+    facility_type: &str,
+) -> Option<(&'static str, bool)> {
     let nat = digits_only(nat_jur);
     let esf = esfera.trim().to_ascii_uppercase();
     // Entidades sem fins lucrativos / filantrópicas (CONCLA 3xxx): admitidas apenas se
-    // houver vínculo SUS comprovado em rlEstabLeito (qt_sus > 0) ou tbCargaHorariaSus ('S').
+    // houver vínculo SUS comprovado em leitos/equipamentos SUS ou carga horária SUS ('S').
     if nat.starts_with('3') && nat.len() >= 4 {
-        return is_sus_eligible_nonprofit.then_some("community_nonprofit");
+        return (has_sus_beds_or_equip || has_sus_workload).then_some(("community_nonprofit", false));
     }
-    // Rejeita empresas puramente privadas (CONCLA 2xxx) mesmo se esfera estiver inconsistente.
+    // Entidades privadas (CONCLA 2xxx): admitidas exclusivamente se houver leitos/equipamentos
+    // SUS ativos OU carga horária SUS em tipos assistenciais elegíveis, vedando consultório
+    // isolado (`tp_unidade == 22`) e `ubs`. Gravadas como `community_nonprofit` (CHECK do schema)
+    // com marcador `cnes_sphere_detail = "private_sus_contracted"` em `metadata_json`.
     if nat.starts_with('2') {
-        return None;
+        let sus_contracted = nat.len() >= 4
+            && tp_unidade != 22
+            && facility_type != "ubs"
+            && (has_sus_beds_or_equip
+                || (has_sus_workload
+                    && matches!(tp_unidade, 5 | 7 | 20 | 21 | 36 | 39 | 62 | 70 | 73)));
+        return sus_contracted.then_some(("community_nonprofit", true));
     }
     // Aceita administração pública (natureza jurídica 1xxx) ou esfera pública explícita 1/2/3 (M/E/F)
     let is_public_nat = nat.starts_with('1') && nat.len() >= 4;
@@ -899,32 +915,60 @@ fn infer_bulk_cnes_sphere(
     if matches!(nat.as_str(), "1015" | "1040" | "1074" | "1104" | "1139" | "1163" | "1201" | "1236" | "1252")
         || matches!(esf.as_str(), "3" | "F")
     {
-        return Some("federal");
+        return Some(("federal", false));
     }
     if matches!(nat.as_str(), "1023" | "1058" | "1082" | "1112" | "1147" | "1171" | "1210" | "1260")
         || matches!(esf.as_str(), "2" | "E")
     {
-        return Some("state");
+        return Some(("state", false));
     }
     if matches!(nat.as_str(), "1031" | "1066" | "1120" | "1155" | "1180" | "1228" | "1244" | "1279")
         || matches!(esf.as_str(), "1" | "M")
     {
-        return Some("municipal");
+        return Some(("municipal", false));
     }
     let norm = normalize_pt_ascii(razao).to_uppercase();
     if norm.contains("EBSERH") || norm.contains("MINISTERIO") || norm.contains("UNIVERSIDADE FEDERAL") {
-        Some("federal")
+        Some(("federal", false))
     } else if gestao.eq_ignore_ascii_case("E") || norm.contains("SECRETARIA ESTADUAL") || norm.contains("ESTADO ") {
-        Some("state")
+        Some(("state", false))
     } else {
-        Some("municipal")
+        Some(("municipal", false))
     }
 }
 
-fn hash_u64(val: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    val.hash(&mut h);
-    h.finish()
+fn is_valid_cnes_id(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let up = t.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "NAO INFORMADO" | "NÃO INFORMADO" | "NULL" | "NONE" | "N/A" | "-" | "NA"
+    ) {
+        return false;
+    }
+    if t.bytes().all(|b| b == b'0') || t.bytes().all(|b| b == b'9') {
+        return false;
+    }
+    true
+}
+
+fn generate_ephemeral_run_salt() -> String {
+    let mut h1 = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    nanos.hash(&mut h1);
+    std::process::id().hash(&mut h1);
+    let seed = format!("{nanos}:{}:{}", std::process::id(), h1.finish());
+    sha256_hex(seed.as_bytes())
+}
+
+fn hash_ephemeral_u128(run_salt: &str, val: &str) -> u128 {
+    let hex = sha256_hex(format!("{run_salt}:{val}").as_bytes());
+    u128::from_str_radix(&hex[..32], 16).unwrap_or(0)
 }
 
 fn find_cnes_zip_entry(archive: &mut zip::ZipArchive<File>, prefix: &str) -> Option<usize> {
@@ -985,6 +1029,9 @@ fn stream_csv_lines<R: Read, F: FnMut(&HashMap<String, usize>, &[String]) -> Sto
 #[derive(Default)]
 struct CnesMunCapacity {
     facilities_count: usize,
+    privados_sus_conveniados: usize,
+    samu_unidades_sediadas: usize,
+    samu_centrais_regulacao: usize,
     leitos_total: i64,
     leitos_sus: i64,
     leitos_uti_sus: i64,
@@ -994,11 +1041,12 @@ struct CnesMunCapacity {
     leitos_uti_neonatal_sus: i64,
     carga_horaria_amb_h: i64,
     carga_horaria_hosp_h: i64,
+    carga_horaria_outros_h: i64,
     equip_respiradores_sus: i64,
     equip_tomografos_sus: i64,
     equip_dialise_sus: i64,
-    profissionais_hashes: HashSet<u64>,
-    equipes_hashes: HashSet<u64>,
+    profissionais_hashes: HashSet<u128>,
+    equipes_hashes: HashSet<u128>,
 }
 
 fn classify_uti_bed_age_group(co_leito: &str, ds_leito: &str) -> Option<&'static str> {
@@ -1109,10 +1157,10 @@ fn ingest_cnes_bulk_zip_db(
     let tb_equip_idx = find_cnes_zip_entry(&mut archive, "tbEquipamento");
     let rl_equip_idx = find_cnes_zip_entry(&mut archive, "rlEstabEquipamento");
 
-    // Pré-varredura para identificar `co_unidade` com vínculo SUS ativo (leitos SUS > 0 ou
-    // carga horária SUS = 'S') antes de filtrar `tbEstabelecimento`, habilitando entidades
-    // filantrópicas/Santas Casas (CONCLA 3xxx) sem admitir rede puramente privada (2xxx).
-    let mut sus_eligible_units: HashSet<String> = HashSet::new();
+    // Pré-varredura segregada em leitos/equipamentos SUS vs carga horária SUS ('S') antes de
+    // filtrar `tbEstabelecimento`, habilitando CONCLA 3xxx e 2xxx contratualizados sob regra restrita.
+    let mut sus_beds_or_equip_units: HashSet<String> = HashSet::new();
+    let mut sus_workload_units: HashSet<String> = HashSet::new();
     if let Some(idx) = leito_idx {
         let entry = archive
             .by_index(idx)
@@ -1131,7 +1179,32 @@ fn ingest_cnes_bulk_zip_db(
             let co_unidade = get("co_unidade");
             let qt_sus = get("qt_sus").parse::<i64>().unwrap_or(0);
             if !co_unidade.is_empty() && qt_sus > 0 {
-                sus_eligible_units.insert(co_unidade.to_owned());
+                sus_beds_or_equip_units.insert(co_unidade.to_owned());
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(idx) = rl_equip_idx {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| {
+                StoreError::BadRequest(format!("Erro pré-varredura rlEstabEquipamento: {e}"))
+            })?;
+        let _ = stream_csv_lines(entry, |hdr, cols| {
+            let get = |name: &str| -> &str {
+                hdr.get(name)
+                    .and_then(|&i| cols.get(i))
+                    .map(|s| s.trim())
+                    .unwrap_or("")
+            };
+            let co_unidade = get("co_unidade");
+            let ind_sus = get("ind_sus");
+            let qt_uso = get("qt_uso").parse::<i64>().unwrap_or(0);
+            if !co_unidade.is_empty()
+                && qt_uso > 0
+                && (ind_sus == "1" || ind_sus.eq_ignore_ascii_case("S"))
+            {
+                sus_beds_or_equip_units.insert(co_unidade.to_owned());
             }
             Ok(())
         })?;
@@ -1150,7 +1223,7 @@ fn ingest_cnes_bulk_zip_db(
             let co_unidade = get("co_unidade");
             let sus_flag = get("tp_sus_nao_sus");
             if !co_unidade.is_empty() && sus_flag.eq_ignore_ascii_case("S") {
-                sus_eligible_units.insert(co_unidade.to_owned());
+                sus_workload_units.insert(co_unidade.to_owned());
             }
             Ok(())
         })?;
@@ -1177,6 +1250,9 @@ fn ingest_cnes_bulk_zip_db(
     let mut unit_to_mun: HashMap<String, String> = HashMap::new();
     let mut facilities_out: Vec<ParsedCnesBulkRow> = Vec::new();
     let mut cap_by_mun: HashMap<String, CnesMunCapacity> = HashMap::new();
+    let mut private_sus_facilities_ingested = 0_usize;
+    let mut private_2xxx_excluded = 0_usize;
+    let run_salt = generate_ephemeral_run_salt();
 
     let rows_read_estabelecimentos = {
         let entry = archive
@@ -1215,10 +1291,6 @@ fn ingest_cnes_bulk_zip_db(
             let esf = get("co_esfera_administrativa");
             let gestao = get("tp_gestao");
             let razao = get("no_razao_social");
-            let is_sus_eligible = !co_unidade.is_empty() && sus_eligible_units.contains(co_unidade);
-            let Some(sphere) = infer_bulk_cnes_sphere(nat, esf, gestao, razao, is_sus_eligible) else {
-                return Ok(());
-            };
             let co_cnes = digits_only(get("co_cnes"));
             if co_cnes.is_empty() {
                 return Ok(());
@@ -1234,6 +1306,25 @@ fn ingest_cnes_bulk_zip_db(
             };
             let tp_unidade = get("tp_unidade").parse::<i64>().unwrap_or(0);
             let facility_type = classify_cnes_bulk_facility_type(tp_unidade, &name);
+            let has_sus_beds_or_equip =
+                !co_unidade.is_empty() && sus_beds_or_equip_units.contains(co_unidade);
+            let has_sus_workload =
+                !co_unidade.is_empty() && sus_workload_units.contains(co_unidade);
+            let Some((sphere, is_private_sus_contracted)) = infer_bulk_cnes_sphere(
+                nat,
+                esf,
+                gestao,
+                razao,
+                has_sus_beds_or_equip,
+                has_sus_workload,
+                tp_unidade,
+                facility_type,
+            ) else {
+                if digits_only(nat).starts_with('2') {
+                    private_2xxx_excluded += 1;
+                }
+                return Ok(());
+            };
 
             let street = get("no_logradouro");
             let num = get("nu_endereco");
@@ -1258,35 +1349,55 @@ fn ingest_cnes_bulk_zip_db(
                 .ok()
                 .filter(|v| (-75.0..=-32.0).contains(v));
 
-            let extra_meta = if gestao.eq_ignore_ascii_case("E")
+            let mut meta_map = serde_json::Map::new();
+            if gestao.eq_ignore_ascii_case("E")
                 && is_valid_ibge6(&co_mun_gestor)
                 && let (Some(flat), Some(flon)) = (lat, lon)
                 && let Some(&(glat, glon)) = centroids_by_ibge6.get(&co_mun_gestor[..6])
             {
                 let dist_km = haversine_km(flat, flon, glat, glon);
                 if dist_km > 50.0 {
-                    Some(json!({
-                        "gestor_location_divergence": true,
-                        "tp_gestao": "E",
-                        "co_municipio_gestor": &co_mun_gestor[..6],
-                        "gestor_centroid_distance_km": (dist_km * 10.0).round() / 10.0,
-                        "resolved_via_gestor_fallback": used_gestor_fallback,
-                        "gestor_divergence_note": format!(
+                    meta_map.insert(String::from("gestor_location_divergence"), json!(true));
+                    meta_map.insert(String::from("tp_gestao"), json!("E"));
+                    meta_map.insert(String::from("co_municipio_gestor"), json!(&co_mun_gestor[..6]));
+                    meta_map.insert(
+                        String::from("gestor_centroid_distance_km"),
+                        json!((dist_km * 10.0).round() / 10.0),
+                    );
+                    meta_map.insert(
+                        String::from("resolved_via_gestor_fallback"),
+                        json!(used_gestor_fallback),
+                    );
+                    meta_map.insert(
+                        String::from("gestor_divergence_note"),
+                        json!(format!(
                             "Coordenadas ({flat:.4}, {flon:.4}) divergem {dist_km:.1} km do município gestor {} sob tp_gestao='E'",
                             &co_mun_gestor[..6]
-                        ),
-                    }))
-                } else {
-                    None
+                        )),
+                    );
                 }
-            } else {
-                None
-            };
+            }
+            if is_private_sus_contracted {
+                meta_map.insert(String::from("cnes_sphere_detail"), json!("private_sus_contracted"));
+                meta_map.insert(String::from("private_sus_contracted"), json!(true));
+                meta_map.insert(String::from("co_natureza_jur"), json!(digits_only(nat)));
+            }
+            let extra_meta = (!meta_map.is_empty()).then_some(Value::Object(meta_map));
 
             if !co_unidade.is_empty() {
                 unit_to_mun.insert(co_unidade.to_owned(), mun.id.clone());
             }
-            cap_by_mun.entry(mun.id.clone()).or_default().facilities_count += 1;
+            let mun_cap = cap_by_mun.entry(mun.id.clone()).or_default();
+            mun_cap.facilities_count += 1;
+            if is_private_sus_contracted {
+                mun_cap.privados_sus_conveniados += 1;
+                private_sus_facilities_ingested += 1;
+            }
+            if tp_unidade == 42 {
+                mun_cap.samu_unidades_sediadas += 1;
+            } else if tp_unidade == 76 {
+                mun_cap.samu_centrais_regulacao += 1;
+            }
             facilities_out.push(ParsedCnesBulkRow {
                 mun_id: mun.id.clone(),
                 uf: mun.uf.clone(),
@@ -1373,6 +1484,7 @@ fn ingest_cnes_bulk_zip_db(
     let mut rows_read_carga_horaria = 0_usize;
     let mut has_carga_amb_col = false;
     let mut has_carga_hosp_col = false;
+    let mut has_carga_outros_col = false;
     if let Some(idx) = carga_idx {
         let entry = archive
             .by_index(idx)
@@ -1395,11 +1507,19 @@ fn ingest_cnes_bulk_zip_db(
                 "qt_carga_horaria_hospitalar",
                 "carga_horaria_hosp",
             ];
+            let outros_names = [
+                "qt_carga_horaria_outros",
+                "qt_carga_horaria_outras",
+                "carga_horaria_outros",
+            ];
             if !has_carga_amb_col && amb_names.iter().any(|n| hdr.contains_key(*n)) {
                 has_carga_amb_col = true;
             }
             if !has_carga_hosp_col && hosp_names.iter().any(|n| hdr.contains_key(*n)) {
                 has_carga_hosp_col = true;
+            }
+            if !has_carga_outros_col && outros_names.iter().any(|n| hdr.contains_key(*n)) {
+                has_carga_outros_col = true;
             }
             let get = |name: &str| -> &str {
                 hdr.get(name)
@@ -1417,12 +1537,16 @@ fn ingest_cnes_bulk_zip_db(
             }
             let entry_cap = cap_by_mun.entry(mun_id.clone()).or_default();
             let prof_id = get("co_profissional_sus");
-            if !prof_id.is_empty() {
-                entry_cap.profissionais_hashes.insert(hash_u64(prof_id));
+            if is_valid_cnes_id(prof_id) {
+                entry_cap
+                    .profissionais_hashes
+                    .insert(hash_ephemeral_u128(&run_salt, prof_id));
             }
             let eq_id = get("co_equipe");
-            if !eq_id.is_empty() {
-                entry_cap.equipes_hashes.insert(hash_u64(eq_id));
+            if is_valid_cnes_id(eq_id) {
+                entry_cap
+                    .equipes_hashes
+                    .insert(hash_ephemeral_u128(&run_salt, eq_id));
             }
             if let Some(amb_raw) = get_any(&amb_names)
                 && let Ok(h) = amb_raw.parse::<i64>()
@@ -1435,6 +1559,12 @@ fn ingest_cnes_bulk_zip_db(
                 && h > 0
             {
                 entry_cap.carga_horaria_hosp_h += h;
+            }
+            if let Some(outros_raw) = get_any(&outros_names)
+                && let Ok(h) = outros_raw.parse::<i64>()
+                && h > 0
+            {
+                entry_cap.carga_horaria_outros_h += h;
             }
             Ok(())
         })?;
@@ -1566,12 +1696,12 @@ fn ingest_cnes_bulk_zip_db(
             };
             let seq = get("seq_equipe");
             let cod = if !seq.is_empty() { seq } else { get("co_equipe") };
-            if !cod.is_empty() {
+            if is_valid_cnes_id(cod) {
                 cap_by_mun
                     .entry(mun_id.to_owned())
                     .or_default()
                     .equipes_hashes
-                    .insert(hash_u64(cod));
+                    .insert(hash_ephemeral_u128(&run_salt, cod));
             }
             Ok(())
         })?;
@@ -1646,6 +1776,9 @@ fn ingest_cnes_bulk_zip_db(
                     total_leitos_uti_total += c.leitos_uti_total;
                     let mut metrics = vec![
                         ("cnes_estabelecimentos_publicos_total", c.facilities_count as f64, "unidades"),
+                        ("cnes_estabelecimentos_privados_sus_conveniados", c.privados_sus_conveniados as f64, "unidades"),
+                        ("cnes_samu_unidades_sediadas", c.samu_unidades_sediadas as f64, "unidades"),
+                        ("cnes_samu_centrais_regulacao", c.samu_centrais_regulacao as f64, "centrais"),
                         ("cnes_leitos_total", c.leitos_total as f64, "leitos"),
                         ("cnes_leitos_sus", c.leitos_sus as f64, "leitos"),
                         ("cnes_leitos_uti", leitos_uti_sus as f64, "leitos"),
@@ -1689,6 +1822,31 @@ fn ingest_cnes_bulk_zip_db(
                             c.carga_horaria_hosp_h as f64,
                             "horas",
                         ));
+                    }
+                    if has_carga_outros_col {
+                        metrics.push((
+                            "cnes_carga_horaria_outros_h",
+                            c.carga_horaria_outros_h as f64,
+                            "horas",
+                        ));
+                    }
+                    if has_carga_amb_col || has_carga_hosp_col || has_carga_outros_col {
+                        let total_h = c.carga_horaria_amb_h
+                            + c.carga_horaria_hosp_h
+                            + c.carga_horaria_outros_h;
+                        metrics.push((
+                            "cnes_carga_horaria_sus_total_h",
+                            total_h as f64,
+                            "horas",
+                        ));
+                        let profs = c.profissionais_hashes.len();
+                        if profs >= 10 {
+                            metrics.push((
+                                "cnes_horas_sus_por_profissional_local",
+                                (total_h as f64) / (profs as f64),
+                                "horas_por_profissional",
+                            ));
+                        }
                     }
                     if !c.equipes_hashes.is_empty() || equipe_idx.is_some() {
                         metrics.push((
@@ -1751,7 +1909,8 @@ fn ingest_cnes_bulk_zip_db(
                         Some(source_url),
                         Some(payload_sha256),
                         &format!(
-                            "{fac_count} estabelecimentos públicos/filantrópicos SUS, {} leitos SUS ({} UTI SUS; {} UTI total), {} profissionais vinculados ingeridos integralmente (sem truncamento).",
+                            "{fac_count} estabelecimentos públicos/filantrópicos/privados SUS ({} privados conveniados), {} leitos SUS ({} UTI SUS; {} UTI total), {} profissionais vinculados ingeridos integralmente (sem truncamento).",
+                            c.privados_sus_conveniados,
                             c.leitos_sus,
                             leitos_uti_sus,
                             c.leitos_uti_total,
@@ -1805,6 +1964,8 @@ fn ingest_cnes_bulk_zip_db(
         total_leitos_uti: total_leitos_uti_sus,
         total_leitos_uti_sus,
         total_leitos_uti_total,
+        private_sus_facilities_ingested,
+        private_2xxx_excluded,
     })
 }
 
@@ -2146,7 +2307,8 @@ mod tests {
                   2611600001;0001111;261160;HOSPITAL PUBLICO;SECRETARIA ESTADUAL;AV A;10;DERBY;05;1023;2;E;-8.05;-34.89;\n\
                   2611600002;0002222;261160;SANTA CASA IMIP;ASSOCIACAO FILANTROPICA;AV B;20;COELHOS;05;3999;4;M;-8.06;-34.88;\n\
                   2611600003;0003333;261160;INSTITUICAO SEM SUS;FUNDACAO PRIVADA;AV C;30;CENTRO;05;3069;4;M;;;\n\
-                  2611600004;0004444;261160;HOSPITAL PRIVADO;EMPRESA SA;AV D;40;BOA VIAGEM;05;2054;1;M;;;\n",
+                  2611600004;0004444;261160;HOSPITAL PRIVADO;EMPRESA SA;AV D;40;BOA VIAGEM;05;2054;1;M;;;\n\
+                  2611600005;0005555;261160;CONSULTORIO PRIVADO;CLINICA LTDA;AV E;50;CENTRO;22;2062;4;M;;;\n",
             )
             .unwrap();
 
@@ -2167,7 +2329,8 @@ mod tests {
                   2611600001;PROF1;S;;20;40\n\
                   2611600002;PROF2;S;;10;30\n\
                   2611600003;PROF3;N;;15;0\n\
-                  2611600004;PROF4;S;;40;40\n",
+                  2611600004;PROF4;S;;40;40\n\
+                  2611600005;PROF5;S;;10;0\n",
             )
             .unwrap();
 
@@ -2197,14 +2360,16 @@ mod tests {
         let rep = sync_cnes_bulk_db(&db, &raw_dir, Some("PE"), false)
             .await
             .expect("sync bulk");
-        // Apenas 2611600001 (público 1023) e 2611600002 (filantrópico 3999 com SUS) devem entrar;
-        // 3069 sem SUS e 2054 privado (mesmo com esfera='1' inconsistente) ficam de fora.
-        assert_eq!(rep.facilities_upserted, 2);
-        // leitos_sus = 50 + 10 + 12 + 8 = 80; leitos_uti_sus = 10 + 12 + 8 = 30; leitos_uti_total = 20 + 15 + 10 = 45
-        assert_eq!(rep.total_leitos_sus, 80);
-        assert_eq!(rep.total_leitos_uti_sus, 30);
-        assert_eq!(rep.total_leitos_uti_total, 45);
-        assert_eq!(rep.total_leitos_uti, 30);
+        // 2611600001 (público 1023), 2611600002 (filantrópico 3999 com SUS) e 2611600004 (privado 2054 com QT_SUS=5 UTI) entram;
+        // 3069 sem SUS e 2611600005 (2062 consultório isolado tp_unidade=22) ficam de fora.
+        assert_eq!(rep.facilities_upserted, 3);
+        assert_eq!(rep.private_sus_facilities_ingested, 1);
+        assert_eq!(rep.private_2xxx_excluded, 1);
+        // leitos_sus = 50 + 10 + 12 + 8 + 5 = 85; leitos_uti_sus = 10 + 12 + 8 + 5 = 35; leitos_uti_total = 20 + 15 + 10 + 30 = 75
+        assert_eq!(rep.total_leitos_sus, 85);
+        assert_eq!(rep.total_leitos_uti_sus, 35);
+        assert_eq!(rep.total_leitos_uti_total, 75);
+        assert_eq!(rep.total_leitos_uti, 35);
         assert!(rep.total_leitos_uti_sus <= rep.total_leitos_sus);
 
         let conn = open_connection(&db_path).expect("conn");
@@ -2217,6 +2382,18 @@ mod tests {
             .expect("imip sphere");
         assert_eq!(imip_sphere, "community_nonprofit");
 
+        let (priv_sphere, priv_meta_raw): (String, String) = conn
+            .query_row(
+                "SELECT managing_sphere, metadata_json FROM public_facilities WHERE external_id = '0004444'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("0004444");
+        assert_eq!(priv_sphere, "community_nonprofit");
+        let priv_meta: Value = serde_json::from_str(&priv_meta_raw).unwrap();
+        assert_eq!(priv_meta["cnes_sphere_detail"], "private_sus_contracted");
+        assert_eq!(priv_meta["private_sus_contracted"], true);
+
         let detail: String = conn
             .query_row(
                 "SELECT detail FROM territory_data_provenance
@@ -2226,7 +2403,7 @@ mod tests {
             )
             .expect("prov detail");
         assert!(
-            detail.contains("80 leitos SUS (30 UTI SUS; 45 UTI total)"),
+            detail.contains("85 leitos SUS (35 UTI SUS; 75 UTI total)"),
             "unexpected provenance detail: {detail}"
         );
 
@@ -2239,13 +2416,13 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("missing metric {k}: {e}"))
         };
-        assert_eq!(get_metric("cnes_leitos_uti_sus"), 300_000);
-        assert_eq!(get_metric("cnes_leitos_uti_total"), 450_000);
-        assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 100_000);
+        assert_eq!(get_metric("cnes_leitos_uti_sus"), 350_000);
+        assert_eq!(get_metric("cnes_leitos_uti_total"), 750_000);
+        assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 150_000);
         assert_eq!(get_metric("cnes_leitos_uti_pediatrico_sus"), 120_000);
         assert_eq!(get_metric("cnes_leitos_uti_neonatal_sus"), 80_000);
-        assert_eq!(get_metric("cnes_carga_horaria_amb_h"), 300_000); // 20 + 10 = 30h
-        assert_eq!(get_metric("cnes_carga_horaria_hosp_h"), 700_000); // 40 + 30 = 70h
+        assert_eq!(get_metric("cnes_carga_horaria_amb_h"), 700_000); // 20 + 10 + 40 = 70h
+        assert_eq!(get_metric("cnes_carga_horaria_hosp_h"), 1_100_000); // 40 + 30 + 40 = 110h
         assert_eq!(get_metric("cnes_equipamentos_respiradores_sus"), 100_000); // 10 (IND_SUS=0 excluded)
         assert_eq!(get_metric("cnes_equipamentos_tomografos_sus"), 20_000);
         assert_eq!(get_metric("cnes_equipamentos_dialise_sus"), 60_000);
@@ -2299,12 +2476,14 @@ mod tests {
         let rep = sync_cnes_bulk_db(&db, &raw_dir, Some("PE"), false)
             .await
             .expect("sync bulk");
-        assert_eq!(rep.facilities_upserted, 2);
-        // 40 + 10 + 8 + 6 + 4 = 68 SUS beds; 10 + 8 + 6 + 4 = 28 UTI SUS beds; 16 + 12 + 10 + 5 = 43 UTI total
-        assert_eq!(rep.total_leitos_sus, 68);
-        assert_eq!(rep.total_leitos_uti_sus, 28);
-        assert_eq!(rep.total_leitos_uti_total, 43);
-        assert_eq!(rep.total_leitos_uti, 28);
+        // 2611600003 (privado 2062 tp=05 com QT_SUS=2 UTI) é resgatado como private_sus_contracted
+        assert_eq!(rep.facilities_upserted, 3);
+        assert_eq!(rep.private_sus_facilities_ingested, 1);
+        // 40 + 10 + 8 + 6 + 4 + 2 = 70 SUS beds; 10 + 8 + 6 + 4 + 2 = 30 UTI SUS beds; 16 + 12 + 10 + 5 + 20 = 63 UTI total
+        assert_eq!(rep.total_leitos_sus, 70);
+        assert_eq!(rep.total_leitos_uti_sus, 30);
+        assert_eq!(rep.total_leitos_uti_total, 63);
+        assert_eq!(rep.total_leitos_uti, 30);
         assert!(rep.total_leitos_uti_sus <= rep.total_leitos_sus);
 
         let conn = open_connection(&db_path).expect("conn");
@@ -2317,11 +2496,11 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("missing metric {k}: {e}"))
         };
-        assert_eq!(get_metric("cnes_leitos_total"), 830_000); // 40+16+12+10+5 = 83
-        assert_eq!(get_metric("cnes_leitos_sus"), 680_000);
-        assert_eq!(get_metric("cnes_leitos_uti_sus"), 280_000);
-        assert_eq!(get_metric("cnes_leitos_uti_total"), 430_000);
-        assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 100_000);
+        assert_eq!(get_metric("cnes_leitos_total"), 1_030_000); // 40+16+12+10+5+20 = 103
+        assert_eq!(get_metric("cnes_leitos_sus"), 700_000);
+        assert_eq!(get_metric("cnes_leitos_uti_sus"), 300_000);
+        assert_eq!(get_metric("cnes_leitos_uti_total"), 630_000);
+        assert_eq!(get_metric("cnes_leitos_uti_adulto_sus"), 120_000);
         assert_eq!(get_metric("cnes_leitos_uti_pediatrico_sus"), 80_000);
         assert_eq!(get_metric("cnes_leitos_uti_neonatal_sus"), 60_000);
 
@@ -2487,6 +2666,35 @@ mod tests {
         assert_eq!(ftype3, "ubs");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cnes_private_2xxx_gate_anti_sentinel_and_samu_192() {
+        assert_eq!(
+            infer_bulk_cnes_sphere("2062", "", "M", "HOSPITAL PRIVADO SUS", true, false, 5, "hospital_or_upa"),
+            Some(("community_nonprofit", true))
+        );
+        assert_eq!(
+            infer_bulk_cnes_sphere("2062", "", "M", "HOSPITAL PRIVADO CARGA", false, true, 5, "hospital_or_upa"),
+            Some(("community_nonprofit", true))
+        );
+        assert_eq!(
+            infer_bulk_cnes_sphere("2062", "", "M", "CONSULTORIO ISOLADO", true, true, 22, "other"),
+            None
+        );
+        assert_eq!(
+            infer_bulk_cnes_sphere("2062", "", "M", "CLINICA PRIVADA SEM SUS", false, false, 5, "hospital_or_upa"),
+            None
+        );
+        assert_eq!(
+            infer_bulk_cnes_sphere("2062", "", "M", "POSTO PRIVADO", true, true, 2, "ubs"),
+            None
+        );
+        assert!(!is_valid_cnes_id(""));
+        assert!(!is_valid_cnes_id("0000000"));
+        assert!(!is_valid_cnes_id("999999999"));
+        assert!(!is_valid_cnes_id("NAO INFORMADO"));
+        assert!(is_valid_cnes_id("1234567890"));
     }
 }
 

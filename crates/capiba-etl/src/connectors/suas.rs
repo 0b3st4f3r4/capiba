@@ -375,8 +375,12 @@ fn parse_suas_csv_file(path: &Path) -> StoreResult<Vec<SuasUnitRecord>> {
                 String::from("CREAS")
             } else if n.contains("centro pop") || n.contains("centropop") {
                 String::from("CENTRO_POP")
+            } else if n.contains("cras") {
+                String::from("CRAS")
             } else {
-                String::from(default_kind)
+                // Onda 7A §1.3: nunca coagir unidade sem tipo conhecido (ex.: Casa-Lar / Abrigo) para "CRAS".
+                let _ = default_kind;
+                String::from("PENDING_CLASSIFICATION")
             }
         });
         let (lat, lon) = parse_brazil_coords(
@@ -1393,6 +1397,22 @@ mod tests {
         assert!(res_err.is_truncated);
         assert_eq!(res_err.units.len(), 1);
         assert!(res_err.truncation_reasons.iter().any(|r| r.contains("mid_pagination_error")));
+    }
+
+    #[test]
+    fn csv_without_tipo_never_coerces_unknown_unit_to_cras() {
+        let tmp_dir = std::env::temp_dir().join(format!("capiba_suas_csv_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_csv = tmp_dir.join("CRAS_sample.csv");
+        let csv = "codigo;nome;uf;municipio;ibge\n101;Unidade Comunitaria XYZ;PE;Recife;2611606\n102;CRAS Boa Viagem;PE;Recife;2611606\n";
+        std::fs::write(&tmp_csv, csv).unwrap();
+        let units = parse_suas_csv_file(&tmp_csv).expect("parse suas csv");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].suas_kind, "PENDING_CLASSIFICATION");
+        assert_eq!(units[0].facility_type(), "other");
+        assert_eq!(units[1].suas_kind, "CRAS");
+        assert_eq!(units[1].facility_type(), "cras");
     }
 
 }

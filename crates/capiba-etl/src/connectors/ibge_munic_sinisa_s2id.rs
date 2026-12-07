@@ -1261,6 +1261,11 @@ pub async fn sync_ibge_munic_db(
 pub(crate) struct S2idMunYearAgg {
     pub registros: usize,
     pub reconhecidos: usize,
+    pub nao_reconhecidos: usize,
+    pub em_analise: usize,
+    pub decretos_se: usize,
+    pub decretos_ecp: usize,
+    pub has_decree_type_col: bool,
     pub danos_humanos_diretos: f64,
     pub obitos: f64,
     pub obitos_observed: bool,
@@ -1379,6 +1384,12 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
     let i_data_evento = headers.get("data_evento").copied();
     let i_data_reg = headers.get("data_registro").copied();
     let i_status = headers.get("status").copied();
+    let i_tipo_decreto = headers
+        .get("tipo_decreto")
+        .or_else(|| headers.get("classificacao_decreto"))
+        .or_else(|| headers.get("situacao_decreto"))
+        .or_else(|| headers.get("tipo_de_decreto"))
+        .copied();
     let i_dh = headers.get("dh_total_danos_humanos_diretos").copied();
     let i_dh_mortos = headers.get("dh_mortos").copied();
     let i_grupo = headers
@@ -1422,14 +1433,32 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
         let entry = agg.entry((ibge7, yr)).or_default();
         entry.registros += 1;
 
+        let mut is_recognized_decree = false;
         if let Some(st) = get(i_status) {
             let st_norm = normalize_pt_ascii(st);
-            if !st_norm.contains("nao reconhec")
-                && (st_norm.contains("reconhec")
-                    || st_norm.contains("decreto")
-                    || st_norm.contains("homolog"))
-            {
+            if st_norm.contains("nao reconhec") || st_norm.contains("indeferid") {
+                entry.nao_reconhecidos += 1;
+            } else if st_norm.contains("em analise") || st_norm.contains("analise") || st_norm.contains("em instrucao") {
+                entry.em_analise += 1;
+            } else if st_norm.contains("reconhec") || st_norm.contains("homolog") {
                 entry.reconhecidos += 1;
+                is_recognized_decree = true;
+            }
+        }
+        if let Some(tipo_raw) = get(i_tipo_decreto) {
+            let tipo_norm = normalize_pt_ascii(tipo_raw);
+            if !tipo_norm.is_empty() {
+                entry.has_decree_type_col = true;
+                if is_recognized_decree || i_status.is_none() {
+                    if tipo_norm == "se"
+                        || tipo_norm.contains("situacao de emergencia")
+                        || tipo_norm.contains("situacao emergencia")
+                    {
+                        entry.decretos_se += 1;
+                    } else if tipo_norm == "ecp" || tipo_norm.contains("calamidade") {
+                        entry.decretos_ecp += 1;
+                    }
+                }
             }
         }
         if let Some(dh) = get(i_dh).and_then(parse_br_float)
@@ -1531,8 +1560,14 @@ pub(crate) fn persist_s2id_agg_db(
                     let mut metrics: Vec<(String, f64, &'static str)> = vec![
                         (String::from("s2id_desastres_registros"), st.registros as f64, "ocorrencias"),
                         (String::from("s2id_desastres_reconhecidos"), st.reconhecidos as f64, "decretos"),
+                        (String::from("s2id_decretos_nao_reconhecidos"), st.nao_reconhecidos as f64, "decretos"),
+                        (String::from("s2id_decretos_em_analise"), st.em_analise as f64, "decretos"),
                         (String::from("s2id_danos_humanos_diretos"), st.danos_humanos_diretos, "pessoas"),
                     ];
+                    if st.has_decree_type_col {
+                        metrics.push((String::from("s2id_decretos_se"), st.decretos_se as f64, "decretos"));
+                        metrics.push((String::from("s2id_decretos_ecp"), st.decretos_ecp as f64, "decretos"));
+                    }
                     if st.obitos_observed {
                         metrics.push((String::from("s2id_obitos"), st.obitos, "obitos"));
                     }
@@ -3104,7 +3139,7 @@ P2;Recife;PE;10/02/2025;09/02/2025;2611606;Registro;5;0;0
         let db = CivicSqlDb::from_sqlite_connection(conn);
         let (sm, si, my) = persist_s2id_agg_db(&db, &s_agg, "sha-s2id", None).expect("p s2id");
         assert_eq!(sm, 1);
-        assert_eq!(si, 16); // 14 for Recife (2024+2025 including s2id_maior_evento_brl, s2id_cobrade_nao_classificado_registros, s2id_atraso_registro_medio_dias) + 2 MeasuredZero (2024) for Rio de Janeiro
+        assert_eq!(si, 20); // 14 anteriores + 4 (s2id_decretos_nao_reconhecidos e s2id_decretos_em_analise em 2024 e 2025) para Recife + 2 MeasuredZero (2024) para Rio de Janeiro
         assert_eq!(my, Some(2025));
 
         let rj_prov = db
@@ -3889,5 +3924,27 @@ P2;Recife;PE;12/05/2024;10/05/2024;2611606;Reconhecido;Hidrológico;12100;10;200
         assert_eq!(get("2609600", "munic_conselhos_deliberativos_count"), Some(0.0));
         assert_eq!(get("2609600", "munic_conselhos_ativos_12m_count"), Some(0.0));
         assert_eq!(get("2609600", "munic_conselhos_reunioes_12m_total"), Some(0.0));
+    }
+
+    #[test]
+    fn s2id_status_whitelist_excludes_plain_registro_and_splits_nao_reconhecido_em_analise() {
+        let csv = concat!(
+            "Cod_IBGE_Mun;Data_Evento;Status;Tipo_Decreto;DH_total_danos_humanos_diretos\n",
+            "2611606;10/01/2024;Reconhecido;SE;5\n",
+            "2611606;11/01/2024;Registro com decreto nao publicado;SE;2\n",
+            "2611606;12/01/2024;Não Reconhecido;ECP;1\n",
+            "2611606;13/01/2024;Em Análise;;3\n",
+            "2611606;14/01/2024;Homologado;Estado de Calamidade Pública;4\n",
+        );
+        let (rows, agg) = stream_parse_s2id_csv(&mut csv.as_bytes()).expect("s2id parse");
+        assert_eq!(rows, 5);
+        let st = agg.get(&(String::from("2611606"), 2024)).expect("2024");
+        assert_eq!(st.registros, 5);
+        assert_eq!(st.reconhecidos, 2);
+        assert_eq!(st.nao_reconhecidos, 1);
+        assert_eq!(st.em_analise, 1);
+        assert!(st.has_decree_type_col);
+        assert_eq!(st.decretos_se, 1);
+        assert_eq!(st.decretos_ecp, 1);
     }
 }

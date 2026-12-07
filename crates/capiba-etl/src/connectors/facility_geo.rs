@@ -13,7 +13,6 @@ use std::path::Path;
 
 use capiba_store::db::{Connection, OpenFlags};
 use capiba_store::error::StoreResult;
-use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -494,6 +493,8 @@ pub struct FacilityGeoReport {
     pub gpkg_files_read: usize,
     pub polygons_loaded: usize,
     pub facilities_checked: usize,
+    pub facilities_missing_coords: usize,
+    pub facilities_invalid_coords: usize,
     pub facilities_reassigned: usize,
     pub municipalities_touched: usize,
     pub reassigned_by_level: BTreeMap<String, usize>,
@@ -547,6 +548,33 @@ pub async fn sync_facility_geo_db(
         .filter(|s| !s.is_empty())
         .map(|u| format!("br-{}", u.to_ascii_lowercase()));
 
+    let facilities_missing_coords: usize = if let Some(ref pid) = uf_parent {
+        db.query_opt(
+            "SELECT COUNT(*)
+             FROM public_facilities pf
+             JOIN territories t ON t.id = pf.territory_id
+             WHERE t.level = 'municipality'
+               AND t.parent_id = ?1
+               AND (pf.lat IS NULL OR pf.lon IS NULL)",
+            &[SqlParam::from(pid)],
+        )?
+        .and_then(|r| r.get_i64(0).ok())
+        .unwrap_or(0)
+        .max(0) as usize
+    } else {
+        db.query_opt(
+            "SELECT COUNT(*)
+             FROM public_facilities pf
+             JOIN territories t ON t.id = pf.territory_id
+             WHERE t.level = 'municipality'
+               AND (pf.lat IS NULL OR pf.lon IS NULL)",
+            &[],
+        )?
+        .and_then(|r| r.get_i64(0).ok())
+        .unwrap_or(0)
+        .max(0) as usize
+    };
+
     let candidates: Vec<(String, String, f64, f64)> = if let Some(ref pid) = uf_parent {
         db.query_rows(
             "SELECT pf.id, pf.territory_id, pf.lat, pf.lon
@@ -580,9 +608,11 @@ pub async fn sync_facility_geo_db(
     })
     .collect();
 
+    let mut facilities_invalid_coords = 0_usize;
     let mut updates: Vec<(String, String, String, String)> = Vec::new();
     for (fid, mun_tid, lat, lon) in &candidates {
         if !is_valid_brazil_coord(*lat, *lon) {
+            facilities_invalid_coords += 1;
             continue;
         }
         let Some(polys) = by_mun.get(mun_tid) else {
@@ -598,7 +628,6 @@ pub async fn sync_facility_geo_db(
         }
     }
 
-    let now = utc_now_iso();
     let mut touched_muns: HashSet<String> = HashSet::new();
     let mut reassigned_by_level: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -606,10 +635,9 @@ pub async fn sync_facility_geo_db(
         db.in_transaction(|tx| {
             for (fid, target_tid, lvl, mun_tid) in &updates {
                 let changed = tx.execute(
-                    "UPDATE public_facilities SET territory_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE public_facilities SET territory_id = ?1 WHERE id = ?2",
                     &[
                         SqlParam::from(target_tid),
-                        SqlParam::from(&now),
                         SqlParam::from(fid),
                     ],
                 )?;
@@ -629,6 +657,8 @@ pub async fn sync_facility_geo_db(
         gpkg_files_read,
         polygons_loaded: geojson_polys + gpkg_polys,
         facilities_checked: candidates.len(),
+        facilities_missing_coords,
+        facilities_invalid_coords,
         facilities_reassigned,
         municipalities_touched: touched_muns.len(),
         reassigned_by_level,
@@ -639,6 +669,7 @@ pub async fn sync_facility_geo_db(
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;
+    use capiba_store::ledger_repo::utc_now_iso;
 
     #[test]
     fn ray_casting_handles_polygon_with_hole_and_bbox() {
@@ -709,6 +740,28 @@ mod tests {
             [&now],
         )
         .expect("ins fac 2");
+        conn.execute(
+            "INSERT INTO public_facilities (
+                id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                name, lat, lon, source_name, updated_at
+             ) VALUES (
+                'fac-geo-missing', 'br-pe-recife', 'ubs', 'municipal', 'saude',
+                'UBS Sem Coord', NULL, NULL, 'CNES', ?1
+             )",
+            [&now],
+        )
+        .expect("ins fac 3");
+        conn.execute(
+            "INSERT INTO public_facilities (
+                id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                name, lat, lon, source_name, updated_at
+             ) VALUES (
+                'fac-geo-invalid', 'br-pe-recife', 'ubs', 'municipal', 'saude',
+                'UBS Coord Invalida', 0.0, 0.0, 'CNES', ?1
+             )",
+            [&now],
+        )
+        .expect("ins fac 4");
 
         let geojson = serde_json::json!({
             "type": "FeatureCollection",
@@ -741,17 +794,20 @@ mod tests {
 
         assert_eq!(rep.geojson_files_read, 1);
         assert_eq!(rep.polygons_loaded, 1);
+        assert_eq!(rep.facilities_missing_coords, 1);
+        assert_eq!(rep.facilities_invalid_coords, 1);
         assert_eq!(rep.facilities_reassigned, 1);
         assert_eq!(rep.reassigned_by_level.get("neighborhood"), Some(&1));
 
-        let new_tid1: String = conn
+        let (new_tid1, preserved_ts): (String, String) = conn
             .query_row(
-                "SELECT territory_id FROM public_facilities WHERE id = 'fac-geo-test-1'",
+                "SELECT territory_id, updated_at FROM public_facilities WHERE id = 'fac-geo-test-1'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(new_tid1, "br-pe-recife-ibgeb-2611606001");
+        assert_eq!(preserved_ts, now);
 
         let new_tid2: String = conn
             .query_row(

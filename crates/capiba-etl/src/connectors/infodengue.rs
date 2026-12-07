@@ -135,9 +135,19 @@ pub(crate) fn parse_infodengue_json(raw_bytes: &[u8]) -> Result<Vec<InfodengueWe
         let Some(casos_observados) = json_opt_f64(item.get("casos")) else {
             continue;
         };
-        let casos_est = json_opt_f64(item.get("casos_est"));
-        let casos_est_min = json_opt_f64(item.get("casos_est_min"));
-        let casos_est_max = json_opt_f64(item.get("casos_est_max"));
+        let casos_est_raw = json_opt_f64(item.get("casos_est"));
+        let casos_est_min_raw = json_opt_f64(item.get("casos_est_min"));
+        let casos_est_max_raw = json_opt_f64(item.get("casos_est_max"));
+        // Onda 7A §2.1: coloca em quarentena intervalos invertidos (casos_est_min > casos_est_max).
+        let interval_inverted = matches!(
+            (casos_est_min_raw, casos_est_max_raw),
+            (Some(lo), Some(hi)) if lo > hi
+        );
+        let (casos_est, casos_est_min, casos_est_max) = if interval_inverted {
+            (None, None, None)
+        } else {
+            (casos_est_raw, casos_est_min_raw, casos_est_max_raw)
+        };
         let nivel_alerta = json_opt_i64(item.get("nivel")).filter(|n| (1..=4).contains(n));
 
         by_se.insert(
@@ -310,12 +320,31 @@ fn persist_city_outcome_db(
                 return Ok(("source_unavailable", 0));
             }
 
-            // Snapshot mais recente por ano epidemiológico (`SE / 100`), respeitando
-            // UNIQUE(territory_id, metric_key, reference_year, source_name) e preservando
-            // separação entre exercícios fechados (`is_provisional=0`) e as 4 últimas semanas (`is_provisional=1`).
+            // Snapshot mais recente por ano epidemiológico (`SE / 100`), + acumulado anual observado
+            // (excluindo as 4 últimas semanas provisórias em anos fechados) e pico ordinal de alerta.
             let mut snapshots_by_year: BTreeMap<i64, &InfodengueWeeklyPoint> = BTreeMap::new();
+            let mut annual_acc: BTreeMap<i64, (f64, i64, bool, bool, String)> = BTreeMap::new();
+            let mut has_closed_weeks: BTreeMap<i64, bool> = BTreeMap::new();
             for pt in points {
                 snapshots_by_year.insert(pt.reference_year, pt);
+                if !pt.is_provisional {
+                    has_closed_weeks.insert(pt.reference_year, true);
+                }
+            }
+            for pt in points {
+                let yr_has_closed = has_closed_weeks.get(&pt.reference_year).copied().unwrap_or(false);
+                if yr_has_closed && pt.is_provisional {
+                    continue;
+                }
+                let entry = annual_acc
+                    .entry(pt.reference_year)
+                    .or_insert((0.0, 0_i64, false, !yr_has_closed, String::new()));
+                entry.0 += pt.casos_observados;
+                if let Some(niv) = pt.nivel_alerta {
+                    entry.1 = entry.1.max(niv);
+                }
+                entry.2 = true;
+                entry.4 = pt.reference_period.clone();
             }
 
             let all_casos_zero = points.iter().all(|p| p.casos_observados == 0.0);
@@ -323,6 +352,50 @@ fn persist_city_outcome_db(
             let mut upserted = 0_usize;
 
             db.in_transaction(|tx| {
+                for (&yr, &(sum_obs, peak_niv, has_any, is_yr_prov, ref last_per)) in &annual_acc {
+                    if !has_any {
+                        continue;
+                    }
+                    let yr_prov_flag = i64::from(is_yr_prov);
+                    if let Some(scaled) = checked_scale_metric_x10000(sum_obs) {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(&target.territory_id),
+                                SqlParam::from("infodengue_casos_observados_anual"),
+                                SqlParam::Int(scaled),
+                                SqlParam::from("casos"),
+                                SqlParam::Int(yr),
+                                SqlParam::from(INFODENGUE_SOURCE_NAME),
+                                SqlParam::from(source_url),
+                                SqlParam::Int(yr_prov_flag),
+                                SqlParam::from(last_per),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        upserted += 1;
+                    }
+                    if peak_niv > 0
+                        && let Some(scaled_p) = checked_scale_metric_x10000(peak_niv as f64)
+                    {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(&target.territory_id),
+                                SqlParam::from("infodengue_nivel_alerta_pico_anual"),
+                                SqlParam::Int(scaled_p),
+                                SqlParam::from("nivel_ordinal_1_4"),
+                                SqlParam::Int(yr),
+                                SqlParam::from(INFODENGUE_SOURCE_NAME),
+                                SqlParam::from(source_url),
+                                SqlParam::Int(yr_prov_flag),
+                                SqlParam::from(last_per),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        upserted += 1;
+                    }
+                }
                 for pt in snapshots_by_year.values() {
                     let prov_flag = i64::from(pt.is_provisional);
                     let candidates: [(&str, Option<f64>, &str); 5] = [
@@ -684,7 +757,7 @@ mod tests {
             .expect("sync");
         assert_eq!(rep.status, "ingested");
         assert_eq!(rep.municipalities_ingested, 1);
-        assert_eq!(rep.indicators_upserted, 10); // 5 métricas × 2 anos (2025 e 2026)
+        assert_eq!(rep.indicators_upserted, 14); // 7 métricas × 2 anos (2025 e 2026)
 
         // Ano fechado 2025: is_provisional = 0, reference_period = 2025-W52
         let r25 = db
@@ -806,7 +879,7 @@ mod tests {
         assert_eq!(rep_zero.status, "measured_zero");
         assert_eq!(rep_zero.municipalities_measured_zero, 1);
         assert_eq!(rep_zero.municipalities_unavailable, 0);
-        assert_eq!(rep_zero.indicators_upserted, 5);
+        assert_eq!(rep_zero.indicators_upserted, 7);
 
         let prov_zero = db
             .query_opt(
@@ -863,6 +936,48 @@ mod tests {
         // Recife tem authority_territories no fixture (inactive_rank=0); depois vem Caruaru (378k > 349k)
         assert_eq!(targets[0].ibge7, "2611606");
         assert_eq!(targets[1].ibge7, "2604106");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn preserves_annual_sum_peak_alert_and_quarantines_inverted_interval() {
+        let raw = r#"[
+            {"SE": 202501, "casos": 100, "casos_est": 120, "casos_est_min": 140, "casos_est_max": 90, "nivel": 4},
+            {"SE": 202502, "casos": 50,  "casos_est": 55,  "casos_est_min": 45,  "casos_est_max": 65, "nivel": 2},
+            {"SE": 202549, "casos": 1,   "casos_est": 2,   "casos_est_min": 1,   "casos_est_max": 4,  "nivel": 1},
+            {"SE": 202550, "casos": 1,   "casos_est": 2,   "casos_est_min": 1,   "casos_est_max": 4,  "nivel": 1},
+            {"SE": 202551, "casos": 1,   "casos_est": 2,   "casos_est_min": 1,   "casos_est_max": 4,  "nivel": 1},
+            {"SE": 202552, "casos": 1,   "casos_est": 2,   "casos_est_min": 1,   "casos_est_max": 4,  "nivel": 1}
+        ]"#;
+        let pts = parse_infodengue_json(raw.as_bytes()).expect("parse");
+        assert!(pts[0].casos_est.is_none());
+        assert!(pts[0].casos_est_min.is_none());
+        assert_eq!(pts[1].casos_est, Some(55.0));
+
+        let (tmp, raw_dir, db) = setup_test_db("annual-peak");
+        let inf_dir = raw_dir.join("infodengue");
+        let _ = std::fs::create_dir_all(&inf_dir);
+        let cache = inf_dir.join("infodengue_2611606_2025_2025.json");
+        std::fs::write(&cache, raw).unwrap();
+        let rep = sync_infodengue_with_cache_db(&db, &raw_dir, Some("PE"), 1, (2025, 2025), false)
+            .await
+            .expect("sync");
+        assert_eq!(rep.municipalities_ingested, 1);
+
+        let get_val = |k: &str| -> i64 {
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key=?1 AND reference_year=2025",
+                &[SqlParam::from(k)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap()
+        };
+        // Somente semanas fechadas (202501+202502 = 150) entram no anual consolidado; pico = 4.
+        assert_eq!(get_val("infodengue_casos_observados_anual"), 1_500_000);
+        assert_eq!(get_val("infodengue_nivel_alerta_pico_anual"), 40_000);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

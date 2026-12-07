@@ -52,6 +52,7 @@ pub struct AnatelFixaStats {
     pub year: i64,
     pub period: String,
     pub accesses_by_ibge: HashMap<String, i64>,
+    pub period_by_ibge: HashMap<String, (i64, String)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -60,6 +61,7 @@ pub struct AnatelMovelStats {
     pub period: String,
     pub total_by_ibge: HashMap<String, i64>,
     pub lte_5g_by_ibge: HashMap<String, i64>,
+    pub period_by_ibge: HashMap<String, (i64, String)>,
 }
 
 fn max_allowed_anatel_year() -> u32 {
@@ -260,7 +262,15 @@ pub(crate) fn stream_parse_anatel_fixa<R: BufRead>(reader: &mut R) -> StoreResul
     if best_ym.0 > 0 {
         stats.year = best_ym.0;
         stats.period = format!("{:04}-{:02}", best_ym.0, best_ym.1);
-        stats.accesses_by_ibge = by_ym_ibge.remove(&best_ym).unwrap_or_default();
+        for ((yr, mes), mun_map) in by_ym_ibge {
+            let per = format!("{yr:04}-{mes:02}");
+            for (ibge, val) in mun_map {
+                if val > 0 {
+                    stats.accesses_by_ibge.insert(ibge.clone(), val);
+                    stats.period_by_ibge.insert(ibge, (yr, per.clone()));
+                }
+            }
+        }
     }
     Ok(stats)
 }
@@ -400,8 +410,21 @@ pub(crate) fn stream_parse_anatel_movel<R: BufRead>(reader: &mut R) -> StoreResu
     if best_ym.0 > 0 {
         stats.year = best_ym.0;
         stats.period = format!("{:04}-{:02}", best_ym.0, best_ym.1);
-        stats.total_by_ibge = tot_by_ym.remove(&best_ym).unwrap_or_default();
-        stats.lte_5g_by_ibge = g45_by_ym.remove(&best_ym).unwrap_or_default();
+        for ((yr, mes), tot_map) in tot_by_ym {
+            let per = format!("{yr:04}-{mes:02}");
+            let g45_month = g45_by_ym.get(&(yr, mes));
+            for (ibge, tot) in tot_map {
+                if tot > 0 {
+                    stats.total_by_ibge.insert(ibge.clone(), tot);
+                    stats.period_by_ibge.insert(ibge.clone(), (yr, per.clone()));
+                    if let Some(&g45) = g45_month.and_then(|m| m.get(&ibge)) {
+                        stats.lte_5g_by_ibge.insert(ibge, g45);
+                    } else {
+                        stats.lte_5g_by_ibge.remove(&ibge);
+                    }
+                }
+            }
+        }
     }
     Ok(stats)
 }
@@ -566,13 +589,26 @@ pub async fn sync_anatel_db(
             let mut fixa_per_100: Option<f64> = None;
             let mut movel_per_100: Option<f64> = None;
             let mut sombra_yr = ref_year;
-            let mut sombra_per = ref_period.as_str();
+            let mut sombra_per = ref_period.clone();
+            let mut is_prov_mun_fixa: Option<bool> = None;
+            let mut is_prov_mun_movel: Option<bool> = None;
 
             if let Some(&fixa) = fixa_stats.accesses_by_ibge.get(ibge) {
-                let yr = if fixa_stats.year > 0 { fixa_stats.year } else { ref_year };
-                let per = if fixa_stats.period.is_empty() { &ref_period } else { &fixa_stats.period };
+                let (yr, per, mun_is_prov) =
+                    if let Some((myr, mper)) = fixa_stats.period_by_ibge.get(ibge) {
+                        (*myr, mper.clone(), !mper.ends_with("-12"))
+                    } else {
+                        let yr = if fixa_stats.year > 0 { fixa_stats.year } else { ref_year };
+                        let per = if fixa_stats.period.is_empty() {
+                            ref_period.clone()
+                        } else {
+                            fixa_stats.period.clone()
+                        };
+                        (yr, per, is_prov_fixa)
+                    };
+                is_prov_mun_fixa = Some(mun_is_prov);
                 sombra_yr = yr;
-                sombra_per = per;
+                sombra_per = per.clone();
                 if let Some(scaled) = checked_scale_metric_x10000(fixa as f64) {
                     tx.execute(
                         ind_sql,
@@ -584,8 +620,8 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                            SqlParam::Int(if is_prov_fixa { 1 } else { 0 }),
-                            SqlParam::from(per),
+                            SqlParam::Int(if mun_is_prov { 1 } else { 0 }),
+                            SqlParam::from(&per),
                             SqlParam::from(&now),
                         ],
                     )?;
@@ -606,8 +642,8 @@ pub async fn sync_anatel_db(
                                 SqlParam::Int(yr),
                                 SqlParam::from(src_name),
                                 SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                                SqlParam::Int(if is_prov_fixa { 1 } else { 0 }),
-                                SqlParam::from(per),
+                                SqlParam::Int(if mun_is_prov { 1 } else { 0 }),
+                                SqlParam::from(&per),
                                 SqlParam::from(&now),
                             ],
                         )?;
@@ -617,10 +653,21 @@ pub async fn sync_anatel_db(
             }
 
             if let Some(&movel) = movel_stats.total_by_ibge.get(ibge) {
-                let yr = if movel_stats.year > 0 { movel_stats.year } else { ref_year };
-                let per = if movel_stats.period.is_empty() { &ref_period } else { &movel_stats.period };
+                let (yr, per, mun_is_prov) =
+                    if let Some((myr, mper)) = movel_stats.period_by_ibge.get(ibge) {
+                        (*myr, mper.clone(), !mper.ends_with("-12"))
+                    } else {
+                        let yr = if movel_stats.year > 0 { movel_stats.year } else { ref_year };
+                        let per = if movel_stats.period.is_empty() {
+                            ref_period.clone()
+                        } else {
+                            movel_stats.period.clone()
+                        };
+                        (yr, per, is_prov_movel)
+                    };
+                is_prov_mun_movel = Some(mun_is_prov);
                 sombra_yr = yr;
-                sombra_per = per;
+                sombra_per = per.clone();
                 if let Some(scaled) = checked_scale_metric_x10000(movel as f64) {
                     tx.execute(
                         ind_sql,
@@ -632,8 +679,8 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_MOVEL_URL),
-                            SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
-                            SqlParam::from(per),
+                            SqlParam::Int(if mun_is_prov { 1 } else { 0 }),
+                            SqlParam::from(&per),
                             SqlParam::from(&now),
                         ],
                     )?;
@@ -653,8 +700,8 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_MOVEL_URL),
-                            SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
-                            SqlParam::from(per),
+                            SqlParam::Int(if mun_is_prov { 1 } else { 0 }),
+                            SqlParam::from(&per),
                             SqlParam::from(&now),
                         ],
                     )?;
@@ -675,8 +722,8 @@ pub async fn sync_anatel_db(
                                 SqlParam::Int(yr),
                                 SqlParam::from(src_name),
                                 SqlParam::from(ANATEL_MOVEL_URL),
-                                SqlParam::Int(if is_prov_movel { 1 } else { 0 }),
-                                SqlParam::from(per),
+                                SqlParam::Int(if mun_is_prov { 1 } else { 0 }),
+                                SqlParam::from(&per),
                                 SqlParam::from(&now),
                             ],
                         )?;
@@ -687,6 +734,8 @@ pub async fn sync_anatel_db(
 
             if let (Some(bl_100), Some(mv_100)) = (fixa_per_100, movel_per_100) {
                 let sombra_flag = if bl_100 < 10.0 && mv_100 < 70.0 { 1.0 } else { 0.0 };
+                let sombra_is_prov =
+                    is_prov_mun_fixa.unwrap_or(is_prov_fixa) || is_prov_mun_movel.unwrap_or(is_prov_movel);
                 if let Some(scaled) = checked_scale_metric_x10000(sombra_flag) {
                     tx.execute(
                         ind_sql,
@@ -698,8 +747,8 @@ pub async fn sync_anatel_db(
                             SqlParam::Int(sombra_yr),
                             SqlParam::from(src_name),
                             SqlParam::from(ANATEL_BANDA_LARGA_URL),
-                            SqlParam::Int(if is_prov_any { 1 } else { 0 }),
-                            SqlParam::from(sombra_per),
+                            SqlParam::Int(if sombra_is_prov { 1 } else { 0 }),
+                            SqlParam::from(&sombra_per),
                             SqlParam::from(&now),
                         ],
                     )?;
@@ -1041,5 +1090,40 @@ mod tests {
         assert_eq!(get_prov("anatel_movel_por_100hab"), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn long_format_retains_latest_month_per_municipality_without_dropping_laggards() {
+        let fixa_csv = concat!(
+            "Ano;Mês;Código IBGE Município;Acessos\n",
+            "2025;11;2611606;1000\n",
+            "2025;11;2609600;500\n",
+            "2025;12;2611606;1200\n",
+        );
+        let movel_csv = concat!(
+            "Ano;Mês;Código IBGE Município;Tecnologia Geração;Acessos\n",
+            "2025;11;2609600;5G;800\n",
+            "2025;12;2611606;4G;1500\n",
+            "2025;12;2611606;3G;100\n",
+        );
+        let mut r_fixa = std::io::BufReader::new(fixa_csv.as_bytes());
+        let f_stats = stream_parse_anatel_fixa(&mut r_fixa).expect("fixa");
+        assert_eq!(f_stats.period, "2025-12");
+        assert_eq!(f_stats.accesses_by_ibge.get("2611606"), Some(&1200));
+        assert_eq!(f_stats.accesses_by_ibge.get("2609600"), Some(&500));
+        assert_eq!(
+            f_stats.period_by_ibge.get("2609600"),
+            Some(&(2025, String::from("2025-11")))
+        );
+
+        let mut r_movel = std::io::BufReader::new(movel_csv.as_bytes());
+        let m_stats = stream_parse_anatel_movel(&mut r_movel).expect("movel");
+        assert_eq!(m_stats.total_by_ibge.get("2611606"), Some(&1600));
+        assert_eq!(m_stats.lte_5g_by_ibge.get("2611606"), Some(&1500));
+        assert_eq!(m_stats.total_by_ibge.get("2609600"), Some(&800));
+        assert_eq!(
+            m_stats.period_by_ibge.get("2609600"),
+            Some(&(2025, String::from("2025-11")))
+        );
     }
 }

@@ -304,49 +304,77 @@ impl BulkPageAccumulator {
     }
 }
 
-async fn fetch_ordem_bancaria_totals(client: &reqwest::Client) -> HashMap<String, i64> {
+async fn fetch_ordem_bancaria_totals(client: &reqwest::Client) -> (HashMap<String, i64>, bool) {
     let mut paid_by_plano: HashMap<String, i64> = HashMap::new();
-    for page in 0..(TRANSFEREGOV_MAX_PAGES * 4) {
+    let mut is_complete = true;
+    let max_ob_pages = TRANSFEREGOV_MAX_PAGES * 4;
+    for page in 0..max_ob_pages {
         let offset = page * TRANSFEREGOV_BULK_PAGE_SIZE;
         let url = format!(
             "{TRANSFEREGOV_ORDEM_BANCARIA_URL}?select=id_plano_acao,valor_ordem_bancaria&limit={TRANSFEREGOV_BULK_PAGE_SIZE}&offset={offset}"
         );
         let Ok((status, bytes)) = get_bytes_with_retry(client, &url, &[], 2).await else {
+            is_complete = false;
             break;
         };
         if !(200..300).contains(&status) {
+            is_complete = false;
             break;
         }
         let Ok(n) = parse_ordem_bancaria_page(&bytes, &mut paid_by_plano) else {
+            is_complete = false;
             break;
         };
         if n < TRANSFEREGOV_BULK_PAGE_SIZE {
             break;
         }
+        if page + 1 >= max_ob_pages {
+            is_complete = false;
+            break;
+        }
     }
-    paid_by_plano
+    (paid_by_plano, is_complete)
 }
 
 async fn fetch_ordem_bancaria_for_planos(
     client: &reqwest::Client,
     plano_ids: &[String],
-) -> HashMap<String, i64> {
+) -> (HashMap<String, i64>, bool) {
     let mut paid_by_plano: HashMap<String, i64> = HashMap::new();
     if plano_ids.is_empty() {
-        return paid_by_plano;
+        return (paid_by_plano, true);
     }
+    let mut is_complete = true;
+    let max_chunk_pages = TRANSFEREGOV_MAX_PAGES * 4;
     for chunk in plano_ids.chunks(50) {
         let in_list = chunk.join(",");
-        let url = format!(
-            "{TRANSFEREGOV_ORDEM_BANCARIA_URL}?select=id_plano_acao,valor_ordem_bancaria&id_plano_acao=in.({in_list})&limit={TRANSFEREGOV_BULK_PAGE_SIZE}"
-        );
-        if let Ok((status, bytes)) = get_bytes_with_retry(client, &url, &[], 2).await
-            && (200..300).contains(&status)
-        {
-            let _ = parse_ordem_bancaria_page(&bytes, &mut paid_by_plano);
+        for page in 0..max_chunk_pages {
+            let offset = page * TRANSFEREGOV_BULK_PAGE_SIZE;
+            let url = format!(
+                "{TRANSFEREGOV_ORDEM_BANCARIA_URL}?select=id_plano_acao,valor_ordem_bancaria&id_plano_acao=in.({in_list})&limit={TRANSFEREGOV_BULK_PAGE_SIZE}&offset={offset}"
+            );
+            let Ok((status, bytes)) = get_bytes_with_retry(client, &url, &[], 2).await else {
+                is_complete = false;
+                break;
+            };
+            if !(200..300).contains(&status) {
+                is_complete = false;
+                break;
+            }
+            let Ok(n) = parse_ordem_bancaria_page(&bytes, &mut paid_by_plano) else {
+                is_complete = false;
+                break;
+            };
+            if n < TRANSFEREGOV_BULK_PAGE_SIZE {
+                break;
+            }
+            if page + 1 >= max_chunk_pages {
+                is_complete = false;
+                break;
+            }
         }
     }
-    paid_by_plano
+    (paid_by_plano, is_complete)
 }
 
 async fn get_or_fetch_transferegov_bulk() -> Option<BulkTransfereGovData> {
@@ -373,7 +401,8 @@ async fn get_or_fetch_transferegov_bulk() -> Option<BulkTransfereGovData> {
             Err(()) => return None,
         }
     }
-    let paid_by_plano = fetch_ordem_bancaria_totals(&client).await;
+    let (paid_by_plano, ob_complete) = fetch_ordem_bancaria_totals(&client).await;
+    acc.is_complete &= ob_complete;
     let data = acc.finish(&paid_by_plano);
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(data.clone());
@@ -468,7 +497,7 @@ pub async fn fetch_transferegov_emendas_for_city(
     let mut outcome = parse_transferegov_emendas_payload(&raw_bytes, &city_ascii, &url);
     if let OfficialFetchOutcome::Ingested { ref mut items, .. } = outcome {
         let ids: Vec<String> = items.iter().map(|e| e.id_plano_acao.clone()).collect();
-        let paid_map = fetch_ordem_bancaria_for_planos(&client, &ids).await;
+        let (paid_map, _ob_complete) = fetch_ordem_bancaria_for_planos(&client, &ids).await;
         for em in items.iter_mut() {
             if let Some(&paid) = paid_map.get(&em.id_plano_acao) {
                 em.paid_cents = paid;
@@ -1115,6 +1144,21 @@ mod tests {
             )
             .expect("q555 upd");
         assert_eq!(r555_upd[0].get_i64(0).unwrap(), 1_900_000);
+    }
+
+    #[test]
+    fn bulk_accumulator_propagates_incomplete_flag_from_ordem_bancaria() {
+        let mut acc = BulkPageAccumulator::new(5, 2);
+        let page0 = br#"[{"id_plano_acao":555,"ano_plano_acao":2025,"codigo_parlamentar_emenda_plano_acao":"123","numero_emenda_parlamentar":"1","nome_parlamentar_emenda_plano_acao":"Teste","valor_custeio_plano_acao":100.0,"valor_investimento_plano_acao":0.0,"municipio_beneficiario":"RECIFE","uf_beneficiario":"PE","funcao":"Saude","modalidade_plano_acao":"Especial"}]"#;
+        assert!(!acc.push_page(0, Some(page0)).expect("page0"));
+        assert!(acc.is_complete);
+        let ob_complete = false;
+        acc.is_complete &= ob_complete;
+        let mut paid = HashMap::new();
+        paid.insert(String::from("555"), 5000_i64);
+        let data = acc.finish(&paid);
+        assert!(!data.is_complete);
+        assert_eq!(data.rows[0].emenda.paid_cents, 5000);
     }
 }
 

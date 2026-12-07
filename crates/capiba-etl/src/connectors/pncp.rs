@@ -83,9 +83,33 @@ pub struct RealPncpContract {
     pub end_date: Option<String>,
     pub fiscal_year: i64,
     pub modalidade: Option<String>,
+    #[serde(default)]
+    pub amparo_legal_codigo: Option<i64>,
+    #[serde(default)]
+    pub amparo_legal_nome: Option<String>,
+    #[serde(default)]
+    pub art_75_viii_emergencial: bool,
     pub valor_estimado_cents: Option<i64>,
     pub valor_homologado_cents: Option<i64>,
     pub source_url: String,
+}
+
+fn is_pncp_art_75_viii_emergencial(
+    amparo_codigo: Option<i64>,
+    amparo_nome: Option<&str>,
+) -> bool {
+    if let Some(nome) = amparo_nome {
+        let norm = normalize_pt_ascii(nome);
+        if norm.contains("75")
+            && (norm.contains("viii")
+                || norm.contains("emergenc")
+                || norm.contains("calamidad"))
+        {
+            return true;
+        }
+        return false;
+    }
+    amparo_codigo == Some(38)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -605,6 +629,20 @@ pub fn parse_pncp_contracts_payload(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let amparo_legal_codigo = it
+            .pointer("/amparoLegal/codigo")
+            .or_else(|| it.get("codigoAmparoLegal"))
+            .and_then(Value::as_i64);
+        let amparo_legal_nome = it
+            .pointer("/amparoLegal/nome")
+            .or_else(|| it.get("amparoLegalNome"))
+            .or_else(|| it.pointer("/amparoLegal/descricao"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let art_75_viii_emergencial =
+            is_pncp_art_75_viii_emergencial(amparo_legal_codigo, amparo_legal_nome.as_deref());
         let valor_estimado_cents = it
             .get("valorTotalEstimado")
             .or_else(|| it.get("valorEstimado"))
@@ -643,6 +681,9 @@ pub fn parse_pncp_contracts_payload(
             end_date,
             fiscal_year,
             modalidade,
+            amparo_legal_codigo,
+            amparo_legal_nome,
+            art_75_viii_emergencial,
             valor_estimado_cents,
             valor_homologado_cents,
             source_url,
@@ -1558,6 +1599,9 @@ pub fn persist_city_pncp_contracts_db(
         let suppression_cents = (c.initial_value_cents - c.global_value_cents).max(0);
         let meta_json = serde_json::json!({
             "modalidade": c.modalidade,
+            "amparo_legal_codigo": c.amparo_legal_codigo,
+            "amparo_legal_nome": c.amparo_legal_nome,
+            "art_75_viii_emergencial": c.art_75_viii_emergencial,
             "valor_estimado_cents": c.valor_estimado_cents,
             "valor_homologado_cents": c.valor_homologado_cents,
             "valor_global_cents": c.global_value_cents,
@@ -2294,6 +2338,9 @@ mod tests {
             end_date: Some(String::from("2027-01-09")),
             fiscal_year: 2026,
             modalidade: Some(String::from("Pregão Eletrônico")),
+            amparo_legal_codigo: None,
+            amparo_legal_nome: None,
+            art_75_viii_emergencial: false,
             valor_estimado_cents: Some(52_000_000),
             valor_homologado_cents: Some(50_000_000),
             source_url: String::from("https://pncp.gov.br/app/contratos/10565000000192/2026/254"),
@@ -2674,6 +2721,34 @@ mod tests {
             }
             other => panic!("expected Ingested with 8 paginated items, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pncp_extracts_amparo_legal_and_flags_art_75_viii_emergencial() {
+        let payload = r#"{
+            "data": [{
+                "numeroControlePNCP": "10565000000192-2-000900/2025",
+                "numeroContratoEmpenho": "900/2025",
+                "anoContrato": 2025,
+                "sequencialContrato": 900,
+                "objetoContrato": "Fornecimento emergencial de insumos de defesa civil",
+                "niFornecedor": "57423612000104",
+                "nomeRazaoSocialFornecedor": "EMPRESA EMERGENCIAL LTDA",
+                "valorInicial": 250000.0,
+                "valorGlobal": 250000.0,
+                "dataVigenciaInicio": "2025-05-01",
+                "orgaoEntidade": {"cnpj": "10565000000192", "razaoSocial": "MUNICIPIO DO RECIFE"},
+                "unidadeOrgao": {"nomeUnidade": "DEFESA CIVIL", "codigoIbge": "2611606"},
+                "modalidadeNome": "Dispensa",
+                "amparoLegal": {"codigo": 38, "nome": "Lei 14.133/2021, Art. 75, VIII - Emergência ou Calamidade Pública"}
+            }]
+        }"#
+        .as_bytes();
+        let parsed = parse_pncp_contracts_payload(payload, None).expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].amparo_legal_codigo, Some(38));
+        assert!(parsed[0].art_75_viii_emergencial);
+        assert!(!is_pncp_art_75_viii_emergencial(Some(19), Some("Lei 14.133/2021, Art. 75, II")));
     }
 }
 

@@ -41,12 +41,19 @@ pub struct RegistroCivilBatchReport {
     pub detail: String,
 }
 
-fn parse_sidra_value(raw: &Value) -> Option<f64> {
+/// Converte valor SIDRA preservando zero estrutural (`"-"`) em contagens absolutas.
+///
+/// No SIDRA/IBGE, `"-"` representa zero absoluto (nenhum evento registrado),
+/// enquanto `".."`, `"..."` e `"X"` indicam dado inexistente, não aplicável ou sigiloso (`None`).
+fn parse_sidra_count_value(raw: &Value) -> Option<f64> {
     match raw {
         Value::Number(n) => n.as_f64().filter(|v| v.is_finite() && *v >= 0.0),
         Value::String(s) => {
             let t = s.trim();
-            if t.is_empty() || matches!(t, "-" | ".." | "..." | "X" | "x") {
+            if t == "-" {
+                return Some(0.0);
+            }
+            if t.is_empty() || matches!(t, ".." | "..." | "X" | "x") {
                 return None;
             }
             t.replace(',', ".")
@@ -93,7 +100,7 @@ pub(crate) fn parse_sidra_series_by_mun_year(
                     let Ok(yr) = yr_str.trim().parse::<i64>() else {
                         continue;
                     };
-                    if let Some(v) = parse_sidra_value(val_json) {
+                    if let Some(v) = parse_sidra_count_value(val_json) {
                         out.insert((ibge.to_owned(), yr), v);
                     }
                 }
@@ -715,5 +722,14 @@ mod tests {
         )
         .expect("persist");
         assert_eq!(upserted, 1);
+    }
+
+    #[test]
+    fn parse_sidra_count_maps_dash_to_zero_and_keeps_missing_markers_none() {
+        assert_eq!(parse_sidra_count_value(&Value::String("-".into())), Some(0.0));
+        assert_eq!(parse_sidra_count_value(&Value::String("..".into())), None);
+        assert_eq!(parse_sidra_count_value(&Value::String("...".into())), None);
+        assert_eq!(parse_sidra_count_value(&Value::String("X".into())), None);
+        assert_eq!(parse_sidra_count_value(&Value::String("12".into())), Some(12.0));
     }
 }

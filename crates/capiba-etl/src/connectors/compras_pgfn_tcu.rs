@@ -162,6 +162,43 @@ pub(crate) fn is_compras_gov_dispensa(item: &ComprasGovItem) -> bool {
     item.codigo_modalidade == Some(8)
 }
 
+/// Classifica inexigibilidade de licitação no PNCP 14.133:
+/// prioriza `modalidade_nome` normalizado quando não vazio; fallback para código PNCP `9`.
+pub(crate) fn is_compras_gov_inexigibilidade(item: &ComprasGovItem) -> bool {
+    let nome_norm = normalize_pt_ascii(&item.modalidade_nome);
+    if !nome_norm.is_empty() {
+        return nome_norm.contains("inexigib");
+    }
+    item.codigo_modalidade == Some(9)
+}
+
+pub(crate) fn compras_gov_effective_value_cents(item: &ComprasGovItem) -> i128 {
+    item.valor_homologado_cents_i128
+        .or_else(|| item.valor_homologado_cents.map(i128::from))
+        .or_else(|| {
+            (item.valor_homologado_brl.is_finite() && item.valor_homologado_brl > 0.0)
+                .then(|| {
+                    crate::common::parse_decimal_to_cents(&format!(
+                        "{:.2}",
+                        item.valor_homologado_brl
+                    ))
+                })
+                .flatten()
+        })
+        .or(item.valor_estimado_cents)
+        .or_else(|| {
+            (item.valor_estimado_brl.is_finite() && item.valor_estimado_brl > 0.0)
+                .then(|| {
+                    crate::common::parse_decimal_to_cents(&format!(
+                        "{:.2}",
+                        item.valor_estimado_brl
+                    ))
+                })
+                .flatten()
+        })
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ComprasGovPageParsed {
     pub items: Vec<ComprasGovItem>,
@@ -218,12 +255,39 @@ pub(crate) fn parse_compras_gov_14133_page(
         if it.get("contratacaoExcluida").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let Some(ncp) = it
+        let orgao_cnpj_peek = digits_only(
+            it.get("orgaoEntidadeCnpj")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let ano_peek = it
+            .get("anoCompraPncp")
+            .and_then(Value::as_i64)
+            .unwrap_or(fallback_year);
+        let seq_peek = it
+            .get("sequencialCompraPncp")
+            .or_else(|| it.get("sequencialCompra"))
+            .or_else(|| it.get("numeroCompra"))
+            .and_then(|v| match v {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                }
+                _ => None,
+            });
+        let ncp_owned: String = if let Some(ncp) = it
             .get("numeroControlePNCP")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
+        {
+            ncp.to_owned()
+        } else if !orgao_cnpj_peek.is_empty()
+            && let Some(seq) = seq_peek
+        {
+            format!("fallback:{orgao_cnpj_peek}/{ano_peek}/{seq}")
+        } else {
             continue;
         };
         let unidade_ibge = it
@@ -298,7 +362,7 @@ pub(crate) fn parse_compras_gov_14133_page(
         });
 
         items.push(ComprasGovItem {
-            numero_controle_pncp: ncp.to_owned(),
+            numero_controle_pncp: ncp_owned,
             unidade_ibge,
             codigo_modalidade,
             modalidade_nome,
@@ -484,6 +548,20 @@ pub async fn sync_compras_gov_14133_db(
             .iter()
             .filter(|i| is_compras_gov_dispensa(i))
             .count();
+        let dispensas_val_cents: i128 = mun_items
+            .iter()
+            .filter(|i| is_compras_gov_dispensa(i))
+            .map(compras_gov_effective_value_cents)
+            .fold(0_i128, i128::saturating_add);
+        let inexigibilidades_qtd = mun_items
+            .iter()
+            .filter(|i| is_compras_gov_inexigibilidade(i))
+            .count();
+        let inexigibilidades_val_cents: i128 = mun_items
+            .iter()
+            .filter(|i| is_compras_gov_inexigibilidade(i))
+            .map(compras_gov_effective_value_cents)
+            .fold(0_i128, i128::saturating_add);
         let sum_est_cents: i128 = mun_items
             .iter()
             .filter_map(|i| {
@@ -548,6 +626,21 @@ pub async fn sync_compras_gov_14133_db(
                     "compras_gov_14133_dispensas_qtd",
                     checked_scale_metric_x10000(dispensas_qtd as f64),
                     "contratacoes",
+                ),
+                (
+                    "compras_gov_14133_dispensas_valor_brl",
+                    crate::common::checked_cents_to_x10000(dispensas_val_cents),
+                    "BRL",
+                ),
+                (
+                    "compras_gov_14133_inexigibilidades_qtd",
+                    checked_scale_metric_x10000(inexigibilidades_qtd as f64),
+                    "contratacoes",
+                ),
+                (
+                    "compras_gov_14133_inexigibilidades_valor_brl",
+                    crate::common::checked_cents_to_x10000(inexigibilidades_val_cents),
+                    "BRL",
                 ),
                 (
                     "compras_gov_14133_valor_estimado_brl",
@@ -2947,5 +3040,45 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert_eq!(infer_domain_brief(&parsed.items[0].objeto_compra), "orcamento_integridade_administracao");
         assert_eq!(infer_domain_brief("Atendimento as suas necessidades administrativas"), "orcamento_integridade_administracao");
         assert_eq!(infer_domain_brief("Manobra operacional de transporte coletivo"), "mobilidade_transporte");
+    }
+
+    #[test]
+    fn compras_gov_fallback_dedup_key_and_inexigibilidade_values_in_i128() {
+        let payload = br#"{
+            "resultado": [
+                {
+                    "numeroControlePNCP": "",
+                    "anoCompraPncp": 2025,
+                    "sequencialCompraPncp": 42,
+                    "orgaoEntidadeCnpj": "10565000000192",
+                    "unidadeOrgaoCodigoIbge": 2611606,
+                    "codigoModalidade": 9,
+                    "modalidadeNome": "Inexigibilidade",
+                    "objetoCompra": "Contratacao artistica",
+                    "valorTotalEstimado": 250000.50,
+                    "valorTotalHomologado": 240000.25,
+                    "contratacaoExcluida": false
+                },
+                {
+                    "numeroControlePNCP": "10565000000192-1-000043/2025",
+                    "anoCompraPncp": 2025,
+                    "orgaoEntidadeCnpj": "10565000000192",
+                    "unidadeOrgaoCodigoIbge": 2611606,
+                    "codigoModalidade": 8,
+                    "modalidadeNome": "Dispensa",
+                    "objetoCompra": "Aquisicao emergencial",
+                    "valorTotalEstimado": 100000.00,
+                    "valorTotalHomologado": 0.0,
+                    "contratacaoExcluida": false
+                }
+            ]
+        }"#;
+        let parsed = parse_compras_gov_14133_page(payload, Some("2611606"), 2025).expect("parse");
+        assert_eq!(parsed.items.len(), 2);
+        assert_eq!(parsed.items[0].numero_controle_pncp, "fallback:10565000000192/2025/42");
+        assert!(is_compras_gov_inexigibilidade(&parsed.items[0]));
+        assert_eq!(compras_gov_effective_value_cents(&parsed.items[0]), 24_000_025);
+        assert!(is_compras_gov_dispensa(&parsed.items[1]));
+        assert_eq!(compras_gov_effective_value_cents(&parsed.items[1]), 10_000_000);
     }
 }
