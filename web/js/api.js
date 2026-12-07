@@ -1,4 +1,4 @@
-/* Capiba PWA — Cliente HTTP JSON resiliente (cookie HttpOnly same-origin ou cross-origin configurado) */
+/* Capiba PWA — Resilient JSON HTTP client (same-origin HttpOnly cookie or configured cross-origin) */
 
 import { CAPIBA_RUNTIME_CONFIG } from "./runtime-config.js";
 
@@ -36,7 +36,7 @@ export function getApiBaseUrl() {
     const normalizedOverride = normalizeApiBaseUrl(override);
     if (normalizedOverride) return normalizedOverride;
   } catch {
-    // Ignora falhas de acesso ao localStorage em contextos restritos
+    // Ignore localStorage access failures in restricted contexts
   }
   return normalizeApiBaseUrl(CAPIBA_RUNTIME_CONFIG?.apiBaseUrl);
 }
@@ -50,7 +50,7 @@ export function setApiBaseUrlOverride(rawUrl) {
       window.localStorage.removeItem(API_BASE_STORAGE_KEY);
     }
   } catch {
-    // Storage opcional
+    // Optional storage
   }
   return normalized;
 }

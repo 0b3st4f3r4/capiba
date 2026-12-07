@@ -1,4 +1,4 @@
-/* Capiba PWA — 01: Tokens Semânticos (Light/Dark 28/28 WCAG AA/AAA), Tipografia Fluida e Reset */
+/* Capiba PWA — 01: Semantic Tokens (Light/Dark 28/28 WCAG AA/AAA), Fluid Typography & Reset */
 
 :root {
   --bg: #f7f5f0;
@@ -40,7 +40,7 @@
   --icon-dot: #e07a3f;
   --flag-stripe: linear-gradient(90deg, #009c3b 0% 40%, #ffdf00 40% 72%, #002776 72% 100%);
 
-  /* Tokens semânticos de contraste garantido */
+  /* Guaranteed-contrast semantic tokens */
   --primary-ui: var(--primary);
   --primary-ui-hover: var(--primary-dark);
   --primary-ui-hover: color-mix(in srgb, #000000 14%, var(--primary));
@@ -57,7 +57,7 @@
 
   --focus-ring: var(--primary);
 
-  /* Raios e Elevação Editorial Limpa (zero blur) */
+  /* Border radii & clean editorial elevation (zero blur) */
   --radius-sm: 10px;
   --radius-md: 12px;
   --radius: 16px;
@@ -67,7 +67,7 @@
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 6px 18px rgba(15, 23, 42, 0.05);
   --shadow-lg: 0 10px 28px rgba(15, 23, 42, 0.14);
 
-  /* Escala z-index unificada */
+  /* Unified z-index scale */
   --z-base: 1;
   --z-sticky: 20;
   --z-nav: 50;
@@ -78,7 +78,7 @@
   --z-toast: 180;
   --z-skip: 1000;
 
-  /* Tipografia & Espaçamento Fluidos (compatível com root.style.fontSize 90%-138%) */
+  /* Fluid typography & spacing (compatible with root.style.fontSize 90%-138%) */
   --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 

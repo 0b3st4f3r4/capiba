@@ -1,6 +1,6 @@
-/* Capiba PWA — 02: App Shell Unificado, Top Bar, Bottom Nav (<768px), Grids e Print */
+/* Capiba PWA — 02: Unified App Shell, Top Bar, Bottom Nav (<768px), Grids & Print */
 
-/* Faixa da Bandeira no Topo (respeita safe-area iOS quando standalone) */
+/* Top state-flag ribbon (respects iOS safe-area when standalone) */
 .top-flag-ribbon {
   position: fixed;
   top: 0;
@@ -19,7 +19,7 @@
 }
 
 /* ============================================================================
-   TOP APP BAR UNIFICADA
+   UNIFIED TOP APP BAR
    ============================================================================ */
 .app-topbar {
   position: sticky;
@@ -63,7 +63,7 @@
   flex: 0 0 auto;
 }
 
-/* Seletor rápido de Cidade/UF na Top Bar */
+/* Quick City/UF selector in Top Bar */
 .topbar-city-btn {
   appearance: none;
   display: inline-flex;
@@ -101,7 +101,7 @@
   color: var(--ink-muted);
 }
 
-/* Botão de Busca / Omnibox na Top Bar */
+/* Search / Omnibox button in Top Bar */
 .topbar-omnibox-btn {
   appearance: none;
   display: inline-flex;
@@ -160,7 +160,7 @@
 }
 
 /* ============================================================================
-   DOCKS INTEGRADOS NA TOP BAR (Serviços · Notificações Algedônicas · A11y)
+   TOP BAR INTEGRATED DOCKS (Services · Algedonic Notifications · A11y)
    ============================================================================ */
 .app-header.service-dock,
 .service-dock,
@@ -281,7 +281,7 @@
   border: 2px solid var(--surface);
 }
 
-/* Popover Menus dos Docks */
+/* Dock popover menus */
 .service-dock-menu,
 .algedonic-dock-menu,
 .a11y-dock-menu {
@@ -515,7 +515,7 @@
 }
 
 /* ============================================================================
-   NAVEGAÇÃO PRINCIPAL: BOTTOM NAV (<768px) · SUB-BAR (768-1023px) · INLINE (>=1024px)
+   PRIMARY NAVIGATION: BOTTOM NAV (<768px) · SUB-BAR (768-1023px) · INLINE (>=1024px)
    ============================================================================ */
 .tab-nav {
   position: fixed;
@@ -591,11 +591,11 @@
   border-color: var(--primary-ui);
 }
 
-.tab-btn[data-tab="sinal"]:not([aria-selected="true"]) {
+.tab-btn[data-tab="signal"]:not([aria-selected="true"]) {
   color: var(--accent-ink);
 }
 
-/* Tablet & Desktop (>=768px): abas integradas na mesma linha central da Top Bar */
+/* Tablet & Desktop (>=768px): tabs integrated into the Top Bar center row */
 @media (min-width: 768px) {
   .app-topbar-inner {
     flex-wrap: nowrap;
@@ -659,8 +659,8 @@
     transition: none !important;
   }
 
-  /* Quando não couber na mesma linha da Top Bar: oculta texto das abas inativas;
-     exibe novamente em hover, foco ou quando a aba estiver ativa */
+  /* When tabs do not fit on one Top Bar row: collapse inactive tab labels;
+     reveal on hover, focus, or when the tab is active */
   .tab-nav.is-compact .tab-btn {
     padding: 0.42rem 0.62rem;
   }
@@ -698,7 +698,7 @@
 }
 
 /* ============================================================================
-   MAIN CONTAINER, BANNERS & GRIDS RESPONSIVOS
+   MAIN CONTAINER, BANNERS & RESPONSIVE GRIDS
    ============================================================================ */
 .app-main {
   max-width: var(--shell-max-w);
@@ -748,7 +748,7 @@
   scrollbar-width: thin;
 }
 
-/* Mobile Back Button para Master-Detail (<1024px) */
+/* Mobile Back Button for Master-Detail (<1024px) */
 .mobile-back-btn {
   display: inline-flex;
   min-height: var(--touch-min);
@@ -760,7 +760,7 @@
     grid-template-columns: minmax(380px, 460px) 1fr;
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(340px, 420px) 1fr;
   }
 
@@ -829,11 +829,11 @@
     gap: clamp(1.25rem, 1.8vw, 2rem);
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(400px, 480px) 1fr;
   }
 
-  #rep-subpanel-brasil .split-grid {
+  #rep-subpanel-brazil .split-grid {
     grid-template-columns: minmax(520px, 44%) 1fr;
   }
 }
@@ -844,11 +844,11 @@
     gap: 2rem;
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(460px, 560px) 1fr;
   }
 
-  #rep-subpanel-brasil .split-grid {
+  #rep-subpanel-brazil .split-grid {
     grid-template-columns: minmax(620px, 44%) 1fr;
   }
 }
@@ -871,7 +871,7 @@
     gap: 2.25rem;
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(560px, 680px) 1fr;
   }
 }
@@ -882,11 +882,11 @@
     gap: 2.75rem;
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(760px, 920px) 1fr;
   }
 
-  #rep-subpanel-brasil .split-grid {
+  #rep-subpanel-brazil .split-grid {
     grid-template-columns: minmax(960px, 44%) 1fr;
   }
 }
@@ -897,16 +897,16 @@
     gap: 3.5rem;
   }
 
-  .split-grid.curadoria-grid {
+  .split-grid.curation-grid {
     grid-template-columns: minmax(1080px, 1320px) 1fr;
   }
 
-  #rep-subpanel-brasil .split-grid {
+  #rep-subpanel-brazil .split-grid {
     grid-template-columns: minmax(1400px, 44%) 1fr;
   }
 }
 
-/* Rodapé com folga extra para Bottom Nav em <768px */
+/* Footer with extra bottom clearance for Bottom Nav on <768px */
 .app-footer {
   max-width: var(--shell-max-w);
   margin: var(--space-5) auto 0;
@@ -926,7 +926,7 @@
 }
 
 /* ============================================================================
-   IMPRESSÃO LIMPA DE PEÇAS JURÍDICAS E DOSSIÊS
+   CLEAN PRINT STYLES FOR LEGAL DISPATCH PACKS & DOSSIERS
    ============================================================================ */
 @media print {
   .top-flag-ribbon,

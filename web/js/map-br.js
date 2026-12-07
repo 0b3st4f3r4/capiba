@@ -1,4 +1,4 @@
-/* Capiba PWA — Mapa Interativo do Brasil (27 UFs SVG) & Comparador entre Municípios */
+/* Capiba PWA — Interactive Brazil Map (27 UFs SVG) & Municipality Comparator */
 
 import { $, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
@@ -236,22 +236,22 @@ export function renderSelectedUfDetail(uf, info) {
 
   const idebSummaryHtml = fmtSummaryLine(
     "IDEB AI estadual",
-    info?.ideb_iniciais_summary,
-    info?.avg_ideb_iniciais,
+    info?.ideb_early_years_summary,
+    info?.avg_ideb_early_years,
     (v) => formatNumber(v),
     totalMunicipalities
   );
-  const idebFinaisSummaryHtml = fmtSummaryLine(
+  const idebLateYearsSummaryHtml = fmtSummaryLine(
     "IDEB AF estadual",
-    info?.ideb_finais_summary,
-    info?.avg_ideb_finais,
+    info?.ideb_late_years_summary,
+    info?.avg_ideb_late_years,
     (v) => formatNumber(v),
     totalMunicipalities
   );
-  const rendaSummaryHtml = fmtSummaryLine(
+  const incomeSummaryHtml = fmtSummaryLine(
     "Renda per capita estadual",
-    info?.renda_per_capita_summary,
-    info?.avg_renda_per_capita_brl,
+    info?.per_capita_income_summary,
+    info?.avg_per_capita_income_brl,
     (v) => formatBrl(v),
     totalMunicipalities
   );
@@ -263,8 +263,8 @@ export function renderSelectedUfDetail(uf, info) {
         <span class="badge badge-primary">${escapeHtml(info?.active_municipalities ?? activeInUf.length)} / ${escapeHtml(info?.total_municipalities ?? "—")} municípios ativos</span>
       </div>
       ${idebSummaryHtml}
-      ${idebFinaisSummaryHtml}
-      ${rendaSummaryHtml}
+      ${idebLateYearsSummaryHtml}
+      ${incomeSummaryHtml}
       <div class="item-meta">
         Equipamentos: <strong>${escapeHtml(formatNumber(info?.facilities_count ?? 0))}</strong> ·
         Ingeridas: <strong>${escapeHtml(formatNumber(info?.ingested_sources ?? 0))}</strong> ·
@@ -433,7 +433,7 @@ export async function handleCompareMunicipalities() {
       [
         "IDEB Anos Iniciais",
         (r) =>
-          fmtMetricOrCodd(r.ideb_anos_iniciais, (v) => formatNumber(v), r, [
+          fmtMetricOrCodd(r.ideb_early_years, (v) => formatNumber(v), r, [
             "ideb_inep",
             "inep_ideb_snis_sim",
             "inep_ideb",
@@ -443,7 +443,7 @@ export async function handleCompareMunicipalities() {
       [
         "IDEB Anos Finais",
         (r) =>
-          fmtMetricOrCodd(r.ideb_anos_finais, (v) => formatNumber(v), r, [
+          fmtMetricOrCodd(r.ideb_late_years, (v) => formatNumber(v), r, [
             "ideb_inep",
             "inep_ideb_snis_sim",
             "inep_ideb",
@@ -453,7 +453,7 @@ export async function handleCompareMunicipalities() {
       [
         "Mortalidade Infantil (‰)",
         (r) =>
-          fmtMetricOrCodd(r.taxa_mortalidade_infantil, (v) => formatNumber(v), r, [
+          fmtMetricOrCodd(r.infant_mortality_rate, (v) => formatNumber(v), r, [
             "ibge_registro_civil_vital",
             "inep_ideb_snis_sim",
             "sim_datasus",
@@ -463,7 +463,7 @@ export async function handleCompareMunicipalities() {
       [
         "Saneamento Adequado (%)",
         (r) =>
-          fmtMetricOrCodd(r.saneamento_adequado_pct, (v) => formatNumber(v, "%"), r, [
+          fmtMetricOrCodd(r.adequate_sanitation_pct, (v) => formatNumber(v, "%"), r, [
             "sinisa_saneamento_2023",
             "ibge_censo2022_extras",
             "ibge_censo2022_detalhado",
@@ -475,7 +475,7 @@ export async function handleCompareMunicipalities() {
       [
         "Alfabetização 15+ (%)",
         (r) =>
-          fmtMetricOrCodd(r.taxa_alfabetizacao_pct, (v) => formatNumber(v, "%"), r, [
+          fmtMetricOrCodd(r.literacy_rate_pct, (v) => formatNumber(v, "%"), r, [
             "ibge_censo2022_extras",
             "ibge_censo2022_detalhado",
             "ibge_censo2022_pop",
@@ -485,7 +485,7 @@ export async function handleCompareMunicipalities() {
       [
         "Renda per capita (IBGE)",
         (r) =>
-          fmtMetricOrCodd(r.renda_domiciliar_per_capita_brl, (v) => formatBrl(v), r, [
+          fmtMetricOrCodd(r.household_per_capita_income_brl, (v) => formatBrl(v), r, [
             "ibge_censo2022_renda_setores",
             "ibge_censo2022_detalhado",
             "ibge_censo"

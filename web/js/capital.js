@@ -1,4 +1,4 @@
-/* Capiba PWA — Rastreabilidade do Capital (PNCP, QSA × TSE, Emendas) & Fila Sistema 3* */
+/* Capiba PWA — Capital Traceability (PNCP, QSA × TSE, Amendments) & System 3* Audit Queue */
 
 import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber, shortHash } from "./format.js";

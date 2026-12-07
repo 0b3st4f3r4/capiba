@@ -1,4 +1,4 @@
-/* Capiba PWA — Envio de Sinal Algedônico, Preview Matriz 3D, Similares/Me-Too e Fila Offline IndexedDB */
+/* Capiba PWA — Algedonic Signal Submission, 3D Matrix Preview, Similar/Me-Too & IndexedDB Offline Queue */
 
 import {
   MAX_QUEUE_ITEMS,
@@ -267,7 +267,7 @@ export async function handleSubmitSignal(event) {
 
     $("#btn-open-receipt-signal")?.addEventListener("click", () => {
       state.selectedSignalId = receipt.signal_id;
-      nav.switchTab("curadoria");
+      nav.switchTab("curation");
       nav.loadSignalDetail(receipt.signal_id);
     });
     $("#btn-copy-receipt-hash")?.addEventListener("click", async () => {
@@ -427,7 +427,7 @@ export async function loadSimilarSignals() {
     box.querySelectorAll(".js-inspect-similar").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.selectedSignalId = btn.dataset.signalId;
-        nav.switchTab("curadoria");
+        nav.switchTab("curation");
         nav.loadSignalDetail(btn.dataset.signalId);
       });
     });
@@ -521,7 +521,7 @@ function saveSignalDraft() {
       window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
     }
   } catch {
-    // Storage opcional
+    // Optional storage
   }
 }
 
@@ -547,7 +547,7 @@ function restoreSignalDraft() {
     }
     updateSignalSummaryFeedback();
   } catch {
-    // Ignora rascunho inválido
+    // Ignore invalid draft
   }
 }
 

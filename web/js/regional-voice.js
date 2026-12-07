@@ -1,6 +1,6 @@
-/* Capiba PWA — Voz Regional & Proximidade Territorial (27 UFs · 6 Biomas · 5.571 municípios)
- * Mantém a conformidade com a Lei nº 15.263/2025 (Linguagem Simples e VOLP) na camada cidadã,
- * preservando termos técnicos/jurídicos nos dossiês oficiais e respeitando o contrato de UF_THEMES.
+/* Capiba PWA — Regional Voice & Territorial Proximity (27 UFs · 6 Biomes · 5,571 municipalities)
+ * Maintains compliance with Brazilian Law 15.263/2025 (Plain Language & VOLP) in the citizen layer,
+ * preserving technical/legal terms in official dossiers and honoring the UF_THEMES contract.
  */
 
 import { $ } from "./state.js";
@@ -82,7 +82,7 @@ export function getCorroborationLabel(uf) {
 }
 
 export function getBiomeSeasonalContext(biomeKey, date = new Date()) {
-  const month = date.getMonth(); // 0 = jan, 11 = dez
+  const month = date.getMonth(); // 0 = Jan, 11 = Dec
   switch (biomeKey) {
     case "amazonia":
       return month <= 4 || month === 11

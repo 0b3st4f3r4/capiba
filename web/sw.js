@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v65";
+const CACHE_NAME = "capiba-shell-v66";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
@@ -10,7 +10,10 @@ const APP_SHELL_ASSETS = [
   "./uf-themes.css",
   "./css/02-layout.css",
   "./css/03-components.css",
-  "./css/04-features.css",
+  "./css/04a-hero-map.css",
+  "./css/04b-wiki-solar.css",
+  "./css/04c-omnibox-docks.css",
+  "./css/04d-civic-panels.css",
   "./css/05-a11y-utilities.css",
   "./app.js",
   "./offline-queue.js",
@@ -26,6 +29,8 @@ const APP_SHELL_ASSETS = [
   "./js/accessibility.js",
   "./js/auth.js",
   "./js/territory.js",
+  "./js/territory-map.js",
+  "./js/territory-dossier.js",
   "./js/city-hero-bank.js",
   "./js/solar-ephemeris.js",
   "./js/city-wiki.js",
@@ -34,12 +39,15 @@ const APP_SHELL_ASSETS = [
   "./js/reputation.js",
   "./js/capital.js",
   "./js/curation.js",
+  "./js/curation-dispatch.js",
   "./js/vault.js",
   "./js/federation.js",
   "./js/wasm-verifier.js",
+  "./js/wasm-fallback.js",
   "./js/map-br.js",
   "./js/notifications.js",
   "./js/omnibox.js",
+  "./js/omnibox-ai.js",
   "./wasm/capiba_wasm.wasm",
   "./manifest.webmanifest",
   "./icon.svg",

@@ -1,7 +1,7 @@
-/* Capiba PWA — Tema visual da marca SVG CSS-driven (zero download extra / zero loop de pixels) */
+/* Capiba PWA — CSS-driven SVG brand visual theme (zero extra downloads / zero pixel loop) */
 
 export function updateThemedBrandLogos() {
-  // O logotipo inline (.brand-logo-svg) consome diretamente as variáveis CSS
-  // --primary, --primary-dark, --icon-wave e --icon-dot da UF ativa e do tema claro/escuro.
-  // Mantemos este export por compatibilidade de API sem disparar fetch de logo-192.png nem Canvas.
+  // The inline logo (.brand-logo-svg) directly consumes the CSS variables
+  // --primary, --primary-dark, --icon-wave, and --icon-dot from the active UF and light/dark theme.
+  // Keep this export for API compatibility without triggering a logo-192.png fetch or Canvas draw.
 }

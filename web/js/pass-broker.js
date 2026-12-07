@@ -1,10 +1,10 @@
-/* Capiba PWA — Helper ESM de Pass-Broker Primeiro-Partido (IdP <-> S1 Regional)
+/* Capiba PWA — First-Party Pass-Broker ESM Helper (IdP <-> Regional S1)
  *
- * Preserva integralmente `SameSite=Strict` no IdP e `CSP: connect-src 'self'` no PWA:
- * - Em origem IdP (`Primary`/`Idp`), emite passe via `POST /api/auth/pass-broker/issue`
- *   com `credentials: "same-origin"` (nunca envia cookies cross-origin).
- * - Em origem regional S1, comunica-se com janela/aba de primeiro partido no IdP via
- *   `window.postMessage` validando estritamente `event.origin` contra `trustedIdpOrigins`.
+ * Fully preserves `SameSite=Strict` on the IdP and `CSP: connect-src 'self'` in the PWA:
+ * - On IdP origin (`Primary`/`Idp`), issues a pass via `POST /api/auth/pass-broker/issue`
+ *   with `credentials: "same-origin"` (never sends cross-origin cookies).
+ * - On regional S1 origin, communicates with the first-party IdP window/tab via
+ *   `window.postMessage`, strictly validating `event.origin` against `trustedIdpOrigins`.
  */
 
 import { currentEpochDay, getOrCreateEphemeralKeypair } from "./device-crypto.js";
@@ -89,7 +89,7 @@ export function cacheBrokeredPass(territoryId, pass, epochDay = currentEpochDay(
     const key = `${BROKER_PASS_PREFIX}${territoryId}:${epochDay}`;
     window.sessionStorage?.setItem(key, JSON.stringify(pass));
   } catch {
-    // Storage opcional em modo restrito
+    // Optional storage in restricted mode
   }
 }
 

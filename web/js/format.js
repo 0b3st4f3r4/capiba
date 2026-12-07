@@ -1,4 +1,4 @@
-/* Capiba PWA — Utilitários puros de sanitização HTML, formatação e badges */
+/* Capiba PWA — Pure HTML sanitization, formatting, and badge utilities */
 
 import {
   BRANCH_LABELS,

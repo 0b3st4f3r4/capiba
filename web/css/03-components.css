@@ -1,7 +1,7 @@
-/* Capiba PWA — 03: Componentes Editoriais Limpos, Formulários, <dialog> Bottom Sheet & Estados */
+/* Capiba PWA — 03: Clean Editorial Components, Forms, <dialog> Bottom Sheet & States */
 
 /* ============================================================================
-   CARDS, ACORDEÕES & BLOCOS
+   CARDS, ACCORDIONS & BLOCKS
    ============================================================================ */
 .card {
   container-type: inline-size;
@@ -123,7 +123,7 @@
 }
 
 /* ============================================================================
-   BOTÕES (Preenchimento Sólido com Contraste Garantido 28/28)
+   BUTTONS (Solid Fill with Guaranteed 28/28 Contrast)
    ============================================================================ */
 .btn {
   display: inline-flex;
@@ -230,7 +230,7 @@
 }
 
 /* ============================================================================
-   FORMULÁRIOS E CONTROLES (16px no mobile p/ evitar zoom iOS, borda >= 3:1)
+   FORMS & CONTROLS (16px on mobile to prevent iOS auto-zoom, border >= 3:1)
    ============================================================================ */
 .form-grid {
   display: grid;
@@ -416,7 +416,7 @@ textarea {
 }
 
 /* ============================================================================
-   CHIPS, BADGES & LISTAS ACESSÍVEIS POR TECLADO
+   CHIPS, BADGES & KEYBOARD-ACCESSIBLE LISTS
    ============================================================================ */
 .chip-list {
   display: flex;
@@ -600,7 +600,7 @@ textarea {
 }
 
 /* ============================================================================
-   DIALOGS NATIVOS (<dialog>) & BOTTOM SHEETS MOBILE
+   NATIVE DIALOGS (<dialog>) & MOBILE BOTTOM SHEETS
    ============================================================================ */
 dialog.modal-dialog-native {
   margin: auto;
@@ -726,7 +726,7 @@ dialog.modal-dialog-native.omnibox-dialog {
 }
 
 /* ============================================================================
-   ESTADOS DEFENSIVOS: SKELETONS, ERRO COM RETRY, EMPTY & BANNERS
+   DEFENSIVE STATES: SKELETONS, ERROR WITH RETRY, EMPTY & BANNERS
    ============================================================================ */
 @keyframes skeleton-pulse {
   0%, 100% {
@@ -850,7 +850,7 @@ dialog.modal-dialog-native.omnibox-dialog {
 }
 
 /* ============================================================================
-   DEMAIS ELEMENTOS DE CONTEÚDO (Metrics, Accordions, Receipts, Index Cards, Toast)
+   OTHER CONTENT ELEMENTS (Metrics, Accordions, Receipts, Index Cards, Toast)
    ============================================================================ */
 .metrics-grid {
   display: grid;
@@ -1108,7 +1108,7 @@ dialog.modal-dialog-native.omnibox-dialog {
   }
 }
 
-/* Loading Overlay — acima de modais e no Top Layer ([popover="manual"]) */
+/* Loading Overlay — above modals and in the Top Layer ([popover="manual"]) */
 .app-loading-overlay {
   position: fixed;
   inset: 0;

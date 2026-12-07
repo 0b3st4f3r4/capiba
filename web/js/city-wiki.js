@@ -1,6 +1,6 @@
-/* Capiba PWA — Enciclopédia Viva do Território (3 Superfícies: Vital, Epistêmica e Governança)
- * Integra dados soberanos do backend (/api/territories/{id}/wiki) com motor astronômico offline
- * (solar-ephemeris.js) e reflete bioma, clima, fuso e ciclo solar no hero da cidade.
+/* Capiba PWA — Living Territory Encyclopedia (3 Surfaces: Vital, Epistemic & Governance)
+ * Integrates sovereign backend data (/api/territories/{id}/wiki) with offline astronomical engine
+ * (solar-ephemeris.js) and reflects biome, climate, timezone, and solar cycle in the city hero.
  */
 
 import { $, bindRovingTablist, state } from "./state.js";
@@ -124,24 +124,24 @@ function formatMetricVal(key, val) {
   if (key.endsWith("_brl")) return formatNumber(val, "brl");
   if (key.endsWith("_pct")) return formatNumber(val, "pct");
   if (key.startsWith("ideb_")) return Number(val).toFixed(1).replace(".", ",");
-  if (key === "taxa_mortalidade_infantil") return `${Number(val).toFixed(1).replace(".", ",")} ‰`;
+  if (key === "infant_mortality_rate" || key === "taxa_mortalidade_infantil") return `${Number(val).toFixed(1).replace(".", ",")} ‰`;
   return formatNumber(val, 0);
 }
 
 const WIKI_METRIC_LABELS = {
   populacao_total: "População (Censo 2022)",
-  taxa_mortalidade_infantil: "Mortalidade Infantil",
-  saneamento_adequado_pct: "Saneamento Adequado",
+  infant_mortality_rate: "Mortalidade Infantil",
+  adequate_sanitation_pct: "Saneamento Adequado",
   equipamentos_saude_cnes: "Equipamentos de Saúde (CNES)",
-  ideb_anos_iniciais: "IDEB Anos Iniciais",
-  ideb_anos_finais: "IDEB Anos Finais",
-  taxa_alfabetizacao_pct: "Alfabetização (15+)",
+  ideb_early_years: "IDEB Anos Iniciais",
+  ideb_late_years: "IDEB Anos Finais",
+  literacy_rate_pct: "Alfabetização (15+)",
   escolas_e_creches: "Escolas e Creches",
   divisoes_territoriais: "Divisões Territoriais",
   fontes_oficiais_ingeridas: "Fontes Oficiais Ingeridas",
   omissoes_verificadas: "Omissões Verificadas",
   pib_per_capita_brl: "PIB per capita",
-  renda_domiciliar_per_capita_brl: "Renda Domiciliar per capita",
+  household_per_capita_income_brl: "Renda Domiciliar per capita",
   loa_autorizado_brl: "LOA Autorizada",
   loa_pago_brl: "LOA Paga",
   loa_execucao_pct: "Execução Orçamentária LOA",
@@ -156,13 +156,13 @@ const WIKI_METRIC_LABELS = {
 
 const DOSSIER_DUPLICATE_METRIC_KEYS = new Set([
   "populacao_total",
-  "taxa_mortalidade_infantil",
-  "saneamento_adequado_pct",
-  "ideb_anos_iniciais",
-  "ideb_anos_finais",
-  "taxa_alfabetizacao_pct",
+  "infant_mortality_rate",
+  "adequate_sanitation_pct",
+  "ideb_early_years",
+  "ideb_late_years",
+  "literacy_rate_pct",
   "pib_per_capita_brl",
-  "renda_domiciliar_per_capita_brl",
+  "household_per_capita_income_brl",
   "divisoes_territoriais",
   "fontes_oficiais_ingeridas",
   "omissoes_verificadas",
@@ -241,7 +241,7 @@ function formatKoppenHero(rawKoppen) {
   return { label, title: `Classificação climática: ${clean}` };
 }
 
-function buildIbgeCidadesUrl(uf, cityName) {
+function buildIbgeCitiesUrl(uf, cityName) {
   const ufLow = String(uf || "").trim().toLowerCase();
   const slug = normalizeSearch(cityName)
     .replace(/[^a-z0-9]+/g, "-")
@@ -268,7 +268,7 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
     "mata-atlantica": "Mata Atlântica",
     pampa: "Pampa",
     pantanal: "Pantanal",
-    brasil: "Biomas do Brasil"
+    brazil: "Biomas do Brasil"
   };
   const biomeName = biomeNames[biomeKey] || "Biomas do Brasil";
   const oi = territoryRep?.official_outcome_index || null;
@@ -280,13 +280,18 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
 
   const vitalMetrics = {};
   if (indMap.populacao_total !== undefined) vitalMetrics.populacao_total = indMap.populacao_total;
-  if (indMap.taxa_mortalidade_infantil !== undefined) vitalMetrics.taxa_mortalidade_infantil = indMap.taxa_mortalidade_infantil;
-  if (indMap.saneamento_adequado_pct !== undefined) vitalMetrics.saneamento_adequado_pct = indMap.saneamento_adequado_pct;
+  const mortVal = indMap.infant_mortality_rate ?? indMap.taxa_mortalidade_infantil;
+  const sanVal = indMap.adequate_sanitation_pct ?? indMap.saneamento_adequado_pct;
+  if (mortVal !== undefined) vitalMetrics.infant_mortality_rate = mortVal;
+  if (sanVal !== undefined) vitalMetrics.adequate_sanitation_pct = sanVal;
 
   const eduMetrics = {};
-  if (indMap.ideb_anos_iniciais !== undefined) eduMetrics.ideb_anos_iniciais = indMap.ideb_anos_iniciais;
-  if (indMap.ideb_anos_finais !== undefined) eduMetrics.ideb_anos_finais = indMap.ideb_anos_finais;
-  if (indMap.taxa_alfabetizacao_pct !== undefined) eduMetrics.taxa_alfabetizacao_pct = indMap.taxa_alfabetizacao_pct;
+  const idebEarlyVal = indMap.ideb_early_years ?? indMap.ideb_anos_iniciais;
+  const idebLateVal = indMap.ideb_late_years ?? indMap.ideb_anos_finais;
+  const litVal = indMap.literacy_rate_pct ?? indMap.taxa_alfabetizacao_pct;
+  if (idebEarlyVal !== undefined) eduMetrics.ideb_early_years = idebEarlyVal;
+  if (idebLateVal !== undefined) eduMetrics.ideb_late_years = idebLateVal;
+  if (litVal !== undefined) eduMetrics.literacy_rate_pct = litVal;
   if (provenance) {
     eduMetrics.fontes_oficiais_ingeridas = provenance.ingested_sources ?? 0;
     eduMetrics.omissoes_verificadas = provenance.entity_omissions_verified ?? 0;
@@ -294,7 +299,8 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
 
   const econMetrics = {};
   if (indMap.pib_per_capita_brl !== undefined) econMetrics.pib_per_capita_brl = indMap.pib_per_capita_brl;
-  if (indMap.renda_domiciliar_per_capita_brl !== undefined) econMetrics.renda_domiciliar_per_capita_brl = indMap.renda_domiciliar_per_capita_brl;
+  const incVal = indMap.household_per_capita_income_brl ?? indMap.renda_domiciliar_per_capita_brl;
+  if (incVal !== undefined) econMetrics.household_per_capita_income_brl = incVal;
 
   const instMetrics = {
     autoridades_ativas: (dossier?.authorities || []).length,
@@ -383,8 +389,8 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
           state_name: uf,
           mesorregiao: null,
           microrregiao: null,
-          regiao_intermediaria: null,
-          regiao_imediata: null,
+          intermediate_region: null,
+          immediate_region: null,
           source_label: "Modo Offline"
         },
         history: {
@@ -447,8 +453,8 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
 }
 
 /**
- * Reflete imediatamente bioma real, mesorregião, clima, fuso/hora local e ciclo solar
- * no visual do Hero da Página da Cidade (`#city-hero-stage`).
+ * Immediately reflects real biome, mesoregion, climate, local timezone/time, and solar cycle
+ * on the City Page Hero (`#city-hero-stage`).
  */
 export function applyWikiToCityHero(wiki) {
   if (!wiki) return;
@@ -804,8 +810,8 @@ function renderCityWikiMarkup(wiki) {
 
   const infoboxItems = [
     ["Microrregião (IBGE)", epi.regional?.microrregiao],
-    ["Região Imediata", epi.regional?.regiao_imediata],
-    ["Região Intermediária", epi.regional?.regiao_intermediaria],
+    ["Região Imediata", epi.regional?.immediate_region],
+    ["Região Intermediária", epi.regional?.intermediate_region],
     ["Bacia Hidrográfica", vital.hydrography_basin],
     ["Província Geológica", vital.geology_province],
     ["Coordenadas", `${Number(coords[0]).toFixed(4)}°, ${Number(coords[1]).toFixed(4)}°`],
@@ -883,7 +889,7 @@ function renderCityWikiMarkup(wiki) {
         </div>
         <div class="city-wiki-ext-links">
           ${safeExternalLink(wiki.wikipedia_url, "Wikipédia PT")}
-          ${safeExternalLink(buildIbgeCidadesUrl(wiki.uf, wiki.city_name), "IBGE Cidades")}
+          ${safeExternalLink(buildIbgeCitiesUrl(wiki.uf, wiki.city_name), "IBGE Cidades")}
           ${wiki.wikidata_qid ? safeExternalLink(`https://www.wikidata.org/wiki/${encodeURIComponent(wiki.wikidata_qid)}`, `Wikidata ${wiki.wikidata_qid}`) : ""}
         </div>
       </header>
@@ -924,7 +930,7 @@ function renderCityWikiMarkup(wiki) {
 
       <p id="wiki-filter-status" class="wiki-filter-status" aria-live="polite" hidden></p>
 
-      <!-- SUPERFÍCIE VITAL (S_vital) -->
+      <!-- VITAL SURFACE (S_vital) -->
       <section class="wiki-surface-group" data-wiki-group="vital" aria-label="Superfície Vital">
         <div class="wiki-surface-group-head wiki-surface-group-head--vital">
           <div>
@@ -953,7 +959,7 @@ function renderCityWikiMarkup(wiki) {
         )}
       </section>
 
-      <!-- SUPERFÍCIE EPISTÊMICA (S_epi) -->
+      <!-- EPISTEMIC SURFACE (S_epi) -->
       <section class="wiki-surface-group" data-wiki-group="epistemic" aria-label="Superfície Epistêmica">
         <div class="wiki-surface-group-head wiki-surface-group-head--epistemic">
           <div>
@@ -976,7 +982,7 @@ function renderCityWikiMarkup(wiki) {
         )}
       </section>
 
-      <!-- SUPERFÍCIE DE GOVERNANÇA (S_gov) -->
+      <!-- GOVERNANCE SURFACE (S_gov) -->
       <section class="wiki-surface-group" data-wiki-group="governance" aria-label="Superfície de Governança">
         <div class="wiki-surface-group-head wiki-surface-group-head--governance">
           <div>
@@ -1047,7 +1053,7 @@ function bindWikiInteractions(host, wiki) {
       const targetEl = host.querySelector(`#${CSS.escape(targetId)}`);
       if (!targetEl) return;
       ev.preventDefault();
-      // Garante que a superfície do capítulo clicado esteja visível
+      // Ensure the clicked chapter's surface is visible
       const neededSurface = targetEl.dataset.wikiSurface;
       if (state.activeWikiSurface !== "all" && neededSurface && state.activeWikiSurface !== neededSurface) {
         state.activeWikiSurface = "all";
@@ -1057,7 +1063,7 @@ function bindWikiInteractions(host, wiki) {
     });
   });
 
-  // Atualiza apenas o corpo dinâmico do Observatório Solar (sem destruir o DOM nem perder foco)
+  // Update only the dynamic body of the Solar Observatory (without destroying DOM or losing focus)
   const recomputeSolarForDate = (ymd) => {
     if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return;
     currentSolarDateOverride = ymd;
@@ -1101,8 +1107,8 @@ function bindWikiInteractions(host, wiki) {
 }
 
 /**
- * Carrega e renderiza a Enciclopédia Viva do Território para a cidade/recorte ativo
- * e atualiza imediatamente o visual atmosférico/solar do Hero.
+ * Loads and renders the Living Territory Encyclopedia for the active city/scope
+ * and immediately updates the Hero atmospheric/solar visuals.
  */
 export async function loadCityWiki(municipality, dossier = null, provenance = null, territoryRep = null) {
   const host = $("#city-wiki-section");
@@ -1114,8 +1120,8 @@ export async function loadCityWiki(municipality, dossier = null, provenance = nu
 
   const sameCityLoaded = Boolean(currentWikiData && currentWikiData.municipality_id === municipality.id);
 
-  // 1. Atualização instantânea offline-first do hero e solar para resposta em 0ms
-  // (preserva atmosfera rica já carregada ao trocar apenas de RPA/bairro dentro do mesmo município)
+  // 1. Instant offline-first update of hero and solar data for 0ms response
+  // (preserves rich atmosphere already loaded when switching only RPA/neighborhood within the same municipality)
   const fallbackWiki = buildOfflineFallbackWiki(municipality, dossier, provenance, territoryRep);
   if (!sameCityLoaded) {
     applyWikiToCityHero(fallbackWiki);

@@ -1,4 +1,4 @@
-/* Capiba PWA — Diagnóstico Territorial & de Entidades (Não-Comparativo · Anti-Goodhart) */
+/* Capiba PWA — Territorial & Entity Diagnostic (Non-Comparative · Anti-Goodhart) */
 
 import { TIER_LABELS, $, nav, renderErrorState, renderSkeletonRows, state } from "./state.js";
 import {
@@ -675,7 +675,7 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     card.querySelectorAll(".js-open-rep-signal").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.selectedSignalId = btn.dataset.signalId;
-        nav.switchTab("curadoria", { subtab: "sinais" });
+        nav.switchTab("curation", { subtab: "signals" });
         nav.loadSignalDetail(btn.dataset.signalId, { scrollIntoViewOnMobile: true });
       });
     });

@@ -1,4 +1,4 @@
-/* Capiba PWA — Federação HyParView/FROST, Level1Cue (8 bits/cue), Lakehouse ForkManifest, Grafo CSR e RehabLattice CRDT */
+/* Capiba PWA — HyParView/FROST Federation, Level1Cue (8 bits/cue), Lakehouse ForkManifest, CSR Graph & RehabLattice CRDT */
 
 import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatMathHtml, formatNumber, shortHash } from "./format.js";

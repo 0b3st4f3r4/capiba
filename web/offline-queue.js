@@ -1,6 +1,6 @@
-/* Capiba PWA — Fila Offline DTN Vital em IndexedDB com Proteção de Prioridade (len/64, Zero-build ES Module)
- * Armazena exclusivamente sinais coletivos sanitizados quando o dispositivo
- * está offline ou a rede falha. NUNCA persiste coordenadas GPS brutas nem CPF.
+/* Capiba PWA — Vital DTN Offline Queue in IndexedDB with Priority Protection (len/64, Zero-build ES Module)
+ * Stores exclusively sanitized collective signals when the device is offline
+ * or the network fails. NEVER persists raw GPS coordinates or CPF.
  */
 
 import { sha256Hex } from "./js/device-crypto.js";
@@ -47,7 +47,7 @@ function openQueueDb() {
 export function sanitizeOfflineSignalPayload(rawPayload) {
   const src = rawPayload?.payload ? rawPayload.payload : rawPayload || {};
   const sev = Math.min(5, Math.max(1, Math.trunc(Number(src.severity) || 3)));
-  // Garante por construção que GPS bruto, CPF e senhas nunca entram na fila local ou pacotes DTN.
+  // Guarantees by construction that raw GPS, CPF, and passwords never enter the local queue or DTN bundles.
   return {
     territory_id: String(src.territory_id || "").trim(),
     facility_id: src.facility_id ? String(src.facility_id).trim() : null,
@@ -172,7 +172,7 @@ function selectVitalQueueVictim(existingItems, incomingRecord) {
   const incomingVital = isVitalSignal(incomingRecord);
   const incomingSeverity = Number(incomingRecord.payload?.severity ?? 3);
 
-  // Ordena vítimas candidatas da menor prioridade para a maior (menor severidade primeiro, depois mais antiga)
+  // Sort victim candidates from lowest priority to highest (lowest severity first, then oldest)
   const sortVictimAsc = (a, b) => {
     const aSev = Number(a?.payload?.severity ?? 3);
     const bSev = Number(b?.payload?.severity ?? 3);
@@ -183,7 +183,7 @@ function selectVitalQueueVictim(existingItems, incomingRecord) {
     return Number(a?.id || 0) - Number(b?.id || 0);
   };
 
-  // Envelopes expirados cedem espaço primeiro antes de descartar sinais não-expirados (`CAP-47-5`)
+  // Expired envelopes yield space first before evicting non-expired signals (`CAP-47-5`)
   const expired = existingItems.filter((item) => Boolean(item?.envelope_expired));
   if (expired.length > 0) {
     expired.sort(sortVictimAsc);
@@ -202,7 +202,7 @@ function selectVitalQueueVictim(existingItems, incomingRecord) {
     return { shedIncoming: true, victim: null };
   }
 
-  // Todos os 64 itens existentes são vitais: proteger itens vitais já enfileirados
+  // All 64 existing items are vital: protect already-queued vital items
   if (!incomingVital) {
     return { shedIncoming: true, victim: null };
   }
@@ -296,7 +296,7 @@ export async function getQueueStats() {
     utilization_pct: utilizationPct,
     rho_pct: utilizationPct,
     queue_pressure_level: queuePressureLevel,
-    // Alias preservado para compatibilidade retroativa com signals.js / contrato Fase 4.
+    // Alias preserved for backward compatibility with signals.js / Phase 4 contract.
     kingman_pressure_level: queuePressureLevel,
     shed_risk: utilizationPct >= 80,
     oldest_queued_at: oldestQueuedAt
@@ -358,17 +358,17 @@ export async function syncPendingSignals(submitFn) {
       await removePendingSignal(item.id);
       result.synced += 1;
     } catch (err) {
-      // 409 Conflict = entrega idempotente já consolidada por outro nó/mula DTN (`CAP-47-5`)
+      // 409 Conflict = idempotent delivery already consolidated by another DTN node/mule (`CAP-47-5`)
       if (err && err.status === 409) {
         await removePendingSignal(item.id);
         result.synced += 1;
       } else if (err && err.status === 422) {
-        // Erros permanentes de privacidade (422) removem com aviso claro
+        // Permanent privacy errors (422) remove item with a clear warning
         await removePendingSignal(item.id);
         result.blocked += 1;
         result.errors.push(`${t.Singular} #${item.id} ${t.bloqueado} por ECA/LGPD: ${err.message}`);
       } else if (err && (err.status === 401 || err.status === 403)) {
-        // Nunca apagar item nem limpar `signed_envelope` (protege cidadão deslogado e origem de terceiros em mula DTN)
+        // Never delete item or clear `signed_envelope` (protects logged-out citizen and third-party origin in DTN mule)
         if (item.signed_envelope) {
           await updatePendingSignal({
             ...item,

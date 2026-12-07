@@ -1,4 +1,4 @@
-/* Capiba PWA — Temas Dinâmicos pelas Cores da Bandeira dos 27 Estados (Claro/Escuro) + Ícone/Favicon Dinâmicos */
+/* Capiba PWA — Dynamic Flag-Color Themes for All 27 Brazilian States (Light/Dark) + Dynamic Icon/Favicon */
 
 import { updateThemedBrandLogos } from "./logo-theme.js";
 
@@ -134,7 +134,7 @@ export function applyUfSignalLabels(uf) {
     }
   });
 
-  const tabIconEl = document.getElementById("tab-sinal-icon");
+  const tabIconEl = document.getElementById("tab-signal-icon");
   if (tabIconEl) {
     tabIconEl.innerHTML = t.tabIconSvg;
     tabIconEl.dataset.icon = t.tabIcon;
@@ -208,7 +208,7 @@ export function applyColorMode(mode) {
   try {
     window.localStorage.setItem("capiba_color_mode", normalized);
   } catch {
-    // Storage opcional
+    // Optional storage
   }
 
   const btn = document.getElementById("header-theme-btn");
@@ -270,7 +270,7 @@ export function applyUfTheme(uf) {
   try {
     window.localStorage.setItem("capiba_active_uf", code);
   } catch {
-    // Storage opcional
+    // Optional storage
   }
   refreshThemeMeta();
   updateDynamicFavicon();
@@ -284,7 +284,7 @@ export function restoreSavedUfTheme() {
     const saved = window.localStorage.getItem("capiba_active_uf");
     if (saved) return applyUfTheme(saved);
   } catch {
-    // Ignora falha de leitura no storage
+    // Ignore storage read failure
   }
   updateDynamicFavicon();
   applyUfSignalLabels(null);

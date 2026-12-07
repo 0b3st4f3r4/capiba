@@ -1,5 +1,5 @@
-/* Capiba PWA — Notificações Algedônicas Permanentes (Topo Direito)
- * Alimentadas por atualizações reais dos dados oficiais e auditoria; histórico imutável.
+/* Capiba PWA — Permanent Algedonic Notifications (Top Right)
+ * Powered by real updates to official data and audits; immutable history.
  */
 
 import { $, nav, renderErrorState, showToast, state } from "./state.js";
@@ -51,7 +51,7 @@ function saveLastSeenId(id) {
       window.localStorage.setItem(LAST_SEEN_STORAGE_KEY, String(num));
     }
   } catch {
-    // Storage opcional
+    // Optional storage
   }
 }
 
@@ -115,7 +115,7 @@ function navigateToNotificationContext(item) {
   if (!item) return;
   setAlgedonicDockOpen(false);
   if (item.category === "signal_lifecycle") {
-    nav.switchTab("curadoria");
+    nav.switchTab("curation");
     if (item.entity_id) {
       nav.loadSignalDetail(item.entity_id);
     }
@@ -127,7 +127,7 @@ function navigateToNotificationContext(item) {
     item.category === "s3star_silence" ||
     item.category === "equivocation"
   ) {
-    nav.switchTab("reputacao");
+    nav.switchTab("reputation");
     const targetId =
       item.category === "s3star_silence"
         ? "s3star-silent-list"
@@ -142,7 +142,7 @@ function navigateToNotificationContext(item) {
     document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
-  nav.switchTab("territorio");
+  nav.switchTab("territory");
   if (item.territory_id && item.territory_id !== state.activeMunicipality?.id) {
     nav.loadTerritoryDossier(item.territory_id, false);
   } else {

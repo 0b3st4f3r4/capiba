@@ -13,7 +13,10 @@
   <link rel="stylesheet" href="./uf-themes.css">
   <link rel="stylesheet" href="./css/02-layout.css">
   <link rel="stylesheet" href="./css/03-components.css">
-  <link rel="stylesheet" href="./css/04-features.css">
+  <link rel="stylesheet" href="./css/04a-hero-map.css">
+  <link rel="stylesheet" href="./css/04b-wiki-solar.css">
+  <link rel="stylesheet" href="./css/04c-omnibox-docks.css">
+  <link rel="stylesheet" href="./css/04d-civic-panels.css">
   <link rel="stylesheet" href="./css/05-a11y-utilities.css">
 </head>
 <body>
@@ -170,11 +173,11 @@
           <button
             type="button"
             role="tab"
-            id="tab-territorio"
+            id="tab-territory"
             class="tab-btn"
             aria-selected="true"
-            aria-controls="panel-territorio"
-            data-tab="territorio"
+            aria-controls="panel-territory"
+            data-tab="territory"
             tabindex="0"
             title="Território"
           >
@@ -186,11 +189,11 @@
           <button
             type="button"
             role="tab"
-            id="tab-reputacao"
+            id="tab-reputation"
             class="tab-btn"
             aria-selected="false"
-            aria-controls="panel-reputacao"
-            data-tab="reputacao"
+            aria-controls="panel-reputation"
+            data-tab="reputation"
             tabindex="-1"
             title="Diagnóstico"
           >
@@ -202,15 +205,15 @@
           <button
             type="button"
             role="tab"
-            id="tab-sinal"
+            id="tab-signal"
             class="tab-btn"
             aria-selected="false"
-            aria-controls="panel-sinal"
-            data-tab="sinal"
+            aria-controls="panel-signal"
+            data-tab="signal"
             tabindex="-1"
             title="Enviar Sinal"
           >
-            <svg id="tab-sinal-icon" data-icon="signal" class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg id="tab-signal-icon" data-icon="signal" class="tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 19v-7"/><path d="M5 12a7 7 0 0 1 14 0"/><path d="M2 12a10 10 0 0 1 20 0"/><circle cx="12" cy="12" r="2"/>
             </svg>
             <span data-signal-i18n="tab-send">Enviar Sinal</span>
@@ -218,11 +221,11 @@
           <button
             type="button"
             role="tab"
-            id="tab-curadoria"
+            id="tab-curation"
             class="tab-btn"
             aria-selected="false"
-            aria-controls="panel-curadoria"
-            data-tab="curadoria"
+            aria-controls="panel-curation"
+            data-tab="curation"
             tabindex="-1"
             title="Curadoria"
           >
@@ -460,7 +463,7 @@
   </header>
 
   <main id="main-content" class="app-main">
-    <!-- BANNER DE ESTADO DA CONEXÃO / MODO ESTÁTICO (GITHUB PAGES) -->
+    <!-- CONNECTION STATUS BANNER / STATIC MODE (GITHUB PAGES) -->
     <aside id="api-status-banner" class="api-status-banner" hidden role="status" aria-live="polite">
       <div class="u-flex u-flex-wrap u-items-center u-gap-xs">
         <strong id="api-status-title">Modo Estático / Offline</strong>
@@ -478,13 +481,13 @@
       </div>
     </aside>
 
-    <!-- BANNER NÃO-DESTRUTIVO DE ATUALIZAÇÃO DO SERVICE WORKER -->
+    <!-- NON-DESTRUCTIVE SERVICE WORKER UPDATE BANNER -->
     <aside id="sw-update-banner" class="sw-update-banner" hidden role="status" aria-live="polite">
       <span>Nova versão do Capiba disponível. Atualize quando terminar sua edição.</span>
       <button type="button" id="btn-sw-apply-update" class="btn btn-primary btn-sm">Atualizar agora</button>
     </aside>
 
-    <!-- BARRA DE MODO OFFLINE / FILA LOCAL DTN INDEXEDDB (FASE 5B / KINGMAN) -->
+    <!-- OFFLINE MODE BAR / LOCAL DTN INDEXEDDB QUEUE (PHASE 5B / KINGMAN) -->
     <aside id="offline-queue-bar" class="offline-queue-bar" hidden aria-live="polite">
       <div>
         <strong id="offline-queue-title">Relatos salvos sem internet</strong>
@@ -500,9 +503,9 @@
       </div>
     </aside>
 
-    <!-- TAB 1: TERRITÓRIO -->
-    <section id="panel-territorio" class="tab-panel" role="tabpanel" aria-labelledby="tab-territorio">
-      <section id="city-hero-stage" class="city-hero" aria-label="Panorama da cidade ativa" data-hero-biome="brasil" data-hero-photo="none">
+    <!-- TAB 1: TERRITORY -->
+    <section id="panel-territory" class="tab-panel" role="tabpanel" aria-labelledby="tab-territory">
+      <section id="city-hero-stage" class="city-hero" aria-label="Panorama da cidade ativa" data-hero-biome="brazil" data-hero-photo="none">
         <div class="city-hero-media" aria-hidden="true">
           <div id="city-hero-biome-art" class="city-hero-biome-art"></div>
           <img id="city-hero-bg-img" class="city-hero-bg-img" alt="" decoding="async" loading="eager" hidden />
@@ -578,10 +581,10 @@
               <p class="empty-state">Aguardando seleção do município…</p>
             </div>
             <div id="rpa-chips" class="chip-list" aria-label="Seleção rápida de região ou distrito"></div>
-            <div class="section-block" id="bairro-filter-block">
+            <div class="section-block" id="neighborhood-filter-block">
               <div class="field">
-                <label for="bairro-select">Filtrar por bairro, localidade ou zona rural</label>
-                <select id="bairro-select">
+                <label for="neighborhood-select">Filtrar por bairro, localidade ou zona rural</label>
+                <select id="neighborhood-select">
                   <option value="">Ver toda a região selecionada</option>
                 </select>
               </div>
@@ -605,16 +608,16 @@
       </section>
     </section>
 
-    <!-- TAB 0: DIAGNÓSTICO TERRITORIAL & DE ENTIDADES (ANTI-GOODHART · NÃO-COMPARATIVO) -->
-    <section id="panel-reputacao" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputacao" hidden>
+    <!-- TAB 0: TERRITORIAL & ENTITY DIAGNOSTIC (ANTI-GOODHART · NON-COMPARATIVE) -->
+    <section id="panel-reputation" class="tab-panel" role="tabpanel" aria-labelledby="tab-reputation" hidden>
       <div class="section-subtabs" role="tablist" aria-label="Visões de diagnóstico e dinheiro público">
-        <button type="button" role="tab" id="subtab-rep-vitrine" class="chip active js-rep-subtab" data-rep-subtab="vitrine" aria-selected="true" aria-controls="rep-subpanel-vitrine" tabindex="0">Diagnóstico 4D</button>
-        <button type="button" role="tab" id="subtab-rep-auditoria3" class="chip js-rep-subtab" data-rep-subtab="auditoria3" aria-selected="false" aria-controls="rep-subpanel-auditoria3" tabindex="-1">Sistema 3<sup class="math-sup">*</sup></button>
+        <button type="button" role="tab" id="subtab-rep-overview" class="chip active js-rep-subtab" data-rep-subtab="overview" aria-selected="true" aria-controls="rep-subpanel-overview" tabindex="0">Diagnóstico 4D</button>
+        <button type="button" role="tab" id="subtab-rep-audit3" class="chip js-rep-subtab" data-rep-subtab="audit3" aria-selected="false" aria-controls="rep-subpanel-audit3" tabindex="-1">Sistema 3<sup class="math-sup">*</sup></button>
         <button type="button" role="tab" id="subtab-rep-capital" class="chip js-rep-subtab" data-rep-subtab="capital" aria-selected="false" aria-controls="rep-subpanel-capital" tabindex="-1">Dinheiro Público</button>
-        <button type="button" role="tab" id="subtab-rep-brasil" class="chip js-rep-subtab" data-rep-subtab="brasil" aria-selected="false" aria-controls="rep-subpanel-brasil" tabindex="-1">Brasil 27 UFs &amp; Comparador</button>
+        <button type="button" role="tab" id="subtab-rep-brazil" class="chip js-rep-subtab" data-rep-subtab="brazil" aria-selected="false" aria-controls="rep-subpanel-brazil" tabindex="-1">Brasil 27 UFs &amp; Comparador</button>
       </div>
 
-      <div id="rep-subpanel-vitrine" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-vitrine">
+      <div id="rep-subpanel-overview" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-overview">
         <article class="card u-mb-lg">
           <h2 class="card-title">Diagnóstico Territorial &amp; de Entidades (Não-Comparativo · Anti-Goodhart)</h2>
           <p class="card-subtitle">
@@ -648,7 +651,7 @@
           </div>
         </article>
 
-        <div class="split-grid curadoria-grid reputation-split">
+        <div class="split-grid curation-grid reputation-split">
           <div class="reputation-ranking-slot">
             <article class="card reputation-ranking-card">
               <h2 class="card-title">Diagnóstico Territorial &amp; de Entidades</h2>
@@ -671,7 +674,7 @@
         </div>
       </div>
 
-      <div id="rep-subpanel-auditoria3" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-auditoria3" hidden>
+      <div id="rep-subpanel-audit3" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-audit3" hidden>
         <article class="card">
           <div class="item-head">
             <div>
@@ -716,7 +719,7 @@
         </article>
       </div>
 
-      <div id="rep-subpanel-brasil" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-brasil" hidden>
+      <div id="rep-subpanel-brazil" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-rep-brazil" hidden>
         <div class="split-grid">
           <article class="card" id="brazil-states-card">
             <div class="item-head">
@@ -768,8 +771,8 @@
       </div>
     </section>
 
-    <!-- TAB 2: ENVIAR SINAL -->
-    <section id="panel-sinal" class="tab-panel" role="tabpanel" aria-labelledby="tab-sinal" hidden>
+    <!-- TAB 2: SUBMIT SIGNAL -->
+    <section id="panel-signal" class="tab-panel" role="tabpanel" aria-labelledby="tab-signal" hidden>
       <aside class="eca-banner" role="note" aria-label="Aviso de privacidade ECA e LGPD">
         <h2 data-signal-i18n="eca-banner-title">Proteção ECA &amp; LGPD — Apenas Sinais Coletivos e Estruturais</h2>
         <p>
@@ -945,8 +948,8 @@
       </div>
     </section>
 
-    <!-- TAB 3: CURADORIA & AUDITORIA -->
-    <section id="panel-curadoria" class="tab-panel" role="tabpanel" aria-labelledby="tab-curadoria" hidden>
+    <!-- TAB 3: CURATION & AUDIT -->
+    <section id="panel-curation" class="tab-panel" role="tabpanel" aria-labelledby="tab-curation" hidden>
       <article id="ledger-audit-card" class="ledger-banner" aria-live="polite">
         <div>
           <h2 class="card-title u-mb-xs">Auditoria do Ledger Criptográfico (SHA-256 + Merkle)</h2>
@@ -962,10 +965,10 @@
 
       <div class="section-subtabs-bar">
         <div class="section-subtabs" role="tablist" aria-label="Áreas de curadoria, proteção e auditoria">
-          <button type="button" role="tab" id="subtab-cur-sinais" class="chip active js-cur-subtab" data-cur-subtab="sinais" aria-selected="true" aria-controls="cur-subpanel-sinais" tabindex="0">Sinais &amp; Peças</button>
-          <button type="button" role="tab" id="subtab-cur-cofre" class="chip js-cur-subtab" data-cur-subtab="cofre" aria-selected="false" aria-controls="cur-subpanel-cofre" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
-          <button type="button" role="tab" id="subtab-cur-canais" class="chip js-cur-subtab" data-cur-subtab="canais" aria-selected="false" aria-controls="cur-subpanel-canais" tabindex="-1">Canais .gov.br</button>
-          <button type="button" role="tab" id="subtab-cur-federacao" class="chip js-cur-subtab" data-cur-subtab="federacao" aria-selected="false" aria-controls="cur-subpanel-federacao" tabindex="-1">Federação &amp; Lakehouse</button>
+          <button type="button" role="tab" id="subtab-cur-signals" class="chip active js-cur-subtab" data-cur-subtab="signals" aria-selected="true" aria-controls="cur-subpanel-signals" tabindex="0">Sinais &amp; Peças</button>
+          <button type="button" role="tab" id="subtab-cur-vault" class="chip js-cur-subtab" data-cur-subtab="vault" aria-selected="false" aria-controls="cur-subpanel-vault" tabindex="-1">Cofre Temporal Pré-Retaliação</button>
+          <button type="button" role="tab" id="subtab-cur-channels" class="chip js-cur-subtab" data-cur-subtab="channels" aria-selected="false" aria-controls="cur-subpanel-channels" tabindex="-1">Canais .gov.br</button>
+          <button type="button" role="tab" id="subtab-cur-federation" class="chip js-cur-subtab" data-cur-subtab="federation" aria-selected="false" aria-controls="cur-subpanel-federation" tabindex="-1">Federação &amp; Lakehouse</button>
         </div>
         <button
           type="button"
@@ -982,7 +985,7 @@
         </button>
       </div>
 
-      <div id="cur-subpanel-sinais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-sinais">
+      <div id="cur-subpanel-signals" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-signals">
         <article class="card u-mb-lg">
           <div class="filter-bar">
             <div class="field">
@@ -1021,7 +1024,7 @@
           </div>
         </article>
 
-        <div class="split-grid curadoria-grid">
+        <div class="split-grid curation-grid">
           <article class="card">
             <h2 class="card-title" data-signal-i18n="curation-list-title">Sinais Registrados</h2>
             <p class="card-subtitle" data-signal-i18n="curation-list-sub">Selecione um sinal para corroborar, gerar dossiê verificável ou auditar respostas.</p>
@@ -1042,8 +1045,8 @@
         </div>
       </div>
 
-      <!-- COFRE TEMPORAL PRÉ-RETALIAÇÃO (SUB-ABA DEDICADA · ZERO PII · HASH LOCAL + ED25519 EFÊMERO + PQC) -->
-      <div id="cur-subpanel-cofre" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-cofre" hidden>
+      <!-- PRE-RETALIATION TEMPORAL VAULT (DEDICATED SUB-TAB · ZERO PII · LOCAL HASH + EPHEMERAL ED25519 + PQC) -->
+      <div id="cur-subpanel-vault" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-vault" hidden>
         <section class="card" id="vault-temporal-card" aria-labelledby="vault-temporal-title">
           <div class="item-head">
             <div>
@@ -1127,8 +1130,8 @@
         </section>
       </div>
 
-      <!-- CURADORIA AUDITADA DE CANAIS OFICIAIS .GOV.BR (FASE 5B / EIXO F) -->
-      <div id="cur-subpanel-canais" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-canais" hidden>
+      <!-- AUDITED CURATION OF OFFICIAL .GOV.BR CHANNELS (PHASE 5B / AXIS F) -->
+      <div id="cur-subpanel-channels" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-channels" hidden>
         <article class="card" id="official-channel-card">
           <h2 class="card-title">Curadoria Auditada de Canais Oficiais (Eixo F · Domínios Institucionais)</h2>
           <p class="card-subtitle">
@@ -1189,8 +1192,8 @@
         </article>
       </div>
 
-      <!-- FEDERAÇÃO HYPARVIEW/FROST, MANIFESTO LAKEHOUSE, GRAFO CSR & REHABLATTICE -->
-      <div id="cur-subpanel-federacao" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-federacao" hidden>
+      <!-- HYPARVIEW/FROST FEDERATION, LAKEHOUSE MANIFEST, CSR GRAPH & REHABLATTICE -->
+      <div id="cur-subpanel-federation" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-cur-federation" hidden>
         <div class="federation-grid">
           <article class="card" id="federation-status-card" aria-live="polite">
             <h2 class="card-title">Federação &amp; Custódia Bitemporal</h2>
@@ -1249,7 +1252,7 @@
   </footer>
 
   <!-- ========================================================================
-       DIALOGS NATIVOS FORA DE <main> (Top Layer · Focus Trap · Esc · Inert)
+       NATIVE DIALOGS OUTSIDE <main> (Top Layer · Focus Trap · Esc · Inert)
        ======================================================================== -->
 
   <!-- OMNIBOX COMMAND PALETTE -->
@@ -1412,7 +1415,7 @@
     </div>
   </dialog>
 
-  <!-- MODAL DE BOAS-VINDAS / PRIVACIDADE LGPD & ESCOLHA DE TERRITÓRIO (1º ACESSO) -->
+  <!-- ONBOARDING MODAL / LGPD PRIVACY & TERRITORY SELECTION (1ST ACCESS) -->
   <dialog id="onboarding-modal" class="modal-dialog-native onboarding-dialog" aria-labelledby="onboarding-title">
     <div class="modal-dialog-scroll">
       <div class="modal-header">
@@ -1480,7 +1483,7 @@
     </div>
   </dialog>
 
-  <!-- MODAL DE PASSO A PASSO DE INSTALAÇÃO LOCAL (MACOS / LINUX) -->
+  <!-- LOCAL INSTALLATION STEP-BY-STEP MODAL (MACOS / LINUX) -->
   <dialog id="local-install-modal" class="modal-dialog-native local-install-dialog" aria-labelledby="local-install-title">
     <div class="modal-dialog-scroll">
       <div class="modal-header">
@@ -1585,7 +1588,7 @@ OPENAI_API_KEY="sk-..."
     </div>
   </dialog>
 
-  <!-- PAINEL DE SELEÇÃO E ATIVAÇÃO NACIONAL (5.571 MUNICÍPIOS IBGE) -->
+  <!-- NATIONAL MUNICIPALITY SELECTION & ACTIVATION DRAWER (5,571 IBGE MUNICIPALITIES) -->
   <dialog id="city-drawer" class="modal-dialog-native" aria-label="Selecionar ou ativar qualquer cidade do Brasil">
     <div class="modal-dialog-scroll">
       <div class="modal-header">
@@ -1632,7 +1635,7 @@ OPENAI_API_KEY="sk-..."
     </div>
   </dialog>
 
-  <!-- MODAL / PAINEL DE CONTA CIDADÃ (CPF ÚNICO + ENDEREÇO / SEM MORADIA + VIAGEM) -->
+  <!-- CITIZEN ACCOUNT MODAL / DRAWER (UNIQUE CPF + ADDRESS / UNHOUSED / TRAVEL) -->
   <dialog id="auth-drawer" class="modal-dialog-native" aria-label="Conta Cidadã com CPF único">
     <div class="modal-dialog-scroll">
       <div class="modal-header">

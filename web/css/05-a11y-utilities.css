@@ -1,7 +1,7 @@
-/* Capiba PWA — 05: Acessibilidade WCAG AAA (carregado após uf-themes.css) e Classes Utilitárias */
+/* Capiba PWA — 05: WCAG AAA Accessibility (loaded after uf-themes.css) & Utility Classes */
 
 /* ============================================================================
-   MODOS ALTO CONTRASTE WCAG AAA (Light >=7:1 e Dark >=7:1)
+   HIGH-CONTRAST MODES WCAG AAA (Light >=7:1 and Dark >=7:1)
    ============================================================================ */
 html:root[data-a11y-contrast="high"][data-theme="light"] {
   --bg: #ffffff;
@@ -136,7 +136,7 @@ html[data-a11y-contrast="high"][data-theme="dark"] .btn-govbr {
 }
 
 /* ============================================================================
-   REDUÇÃO DE MOVIMENTO, LEITURA FACILITADA & DESTAQUE DE LINKS
+   REDUCED MOTION, READABLE TYPOGRAPHY & LINK HIGHLIGHTING
    ============================================================================ */
 html[data-a11y-motion="reduce"] {
   scroll-behavior: auto;
@@ -172,7 +172,7 @@ html[data-a11y-links="on"] :focus-visible {
 }
 
 /* ============================================================================
-   CLASSES UTILITÁRIAS (substituem style="..." inline para CSP estrita)
+   UTILITY CLASSES (replace inline style="..." for strict CSP)
    ============================================================================ */
 .u-flex { display: flex; }
 .u-flex-wrap { flex-wrap: wrap; }

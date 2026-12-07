@@ -1,4 +1,4 @@
-/* Capiba PWA — Banco Híbrido Soberano de Imagens do Hero por Cidade + Fallback Editorial por Bioma/UF */
+/* Capiba PWA — Sovereign Hybrid City Hero Image Bank + Editorial Biome/UF Fallback */
 
 import { $ } from "./state.js";
 import { state } from "./state.js";
@@ -72,7 +72,7 @@ const BIOME_SVGS = {
     <path class="biome-layer-mid" d="M0 292 Q310 278 620 294 T1200 286 L1200 360 L0 360 Z"/>
     <path class="biome-layer-near" d="M980 295 L980 218 M980 220 Q950 202 935 218 M980 220 Q1010 202 1025 218" stroke="currentColor" stroke-width="5" stroke-linecap="round" fill="none"/>
   </svg>`,
-  brasil: `<svg viewBox="0 0 1200 360" preserveAspectRatio="xMidYMax slice" focusable="false">
+  brazil: `<svg viewBox="0 0 1200 360" preserveAspectRatio="xMidYMax slice" focusable="false">
     <circle class="biome-accent" cx="975" cy="90" r="32"/>
     <path class="biome-layer-far" d="M0 255 Q300 210 600 242 T1200 215 L1200 360 L0 360 Z"/>
     <path class="biome-layer-mid" d="M0 292 Q360 256 720 286 T1200 268 L1200 360 L0 360 Z"/>
@@ -87,12 +87,12 @@ const BIOME_LABELS = {
   "mata-atlantica": "Mata Atlântica",
   pampa: "Pampa",
   pantanal: "Pantanal",
-  brasil: "Brasil"
+  brazil: "Brasil"
 };
 
 function hashCitySeed(str) {
   let h = 2166136261;
-  const s = String(str || "brasil");
+  const s = String(str || "brazil");
   for (let i = 0; i < s.length; i += 1) {
     h ^= s.charCodeAt(i);
     h = Math.imul(h, 16777619);
@@ -313,7 +313,7 @@ function applyCityArtNotice(municipality, biome) {
 
 export function getBiomeForUf(uf) {
   const code = String(uf || "").trim().toUpperCase();
-  return UF_TO_BIOME[code] || "brasil";
+  return UF_TO_BIOME[code] || "brazil";
 }
 
 function loadHeroManifest() {
@@ -394,7 +394,7 @@ function positionBiomeCelestialOrb(stage, solar) {
   const pct = solar.day_progress_pct;
   if (pct !== null && pct !== undefined && Number.isFinite(Number(pct))) {
     const t = Math.min(1, Math.max(0, Number(pct) / 100));
-    // Arco limpo sobre o quadrante direito do hero (x: 560..1110, y: 175 -> 62 -> 175)
+    // Clean arc over the right quadrant of the hero stage (x: 560..1110, y: 175 -> 62 -> 175)
     const cx = Math.round(560 + t * 550);
     const arcHeight = Math.sin(t * Math.PI);
     const cy = Math.round(176 - arcHeight * 116);
@@ -402,7 +402,7 @@ function positionBiomeCelestialOrb(stage, solar) {
     orb.setAttribute("cy", String(cy));
     orb.setAttribute("r", String(Math.round(28 + arcHeight * 8)));
   } else {
-    // Fase noturna: astro discreto elevado à direita
+    // Night phase: subtle elevated celestial orb on the right
     orb.setAttribute("cx", "1015");
     orb.setAttribute("cy", "76");
     orb.setAttribute("r", "24");
@@ -415,7 +415,7 @@ export function applyHeroBiomeAndSolar(biomeKey, solar = null) {
   if (solar) {
     lastAppliedSolar = solar;
   }
-  const targetBiome = biomeKey && BIOME_LABELS[biomeKey] ? biomeKey : stage.dataset.heroBiome || "brasil";
+  const targetBiome = biomeKey && BIOME_LABELS[biomeKey] ? biomeKey : stage.dataset.heroBiome || "brazil";
   renderBiomeBackdrop(stage, targetBiome, lastHeroMunicipality, lastHeroGeoJson);
   if (solar?.solar_phase) {
     stage.dataset.solarPhase = String(solar.solar_phase);
@@ -459,7 +459,7 @@ export function updateHeroCitySilhouette(municipality, geoJson) {
   renderBiomeBackdrop(stage, biome, municipality, lastHeroGeoJson, true);
 }
 
-function loadHeroPhotoIntoStage(stage, imgEl, seq, safeUrl, meta, biome = "brasil") {
+function loadHeroPhotoIntoStage(stage, imgEl, seq, safeUrl, meta, biome = "brazil") {
   imgEl.onload = () => {
     if (seq !== heroRequestSeq) return;
     imgEl.hidden = false;
@@ -534,7 +534,7 @@ export async function updateCityHeroVisual(municipality, options = {}) {
   stage.dataset.heroPhoto = "loading";
   clearHeroCredit();
 
-  // 1. Curadoria local específica da cidade (prioridade máxima, zero rede)
+  // 1. City-specific local curation (highest priority, zero network)
   const manifest = await loadHeroManifest();
   if (seq !== heroRequestSeq) return;
 
@@ -551,7 +551,7 @@ export async function updateCityHeroVisual(municipality, options = {}) {
     }
   }
 
-  // 2. Proxy soberano de imagens no backend (busca foto própria da cidade no Wikidata/Wikipedia/Commons)
+  // 2. Sovereign backend image proxy (fetches city-specific photo from Wikidata/Wikipedia/Commons)
   if (munId && state.connectionMode === "online") {
     try {
       const meta = await apiRequest(
@@ -570,8 +570,8 @@ export async function updateCityHeroVisual(municipality, options = {}) {
     }
   }
 
-  // 3. Sem foto própria da cidade: NUNCA reutilizar foto de outra cidade/capital (ex.: Recife/praia no interior).
-  // Renderiza paisagem vetorial exclusiva do bioma + contorno geográfico IBGE da própria cidade.
+  // 3. No city-specific photo: NEVER reuse another city/capital photo (e.g., Recife/beach in interior cities).
+  // Renders a biome-exclusive vector landscape + the city's own IBGE geographic contour.
   stage.dataset.heroPhoto = "fallback";
   activeRenderedStatus = "fallback";
   applyCityArtNotice(municipality, biome);

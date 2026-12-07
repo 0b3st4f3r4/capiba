@@ -1,5 +1,5 @@
-/* Capiba PWA — Motor Astronômico Solar (NOAA / Meeus) + Fusos Oficiais do Brasil + Arco Solar SVG
- * Zero dependências externas, funcionamento 100% offline/DTN e paridade matemática com o backend Rust.
+/* Capiba PWA — Solar Astronomical Engine (NOAA / Meeus) + Official Brazilian Timezones + Solar Arc SVG
+ * Zero external dependencies, 100% offline/DTN operation, and mathematical parity with the Rust backend.
  */
 
 const AM_UTC_MINUS_5_IBGE = new Set([
@@ -87,7 +87,7 @@ export function formatLocalTimeFromOffset(utcOffsetMinutes, nowDate = new Date()
 }
 
 /**
- * Resolve o fuso horário oficial brasileiro (Lei 12.876/2013 e Decreto 9.772/2019).
+ * Resolves the official Brazilian timezone (Law 12.876/2013 and Decree 9.772/2019).
  */
 export function resolveBrazilTimezone(uf, ibgeCode = "", lon = -45, nowDate = new Date()) {
   const ufUp = String(uf || "").trim().toUpperCase();
@@ -237,8 +237,8 @@ function parseYmd(dateStr, tzOffsetMin, nowDate) {
 }
 
 /**
- * Classifica o bioma predominante do município combinando UF e coordenadas reais
- * (paridade 1-a-1 com `classify_brazil_biome` no backend Rust).
+ * Classifies the municipality's predominant biome combining UF and real coordinates
+ * (1-to-1 parity with `classify_brazil_biome` in the Rust backend).
  */
 export function classifyBrazilBiome(uf, lat = null, lon = null) {
   const code = String(uf || "").trim().toUpperCase();
@@ -309,7 +309,7 @@ function dayOfYear(year, month, day) {
 }
 
 /**
- * Calcula efemérides solares exatas (NOAA / Meeus) para qualquer coordenada e dia.
+ * Computes exact solar ephemeris (NOAA / Meeus) for any coordinate and date.
  */
 export function computeSolarEphemeris(
   latDeg,
@@ -480,7 +480,7 @@ function escapeXml(raw) {
 }
 
 /**
- * Renderiza o diagrama SVG editorial limpo do arco solar diário (nascer → zênite → pôr do sol).
+ * Renders the clean editorial SVG diagram of the daily solar arc (sunrise -> zenith -> sunset).
  */
 export function renderSolarArcSvg(solar) {
   if (!solar) return "";
@@ -494,7 +494,7 @@ export function renderSolarArcSvg(solar) {
   const peakY = Math.round(horizonY - 82 * maxAltRatio);
   const ctrlY = Math.round(horizonY - 164 * maxAltRatio);
 
-  // Ponto sobre a curva Bézier quadrática P(t) para o progresso solar do dia
+  // Point along the quadratic Bezier curve P(t) for the day's solar progress
   const hasDaySun = solar.day_progress_pct !== null && solar.day_progress_pct !== undefined;
   const t = hasDaySun ? clamp(solar.day_progress_pct / 100, 0, 1) : 0.5;
   const invT = 1 - t;

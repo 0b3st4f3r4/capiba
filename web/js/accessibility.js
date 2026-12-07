@@ -1,5 +1,5 @@
-/* Capiba PWA — Acessibilidade Local (WCAG AAA, Escala de Texto, Movimento, Leitura e Voz pt-BR)
- * 100% local, zero dependências externas, compatível com CSP estrita e modo offline.
+/* Capiba PWA — Local Accessibility (WCAG AAA, Text Scale, Motion, Reading & pt-BR Speech)
+ * 100% local, zero external dependencies, compatible with strict CSP and offline mode.
  */
 
 import { $, showToast } from "./state.js";
@@ -64,7 +64,7 @@ function savePrefs(prefs) {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
-    // Storage opcional (ex.: navegação privada)
+    // Optional storage (e.g. private browsing)
   }
 }
 
@@ -203,7 +203,7 @@ function updatePrefs(patch) {
 }
 
 /**
- * Restaura as preferências de acessibilidade salvas localmente no navegador.
+ * Restores accessibility preferences saved locally in the browser.
  */
 export function restoreAccessibilityPrefs() {
   currentPrefs = loadPrefs();
@@ -213,7 +213,7 @@ export function restoreAccessibilityPrefs() {
 }
 
 /**
- * Retorna se a redução de movimento está ativa via preferência manual ou do sistema operacional.
+ * Returns whether reduced motion is active via manual preference or OS setting.
  */
 export function isReducedMotionActive() {
   return Boolean(
@@ -223,7 +223,7 @@ export function isReducedMotionActive() {
 }
 
 /**
- * Abre ou fecha o menu flutuante de acessibilidade.
+ * Opens or closes the floating accessibility menu.
  */
 export function setA11yDockOpen(open) {
   const menu = $("#a11y-dock-menu");
@@ -242,7 +242,7 @@ export function setA11yDockOpen(open) {
 }
 
 /**
- * Alterna a abertura do menu de acessibilidade.
+ * Toggles the accessibility menu open/closed.
  */
 export function toggleA11yDock() {
   const menu = $("#a11y-dock-menu");
@@ -395,7 +395,7 @@ function formatTtsErrorMessage(synth, code) {
 }
 
 /**
- * Interrompe qualquer leitura em voz alta em andamento.
+ * Stops any ongoing text-to-speech playback.
  */
 export function stopSpeechReading() {
   speechSessionId += 1;
@@ -414,7 +414,7 @@ export function stopSpeechReading() {
         synth.cancel();
       }
     } catch {
-      // Ignora erro ao cancelar síntese inativa
+      // Ignore error when canceling inactive speech synthesis
     }
   }
   syncTtsUi("");
@@ -514,7 +514,7 @@ async function toggleSpeechReading() {
       try {
         synth.cancel();
       } catch {
-        // Ignora erro ao cancelar síntese pendente
+        // Ignore error when canceling pending speech synthesis
       }
       speechCancelTimer = window.setTimeout(() => {
         speechCancelTimer = null;
@@ -536,7 +536,7 @@ async function toggleSpeechReading() {
 }
 
 /**
- * Restaura todas as opções de acessibilidade para o padrão inicial.
+ * Resets all accessibility options to their initial defaults.
  */
 export function resetAccessibilityPrefs() {
   stopSpeechReading();
@@ -552,7 +552,7 @@ function stepFontScale(delta) {
 }
 
 /**
- * Vincula os eventos do botão e painel flutuante de acessibilidade.
+ * Binds events for the accessibility toggle button and floating panel.
  */
 export function bindAccessibilityEvents({ onOpen } = {}) {
   onOpenCallback = typeof onOpen === "function" ? onOpen : null;

@@ -1,7 +1,7 @@
-/* Capiba PWA — Cofre Temporal Pré-Retaliação (Zero PII · Hash Local SHA-256 + Ed25519 Efêmero + Recibo PQC)
+/* Capiba PWA — Pre-Retaliation Temporal Vault (Zero PII · Local SHA-256 Hash + Ephemeral Ed25519 + PQC Receipt)
  *
- * Servidores públicos, terceirizados e cidadãos podem selar o hash SHA-256 de uma evidência local
- * sem enviar o arquivo e sem login, gerando recibo bitemporal ancorado no `audit_ledger`.
+ * Public servants, contractors, and citizens can seal the SHA-256 hash of local evidence
+ * without uploading the file or logging in, generating a bitemporal receipt anchored in `audit_ledger`.
  */
 
 import { $, nav, renderErrorState, showToast } from "./state.js";

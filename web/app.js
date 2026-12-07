@@ -1,5 +1,5 @@
-/* Capiba PWA — Orquestrador ES Module (Zero-build · Nacional · 5.571 municípios)
- * Registra callbacks entre módulos, conecta os painéis da UI, gerencia rotas hash e modo resiliente.
+/* Capiba PWA — ES Module Orchestrator (Zero-build · National · 5,571 municipalities)
+ * Registers cross-module callbacks, connects UI panels, manages hash routes and resilient mode.
  */
 
 import {
@@ -140,24 +140,24 @@ function scheduleTopbarCompactSync() {
 }
 
 function buildHashRoute(tabName, subtab = null) {
-  if (tabName === "reputacao") {
-    return `#reputacao/${subtab || state.activeRepSubtab || "vitrine"}`;
+  if (tabName === "reputation") {
+    return `#reputation/${subtab || state.activeRepSubtab || "overview"}`;
   }
-  if (tabName === "curadoria") {
-    return `#curadoria/${subtab || state.activeCurSubtab || "sinais"}`;
+  if (tabName === "curation") {
+    return `#curation/${subtab || state.activeCurSubtab || "signals"}`;
   }
-  if (tabName === "sinal") {
-    return "#sinal";
+  if (tabName === "signal") {
+    return "#signal";
   }
   const munId = state.activeMunicipality?.id || "";
   const terrId = state.selectedTerritoryId || state.selectedRpaId || "";
   if (munId && terrId && terrId !== munId) {
-    return `#territorio/${encodeURIComponent(munId)}/${encodeURIComponent(terrId)}`;
+    return `#territory/${encodeURIComponent(munId)}/${encodeURIComponent(terrId)}`;
   }
   if (munId) {
-    return `#territorio/${encodeURIComponent(munId)}`;
+    return `#territory/${encodeURIComponent(munId)}`;
   }
-  return "#territorio";
+  return "#territory";
 }
 
 function updateUrlHash(tabName, subtab = null) {
@@ -182,13 +182,13 @@ function ensureRepSubtabData(subtab) {
   if (state.loadedTabs[cacheKey]) return;
   state.loadedTabs[cacheKey] = true;
 
-  if (subtab === "vitrine") {
+  if (subtab === "overview") {
     loadReputationRankings();
-  } else if (subtab === "auditoria3") {
+  } else if (subtab === "audit3") {
     loadSilentHighValueAuditQueue();
   } else if (subtab === "capital") {
     loadCapitalTraceability();
-  } else if (subtab === "brasil") {
+  } else if (subtab === "brazil") {
     loadStatesOverview();
     populateCompareCitySelects();
   }
@@ -200,18 +200,18 @@ function ensureCurSubtabData(subtab) {
   if (state.loadedTabs[cacheKey]) return;
   state.loadedTabs[cacheKey] = true;
 
-  if (subtab === "sinais") {
+  if (subtab === "signals") {
     loadSignalsList();
-  } else if (subtab === "canais") {
+  } else if (subtab === "channels") {
     loadOfficialChannelFormOptions();
-  } else if (subtab === "federacao") {
+  } else if (subtab === "federation") {
     loadFederationAndLakehousePanel();
   }
 }
 
 export function switchRepSubtab(subtabName, { updateHash = true } = {}) {
-  const valid = ["vitrine", "auditoria3", "capital", "brasil"];
-  const normalized = valid.includes(subtabName) ? subtabName : "vitrine";
+  const valid = ["overview", "audit3", "capital", "brazil"];
+  const normalized = valid.includes(subtabName) ? subtabName : "overview";
   state.activeRepSubtab = normalized;
 
   document.querySelectorAll(".js-rep-subtab").forEach((btn) => {
@@ -226,12 +226,12 @@ export function switchRepSubtab(subtabName, { updateHash = true } = {}) {
   });
 
   ensureRepSubtabData(normalized);
-  if (updateHash) updateUrlHash("reputacao", normalized);
+  if (updateHash) updateUrlHash("reputation", normalized);
 }
 
 export function switchCurSubtab(subtabName, { updateHash = true } = {}) {
-  const valid = ["sinais", "cofre", "canais", "federacao"];
-  const normalized = valid.includes(subtabName) ? subtabName : "sinais";
+  const valid = ["signals", "vault", "channels", "federation"];
+  const normalized = valid.includes(subtabName) ? subtabName : "signals";
   state.activeCurSubtab = normalized;
 
   document.querySelectorAll(".js-cur-subtab").forEach((btn) => {
@@ -247,16 +247,16 @@ export function switchCurSubtab(subtabName, { updateHash = true } = {}) {
 
   const fedRefreshBtn = $("#btn-refresh-federation-panel");
   if (fedRefreshBtn) {
-    fedRefreshBtn.hidden = normalized !== "federacao";
+    fedRefreshBtn.hidden = normalized !== "federation";
   }
 
   ensureCurSubtabData(normalized);
-  if (updateHash) updateUrlHash("curadoria", normalized);
+  if (updateHash) updateUrlHash("curation", normalized);
 }
 
 function switchTab(tabName, { subtab = null, updateHash = true } = {}) {
-  const validTabs = ["territorio", "reputacao", "sinal", "curadoria"];
-  const targetTab = validTabs.includes(tabName) ? tabName : "territorio";
+  const validTabs = ["territory", "reputation", "signal", "curation"];
+  const targetTab = validTabs.includes(tabName) ? tabName : "territory";
 
   stopSpeechReading();
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -269,18 +269,18 @@ function switchTab(tabName, { subtab = null, updateHash = true } = {}) {
     panel.hidden = panel.id !== `panel-${targetTab}`;
   });
 
-  if (targetTab === "reputacao") {
-    switchRepSubtab(subtab || state.activeRepSubtab || "vitrine", { updateHash: false });
-  } else if (targetTab === "sinal") {
+  if (targetTab === "reputation") {
+    switchRepSubtab(subtab || state.activeRepSubtab || "overview", { updateHash: false });
+  } else if (targetTab === "signal") {
     renderSignalAuthBar();
     if (state.connectionMode === "online") {
       loadSimilarSignals();
     }
-  } else if (targetTab === "curadoria") {
+  } else if (targetTab === "curation") {
     if (state.connectionMode === "online") {
       refreshLedgerAudit();
     }
-    switchCurSubtab(subtab || state.activeCurSubtab || "sinais", { updateHash: false });
+    switchCurSubtab(subtab || state.activeCurSubtab || "signals", { updateHash: false });
   }
 
   if (updateHash) {
@@ -303,19 +303,19 @@ function applyHashRoute() {
 
   suppressHashUpdate = true;
   try {
-    if (section === "reputacao") {
-      switchTab("reputacao", { subtab: arg1 || "vitrine", updateHash: false });
-    } else if (section === "curadoria") {
+    if (section === "reputation") {
+      switchTab("reputation", { subtab: arg1 || "overview", updateHash: false });
+    } else if (section === "curation") {
       if (arg1 && arg1.startsWith("sig-")) {
-        switchTab("curadoria", { subtab: "sinais", updateHash: false });
+        switchTab("curation", { subtab: "signals", updateHash: false });
         loadSignalDetail(arg1);
       } else {
-        switchTab("curadoria", { subtab: arg1 || "sinais", updateHash: false });
+        switchTab("curation", { subtab: arg1 || "signals", updateHash: false });
       }
-    } else if (section === "sinal") {
-      switchTab("sinal", { updateHash: false });
-    } else if (section === "territorio") {
-      switchTab("territorio", { updateHash: false });
+    } else if (section === "signal") {
+      switchTab("signal", { updateHash: false });
+    } else if (section === "territory") {
+      switchTab("territory", { updateHash: false });
       if (arg1 && state.municipalities.some((m) => m.id === arg1) && state.activeMunicipality?.id !== arg1) {
         selectActiveMunicipality(arg1, arg2 || null);
       } else if (arg2 && arg2 !== state.selectedTerritoryId) {
@@ -336,6 +336,7 @@ registerNav({
   syncEditProfileForm,
   renderSignalAuthBar,
   selectActiveMunicipality,
+  loadTerritoryDossier,
   searchNationalCities,
   detectDeviceLocation,
   prefillSignalForm,
@@ -439,13 +440,13 @@ function bindGlobalNavigation() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  const repSubtablist = document.querySelector("#panel-reputacao .section-subtabs");
+  const repSubtablist = document.querySelector("#panel-reputation .section-subtabs");
   bindRovingTablist(repSubtablist, (btn) => switchRepSubtab(btn.dataset.repSubtab));
   document.querySelectorAll(".js-rep-subtab").forEach((btn) => {
     btn.addEventListener("click", () => switchRepSubtab(btn.dataset.repSubtab));
   });
 
-  const curSubtablist = document.querySelector("#panel-curadoria .section-subtabs");
+  const curSubtablist = document.querySelector("#panel-curation .section-subtabs");
   bindRovingTablist(curSubtablist, (btn) => switchCurSubtab(btn.dataset.curSubtab));
   document.querySelectorAll(".js-cur-subtab").forEach((btn) => {
     btn.addEventListener("click", () => switchCurSubtab(btn.dataset.curSubtab));
@@ -466,7 +467,7 @@ function bindGlobalNavigation() {
   $("#header-auth-btn")?.addEventListener("click", () => setServiceDockOpen(false));
   $("#header-ledger-btn")?.addEventListener("click", () => {
     setServiceDockOpen(false);
-    switchTab("curadoria", { subtab: "sinais" });
+    switchTab("curation", { subtab: "signals" });
   });
   $("#service-dock-omnibox-btn")?.addEventListener("click", () => openOmniboxModal());
   $("#topbar-omnibox-btn")?.addEventListener("click", () => openOmniboxModal());
@@ -521,7 +522,7 @@ function bindGlobalNavigation() {
     }
   });
 
-  // Fechar <dialog> ao clicar no ::backdrop
+  // Close <dialog> when clicking on ::backdrop
   ["#city-drawer", "#auth-drawer", "#onboarding-modal", "#local-install-modal", "#omnibox-dialog"].forEach((sel) => {
     const dlg = $(sel);
     dlg?.addEventListener("click", (ev) => {

@@ -1,8 +1,8 @@
-/* Capiba PWA — Criptografia Efêmera do Dispositivo (SHA-256 / SHA-512 / Ed25519 RFC 8032 + Passe Cego)
+/* Capiba PWA — Ephemeral Device Cryptography (SHA-256 / SHA-512 / Ed25519 RFC 8032 + Blind Pass)
  *
- * Implementação 100% JS puro sem dependências externas para funcionar em qualquer navegador
- * (incluindo contextos sem WebCrypto Ed25519) e produzir assinaturas estritamente canônicas
- * compatíveis com `ed25519-dalek::VerifyingKey::verify_strict`.
+ * 100% pure-JS implementation with zero external dependencies to run in any browser
+ * (including contexts without WebCrypto Ed25519) and produce strictly canonical signatures
+ * compatible with `ed25519-dalek::VerifyingKey::verify_strict`.
  */
 
 const DB_NAME = "capiba_device_crypto_db";
@@ -52,7 +52,7 @@ export function hexToBytes(hex) {
 }
 
 /* ===========================
- * SHA-256 (FIPS 180-4) puro
+ * Pure SHA-256 (FIPS 180-4)
  * =========================== */
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -166,14 +166,14 @@ export async function hashFileSha256(file) {
       const digest = await globalThis.crypto.subtle.digest("SHA-256", buf);
       return bytesToHex(new Uint8Array(digest));
     } catch {
-      // fallback para SHA-256 JS puro
+      // Fallback to pure-JS SHA-256
     }
   }
   return sha256Hex(new Uint8Array(buf));
 }
 
 /* ===========================
- * SHA-512 (FIPS 180-4) puro (BigInt 64-bit) para Ed25519 RFC 8032
+ * Pure SHA-512 (FIPS 180-4) (64-bit BigInt) for Ed25519 RFC 8032
  * =========================== */
 const MASK64 = 0xffffffffffffffffn;
 const SHA512_K = [
@@ -292,7 +292,7 @@ function sha512Bytes(bytes) {
 }
 
 /* ===========================
- * Ed25519 (RFC 8032) puro
+ * Pure Ed25519 (RFC 8032)
  * =========================== */
 const ED_P = (1n << 255n) - 19n;
 const ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
@@ -442,7 +442,7 @@ export function ed25519SignWithSeed(seedBytes, message) {
 }
 
 /* ===========================
- * Persistência de Chaves Efêmeras & Passes Territoriais
+ * Ephemeral Key & Territorial Pass Persistence
  * =========================== */
 export function currentEpochDay() {
   return Math.floor(Date.now() / 86_400_000);
@@ -505,7 +505,7 @@ async function idbPut(storeName, record) {
       tx.oncomplete = () => db.close();
     });
   } catch {
-    // Fallback em memória já atualizado
+    // In-memory fallback already updated
   }
 }
 
@@ -520,7 +520,7 @@ async function idbClear(storeName) {
       tx.oncomplete = () => db.close();
     });
   } catch {
-    // Ignora falha de IndexedDB em ambientes sem suporte
+    // Ignore IndexedDB failure in unsupported environments
   }
 }
 
@@ -666,7 +666,7 @@ export async function signMessageHex(territoryId, message, options = {}) {
 }
 
 /* ===========================
- * Construtores Canônicos de Mensagem (idênticos byte-a-byte ao backend Rust)
+ * Canonical Message Builders (byte-for-byte identical to the Rust backend)
  * =========================== */
 
 export function buildSignalMessage(territoryId, nonce, summary) {
@@ -679,7 +679,7 @@ export function buildCorroborateMessage(signalId, nonce) {
 }
 
 /**
- * Formato exato de `capiba_store::algedonia_repo::community_attestation_message`:
+ * Exact format of `capiba_store::algedonia_repo::community_attestation_message`:
  * `"capiba:witness:v1|{signal_id}|{action_kind}|{contested_authority_id_or_empty}|{summary_sha256}|{evidence_hash_or_empty}"`
  */
 export function buildCommunityAttestationMessage(
@@ -695,7 +695,7 @@ export function buildCommunityAttestationMessage(
 }
 
 /**
- * Formato exato de `capiba_store::capital_repo::s3star_audit_message`:
+ * Exact format of `capiba_store::capital_repo::s3star_audit_message`:
  * `"capiba:s3star:v1|{territory_id}|{contract_id_or_empty}|{facility_id_or_empty}|{finding_status}|{evidence_hash}|{summary_sha256}"`
  */
 export function buildS3StarAuditMessage(
@@ -712,7 +712,7 @@ export function buildS3StarAuditMessage(
 }
 
 /**
- * Formato exato de `capiba_store::vault_repo::temporal_vault_sealing_message`:
+ * Exact format of `capiba_store::vault_repo::temporal_vault_sealing_message`:
  * `"capiba:vault:v1|{evidence_sha256}|{territory_id_or_empty}|{category}|{nonce}"`
  */
 export function buildTemporalVaultSealingMessage(

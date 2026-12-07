@@ -1,4 +1,4 @@
-/* Capiba PWA — Conta Cidadã (CPF Único + Inclusão Habitacional + Estadia Temporária) */
+/* Capiba PWA — Citizen Account (Unique CPF + Housing Inclusion + Temporary Stay) */
 
 import { $, closeModalDialog, nav, openModalDialog, showToast, state } from "./state.js";
 import { escapeHtml, formatDateTime } from "./format.js";

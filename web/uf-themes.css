@@ -1,11 +1,11 @@
-/* Capiba — Esquemas de Cores Diferenciáveis pelas Bandeiras dos 27 Estados (Claro & Escuro)
- * Todas as combinações garantem contraste WCAG AA (>= 4.5:1) em modo Claro e Escuro,
- * mantendo intactas as variáveis semânticas de erro, sucesso e esfera judicial.
+/* Capiba — Distinguishable Color Schemes Inspired by the 27 Brazilian State Flags (Light & Dark)
+ * All combinations guarantee WCAG AA contrast (>= 4.5:1) in both Light and Dark modes,
+ * while keeping semantic variables for error, success, and judicial sphere intact.
  */
 
-/* === MODO CLARO (27 UFs) === */
+/* === LIGHT MODE (27 UFs) === */
 
-/* AC — Acre: verde amazônico diagonal, ouro solar e estrela vermelha */
+/* AC — Acre: diagonal Amazon green, solar gold, and red star */
 :root[data-uf="AC"] {
   --primary: #135d2c;
   --primary-dark: #0a3c1b;
@@ -29,7 +29,7 @@
   --flag-stripe: linear-gradient(90deg, #ffdf00 0% 44%, #007a33 44% 88%, #d62828 88% 100%);
 }
 
-/* AL — Alagoas: vermelho carmesim, branco pérola e azul marítimo */
+/* AL — Alagoas: crimson red, pearl white, and maritime blue */
 :root[data-uf="AL"] {
   --primary: #991b2b;
   --primary-dark: #68101c;
@@ -53,7 +53,7 @@
   --flag-stripe: linear-gradient(90deg, #c8102e 0% 34%, #ffffff 34% 66%, #0038a8 66% 100%);
 }
 
-/* AM — Amazonas: azul noite estrelado, vermelho rubro e branco */
+/* AM — Amazonas: starry night blue, ruby red, and white */
 :root[data-uf="AM"] {
   --primary: #14366b;
   --primary-dark: #0b2146;
@@ -77,7 +77,7 @@
   --flag-stripe: linear-gradient(90deg, #002776 0% 28%, #ffffff 28% 58%, #c8102e 58% 100%);
 }
 
-/* AP — Amapá: azul cobalto atlântico, verde floresta, ouro equatorial e traço negro */
+/* AP — Amapá: Atlantic cobalt blue, forest green, equatorial gold, and black line */
 :root[data-uf="AP"] {
   --primary: #0f4d87;
   --primary-dark: #08325c;
@@ -101,7 +101,7 @@
   --flag-stripe: linear-gradient(90deg, #004ea2 0% 34%, #008b47 34% 64%, #ffd100 64% 88%, #1c1c1c 88% 100%);
 }
 
-/* BA — Bahia: azul baiano profundo, vermelho carmim e branco com triângulo */
+/* BA — Bahia: deep Bahian blue, carmine red, and white with triangle */
 :root[data-uf="BA"] {
   --primary: #133b7a;
   --primary-dark: #0a244f;
@@ -125,7 +125,7 @@
   --flag-stripe: linear-gradient(90deg, #0038a8 0% 35%, #d62828 35% 70%, #ffffff 70% 100%);
 }
 
-/* CE — Ceará: verde esmeralda sertanejo, losango ouro e jangada azul */
+/* CE — Ceará: sertão emerald green, gold lozenge, and jangada blue */
 :root[data-uf="CE"] {
   --primary: #0e6339;
   --primary-dark: #074124;
@@ -149,7 +149,7 @@
   --flag-stripe: linear-gradient(90deg, #008c45 0% 45%, #ffdf00 45% 80%, #1d5fa7 80% 100%);
 }
 
-/* DF — Distrito Federal: verde cerrado, branco monumental e cruz ouro */
+/* DF — Distrito Federal: cerrado green, monumental white, and gold cross */
 :root[data-uf="DF"] {
   --primary: #116136;
   --primary-dark: #093e21;
@@ -173,7 +173,7 @@
   --flag-stripe: linear-gradient(90deg, #007a3d 0% 36%, #ffffff 36% 68%, #ffd100 68% 100%);
 }
 
-/* ES — Espírito Santo: azul-celeste capixaba, rosa-flor e branco */
+/* ES — Espírito Santo: sky blue, flower pink, and white */
 :root[data-uf="ES"] {
   --primary: #105d8c;
   --primary-dark: #093c5c;
@@ -197,7 +197,7 @@
   --flag-stripe: linear-gradient(90deg, #4ea5db 0% 36%, #ffffff 36% 64%, #f29fc5 64% 100%);
 }
 
-/* GO — Goiás: listras verde-ouro do cerrado e cantão azul estrelado */
+/* GO — Goiás: cerrado green-gold stripes and starry blue canton */
 :root[data-uf="GO"] {
   --primary: #165e2d;
   --primary-dark: #0c3d1c;
@@ -221,7 +221,7 @@
   --flag-stripe: linear-gradient(90deg, #007f3d 0% 34%, #ffdf00 34% 72%, #003399 72% 100%);
 }
 
-/* MA — Maranhão: tricolor maranhense em listras vermelho, branco e preto + azul */
+/* MA — Maranhão: red, white, and black stripes + blue canton */
 :root[data-uf="MA"] {
   --primary: #9b1c20;
   --primary-dark: #681013;
@@ -245,7 +245,7 @@
   --flag-stripe: linear-gradient(90deg, #c8102e 0% 30%, #ffffff 30% 52%, #111827 52% 78%, #0038a8 78% 100%);
 }
 
-/* MG — Minas Gerais: vermelho inconfidente sobre branco e grafite tipográfico */
+/* MG — Minas Gerais: Inconfidência red on white and typographic graphite */
 :root[data-uf="MG"] {
   --primary: #a61c24;
   --primary-dark: #701016;
@@ -269,7 +269,7 @@
   --flag-stripe: linear-gradient(90deg, #d61f2c 0% 42%, #ffffff 42% 76%, #22262e 76% 100%);
 }
 
-/* MS — Mato Grosso do Sul: pantanal azul-turquesa, verde campo e estrela ouro */
+/* MS — Mato Grosso do Sul: Pantanal turquoise blue, field green, and gold star */
 :root[data-uf="MS"] {
   --primary: #0f5f7a;
   --primary-dark: #083e51;
@@ -293,7 +293,7 @@
   --flag-stripe: linear-gradient(90deg, #0080c8 0% 38%, #00923f 38% 72%, #ffd100 72% 100%);
 }
 
-/* MT — Mato Grosso: azul chapadão, losango branco, círculo verde e estrela ouro */
+/* MT — Mato Grosso: chapadão blue, white lozenge, green circle, and gold star */
 :root[data-uf="MT"] {
   --primary: #133c82;
   --primary-dark: #0a2554;
@@ -317,7 +317,7 @@
   --flag-stripe: linear-gradient(90deg, #002776 0% 38%, #ffffff 38% 60%, #007a3d 60% 82%, #ffdf00 82% 100%);
 }
 
-/* PA — Pará: vermelho tapajós, faixa branca diagonal e estrela azul */
+/* PA — Pará: Tapajós red, diagonal white sash, and blue star */
 :root[data-uf="PA"] {
   --primary: #a31b24;
   --primary-dark: #6d1016;
@@ -341,7 +341,7 @@
   --flag-stripe: linear-gradient(90deg, #d61c24 0% 42%, #ffffff 42% 72%, #0047a0 72% 100%);
 }
 
-/* PB — Paraíba: preto "Nego" e vermelho sangue em contraste forte */
+/* PB — Paraíba: high-contrast black and blood red */
 :root[data-uf="PB"] {
   --primary: #1f242b;
   --primary-dark: #101318;
@@ -365,7 +365,7 @@
   --flag-stripe: linear-gradient(90deg, #16181d 0% 35%, #d61c24 35% 84%, #ffffff 84% 100%);
 }
 
-/* PE — Pernambuco: azul recifense, arco-íris (vermelho-amarelo-verde) e sol ouro */
+/* PE — Pernambuco: Recife blue, rainbow (red-yellow-green), and golden sun */
 :root[data-uf="PE"] {
   --primary: #0f4788;
   --primary-dark: #082d59;
@@ -389,7 +389,7 @@
   --flag-stripe: linear-gradient(90deg, #003893 0% 34%, #d62828 34% 52%, #ffd100 52% 70%, #008c45 70% 88%, #ffffff 88% 100%);
 }
 
-/* PI — Piauí: verde-ouro em listras horizontais e azul cobalto */
+/* PI — Piauí: green-gold horizontal stripes and cobalt blue */
 :root[data-uf="PI"] {
   --primary: #145b2f;
   --primary-dark: #0b3a1d;
@@ -413,7 +413,7 @@
   --flag-stripe: linear-gradient(90deg, #007a3d 0% 36%, #ffdf00 36% 68%, #002776 68% 100%);
 }
 
-/* PR — Paraná: verde pinhal paranaense, faixa branca diagonal e esfera azul */
+/* PR — Paraná: Araucaria pine green, diagonal white band, and blue sphere */
 :root[data-uf="PR"] {
   --primary: #0d5e37;
   --primary-dark: #073e23;
@@ -437,7 +437,7 @@
   --flag-stripe: linear-gradient(90deg, #007a3d 0% 42%, #ffffff 42% 68%, #003893 68% 100%);
 }
 
-/* RJ — Rio de Janeiro: azul-celeste fluminense e branco com ouro heráldico */
+/* RJ — Rio de Janeiro: sky blue and white with heraldic gold */
 :root[data-uf="RJ"] {
   --primary: #11538a;
   --primary-dark: #0a355c;
@@ -461,7 +461,7 @@
   --flag-stripe: linear-gradient(90deg, #4b9cd3 0% 48%, #ffffff 48% 82%, #d4af37 82% 100%);
 }
 
-/* RN — Rio Grande do Norte: verde potiguar, ouro e azul atlântico */
+/* RN — Rio Grande do Norte: Potiguar green, gold, and Atlantic blue */
 :root[data-uf="RN"] {
   --primary: #10603b;
   --primary-dark: #093e25;
@@ -485,7 +485,7 @@
   --flag-stripe: linear-gradient(90deg, #008c45 0% 34%, #ffffff 34% 66%, #f2c300 66% 84%, #1d5fa7 84% 100%);
 }
 
-/* RO — Rondônia: azul celeste amazônico, verde e ouro em ângulos convergentes */
+/* RO — Rondônia: Amazon sky blue, green, and gold in converging angles */
 :root[data-uf="RO"] {
   --primary: #12468c;
   --primary-dark: #0a2d5e;
@@ -509,7 +509,7 @@
   --flag-stripe: linear-gradient(90deg, #00469b 0% 34%, #ffdf00 34% 66%, #008c45 66% 100%);
 }
 
-/* RR — Roraima: turquesa Monte Roraima, verde savana, ouro e linha vermelha */
+/* RR — Roraima: Mount Roraima turquoise, savanna green, gold, and red stripe */
 :root[data-uf="RR"] {
   --primary: #0d5a73;
   --primary-dark: #063a4b;
@@ -533,7 +533,7 @@
   --flag-stripe: linear-gradient(90deg, #0091c8 0% 32%, #ffffff 32% 48%, #d62828 48% 58%, #ffdf00 58% 78%, #008c45 78% 100%);
 }
 
-/* RS — Rio Grande do Sul: tricolor gaúcho verde, vermelho e amarelo */
+/* RS — Rio Grande do Sul: Gaúcho green, red, and yellow tricolor */
 :root[data-uf="RS"] {
   --primary: #0f5c35;
   --primary-dark: #083c21;
@@ -557,7 +557,7 @@
   --flag-stripe: linear-gradient(90deg, #007a3d 0% 34%, #c8102e 34% 68%, #ffdf00 68% 100%);
 }
 
-/* SC — Santa Catarina: vermelho barrigão, branco, verde e ouro heráldico */
+/* SC — Santa Catarina: crimson, white, green, and heraldic gold */
 :root[data-uf="SC"] {
   --primary: #a31c24;
   --primary-dark: #6e1016;
@@ -581,7 +581,7 @@
   --flag-stripe: linear-gradient(90deg, #d61c24 0% 34%, #ffffff 34% 64%, #007a3d 64% 88%, #ffd100 88% 100%);
 }
 
-/* SE — Sergipe: verde-amarelo sergipano e cantão azul estrelado */
+/* SE — Sergipe: green-yellow stripes and starry blue canton */
 :root[data-uf="SE"] {
   --primary: #145d32;
   --primary-dark: #0b3c1f;
@@ -605,7 +605,7 @@
   --flag-stripe: linear-gradient(90deg, #007a3d 0% 34%, #ffdf00 34% 66%, #003893 66% 100%);
 }
 
-/* SP — São Paulo: bandeira paulista em listras preto-branco e cantão vermelho */
+/* SP — São Paulo: black-and-white stripes and red canton */
 :root[data-uf="SP"] {
   --primary: #1f2329;
   --primary-dark: #101216;
@@ -629,7 +629,7 @@
   --flag-stripe: linear-gradient(90deg, #111317 0% 34%, #ffffff 34% 58%, #d61c24 58% 88%, #f5b700 88% 100%);
 }
 
-/* TO — Tocantins: azul arroio tocantino e sol dourado sobre diagonal branca */
+/* TO — Tocantins: Tocantins river blue and golden sun over white diagonal */
 :root[data-uf="TO"] {
   --primary: #0f4c85;
   --primary-dark: #083057;
@@ -653,7 +653,7 @@
   --flag-stripe: linear-gradient(90deg, #0056a3 0% 38%, #ffffff 38% 66%, #ffcf00 66% 100%);
 }
 
-/* === MODO ESCURO (adapta base e todas as 27 UFs mantendo contraste >= 4.5:1) === */
+/* === DARK MODE (adapts base and all 27 UFs maintaining contrast >= 4.5:1) === */
 
 :root[data-theme="dark"] {
   --bg: #0c1117;

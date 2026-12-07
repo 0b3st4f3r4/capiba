@@ -1,5 +1,5 @@
-/* Capiba PWA — Glossário Vivo & Autoexplicativo (HTML Popover API Nativo · 0 KB de dependência)
- * Traduz termos técnicos de transparência, auditoria e proteção para Linguagem Simples (Lei nº 15.263/2025).
+/* Capiba PWA — Living Self-Explanatory Glossary (Native HTML Popover API · 0 KB dependency)
+ * Translates technical transparency, audit, and protection terms into Plain Language (Brazilian Law 15.263/2025).
  */
 
 import { escapeHtml, formatMathHtml } from "./format.js";
@@ -43,7 +43,7 @@ export const GLOSSARY_ENTRIES = [
     keywords: "omissao verificada a-mark codd amark sem resposta opacidade"
   },
   {
-    id: "corroboracao",
+    id: "corroboration",
     term: "Confirmação Coletiva",
     shortTitle: "Vizinhos confirmam o mesmo problema",
     summary:
@@ -106,7 +106,7 @@ export const GLOSSARY_ENTRIES = [
     keywords: "lgpd cpf hash privacidade anonimato seguranca"
   },
   {
-    id: "cofre-temporal",
+    id: "temporal-vault",
     term: "Cofre Temporal Anti-Retaliação",
     shortTitle: "Guarde prova de data no seu aparelho sem login",
     summary:
@@ -120,7 +120,7 @@ let popoverBound = false;
 let lastScreenGuideTab = null;
 
 const SCREEN_GUIDES = {
-  territorio: {
+  territory: {
     title: "Território · Entenda sua cidade em 3 frentes",
     subtitle: "O que aparece nesta tela",
     bodyHtml: `
@@ -135,7 +135,7 @@ const SCREEN_GUIDES = {
       </p>
     `
   },
-  reputacao: {
+  reputation: {
     title: "Diagnóstico · Por que não existe ranking ou troféu",
     subtitle: "Leitura protetiva (Anti-Goodhart)",
     bodyHtml: `
@@ -152,29 +152,29 @@ const SCREEN_GUIDES = {
       </p>
     `
   },
-  sinal: {
+  signal: {
     title: "Enviar Sinal · Da rua até os órgãos responsáveis",
     subtitle: "4 passos do seu relato",
     bodyHtml: `
       <ol class="signal-steps-bar" aria-label="Etapas do relato comunitário">
         <li><strong>1. Protegido pela LGPD</strong><span>Seu CPF não aparece em lugar nenhum <button type="button" class="glossary-btn" data-glossary-term="lgpd-cpf" aria-label="Explicar proteção do CPF">?</button></span></li>
-        <li><strong>2. Soma com vizinhos</strong><span>Outros moradores confirmam o mesmo caso <button type="button" class="glossary-btn" data-glossary-term="corroboracao" aria-label="Explicar Confirmação Coletiva">?</button></span></li>
+        <li><strong>2. Soma com vizinhos</strong><span>Outros moradores confirmam o mesmo caso <button type="button" class="glossary-btn" data-glossary-term="corroboration" aria-label="Explicar Confirmação Coletiva">?</button></span></li>
         <li><strong>3. Órgão certo acionado</strong><span>Mostra quem executa e quem fiscaliza <button type="button" class="glossary-btn" data-glossary-term="raci" aria-label="Explicar Responsáveis por Etapa">?</button></span></li>
         <li><strong>4. Só fecha com a rua</strong><span>A comunidade valida se foi resolvido</span></li>
       </ol>
     `
   },
-  curadoria: {
+  curation: {
     title: "Curadoria · Confirmar relatos, gerar ofícios e proteger provas",
     subtitle: "Acompanhamento e proteção",
     bodyHtml: `
       <p>
         Aqui você confirma relatos da sua vizinhança
-        <button type="button" class="glossary-btn" data-glossary-term="corroboracao" aria-label="Explicar Confirmação Coletiva">?</button>,
+        <button type="button" class="glossary-btn" data-glossary-term="corroboration" aria-label="Explicar Confirmação Coletiva">?</button>,
         baixa dossiês com selo digital à prova de fraude
         <button type="button" class="glossary-btn" data-glossary-term="pqc" aria-label="Explicar Assinatura Pós-Quântica">?</button>
         ou usa o <strong>Cofre Temporal</strong>
-        <button type="button" class="glossary-btn" data-glossary-term="cofre-temporal" aria-label="Explicar Cofre Temporal">?</button>
+        <button type="button" class="glossary-btn" data-glossary-term="temporal-vault" aria-label="Explicar Cofre Temporal">?</button>
         para provar a data de um documento sem precisar fazer login nem enviar o arquivo.
       </p>
     `
@@ -224,7 +224,7 @@ export function closeGlossaryPopover() {
         pop.hidePopover();
       }
     } catch {
-      // Fallback abaixo
+      // Fallback below
     }
   }
   pop.hidden = true;
@@ -281,7 +281,7 @@ function showPopoverSurface(pop, anchorEl = null) {
         pop.showPopover();
         return;
       } catch {
-        // Fallback manual caso navegador antigo
+        // Manual fallback for older browsers
       }
     }
   }
@@ -295,12 +295,12 @@ function resolveActiveTabKey() {
   const activePanel = document.querySelector(".tab-panel:not([hidden])");
   const panelId = activePanel?.id || "";
   const suffix = panelId.replace(/^panel-/, "");
-  return SCREEN_GUIDES[suffix] ? suffix : "territorio";
+  return SCREEN_GUIDES[suffix] ? suffix : "territory";
 }
 
 export function openScreenGuidePopover(tabName = null, anchorEl = null) {
   const key = SCREEN_GUIDES[tabName] ? tabName : resolveActiveTabKey();
-  const guide = SCREEN_GUIDES[key] || SCREEN_GUIDES.territorio;
+  const guide = SCREEN_GUIDES[key] || SCREEN_GUIDES.territory;
   const pop = ensurePopoverEl();
   lastScreenGuideTab = key;
   pop.dataset.guideTab = key;

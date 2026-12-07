@@ -1,4 +1,4 @@
-/* Capiba PWA — Estado compartilhado, labels de domínio, helpers UI defensivos e navegação */
+/* Capiba PWA — Shared state, domain labels, defensive UI helpers & navigation bridge */
 
 import { escapeHtml } from "./format.js";
 
@@ -32,8 +32,8 @@ export const state = {
   reputationItems: [],
   selectedReputationKey: null,
   activeCapitalTab: "contracts",
-  activeRepSubtab: "vitrine",
-  activeCurSubtab: "sinais",
+  activeRepSubtab: "overview",
+  activeCurSubtab: "signals",
   connectionMode: "online",
   loadedTabs: {},
   mapZoom: 1,
@@ -146,8 +146,14 @@ export const INDICATOR_LABELS = {
   taxa_abastecimento_agua_pct: "Abastecimento de água (%)",
   taxa_coleta_lixo_pct: "Coleta de lixo (%)",
   ideb_anos_iniciais: "IDEB Anos Iniciais (Rede Pública)",
+  ideb_early_years: "IDEB Anos Iniciais (Rede Pública)",
   ideb_anos_finais: "IDEB Anos Finais (Rede Pública)",
+  ideb_late_years: "IDEB Anos Finais (Rede Pública)",
   taxa_mortalidade_infantil: "Mortalidade Infantil",
+  infant_mortality_rate: "Mortalidade Infantil",
+  adequate_sanitation_pct: "Saneamento básico adequado (%)",
+  literacy_rate_pct: "Taxa de alfabetização 15+ (%)",
+  household_per_capita_income_brl: "Renda domiciliar per capita",
   equipamentos_por_10k_0_17: "Equipamentos por 10 mil (0–17 anos)",
   habitantes_por_ct: "Habitantes por Conselho Tutelar",
   indice_cobertura_rede_protecao: "Cobertura da rede de proteção",
@@ -209,7 +215,7 @@ export function beginAppLoading(label = "Carregando dados do território…") {
           overlay.showPopover();
         }
       } catch {
-        // Fallback silencioso para position: fixed com z-index
+        // Silent fallback for position: fixed with z-index
       }
     }
   }
@@ -234,7 +240,7 @@ export function endAppLoading() {
               overlay.hidePopover();
             }
           } catch {
-            // Ignorar se popover já foi fechado
+            // Ignore if popover was already closed
           }
         }
         overlay.hidden = true;
@@ -251,7 +257,7 @@ export function endAppLoading() {
   }
 }
 
-/* Helpers nativos para <dialog> com restauração de foco e fallback */
+/* Native <dialog> helpers with focus restoration and fallback */
 const dialogReturnFocus = new WeakMap();
 
 export function isModalDialogOpen(el) {
@@ -295,7 +301,7 @@ export function closeModalDialog(el) {
   dialogReturnFocus.delete(el);
 }
 
-/* Estados defensivos padronizados (Skeleton + Erro c/ Retry) */
+/* Standardized defensive states (Skeleton + Error with Retry) */
 export function renderSkeletonRows(container, count = 4, asList = false) {
   if (!container) return;
   const rows = Array.from({ length: count }, () => `
@@ -338,7 +344,7 @@ export function renderErrorState(
   }
 }
 
-/* Roving tabindex + setas para role="tablist" */
+/* Roving tabindex + arrow keys for role="tablist" */
 export function bindRovingTablist(tablistEl, onSelect) {
   if (!tablistEl || tablistEl.dataset.rovingBound === "true") return;
   tablistEl.dataset.rovingBound = "true";
@@ -375,7 +381,7 @@ export function bindRovingTablist(tablistEl, onSelect) {
   });
 }
 
-/* Registrador leve de callbacks entre módulos para evitar imports circulares */
+/* Lightweight cross-module callback registry to avoid circular imports */
 export const nav = {
   switchTab: () => {},
   switchRepSubtab: () => {},
@@ -384,6 +390,7 @@ export const nav = {
   openAuthDrawer: () => {},
   renderSignalAuthBar: () => {},
   selectActiveMunicipality: async () => {},
+  loadTerritoryDossier: async () => {},
   searchNationalCities: async () => {},
   detectDeviceLocation: () => {},
   prefillSignalForm: async () => {},
