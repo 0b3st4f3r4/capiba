@@ -6,7 +6,7 @@
 //! 3. Tabela `6852` (Censo Agropecuário 2017) — Uso de agrotóxicos & orientação técnica (§4.7B.3)
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
@@ -17,12 +17,13 @@ use serde_json::Value;
 
 use crate::common::checked_scale_metric_x10000;
 use crate::common::csv::digits_only;
-use crate::common::hash::sha256_file;
+use crate::common::hash::{hash_multiple_files, sha256_file};
 use crate::common::http::{build_http_client, get_bytes_with_retry, source_cache_dir};
 
 pub const SIDRA_9856_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/9856/periodos/2022/variaveis/162|10114?localidades=N6[all]&classificacao=3[59993,488,178]|2661[32776]";
 pub const SIDRA_5457_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/5457/periodos/2023|2024|2025/variaveis/8331|216?localidades=N6[all]&classificacao=782[0]";
 pub const SIDRA_6852_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/6852/periodos/2017/variaveis/183?localidades=N6[all]&classificacao=829[46302]|12521[46556,111611]|12567[41151,113111]|837[46544]|12603[45927]|220[110085]";
+const SIDRA_6852_BATCH_SIZE: usize = 50;
 
 const SRC_COLETIVOS_CODE: &str = "ibge_censo2022_domicilios_coletivos";
 const SRC_COLETIVOS_NAME: &str =
@@ -588,12 +589,36 @@ pub(crate) fn persist_sidra_5457_db(
     })
 }
 
+pub(crate) fn sidra_6852_chunk_url(ibge_codes: &[&str]) -> String {
+    format!(
+        "https://servicodados.ibge.gov.br/api/v3/agregados/6852/periodos/2017/variaveis/183?localidades=N6[{}]&classificacao=829[46302]|12521[46556,111611]|12567[41151,113111]|837[46544]|12603[45927]|220[110085]",
+        ibge_codes.join(",")
+    )
+}
+
+pub(crate) fn merge_sidra_6852_into(
+    acc: &mut BTreeMap<String, SidraAgro2017Agg>,
+    chunk: BTreeMap<String, SidraAgro2017Agg>,
+) {
+    for (ibge, item) in chunk {
+        let entry = acc.entry(ibge).or_default();
+        entry.estab_total = entry.estab_total.or(item.estab_total);
+        entry.estab_agrotoxicos = entry.estab_agrotoxicos.or(item.estab_agrotoxicos);
+        entry.estab_orientacao = entry.estab_orientacao.or(item.estab_orientacao);
+        entry.estab_agrotoxicos_orientacao = entry
+            .estab_agrotoxicos_orientacao
+            .or(item.estab_agrotoxicos_orientacao);
+        entry.saw_inapplicable |= item.saw_inapplicable;
+    }
+}
+
 pub(crate) fn persist_sidra_6852_db(
     db: &CivicSqlDb,
     mun_by_ibge: &HashMap<String, String>,
     data: &BTreeMap<String, SidraAgro2017Agg>,
     sha: &str,
     source_url: &str,
+    is_truncated: bool,
 ) -> StoreResult<SidraTableReport> {
     let now = utc_now_iso();
     let mut ingested = 0_usize;
@@ -659,7 +684,7 @@ pub(crate) fn persist_sidra_6852_db(
                 };
                 let meta = ProvenanceMeta {
                     source_total_records: Some(local_cnt),
-                    is_truncated: false,
+                    is_truncated,
                     reference_period: Some("2017"),
                     is_provisional: false,
                     budget_basis: None,
@@ -683,7 +708,7 @@ pub(crate) fn persist_sidra_6852_db(
                 inapp += 1;
                 let meta = ProvenanceMeta {
                     source_total_records: Some(0),
-                    is_truncated: false,
+                    is_truncated,
                     reference_period: Some("2017"),
                     is_provisional: false,
                     budget_basis: None,
@@ -710,7 +735,11 @@ pub(crate) fn persist_sidra_6852_db(
 
     Ok(SidraTableReport {
         source_code: String::from(SRC_AGRO_CODE),
-        status: String::from("ingested"),
+        status: if is_truncated {
+            String::from("partial")
+        } else {
+            String::from("ingested")
+        },
         payload_sha256: Some(sha.to_owned()),
         municipalities_ingested: ingested,
         municipalities_measured_zero: zero,
@@ -768,17 +797,94 @@ pub(crate) async fn sync_ibge_sidra_7b_with_raw_dir_db(
         tables.push(rep);
     }
 
-    if let Some((bytes, sha)) = resolve_json_cached(
-        &cache_dir.join("sidra_6852_censo_agro_2017.json"),
-        SIDRA_6852_URL,
-        online,
-    )
-    .await?
-    {
+    let mono_6852 = cache_dir.join("sidra_6852_censo_agro_2017.json");
+    if mono_6852.is_file() && mono_6852.metadata().is_ok_and(|m| m.len() > 0) {
+        let bytes = std::fs::read(&mono_6852).map_err(|e| {
+            StoreError::BadRequest(format!("Erro cache {}: {e}", mono_6852.display()))
+        })?;
+        let sha = sha256_file(&mono_6852)?;
         let parsed = parse_sidra_6852_payload(&bytes).map_err(StoreError::BadRequest)?;
-        let rep = persist_sidra_6852_db(db, &mun_by_ibge, &parsed, &sha, SIDRA_6852_URL)?;
+        let rep = persist_sidra_6852_db(db, &mun_by_ibge, &parsed, &sha, SIDRA_6852_URL, false)?;
         total_ind += rep.indicators_upserted;
         tables.push(rep);
+    } else {
+        let mut sorted_ibge: Vec<&str> = mun_by_ibge.keys().map(String::as_str).collect();
+        sorted_ibge.sort_unstable();
+        let chunks_dir = cache_dir.join("sidra_6852_chunks");
+        std::fs::create_dir_all(&chunks_dir).map_err(|e| {
+            StoreError::BadRequest(format!("Erro ao criar {}: {e}", chunks_dir.display()))
+        })?;
+        let client = build_http_client(60)
+            .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP SIDRA 6852: {e}")))?;
+
+        let mut merged_6852: BTreeMap<String, SidraAgro2017Agg> = BTreeMap::new();
+        let mut chunk_paths: Vec<PathBuf> = Vec::new();
+        let mut failed_batches = 0_usize;
+
+        for (idx, chunk_codes) in sorted_ibge.chunks(SIDRA_6852_BATCH_SIZE).enumerate() {
+            let chunk_path = chunks_dir.join(format!("batch_{idx:03}.json"));
+            let cached_parsed = if chunk_path.is_file()
+                && chunk_path.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                std::fs::read(&chunk_path)
+                    .ok()
+                    .filter(|b| {
+                        serde_json::from_slice::<Value>(b)
+                            .is_ok_and(|v| v.is_array())
+                    })
+                    .and_then(|b| parse_sidra_6852_payload(&b).ok())
+            } else {
+                None
+            };
+
+            if let Some(parsed) = cached_parsed {
+                merge_sidra_6852_into(&mut merged_6852, parsed);
+                chunk_paths.push(chunk_path);
+                continue;
+            }
+            if !online {
+                failed_batches += 1;
+                continue;
+            }
+
+            let url = sidra_6852_chunk_url(chunk_codes);
+            match get_bytes_with_retry(&client, &url, &[], 3).await {
+                Ok((status, bytes))
+                    if (200..300).contains(&status)
+                        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_array()) =>
+                {
+                    if let Ok(parsed) = parse_sidra_6852_payload(&bytes) {
+                        std::fs::write(&chunk_path, &bytes).map_err(|e| {
+                            StoreError::BadRequest(format!(
+                                "Erro ao salvar {}: {e}",
+                                chunk_path.display()
+                            ))
+                        })?;
+                        merge_sidra_6852_into(&mut merged_6852, parsed);
+                        chunk_paths.push(chunk_path);
+                    } else {
+                        failed_batches += 1;
+                    }
+                }
+                _ => {
+                    failed_batches += 1;
+                }
+            }
+        }
+
+        if !chunk_paths.is_empty() {
+            let sha = hash_multiple_files(&chunk_paths)?;
+            let rep = persist_sidra_6852_db(
+                db,
+                &mun_by_ibge,
+                &merged_6852,
+                &sha,
+                SIDRA_6852_URL,
+                failed_batches > 0,
+            )?;
+            total_ind += rep.indicators_upserted;
+            tables.push(rep);
+        }
     }
 
     Ok(IbgeSidra7bSyncReport {
@@ -864,12 +970,39 @@ mod tests {
              "series":[{"localidade":{"id":"2611606"},"serie":{"2017":"40"}}]}
         ]}]"#;
         let d6852 = parse_sidra_6852_payload(p6852).expect("6852");
-        let rep_a = persist_sidra_6852_db(&db, &mun_by_ibge, &d6852, "sha3", SIDRA_6852_URL).unwrap();
+        let rep_a =
+            persist_sidra_6852_db(&db, &mun_by_ibge, &d6852, "sha3", SIDRA_6852_URL, false)
+                .unwrap();
         assert_eq!(rep_a.municipalities_ingested, 1);
         assert_eq!(rep_a.municipalities_inapplicable, 1);
         let agro_pct: i64 = db
             .query_opt("SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='censo_agro2017_uso_agrotoxicos_pct' AND reference_year=2017", &[])
             .unwrap().unwrap().get_i64(0).unwrap();
         assert_eq!(agro_pct, 250_000); // 50/200 = 25%
+    }
+
+    #[test]
+    fn builds_chunk_url_and_merges_6852_chunks_cleanly() {
+        let url = sidra_6852_chunk_url(&["2611606", "2609600"]);
+        assert!(url.contains("localidades=N6[2611606,2609600]"));
+
+        let c1 = br#"[{"id":"183","resultados":[
+            {"classificacoes":[{"id":"12521","categoria":{"46556":"Total"}},{"id":"12567","categoria":{"41151":"Total"}}],
+             "series":[{"localidade":{"id":"2611606"},"serie":{"2017":"100"}}]}
+        ]}]"#;
+        let c2 = br#"[{"id":"183","resultados":[
+            {"classificacoes":[{"id":"12521","categoria":{"111611":"Utilizou"}},{"id":"12567","categoria":{"41151":"Total"}}],
+             "series":[{"localidade":{"id":"2611606"},"serie":{"2017":"30"}}]},
+            {"classificacoes":[{"id":"12521","categoria":{"46556":"Total"}},{"id":"12567","categoria":{"41151":"Total"}}],
+             "series":[{"localidade":{"id":"2609600"},"serie":{"2017":"..."}}]}
+        ]}]"#;
+
+        let mut acc = BTreeMap::new();
+        merge_sidra_6852_into(&mut acc, parse_sidra_6852_payload(c1).unwrap());
+        merge_sidra_6852_into(&mut acc, parse_sidra_6852_payload(c2).unwrap());
+
+        assert_eq!(acc["2611606"].estab_total, Some(100.0));
+        assert_eq!(acc["2611606"].estab_agrotoxicos, Some(30.0));
+        assert!(acc["2609600"].saw_inapplicable);
     }
 }
