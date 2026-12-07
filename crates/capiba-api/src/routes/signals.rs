@@ -1421,7 +1421,18 @@ async fn run_community_contest_or_confirm(
                 )
                 .await?
         };
-        Ok(serde_json::to_value(LedgerEventApiOut::from(entry))?)
+        let mut out = serde_json::to_value(LedgerEventApiOut::from(entry))?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                String::from("single_channel_j1_diagnostic"),
+                serde_json::Value::Bool(true),
+            );
+            obj.insert(
+                String::from("independent_channels_n"),
+                serde_json::json!(1),
+            );
+        }
+        Ok(out)
     }
 }
 

@@ -100,6 +100,10 @@ pub struct HarnessReport {
     pub echo_claims_count: usize,
     #[serde(default)]
     pub fde_conflict_omission_appended: bool,
+    #[serde(default)]
+    pub accept_threshold_ppm: i64,
+    #[serde(default)]
+    pub band_width_ppm: i64,
     pub receipt_sha256: String,
 }
 
@@ -153,6 +157,8 @@ pub struct SurvivalClockAssessment {
     pub ttr_source: String,
     #[serde(default)]
     pub ttr_censored_underestimate_warning: bool,
+    #[serde(default)]
+    pub ttr_p90_mnar_saturated: bool,
     pub halt_triggered: bool,
 }
 
@@ -213,6 +219,11 @@ fn evaluate_survival_clock_inputs(
         }
     };
 
+    let ttr_p90_mnar_saturated = inputs.total_responded_or_open_count > 0
+        && inputs
+            .contested_or_unanswered_count
+            .saturating_mul(10)
+            > inputs.total_responded_or_open_count;
     let censored_ratio_ppm = if inputs.total_responded_or_open_count > 0 {
         let num = u128::from(inputs.contested_or_unanswered_count) * 1_000_000;
         let ratio = (num / u128::from(inputs.total_responded_or_open_count)).min(1_000_000);
@@ -307,6 +318,7 @@ fn evaluate_survival_clock_inputs(
         backlog_age_alert,
         ttr_source,
         ttr_censored_underestimate_warning,
+        ttr_p90_mnar_saturated,
         halt_triggered,
     }
 }
@@ -677,13 +689,20 @@ pub async fn build_territory_evidence_bundle(
                 t5_score = oi.s_vital_ppm.or(rep_leontief_floor);
                 t6_score = oi.s_gov_ppm;
                 context_lines.push(format!(
-                    "[{rref}] reputação={}, piso_leontief={:?}%, zona_sombra={}, queda_rápida={}, resultado_oficial={:?}% ({})",
+                    "[{rref}] reputação={}, piso_leontief={:?}%, zona_sombra={}, queda_rápida={}, resultado_oficial={:?}% ({}), vital={:?}%, epi={:?}%, gov={:?}%, eixos_violados_indep={:?}, olc_calibrado={}, eixo_inconclusivo={}, penumbra={:?}",
                     item.reputation.verdict_label,
                     item.reputation.leontief_floor_pct,
                     item.reputation.shadow_masking_risk,
                     item.reputation.rapid_degradation_alert,
                     oi.final_score_pct,
-                    oi.verdict_label
+                    oi.verdict_label,
+                    oi.s_vital_pct,
+                    oi.s_epi_pct,
+                    oi.s_gov_pct,
+                    oi.independently_breached_axes,
+                    oi.olc_calibrated,
+                    oi.binding_axis_inconclusive,
+                    oi.threshold_penumbra_axes,
                 ));
             }
         }
@@ -702,6 +721,20 @@ pub async fn build_territory_evidence_bundle(
             }
             if t6_score.is_none() {
                 t6_score = oi.s_gov_ppm;
+            }
+            if !context_lines.iter().any(|l| l.contains("olc_calibrado=")) {
+                context_lines.push(format!(
+                    "[OI:{tid}] resultado_oficial={:?}% ({}), vital={:?}%, epi={:?}%, gov={:?}%, eixos_violados_indep={:?}, olc_calibrado={}, eixo_inconclusivo={}, penumbra={:?}",
+                    oi.final_score_pct,
+                    oi.verdict_label,
+                    oi.s_vital_pct,
+                    oi.s_epi_pct,
+                    oi.s_gov_pct,
+                    oi.independently_breached_axes,
+                    oi.olc_calibrated,
+                    oi.binding_axis_inconclusive,
+                    oi.threshold_penumbra_axes,
+                ));
             }
             if let Some(bs) = oi.epistemic_blind_spot {
                 if bs.warning {
@@ -781,6 +814,14 @@ pub async fn build_territory_evidence_bundle(
     }
 
     let survival_clock = compute_territory_survival_clocks(store, resolved_id.as_deref()).await;
+    if survival_clock.ttr_p90_mnar_saturated {
+        let mnar_msg = format!(
+            "P90 de TTR saturado sob MNAR (>10% de sinais contestados ou sem resposta; censurados={:?} ppm).",
+            survival_clock.censored_ratio_ppm
+        );
+        archive_gaps.push(mnar_msg.clone());
+        context_lines.push(format!("[SURVIVAL_CLOCK:mnar] {mnar_msg}"));
+    }
     let tts_seconds = survival_clock.tts_seconds;
     let ttr_seconds = survival_clock.ttr_seconds;
     let vital_halt_triggered = survival_clock.halt_triggered;
@@ -884,7 +925,8 @@ fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_seal_error_note: boo
         Instrument::Incomplete(site) => site,
         Instrument::Sealed(_) => GuardSite::T1Framing,
     };
-    let (seal_error, regime) = match SealedState::seal(
+    let reversible = !bundle.vital_halt_triggered && bundle.fde_summary.both_conflicts == 0;
+    let (seal_error, regime) = match SealedState::seal_with_reversibility(
         ControlTape::Attested,
         bundle.bounds,
         bundle.instrument,
@@ -892,6 +934,7 @@ fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_seal_error_note: boo
         tts_ms,
         ttr_eff_ms,
         bundle.gov_channel_ok,
+        reversible,
     ) {
         Ok(sealed_state) => (None, step(&sealed_state)),
         Err(err) => {
@@ -936,14 +979,28 @@ pub fn enrich_bundle_with_gold_diagnostics(
         .s3star_brier
         .as_ref()
         .is_some_and(|b| !b.beats_climatology || b.verification_bias_warning);
+    let scoped_cross_unit_watches: Vec<_> = diag
+        .cross_unit_domain_watches
+        .iter()
+        .filter(|w| tid_filter.is_none_or(|t| w.territory_id == t))
+        .collect();
+    let spot_brier_weak = diag.s3star_brier.as_ref().is_some_and(|b| {
+        b.spot_check_low_sample_warning || b.spot_check_zero_event_upper_ppm.is_some()
+    });
 
-    if scoped_splits.is_empty() && !bunch_alert && !brier_weak {
+    if scoped_splits.is_empty()
+        && !bunch_alert
+        && !brier_weak
+        && scoped_cross_unit_watches.is_empty()
+        && !spot_brier_weak
+    {
         return;
     }
 
     let dref = String::from("DIAG:s3star");
     if bundle.valid_ref_ids.insert(dref.clone()) {
-        let diag_is_both = !scoped_splits.is_empty() || bunch_alert;
+        let diag_is_both =
+            !scoped_splits.is_empty() || bunch_alert || !scoped_cross_unit_watches.is_empty();
         let fde_state = if diag_is_both {
             FdeState::Both
         } else {
@@ -969,6 +1026,13 @@ pub fn enrich_bundle_with_gold_diagnostics(
             diag.epoch_key
         ));
     }
+    if !scoped_cross_unit_watches.is_empty() {
+        bundle.fde_conflicts.push(format!(
+            "Fracionamento entre órgãos/unidades em {} agrupamento(s) cnpj_root_8 × domínio abaixo do corte S3* (época {}).",
+            scoped_cross_unit_watches.len(),
+            diag.epoch_key
+        ));
+    }
     if bunch_alert {
         bundle.fde_conflicts.push(format!(
             "Alerta de bunching na banda [80%..120%] do limiar S3* (época {}).",
@@ -987,12 +1051,26 @@ pub fn enrich_bundle_with_gold_diagnostics(
                 brier.targeted_n, brier.spot_check_n
             ));
         }
+        if brier.spot_check_low_sample_warning {
+            bundle.archive_gaps.push(format!(
+                "Amostra de spot-checks aleatórios S3* insuficiente (n={}; positivos={}).",
+                brier.spot_check_n, brier.spot_check_positive_n
+            ));
+        }
+        if let Some(upper_ppm) = brier.spot_check_zero_event_upper_ppm {
+            bundle.archive_gaps.push(format!(
+                "Cota superior de 95% para zero-evento em spot-checks S3*: {} ppm (bicaudal não inferior).",
+                upper_ppm
+            ));
+        }
     }
     bundle.context_lines.push(format!(
-        "[{dref}] clusters_fracionamento={}, bunching_alert={}, brier_beats_climatology={:?}",
+        "[{dref}] clusters_fracionamento={}, cross_unit_watches={}, bunching_alert={}, brier_beats_climatology={:?}, spot_brier_weak={}",
         scoped_splits.len(),
+        scoped_cross_unit_watches.len(),
         bunch_alert,
-        diag.s3star_brier.as_ref().map(|b| b.beats_climatology)
+        diag.s3star_brier.as_ref().map(|b| b.beats_climatology),
+        spot_brier_weak
     ));
 }
 
@@ -1217,13 +1295,16 @@ fn default_three_question_filter(bundle: &EvidenceBundle) -> ThreeQuestionFilter
         bundle.archive_gaps.join("; ")
     };
     let asymmetry = if bundle.fde_conflicts.is_empty() {
-        String::from(
-            "Se esta síntese falhar, o risco recai sobre moradores/usuários do serviço público local, nunca sobre o modelo.",
+        format!(
+            "Se esta síntese falhar ou subestimar riscos sob a banda operacional (aceite={} ppm; largura={} ppm), o custo recai sobre moradores/usuários do serviço público local, nunca sobre o modelo.",
+            DEFAULT_ACCEPT_PPM, DEFAULT_BAND_WIDTH_PPM
         )
     } else {
         format!(
-            "Conflitos ativos ({}) indicam assimetria: erro de omissão prejudica diretamente a população atendida.",
-            bundle.fde_conflicts.len()
+            "Conflitos ativos ({}) indicam assimetria severa (banda operacional aceite={} ppm; largura={} ppm): omissão ou subnotificação prejudica diretamente a população atendida.",
+            bundle.fde_conflicts.len(),
+            DEFAULT_ACCEPT_PPM,
+            DEFAULT_BAND_WIDTH_PPM
         )
     };
     ThreeQuestionFilter {
@@ -1572,6 +1653,8 @@ fn build_harness_report_from_bundle(
         distinct_verified_refs_count,
         echo_claims_count,
         fde_conflict_omission_appended,
+        accept_threshold_ppm: DEFAULT_ACCEPT_PPM,
+        band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
         receipt_sha256,
     }
 }
@@ -1705,6 +1788,8 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         distinct_verified_refs_count: 1,
         echo_claims_count: 0,
         fde_conflict_omission_appended: false,
+        accept_threshold_ppm: DEFAULT_ACCEPT_PPM,
+        band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
         receipt_sha256,
     };
 
@@ -2243,6 +2328,64 @@ mod tests {
         let (_ans_w, rep_w) = verify_llm_output("Pergunta", bad_web_json, 10, &bundle);
         assert_eq!(rep_w.unverified_citations_blocked, 1);
         assert!(!rep_w.evidential_claims[0].verified);
+
+        // DEC-147 S1: `spot_check_reconstructed_ex_post = true` isolado NÃO injeta DIAG:s3star;
+        // `cross_unit_domain_watches` ou `spot_check_low_sample_warning` injetam corretamente.
+        let mut s1_bundle = bundle.clone();
+        s1_bundle.valid_ref_ids.remove("DIAG:s3star");
+        let mut diag_ex_post = capiba_lakehouse::diagnostics::build_gold_diagnostics_report(
+            &[],
+            "2026-12",
+            50_000,
+            &[],
+        );
+        diag_ex_post.s3star_brier = Some(capiba_lakehouse::diagnostics::MurphyBrierReport {
+            sample_n: 10,
+            bins_n: 2,
+            base_rate_ppm: 200_000,
+            brier_ppm: 100_000,
+            reliability_ppm: 0,
+            resolution_ppm: 100_000,
+            uncertainty_ppm: 160_000,
+            rounding_residual_ppm: 0,
+            low_sample_warning: false,
+            binary_alert_regime: true,
+            positive_n: 2,
+            spot_check_n: 10,
+            targeted_n: 0,
+            verification_bias_warning: false,
+            lookahead_excluded_n: 0,
+            beats_climatology: true,
+            spot_check_brier_ppm: Some(100_000),
+            spot_check_positive_n: 2,
+            spot_check_low_sample_warning: false,
+            spot_check_zero_event_upper_ppm: None,
+            spot_check_reconstructed_ex_post: true,
+        });
+        enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_ex_post);
+        assert!(
+            !s1_bundle.valid_ref_ids.contains("DIAG:s3star"),
+            "S1: spot_check_reconstructed_ex_post alone must not inject DIAG:s3star"
+        );
+
+        let mut diag_watch = diag_ex_post;
+        diag_watch
+            .cross_unit_domain_watches
+            .push(capiba_lakehouse::diagnostics::CrossUnitDomainWatch {
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("12345678000199"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2026,
+                distinct_authority_units_n: 3,
+                below_threshold_contracts_n: 3,
+                cumulative_value_cents: 60_000_000,
+                silence_threshold_cents: 50_000_000,
+                excess_over_threshold_cents: 10_000_000,
+                contract_ids: vec![String::from("c1"), String::from("c2"), String::from("c3")],
+            });
+        enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_watch);
+        assert!(s1_bundle.valid_ref_ids.contains("DIAG:s3star"));
     }
 }
 

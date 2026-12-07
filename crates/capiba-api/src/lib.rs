@@ -320,6 +320,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             post(federation::emergency_lease_handler),
         )
         .route(
+            "/api/federation/reopen-log",
+            post(federation::reopen_log_handler),
+        )
+        .route(
             "/api/federation/care-ledger",
             post(federation::care_ledger_handler),
         )

@@ -31,10 +31,13 @@ fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
         ),
         RegimeTag::InwardAction => (
             "inward_action",
-            if cue.binding_axis == BindingAxisTag::Vital {
-                "Ação Interna de Recuperação (Piso Vital / Indicadores)"
-            } else {
-                "Ação Interna de Recuperação (Governança / Opacidade)"
+            match cue.binding_axis {
+                BindingAxisTag::Vital => "Ação Interna de Recuperação (Piso Vital / Indicadores)",
+                BindingAxisTag::Epistemic => {
+                    "Ação Interna de Recuperação (Cobertura / Opacidade Epistêmica)"
+                }
+                BindingAxisTag::Governance => "Ação Interna de Recuperação (Governança / Execução)",
+                BindingAxisTag::None => "Ação Interna de Recuperação (Gargalo Multieixo)",
             },
         ),
         RegimeTag::ReversibleFractionalProbe => {
@@ -171,7 +174,9 @@ mod tests {
                 contested_responses: 0,
                 overdue_or_escalated: 0,
                 resolution_confirmed_ppm: Some(800_000),
+                resolution_confirmed_upper_ppm: Some(800_000),
                 resolution_confirmed_pct: Some(80.0),
+                resolution_confirmed_upper_pct: Some(80.0),
                 sla_compliance_ppm: Some(1_000_000),
                 sla_compliance_pct: Some(100.0),
                 response_integrity_ppm: Some(1_000_000),
@@ -294,5 +299,28 @@ mod tests {
         let dn = build_level1_disclosure(&no_oi_prof);
         assert_eq!(dn["binding_axis"], "governance");
         assert_eq!(dn["regime"], "inward_action");
+
+        // DEC-144: perfil vazio sem índice oficial cai em Quarantine (não NoAction)
+        let mut empty_prof = sample_profile("insufficient_data", None, false);
+        empty_prof.reputation.total_signals = 0;
+        empty_prof.reputation.eligible_signals = 0;
+        empty_prof.reputation.open_signals = 0;
+        empty_prof.reputation.open_within_sla_signals = 0;
+        empty_prof.reputation.confirmed_resolutions = 0;
+        empty_prof.reputation.responses_total = 0;
+        empty_prof.reputation.resolution_confirmed_ppm = None;
+        empty_prof.reputation.resolution_confirmed_upper_ppm = None;
+        empty_prof.reputation.resolution_confirmed_pct = None;
+        empty_prof.reputation.resolution_confirmed_upper_pct = None;
+        empty_prof.reputation.sla_compliance_ppm = None;
+        empty_prof.reputation.sla_compliance_pct = None;
+        empty_prof.reputation.response_integrity_ppm = None;
+        empty_prof.reputation.response_integrity_pct = None;
+        empty_prof.reputation.leontief_floor_ppm = None;
+        empty_prof.reputation.leontief_floor_pct = None;
+        empty_prof.reputation.binding_axis = None;
+        empty_prof.reputation.binding_axis_label = None;
+        let de = build_level1_disclosure(&empty_prof);
+        assert_eq!(de["regime"], "quarantine");
     }
 }

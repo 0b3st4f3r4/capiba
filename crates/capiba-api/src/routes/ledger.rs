@@ -35,13 +35,18 @@ pub async fn ledger_verify_handler(
         .and_then(|c| verify_checkpoint_hybrid_sig(c, &state.keypair));
     if q.full == Some(true) {
         let res = state.oltp.verify_full_chain().await?;
+        let effective_valid = res.valid && sig_valid != Some(false);
+        let error = res.error.or_else(|| {
+            (sig_valid == Some(false))
+                .then(|| String::from("Assinatura híbrida PQC do checkpoint inválida."))
+        });
         Ok(Json(json!({
-            "valid": res.valid,
+            "valid": effective_valid,
             "checked_entries": res.checked_entries,
             "delta_checked_entries": res.checked_entries,
             "verify_mode": "full",
             "last_entry_hash": res.last_entry_hash,
-            "error": res.error,
+            "error": error,
             "checkpoint_signature_valid": sig_valid,
             "latest_checkpoint": cp,
             "latest_checkpoint_proof_url": proof_url,
@@ -136,6 +141,10 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
     let anchor_path = state.scheduler.merkle_anchor_path.clone();
     let ver = state.oltp.verify_full_chain().await?;
     let cp = state.oltp.latest_checkpoint().await?;
+    let sig_valid = cp
+        .as_ref()
+        .and_then(|c| verify_checkpoint_hybrid_sig(c, &kp));
+    let effective_valid = ver.valid && sig_valid != Some(false);
     let anchors = read_merkle_anchors(&anchor_path, 50);
     let pub_info = kp.public_key_info();
     let cp_root = cp
@@ -145,7 +154,7 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
     let cp_id = cp.as_ref().map(|c| c.id).unwrap_or(0);
     let manifest_msg = format!(
         "capiba:anchors_manifest:v1|valid={}|entries={}|last={}|cp={}|root={}|anchors={}",
-        ver.valid,
+        effective_valid,
         ver.checked_entries,
         ver.last_entry_hash,
         cp_id,
@@ -156,7 +165,8 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
     Ok(Json(json!({
         "signature_scheme": pub_info.signature_scheme,
         "public_key": pub_info,
-        "ledger_valid": ver.valid,
+        "ledger_valid": effective_valid,
+        "checkpoint_signature_valid": sig_valid,
         "ledger_entries": ver.checked_entries,
         "last_entry_hash": ver.last_entry_hash,
         "latest_checkpoint": cp,
@@ -171,4 +181,66 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
             "3. Para cada entrada em anchors[] (ou data/merkle_anchors.jsonl), valide signature_envelope sobre signed_message e confira merkle_root com GET /api/ledger/verify."
         ]
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capiba_store::pqc::HybridKeypair;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn dec150_s2_tampered_checkpoint_sig_fails_full_verify_and_anchors() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_ledger_route_dec150_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let state = AppState::new_with_paths(
+            tmp.join("pub.db"),
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            tmp.join("static"),
+            web_dir,
+            String::from("test-salt"),
+            String::from("test-pepper"),
+            "test-seed-ledger-dec150",
+        )
+        .expect("AppState");
+
+        let _ = state
+            .oltp
+            .append_event("test_ev", "br-pe-recife", &json!({"ok": true}), None)
+            .await
+            .expect("append");
+        let wrong_kp = Arc::new(
+            HybridKeypair::from_seed_material("wrong-signer-dec150-s2").expect("wrong kp"),
+        );
+        let _cp = state
+            .oltp
+            .create_signed_checkpoint(None, Some(wrong_kp), None)
+            .await
+            .expect("wrong-signed cp");
+
+        let Json(full_ver) = ledger_verify_handler(
+            State(state.clone()),
+            Query(LedgerVerifyQuery { full: Some(true) }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("full verify");
+        assert_eq!(full_ver["checkpoint_signature_valid"], false);
+        assert_eq!(full_ver["valid"], false);
+
+        let Json(anchors_ver) = ledger_anchors_handler(State(state))
+            .await
+            .map_err(|e| e.0)
+            .expect("anchors");
+        assert_eq!(anchors_ver["checkpoint_signature_valid"], false);
+        assert_eq!(anchors_ver["ledger_valid"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

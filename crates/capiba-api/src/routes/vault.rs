@@ -111,25 +111,62 @@ pub async fn verify_vault_handler(
         verification.receipt_sha256,
         verification.ledger_seq,
     );
+    enum CustodyCheck {
+        Mirrored(u64, u64, u64),
+        LegacyAbsent,
+        Tampered(String),
+    }
+
     let custody = Arc::clone(&state.custody_ledger);
     let seal_id_owned = verification.seal_id.clone();
-    let custody_match = tokio::task::spawn_blocking(move || -> Option<(u64, u64, u64)> {
-        if let Ok(Some(rec)) = custody.lookup_vault_seal_record(&seal_id_owned)
-            && rec.payload == expected_payload.as_bytes()
-        {
-            return Some((rec.seq, rec.valid_ts, rec.tx_ts));
+    let custody_check = tokio::task::spawn_blocking(move || -> CustodyCheck {
+        match custody.lookup_vault_seal_record(&seal_id_owned) {
+            Ok(Some(rec)) => {
+                if rec.payload == expected_payload.as_bytes() {
+                    return CustodyCheck::Mirrored(rec.seq, rec.valid_ts, rec.tx_ts);
+                }
+                return CustodyCheck::Tampered(format!(
+                    "payload divergente no CustodyLedger (seq={})",
+                    rec.seq
+                ));
+            }
+            Err(err) => {
+                return CustodyCheck::Tampered(format!(
+                    "falha de integridade/HMAC ao consultar CustodyLedger: {err:?}"
+                ));
+            }
+            Ok(None) => {}
         }
-        if let Ok(heads) = custody.heads() {
-            let start = heads.control_active_seq.saturating_sub(2047).max(1);
-            for seq in (start..=heads.control_active_seq).rev() {
-                if let Ok(rec) = custody.read_control(seq)
-                    && rec.payload == expected_payload.as_bytes()
-                {
-                    return Some((rec.seq, rec.valid_ts, rec.tx_ts));
+        let heads = match custody.heads() {
+            Ok(h) => h,
+            Err(err) => {
+                return CustodyCheck::Tampered(format!(
+                    "falha ao ler cabeçalhos do CustodyLedger: {err:?}"
+                ));
+            }
+        };
+        let start = heads.control_active_seq.saturating_sub(2047).max(1);
+        let seal_marker = format!("seal_id={seal_id_owned}|");
+        for seq in (start..=heads.control_active_seq).rev() {
+            match custody.read_control(seq) {
+                Ok(rec) => {
+                    if rec.payload == expected_payload.as_bytes() {
+                        return CustodyCheck::Mirrored(rec.seq, rec.valid_ts, rec.tx_ts);
+                    }
+                    if String::from_utf8_lossy(&rec.payload).contains(&seal_marker) {
+                        return CustodyCheck::Tampered(format!(
+                            "registro no CustodyLedger diverge do recibo SQLite/PG (seq={seq})"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return CustodyCheck::Tampered(format!(
+                        "falha de integridade ao ler CustodyLedger seq={seq}: {err:?}"
+                    ));
                 }
             }
         }
-        None
+        CustodyCheck::LegacyAbsent
     })
     .await
     .map_err(|e| ApiError(StoreError::Crypto(format!("Falha de tarefa Custódia: {e}"))))?;
@@ -137,13 +174,143 @@ pub async fn verify_vault_handler(
     let mut out = serde_json::to_value(&verification)
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao serializar verificação: {e}"))))?;
     if let Some(obj) = out.as_object_mut() {
-        obj.insert(String::from("custody_mirrored"), Value::from(custody_match.is_some()));
-        if let Some((seq, vts, tts)) = custody_match {
-            obj.insert(String::from("custody_seq"), Value::from(seq));
-            obj.insert(String::from("custody_valid_ts"), Value::from(vts));
-            obj.insert(String::from("custody_tx_ts"), Value::from(tts));
+        match custody_check {
+            CustodyCheck::Mirrored(seq, vts, tts) => {
+                obj.insert(String::from("custody_mirrored"), Value::from(true));
+                obj.insert(String::from("custody_tampered"), Value::from(false));
+                obj.insert(String::from("custody_seq"), Value::from(seq));
+                obj.insert(String::from("custody_valid_ts"), Value::from(vts));
+                obj.insert(String::from("custody_tx_ts"), Value::from(tts));
+            }
+            CustodyCheck::LegacyAbsent => {
+                obj.insert(String::from("custody_mirrored"), Value::from(false));
+                obj.insert(String::from("custody_tampered"), Value::from(false));
+            }
+            CustodyCheck::Tampered(detail) => {
+                obj.insert(String::from("valid"), Value::from(false));
+                obj.insert(String::from("custody_mirrored"), Value::from(false));
+                obj.insert(String::from("custody_tampered"), Value::from(true));
+                let updated_reason = match obj.get("reason").and_then(Value::as_str) {
+                    Some(prev) => format!("{prev} Adulteração em custódia: {detail}."),
+                    None => format!("Adulteração em custódia: {detail}."),
+                };
+                obj.insert(String::from("reason"), Value::from(updated_reason));
+            }
         }
     }
 
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn dec150_vault_verify_preserves_legacy_absent_and_flags_custody_tamper() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_vault_route_dec150_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let state = AppState::new_with_paths(
+            tmp.join("pub.db"),
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            tmp.join("static"),
+            web_dir,
+            String::from("test-salt"),
+            String::from("test-pepper"),
+            "test-seed-vault-dec150",
+        )
+        .expect("AppState");
+
+        let author_sk = SigningKey::from_bytes(&[55_u8; 32]);
+        let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+        let mk_seal = |ev_ch: &str, nonce: &str| {
+            let ev_sha = ev_ch.repeat(64);
+            let msg = capiba_store::vault_repo::temporal_vault_sealing_message(
+                &ev_sha,
+                None,
+                "denuncia",
+                nonce,
+            );
+            let sig_hex = hex::encode(author_sk.sign(msg.as_bytes()).to_bytes());
+            SealVaultInput {
+                evidence_sha256: ev_sha,
+                territory_id: None,
+                category: String::from("denuncia"),
+                sealing_pubkey_hex: author_pk_hex.clone(),
+                sealing_signature_hex: sig_hex,
+                nonce: String::from(nonce),
+            }
+        };
+
+        // 1. Legacy seal in OLTP only (absent from CustodyLedger) preserves valid=true
+        let legacy_rec = state
+            .oltp
+            .seal_temporal_vault_evidence(Arc::clone(&state.keypair), &mk_seal("a", "n1"))
+            .await
+            .expect("legacy seal");
+        let Json(legacy_ver) =
+            verify_vault_handler(State(state.clone()), AxumPath(legacy_rec.seal_id.clone()))
+                .await
+                .map_err(|e| e.0)
+                .expect("verify legacy");
+        assert_eq!(legacy_ver["valid"], true);
+        assert_eq!(legacy_ver["custody_mirrored"], false);
+        assert_eq!(legacy_ver["custody_tampered"], false);
+
+        // 2. Seal with mismatching CustodyLedger payload forces valid=false & custody_tampered=true
+        let (st, Json(tamper_seal)) = seal_vault_handler(
+            State(state.clone()),
+            Json(SealVaultApiReq {
+                inner: SealVaultReq {
+                    evidence_sha256: "b".repeat(64),
+                    territory_id: None,
+                    category: String::from("denuncia"),
+                    sealing_pubkey_hex: author_pk_hex.clone(),
+                    sealing_signature_hex: hex::encode(
+                        author_sk
+                            .sign(
+                                capiba_store::vault_repo::temporal_vault_sealing_message(
+                                    &"b".repeat(64),
+                                    None,
+                                    "denuncia",
+                                    "n2",
+                                )
+                                .as_bytes(),
+                            )
+                            .to_bytes(),
+                    ),
+                    nonce: String::from("n2"),
+                },
+                valid_ts: Some(100),
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("seal vault ok");
+        assert_eq!(st, StatusCode::CREATED);
+        let seal_id = tamper_seal["seal_id"].as_str().unwrap().to_owned();
+        // Overwrite indexed custody entry with wrong payload for same seal_id
+        state
+            .custody_ledger
+            .append_control_indexed_vault_seal(&seal_id, 200, 200, b"tampered-payload")
+            .expect("overwrite mismatch");
+        let Json(tampered_ver) = verify_vault_handler(State(state), AxumPath(seal_id))
+            .await
+            .map_err(|e| e.0)
+            .expect("verify tampered");
+        assert_eq!(tampered_ver["valid"], false);
+        assert_eq!(tampered_ver["custody_mirrored"], false);
+        assert_eq!(tampered_ver["custody_tampered"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

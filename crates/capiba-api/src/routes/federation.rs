@@ -1282,6 +1282,19 @@ pub async fn emergency_lease_handler(
                             "EmergencyLease não encontrado na custódia.",
                         )))
                     })?;
+                if rt.metrics.local_halt_active.load(Ordering::Acquire)
+                    || rt.solar_watchdog.state() == SolarState::PreLvdShutdown
+                {
+                    return Err(ApiError(StoreError::Conflict(String::from(
+                        "Renovação de EmergencyLease bloqueada durante local_halt_active ou PreLvdShutdown.",
+                    ))));
+                }
+                const MAX_LEASE_SPAN_SECS: u64 = 30 * 86_400;
+                if new_sunset.saturating_sub(lease.issued_epoch) > MAX_LEASE_SPAN_SECS {
+                    return Err(ApiError(StoreError::BadRequest(format!(
+                        "Renovação de EmergencyLease excede o limite constitucional máximo de {MAX_LEASE_SPAN_SECS}s (30 dias)."
+                    ))));
+                }
                 lease
                     .renew_at_and_persist(now_epoch, new_sunset, &sig_arr, &rt.custody_ledger)
                     .map_err(ApiError::from)?;
@@ -1302,6 +1315,34 @@ pub async fn emergency_lease_handler(
                     )))
                 })?;
                 signed.verify(Some(now_epoch)).map_err(ApiError::from)?;
+                if rt.metrics.local_halt_active.load(Ordering::Acquire)
+                    || rt.solar_watchdog.state() == SolarState::PreLvdShutdown
+                {
+                    return Err(ApiError(StoreError::Conflict(String::from(
+                        "Emissão de EmergencyLease bloqueada durante local_halt_active ou PreLvdShutdown.",
+                    ))));
+                }
+                const MAX_LEASE_SPAN_SECS: u64 = 30 * 86_400;
+                const MIN_LEASE_COOLDOWN_SECS: u64 = 3_600;
+                if signed.lease.sunset_epoch.saturating_sub(signed.lease.issued_epoch)
+                    > MAX_LEASE_SPAN_SECS
+                {
+                    return Err(ApiError(StoreError::BadRequest(format!(
+                        "Duração de EmergencyLease excede o limite constitucional máximo de {MAX_LEASE_SPAN_SECS}s (30 dias)."
+                    ))));
+                }
+                let existing_leases = EmergencyLease::list_from_custody(&rt.custody_ledger)
+                    .map_err(ApiError::from)?;
+                for existing in &existing_leases {
+                    if existing.is_active(now_epoch)
+                        || signed.lease.issued_epoch
+                            < existing.sunset_epoch.saturating_add(MIN_LEASE_COOLDOWN_SECS)
+                    {
+                        return Err(ApiError(StoreError::Conflict(String::from(
+                            "Sobreposição de EmergencyLease ou cooldown mínimo de 1h ainda não transcorrido.",
+                        ))));
+                    }
+                }
                 signed
                     .lease
                     .issue_to_custody(&rt.custody_ledger)
@@ -1493,7 +1534,7 @@ pub async fn solar_reading_handler(
         let kappa_ppm = outcome.energy_kappa_scale_millionths.clamp(0, SCALE);
         let reserve_ppm = i64::try_from((SCALE as u64).saturating_sub(brownout)).unwrap_or(0);
         let (tts, ttr_eff, clocks_missing) = if outcome.state == SolarState::PreLvdShutdown {
-            (req.tts.unwrap_or(0), req.ttr_eff.unwrap_or(1), false)
+            (0, req.ttr_eff.unwrap_or(1).max(1), false)
         } else {
             match (req.tts, req.ttr_eff) {
                 (Some(t_s), Some(t_r)) => (t_s, t_r, false),
@@ -1541,6 +1582,7 @@ pub async fn solar_reading_handler(
             "local_emergency": {
                 "regime": format!("{regime:?}"),
                 "algedonic_halt": matches!(regime, StochRegime::AlgedonicHalt { .. }),
+                "care_vital_floor_breached": care_breached,
                 "partial_instrument": true,
                 "fleet_brownout_ratio_millionths": brownout,
             },
@@ -1790,6 +1832,121 @@ pub async fn federation_events_push_handler(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct ReopenLogApiReq {
+    pub action: Option<String>,
+    pub valid_ts: Option<u64>,
+    pub tx_ts: Option<u64>,
+    pub escrow_deposit: Option<u64>,
+    pub prior_control_seq: Option<u64>,
+    pub rationale: Option<String>,
+}
+
+/// `POST /api/federation/reopen-log` (protegida por mTLS P3):
+/// registra ou lista entradas imutáveis e assinadas (HMAC-SHA256 + escrow) de `REOPEN_LOG`.
+pub async fn reopen_log_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReopenLogApiReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let peer = require_mtls_for_p3(&state, &headers)?;
+    let federation = Arc::clone(&state.federation);
+
+    let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {
+        let rt = federation
+            .lock()
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+        let map_reopen_custody_err = |e: capiba_federation::CustodyError| -> ApiError {
+            use capiba_federation::CustodyError;
+            match e {
+                CustodyError::ZeroEscrow
+                | CustodyError::InvalidBitemporalOrder { .. }
+                | CustodyError::MissingRecord(_) => ApiError(StoreError::BadRequest(e.to_string())),
+                other => ApiError::from(FederationError::Custody(other)),
+            }
+        };
+        let action = req.action.as_deref().unwrap_or("list");
+        match action {
+            "list" => {
+                let heads = rt.custody_ledger.heads().map_err(map_reopen_custody_err)?;
+                let mut entries = Vec::with_capacity(heads.reopen_total as usize);
+                for seq in 1..=heads.reopen_total {
+                    let rec = rt
+                        .custody_ledger
+                        .read_reopen(seq)
+                        .map_err(map_reopen_custody_err)?;
+                    entries.push(json!({
+                        "seq": rec.seq,
+                        "valid_ts": rec.valid_ts,
+                        "tx_ts": rec.tx_ts,
+                        "escrow_deposit": rec.escrow_deposit,
+                        "prior_control_seq": rec.prior_control_seq,
+                        "prior_control_hash": hex::encode(rec.prior_control_hash),
+                        "prev_seq": rec.prev_seq,
+                        "prev_hash": hex::encode(rec.prev_hash),
+                        "rationale": String::from_utf8_lossy(&rec.rationale),
+                        "seal_hash": hex::encode(rec.seal_hash),
+                    }));
+                }
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "entries": entries,
+                        "reopen_total": heads.reopen_total,
+                        "mtls_peer": peer,
+                    }),
+                ))
+            }
+            "append" => {
+                let now_ts = unix_now_secs();
+                let valid_ts = req.valid_ts.unwrap_or(now_ts);
+                let tx_ts = req.tx_ts.unwrap_or(now_ts);
+                let escrow_deposit = req.escrow_deposit.unwrap_or(0);
+                let prior_control_seq = req.prior_control_seq.unwrap_or(0);
+                let rationale = req.rationale.as_deref().unwrap_or("").trim();
+                let rec = rt
+                    .custody_ledger
+                    .append_counter_inductive_reopen(
+                        valid_ts,
+                        tx_ts,
+                        escrow_deposit,
+                        prior_control_seq,
+                        rationale.as_bytes(),
+                    )
+                    .map_err(map_reopen_custody_err)?;
+                let heads = rt.custody_ledger.heads().map_err(map_reopen_custody_err)?;
+                Ok((
+                    StatusCode::CREATED,
+                    json!({
+                        "appended": true,
+                        "reopen_total": heads.reopen_total,
+                        "entry": {
+                            "seq": rec.seq,
+                            "valid_ts": rec.valid_ts,
+                            "tx_ts": rec.tx_ts,
+                            "escrow_deposit": rec.escrow_deposit,
+                            "prior_control_seq": rec.prior_control_seq,
+                            "prior_control_hash": hex::encode(rec.prior_control_hash),
+                            "prev_seq": rec.prev_seq,
+                            "prev_hash": hex::encode(rec.prev_hash),
+                            "rationale": String::from_utf8_lossy(&rec.rationale),
+                            "seal_hash": hex::encode(rec.seal_hash),
+                        },
+                        "mtls_peer": peer,
+                    }),
+                ))
+            }
+            other => Err(ApiError(StoreError::BadRequest(format!(
+                "Ação reopen-log inválida '{other}'; esperado: append | list."
+            )))),
+        }
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??;
+
+    Ok((status, Json(out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2020,13 +2177,192 @@ mod tests {
             .expect("first low solar reading debounces to conserve");
         assert_eq!(lvd_res_1["watchdog"]["state"], "conserve");
 
-        let Json(lvd_res) = solar_reading_handler(State(lvd_state), h2, Json(req_lvd))
-            .await
+        let Json(lvd_res) = solar_reading_handler(
+            State(lvd_state.clone()),
+            h2.clone(),
+            Json(req_lvd.clone()),
+        )
+        .await
             .map_err(|e| e.0)
             .expect("second consecutive low solar reading enters pre-lvd shutdown");
         assert_eq!(lvd_res["watchdog"]["state"], "pre_lvd_shutdown");
         assert_eq!(lvd_res["local_emergency"]["algedonic_halt"], true);
+        assert_eq!(
+            lvd_res["local_emergency"]["care_vital_floor_breached"],
+            false
+        );
 
+        // DEC-144: Caller trying to suppress PreLvdShutdown via large req.tts must still halt
+        let mut req_suppress = req_lvd.clone();
+        req_suppress.tts = Some(999_999);
+        req_suppress.ttr_eff = Some(10);
+        let Json(sup_res) =
+            solar_reading_handler(State(lvd_state.clone()), h2.clone(), Json(req_suppress))
+                .await
+                .map_err(|e| e.0)
+                .expect("suppress attempt in pre-lvd");
+        assert_eq!(sup_res["watchdog"]["state"], "pre_lvd_shutdown");
+        assert_eq!(sup_res["local_emergency"]["algedonic_halt"], true);
+
+        // DEC-131 & DEC-147: EmergencyLease refused during PreLvdShutdown/halt, span > 30d rejected, reopen-log works
+        use ed25519_dalek::SigningKey;
+        let now_ep = unix_now_secs();
+        let cust_sk = SigningKey::from_bytes(&[71_u8; 32]);
+        let forum_sk = SigningKey::from_bytes(&[72_u8; 32]);
+        let lease_ok = EmergencyLease::new(
+            [0x11_u8; 32],
+            now_ep,
+            now_ep + 300,
+            1,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("lease");
+        let signed_ok = SignedEmergencyLease::sign(lease_ok, &cust_sk, &forum_sk).expect("sig");
+        let err_halt = emergency_lease_handler(
+            State(lvd_state.clone()),
+            h2.clone(),
+            Json(EmergencyLeaseApiReq {
+                action: Some(String::from("issue")),
+                signed_lease: Some(signed_ok),
+                now_epoch: Some(now_ep),
+                lease_id_hex: None,
+                new_sunset_epoch: None,
+                external_counter_sig_hex: None,
+            }),
+        )
+        .await
+        .expect_err("lease during PreLvdShutdown/halt must fail");
+        assert!(matches!(err_halt.0, StoreError::Conflict(_)));
+
+        let (reopen_state, reopen_tmp) = make_test_state("reopen_dec131");
+        let rh = HeaderMap::new();
+        let _ = reopen_state
+            .federation
+            .lock()
+            .expect("lock")
+            .custody_ledger
+            .append_control(10, 10, b"ctrl-1")
+            .expect("append control");
+        let (st_app, Json(res_app)) = reopen_log_handler(
+            State(reopen_state.clone()),
+            rh.clone(),
+            Json(ReopenLogApiReq {
+                action: Some(String::from("append")),
+                valid_ts: Some(100),
+                tx_ts: Some(100),
+                escrow_deposit: Some(500),
+                prior_control_seq: Some(1),
+                rationale: Some(String::from("DEC-131 audit test")),
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("reopen append");
+        assert_eq!(st_app, StatusCode::CREATED);
+        assert_eq!(res_app["reopen_total"], 1);
+        let (st_lst, Json(res_lst)) = reopen_log_handler(
+            State(reopen_state.clone()),
+            rh,
+            Json(ReopenLogApiReq {
+                action: Some(String::from("list")),
+                valid_ts: None,
+                tx_ts: None,
+                escrow_deposit: None,
+                prior_control_seq: None,
+                rationale: None,
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("reopen list");
+        assert_eq!(st_lst, StatusCode::OK);
+        assert_eq!(res_lst["reopen_total"], 1);
+        assert_eq!(res_lst["entries"].as_array().unwrap().len(), 1);
+
+        // DEC-147: > 30d lease span rejected; cooldown violation rejected on second lease
+        let mut non_halt_state = reopen_state;
+        non_halt_state.mtls.mtls_required = false;
+        let lease_31d = EmergencyLease::new(
+            [0x22_u8; 32],
+            now_ep,
+            now_ep + 31 * 86_400,
+            1,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("31d lease");
+        let signed_31d = SignedEmergencyLease::sign(lease_31d, &cust_sk, &forum_sk).expect("sig");
+        let err_span = emergency_lease_handler(
+            State(non_halt_state.clone()),
+            HeaderMap::new(),
+            Json(EmergencyLeaseApiReq {
+                action: Some(String::from("issue")),
+                signed_lease: Some(signed_31d),
+                now_epoch: Some(now_ep),
+                lease_id_hex: None,
+                new_sunset_epoch: None,
+                external_counter_sig_hex: None,
+            }),
+        )
+        .await
+        .expect_err("31d span must fail");
+        assert!(matches!(err_span.0, StoreError::BadRequest(_)));
+
+        let lease_1 = EmergencyLease::new(
+            [0x23_u8; 32],
+            now_ep,
+            now_ep + 600,
+            1,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("l1");
+        let signed_1 = SignedEmergencyLease::sign(lease_1, &cust_sk, &forum_sk).expect("s1");
+        let (st1, _) = emergency_lease_handler(
+            State(non_halt_state.clone()),
+            HeaderMap::new(),
+            Json(EmergencyLeaseApiReq {
+                action: Some(String::from("issue")),
+                signed_lease: Some(signed_1),
+                now_epoch: Some(now_ep),
+                lease_id_hex: None,
+                new_sunset_epoch: None,
+                external_counter_sig_hex: None,
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("l1 ok");
+        assert_eq!(st1, StatusCode::CREATED);
+
+        let lease_2 = EmergencyLease::new(
+            [0x24_u8; 32],
+            now_ep + 700,
+            now_ep + 1_200,
+            1,
+            cust_sk.verifying_key().to_bytes(),
+            forum_sk.verifying_key().to_bytes(),
+        )
+        .expect("l2");
+        let signed_2 = SignedEmergencyLease::sign(lease_2, &cust_sk, &forum_sk).expect("s2");
+        let err_cd = emergency_lease_handler(
+            State(non_halt_state),
+            HeaderMap::new(),
+            Json(EmergencyLeaseApiReq {
+                action: Some(String::from("issue")),
+                signed_lease: Some(signed_2),
+                now_epoch: Some(now_ep + 750),
+                lease_id_hex: None,
+                new_sunset_epoch: None,
+                external_counter_sig_hex: None,
+            }),
+        )
+        .await
+        .expect_err("cooldown breach must fail");
+        assert!(matches!(err_cd.0, StoreError::Conflict(_)));
+
+        let _ = std::fs::remove_dir_all(&reopen_tmp);
         let _ = std::fs::remove_dir_all(&lvd_tmp);
     }
 }

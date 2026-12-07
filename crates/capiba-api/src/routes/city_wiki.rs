@@ -148,6 +148,14 @@ pub struct SurfaceVitalWiki {
     pub score_ppm: Option<i64>,
     pub score_pct: Option<f64>,
     pub is_binding: bool,
+    #[serde(default)]
+    pub olc_calibrated: bool,
+    #[serde(default)]
+    pub binding_axis_inconclusive: bool,
+    #[serde(default)]
+    pub floor_breached: bool,
+    #[serde(default)]
+    pub in_threshold_penumbra: bool,
     pub critical_vital_alert: bool,
     #[serde(default)]
     pub coordinates_fallback: bool,
@@ -176,6 +184,14 @@ pub struct SurfaceEpistemicWiki {
     pub score_ppm: Option<i64>,
     pub score_pct: Option<f64>,
     pub is_binding: bool,
+    #[serde(default)]
+    pub olc_calibrated: bool,
+    #[serde(default)]
+    pub binding_axis_inconclusive: bool,
+    #[serde(default)]
+    pub floor_breached: bool,
+    #[serde(default)]
+    pub in_threshold_penumbra: bool,
     pub opacity_alert: bool,
     pub blind_spot_warning: bool,
     pub foundation_date: Option<String>,
@@ -193,6 +209,14 @@ pub struct SurfaceGovernanceWiki {
     pub score_ppm: Option<i64>,
     pub score_pct: Option<f64>,
     pub is_binding: bool,
+    #[serde(default)]
+    pub olc_calibrated: bool,
+    #[serde(default)]
+    pub binding_axis_inconclusive: bool,
+    #[serde(default)]
+    pub floor_breached: bool,
+    #[serde(default)]
+    pub in_threshold_penumbra: bool,
     pub economy: WikiNarrativeSection,
     pub culture: WikiNarrativeSection,
     pub economic_and_fiscal_metrics: BTreeMap<String, Value>,
@@ -2772,7 +2796,29 @@ pub async fn territory_wiki_handler(
         });
     }
 
-    let binding_axis = oi_opt.as_ref().and_then(|o| o.binding_axis.as_deref());
+    let olc_calibrated = oi_opt.as_ref().is_some_and(|o| o.olc_calibrated);
+    let binding_axis_inconclusive = oi_opt
+        .as_ref()
+        .is_some_and(|o| o.binding_axis_inconclusive);
+    let binding_axis = oi_opt
+        .as_ref()
+        .filter(|o| !o.binding_axis_inconclusive)
+        .and_then(|o| o.binding_axis.as_deref());
+    let axis_floor_breached = |axis: &str, score: Option<i64>| -> bool {
+        score.is_some_and(|v| v < 500_000)
+            || oi_opt
+                .as_ref()
+                .is_some_and(|o| o.independently_breached_axes.iter().any(|a| a == axis))
+    };
+    let axis_penumbra = |axis: &str| -> bool {
+        let prefix = format!("{axis}:");
+        oi_opt
+            .as_ref()
+            .is_some_and(|o| o.threshold_penumbra_axes.iter().any(|p| p.starts_with(&prefix)))
+    };
+    let s_vital_ppm = oi_opt.as_ref().and_then(|o| o.s_vital_ppm);
+    let s_epi_ppm = oi_opt.as_ref().and_then(|o| o.s_epi_ppm);
+    let s_gov_ppm = oi_opt.as_ref().and_then(|o| o.s_gov_ppm);
     let resp = CityWikiResponse {
         requested_territory_id: info.requested_territory_id,
         municipality_id: info.municipality_id,
@@ -2791,9 +2837,13 @@ pub async fn territory_wiki_handler(
         generated_at: now_utc.to_rfc3339(),
         surfaces: CityWikiSurfaces {
             vital: SurfaceVitalWiki {
-                score_ppm: oi_opt.as_ref().and_then(|o| o.s_vital_ppm),
+                score_ppm: s_vital_ppm,
                 score_pct: oi_opt.as_ref().and_then(|o| o.s_vital_pct),
                 is_binding: binding_axis == Some("vital"),
+                olc_calibrated,
+                binding_axis_inconclusive,
+                floor_breached: axis_floor_breached("vital", s_vital_ppm),
+                in_threshold_penumbra: axis_penumbra("vital"),
                 critical_vital_alert: oi_opt.as_ref().is_some_and(|o| o.critical_vital_alert),
                 coordinates_fallback: info.is_capital_fallback,
                 coordinates_source: String::from(info.coordinates_source),
@@ -2815,9 +2865,13 @@ pub async fn territory_wiki_handler(
                 surface_implications: vital_implications,
             },
             epistemic: SurfaceEpistemicWiki {
-                score_ppm: oi_opt.as_ref().and_then(|o| o.s_epi_ppm),
+                score_ppm: s_epi_ppm,
                 score_pct: oi_opt.as_ref().and_then(|o| o.s_epi_pct),
                 is_binding: binding_axis == Some("epistemic"),
+                olc_calibrated,
+                binding_axis_inconclusive,
+                floor_breached: axis_floor_breached("epistemic", s_epi_ppm),
+                in_threshold_penumbra: axis_penumbra("epistemic"),
                 opacity_alert: oi_opt.as_ref().is_some_and(|o| o.opacity_alert),
                 blind_spot_warning: oi_opt
                     .as_ref()
@@ -2846,9 +2900,13 @@ pub async fn territory_wiki_handler(
                 surface_implications: epistemic_implications,
             },
             governance: SurfaceGovernanceWiki {
-                score_ppm: oi_opt.as_ref().and_then(|o| o.s_gov_ppm),
+                score_ppm: s_gov_ppm,
                 score_pct: oi_opt.as_ref().and_then(|o| o.s_gov_pct),
                 is_binding: binding_axis == Some("governance"),
+                olc_calibrated,
+                binding_axis_inconclusive,
+                floor_breached: axis_floor_breached("governance", s_gov_ppm),
+                in_threshold_penumbra: axis_penumbra("governance"),
                 economy: economy_section,
                 culture: culture_section,
                 economic_and_fiscal_metrics,
