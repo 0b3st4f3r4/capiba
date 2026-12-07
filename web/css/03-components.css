@@ -1122,8 +1122,7 @@ dialog.modal-dialog-native.omnibox-dialog {
   margin: 0;
   border: 0;
   padding: 1.5rem;
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(4px);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
   opacity: 1;
   transition: opacity 0.2s ease;
 }
