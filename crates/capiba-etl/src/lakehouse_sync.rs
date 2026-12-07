@@ -1202,6 +1202,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 unavailable_sources,
                 measured_zero_sources,
                 inapplicable_sources,
+                ..OfficialOutcomeInput::default()
             });
             (
                 score.s_epi_ppm,

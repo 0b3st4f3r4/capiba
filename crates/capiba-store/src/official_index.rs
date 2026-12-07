@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use capiba_core::reputation::{
     AxisBand, LoaFunctionExecution, MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput,
     OfficialOutcomeScore, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
-    SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, compute_loa_material_floor,
-    compute_official_outcome_index, evaluate_triad_bands,
+    SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, adaptive_uncertainty_half_width_ppm,
+    compute_loa_material_floor, compute_official_outcome_index, evaluate_triad_bands,
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
+use crate::comparison_repo::classify_population_size_tier;
 use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
 use crate::routing_repo::get_territory_ancestry;
@@ -198,6 +199,16 @@ pub struct OfficialOutcomeIndicatorsOut {
     #[serde(default)]
     pub cnes_ambulatory_hours: Option<f64>,
     #[serde(default)]
+    pub infant_mortality_smoothed_rate: Option<f64>,
+    #[serde(default)]
+    pub infant_mortality_pooled_years_n: Option<u32>,
+    #[serde(default)]
+    pub vital_uncertainty_hw_ppm: Option<i64>,
+    #[serde(default)]
+    pub epistemic_uncertainty_hw_ppm: Option<i64>,
+    #[serde(default)]
+    pub governance_uncertainty_hw_ppm: Option<i64>,
+    #[serde(default)]
     pub low_stability_flags: Vec<String>,
     #[serde(default)]
     pub indicator_vintages: BTreeMap<String, IndicatorVintageOut>,
@@ -319,6 +330,7 @@ pub(crate) struct LatestLoaSummary {
     pub(crate) functions: Vec<(String, i64, i64, String)>,
 }
 
+#[derive(Default)]
 pub(crate) struct OfficialBundleInputs {
     pub(crate) raw_indicators: BTreeMap<String, RawIndicatorValue>,
     pub(crate) loa: LatestLoaSummary,
@@ -334,6 +346,130 @@ pub(crate) struct OfficialBundleInputs {
     pub(crate) blind_spot_pop_total_x10000: Option<i64>,
     pub(crate) blind_spot_axis_b_ingested: i64,
     pub(crate) blind_spot_axis_b_truncated: i64,
+    pub(crate) mortality_multiyear_series: Vec<(i64, i64)>,
+    pub(crate) peer_prior_infant_mortality_x100: Option<i64>,
+}
+
+/// Computes Poisson-Gamma Empirical Bayes posterior infant mortality (`x100` deaths per 1k live births)
+/// over 3–5 recent years shrunk toward the peer-group prior when `live_births_n < 100` (`EVO-B14`).
+#[must_use]
+pub fn empirical_bayes_infant_mortality_x100(
+    series: &[(i64, i64)],
+    peer_prior_x100: Option<i64>,
+    prior_births_weight: i64,
+) -> Option<i64> {
+    let window: Vec<(i64, i64)> = series
+        .iter()
+        .copied()
+        .filter(|&(rate, births)| rate >= 0 && births > 0)
+        .take(5)
+        .collect();
+    if window.len() < 3 {
+        return None;
+    }
+    let total_births: i64 = window.iter().map(|(_, b)| *b).sum();
+    if total_births <= 0 {
+        return None;
+    }
+    let obs_weighted: f64 = window
+        .iter()
+        .map(|&(rate, births)| (rate as f64) * (births as f64))
+        .sum();
+    if let Some(prior) = peer_prior_x100
+        && prior >= 0
+        && prior_births_weight > 0
+    {
+        let w = prior_births_weight as f64;
+        let posterior = ((prior as f64) * w + obs_weighted) / (w + (total_births as f64));
+        return Some(posterior.round().max(0.0) as i64);
+    }
+    if total_births >= 100 {
+        let pooled = obs_weighted / (total_births as f64);
+        return Some(pooled.round().max(0.0) as i64);
+    }
+    None
+}
+
+pub(crate) fn extract_mortality_multiyear_series(rows: &[(String, i64, i64)]) -> Vec<(i64, i64)> {
+    let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
+    #[derive(Default)]
+    struct YearAcc {
+        rate_x10000: Option<i64>,
+        sinasc_x10000: Option<i64>,
+        nascidos_x10000: Option<i64>,
+        reg_civil_x10000: Option<i64>,
+    }
+    let mut by_year: BTreeMap<i64, YearAcc> = BTreeMap::new();
+    for (key, val_x10000, yr) in rows {
+        let entry = by_year.entry(*yr).or_default();
+        match key.as_str() {
+            "taxa_mortalidade_infantil" => {
+                entry.rate_x10000.get_or_insert(*val_x10000);
+            }
+            "sinasc_nascidos_vivos" => {
+                entry.sinasc_x10000.get_or_insert(*val_x10000);
+            }
+            "nascidos_vivos" => {
+                entry.nascidos_x10000.get_or_insert(*val_x10000);
+            }
+            "registro_civil_nascidos_vivos" => {
+                entry.reg_civil_x10000.get_or_insert(*val_x10000);
+            }
+            _ => {}
+        }
+    }
+    by_year
+        .into_iter()
+        .rev()
+        .filter_map(|(_, acc)| {
+            let rate = div_round(acc.rate_x10000?, 100);
+            let births_x10000 = acc
+                .sinasc_x10000
+                .or(acc.nascidos_x10000)
+                .or(acc.reg_civil_x10000)?;
+            let births = (births_x10000 + 5_000) / 10_000;
+            (rate >= 0 && births > 0).then_some((rate, births))
+        })
+        .take(5)
+        .collect()
+}
+
+pub(crate) fn select_peer_mortality_prior_x100(
+    target_pop: Option<i64>,
+    peers: &[(Option<i64>, i64)],
+) -> Option<i64> {
+    let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
+    let target_tier = target_pop.map(classify_population_size_tier);
+    let mut tier_vals: Vec<i64> = Vec::new();
+    let mut all_vals: Vec<i64> = Vec::new();
+    for &(peer_pop_opt, rate_x10000) in peers {
+        if rate_x10000 < 0 {
+            continue;
+        }
+        let rate_x100 = div_round(rate_x10000, 100);
+        all_vals.push(rate_x100);
+        if let (Some(tt), Some(pp)) = (target_tier, peer_pop_opt)
+            && pp > 0
+            && classify_population_size_tier(pp) == tt
+        {
+            tier_vals.push(rate_x100);
+        }
+    }
+    let chosen = if tier_vals.len() >= 3 {
+        &mut tier_vals
+    } else {
+        &mut all_vals
+    };
+    if chosen.is_empty() {
+        return None;
+    }
+    chosen.sort_unstable();
+    let mid = chosen.len() / 2;
+    if chosen.len() % 2 == 1 {
+        Some(chosen[mid])
+    } else {
+        Some((chosen[mid - 1] + chosen[mid]) / 2)
+    }
 }
 
 /// Resolves the indicator inheritance chain capped at the municipality level, plus the
@@ -1109,18 +1245,62 @@ pub(crate) fn assemble_official_outcome_bundle(
         }
     };
 
+    let esf_teams_per_10k_x100 = match (esf_teams_n, pop_total) {
+        (Some(esf), Some(pop)) if esf >= 0 && pop > 0 => {
+            i64::try_from((i128::from(esf) * 1_000_000) / i128::from(pop)).ok()
+        }
+        _ => None,
+    };
+    let sus_beds_per_1k_x100 = match (sus_beds_n, pop_total) {
+        (Some(beds), Some(pop)) if beds >= 0 && pop > 0 => {
+            i64::try_from((i128::from(beds) * 100_000) / i128::from(pop)).ok()
+        }
+        _ => None,
+    };
+    let amb_hours_x10000 = raw_val("cnes_carga_horaria_amb_h").filter(|&v| v >= 0);
+    let cnes_ambulatory_hours_per_10k_x100 = match (amb_hours_x10000, pop_total) {
+        (Some(amb), Some(pop)) if pop > 0 => {
+            i64::try_from((i128::from(amb) * 100) / i128::from(pop)).ok()
+        }
+        _ => None,
+    };
+    let enrolled_per_100_youth_x100 = match (enrolled_students_basic_n, pop_youth) {
+        (Some(enr), Some(y)) if enr >= 0 && y > 0 => {
+            i64::try_from((i128::from(enr) * 10_000) / i128::from(y)).ok()
+        }
+        _ => None,
+    };
+
+    let small_births = live_births_n.is_some_and(|b| b < 100);
+    let infant_mortality_smoothed_x100 = if small_births {
+        empirical_bayes_infant_mortality_x100(
+            &inputs.mortality_multiyear_series,
+            inputs.peer_prior_infant_mortality_x100,
+            100,
+        )
+    } else {
+        None
+    };
+    let infant_mortality_pooled_years_n = (small_births && infant_mortality_smoothed_x100.is_some())
+        .then(|| u32::try_from(inputs.mortality_multiyear_series.len().min(5)).unwrap_or(5));
+
     let core_input = OfficialOutcomeInput {
         ideb_anos_iniciais_x10: ideb_early_x10000.map(|v| div_round(v, 1_000)),
         ideb_anos_finais_x10: ideb_late_x10000.map(|v| div_round(v, 1_000)),
         ideb_anos_iniciais_target_x10: Some(ideb_early_target_x10),
         ideb_anos_finais_target_x10: Some(ideb_late_target_x10),
         infant_mortality_x100: infant_mort_x10000.map(|v| div_round(v, 100)),
-        small_live_births_lt_100: live_births_n.is_some_and(|b| b < 100),
+        infant_mortality_smoothed_x100,
+        small_live_births_lt_100: small_births,
         sanitation_pct_x10: sanitation_pct_x10000.map(|v| div_round(v, 1_000)),
         literacy_pct_x10: literacy_pct_x10000.map(|v| div_round(v, 1_000)),
         loa_execution_ppm: effective_loa_ppm,
         cnes_per_100k_x100,
+        esf_teams_per_10k_x100,
+        sus_beds_per_1k_x100,
+        cnes_ambulatory_hours_per_10k_x100,
         schools_per_10k_youth_x100,
+        enrolled_per_100_youth_x100,
         official_provenance_coverage_ppm,
         pncp_transparency_ppm,
         cultural_sports_per_100k_x100,
@@ -1147,7 +1327,7 @@ pub(crate) fn assemble_official_outcome_bundle(
     if pop_total.is_some_and(|p| p < 5_000) {
         low_stability_flags.push(String::from("small_population_lt_5k"));
     }
-    if live_births_n.is_some_and(|b| b < 100) {
+    if small_births {
         low_stability_flags.push(String::from("small_live_births_lt_100"));
     }
     if inputs.blind_spot_signals_count < 10 {
@@ -1155,34 +1335,98 @@ pub(crate) fn assemble_official_outcome_bundle(
     }
 
     let small_pop = pop_total.is_some_and(|p| p < 5_000);
-    let small_births = live_births_n.is_some_and(|b| b < 100);
+    let cnes_flagged = inputs
+        .prov_by_source
+        .get("cnes_datasus")
+        .is_some_and(|p| p.is_provisional || p.is_truncated);
+    let inep_flagged = inputs
+        .prov_by_source
+        .get("inep_censo_escolar")
+        .is_some_and(|p| p.is_provisional || p.is_truncated);
+    let pncp_flagged = inputs
+        .prov_by_source
+        .get("pncp_contracts")
+        .is_some_and(|p| p.is_provisional || p.is_truncated);
+
     let vital_uncertain = small_pop
         || small_births
         || raw_is_prov("taxa_mortalidade_infantil")
         || raw_is_prov("saneamento_adequado_pct")
-        || inputs
-            .prov_by_source
-            .get("cnes_datasus")
-            .is_some_and(|p| p.is_provisional || p.is_truncated);
+        || cnes_flagged;
     let epi_uncertain = small_pop
         || raw_is_prov("ideb_anos_iniciais")
         || raw_is_prov("ideb_anos_finais")
         || raw_is_prov("taxa_alfabetizacao_pct")
-        || inputs
-            .prov_by_source
-            .get("inep_censo_escolar")
-            .is_some_and(|p| p.is_provisional || p.is_truncated);
+        || inep_flagged;
     let gov_uncertain = small_pop
         || inputs.loa.is_provisional
         || inputs.loa.budget_basis.as_deref() == Some("dca_committed")
-        || inputs
-            .prov_by_source
-            .get("pncp_contracts")
-            .is_some_and(|p| p.is_provisional || p.is_truncated);
+        || pncp_flagged;
+
+    let mut vital_deffs: Vec<i64> = Vec::new();
+    if raw_is_prov("taxa_mortalidade_infantil") {
+        vital_deffs.push(1_250_000);
+    }
+    if raw_is_prov("saneamento_adequado_pct") {
+        vital_deffs.push(1_250_000);
+    }
+    if cnes_flagged {
+        vital_deffs.push(1_250_000);
+    }
+    if vital_deffs.is_empty() {
+        vital_deffs.push(1_000_000);
+    }
+
+    let mut epi_deffs: Vec<i64> = Vec::new();
+    if raw_is_prov("ideb_anos_iniciais") {
+        epi_deffs.push(1_250_000);
+    }
+    if raw_is_prov("ideb_anos_finais") {
+        epi_deffs.push(1_250_000);
+    }
+    if raw_is_prov("taxa_alfabetizacao_pct") {
+        epi_deffs.push(1_250_000);
+    }
+    if inep_flagged {
+        epi_deffs.push(1_250_000);
+    }
+    if epi_deffs.is_empty() {
+        epi_deffs.push(1_000_000);
+    }
+
+    let mut gov_deffs: Vec<i64> = Vec::new();
+    if inputs.loa.is_provisional {
+        gov_deffs.push(1_250_000);
+    }
+    if inputs.loa.budget_basis.as_deref() == Some("dca_committed") {
+        gov_deffs.push(1_250_000);
+    }
+    if pncp_flagged {
+        gov_deffs.push(1_250_000);
+    }
+    if gov_deffs.is_empty() {
+        gov_deffs.push(1_000_000);
+    }
+
+    let vital_n = if small_births {
+        live_births_n.filter(|&b| b > 0).or(pop_total).unwrap_or(10_000)
+    } else {
+        pop_total.unwrap_or(10_000)
+    };
+    let epi_n = enrolled_students_basic_n
+        .filter(|&n| n > 0)
+        .or(pop_youth)
+        .or(pop_total)
+        .unwrap_or(10_000);
+    let gov_n = pop_total.unwrap_or(10_000);
+
+    let vital_hw_adaptive = adaptive_uncertainty_half_width_ppm(vital_n, &vital_deffs);
+    let epi_hw_adaptive = adaptive_uncertainty_half_width_ppm(epi_n, &epi_deffs);
+    let gov_hw_adaptive = adaptive_uncertainty_half_width_ppm(gov_n, &gov_deffs);
 
     let mut bands = Vec::with_capacity(3);
     if let Some(v) = score.s_vital_ppm {
-        let hw = if vital_uncertain { 50_000 } else { 0 };
+        let hw = if vital_uncertain { vital_hw_adaptive } else { 0 };
         bands.push(AxisBand {
             axis: "vital",
             lo_ppm: v.saturating_sub(hw).max(0),
@@ -1191,7 +1435,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         });
     }
     if let Some(e) = score.s_epi_ppm {
-        let hw = if epi_uncertain { 50_000 } else { 0 };
+        let hw = if epi_uncertain { epi_hw_adaptive } else { 0 };
         bands.push(AxisBand {
             axis: "epistemic",
             lo_ppm: e.saturating_sub(hw).max(0),
@@ -1200,7 +1444,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         });
     }
     if let Some(g) = score.s_gov_ppm {
-        let hw = if gov_uncertain { 50_000 } else { 0 };
+        let hw = if gov_uncertain { gov_hw_adaptive } else { 0 };
         bands.push(AxisBand {
             axis: "governance",
             lo_ppm: g.saturating_sub(hw).max(0),
@@ -1322,6 +1566,12 @@ pub(crate) fn assemble_official_outcome_bundle(
             sus_beds_n,
             esf_teams_n,
             cnes_ambulatory_hours: x10000_to_f64(raw_val("cnes_carga_horaria_amb_h")),
+            infant_mortality_smoothed_rate: infant_mortality_smoothed_x100
+                .map(|v| round_2dp((v as f64) / 100.0)),
+            infant_mortality_pooled_years_n,
+            vital_uncertainty_hw_ppm: score.s_vital_ppm.map(|_| vital_hw_adaptive),
+            epistemic_uncertainty_hw_ppm: score.s_epi_ppm.map(|_| epi_hw_adaptive),
+            governance_uncertainty_hw_ppm: score.s_gov_ppm.map(|_| gov_hw_adaptive),
             low_stability_flags,
             indicator_vintages,
         },
@@ -1427,6 +1677,60 @@ pub(crate) fn compute_official_outcome_bundle(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    let mut mort_stmt = conn.prepare(
+        "SELECT metric_key, metric_value_x10000, reference_year
+         FROM territory_indicators
+         WHERE territory_id = ?1
+           AND metric_key IN ('taxa_mortalidade_infantil', 'sinasc_nascidos_vivos', 'nascidos_vivos', 'registro_civil_nascidos_vivos')
+         ORDER BY reference_year DESC, updated_at DESC, id DESC",
+    )?;
+    let mort_rows: Vec<(String, i64, i64)> = mort_stmt
+        .query_map([&prov_and_loa_tid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mortality_multiyear_series = extract_mortality_multiyear_series(&mort_rows);
+
+    let uf_parent_opt: Option<String> = conn
+        .query_row(
+            "SELECT parent_id FROM territories WHERE id = ?1",
+            [&prov_and_loa_tid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let target_pop = pop_total_x10000.map(|v| (v + 5_000) / 10_000).filter(|&p| p > 0);
+    let peer_prior_infant_mortality_x100 = if let Some(ref uf_tid) = uf_parent_opt
+        && mortality_multiyear_series.len() >= 3
+    {
+        let mut peer_stmt = conn.prepare(
+            "SELECT
+                (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
+                 WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
+                 ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
+                (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
+                 WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
+                 ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
+             FROM territories t
+             WHERE t.parent_id = ?1 AND t.level = 'municipality' AND t.id != ?2",
+        )?;
+        let peer_rows: Vec<(Option<i64>, i64)> = peer_stmt
+            .query_map(params![uf_tid, &prov_and_loa_tid], |r| {
+                let p_opt: Option<i64> = r.get(0)?;
+                let m_opt: Option<i64> = r.get(1)?;
+                Ok((p_opt.map(|p| (p + 5_000) / 10_000), m_opt))
+            })?
+            .filter_map(|res| match res {
+                Ok((p, Some(m))) => Some(Ok((p, m))),
+                Ok((_, None)) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        select_peer_mortality_prior_x100(target_pop, &peer_rows)
+    } else {
+        None
+    };
+
     Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
         raw_indicators,
         loa,
@@ -1442,6 +1746,8 @@ pub(crate) fn compute_official_outcome_bundle(
         blind_spot_pop_total_x10000: pop_total_x10000,
         blind_spot_axis_b_ingested: axis_b_ingested,
         blind_spot_axis_b_truncated: axis_b_truncated,
+        mortality_multiyear_series,
+        peer_prior_infant_mortality_x100,
     }))
 }
 
@@ -1646,5 +1952,143 @@ mod tests {
         assert_eq!(solv.rgf_personnel_expense_rcl_pct, Some(48.25));
         assert_eq!(solv.siconfi_dca_cash_equivalents_brl, Some(1_500_000.0));
         assert!(solv.mixed_fiscal_vintages);
+    }
+
+    #[test]
+    fn empirical_bayes_pools_small_births_and_scales_adaptive_hw() {
+        assert_eq!(
+            empirical_bayes_infant_mortality_x100(&[(1500, 40), (1200, 40)], Some(1000), 100),
+            None,
+            "requires at least 3 annual observations"
+        );
+        // 3 years x 40 births = 120 births @ avg 2000 (20.0/1k), shrunk toward peer prior 1000 (10.0/1k, w=100)
+        // (1000*100 + 2000*120) / 220 = 340_000 / 220 = 1545
+        assert_eq!(
+            empirical_bayes_infant_mortality_x100(
+                &[(2000, 40), (2000, 40), (2000, 40)],
+                Some(1000),
+                100
+            ),
+            Some(1545)
+        );
+
+        let small_bundle = assemble_official_outcome_bundle(OfficialBundleInputs {
+            raw_indicators: BTreeMap::from([
+                (
+                    String::from("populacao_total"),
+                    RawIndicatorValue {
+                        value_x10000: 30_000_000, // 3_000 hab
+                        reference_year: 2024,
+                        is_provisional: false,
+                        reference_period: None,
+                    },
+                ),
+                (
+                    String::from("sinasc_nascidos_vivos"),
+                    RawIndicatorValue {
+                        value_x10000: 400_000, // 40 nascidos vivos (< 100)
+                        reference_year: 2024,
+                        is_provisional: false,
+                        reference_period: None,
+                    },
+                ),
+                (
+                    String::from("taxa_mortalidade_infantil"),
+                    RawIndicatorValue {
+                        value_x10000: 250_000, // 25.00
+                        reference_year: 2024,
+                        is_provisional: false,
+                        reference_period: None,
+                    },
+                ),
+            ]),
+            mortality_multiyear_series: vec![(2000, 40), (1600, 40), (1400, 40)],
+            peer_prior_infant_mortality_x100: Some(1000),
+            ..Default::default()
+        });
+        assert!(small_bundle.index.s_vital_ppm.is_some());
+        assert_eq!(small_bundle.index.indicators.infant_mortality_pooled_years_n, Some(3));
+        assert!(small_bundle.index.indicators.infant_mortality_smoothed_rate.is_some());
+        assert!(
+            small_bundle
+                .index
+                .indicators
+                .vital_uncertainty_hw_ppm
+                .is_some_and(|hw| hw > 50_000)
+        );
+
+        let large_bundle = assemble_official_outcome_bundle(OfficialBundleInputs {
+            raw_indicators: BTreeMap::from([(
+                String::from("populacao_total"),
+                RawIndicatorValue {
+                    value_x10000: 2_500_000_000, // 250_000 hab
+                    reference_year: 2024,
+                    is_provisional: false,
+                    reference_period: None,
+                },
+            ),
+            (
+                String::from("saneamento_adequado_pct"),
+                RawIndicatorValue {
+                    value_x10000: 850_000,
+                    reference_year: 2024,
+                    is_provisional: false,
+                    reference_period: None,
+                },
+            )]),
+            ..Default::default()
+        });
+        assert!(
+            large_bundle
+                .index
+                .indicators
+                .vital_uncertainty_hw_ppm
+                .is_some_and(|hw| hw < 50_000)
+        );
+    }
+
+    #[test]
+    fn mandatory_fpm_fundeb_45pct_with_1pct_emendas_pix_never_triggers_discretionary_alert() {
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            String::from("capag_rcl_brl"),
+            RawIndicatorValue {
+                value_x10000: 1_000_000_000_000, // R$ 100M
+                reference_year: 2025,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        raw.insert(
+            String::from("tesouro_fpm_transferido_brl"),
+            RawIndicatorValue {
+                value_x10000: 300_000_000_000, // R$ 30M (30% RCL)
+                reference_year: 2025,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        raw.insert(
+            String::from("tesouro_fundeb_transferido_brl"),
+            RawIndicatorValue {
+                value_x10000: 150_000_000_000, // R$ 15M (15% RCL -> 45% mandatory)
+                reference_year: 2025,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        raw.insert(
+            String::from("emendas_cgu_transf_especial_pago_brl"),
+            RawIndicatorValue {
+                value_x10000: 10_000_000_000, // R$ 1M (1% RCL Emendas Pix)
+                reference_year: 2025,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        let fs = build_fiscal_solvency(&raw, Some(2025), Some(100_000_000)).expect("solvency");
+        assert_eq!(fs.constitutional_transfers_to_rcl_pct, Some(45.0));
+        assert_eq!(fs.emendas_pix_to_rcl_pct, Some(1.0));
+        assert!(!fs.soft_budget_dependency_alert);
     }
 }

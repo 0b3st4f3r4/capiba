@@ -410,12 +410,45 @@ pub fn evaluate_structural_load(
         && (raw_facilities_count > 0 || axis_b_ingested > 0))
         .then_some(raw_facilities_count);
 
+    let loa_floor_ipca_factor_ppm = if let Some(fy) = latest_fy {
+        let query_ipca = |yr: i64| -> Option<i64> {
+            conn.query_row(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br' AND metric_key = 'ipca_indice_numero' AND reference_year = ?1
+                 ORDER BY is_provisional ASC, updated_at DESC, id DESC LIMIT 1",
+                [yr],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        compute_ipca_factor_ppm(query_ipca(2020), query_ipca(fy))
+    } else {
+        None
+    };
+
     Ok(assemble_structural_load(
         &metrics_x10000,
         metrics,
         facilities_count_opt,
         loa_totals,
+        loa_floor_ipca_factor_ppm,
     ))
+}
+
+pub(crate) fn compute_ipca_factor_ppm(
+    base_ipca_x10000: Option<i64>,
+    target_ipca_x10000: Option<i64>,
+) -> Option<i64> {
+    match (base_ipca_x10000, target_ipca_x10000) {
+        (Some(base), Some(target)) if base > 0 && target > 0 => i64::try_from(
+            (i128::from(target) * i128::from(capiba_core::reputation::SCALE)) / i128::from(base),
+        )
+        .ok()
+        .filter(|&v| v > 0),
+        _ => None,
+    }
 }
 
 pub(crate) fn assemble_structural_load(
@@ -423,6 +456,7 @@ pub(crate) fn assemble_structural_load(
     mut metrics: BTreeMap<String, f64>,
     facilities_count_opt: Option<i64>,
     loa_totals: Option<(i64, i64)>,
+    loa_floor_ipca_factor_ppm: Option<i64>,
 ) -> StructuralLoadOut {
     let hab_por_ct_x100 = metrics_x10000
         .get("habitantes_por_ct")
@@ -449,6 +483,7 @@ pub(crate) fn assemble_structural_load(
         facilities_count: facilities_count_opt,
         loa_authorized_cents,
         loa_paid_cents,
+        loa_floor_ipca_factor_ppm,
     });
 
     if let Some(fc) = facilities_count_opt {
@@ -484,6 +519,12 @@ pub(crate) fn assemble_structural_load(
         metrics.insert(
             String::from("loa_authorized_per_capita_brl"),
             (auth_pc_cents as f64) / 100.0,
+        );
+    }
+    if let Some(real_pc_cents) = core_load.loa_real_per_capita_cents {
+        metrics.insert(
+            String::from("loa_authorized_real_per_capita_brl"),
+            (real_pc_cents as f64) / 100.0,
         );
     }
 

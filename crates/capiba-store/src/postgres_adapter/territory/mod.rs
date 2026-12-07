@@ -32,6 +32,7 @@ use crate::official_index::{
     LatestLoaSummary, OFFICIAL_INDICATOR_KEYS, OfficialBundleInputs, OfficialOutcomeBundle,
     OfficialOutcomeIndexOut, ProvenanceCounts, RawIndicatorValue, SourceProvenanceInfo,
     assemble_official_outcome_bundle, effective_loa_row_execution,
+    extract_mortality_multiyear_series, select_peer_mortality_prior_x100,
     summarize_loa_execution_rows,
 };
 use crate::ports::{
@@ -42,8 +43,7 @@ use crate::reputation_repo::{
     ELIGIBLE_TIERS, MandateAttributionBreakdown, MetricTimeWindow, ReputationMetricsOut,
     ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, TEMPORAL_DELTA_MIN_QUORUM,
     aggregate_reputation_inputs_with_created, assemble_structural_load, classify_mandate_signals,
-    compute_level1_cue_from_profile,
-    partition_matured_delta_ids,
+    compute_ipca_factor_ppm, compute_level1_cue_from_profile, partition_matured_delta_ids,
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
@@ -663,11 +663,41 @@ pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
         && (raw_facilities_count > 0 || axis_b_ingested > 0))
         .then_some(raw_facilities_count);
 
+    let loa_floor_ipca_factor_ppm = if let Some(fy) = latest_fy {
+        let base_ipca: Option<i64> = client
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br' AND metric_key = 'ipca_indice_numero' AND reference_year = 2020
+                 ORDER BY is_provisional ASC, updated_at DESC, id DESC LIMIT 1",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get(0));
+        let fy_i32 = i32::try_from(fy).unwrap_or(i32::MAX);
+        let fy_ipca: Option<i64> = client
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br' AND metric_key = 'ipca_indice_numero' AND reference_year = $1
+                 ORDER BY is_provisional ASC, updated_at DESC, id DESC LIMIT 1",
+                &[&fy_i32],
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get(0));
+        compute_ipca_factor_ppm(base_ipca, fy_ipca)
+    } else {
+        None
+    };
+
     Ok(assemble_structural_load(
         &metrics_x10000,
         metrics,
         facilities_count_opt,
         loa_totals,
+        loa_floor_ipca_factor_ppm,
     ))
 }
 
@@ -908,6 +938,66 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         .map_err(|e| pg_err("outcome_blind_spot_axis_b_trunc", e))?
         .get(0);
 
+    let mort_keys = vec![
+        String::from("taxa_mortalidade_infantil"),
+        String::from("sinasc_nascidos_vivos"),
+        String::from("nascidos_vivos"),
+        String::from("registro_civil_nascidos_vivos"),
+    ];
+    let mort_rows: Vec<(String, i64, i64)> = client
+        .query(
+            "SELECT metric_key, metric_value_x10000, reference_year::BIGINT
+             FROM territory_indicators
+             WHERE territory_id = $1 AND metric_key = ANY($2)
+             ORDER BY reference_year DESC, updated_at DESC, id DESC",
+            &[&prov_and_loa_tid, &mort_keys],
+        )
+        .await
+        .map_err(|e| pg_err("outcome_mort_series", e))?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let mortality_multiyear_series = extract_mortality_multiyear_series(&mort_rows);
+
+    let uf_parent_opt: Option<String> = client
+        .query_opt(
+            "SELECT parent_id FROM territories WHERE id = $1",
+            &[&prov_and_loa_tid],
+        )
+        .await
+        .map_err(|e| pg_err("outcome_uf_parent", e))?
+        .and_then(|r| r.get(0));
+    let target_pop = pop_total_x10000.map(|v| (v + 5_000) / 10_000).filter(|&p| p > 0);
+    let peer_prior_infant_mortality_x100 = if let Some(ref uf_tid) = uf_parent_opt
+        && mortality_multiyear_series.len() >= 3
+    {
+        let peer_rows: Vec<(Option<i64>, i64)> = client
+            .query(
+                "SELECT
+                    (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
+                     WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
+                     ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
+                    (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
+                     WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
+                     ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
+                 FROM territories t
+                 WHERE t.parent_id = $1 AND t.level = 'municipality' AND t.id != $2",
+                &[uf_tid, &prov_and_loa_tid],
+            )
+            .await
+            .map_err(|e| pg_err("outcome_peer_mort", e))?
+            .into_iter()
+            .filter_map(|r| {
+                let p_opt: Option<i64> = r.get(0);
+                let m_opt: Option<i64> = r.get(1);
+                m_opt.map(|m| (p_opt.map(|p| (p + 5_000) / 10_000), m))
+            })
+            .collect();
+        select_peer_mortality_prior_x100(target_pop, &peer_rows)
+    } else {
+        None
+    };
+
     Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
         raw_indicators,
         loa,
@@ -923,6 +1013,8 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
         blind_spot_pop_total_x10000: pop_total_x10000,
         blind_spot_axis_b_ingested: axis_b_ingested,
         blind_spot_axis_b_truncated: axis_b_truncated,
+        mortality_multiyear_series,
+        peer_prior_infant_mortality_x100,
     }))
 }
 

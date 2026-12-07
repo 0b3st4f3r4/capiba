@@ -335,3 +335,39 @@
         let order_cue = compute_level1_cue_from_profile(&empty_metrics, Some(&inc_oi));
         assert_eq!(order_cue.binding_axis, BindingAxisTag::Epistemic);
     }
+
+    #[test]
+    fn compute_structural_load_deflates_v_struct_using_ipca_2020_vs_2024() {
+        let conn = rusqlite::Connection::open_in_memory().expect("mem sqlite");
+        conn.execute_batch(
+            "CREATE TABLE territories (id TEXT PRIMARY KEY, parent_id TEXT, name TEXT, level TEXT);
+             CREATE TABLE territory_indicators (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                territory_id TEXT, metric_key TEXT, metric_value_x10000 INTEGER,
+                reference_year INTEGER, is_provisional INTEGER DEFAULT 0,
+                reference_period TEXT, updated_at TEXT
+             );
+             CREATE TABLE budget_execution_loa (
+                territory_id TEXT, policy_domain_code TEXT, fiscal_year INTEGER,
+                loa_function_code TEXT, authorized_cents INTEGER, paid_cents INTEGER,
+                liquidated_cents INTEGER DEFAULT 0, budget_basis TEXT DEFAULT 'dca_committed',
+                is_provisional INTEGER DEFAULT 0
+             );
+             CREATE TABLE public_facilities (id TEXT, territory_id TEXT, facility_type TEXT, metadata_json TEXT);
+             CREATE TABLE territory_data_provenance (territory_id TEXT, source_code TEXT, status TEXT, axis_code TEXT, is_truncated INTEGER DEFAULT 0);
+             INSERT INTO territories VALUES ('br', NULL, 'Brasil', 'country'), ('br-pe', 'br', 'PE', 'state'), ('br-pe-mun', 'br-pe', 'Mun', 'municipality');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, reference_year, updated_at) VALUES
+                ('br', 'ipca_indice_numero', 55000000, 2020, '2026-01-01T00:00:00Z'),
+                ('br', 'ipca_indice_numero', 70400000, 2024, '2026-01-01T00:00:00Z'),
+                ('br-pe-mun', 'populacao_total', 1000000000, 2024, '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance VALUES ('br-pe-mun', 'cnes', 'ingested', 'B', 0);
+             INSERT INTO budget_execution_loa (territory_id, fiscal_year, loa_function_code, authorized_cents, paid_cents) VALUES
+                ('br-pe-mun', 2024, '10', 5000000000, 4500000000);",
+        )
+        .expect("seed");
+
+        let sl = evaluate_structural_load(&conn, Some("br-pe-mun")).expect("ok");
+        // Nominal R$ 500/hab in 2024 when IPCA grew +28% (5500 -> 7040) implies real ~ R$ 390.62/hab (< R$ 500 base floor!)
+        assert!(sl.indicators.get("loa_authorized_real_per_capita_brl").is_some_and(|&v| v < 400.0));
+        assert!(sl.v_struct_ppm.is_some_and(|vs| vs > 200_000));
+    }

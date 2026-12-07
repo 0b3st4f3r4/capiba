@@ -7,7 +7,8 @@
 //! - Strictly distinguishes `Missing != 0` (`CoddValue::ApplicableUnknown` and `InsufficientData`)
 
 use alloc::vec::Vec;
-use capiba_stoch::math::CoddValue;
+use capiba_stoch::math::epistemic::{compose_design_effects, effective_sample};
+use capiba_stoch::math::{CoddValue, UNIT, integer_root_i64};
 
 pub const SCALE: i64 = 1_000_000;
 pub const INTERIOR_THRESHOLD_PPM: i64 = 750_000;
@@ -41,6 +42,36 @@ pub const CNES_TARGET_PER_100K_X100: i64 = 2_500;
 pub const SCHOOLS_TARGET_PER_10K_YOUTH_X100: i64 = 2_000;
 /// Normative target for public culture and sports spaces (10.00 per 100k pop. -> SCALE).
 pub const CULTURAL_SPORTS_TARGET_PER_100K_X100: i64 = 1_000;
+/// Normative target for Primary Health Care (ESF) teams per 10k pop. (2.50 teams/10k -> 250).
+pub const ESF_TEAMS_TARGET_PER_10K_X100: i64 = 250;
+/// Normative target for SUS hospital beds per 1k pop. (2.50 beds/1k -> 250).
+pub const SUS_BEDS_TARGET_PER_1K_X100: i64 = 250;
+/// Normative target for CNES ambulatory weekly hours per 10k pop. (200.00 h/10k -> 20_000).
+pub const CNES_AMBULATORY_HOURS_TARGET_PER_10K_X100: i64 = 20_000;
+/// Normative target for basic education enrollment rate vs. youth ages 0–17 (85.00% -> 8_500).
+pub const ENROLLED_TARGET_PER_100_YOUTH_X100: i64 = 8_500;
+/// Base-year per-capita LOA budget floor for `v_struct` (R$ 500.00/hab -> 50_000 cents).
+pub const STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE: i64 = 50_000;
+/// Calibration constant for adaptive epistemic uncertainty `hw = 5_000_000 / sqrt(n_eff)`
+/// (`n_eff = 10_000` -> `50_000 ppm`; `< 5k` -> `> 50_000 ppm`; `> 200k` -> `< 50_000 ppm`).
+pub const ADAPTIVE_HW_NUMERATOR_PPM: i64 = 5_000_000;
+pub const ADAPTIVE_HW_MIN_PPM: i64 = 5_000;
+pub const ADAPTIVE_HW_MAX_PPM: i64 = 150_000;
+
+/// Computes the adaptive uncertainty band half-width in `ppm` proportional to `1 / sqrt(n_eff)`,
+/// reusing `compose_design_effects` and `effective_sample` from `capiba-stoch::math::epistemic`
+/// in strictly float-free integer arithmetic (`EVO-B14`).
+#[must_use]
+pub fn adaptive_uncertainty_half_width_ppm(n_obs: i64, design_effects: &[i64]) -> i64 {
+    let deff = if design_effects.is_empty() {
+        UNIT
+    } else {
+        compose_design_effects(design_effects).unwrap_or(UNIT)
+    };
+    let n_eff = effective_sample(n_obs.max(1), deff).unwrap_or(1).max(1);
+    let sqrt_n = integer_root_i64(n_eff).unwrap_or(1).max(1);
+    (ADAPTIVE_HW_NUMERATOR_PPM / sqrt_n).clamp(ADAPTIVE_HW_MIN_PPM, ADAPTIVE_HW_MAX_PPM)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReputationVerdict {
@@ -539,8 +570,11 @@ pub struct OfficialOutcomeInput {
     pub ideb_anos_finais_target_x10: Option<i64>,
     /// Infant mortality rate (deaths per 1,000 live births) in hundredths (e.g., 10.93 -> 1093).
     pub infant_mortality_x100: Option<i64>,
+    /// Multi-year Empirical Bayes pooled/shrunk infant mortality in hundredths for `< 100` live births (`EVO-B14`).
+    pub infant_mortality_smoothed_x100: Option<i64>,
     /// Signals low sample stability (< 100 live births), suppressing false critical
-    /// infant-mortality alerts caused by small-municipality point volatility.
+    /// infant-mortality alerts caused by small-municipality point volatility unless multi-year
+    /// Bayesian-shrunk evidence is available.
     pub small_live_births_lt_100: bool,
     /// Adequate sanitation (%) in tenths (e.g., 79.4% -> 794).
     pub sanitation_pct_x10: Option<i64>,
@@ -550,8 +584,16 @@ pub struct OfficialOutcomeInput {
     pub loa_execution_ppm: Option<i64>,
     /// Public SUS/CNES health facility coverage per 100k population in hundredths (25.00 -> 2500).
     pub cnes_per_100k_x100: Option<i64>,
+    /// Primary Care (ESF) teams per 10k population in hundredths (2.50 -> 250).
+    pub esf_teams_per_10k_x100: Option<i64>,
+    /// SUS beds per 1k population in hundredths (2.50 -> 250).
+    pub sus_beds_per_1k_x100: Option<i64>,
+    /// CNES weekly ambulatory hours per 10k population in hundredths (200.00 -> 20_000).
+    pub cnes_ambulatory_hours_per_10k_x100: Option<i64>,
     /// Public schools/daycare coverage per 10k youth (ages 0–17) in hundredths (20.00 -> 2000).
     pub schools_per_10k_youth_x100: Option<i64>,
+    /// Basic education enrolled students per 100 youth (ages 0–17) in hundredths (85.00% -> 8_500).
+    pub enrolled_per_100_youth_x100: Option<i64>,
     /// Auditable official provenance coverage in ppm (zero penalty for `pending`/`unavailable`).
     pub official_provenance_coverage_ppm: Option<i64>,
     /// PNCP contract transparency in ppm (`SCALE` if ingested/measured zero, `None` if pending).
@@ -655,17 +697,18 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
             None => v.clamp(0, 100).saturating_mul(SCALE / 100),
         }
     });
-    let mort_norm = if input.small_live_births_lt_100 {
-        None
+    let effective_mort_x100 = if input.small_live_births_lt_100 {
+        input.infant_mortality_smoothed_x100
     } else {
-        input.infant_mortality_x100.map(|v| {
-            count = count.saturating_add(1);
-            let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
-            (INFANT_MORTALITY_CRITICAL_X100 - clamped)
-                .saturating_mul(SCALE)
-                / INFANT_MORTALITY_CRITICAL_X100
-        })
+        input.infant_mortality_x100
     };
+    let mort_norm = effective_mort_x100.map(|v| {
+        count = count.saturating_add(1);
+        let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
+        (INFANT_MORTALITY_CRITICAL_X100 - clamped)
+            .saturating_mul(SCALE)
+            / INFANT_MORTALITY_CRITICAL_X100
+    });
     let sanitation_norm = input.sanitation_pct_x10.map(|v| {
         count = count.saturating_add(1);
         v.clamp(0, 1_000).saturating_mul(SCALE / 1_000)
@@ -678,16 +721,40 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         count = count.saturating_add(1);
         v.clamp(0, SCALE)
     });
-    let cnes_norm = input.cnes_per_100k_x100.map(|v| {
-        count = count.saturating_add(1);
-        v.clamp(0, CNES_TARGET_PER_100K_X100)
-            .saturating_mul(SCALE / CNES_TARGET_PER_100K_X100)
-    });
-    let schools_norm = input.schools_per_10k_youth_x100.map(|v| {
-        count = count.saturating_add(1);
-        v.clamp(0, SCHOOLS_TARGET_PER_10K_YOUTH_X100)
-            .saturating_mul(SCALE / SCHOOLS_TARGET_PER_10K_YOUTH_X100)
-    });
+    let mut norm_cap = |val_opt: Option<i64>, target: i64| -> Option<i64> {
+        val_opt.map(|v| {
+            count = count.saturating_add(1);
+            let num = i128::from(v.clamp(0, target)).saturating_mul(i128::from(SCALE));
+            i64::try_from(num / i128::from(target)).unwrap_or(SCALE)
+        })
+    };
+    let esf_norm = norm_cap(input.esf_teams_per_10k_x100, ESF_TEAMS_TARGET_PER_10K_X100);
+    let beds_norm = norm_cap(input.sus_beds_per_1k_x100, SUS_BEDS_TARGET_PER_1K_X100);
+    let amb_norm = norm_cap(
+        input.cnes_ambulatory_hours_per_10k_x100,
+        CNES_AMBULATORY_HOURS_TARGET_PER_10K_X100,
+    );
+    let health_capacity_norm = min_present([esf_norm, beds_norm, amb_norm]);
+    let cnes_norm = if health_capacity_norm.is_none() {
+        norm_cap(input.cnes_per_100k_x100, CNES_TARGET_PER_100K_X100)
+    } else {
+        None
+    };
+    let health_net_norm = health_capacity_norm.or(cnes_norm);
+
+    let enrolled_norm = norm_cap(
+        input.enrolled_per_100_youth_x100,
+        ENROLLED_TARGET_PER_100_YOUTH_X100,
+    );
+    let schools_norm = if enrolled_norm.is_none() {
+        norm_cap(
+            input.schools_per_10k_youth_x100,
+            SCHOOLS_TARGET_PER_10K_YOUTH_X100,
+        )
+    } else {
+        None
+    };
+    let edu_net_norm = enrolled_norm.or(schools_norm);
     // Provenance coverage stays in the epistemic transparency channel (`provenance_coverage_ppm`)
     // and never alters `s_epi_ppm` educational construct validity (`EVO-B15`).
     let provenance_coverage_ppm = input.official_provenance_coverage_ppm.map(|v| v.clamp(0, SCALE));
@@ -705,12 +772,12 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         .pending_connectors
         .saturating_add(input.unavailable_sources);
 
-    let s_vital_ppm = min_present([mort_norm, sanitation_norm, cnes_norm]);
+    let s_vital_ppm = min_present([mort_norm, sanitation_norm, health_net_norm]);
     let s_epi_ppm = min_present([
         ideb_early_norm,
         ideb_late_norm,
         literacy_norm,
-        schools_norm,
+        edu_net_norm,
     ]);
     let base_gov_ppm = loa_norm;
     let s_gov_ppm = base_gov_ppm.map(|gov| gov.saturating_sub(opacity_penalty_ppm).max(0));
@@ -813,6 +880,9 @@ pub struct StructuralLoadInput {
     pub loa_authorized_cents: Option<i64>,
     /// LOA paid budget in integer cents.
     pub loa_paid_cents: Option<i64>,
+    /// Cumulative IPCA deflation factor `ipca(loa_year) / ipca(base_year)` in `ppm` (`SCALE = 1_000_000`).
+    /// Adjusts [`STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE`] into nominal `loa_year` reais (`EVO-B15`).
+    pub loa_floor_ipca_factor_ppm: Option<i64>,
 }
 
 /// Deterministic integer output for the Structural Load Seal (`v_struct` × `v_op`).
@@ -825,6 +895,8 @@ pub struct StructuralLoadMetrics {
     pub facilities_per_100k_x100: Option<i64>,
     pub loa_execution_ppm: Option<i64>,
     pub loa_authorized_per_capita_cents: Option<i64>,
+    /// IPCA-deflated LOA per-capita budget expressed in base-year real cents when factor is available.
+    pub loa_real_per_capita_cents: Option<i64>,
 }
 
 /// Computes `v_struct` and `v_op` in fixed-point (`SCALE = 1_000_000`, zero float),
@@ -890,8 +962,19 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
             facilities_per_100k_x100: None,
             loa_execution_ppm,
             loa_authorized_per_capita_cents,
+            loa_real_per_capita_cents: None,
         };
     }
+
+    let loa_real_per_capita_cents = match (
+        loa_authorized_per_capita_cents,
+        input.loa_floor_ipca_factor_ppm,
+    ) {
+        (Some(pc), Some(f)) if f > 0 => Some(
+            i64::try_from((i128::from(pc) * i128::from(SCALE)) / i128::from(f)).unwrap_or(pc),
+        ),
+        _ => None,
+    };
 
     // National branch: strict Codd — without known facilities or per-capita LOA -> v_struct_ppm = None
     let facilities_per_100k_x100 = match (input.facilities_count, input.population_total) {
@@ -912,10 +995,21 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
         };
         v_struct_opt = Some(scarcity);
     }
+    let effective_floor_cents = match input.loa_floor_ipca_factor_ppm {
+        Some(f) if f > 0 => i64::try_from(
+            (i128::from(STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE) * i128::from(f))
+                / i128::from(SCALE),
+        )
+        .unwrap_or(STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE)
+        .max(1),
+        _ => STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE,
+    };
     if let Some(auth_pc_cents) = loa_authorized_per_capita_cents {
-        let budget_scarcity = if auth_pc_cents < 50_000 {
-            let num = i128::from(50_000 - auth_pc_cents) * i128::from(SCALE);
-            i64::try_from(num / 50_000).unwrap_or(SCALE).clamp(0, SCALE)
+        let budget_scarcity = if auth_pc_cents < effective_floor_cents {
+            let num = i128::from(effective_floor_cents - auth_pc_cents) * i128::from(SCALE);
+            i64::try_from(num / i128::from(effective_floor_cents))
+                .unwrap_or(SCALE)
+                .clamp(0, SCALE)
         } else {
             0
         };
@@ -931,6 +1025,7 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
             facilities_per_100k_x100,
             loa_execution_ppm,
             loa_authorized_per_capita_cents,
+            loa_real_per_capita_cents,
         };
     }
 
@@ -960,6 +1055,7 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
         facilities_per_100k_x100,
         loa_execution_ppm,
         loa_authorized_per_capita_cents,
+        loa_real_per_capita_cents,
     }
 }
 
@@ -1544,5 +1640,74 @@ mod tests {
         assert_eq!(expired.sla_compliance_ppm, Some(200_000));
         assert_eq!(expired.open_within_sla_signals, 1);
         assert_eq!(expired.verdict, ReputationVerdict::Collapse);
+    }
+
+    #[test]
+    fn adaptive_hw_scales_inversely_with_sqrt_n_eff_and_deff() {
+        let small = adaptive_uncertainty_half_width_ppm(3_000, &[UNIT]);
+        let anchor = adaptive_uncertainty_half_width_ppm(10_000, &[UNIT]);
+        let large = adaptive_uncertainty_half_width_ppm(250_000, &[UNIT]);
+        assert!(small > 50_000, "<5k pop must have hw > 50_000 ppm, got {small}");
+        assert_eq!(anchor, 50_000);
+        assert!(large < 50_000, ">200k pop must have hw < 50_000 ppm, got {large}");
+
+        let noisy = adaptive_uncertainty_half_width_ppm(10_000, &[1_250_000, 1_250_000]);
+        assert!(noisy > anchor, "composed DEFF > 1 must widen uncertainty band");
+    }
+
+    #[test]
+    fn capacity_metrics_and_smoothed_mortality_work_in_integer_tcb() {
+        let with_smoothed = compute_official_outcome_index(&OfficialOutcomeInput {
+            infant_mortality_x100: Some(3_000),
+            infant_mortality_smoothed_x100: Some(1_200),
+            small_live_births_lt_100: true,
+            sanitation_pct_x10: Some(900),
+            esf_teams_per_10k_x100: Some(250),
+            sus_beds_per_1k_x100: Some(250),
+            cnes_ambulatory_hours_per_10k_x100: Some(20_000),
+            cnes_per_100k_x100: Some(500), // consolidated network, fewer buildings
+            enrolled_per_100_youth_x100: Some(8_500),
+            schools_per_10k_youth_x100: Some(400),
+            ideb_anos_iniciais_x10: Some(80),
+            official_provenance_coverage_ppm: Some(200_000),
+            ..OfficialOutcomeInput::default()
+        });
+        // (4000 - 1200) / 4000 = 700_000 ppm (does not drop to None when smoothed is provided)
+        assert_eq!(with_smoothed.s_vital_ppm, Some(700_000));
+        assert_eq!(with_smoothed.s_epi_ppm, Some(800_000));
+        assert_eq!(with_smoothed.provenance_coverage_ppm, Some(200_000));
+    }
+
+    #[test]
+    fn structural_load_deflates_budget_floor_with_ipca_factor() {
+        let y2020 = compute_structural_load_metrics(&StructuralLoadInput {
+            population_total: Some(100_000),
+            facilities_count: Some(30),
+            loa_authorized_cents: Some(5_000_000_000), // R$ 500/hab nominal in 2020
+            loa_paid_cents: Some(4_500_000_000),
+            loa_floor_ipca_factor_ppm: Some(1_000_000),
+            ..StructuralLoadInput::default()
+        });
+        let y2024_nominal_same_real = compute_structural_load_metrics(&StructuralLoadInput {
+            population_total: Some(100_000),
+            facilities_count: Some(30),
+            loa_authorized_cents: Some(6_400_000_000), // R$ 640/hab nominal in 2024 (+28% IPCA)
+            loa_paid_cents: Some(5_760_000_000),
+            loa_floor_ipca_factor_ppm: Some(1_280_000),
+            ..StructuralLoadInput::default()
+        });
+        let y2024_eroded = compute_structural_load_metrics(&StructuralLoadInput {
+            population_total: Some(100_000),
+            facilities_count: Some(30),
+            loa_authorized_cents: Some(5_000_000_000), // R$ 500/hab nominal in 2024 -> eroded!
+            loa_paid_cents: Some(4_500_000_000),
+            loa_floor_ipca_factor_ppm: Some(1_280_000),
+            ..StructuralLoadInput::default()
+        });
+        assert_eq!(y2020.v_struct_ppm, Some(0));
+        assert_eq!(y2024_nominal_same_real.v_struct_ppm, Some(0));
+        assert_eq!(y2024_nominal_same_real.loa_real_per_capita_cents, Some(50_000));
+        assert!(y2024_eroded.v_struct_ppm.unwrap_or(0) > 200_000);
+        assert!(y2024_eroded.loa_real_per_capita_cents.unwrap_or(0) < 40_000);
     }
 }
