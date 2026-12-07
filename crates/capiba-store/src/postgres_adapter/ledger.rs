@@ -18,7 +18,7 @@ use crate::ledger_repo::{
     canonical_json, utc_now_iso,
 };
 use crate::ports::{BoxFuture, LedgerStorePort, OutboxSignerContext};
-use crate::pqc::HybridKeypair;
+use crate::pqc::{HybridKeypair, PQC_KEY_EPOCH_EVENT_TYPE, PqcKeyEpoch};
 
 use super::{PostgresCivicStore, pg_err, vault_notif_fed::pg_emit_outbox_event};
 
@@ -193,6 +193,26 @@ pub(crate) async fn pg_latest_checkpoint<C: GenericClient + Sync>(
         signature_hex: r.get(8),
         created_at: r.get(9),
     }))
+}
+
+pub(crate) async fn pg_list_pqc_key_epochs<C: GenericClient + Sync>(
+    client: &C,
+) -> StoreResult<Vec<PqcKeyEpoch>> {
+    let rows = client
+        .query(
+            "SELECT payload_json FROM audit_ledger WHERE event_type = $1 ORDER BY seq ASC",
+            &[&PQC_KEY_EPOCH_EVENT_TYPE],
+        )
+        .await
+        .map_err(|e| pg_err("pqc_epochs", e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let raw: String = r.get(0);
+        if let Ok(epoch) = serde_json::from_str::<PqcKeyEpoch>(&raw) {
+            out.push(epoch);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn pg_verify_full_chain<C: GenericClient + Sync>(
@@ -385,6 +405,90 @@ impl LedgerStorePort for PostgresCivicStore {
         Box::pin(async move {
             let client = self.client().await?;
             pg_latest_checkpoint(&client).await
+        })
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<LedgerCheckpointOut>>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let clamped = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(1_000);
+            let rows = client
+                .query(
+                    "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                            external_anchor_ref, signature_scheme, signature_hex, created_at
+                     FROM ledger_checkpoints
+                     ORDER BY id ASC
+                     LIMIT $1",
+                    &[&clamped],
+                )
+                .await
+                .map_err(|e| pg_err("list_cps", e))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| LedgerCheckpointOut {
+                    id: r.get(0),
+                    seq_start: r.get(1),
+                    seq_end: r.get(2),
+                    entry_count: r.get(3),
+                    merkle_root: r.get(4),
+                    last_entry_hash: r.get(5),
+                    external_anchor_ref: r.get(6),
+                    signature_scheme: r.get(7),
+                    signature_hex: r.get(8),
+                    created_at: r.get(9),
+                })
+                .collect())
+        })
+    }
+
+    fn list_pqc_key_epochs<'a>(&'a self) -> BoxFuture<'a, StoreResult<Vec<PqcKeyEpoch>>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            pg_list_pqc_key_epochs(&client).await
+        })
+    }
+
+    fn register_pqc_key_epoch<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        valid_from_seq: i64,
+        valid_until_seq: Option<i64>,
+        rotated_from_fingerprint: Option<&'a str>,
+        reason: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<PqcKeyEpoch>> {
+        let prev_fp = rotated_from_fingerprint.map(str::to_owned);
+        let rsn = reason.map(str::to_owned);
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("epoch_tx", e))?;
+            let pub_info = kp.public_key_info();
+            let ts = utc_now_iso();
+            let epoch_id = format!(
+                "epoch-{}-{}",
+                valid_from_seq.max(0),
+                &pub_info.key_fingerprint_sha256[..12.min(pub_info.key_fingerprint_sha256.len())]
+            );
+            let epoch = PqcKeyEpoch {
+                epoch_id: epoch_id.clone(),
+                valid_from_seq,
+                valid_until_seq,
+                public_key: pub_info,
+                rotated_from_fingerprint: prev_fp,
+                reason: rsn,
+                registered_at: ts.clone(),
+            };
+            let payload = serde_json::to_value(&epoch)
+                .map_err(|e| StoreError::Crypto(format!("Erro ao serializar PqcKeyEpoch: {e}")))?;
+            let _ = pg_append_ledger_event(&tx, PQC_KEY_EPOCH_EVENT_TYPE, &epoch_id, &payload, Some(&ts)).await?;
+            tx.commit().await.map_err(|e| pg_err("epoch_commit", e))?;
+            Ok(epoch)
         })
     }
 

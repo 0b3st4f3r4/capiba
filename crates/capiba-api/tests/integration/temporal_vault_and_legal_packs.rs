@@ -373,3 +373,186 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn evo_b13_pqc_key_rotation_verifies_historical_and_current_checkpoints_and_vault_seals() {
+    use capiba_store::pqc::HybridKeypair;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "capiba_evo_b13_pqc_rot_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("public.db");
+    let id_path = tmp.join("identity.db");
+    let custody_path = tmp.join("custody.redb");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let mut state = AppState::new_with_paths(
+        db_path,
+        id_path,
+        custody_path,
+        static_dir,
+        web_dir,
+        String::from("evo-b13-salt-0123456789"),
+        String::from("evo-b13-pepper-0123456789"),
+        "evo-b13-signing-seed-epoch-1",
+    )
+    .expect("AppState");
+    let kp1 = Arc::clone(&state.keypair);
+    let fp1 = kp1.public_key_info().key_fingerprint_sha256;
+
+    // 1. Record event + seal_1 under kp1, then close epoch 1 with cp1
+    let author_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+    let ev1_hash = sha256_hex(b"evidence-epoch-1-doc");
+    let nonce1 = "nonce-b13-epoch-1";
+    let msg1 = temporal_vault_sealing_message(&ev1_hash, Some("br-pe-recife"), "orcamento", nonce1);
+    let sig1_hex = hex::encode(author_sk.sign(msg1.as_bytes()).to_bytes());
+
+    let app_v1 = create_router(state.clone());
+    let (st1, seal1) = send(
+        &app_v1,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": ev1_hash,
+            "territory_id": "br-pe-recife",
+            "category": "orcamento",
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": sig1_hex,
+            "nonce": nonce1
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "seal_1 failed: {seal1}");
+    let seal1_id = seal1["seal_id"].as_str().expect("seal1_id").to_owned();
+    let seal1_seq = seal1["ledger_seq"].as_i64().expect("seal1_seq");
+
+    let cp1 = state
+        .oltp
+        .create_signed_checkpoint(None, Some(Arc::clone(&kp1)), None)
+        .await
+        .expect("cp1");
+    assert!(seal1_seq <= cp1.seq_end);
+    let _ep1 = state
+        .oltp
+        .register_pqc_key_epoch(
+            Arc::clone(&kp1),
+            cp1.seq_start,
+            Some(cp1.seq_end),
+            None,
+            Some("Época 1 pré-rotação"),
+        )
+        .await
+        .expect("register epoch 1");
+
+    // 2. Rotate active keypair to kp2 and record epoch 2 -> seal_2 -> cp2
+    let kp2 = Arc::new(
+        HybridKeypair::from_seed_material("evo-b13-signing-seed-epoch-2").expect("kp2"),
+    );
+    let rotated_from_seq = cp1.seq_end + 1;
+    let _ep2 = state
+        .oltp
+        .register_pqc_key_epoch(
+            Arc::clone(&kp2),
+            rotated_from_seq,
+            None,
+            Some(&fp1),
+            Some("Rotação planejada Época 2"),
+        )
+        .await
+        .expect("register epoch 2");
+    state.keypair = Arc::clone(&kp2);
+
+    let app_v2 = create_router(state.clone());
+    let ev2_hash = sha256_hex(b"evidence-epoch-2-doc");
+    let nonce2 = "nonce-b13-epoch-2";
+    let msg2 = temporal_vault_sealing_message(&ev2_hash, Some("br-pe-recife"), "saude", nonce2);
+    let sig2_hex = hex::encode(author_sk.sign(msg2.as_bytes()).to_bytes());
+    let (st2, seal2) = send(
+        &app_v2,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": ev2_hash,
+            "territory_id": "br-pe-recife",
+            "category": "saude",
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": sig2_hex,
+            "nonce": nonce2
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "seal_2 failed: {seal2}");
+    let seal2_id = seal2["seal_id"].as_str().expect("seal2_id").to_owned();
+
+    let _cp2 = state
+        .oltp
+        .create_signed_checkpoint(None, Some(Arc::clone(&kp2)), None)
+        .await
+        .expect("cp2");
+
+    // 3. Under kp2, verify BOTH checkpoints via /api/ledger/verify?full=true
+    let (st_lv, lv) = send(&app_v2, Method::GET, "/api/ledger/verify?full=true", None, None).await;
+    assert_eq!(st_lv, StatusCode::OK, "ledger verify: {lv}");
+    assert_eq!(lv["valid"], true, "ledger must be valid across epochs: {lv}");
+    assert_eq!(lv["all_checkpoints_valid"], true);
+    assert!(lv["checkpoints_verified"].as_u64().unwrap_or(0) >= 2);
+    assert!(lv["pqc_key_epochs_count"].as_u64().unwrap_or(0) >= 2);
+
+    // 4. Verify BOTH historical seal_1 (kp1) and current seal_2 (kp2) under active kp2
+    let (st_v1, v1) = send(&app_v2, Method::GET, &format!("/api/vault/verify/{seal1_id}"), None, None).await;
+    assert_eq!(st_v1, StatusCode::OK, "verify seal_1: {v1}");
+    assert_eq!(v1["valid"], true, "historical seal_1 must verify: {v1}");
+    assert_eq!(v1["pqc_signature_valid"], true);
+
+    let (st_v2, v2) = send(&app_v2, Method::GET, &format!("/api/vault/verify/{seal2_id}"), None, None).await;
+    assert_eq!(st_v2, StatusCode::OK, "verify seal_2: {v2}");
+    assert_eq!(v2["valid"], true, "current seal_2 must verify: {v2}");
+    assert_eq!(v2["pqc_signature_valid"], true);
+
+    // 5. Seal signed by an unregistered rogue keypair must STILL fail verification
+    let rogue_kp = Arc::new(
+        HybridKeypair::from_seed_material("evo-b13-rogue-unregistered-seed").expect("rogue"),
+    );
+    let mut rogue_state = state.clone();
+    rogue_state.keypair = rogue_kp;
+    let rogue_app = create_router(rogue_state);
+    let ev3_hash = sha256_hex(b"evidence-rogue-key");
+    let nonce3 = "nonce-b13-rogue";
+    let msg3 = temporal_vault_sealing_message(&ev3_hash, Some("br-pe-recife"), "educacao", nonce3);
+    let sig3_hex = hex::encode(author_sk.sign(msg3.as_bytes()).to_bytes());
+    let (st3, seal3) = send(
+        &rogue_app,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": ev3_hash,
+            "territory_id": "br-pe-recife",
+            "category": "educacao",
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": sig3_hex,
+            "nonce": nonce3
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CREATED);
+    let seal3_id = seal3["seal_id"].as_str().expect("seal3_id").to_owned();
+
+    let (st_v3, v3) = send(&app_v2, Method::GET, &format!("/api/vault/verify/{seal3_id}"), None, None).await;
+    assert_eq!(st_v3, StatusCode::OK);
+    assert_eq!(v3["valid"], false, "unregistered key must fail: {v3}");
+    assert_eq!(v3["pqc_signature_valid"], false);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

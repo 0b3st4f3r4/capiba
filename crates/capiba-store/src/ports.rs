@@ -42,7 +42,7 @@ use crate::ledger_repo::{
 };
 use crate::notifications_repo::AlgedonicNotificationsFeedOut;
 use crate::official_index::OfficialOutcomeIndexOut;
-use crate::pqc::HybridKeypair;
+use crate::pqc::{HybridKeypair, PqcKeyEpoch};
 use crate::reputation_repo::{
     ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
 };
@@ -540,6 +540,22 @@ pub trait LedgerStorePort: Send + Sync {
     fn verify_full_chain<'a>(&'a self) -> BoxFuture<'a, StoreResult<ChainVerification>>;
 
     fn latest_checkpoint<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<LedgerCheckpointOut>>>;
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<LedgerCheckpointOut>>>;
+
+    fn list_pqc_key_epochs<'a>(&'a self) -> BoxFuture<'a, StoreResult<Vec<PqcKeyEpoch>>>;
+
+    fn register_pqc_key_epoch<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        valid_from_seq: i64,
+        valid_until_seq: Option<i64>,
+        rotated_from_fingerprint: Option<&'a str>,
+        reason: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<PqcKeyEpoch>>;
 
     fn create_signed_checkpoint<'a>(
         &'a self,

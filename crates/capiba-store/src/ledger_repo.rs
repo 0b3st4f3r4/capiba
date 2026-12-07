@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
-use crate::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridSignatureEnvelope};
+use crate::pqc::{
+    HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridSignatureEnvelope, PQC_KEY_EPOCH_EVENT_TYPE,
+    PqcKeyEpoch, verify_with_key_epochs,
+};
 use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
 
 const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
@@ -460,12 +463,23 @@ pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLed
     })
 }
 
-/// Verifies the post-quantum hybrid signature (`ed25519+ml-dsa-65`) of the latest Merkle checkpoint
-/// using the active in-memory keypair (`None` when unsigned internally or using an external scheme).
+/// Verifies the post-quantum hybrid signature (`ed25519+ml-dsa-65`) of a Merkle checkpoint
+/// against the active in-memory keypair (`None` when unsigned internally or using an external scheme).
 #[must_use]
 pub fn verify_checkpoint_hybrid_sig(
     cp: &LedgerCheckpointOut,
     keypair: &HybridKeypair,
+) -> Option<bool> {
+    verify_checkpoint_hybrid_sig_with_epochs(cp, keypair, &[])
+}
+
+/// Verifies a Merkle checkpoint's hybrid PQC signature using the active keypair and any
+/// historical `PqcKeyEpoch` entries recorded in `audit_ledger` (`EVO-B13`).
+#[must_use]
+pub fn verify_checkpoint_hybrid_sig_with_epochs(
+    cp: &LedgerCheckpointOut,
+    keypair: &HybridKeypair,
+    epochs: &[PqcKeyEpoch],
 ) -> Option<bool> {
     let (Some(scheme), Some(sig_hex)) = (
         cp.signature_scheme.as_deref(),
@@ -492,7 +506,114 @@ pub fn verify_checkpoint_hybrid_sig(
         "checkpoint|{}|{}|{}|{}|{}",
         cp.seq_start, cp.seq_end, cp.merkle_root, cp.last_entry_hash, cp.created_at
     );
-    Some(keypair.verify(msg.as_bytes(), &envelope))
+    Some(verify_with_key_epochs(
+        keypair,
+        epochs,
+        cp.seq_end,
+        msg.as_bytes(),
+        &envelope,
+    ))
+}
+
+/// Appends a `PqcKeyEpoch` record to `audit_ledger` (`pqc_signing_key_epoch`) without adding new tables.
+pub fn record_pqc_key_epoch_tx(
+    tx: &impl SqlExec,
+    kp: &HybridKeypair,
+    valid_from_seq: i64,
+    valid_until_seq: Option<i64>,
+    rotated_from_fingerprint: Option<&str>,
+    reason: Option<&str>,
+    created_at: Option<&str>,
+) -> StoreResult<PqcKeyEpoch> {
+    let pub_info = kp.public_key_info();
+    let ts = created_at.map(String::from).unwrap_or_else(utc_now_iso);
+    let epoch_id = format!(
+        "epoch-{}-{}",
+        valid_from_seq.max(0),
+        &pub_info.key_fingerprint_sha256[..12.min(pub_info.key_fingerprint_sha256.len())]
+    );
+    let epoch = PqcKeyEpoch {
+        epoch_id: epoch_id.clone(),
+        valid_from_seq,
+        valid_until_seq,
+        public_key: pub_info,
+        rotated_from_fingerprint: rotated_from_fingerprint.map(String::from),
+        reason: reason.map(String::from),
+        registered_at: ts.clone(),
+    };
+    let payload = serde_json::to_value(&epoch)
+        .map_err(|e| StoreError::Crypto(format!("Erro ao serializar PqcKeyEpoch: {e}")))?;
+    let _ = append_event_tx(tx, PQC_KEY_EPOCH_EVENT_TYPE, &epoch_id, &payload, Some(&ts))?;
+    Ok(epoch)
+}
+
+pub fn record_pqc_key_epoch(
+    conn: &Connection,
+    kp: &HybridKeypair,
+    valid_from_seq: i64,
+    valid_until_seq: Option<i64>,
+    rotated_from_fingerprint: Option<&str>,
+    reason: Option<&str>,
+    created_at: Option<&str>,
+) -> StoreResult<PqcKeyEpoch> {
+    record_pqc_key_epoch_tx(
+        &SqliteConnRef(conn),
+        kp,
+        valid_from_seq,
+        valid_until_seq,
+        rotated_from_fingerprint,
+        reason,
+        created_at,
+    )
+}
+
+/// Lists all recorded `PqcKeyEpoch` entries in chronological `audit_ledger` sequence order.
+pub fn list_pqc_key_epochs_db(db: &impl SqlExec) -> StoreResult<Vec<PqcKeyEpoch>> {
+    let rows = db.query_rows(
+        "SELECT payload_json FROM audit_ledger WHERE event_type = ?1 ORDER BY seq ASC",
+        &[SqlParam::from(PQC_KEY_EPOCH_EVENT_TYPE)],
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.get_string(0)?;
+        if let Ok(epoch) = serde_json::from_str::<PqcKeyEpoch>(&raw) {
+            out.push(epoch);
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_pqc_key_epochs(conn: &Connection) -> StoreResult<Vec<PqcKeyEpoch>> {
+    list_pqc_key_epochs_db(&SqliteConnRef(conn))
+}
+
+/// Lists signed Merkle checkpoints chronologically (`id ASC`), bounded by `limit`.
+pub fn list_checkpoints(conn: &Connection, limit: usize) -> StoreResult<Vec<LedgerCheckpointOut>> {
+    let clamped = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(1_000);
+    let mut stmt = conn.prepare(
+        "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                external_anchor_ref, signature_scheme, signature_hex, created_at
+         FROM ledger_checkpoints
+         ORDER BY id ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map([clamped], |r| {
+            Ok(LedgerCheckpointOut {
+                id: r.get(0)?,
+                seq_start: r.get(1)?,
+                seq_end: r.get(2)?,
+                entry_count: r.get(3)?,
+                merkle_root: r.get(4)?,
+                last_entry_hash: r.get(5)?,
+                external_anchor_ref: r.get(6)?,
+                signature_scheme: r.get(7)?,
+                signature_hex: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Returns the full Merkle proof bundle + range entries for a checkpoint

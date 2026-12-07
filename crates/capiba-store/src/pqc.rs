@@ -26,14 +26,57 @@ use serde::{Deserialize, Serialize};
 use crate::error::{StoreError, StoreResult};
 
 pub const HYBRID_SIGNATURE_SCHEME: &str = "ed25519+ml-dsa-65";
+pub const PQC_KEY_EPOCH_EVENT_TYPE: &str = "pqc_signing_key_epoch";
 const HYBRID_CONTEXT: &[u8] = b"capiba-pqc-v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HybridPublicKeyInfo {
     pub signature_scheme: String,
     pub ed25519_public_key_hex: String,
     pub ml_dsa_65_public_key_hex: String,
     pub key_fingerprint_sha256: String,
+}
+
+/// Registered epoch of an active or historical hybrid PQC signing key stored in `audit_ledger` (`EVO-B13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqcKeyEpoch {
+    pub epoch_id: String,
+    pub valid_from_seq: i64,
+    pub valid_until_seq: Option<i64>,
+    pub public_key: HybridPublicKeyInfo,
+    pub rotated_from_fingerprint: Option<String>,
+    pub reason: Option<String>,
+    pub registered_at: String,
+}
+
+/// Resolves the most recently registered key epoch whose sequence interval covers `seq`.
+#[must_use]
+pub fn resolve_pqc_key_for_seq(epochs: &[PqcKeyEpoch], seq: i64) -> Option<&HybridPublicKeyInfo> {
+    epochs
+        .iter()
+        .rev()
+        .find(|e| e.valid_from_seq <= seq && e.valid_until_seq.is_none_or(|until| seq <= until))
+        .map(|e| &e.public_key)
+}
+
+/// Verifies a hybrid PQC signature against the active keypair first, falling back to any
+/// registered historical key epoch covering `seq`. Unregistered keys remain rejected.
+#[must_use]
+pub fn verify_with_key_epochs(
+    active_kp: &HybridKeypair,
+    epochs: &[PqcKeyEpoch],
+    seq: i64,
+    message: &[u8],
+    envelope: &HybridSignatureEnvelope,
+) -> bool {
+    if active_kp.verify(message, envelope) {
+        return true;
+    }
+    epochs
+        .iter()
+        .rev()
+        .filter(|e| e.valid_from_seq <= seq && e.valid_until_seq.is_none_or(|until| seq <= until))
+        .any(|e| verify_with_public_key(&e.public_key, message, envelope))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,5 +537,42 @@ mod tests {
         assert!(kp.unseal_account_handle_with_pepper(Some(b"shared-pepper"), &s1, "3550308", &ephem_a).is_none());
         assert!(kp.unseal_account_handle_with_pepper(Some(b"shared-pepper"), &s1, "2611606", &ephem_b).is_none());
         assert!(kp.unseal_account_handle_with_pepper(Some(b"wrong-pepper"), &s1, "2611606", &ephem_a).is_none());
+    }
+
+    #[test]
+    fn verify_with_key_epochs_accepts_registered_epoch_and_rejects_unregistered_keys() {
+        let kp1 = HybridKeypair::from_seed_material("epoch-seed-1").expect("kp1");
+        let kp2 = HybridKeypair::from_seed_material("epoch-seed-2").expect("kp2");
+        let rogue = HybridKeypair::from_seed_material("rogue-unregistered-seed").expect("rogue");
+
+        let msg = b"checkpoint|1|10|root|hash|ts";
+        let sig_kp1 = kp1.sign(msg).expect("sig kp1");
+        let sig_rogue = rogue.sign(msg).expect("sig rogue");
+
+        let epochs = vec![
+            PqcKeyEpoch {
+                epoch_id: String::from("epoch-1"),
+                valid_from_seq: 1,
+                valid_until_seq: Some(15),
+                public_key: kp1.public_key_info(),
+                rotated_from_fingerprint: None,
+                reason: Some(String::from("genesis")),
+                registered_at: String::from("2026-01-01T00:00:00Z"),
+            },
+            PqcKeyEpoch {
+                epoch_id: String::from("epoch-2"),
+                valid_from_seq: 16,
+                valid_until_seq: None,
+                public_key: kp2.public_key_info(),
+                rotated_from_fingerprint: Some(kp1.public_key_info().key_fingerprint_sha256),
+                reason: Some(String::from("planned rotation")),
+                registered_at: String::from("2026-06-01T00:00:00Z"),
+            },
+        ];
+
+        assert!(resolve_pqc_key_for_seq(&epochs, 10) == Some(&kp1.public_key_info()));
+        assert!(verify_with_key_epochs(&kp2, &epochs, 10, msg, &sig_kp1));
+        assert!(!verify_with_key_epochs(&kp2, &epochs, 20, msg, &sig_kp1));
+        assert!(!verify_with_key_epochs(&kp2, &epochs, 10, msg, &sig_rogue));
     }
 }

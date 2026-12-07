@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_store::ledger_repo::{
-    CheckpointProofBundle, LedgerCheckpointOut, verify_checkpoint_hybrid_sig,
+    CheckpointProofBundle, LedgerCheckpointOut, verify_checkpoint_hybrid_sig_with_epochs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,15 +29,35 @@ pub async fn ledger_verify_handler(
     Query(q): Query<LedgerVerifyQuery>,
 ) -> ApiResult<Json<Value>> {
     let cp = state.oltp.latest_checkpoint().await?;
+    let pqc_epochs = state.oltp.list_pqc_key_epochs().await.unwrap_or_default();
     let proof_url = cp.as_ref().map(|c| format!("/api/ledger/proof/{}", c.id));
     let sig_valid = cp
         .as_ref()
-        .and_then(|c| verify_checkpoint_hybrid_sig(c, &state.keypair));
+        .and_then(|c| verify_checkpoint_hybrid_sig_with_epochs(c, &state.keypair, &pqc_epochs));
     if q.full == Some(true) {
         let res = state.oltp.verify_full_chain().await?;
-        let effective_valid = res.valid && sig_valid != Some(false);
+        let checkpoints = state.oltp.list_checkpoints(1000).await.unwrap_or_default();
+        let latest_id = cp.as_ref().map(|c| c.id);
+        let checked_checkpoints: Vec<&LedgerCheckpointOut> = if pqc_epochs.is_empty() {
+            checkpoints.iter().rev().take(1).collect()
+        } else {
+            checkpoints
+                .iter()
+                .filter(|c| {
+                    latest_id == Some(c.id)
+                        || pqc_epochs.iter().any(|e| {
+                            e.valid_from_seq <= c.seq_end
+                                && e.valid_until_seq.is_none_or(|u| c.seq_end <= u)
+                        })
+                })
+                .collect()
+        };
+        let all_checkpoints_valid = checked_checkpoints.iter().all(|c| {
+            verify_checkpoint_hybrid_sig_with_epochs(c, &state.keypair, &pqc_epochs) != Some(false)
+        });
+        let effective_valid = res.valid && sig_valid != Some(false) && all_checkpoints_valid;
         let error = res.error.or_else(|| {
-            (sig_valid == Some(false))
+            (sig_valid == Some(false) || !all_checkpoints_valid)
                 .then(|| String::from("Assinatura híbrida PQC do checkpoint inválida."))
         });
         Ok(Json(json!({
@@ -48,6 +68,9 @@ pub async fn ledger_verify_handler(
             "last_entry_hash": res.last_entry_hash,
             "error": error,
             "checkpoint_signature_valid": sig_valid,
+            "checkpoints_verified": checked_checkpoints.len(),
+            "all_checkpoints_valid": all_checkpoints_valid,
+            "pqc_key_epochs_count": pqc_epochs.len(),
             "latest_checkpoint": cp,
             "latest_checkpoint_proof_url": proof_url,
         })))
@@ -141,9 +164,10 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
     let anchor_path = state.scheduler.merkle_anchor_path.clone();
     let ver = state.oltp.verify_full_chain().await?;
     let cp = state.oltp.latest_checkpoint().await?;
+    let pqc_epochs = state.oltp.list_pqc_key_epochs().await.unwrap_or_default();
     let sig_valid = cp
         .as_ref()
-        .and_then(|c| verify_checkpoint_hybrid_sig(c, &kp));
+        .and_then(|c| verify_checkpoint_hybrid_sig_with_epochs(c, &kp, &pqc_epochs));
     let effective_valid = ver.valid && sig_valid != Some(false);
     let anchors = read_merkle_anchors(&anchor_path, 50);
     let pub_info = kp.public_key_info();

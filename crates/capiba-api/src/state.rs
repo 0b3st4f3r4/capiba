@@ -21,6 +21,7 @@ use capiba_federation::{
 use capiba_lakehouse::CapibaLakehouse;
 use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, HttpEmbeddingAdapter, HttpEmbeddingDialect,
+    resolve_local_embedding_profile,
 };
 use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy, get_citizen_by_token};
 use capiba_store::db::{
@@ -856,6 +857,26 @@ impl AppState {
             };
             let api_key = env.get("CAPIBA_EMBEDDING_API_KEY");
             if let Ok(adapter) = HttpEmbeddingAdapter::new(dialect, &prov, &model, emb_url, api_key, dims) {
+                state.embedder = Arc::new(adapter);
+            }
+        } else if let Some(profile_name) = env
+            .get("CAPIBA_EMBEDDING_PROFILE")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            && let Some(profile) = resolve_local_embedding_profile(&profile_name)
+        {
+            let model = env
+                .get("CAPIBA_EMBEDDING_MODEL")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| String::from(profile.model_id));
+            let dims = env
+                .get("CAPIBA_EMBEDDING_DIMS")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(profile.dims);
+            let url = String::from(profile.default_url);
+            if let Ok(adapter) =
+                HttpEmbeddingAdapter::new(profile.dialect, profile.provider_id, &model, url, None, dims)
+            {
                 state.embedder = Arc::new(adapter);
             }
         }

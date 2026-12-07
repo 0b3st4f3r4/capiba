@@ -378,6 +378,58 @@ pub enum HttpEmbeddingDialect {
     Gemini,
 }
 
+/// Optional named preset for lightweight local semantic embeddings (`EVO-B13`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalEmbeddingProfile {
+    pub dialect: HttpEmbeddingDialect,
+    pub provider_id: &'static str,
+    pub model_id: &'static str,
+    pub default_url: &'static str,
+    pub dims: u16,
+}
+
+/// Resolves a named local semantic embedding profile (`ollama_nomic`, `ollama_bge_m3`, `lmstudio_local`).
+#[must_use]
+pub fn resolve_local_embedding_profile(profile_name: &str) -> Option<LocalEmbeddingProfile> {
+    match profile_name.trim().to_ascii_lowercase().as_str() {
+        "ollama_nomic" | "local_ollama" => Some(LocalEmbeddingProfile {
+            dialect: HttpEmbeddingDialect::Ollama,
+            provider_id: "ollama",
+            model_id: "nomic-embed-text",
+            default_url: "http://127.0.0.1:11434",
+            dims: 768,
+        }),
+        "ollama_bge_m3" | "bge_m3_local" => Some(LocalEmbeddingProfile {
+            dialect: HttpEmbeddingDialect::Ollama,
+            provider_id: "ollama",
+            model_id: "bge-m3",
+            default_url: "http://127.0.0.1:11434",
+            dims: 1024,
+        }),
+        "lmstudio_local" => Some(LocalEmbeddingProfile {
+            dialect: HttpEmbeddingDialect::OpenAiCompatible,
+            provider_id: "lmstudio",
+            model_id: "text-embedding-nomic-embed-text-v1.5",
+            default_url: "http://127.0.0.1:1234/v1",
+            dims: 768,
+        }),
+        _ => None,
+    }
+}
+
+/// Diagnostics indicating whether a persisted vector collection requires explicit reindexing
+/// because the active `EmbeddingSpec` diverges from its sealed `manifest.json` (`EVO-B13`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorReindexStatus {
+    pub collection: String,
+    pub reindex_required: bool,
+    pub stored_spec_sha256: Option<String>,
+    pub stored_model_id: Option<String>,
+    pub active_spec_sha256: String,
+    pub active_model_id: String,
+    pub stored_records: usize,
+}
+
 /// HTTP adapter for real embeddings (local sovereign Ollama, OpenAI/LM Studio, or Gemini).
 #[derive(Clone, Debug)]
 pub struct HttpEmbeddingAdapter {
@@ -750,6 +802,113 @@ impl LocalHybridVectorStore {
             collection: String::from(collection.as_str()),
             dataset_version: next_ver,
             embedding_spec: spec.clone(),
+            records_count: final_records.len(),
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        let bm25_index = InvertedBm25Index::build(final_records.iter().map(|r| &r.chunk));
+        let cached = Arc::new(CachedLocalCollection {
+            dataset_version: next_ver,
+            records: final_records,
+            bm25_index,
+        });
+        let mut cache_guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache_guard.insert(collection, cached);
+        Ok(next_ver)
+    }
+
+    pub fn detect_reindex_needed(
+        &self,
+        collection: VectorCollection,
+        active_spec: &EmbeddingSpec,
+    ) -> LakehouseResult<VectorReindexStatus> {
+        let existing = self.load_manifest(collection)?;
+        Ok(match existing {
+            None => VectorReindexStatus {
+                collection: String::from(collection.as_str()),
+                reindex_required: false,
+                stored_spec_sha256: None,
+                stored_model_id: None,
+                active_spec_sha256: active_spec.spec_sha256_hex.clone(),
+                active_model_id: active_spec.model_id.clone(),
+                stored_records: 0,
+            },
+            Some(m) => VectorReindexStatus {
+                collection: String::from(collection.as_str()),
+                reindex_required: m.embedding_spec.spec_sha256_hex != active_spec.spec_sha256_hex,
+                stored_spec_sha256: Some(m.embedding_spec.spec_sha256_hex),
+                stored_model_id: Some(m.embedding_spec.model_id),
+                active_spec_sha256: active_spec.spec_sha256_hex.clone(),
+                active_model_id: active_spec.model_id.clone(),
+                stored_records: m.records_count,
+            },
+        })
+    }
+
+    pub fn reindex_collection_sync(
+        &self,
+        collection: VectorCollection,
+        new_spec: &EmbeddingSpec,
+        chunks: &[SanitizedVectorChunk],
+        vectors: &[Vec<f32>],
+    ) -> LakehouseResult<u64> {
+        if chunks.len() != vectors.len() {
+            return Err(LakehouseError::BadRequest(String::from(
+                "chunks.len() deve coincidir com vectors.len().",
+            )));
+        }
+        for v in vectors {
+            if v.len() != usize::from(new_spec.dims) {
+                return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                    "Dimensão incorreta na reindexação: esperado {}, recebido {}",
+                    new_spec.dims,
+                    v.len()
+                )));
+            }
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let existing_manifest = self.load_manifest(collection)?;
+        let next_ver = existing_manifest.map_or(1, |m| m.dataset_version + 1);
+        let dir = self.collection_dir(collection);
+        std::fs::create_dir_all(&dir)?;
+
+        let mut by_id: BTreeMap<String, StoredVectorRecord> = BTreeMap::new();
+        for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            let mut v_norm = vec.clone();
+            if new_spec.normalized_l2 {
+                l2_normalize(&mut v_norm);
+            }
+            by_id.insert(
+                chunk.chunk_id.clone(),
+                StoredVectorRecord {
+                    chunk: chunk.clone(),
+                    vector: v_norm,
+                },
+            );
+        }
+
+        let final_records: Vec<StoredVectorRecord> = by_id.into_values().collect();
+        let mut jsonl = String::new();
+        for r in &final_records {
+            jsonl.push_str(&serde_json::to_string(r)?);
+            jsonl.push('\n');
+        }
+        std::fs::write(dir.join("chunks.jsonl"), jsonl)?;
+
+        let manifest = CollectionManifest {
+            collection: String::from(collection.as_str()),
+            dataset_version: next_ver,
+            embedding_spec: new_spec.clone(),
             records_count: final_records.len(),
         };
         std::fs::write(
@@ -1769,6 +1928,69 @@ mod tests {
             }
             other => panic!("expected Hits at dataset_version=2, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_embedding_profile_and_reindex_detection_work() {
+        let p = resolve_local_embedding_profile("ollama_nomic").expect("ollama_nomic");
+        assert_eq!(p.dialect, HttpEmbeddingDialect::Ollama);
+        assert_eq!(p.model_id, "nomic-embed-text");
+        assert_eq!(p.dims, 768);
+        assert!(resolve_local_embedding_profile("unknown_profile").is_none());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_vec_reindex_unit_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LocalHybridVectorStore::new(dir.clone());
+        let old_emb = DeterministicHashEmbedder::new(64);
+        let chunk = SanitizedVectorChunk::from_official_public_text(
+            String::from("c1"),
+            String::from("REF:1"),
+            sha256_hex(b"r1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Abastecimento regular na farmacia municipal",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let v_old = old_emb.embed_sync(chunk.text());
+        store
+            .upsert_chunks_sync(VectorCollection::PublicDocuments, old_emb.spec(), std::slice::from_ref(&chunk), &[v_old])
+            .unwrap();
+
+        let status_same = store
+            .detect_reindex_needed(VectorCollection::PublicDocuments, old_emb.spec())
+            .unwrap();
+        assert!(!status_same.reindex_required);
+
+        let new_emb = DeterministicHashEmbedder::new(128);
+        let status_diff = store
+            .detect_reindex_needed(VectorCollection::PublicDocuments, new_emb.spec())
+            .unwrap();
+        assert!(status_diff.reindex_required);
+        assert_eq!(status_diff.stored_records, 1);
+
+        let v_new = new_emb.embed_sync(chunk.text());
+        let ver = store
+            .reindex_collection_sync(VectorCollection::PublicDocuments, new_emb.spec(), &[chunk], &[v_new])
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let status_after = store
+            .detect_reindex_needed(VectorCollection::PublicDocuments, new_emb.spec())
+            .unwrap();
+        assert!(!status_after.reindex_required);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

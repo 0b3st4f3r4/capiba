@@ -43,6 +43,7 @@ use capiba_lakehouse::iceberg_parquet::{
 use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, EvidenceProvenanceClass, HttpEmbeddingAdapter,
     HttpEmbeddingDialect, HybridVectorLakehousePort, SanitizedVectorChunk, VectorCollection,
+    resolve_local_embedding_profile,
 };
 #[cfg(feature = "postgres")]
 use capiba_store::ports::TerritoryStorePort;
@@ -125,6 +126,27 @@ fn build_embedder_from_env() -> Box<dyn EmbeddingPort> {
         if let Ok(adapter) =
             HttpEmbeddingAdapter::new(dialect, &prov, &model, emb_url, api_key, dims)
         {
+            return Box::new(adapter);
+        }
+    } else if let Some(profile_name) = capiba_store::env_file::get_env_var("CAPIBA_EMBEDDING_PROFILE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && let Some(profile) = resolve_local_embedding_profile(&profile_name)
+    {
+        let model = capiba_store::env_file::get_env_var("CAPIBA_EMBEDDING_MODEL")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| String::from(profile.model_id));
+        let dims = capiba_store::env_file::get_env_var("CAPIBA_EMBEDDING_DIMS")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(profile.dims);
+        if let Ok(adapter) = HttpEmbeddingAdapter::new(
+            profile.dialect,
+            profile.provider_id,
+            &model,
+            String::from(profile.default_url),
+            None,
+            dims,
+        ) {
             return Box::new(adapter);
         }
     }

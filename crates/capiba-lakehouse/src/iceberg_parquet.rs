@@ -31,7 +31,7 @@ use crate::iceberg::{CoddMetricCell, GoldTerritorySnapshot, SilverRow};
 use crate::vector::{
     EmbeddingSpec, EvidenceProvenanceClass, HybridRetrievalOutcome, HybridSearchItem,
     HybridVectorLakehousePort, InvertedBm25Index, SanitizedVectorChunk, VectorCollection,
-    VectorScopeFilter, l2_normalize, score_hybrid_hits_indexed,
+    VectorReindexStatus, VectorScopeFilter, l2_normalize, score_hybrid_hits_indexed,
 };
 
 fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
@@ -1191,6 +1191,110 @@ impl ParquetVectorStore {
             top_k,
         ))
     }
+
+    pub fn detect_reindex_needed(
+        &self,
+        collection: VectorCollection,
+        active_spec: &EmbeddingSpec,
+    ) -> LakehouseResult<VectorReindexStatus> {
+        let existing = self.load_manifest(collection)?;
+        Ok(match existing {
+            None => VectorReindexStatus {
+                collection: String::from(collection.as_str()),
+                reindex_required: false,
+                stored_spec_sha256: None,
+                stored_model_id: None,
+                active_spec_sha256: active_spec.spec_sha256_hex.clone(),
+                active_model_id: active_spec.model_id.clone(),
+                stored_records: 0,
+            },
+            Some(m) => VectorReindexStatus {
+                collection: String::from(collection.as_str()),
+                reindex_required: m.embedding_spec.spec_sha256_hex != active_spec.spec_sha256_hex,
+                stored_spec_sha256: Some(m.embedding_spec.spec_sha256_hex),
+                stored_model_id: Some(m.embedding_spec.model_id),
+                active_spec_sha256: active_spec.spec_sha256_hex.clone(),
+                active_model_id: active_spec.model_id.clone(),
+                stored_records: m.records_count,
+            },
+        })
+    }
+
+    pub fn reindex_collection_sync(
+        &self,
+        collection: VectorCollection,
+        new_spec: &EmbeddingSpec,
+        chunks: &[SanitizedVectorChunk],
+        vectors: &[Vec<f32>],
+    ) -> LakehouseResult<u64> {
+        if chunks.len() != vectors.len() {
+            return Err(LakehouseError::BadRequest(String::from(
+                "chunks.len() deve coincidir com vectors.len().",
+            )));
+        }
+        for v in vectors {
+            if v.len() != usize::from(new_spec.dims) {
+                return Err(LakehouseError::EmbeddingSpecMismatch(format!(
+                    "Dimensão incorreta na reindexação Parquet: esperado {}, recebido {}",
+                    new_spec.dims,
+                    v.len()
+                )));
+            }
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let existing = self.load_manifest(collection)?;
+        let next_ver = existing.map_or(1, |m| m.dataset_version + 1);
+        let dir = self.collection_dir(collection);
+        std::fs::create_dir_all(&dir)?;
+
+        let mut by_id: BTreeMap<String, ParquetVectorEntry> = BTreeMap::new();
+        for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            let mut v_norm = vec.clone();
+            if new_spec.normalized_l2 {
+                l2_normalize(&mut v_norm);
+            }
+            by_id.insert(
+                chunk.chunk_id.clone(),
+                ParquetVectorEntry {
+                    chunk: chunk.clone(),
+                    vector: v_norm,
+                },
+            );
+        }
+
+        let parquet_file = format!("v{next_ver}.parquet");
+        let final_entries: Vec<ParquetVectorEntry> = by_id.into_values().collect();
+        self.write_entries(&dir.join(&parquet_file), new_spec.dims, &final_entries)?;
+
+        let manifest = ParquetVectorManifest {
+            collection: String::from(collection.as_str()),
+            dataset_version: next_ver,
+            embedding_spec: new_spec.clone(),
+            records_count: final_entries.len(),
+            parquet_file,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        let bm25_index = InvertedBm25Index::build(final_entries.iter().map(|e| &e.chunk));
+        let cached = Arc::new(CachedParquetCollection {
+            dataset_version: next_ver,
+            entries: final_entries,
+            bm25_index,
+        });
+        let mut cache_guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache_guard.insert(collection, cached);
+        Ok(next_ver)
+    }
 }
 
 impl HybridVectorLakehousePort for ParquetVectorStore {
@@ -1484,6 +1588,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, LakehouseError::EmbeddingSpecMismatch(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parquet_vector_store_detects_reindex_and_reindexes_to_new_dims() {
+        use crate::vector::{DeterministicHashEmbedder, EmbeddingPort};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_pq_reindex_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ParquetVectorStore::new(dir.clone());
+        let old_emb = DeterministicHashEmbedder::new(64);
+        let c1 = SanitizedVectorChunk::from_official_public_text(
+            String::from("pq-r1"),
+            String::from("PNCP-R1"),
+            capiba_core::sha256::sha256_hex(b"pncp-r1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Aquisição de vacinas e insumos clínicos hospitalares",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let v1 = old_emb.embed_batch(&[c1.text()]).await.unwrap();
+        store
+            .upsert_chunks(VectorCollection::PncpContracts, old_emb.spec(), std::slice::from_ref(&c1), &v1)
+            .await
+            .unwrap();
+
+        let new_emb = DeterministicHashEmbedder::new(128);
+        let status = store
+            .detect_reindex_needed(VectorCollection::PncpContracts, new_emb.spec())
+            .unwrap();
+        assert!(status.reindex_required);
+        assert_eq!(status.stored_records, 1);
+
+        let v2 = new_emb.embed_batch(&[c1.text()]).await.unwrap();
+        let ver = store
+            .reindex_collection_sync(VectorCollection::PncpContracts, new_emb.spec(), &[c1], &v2)
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let qv = new_emb.embed_sync("vacinas insumos clinicos");
+        let out = store
+            .hybrid_search(
+                VectorCollection::PncpContracts,
+                new_emb.spec(),
+                "vacinas insumos clinicos",
+                &qv,
+                &VectorScopeFilter::default(),
+                3,
+            )
+            .await
+            .unwrap();
+        match out {
+            HybridRetrievalOutcome::Hits { dataset_version, hits, .. } => {
+                assert_eq!(dataset_version, 2);
+                assert_eq!(hits.len(), 1);
+            }
+            other => panic!("esperava Hit após reindexação Parquet, obteve {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -31,7 +31,7 @@ use crate::federation_sync_repo::{
     tier_rank, verify_federated_event_signature,
 };
 use crate::ledger_repo::{
-    LedgerCheckpointOut, canonical_json, utc_now_iso, verify_checkpoint_hybrid_sig,
+    LedgerCheckpointOut, canonical_json, utc_now_iso, verify_checkpoint_hybrid_sig_with_epochs,
 };
 use crate::notifications_repo::{
     AlgedonicNotificationOut, AlgedonicNotificationsFeedOut, NewAlgedonicNotification,
@@ -41,7 +41,9 @@ use crate::ports::{
     ApplyFederatedBatchOut, BoxFuture, FederationStorePort, FrostBeforeCommitHook,
     NotificationStorePort, OutboxSignerContext, VaultStorePort,
 };
-use crate::pqc::{HybridKeypair, HybridSignatureEnvelope, verify_ed25519_strict_hex};
+use crate::pqc::{
+    HybridKeypair, HybridSignatureEnvelope, verify_ed25519_strict_hex, verify_with_key_epochs,
+};
 use crate::territory_repo::{StoredRehabLogEntry, default_osc_rehab_policy};
 use crate::vault_repo::{
     SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, temporal_vault_sealing_message,
@@ -54,7 +56,7 @@ use super::capital::{
 };
 use super::ledger::{
     PG_LEDGER_XACT_LOCK_KEY, pg_append_ledger_event, pg_consume_capability,
-    pg_create_signed_checkpoint,
+    pg_create_signed_checkpoint, pg_list_pqc_key_epochs,
 };
 use super::signals::pg_activate_escalation_stage;
 use super::territory::{PG_TERRITORY_SUBTREE_SQL, pg_get_territory_ancestry};
@@ -899,13 +901,14 @@ impl VaultStorePort for PostgresCivicStore {
                         == Some(created_at.as_str())
             });
 
+            let pqc_epochs = pg_list_pqc_key_epochs(&client).await.unwrap_or_default();
             let pqc_signature_valid = parsed_receipt
                 .as_ref()
                 .and_then(|v| v.get("pqc_signature"))
                 .and_then(|s| serde_json::from_value::<HybridSignatureEnvelope>(s.clone()).ok())
                 .is_some_and(|env| {
                     let msg = vault_receipt_signing_message(&id, &receipt_sha256);
-                    kp.verify(msg.as_bytes(), &env)
+                    verify_with_key_epochs(&kp, &pqc_epochs, ledger_seq, msg.as_bytes(), &env)
                 });
 
             let l_opt = client
@@ -992,7 +995,7 @@ impl VaultStorePort for PostgresCivicStore {
                     signature_hex: r.get(8),
                     created_at: r.get(9),
                 };
-                verify_checkpoint_hybrid_sig(&cp, &kp) == Some(true)
+                verify_checkpoint_hybrid_sig_with_epochs(&cp, &kp, &pqc_epochs) == Some(true)
             });
 
             Ok(VaultVerificationOut {

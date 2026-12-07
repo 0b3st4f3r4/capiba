@@ -63,7 +63,8 @@ use crate::geo_repo::{
 use crate::ledger_repo::{
     CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut, LedgerEntryOut,
     append_event, create_signed_checkpoint, export_public_cdc_since, get_checkpoint_proof,
-    latest_checkpoint, utc_now_iso, verify_chain, verify_chain_incremental,
+    latest_checkpoint, list_checkpoints, list_pqc_key_epochs, record_pqc_key_epoch, utc_now_iso,
+    verify_chain, verify_chain_incremental,
 };
 use crate::notifications_repo::{
     AlgedonicNotificationsFeedOut, NotificationQuery, list_algedonic_notifications,
@@ -78,7 +79,7 @@ use crate::ports::{
     ResolvedMunicipalityOut, SignalDispatchContextOut, SignalRoutingContextOut, SignalStorePort,
     SurvivalClockInputs, TerritoryFiscalSummaryOut, TerritoryStorePort, VaultStorePort,
 };
-use crate::pqc::{HybridKeypair, consume_capability};
+use crate::pqc::{HybridKeypair, PqcKeyEpoch, consume_capability};
 use crate::reputation_repo::{
     ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
     evaluate_structural_load, find_similar_open_signals, get_entity_reputation_profile,
@@ -1618,6 +1619,40 @@ impl LedgerStorePort for SqliteCivicStore {
 
     fn latest_checkpoint<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<LedgerCheckpointOut>>> {
         Box::pin(self.run_read(latest_checkpoint))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<LedgerCheckpointOut>>> {
+        Box::pin(self.run_read(move |conn| list_checkpoints(conn, limit)))
+    }
+
+    fn list_pqc_key_epochs<'a>(&'a self) -> BoxFuture<'a, StoreResult<Vec<PqcKeyEpoch>>> {
+        Box::pin(self.run_read(list_pqc_key_epochs))
+    }
+
+    fn register_pqc_key_epoch<'a>(
+        &'a self,
+        kp: Arc<HybridKeypair>,
+        valid_from_seq: i64,
+        valid_until_seq: Option<i64>,
+        rotated_from_fingerprint: Option<&'a str>,
+        reason: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<PqcKeyEpoch>> {
+        let prev_fp = rotated_from_fingerprint.map(str::to_owned);
+        let rsn = reason.map(str::to_owned);
+        Box::pin(self.run_write(move |conn| {
+            record_pqc_key_epoch(
+                conn,
+                kp.as_ref(),
+                valid_from_seq,
+                valid_until_seq,
+                prev_fp.as_deref(),
+                rsn.as_deref(),
+                None,
+            )
+        }))
     }
 
     fn create_signed_checkpoint<'a>(

@@ -11,11 +11,12 @@ use uuid::Uuid;
 
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{
-    LedgerCheckpointOut, append_event, canonical_json, utc_now_iso, verify_checkpoint_hybrid_sig,
+    LedgerCheckpointOut, append_event, canonical_json, list_pqc_key_epochs, utc_now_iso,
+    verify_checkpoint_hybrid_sig_with_epochs,
 };
 use crate::pqc::{
     HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, consume_capability,
-    verify_ed25519_strict_hex,
+    verify_ed25519_strict_hex, verify_with_key_epochs,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -328,13 +329,14 @@ pub fn verify_temporal_vault_seal(
             && payload.get("created_at").and_then(Value::as_str) == Some(row.created_at.as_str())
     });
 
+    let pqc_epochs = list_pqc_key_epochs(conn)?;
     let pqc_signature_valid = parsed_receipt
         .as_ref()
         .and_then(|v| v.get("pqc_signature"))
         .and_then(|s| serde_json::from_value::<HybridSignatureEnvelope>(s.clone()).ok())
         .is_some_and(|env| {
             let msg = vault_receipt_signing_message(&row.id, &row.receipt_sha256);
-            kp.verify(msg.as_bytes(), &env)
+            verify_with_key_epochs(kp, &pqc_epochs, row.ledger_seq, msg.as_bytes(), &env)
         });
 
     let ledger_row: Option<(String, String, String)> = conn
@@ -412,7 +414,7 @@ pub fn verify_temporal_vault_seal(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows.iter()
-            .any(|cp| verify_checkpoint_hybrid_sig(cp, kp) == Some(true))
+            .any(|cp| verify_checkpoint_hybrid_sig_with_epochs(cp, kp, &pqc_epochs) == Some(true))
     };
 
     Ok(VaultVerificationOut {
