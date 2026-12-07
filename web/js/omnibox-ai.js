@@ -557,6 +557,13 @@ function renderHarnessBlock(h) {
         </div>`
       : "";
 
+  const cognitiveBudgetBannerHtml = h.cognitive_budget_exceeded
+    ? `<div class="harness-cognitive-banner badge-gold" role="status" style="margin:0.5rem 0;padding:0.5rem 0.75rem;border-radius:6px;">
+        <strong>Orçamento Cognitivo Atingido (DEC-160):</strong>
+        ${h.answer_word_count ? `síntese condensada em ${escapeHtml(h.answer_word_count)} palavras. ` : ""}Consulte os cartões oficiais e o filtro de 3 perguntas abaixo para a evidência completa.
+      </div>`
+    : "";
+
   const equivocationHtml =
     Array.isArray(h.equivocation_certificates) && h.equivocation_certificates.length > 0
       ? `<div style="margin-top:0.5rem;">
@@ -620,6 +627,7 @@ function renderHarnessBlock(h) {
     ${redirectBox}
     ${vitalBannerHtml}
     ${blindSpotBannerHtml}
+    ${cognitiveBudgetBannerHtml}
     ${claimsHtml}
     <details class="harness-details">
       <summary>Filtro Estocológico (3 Perguntas, Lacunas &amp; Recibo Verificável)</summary>

@@ -20,8 +20,10 @@ pub use catalog::{
 };
 pub use national_run::{
     ActivatePopBatchReport, DEFAULT_MIN_ACTIVATION_POPULATION, NationalEtlReport,
-    activate_municipalities_above_population, activate_municipalities_above_population_db,
-    run_national_brazil_etl, run_national_brazil_etl_db,
+    NationalEtlRunOptions, activate_municipalities_above_population,
+    activate_municipalities_above_population_db, run_national_brazil_etl,
+    run_national_brazil_etl_db, run_national_brazil_etl_db_with_options,
+    run_national_brazil_etl_with_options,
 };
 pub use scaffolding::{
     ensure_national_foundation, ensure_national_foundation_db, ensure_state_scaffolding,

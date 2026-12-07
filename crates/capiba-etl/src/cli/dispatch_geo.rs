@@ -23,9 +23,9 @@ use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
 use capiba_etl::corpus_bundle::{apply_corpus_bundle_db, export_corpus_bundle_db};
 use capiba_etl::lakehouse_sync::sync_lakehouse_from_db;
 use capiba_etl::national::orchestrator::{
-    ActivateMunicipalityInput, activate_municipalities_above_population_db,
-    activate_municipality_db, run_national_brazil_etl, run_national_brazil_etl_db,
-    sync_ibge_national_catalog_db,
+    ActivateMunicipalityInput, NationalEtlRunOptions, activate_municipalities_above_population_db,
+    activate_municipality_db, run_national_brazil_etl_db_with_options,
+    run_national_brazil_etl_with_options, sync_ibge_national_catalog_db,
 };
 use capiba_store::sql_db::CivicSqlDb;
 use serde_json::json;
@@ -204,11 +204,15 @@ pub async fn dispatch(
             )
         }
         GeoAction::NationalBrazilEtl => {
+            let run_opts = NationalEtlRunOptions {
+                online: opts.etl.online,
+                skip_100k_online: opts.skip_100k_online,
+            };
             let etl_res = if is_postgres {
-                run_national_brazil_etl_db(
+                run_national_brazil_etl_db_with_options(
                     &db,
                     &opts.etl.static_dir,
-                    opts.etl.online,
+                    run_opts,
                     &opts.etl.signing_seed,
                 )
                 .await
@@ -217,10 +221,10 @@ pub async fn dispatch(
                     opts.etl.db_path = PathBuf::from("data/capiba_brasil.db");
                 }
                 drop(db);
-                run_national_brazil_etl(
+                run_national_brazil_etl_with_options(
                     &opts.etl.db_path,
                     &opts.etl.static_dir,
-                    opts.etl.online,
+                    run_opts,
                     &opts.etl.signing_seed,
                 )
                 .await

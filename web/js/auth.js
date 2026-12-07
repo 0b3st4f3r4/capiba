@@ -4,6 +4,11 @@ import { $, closeModalDialog, nav, openModalDialog, showToast, state } from "./s
 import { escapeHtml, formatDateTime } from "./format.js";
 import { apiRequest, resolveApiUrl } from "./api.js";
 import { clearCachedEligibilityPasses } from "./device-crypto.js";
+import {
+  buildPassBrokerAuthorizeUrl,
+  getCachedBrokeredPass,
+  receivePassBrokerMessage
+} from "./pass-broker.js";
 import { getSignalTerm } from "./uf-theme.js";
 
 let pendingTwoFactor = null;
@@ -889,6 +894,71 @@ export async function handleLogout() {
   clearCachedEligibilityPasses();
   setAuthSession(null);
   showToast("Você saiu da conta.");
+}
+
+export function requestCrossOriginEligibilityPass({
+  idpOrigin,
+  territoryId,
+  ephemeralPubkeyHex,
+  trustedIdpOrigins = [],
+  timeoutMs = 120_000
+}) {
+  const cached = getCachedBrokeredPass(territoryId);
+  if (cached) {
+    return Promise.resolve({ pass: cached, cached: true });
+  }
+
+  const authorizeUrl = buildPassBrokerAuthorizeUrl({
+    idpOrigin,
+    territoryId,
+    ephemeralPubkeyHex
+  });
+  const allowedOrigins = trustedIdpOrigins.length ? trustedIdpOrigins : [idpOrigin];
+
+  return new Promise((resolve, reject) => {
+    if (typeof window === "undefined" || typeof window.open !== "function") {
+      reject(new Error("Janela de navegador indisponível para fluxo pass-broker."));
+      return;
+    }
+
+    const popup = window.open(authorizeUrl, "capiba_pass_broker", "noopener=false,width=520,height=640");
+    if (!popup) {
+      reject(new Error("Popup bloqueado ao abrir autorização de passe territorial."));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener("message", onMessage);
+      window.clearTimeout(timer);
+      window.clearInterval(closedPoll);
+    };
+
+    const onMessage = (event) => {
+      const data = receivePassBrokerMessage(event, allowedOrigins);
+      if (!data) return;
+      settled = true;
+      cleanup();
+      resolve(data);
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Tempo esgotado aguardando autorização do passe territorial."));
+    }, timeoutMs);
+
+    const closedPoll = window.setInterval(() => {
+      if (!settled && popup.closed) {
+        settled = true;
+        cleanup();
+        reject(new Error("Janela de autorização fechada antes da emissão do passe."));
+      }
+    }, 400);
+
+    window.addEventListener("message", onMessage);
+  });
 }
 
 export function bindAuthEvents() {

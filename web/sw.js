@@ -1,11 +1,18 @@
-const CACHE_NAME = "capiba-shell-v66";
+const CACHE_NAME = "capiba-shell-v67";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
+const DTN_DB_NAME = "capiba_offline_db";
+const DTN_DB_VERSION = 1;
+const DTN_STORE_NAME = "pending_signals";
+const DTN_SYNC_TAG = "capiba-dtn-sync";
+
+let configuredApiOrigin = "";
 
 const APP_SHELL_ASSETS = [
   "./",
   "./index.html",
+  "./pass-broker.html",
   "./css/01-tokens.css",
   "./uf-themes.css",
   "./css/02-layout.css",
@@ -22,6 +29,8 @@ const APP_SHELL_ASSETS = [
   "./js/format.js",
   "./js/api.js",
   "./js/device-crypto.js",
+  "./js/pass-broker.js",
+  "./js/pass-broker-page.js",
   "./js/uf-theme.js",
   "./js/regional-voice.js",
   "./js/glossary.js",
@@ -51,8 +60,33 @@ const APP_SHELL_ASSETS = [
   "./wasm/capiba_wasm.wasm",
   "./manifest.webmanifest",
   "./icon.svg",
+  "./logo-192.png",
+  "./logo.png",
   "./logo.webp"
 ];
+
+function normalizeOrigin(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+function isCacheableResponse(response) {
+  if (!response || !response.ok) return false;
+  const cacheControl = String(response.headers.get("cache-control") || "").toLowerCase();
+  if (cacheControl.includes("no-store") || cacheControl.includes("private")) {
+    return false;
+  }
+  return true;
+}
 
 function isHeroImagePath(pathname) {
   return (
@@ -104,8 +138,11 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data && event.data.type === "CAPIBA_SKIP_WAITING") {
+  if (!event.data || typeof event.data !== "object") return;
+  if (event.data.type === "CAPIBA_SKIP_WAITING") {
     self.skipWaiting();
+  } else if (event.data.type === "CAPIBA_SET_API_ORIGIN") {
+    configuredApiOrigin = normalizeOrigin(event.data.apiBaseUrl);
   }
 });
 
@@ -129,7 +166,7 @@ async function staleWhileRevalidateShell(request, { isNavigate = false } = {}) {
 
   const networkPromise = fetchWithTimeout(request, 6500, { cache: "no-cache" })
     .then((response) => {
-      if (response && response.ok && request.method === "GET") {
+      if (isCacheableResponse(response) && request.method === "GET") {
         cache.put(request, response.clone()).catch(() => {});
       }
       return response;
@@ -162,7 +199,7 @@ async function networkFirstApiCatalog(request) {
   try {
     const response = await fetchWithTimeout(request, timeoutMs);
     const ct = response.headers.get("content-type") || "";
-    if (response && response.ok && ct.includes("application/json")) {
+    if (isCacheableResponse(response) && ct.includes("application/json")) {
       cache.put(request, response.clone()).catch(() => {});
     }
     return response;
@@ -201,8 +238,24 @@ async function cacheFirstHeroImage(request) {
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
+  const isSameOrigin = url.origin === self.location.origin;
+  const isConfiguredApiOrigin = Boolean(configuredApiOrigin && url.origin === configuredApiOrigin);
 
-  if (url.origin !== self.location.origin) {
+  if (!isSameOrigin && !isConfiguredApiOrigin) {
+    return;
+  }
+
+  if (isConfiguredApiOrigin && !isSameOrigin) {
+    if (request.method !== "GET") {
+      return;
+    }
+    if (isHeroImagePath(url.pathname)) {
+      event.respondWith(cacheFirstHeroImage(request));
+      return;
+    }
+    if (isDtnCatalogReadPath(url.pathname)) {
+      event.respondWith(networkFirstApiCatalog(request));
+    }
     return;
   }
 
@@ -259,4 +312,130 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     staleWhileRevalidateShell(request, { isNavigate: request.mode === "navigate" })
   );
+});
+
+function openDtnQueueDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof self.indexedDB === "undefined") {
+      reject(new Error("IndexedDB indisponível no Service Worker."));
+      return;
+    }
+    const req = self.indexedDB.open(DTN_DB_NAME, DTN_DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DTN_STORE_NAME)) {
+        db.createObjectStore(DTN_STORE_NAME, { keyPath: "id", autoIncrement: true });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Falha ao abrir IndexedDB DTN."));
+  });
+}
+
+async function readPendingDtnItems() {
+  const db = await openDtnQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DTN_STORE_NAME, "readonly");
+    const req = tx.objectStore(DTN_STORE_NAME).getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => reject(req.error || new Error("Falha ao ler fila DTN."));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function deletePendingDtnItem(id) {
+  const db = await openDtnQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DTN_STORE_NAME, "readwrite");
+    const req = tx.objectStore(DTN_STORE_NAME).delete(id);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error || new Error("Falha ao remover item DTN."));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function updatePendingDtnItem(record) {
+  const db = await openDtnQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DTN_STORE_NAME, "readwrite");
+    const req = tx.objectStore(DTN_STORE_NAME).put(record);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error || new Error("Falha ao atualizar item DTN."));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function flushSignedDtnQueueInBackground() {
+  let items;
+  try {
+    items = await readPendingDtnItems();
+  } catch {
+    return;
+  }
+
+  const targetOrigin = configuredApiOrigin || self.location.origin;
+  const isSameTargetOrigin = targetOrigin === self.location.origin;
+  const endpoint = `${targetOrigin}/api/signals`;
+  let synced = 0;
+
+  for (const item of items) {
+    const env = item?.signed_envelope;
+    if (
+      item?.envelope_expired ||
+      !env?.ephemeral_pubkey_hex ||
+      !env?.nonce ||
+      !env?.signature_hex ||
+      !env?.eligibility_pass
+    ) {
+      continue;
+    }
+
+    const body = {
+      ...(item.payload || {}),
+      eligibility_pass: env.eligibility_pass,
+      ephemeral_pubkey_hex: env.ephemeral_pubkey_hex,
+      nonce: env.nonce,
+      signature_hex: env.signature_hex
+    };
+
+    const resp = await fetchWithTimeout(
+      endpoint,
+      10_000,
+      {
+        method: "POST",
+        credentials: isSameTargetOrigin ? "include" : "omit",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body)
+      }
+    );
+
+    if (resp.ok) {
+      await deletePendingDtnItem(item.id);
+      synced += 1;
+    } else if (resp.status === 401 || resp.status === 403 || resp.status === 409 || resp.status === 422) {
+      await updatePendingDtnItem({
+        ...item,
+        last_error: `HTTP ${resp.status}`,
+        ...(resp.status === 401 || resp.status === 403 ? { envelope_expired: true } : {})
+      }).catch(() => {});
+    } else {
+      throw new Error(`Falha temporária ao sincronizar sinal DTN (HTTP ${resp.status}).`);
+    }
+  }
+
+  if (synced > 0) {
+    const clients = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
+    for (const client of clients) {
+      client.postMessage({ type: "CAPIBA_DTN_SYNC_COMPLETE", synced });
+    }
+  }
+}
+
+self.addEventListener("sync", (event) => {
+  if (event.tag === DTN_SYNC_TAG) {
+    event.waitUntil(flushSignedDtnQueueInBackground());
+  }
 });

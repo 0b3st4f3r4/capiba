@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0B5D4B">
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+  >
+  <title>Capiba · Autorização de Passe Territorial Cego</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./css/01-tokens.css">
+  <link rel="stylesheet" href="./css/03-components.css">
+</head>
+<body>
+  <main id="main-content" class="container">
+    <section class="card" aria-labelledby="pass-broker-title">
+      <h1 id="pass-broker-title">Passe Territorial Cego (First-Party IdP)</h1>
+      <p class="item-meta">
+        Emissão isolada de elegibilidade territorial sem exposição de CPF ou cookies para origens regionais.
+      </p>
+      <dl class="item-meta">
+        <dt>Território solicitado</dt>
+        <dd id="broker-territory-id" class="mono">—</dd>
+        <dt>Origem de retorno</dt>
+        <dd id="broker-return-origin" class="mono">—</dd>
+        <dt>Nó emissor</dt>
+        <dd id="broker-node-id" class="mono">Verificando…</dd>
+      </dl>
+      <div id="broker-status" class="item-meta" role="status" aria-live="polite">
+        Verificando configuração do nó IdP…
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="btn-broker-authorize" disabled>
+          Autorizar passe territorial cego
+        </button>
+        <button type="button" class="btn btn-secondary" id="btn-broker-cancel">
+          Cancelar e fechar
+        </button>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="./js/pass-broker-page.js"></script>
+</body>
+</html>

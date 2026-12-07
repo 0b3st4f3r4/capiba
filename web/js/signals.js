@@ -351,6 +351,11 @@ export async function handleSubmitSignal(event) {
         if (qRes.enqueued) {
           $("#signal-summary").value = "";
           if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+          if ("serviceWorker" in navigator) {
+            navigator.serviceWorker.ready
+              .then((reg) => reg.sync?.register("capiba-dtn-sync"))
+              .catch(() => {});
+          }
         }
         await refreshOfflineQueueBar();
         showToast(

@@ -60,10 +60,10 @@ function buildPageCatalog() {
     },
     {
       id: "tab-reputation",
-      title: "Reputação & Ranking",
+      title: "Diagnóstico Institucional (Anti-Ranking)",
       subtitle: "Vitrine Leontief anti-maquiagem e índice de resultado oficial",
       badge: "Aba",
-      keywords: "reputacao ranking leontief indice transparencia resultado",
+      keywords: "diagnostico institucional reputacao anti-ranking leontief indice transparencia resultado",
       action: () => nav.switchTab("reputation")
     },
     {
@@ -73,6 +73,16 @@ function buildPageCatalog() {
       badge: "Aba",
       keywords: `curadoria auditoria ledger merkle sha256 pqc fala.br ${t.plural}`,
       action: () => nav.switchTab("curation")
+    },
+    {
+      id: "sec-federation-lakehouse",
+      title: "Federação & Lakehouse",
+      subtitle: "Nós guardiões PQC, manifesto de fork, grafo societário e provas Merkle",
+      badge: "Seção",
+      keywords: "federacao lakehouse guardioes frost pqc grafo merkle fork",
+      action: () => {
+        nav.switchTab("curation", { subtab: "federation" });
+      }
     },
     {
       id: "sec-s3star",

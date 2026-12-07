@@ -21,6 +21,7 @@ pub struct CommonCliOpts {
     pub lakehouse_dir: Option<PathBuf>,
     pub trusted_signer_pk_json: Option<PathBuf>,
     pub allow_unsigned_dev_bundle: bool,
+    pub skip_100k_online: bool,
     pub signing_seed_arg: Option<String>,
 }
 
@@ -41,6 +42,7 @@ impl Default for CommonCliOpts {
             lakehouse_dir: None,
             trusted_signer_pk_json: None,
             allow_unsigned_dev_bundle: false,
+            skip_100k_online: false,
             signing_seed_arg: None,
         }
     }
@@ -270,6 +272,7 @@ pub fn parse_cli_args(iter: impl Iterator<Item = String>) -> ParsedCli {
         match arg.as_str() {
             "--offline" => opts.etl.online = false,
             "--online" => opts.etl.online = true,
+            "--skip-100k-online" => opts.skip_100k_online = true,
             "--brasil" | "--brazil" | "--nacional" => {}
             "--sync-catalog" => select_action(&mut selected, Action::Geo(GeoAction::SyncCatalog)),
             "--activate-above-pop" => {
@@ -562,4 +565,30 @@ pub fn parse_cli_args(iter: impl Iterator<Item = String>) -> ParsedCli {
     };
 
     ParsedCli { opts, action }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, GeoAction, parse_cli_args};
+
+    #[test]
+    fn parse_cli_args_tracks_online_and_skip_100k_online() {
+        let parsed = parse_cli_args(
+            ["--brasil", "--online"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(matches!(parsed.action, Action::Geo(GeoAction::NationalBrazilEtl)));
+        assert!(parsed.opts.etl.online);
+        assert!(!parsed.opts.skip_100k_online);
+
+        let parsed_skip = parse_cli_args(
+            ["--brasil", "--online", "--skip-100k-online"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(matches!(parsed_skip.action, Action::Geo(GeoAction::NationalBrazilEtl)));
+        assert!(parsed_skip.opts.etl.online);
+        assert!(parsed_skip.opts.skip_100k_online);
+    }
 }

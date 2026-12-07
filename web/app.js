@@ -502,7 +502,13 @@ function bindGlobalNavigation() {
   });
   $("#btn-api-node-save")?.addEventListener("click", () => {
     const raw = $("#api-node-url-input")?.value || "";
-    setApiBaseUrlOverride(raw);
+    const normalized = setApiBaseUrlOverride(raw);
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.controller?.postMessage({
+        type: "CAPIBA_SET_API_ORIGIN",
+        apiBaseUrl: normalized
+      });
+    }
     bootstrapBackendData();
   });
 
@@ -583,17 +589,34 @@ function bindGlobalNavigation() {
 function setupServiceWorkerUpdates() {
   if (!("serviceWorker" in navigator)) return;
 
+  const postApiOriginToSw = (sw) => {
+    sw?.postMessage({
+      type: "CAPIBA_SET_API_ORIGIN",
+      apiBaseUrl: getApiBaseUrl()
+    });
+  };
+
   let refreshing = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
+    postApiOriginToSw(navigator.serviceWorker.controller);
     if (waitingServiceWorker && !refreshing) {
       refreshing = true;
       window.location.reload();
     }
   });
 
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if (event.data?.type === "CAPIBA_DTN_SYNC_COMPLETE") {
+      refreshOfflineQueueBar();
+    }
+  });
+
+  postApiOriginToSw(navigator.serviceWorker.controller);
+
   navigator.serviceWorker
     .register("./sw.js", { updateViaCache: "none" })
     .then((reg) => {
+      postApiOriginToSw(reg.active || reg.waiting || reg.installing);
       if (reg.waiting) {
         waitingServiceWorker = reg.waiting;
         const banner = $("#sw-update-banner");
@@ -612,6 +635,10 @@ function setupServiceWorkerUpdates() {
       });
       reg.update().catch(() => {});
     })
+    .catch(() => {});
+
+  navigator.serviceWorker.ready
+    .then((reg) => postApiOriginToSw(reg.active || navigator.serviceWorker.controller))
     .catch(() => {});
 }
 

@@ -628,7 +628,7 @@ function renderSolarObservatoryBody(wiki, solar) {
         </div>
       </div>
 
-      <p class="wiki-solar-note">${escapeHtml(solar.solstice_equinox_note)} Fuso ${escapeHtml(tz.iana_id)} (${escapeHtml(tz.utc_offset_label)}) · ${escapeHtml(tz.official_name)} — sem horário de verão vigente.</p>
+      <p class="wiki-solar-note">Hora solar local: <strong id="wiki-solar-live-clock" class="mono">${escapeHtml(tz?.local_time_now || "")}</strong> · ${escapeHtml(solar.solstice_equinox_note)} Fuso ${escapeHtml(tz.iana_id)} (${escapeHtml(tz.utc_offset_label)}) · ${escapeHtml(tz.official_name)} — sem horário de verão vigente.</p>
   `;
 }
 

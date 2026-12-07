@@ -14,7 +14,7 @@ import {
   state
 } from "./state.js";
 import { escapeHtml, formatNumber } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme } from "./uf-theme.js";
 import { getBiomeForUf, updateHeroCitySilhouette } from "./city-hero-bank.js";
 import {
@@ -345,8 +345,6 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
     document.title = `Capiba · ${mun.name}/${mun.uf} — Comuns de Contrapoder Cívico`;
     window.localStorage.setItem("capiba_active_municipality", mun.id);
 
-    const titleEl = $("#brand-city-title");
-    if (titleEl) titleEl.textContent = `Capiba · ${mun.name}/${mun.uf}`;
     const dockToggle = $("#service-dock-toggle");
     if (dockToggle) {
       const label = `Capiba · ${mun.name}/${mun.uf} — Serviços`;

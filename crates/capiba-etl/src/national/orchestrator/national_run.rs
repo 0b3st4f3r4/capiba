@@ -28,6 +28,26 @@ use super::scaffolding::{ensure_national_foundation_db, ensure_state_scaffolding
 /// Default minimum population for automatic national activation (IBGE Censo 2022).
 pub const DEFAULT_MIN_ACTIVATION_POPULATION: f64 = 100_000.0;
 
+/// Options controlling national Brazil ETL execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NationalEtlRunOptions {
+    pub online: bool,
+    pub skip_100k_online: bool,
+}
+
+impl NationalEtlRunOptions {
+    pub const fn new(online: bool) -> Self {
+        Self {
+            online,
+            skip_100k_online: false,
+        }
+    }
+
+    pub const fn activate_above_100k_online(&self) -> bool {
+        self.online && !self.skip_100k_online
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivatePopBatchReport {
     pub min_population: f64,
@@ -267,6 +287,22 @@ pub async fn run_national_brazil_etl(
     online: bool,
     signing_seed: &str,
 ) -> StoreResult<NationalEtlReport> {
+    run_national_brazil_etl_with_options(
+        db_path,
+        static_dir,
+        NationalEtlRunOptions::new(online),
+        signing_seed,
+    )
+    .await
+}
+
+/// Runs the Brazil National ETL with explicit [`NationalEtlRunOptions`].
+pub async fn run_national_brazil_etl_with_options(
+    db_path: &Path,
+    static_dir: &Path,
+    run_opts: NationalEtlRunOptions,
+    signing_seed: &str,
+) -> StoreResult<NationalEtlReport> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -275,7 +311,7 @@ pub async fn run_national_brazil_etl(
     }
     let db = CivicSqlDb::open_sqlite(db_path)?;
     let label = db_path.display().to_string();
-    run_national_brazil_etl_in(&db, &label, static_dir, online, signing_seed).await
+    run_national_brazil_etl_in(&db, &label, static_dir, run_opts, signing_seed).await
 }
 
 /// Backend-agnostic (`&CivicSqlDb`: SQLite or Postgres) version of `run_national_brazil_etl`.
@@ -285,21 +321,38 @@ pub async fn run_national_brazil_etl_db(
     online: bool,
     signing_seed: &str,
 ) -> StoreResult<NationalEtlReport> {
+    run_national_brazil_etl_db_with_options(
+        db,
+        static_dir,
+        NationalEtlRunOptions::new(online),
+        signing_seed,
+    )
+    .await
+}
+
+/// Backend-agnostic version of `run_national_brazil_etl` accepting [`NationalEtlRunOptions`].
+pub async fn run_national_brazil_etl_db_with_options(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    run_opts: NationalEtlRunOptions,
+    signing_seed: &str,
+) -> StoreResult<NationalEtlReport> {
     let label = if db.is_postgres() {
         "postgres"
     } else {
         "sqlite"
     };
-    run_national_brazil_etl_in(db, label, static_dir, online, signing_seed).await
+    run_national_brazil_etl_in(db, label, static_dir, run_opts, signing_seed).await
 }
 
 async fn run_national_brazil_etl_in(
     db: &CivicSqlDb,
     db_label: &str,
     static_dir: &Path,
-    online: bool,
+    run_opts: NationalEtlRunOptions,
     signing_seed: &str,
 ) -> StoreResult<NationalEtlReport> {
+    let online = run_opts.online;
     std::fs::create_dir_all(static_dir)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao criar dir static: {e}")))?;
     db.init_schema()?;
@@ -578,7 +631,7 @@ async fn run_national_brazil_etl_in(
         db,
         static_dir,
         DEFAULT_MIN_ACTIVATION_POPULATION,
-        false,
+        run_opts.activate_above_100k_online(),
     )
     .await?;
 
@@ -601,6 +654,7 @@ async fn run_national_brazil_etl_in(
         "pre_activated_capitals_count": capitals_activated,
         "enriched_hub_cities_count": hubs_enriched,
         "activated_above_100k_count": pop_batch.total_matching.saturating_sub(pop_batch.failed),
+        "activated_above_100k_online": run_opts.activate_above_100k_online(),
     });
     let cp = db.in_transaction(|tx| {
         append_event_tx(
@@ -647,4 +701,35 @@ async fn run_national_brazil_etl_in(
         checkpoint_signature_scheme: cp.signature_scheme,
         lakehouse_sync: Some(lakehouse_report),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NationalEtlRunOptions;
+
+    #[test]
+    fn national_etl_run_options_propagates_online_unless_skipped() {
+        assert!(!NationalEtlRunOptions {
+            online: false,
+            skip_100k_online: false,
+        }
+        .activate_above_100k_online());
+        assert!(!NationalEtlRunOptions {
+            online: false,
+            skip_100k_online: true,
+        }
+        .activate_above_100k_online());
+        assert!(NationalEtlRunOptions {
+            online: true,
+            skip_100k_online: false,
+        }
+        .activate_above_100k_online());
+        assert!(!NationalEtlRunOptions {
+            online: true,
+            skip_100k_online: true,
+        }
+        .activate_above_100k_online());
+        assert!(NationalEtlRunOptions::new(true).activate_above_100k_online());
+        assert!(!NationalEtlRunOptions::new(false).activate_above_100k_online());
+    }
 }

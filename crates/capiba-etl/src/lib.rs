@@ -25,12 +25,13 @@ pub use crate::national::city_detail::{
 pub use crate::national::orchestrator::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, ActivatePopBatchReport, BRAZIL_STATES,
     DEFAULT_MIN_ACTIVATION_POPULATION, EXTRA_HUB_CITIES, IBGE_ALL_MUNICIPALITIES_URL,
-    NationalEtlReport, StateDef, activate_municipalities_above_population,
+    NationalEtlReport, NationalEtlRunOptions, StateDef, activate_municipalities_above_population,
     activate_municipalities_above_population_db, activate_municipality, activate_municipality_db,
     ensure_national_foundation, ensure_national_foundation_db, ensure_state_scaffolding,
     ensure_state_scaffolding_db, extract_municipality_geojson_from_state,
     find_state_by_ibge_prefix, find_state_by_uf, reverse_lookup_brazil_city,
-    run_national_brazil_etl, run_national_brazil_etl_db, seed_fallback_municipalities_catalog,
+    run_national_brazil_etl, run_national_brazil_etl_db, run_national_brazil_etl_db_with_options,
+    run_national_brazil_etl_with_options, seed_fallback_municipalities_catalog,
     seed_fallback_municipalities_catalog_db, sync_ibge_national_catalog,
     sync_ibge_national_catalog_db,
 };
