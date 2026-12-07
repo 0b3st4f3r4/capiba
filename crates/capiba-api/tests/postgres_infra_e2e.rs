@@ -51,6 +51,17 @@ fn web_dir_path() -> PathBuf {
 
 static PG_E2E_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
+async fn reset_pg_custody_kv(pg_url: &str) {
+    let db = capiba_store::sql_db::CivicSqlDb::connect_postgres(pg_url)
+        .expect("connect pg reset custody");
+    let pool = db.pg_pool().expect("pg pool reset custody");
+    let client = pool.get().await.expect("pg client reset custody");
+    client
+        .batch_execute("DROP TABLE IF EXISTS custody_ledger_kv;")
+        .await
+        .expect("drop custody_ledger_kv");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     let _pg_guard = PG_E2E_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
@@ -62,6 +73,8 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
         }
         _ => return,
     };
+
+    reset_pg_custody_kv(&pg_url).await;
 
     let tmp = std::env::temp_dir().join(format!("capiba_pg_api_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -461,6 +474,8 @@ async fn postgres_zero_sqlite_full_etl_lakehouse_and_api_e2e() {
         ("CAPIBA_IDENTITY_PEPPER", String::from("pg-zero-sqlite-pepper")),
         ("CAPIBA_SIGNING_SEED", String::from("pg-zero-sqlite-seed-v1")),
     ]);
+
+    reset_pg_custody_kv(&pg_url).await;
 
     let state = AppState::from_env_source(&env_pg).expect("AppState postgres primary");
     assert!(!never_sqlite_pub.exists(), "SQLite public DB não deve ser criado em modo Postgres");
