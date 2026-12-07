@@ -39,9 +39,9 @@ spec:
                 - |
                   BASE_URL="http://{{ include "capiba-backup.apiServiceName" . }}:{{ .Values.apiServicePort | default 80 }}"
                   echo "[capiba-backup] Auditando ledger SHA-256 em ${BASE_URL}..."
-                  VERIFY="$(curl -fsS "${BASE_URL}/api/ledger/verify")"
+                  VERIFY="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/verify")"
                   echo "${VERIFY}" | grep -q '"valid":true'
-                  ANCHORS="$(curl -fsS "${BASE_URL}/api/ledger/anchors")"
+                  ANCHORS="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/anchors")"
                   echo "${ANCHORS}" | grep -q 'ed25519+ml-dsa-65'
                   echo "[capiba-backup] Auditoria periódica OK!"
               resources:

@@ -85,6 +85,12 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: CAPIBA_SALT
+            - name: CAPIBA_SIGNING_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_SIGNING_SEED
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /app/data

@@ -12,6 +12,9 @@ global:
     storageClassName: "local-path"
     size: 1Gi
 
+  secrets:
+    signingSeed: "capiba-dev-pqc-signing-seed-brasil-v1"
+
   env:
     hstsEnabled: "false"
     trustProxy: "true"
@@ -61,6 +64,7 @@ capiba-etl:
 
 capiba-backup:
   enabled: true
+  apiServicePort: 8000
   verifyLedger:
     enabled: true
     schedule: "0 */6 * * *"

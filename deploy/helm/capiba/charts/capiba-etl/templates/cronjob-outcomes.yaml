@@ -70,6 +70,12 @@ spec:
                     secretKeyRef:
                       name: {{ include "capiba-etl.secretName" . }}
                       key: CAPIBA_SALT
+                - name: CAPIBA_SIGNING_SEED
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "capiba-etl.secretName" . }}
+                      key: CAPIBA_SIGNING_SEED
+                      optional: true
                 - name: RUST_LOG
                   value: {{ $env.rustLog | default "info" | quote }}
                 {{- if $envFileSecret }}
