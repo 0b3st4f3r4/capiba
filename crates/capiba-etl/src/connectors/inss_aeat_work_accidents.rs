@@ -22,7 +22,7 @@ use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_m
 use serde::Serialize;
 
 use crate::common::checked_scale_metric_x10000;
-use crate::common::csv::is_valid_zip_file;
+use crate::common::csv::{digits_only, is_valid_zip_file};
 use crate::common::hash::sha256_file;
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
 use crate::common::xlsx::read_xlsx_all_sheets_ordered_from_bytes;
@@ -90,10 +90,69 @@ pub struct AeatMunYearMetrics {
     pub fatalities: Option<i64>,
 }
 
+/// Historical / legacy spelling aliases used by INSS AEAT Chapter 58 relative to IBGE municipality names.
+fn aeat_historical_alias(uf: &str, norm_name: &str) -> Option<&'static str> {
+    match (uf, norm_name) {
+        ("RR", "sao luiz") => Some("sao luiz do anaua"),
+        ("PA", "eldorado dos carajas") => Some("eldorado do carajas"),
+        ("PA", "santa isabel do para") => Some("santa izabel do para"),
+        ("TO", "couto de magalhaes") => Some("couto magalhaes"),
+        ("TO", "fortaleza do tabocao") => Some("tabocao"),
+        ("TO", "sao valerio da natividade") => Some("sao valerio"),
+        ("MA", "governador edison lobao") => Some("governador edson lobao"),
+        ("CE", "itapage") => Some("itapaje"),
+        ("RN", "acu") => Some("assu"),
+        ("RN", "ares") => Some("arez"),
+        ("RN", "augusto severo") => Some("campo grande"),
+        ("RN", "presidente juscelino") => Some("serra caiada"),
+        ("RN", "sao miguel de touros") => Some("sao miguel do gostoso"),
+        ("PB", "santarem") => Some("joca claudino"),
+        ("PB", "sao domingos de pombal") => Some("sao domingos"),
+        ("PB", "serido") => Some("sao vicente do serido"),
+        ("PB", "campo de santana") => Some("tacima"),
+        ("PE", "belem de sao francisco") => Some("belem do sao francisco"),
+        ("PE", "itamaraca") => Some("ilha de itamaraca"),
+        ("PE", "lagoa do itaenga") => Some("lagoa de itaenga"),
+        ("SE", "amparo de sao francisco") => Some("amparo do sao francisco"),
+        ("BA", "muquem de sao francisco") => Some("muquem do sao francisco"),
+        ("BA", "santa teresinha") => Some("santa terezinha"),
+        ("MG", "barao de monte alto") => Some("barao do monte alto"),
+        ("MG", "brasopolis") => Some("brazopolis"),
+        ("MG", "gouvea") => Some("gouveia"),
+        ("MG", "itabirinha de mantena") => Some("itabirinha"),
+        ("MG", "piui") => Some("piumhi"),
+        ("MG", "queluzita") => Some("queluzito"),
+        ("MG", "santa rita do ibitipoca") => Some("santa rita de ibitipoca"),
+        ("RJ", "armacao de buzios") => Some("armacao dos buzios"),
+        ("RJ", "parati") => Some("paraty"),
+        ("RJ", "trajano de morais") => Some("trajano de moraes"),
+        ("SP", "brodosqui") => Some("brodowski"),
+        ("SP", "embu") => Some("embu das artes"),
+        ("SP", "florinia") => Some("florinea"),
+        ("SP", "ipaucu") => Some("ipaussu"),
+        ("SP", "moji das cruzes") => Some("mogi das cruzes"),
+        ("SP", "moji-guacu") => Some("mogi guacu"),
+        ("SP", "moji-mirim") => Some("mogi mirim"),
+        ("SP", "sao luis do paraitinga") => Some("sao luiz do paraitinga"),
+        ("PR", "bela vista do caroba") => Some("bela vista da caroba"),
+        ("PR", "vila alta") => Some("alto paraiso"),
+        ("SC", "picarras") => Some("balneario picarras"),
+        ("SC", "presidente castelo branco") => Some("presidente castello branco"),
+        ("SC", "sao miguel doeste") => Some("sao miguel do oeste"),
+        ("RS", "chiapeta") => Some("chiapetta"),
+        ("MS", "bataipora") => Some("bataypora"),
+        ("MT", "poxoreo") => Some("poxoreu"),
+        ("MT", "santo antonio do leverger") => Some("santo antonio de leverger"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct MunNameResolver {
     exact_by_name_uf: HashMap<(String, String), String>,
     compact_by_name_uf: HashMap<(String, String), Option<String>>,
+    by_ibge6: HashMap<String, String>,
+    names_by_uf: HashMap<String, Vec<(String, String)>>,
 }
 
 impl MunNameResolver {
@@ -111,58 +170,122 @@ impl MunNameResolver {
             .map(|u| format!("br-{}", u.to_ascii_lowercase()));
         let rows = if let Some(ref pid) = norm_uf {
             db.query_rows(
-                "SELECT id, name, parent_id FROM territories WHERE level = 'municipality' AND parent_id = ?1",
+                "SELECT id, name, parent_id, ibge_code FROM territories WHERE level = 'municipality' AND parent_id = ?1",
                 &[SqlParam::from(pid)],
             )?
         } else {
             db.query_rows(
-                "SELECT id, name, parent_id FROM territories WHERE level = 'municipality'",
+                "SELECT id, name, parent_id, ibge_code FROM territories WHERE level = 'municipality'",
                 &[],
             )?
         };
-        let pairs: Vec<(String, String, String)> = rows
+        let entries: Vec<(String, String, String, Option<String>)> = rows
             .into_iter()
             .filter_map(|r| {
                 let tid = r.get_string(0).ok()?;
                 let name = r.get_string(1).ok()?;
                 let pid = r.get_opt_string(2).ok().flatten().unwrap_or_default();
                 let uf = pid.strip_prefix("br-")?.to_ascii_uppercase();
-                Some((tid, name, uf))
+                let ibge = r.get_opt_string(3).ok().flatten();
+                Some((tid, name, uf, ibge))
             })
             .collect();
-        Ok(Self::from_pairs(&pairs))
+        Ok(Self::from_entries(&entries))
     }
 
-    fn from_pairs(entries: &[(String, String, String)]) -> Self {
+    fn from_entries(entries: &[(String, String, String, Option<String>)]) -> Self {
         let mut exact_by_name_uf = HashMap::with_capacity(entries.len());
         let mut compact_by_name_uf: HashMap<(String, String), Option<String>> =
             HashMap::with_capacity(entries.len());
-        for (tid, name, uf) in entries {
+        let mut by_ibge6 = HashMap::with_capacity(entries.len());
+        let mut names_by_uf: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+        for (tid, name, uf, ibge_opt) in entries {
             let norm = normalize_pt_ascii(name);
             let uf_up = uf.to_ascii_uppercase();
             exact_by_name_uf.insert((norm.clone(), uf_up.clone()), tid.clone());
-            let ckey = (Self::compact_key(&norm), uf_up);
+            let ckey = (Self::compact_key(&norm), uf_up.clone());
             compact_by_name_uf
                 .entry(ckey)
-                .and_modify(|slot| *slot = None) // Mark ambiguous if two municipalities share compact name
+                .and_modify(|slot| *slot = None)
                 .or_insert_with(|| Some(tid.clone()));
+            names_by_uf
+                .entry(uf_up)
+                .or_default()
+                .push((norm, tid.clone()));
+            if let Some(raw_ibge) = ibge_opt {
+                let d = digits_only(raw_ibge);
+                if d.len() >= 6 {
+                    by_ibge6.insert(d[..6].to_owned(), tid.clone());
+                }
+            }
         }
         Self {
             exact_by_name_uf,
             compact_by_name_uf,
+            by_ibge6,
+            names_by_uf,
         }
     }
 
     fn resolve(&self, raw_name: &str, uf: &str) -> Option<&str> {
-        let norm = normalize_pt_ascii(raw_name);
+        let trimmed = raw_name.trim();
         let uf_up = uf.to_ascii_uppercase();
+
+        // 1. Legacy 8-digit `{uf2}{ibge6}` DATAPREV codes (newest municipalities before label update).
+        if trimmed.len() == 8
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Some(tid) = self.by_ibge6.get(&trimmed[2..8])
+        {
+            return Some(tid.as_str());
+        }
+
+        // 2. Strip trailing `"-{UF}"` disambiguation suffix appended by AEAT for homonyms.
+        let base_name = trimmed
+            .strip_suffix(&format!("-{uf_up}"))
+            .or_else(|| trimmed.strip_suffix(&format!("-{}", uf_up.to_ascii_lowercase())))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+
+        let norm = normalize_pt_ascii(base_name);
         if let Some(tid) = self.exact_by_name_uf.get(&(norm.clone(), uf_up.clone())) {
             return Some(tid.as_str());
         }
+
+        // 3. Compact alphanumeric match (handles dropped apostrophes/hyphens like "dOeste").
         let compact = Self::compact_key(&norm);
-        self.compact_by_name_uf
-            .get(&(compact, uf_up))
-            .and_then(|opt| opt.as_deref())
+        if let Some(Some(tid)) = self.compact_by_name_uf.get(&(compact, uf_up.clone())) {
+            return Some(tid.as_str());
+        }
+
+        // 4. Explicit historical IBGE spelling aliases.
+        if let Some(alias) = aeat_historical_alias(&uf_up, &norm)
+            && let Some(tid) = self
+                .exact_by_name_uf
+                .get(&(alias.to_owned(), uf_up.clone()))
+        {
+            return Some(tid.as_str());
+        }
+
+        // 5. Unambiguous long (>= 24-char) column-width truncation prefix match within the UF.
+        if norm.len() >= 24
+            && let Some(candidates) = self.names_by_uf.get(&uf_up)
+        {
+            let mut matched: Option<&str> = None;
+            for (cand_norm, tid) in candidates {
+                if cand_norm.starts_with(&norm) {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(tid.as_str());
+                }
+            }
+            if matched.is_some() {
+                return matched;
+            }
+        }
+
+        None
     }
 }
 
@@ -230,7 +353,7 @@ fn parse_aeat_chapter58_sheets(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase);
 
-    for (_sheet_name, rows) in sheets {
+    'sheets_loop: for (_sheet_name, rows) in sheets {
         for row in rows {
             let name_raw = row.first().map(String::as_str).unwrap_or("").trim();
             if name_raw.is_empty() {
@@ -245,6 +368,10 @@ fn parse_aeat_chapter58_sheets(
             let norm_name = normalize_pt_ascii(name_raw);
             if norm_name == "total" || norm_name.starts_with("ignorado") {
                 ignored_rows += 1;
+                // Stop once national trailing "Ignorado" after DF completes so duplicated sheet 80 is not re-read.
+                if next_state_idx == AEAT_STATE_SEQUENCE.len() && norm_name == "ignorado" {
+                    break 'sheets_loop;
+                }
                 continue;
             }
 
@@ -534,9 +661,43 @@ mod tests {
 
     #[test]
     fn disambiguates_homonymous_municipality_after_uf_sequence() {
-        let resolver = MunNameResolver::from_pairs(&[
-            (String::from("br-rn-espirito-santo"), String::from("Espírito Santo"), String::from("RN")),
-            (String::from("br-sp-sao-paulo"), String::from("São Paulo"), String::from("SP")),
+        let resolver = MunNameResolver::from_entries(&[
+            (
+                String::from("br-rn-espirito-santo"),
+                String::from("Espírito Santo"),
+                String::from("RN"),
+                Some(String::from("2403507")),
+            ),
+            (
+                String::from("br-sp-sao-paulo"),
+                String::from("São Paulo"),
+                String::from("SP"),
+                Some(String::from("3550308")),
+            ),
+            (
+                String::from("br-ac-rio-branco"),
+                String::from("Rio Branco"),
+                String::from("AC"),
+                Some(String::from("1200401")),
+            ),
+            (
+                String::from("br-pa-mojui"),
+                String::from("Mojuí dos Campos"),
+                String::from("PA"),
+                Some(String::from("1504752")),
+            ),
+            (
+                String::from("br-rr-sao-luiz"),
+                String::from("São Luiz do Anauá"),
+                String::from("RR"),
+                Some(String::from("1400605")),
+            ),
+            (
+                String::from("br-pb-sao-sebastiao-roca"),
+                String::from("São Sebastião de Lagoa de Roça"),
+                String::from("PB"),
+                Some(String::from("2515104")),
+            ),
         ]);
         let r = |name: &str| {
             let mut row = vec![name.to_owned()];
@@ -547,18 +708,35 @@ mod tests {
             );
             row
         };
-        // Skip first 10 states up to RN, include RN municipality Espírito Santo, then advance to SP
-        let mut rows: Vec<Vec<String>> = AEAT_STATE_SEQUENCE[..11]
+        assert_eq!(resolver.resolve("Rio Branco-AC", "AC"), Some("br-ac-rio-branco"));
+        assert_eq!(resolver.resolve("15150475", "PA"), Some("br-pa-mojui"));
+        assert_eq!(resolver.resolve("São Luiz", "RR"), Some("br-rr-sao-luiz"));
+        assert_eq!(
+            resolver.resolve("São Sebastião de Lagoa de Ro", "PB"),
+            Some("br-pb-sao-sebastiao-roca")
+        );
+
+        let mut sheet79: Vec<Vec<String>> = AEAT_STATE_SEQUENCE[..11]
             .iter()
             .map(|(st, _)| r(st))
             .collect();
-        rows.push(r("Espírito Santo")); // Inside RN -> MUST resolve to br-rn-espirito-santo!
+        sheet79.push(r("Espírito Santo"));
         for (st, _) in &AEAT_STATE_SEQUENCE[11..20] {
-            rows.push(r(st)); // Includes state header "sao paulo" at idx 19
+            sheet79.push(r(st));
         }
-        rows.push(r("São Paulo")); // Inside SP -> MUST resolve to br-sp-sao-paulo!
+        sheet79.push(r("São Paulo"));
+        for (st, _) in &AEAT_STATE_SEQUENCE[20..27] {
+            sheet79.push(r(st));
+        }
+        sheet79.push(r("Ignorado"));
+        // Duplicated trailing sheet 80 MUST be ignored once national Ignorado was reached!
+        let sheet80 = vec![r("InvalidDuplicateSheet80Name")];
 
-        let out = parse_aeat_chapter58_sheets(&[(String::from("S1"), rows)], &resolver, None);
+        let out = parse_aeat_chapter58_sheets(
+            &[(String::from("S79"), sheet79), (String::from("S80"), sheet80)],
+            &resolver,
+            None,
+        );
         assert_eq!(out.unmatched_rows, 0);
         assert!(out.by_year_tid.contains_key(&(2024, String::from("br-rn-espirito-santo"))));
         assert!(out.by_year_tid.contains_key(&(2024, String::from("br-sp-sao-paulo"))));
