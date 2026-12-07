@@ -2,7 +2,7 @@
 
 **Escopo:** Anatomia laminar de um único disparo $\sigma_t = (\mathbf{u}_t, \mathbf{w}_t, \mathbf{m}_t)$ através dos 7 sítios de guarda (`T1`–`T7`) em `/home/silvano-neto/Documents/stochology/book-src/` (`part-vi-introduction.md`, `86`–`92`, `part-vi-conclusion.md`), auditada capítulo-a-capítulo sob triangulação tri-família (**Gemini** `@stoch-reader` × **Claude** `@capiba-architect` / `@cross-verifier` × **DeepSeek** `deepseek-flash` via `deepseek_critic.py`) contra `/home/silvano-neto/Documents/capiba` (estritamente sobre módulos limpos; zero edição em arquivos *dirty* `web/` e somente leitura em `crates/capiba-etl/src/connectors/`).
 
-**Status:** `em_analise` (`Unidades VI.1–VI.3` — Caps. `86`–`88` fechadas com `DEC-131`–`DEC-140`; próxima: `Unidade VI.4 — Cap. 89`).
+**Status:** `em_analise` (`Unidades VI.1–VI.4` — Caps. `86`–`89` fechadas com `DEC-131`–`DEC-143`; próxima: `Unidade VI.5 — Cap. 90`).
 
 ---
 
@@ -101,3 +101,37 @@
 ### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §3) — `DEC-140`
 - **Bug de truncamento & `P99` degenerado em caudas de contratos (`Fase 6A [P1/ETL-BUG]` — `crates/capiba-etl/src/connectors/contract_links.rs:496-613`, `compute_contract_tail_quantiles_tx`):** checa apenas `pncp_contracts` (ignorando `tce_*` truncados), continua gravando `contracts_value_p90_brl`, `contracts_value_p99_brl` e `contracts_max_share_pct` mesmo quando `is_truncated = 1` ($y_{\max}=+\infty \implies q_U=+\infty$), emite `P99 == max` para todo $n \in [5, 99]$, e precisa executar `DELETE FROM territory_indicators` das chaves suprimidas (com atualização sincronizada do teste em `contract_links.rs:768-832`).
 - **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`SISVAN` (`[P1]`, nutrição infantil `0–5` + cobertura $f$)**, **`SIOPS` (`[P1]`, LC 141/2012 Saúde + transmissão/homologação bitemporal)** e **`SIOPE` (`[P2]`, MDE `25%` / FUNDEB Magistério `70%` + transmissão FNDE)**.
+
+---
+
+## Unidade VI.4 — Cap. `89` (`T4`: $P_2 \to P_3$, *Curvature of the Flight Path*)
+
+**Fonte:** [89-curvature-of-the-flight-path.md](file:///home/silvano-neto/Documents/stochology/book-src/89-curvature-of-the-flight-path.md)  
+**Arbitragem Tri-Familiar:** Gemini `@stoch-reader` (`#296`) × Claude `@capiba-architect` (`#297`) × DeepSeek (`parte6_cap89_deepseek.md`) × `@cross-verifier` (`#299`, `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte6_u4_cap89_cross_verifier.md`).
+
+### 1. O que aprendemos / o que ressoa no Capiba
+- **Leontief `min` não-compensatório & `Brake 4` ex-post:** `reputation.rs:661-705` dobra estritamente por `min_present` sem produto $S_1 S_2 S_3$ (`Prop. 3`) nem pesos AHP/RICE (`89:75`); `diagnose.rs:138-293`, `disclosure.rs:250-263` e `lakehouse_sync.rs:932-988` isolam $\Theta_{\mathrm{basin}}$ estritamente ex post (`Brake 4`), com `100%` de paridade verificada linha a linha entre `stochology/crates/` (`diagnose.rs`, `vital.rs`) e `capiba-stoch/` (`0` drift).
+- **Honestidade ordinal (`CAPAG`), `OLC`, bandas simultâneas & penumbra (`[c_L, c_U)`):** `official_index.rs:761-771, 865` fixa `capag_scale_kind = "ordinal"`; `reputation.rs:541-550, 743` declara `olc_calibrated = false` + déficits nativos; `official_index.rs:1134-1180, 1295-1318` propaga `AxisBand` ±50k, `binding_axis_inconclusive`, `independently_breached_axes` e `threshold_penumbra_axes`; `routes/reputation.rs:84-85` já expõe `olc_calibrated` e `binding_axis_inconclusive`.
+- **Escopo de variância finita ($\alpha > 2$):** `capiba-stoch/src/math/vital.rs:8-15, 53-62` restringe explicitamente `volatility_drag` / `ReserveDynamics` a $\alpha > 2$.
+
+### 2. O que não cabe no Capiba (`[PODA]`)
+- **ZERO estimador de Hill / Pickands–Balkema–de Haan ($\hat\alpha_k$)** em séries administrativas curtas por município.
+- **ZERO `CRPS` contínuo ou otimizador contínuo `CVaR_p`** em runtime (Murphy Brier discreto em `diagnostics.rs:539` já cobre o domínio operacional).
+- **ZERO cálculo em runtime de Jacobiano $\det J_\psi$, $V_{\min}/V_{\mathrm{prod}}$ ou monoide afim** (são invariantes arquiteturais de projeto).
+- **ZERO teto universal rígido $R^\ast$ (`Brake 2`)** punindo liquidez fiscal municipal em tempo real (`CAPAG`/`DCA`/`RGF` já cobrem solvência ex post).
+
+### 3. O que podemos avançar no Capiba (aprovado para **Wave 6**, módulos limpos) — `DEC-141`
+1. **`[P1 | T4 OLC & Penumbra em City Wiki]` `crates/capiba-api/src/routes/city_wiki.rs:146-210, 2775-2862`:** adicionar campos `#[serde(default)]` `olc_calibrated`, `binding_axis_inconclusive`, `floor_breached` e `in_threshold_penumbra` nas superfícies da Wiki e condicionar `is_binding` a `!oi.binding_axis_inconclusive && binding_axis == Some(...)`, impedindo coroar gargalo único sob empate/sobreposição de bandas (`89 Prop. 2` e `§1`; `0` quebras em `:2867-3031`; corrigido exagero `C7` do DeepSeek, já que `routes/reputation.rs:84-85` já propaga os campos).
+2. **`[P1 | T4 Decomposição por Eixo, OLC & Penumbra no Harness]` `crates/capiba-api/src/harness.rs:671-722`:** enriquecer `context_lines` (`:680` e fallback `:692`) com os 3 eixos separados (`s_vital_pct`, `s_epi_pct`, `s_gov_pct`), `independently_breached_axes`, `olc_calibrated`, `binding_axis_inconclusive` e `threshold_penumbra_axes`, em vez de apenas o escalar `resultado_oficial`.
+3. **`[P2 | T4 Paridade de Desempate e `BindingAxisTag::None` em `Level1Cue`]` `crates/capiba-store/src/reputation_repo.rs:1309-1346` + `crates/capiba-api/src/routes/reputation.rs:32-53`:** alinhar a ordem determinística de desempate em `reputation_repo.rs` de `[Vital, Governance, Epistemic]` para `[Vital, Epistemic, Governance]` (idêntica a `reputation.rs:680-684`), mapear empates inconclusivos sem colapso unilateral para a variante já existente `BindingAxisTag::None` (`0` em `disclosure.rs:72-84`, refutando `M4` pois os 4 valores 2-bit já estão ocupados), e rotular `Epistemic`/`None` em `InwardAction` (`0` quebras em `:253-297`). *(Em `lakehouse_sync.rs:955-958`, `M5` confirmou que `:958` é afim e `:963` já toma `.min(c)` plurianual — suporte futuro a `_max`/`_p90` fica apenas como `[P3-OPCIONAL]` quando o ETL emitir.)*
+
+### 4. O que questionamos (incluindo o próprio `stochology`) — `DEC-142`
+- **Oráculos em `89`:** `check_style_and_citations.py` (`PASS`, `0/0`), `check_crossrefs.py` (`PASS`, `0/0/0`), `check_notation.py` (`PASS`, `0` blocking; `1` Advisory hotspot `alpha` desambiguado em `89:85`), `check_symbolic_math.py` (`PASS` `13/13`, incl. `M07` e `M11`). `100%` das citações em `appendix-c` e ledger em `appendix-d` verificados; Props. 1–3 conferidas exatas em SymPy/Python.
+- **2 micro-refinos editoriais enfileirados no lote consolidado de fim da Parte VI (`[P2-EDITORIAL]`, `ZERO git push`):**
+  1. **`89:67` (`M1`+`M2`):** posicionar `(\alpha > 1 under pure Pareto tails)` especificamente em $\mathbb{E}[|X|] < \infty$ (`with \mathbb{E}[|X|] < \infty (\alpha > 1 under pure Pareto tails) and \mathbb{E}[|\phi(X)|] < \infty`) e trocar `"bounded by curvature and dispersion"` por **`"bounded below by curvature and dispersion"`**.
+  2. **`89:85` (`M3`):** clarificar argumento escalar em `V_{\min}(\psi_0(\tau)) / V_{\mathrm{prod}}(\psi_0(\tau)) (Proposition 3)` (`under a common recoding \psi_0 the new-chart ratio ... varies with \psi_0`).
+- **Ataques refutados (`#299`):** `C2` (`CVaR_p` pertence à camada analítica pré-selo fora do kernel `#![no_std]`); `C4` (Prop. 1 prova Leontief enquanto Prop. 3 proíbe produto $S_1 S_2 S_3$); `C5` (**alucinação direta contra `accept.rs:646-691`**, que emite `Verdict::Boundary` em `[threshold, threshold + width)`); `C6` ($\psi_a$ locais explícitas e $p$ vs. $\alpha$); `M7` (bandas simultâneas bloqueiam `argmin` espúrio sob viés côncavo); `M8` (Hill estima $\hat\alpha_k$ sobre excedências e $k$-grids pré-registrados evitam *cherry-picking*); e Advisory em `stoch-core/src/diagnose.rs` (escopo correto do kernel inteiro).
+
+### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §4) — `DEC-143`
+- **Truncamento silencioso ($X \wedge K$) & falha parcial virando `"measured_zero"` (`Fase 6A [P1/ETL-BUG]` — `crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs:54-56, 256-263, 319-334, 409-535`):** falha parcial em modalidade (ex.: Pregão `6`) + outra vazia grava `is_truncated = false` / `"measured_zero"`; teto `50 × 20 = 1.000` (refutado `M6`) grava totais anuais amputados com `is_provisional = 0` em anos fechados + soma `f64` + `unwrap_or(i64::MAX)` em `:262`; e `infer_domain_brief` (`:319-334`) repete `.contains("obra")`/`"suas"`/`"veicul"` sem fronteira de palavra.
+- **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`ANA Atlas Esgotos` (`[P1]`, `kg DBO/dia` remanescente $\to \Theta_{\mathrm{basin}}$)**, **`SGB/CPRM Setorização Risco Geológico R3/R4` (`[P1]`, não-setorizado = `ApplicableUnknown`)** e **`ANA Atlas Águas` (`[P2]`, segurança hídrica `ScaleKind::Ordinal`)**.
