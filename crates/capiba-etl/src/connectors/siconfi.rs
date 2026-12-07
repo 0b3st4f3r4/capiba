@@ -730,6 +730,112 @@ pub(crate) fn parse_siconfi_rreo_02_rows(
     Ok(rows)
 }
 
+/// Subfunções críticas do `RREO-Anexo 02` (Despesas Liquidadas até o Bimestre, em BRL).
+#[derive(Debug, Clone, Default)]
+pub struct SiconfiRreo02SubfuncMetrics {
+    pub fiscal_year: i64,
+    pub reference_period: String,
+    pub is_provisional: bool,
+    pub subfunc_301_atencao_basica_brl: Option<f64>,
+    pub subfunc_302_assist_hospitalar_brl: Option<f64>,
+    pub subfunc_365_educacao_infantil_brl: Option<f64>,
+    pub subfunc_361_ensino_fundamental_brl: Option<f64>,
+    pub subfunc_511_saneamento_rural_brl: Option<f64>,
+    pub subfunc_512_saneamento_urbano_brl: Option<f64>,
+}
+
+fn match_rreo_02_subfunction(conta_norm: &str) -> Option<&'static str> {
+    let trimmed = conta_norm.trim();
+    let stripped = trimmed
+        .split_once(" - ")
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(trimmed);
+    match stripped {
+        "atencao basica" => Some("301"),
+        "assistencia hospitalar e ambulatorial" => Some("302"),
+        "educacao infantil" => Some("365"),
+        "ensino fundamental" => Some("361"),
+        "saneamento basico rural" => Some("511"),
+        "saneamento basico urbano" => Some("512"),
+        _ => None,
+    }
+}
+
+/// Extrai despesa liquidada até o bimestre das subfunções-chave do `RREO-Anexo 02`.
+pub(crate) fn parse_siconfi_rreo_02_subfunctions(
+    raw_bytes: &[u8],
+    year: i64,
+    periodo: i64,
+    current_year: i64,
+) -> Result<Option<SiconfiRreo02SubfuncMetrics>, String> {
+    let val = serde_json::from_slice::<Value>(raw_bytes)
+        .map_err(|e| format!("JSON inválido do SICONFI RREO-02 subfunções: {e}"))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let has_exceto_intra = items.iter().any(|it| {
+        it.get("rotulo")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.to_ascii_lowercase().contains("exceto intra"))
+    });
+
+    let mut out = SiconfiRreo02SubfuncMetrics {
+        fiscal_year: year,
+        reference_period: format!("{year}-B{periodo}"),
+        is_provisional: periodo < 6 || year > current_year,
+        ..Default::default()
+    };
+
+    for it in items {
+        let rotulo = it.get("rotulo").and_then(Value::as_str).unwrap_or("");
+        let rot_low = rotulo.to_ascii_lowercase();
+        if has_exceto_intra {
+            if !rot_low.contains("exceto intra") {
+                continue;
+            }
+        } else if rot_low.contains("intra-or") {
+            continue;
+        }
+
+        let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
+        let Some(sub_code) = match_rreo_02_subfunction(&conta_norm) else {
+            continue;
+        };
+        let col_norm =
+            normalize_siconfi_header(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        if !col_norm.starts_with("despesas liquidadas ate o bimestre") {
+            continue;
+        }
+        let Some(valor_reais) = parse_siconfi_f64(it.get("valor")) else {
+            continue;
+        };
+        if !valor_reais.is_finite() || valor_reais < 0.0 {
+            continue;
+        }
+        match sub_code {
+            "301" => out.subfunc_301_atencao_basica_brl = Some(valor_reais),
+            "302" => out.subfunc_302_assist_hospitalar_brl = Some(valor_reais),
+            "365" => out.subfunc_365_educacao_infantil_brl = Some(valor_reais),
+            "361" => out.subfunc_361_ensino_fundamental_brl = Some(valor_reais),
+            "511" => out.subfunc_511_saneamento_rural_brl = Some(valor_reais),
+            "512" => out.subfunc_512_saneamento_urbano_brl = Some(valor_reais),
+            _ => {}
+        }
+    }
+
+    let any_present = out.subfunc_301_atencao_basica_brl.is_some()
+        || out.subfunc_302_assist_hospitalar_brl.is_some()
+        || out.subfunc_365_educacao_infantil_brl.is_some()
+        || out.subfunc_361_ensino_fundamental_brl.is_some()
+        || out.subfunc_511_saneamento_rural_brl.is_some()
+        || out.subfunc_512_saneamento_urbano_brl.is_some();
+    Ok(any_present.then_some(out))
+}
+
 /// Interpreta o payload JSON do `RREO-Anexo 01` (Balanço Orçamentário agregado).
 pub(crate) fn parse_siconfi_rreo_01_summary(
     raw_bytes: &[u8],
@@ -1498,6 +1604,7 @@ pub struct RreoYearBundle {
     pub rows: Vec<SiconfiRreoLoaRow>,
     pub summary_01: Option<SiconfiRreo01Summary>,
     pub summary_07: Option<(SiconfiRreo07Summary, String)>,
+    pub subfuncs: Option<SiconfiRreo02SubfuncMetrics>,
     pub source_url: String,
     pub payload_sha256: String,
     pub reference_period: String,
@@ -1579,6 +1686,10 @@ async fn fetch_siconfi_rreo_year_with_client(
             continue;
         }
 
+        let subfuncs = parse_siconfi_rreo_02_subfunctions(&bytes_02, year, periodo, current_year)
+            .ok()
+            .flatten();
+
         // Consulta também RREO-Anexo 01 e RREO-Anexo 07 para o mesmo exercício/bimestre.
         let url_01 = format!(
             "{SICONFI_RREO_BASE}?an_exercicio={year}&nr_periodo={periodo}&co_tipo_demonstrativo=RREO&no_anexo=RREO-Anexo%2001&id_ente={ibge_code}"
@@ -1616,6 +1727,7 @@ async fn fetch_siconfi_rreo_year_with_client(
                 rows,
                 summary_01,
                 summary_07,
+                subfuncs,
                 source_url: url_02.clone(),
                 payload_sha256: sha256_hex(&combined),
                 reference_period: ref_period.clone(),
@@ -1994,6 +2106,44 @@ pub fn persist_siconfi_rreo_01_indicators_db(
                 source_url,
                 s.is_provisional,
                 &s.reference_period,
+                now,
+            )?;
+            cnt += 1;
+        }
+    }
+    Ok(cnt)
+}
+
+pub fn persist_siconfi_rreo_subfunc_indicators_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    sf: &SiconfiRreo02SubfuncMetrics,
+    source_url: &str,
+    now: &str,
+) -> StoreResult<usize> {
+    let src = "Tesouro Nacional — SICONFI (RREO Anexo 02 Subfunções Oficial)";
+    let pairs = [
+        ("siconfi_subfunc_301_atencao_basica_brl", sf.subfunc_301_atencao_basica_brl),
+        ("siconfi_subfunc_302_assist_hospitalar_brl", sf.subfunc_302_assist_hospitalar_brl),
+        ("siconfi_subfunc_365_educacao_infantil_brl", sf.subfunc_365_educacao_infantil_brl),
+        ("siconfi_subfunc_361_ensino_fundamental_brl", sf.subfunc_361_ensino_fundamental_brl),
+        ("siconfi_subfunc_511_saneamento_rural_brl", sf.subfunc_511_saneamento_rural_brl),
+        ("siconfi_subfunc_512_saneamento_urbano_brl", sf.subfunc_512_saneamento_urbano_brl),
+    ];
+    let mut cnt = 0_usize;
+    for (key, val_opt) in pairs {
+        if let Some(v) = val_opt {
+            upsert_indicator_with_meta_db(
+                tx,
+                mun_tid,
+                key,
+                v,
+                "BRL",
+                sf.fiscal_year,
+                src,
+                source_url,
+                sf.is_provisional,
+                &sf.reference_period,
                 now,
             )?;
             cnt += 1;
@@ -3113,6 +3263,16 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                                         &now,
                                     )?;
                             }
+                            if let Some(ref sf) = b.subfuncs {
+                                report.rreo_01_indicators_upserted +=
+                                    persist_siconfi_rreo_subfunc_indicators_db(
+                                        tx,
+                                        tid,
+                                        sf,
+                                        &b.source_url,
+                                        &now,
+                                    )?;
+                            }
                         }
                         for (ie_rows, ie_url) in dca_ie_items {
                             let _ = persist_siconfi_loa_rows_db(tx, tid, ie_rows, ie_url, &now)?;
@@ -3327,6 +3487,33 @@ mod tests {
         assert_eq!(m_rgf.dcl_rcl_pct, Some(35.89));
         assert_eq!(m_rgf.reference_period, "2024-Q3");
         assert!(!m_rgf.is_provisional);
+    }
+
+    #[test]
+    fn parses_rreo_02_subfunctions_cleanly() {
+        let payload = r#"{
+            "items": [
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "Atenção Básica", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 120500000.50},
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "302 - Assistência Hospitalar e Ambulatorial", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 85400000.00},
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "Educação Infantil", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 95000000.00},
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "Ensino Fundamental", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 210000000.00},
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "Saneamento Básico Rural", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 0.0},
+                {"rotulo": "Despesas (Exceto Intra-Orçamentárias)", "conta": "Saneamento Básico Urbano", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 41000000.25},
+                {"rotulo": "Despesas (Intra-Orçamentárias)", "conta": "Atenção Básica", "coluna": "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)", "valor": 999999999.0}
+            ]
+        }"#
+        .as_bytes();
+        let sf = parse_siconfi_rreo_02_subfunctions(payload, 2024, 6, 2025)
+            .expect("parse subfuncs")
+            .expect("some subfuncs");
+        assert_eq!(sf.subfunc_301_atencao_basica_brl, Some(120500000.50));
+        assert_eq!(sf.subfunc_302_assist_hospitalar_brl, Some(85400000.00));
+        assert_eq!(sf.subfunc_365_educacao_infantil_brl, Some(95000000.00));
+        assert_eq!(sf.subfunc_361_ensino_fundamental_brl, Some(210000000.00));
+        assert_eq!(sf.subfunc_511_saneamento_rural_brl, Some(0.0));
+        assert_eq!(sf.subfunc_512_saneamento_urbano_brl, Some(41000000.25));
+        assert!(!sf.is_provisional);
+        assert_eq!(sf.reference_period, "2024-B6");
     }
 
     #[test]

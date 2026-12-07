@@ -836,6 +836,240 @@ pub(crate) fn parse_munic_sheets(
     (points, read_sheets)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MunicCouncilQualitySpec {
+    sheet_name: &'static str,
+    delib_col_key: Option<&'static str>,
+    meetings_col_key: Option<&'static str>,
+}
+
+const MUNIC_2024_COUNCIL_QUALITY_SPECS: &[MunicCouncilQualitySpec] = &[
+    MunicCouncilQualitySpec {
+        sheet_name: "Governanca",
+        delib_col_key: Some("mgov272"),
+        meetings_col_key: Some("mgov28"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Habitacao",
+        delib_col_key: Some("mhab112"),
+        meetings_col_key: Some("mhab12"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Transporte e mobilidade urbana",
+        delib_col_key: Some("mtra112"),
+        meetings_col_key: Some("mtra12"),
+    },
+];
+
+const MUNIC_2023_COUNCIL_QUALITY_SPECS: &[MunicCouncilQualitySpec] = &[
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu132"),
+        meetings_col_key: Some("mdhu14"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu192"),
+        meetings_col_key: Some("mdhu20"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu252"),
+        meetings_col_key: Some("mdhu26"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu312"),
+        meetings_col_key: Some("mdhu32"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu372"),
+        meetings_col_key: Some("mdhu38"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu432"),
+        meetings_col_key: Some("mdhu44"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Direitos Humanos",
+        delib_col_key: Some("mdhu492"),
+        meetings_col_key: Some("mdhu50"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Segurança Alimentar",
+        delib_col_key: Some("msan062"),
+        meetings_col_key: Some("msan07"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Segurança Pública",
+        delib_col_key: Some("mseg082"),
+        meetings_col_key: Some("mseg09"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Assistência Social",
+        delib_col_key: None,
+        meetings_col_key: Some("mass17"),
+    },
+    MunicCouncilQualitySpec {
+        sheet_name: "Primeira Infância",
+        delib_col_key: None,
+        meetings_col_key: Some("mpri04"),
+    },
+];
+
+fn parse_munic_council_meetings(raw: &str) -> Option<usize> {
+    let t = raw.trim();
+    if t.is_empty() || t == "-" {
+        return None;
+    }
+    if let Some(dot) = t.find('.') {
+        let head = &t[..dot];
+        let tail = &t[dot + 1..];
+        if (1..=2).contains(&tail.len())
+            && tail.bytes().all(|b| b == b'0')
+            && let Ok(n) = head.parse::<usize>()
+        {
+            return (n <= 3660).then_some(n);
+        }
+    }
+    let cleaned = t.replace('.', "");
+    if let Ok(n) = cleaned.parse::<usize>() {
+        return (n <= 3660).then_some(n);
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MunicCouncilQualityAcc {
+    observed: bool,
+    deliberativos: usize,
+    ativos_12m: usize,
+    reunioes_12m: usize,
+}
+
+pub(crate) fn parse_munic_council_quality(
+    sheets: &BTreeMap<String, Vec<Vec<String>>>,
+    specs: &[MunicCouncilQualitySpec],
+    year: i64,
+    source_url: &'static str,
+) -> Vec<MunicPoint> {
+    let mut by_sheet: BTreeMap<&str, Vec<&MunicCouncilQualitySpec>> = BTreeMap::new();
+    for spec in specs {
+        by_sheet.entry(spec.sheet_name).or_default().push(spec);
+    }
+
+    let mut by_ibge: BTreeMap<String, MunicCouncilQualityAcc> = BTreeMap::new();
+    for (sheet_name, sheet_specs) in by_sheet {
+        let wanted_norm = normalize_pt_ascii(sheet_name);
+        let Some(rows) = sheets.get(sheet_name).or_else(|| {
+            sheets
+                .iter()
+                .find(|(k, _)| {
+                    k.trim().eq_ignore_ascii_case(sheet_name)
+                        || normalize_pt_ascii(k) == wanted_norm
+                })
+                .map(|(_, v)| v)
+        }) else {
+            continue;
+        };
+        let Some((hdr_idx, headers)) = rows.iter().enumerate().find_map(|(idx, row)| {
+            let map: HashMap<String, usize> = row
+                .iter()
+                .enumerate()
+                .map(|(c, v)| (normalize_header_key(v), c))
+                .collect();
+            let has_cod = map.contains_key("codmun") || map.contains_key("cod_munic");
+            has_cod.then_some((idx, map))
+        }) else {
+            continue;
+        };
+        let i_cod = headers
+            .get("codmun")
+            .or_else(|| headers.get("cod_munic"))
+            .copied()
+            .unwrap_or(0);
+
+        let col_pairs: Vec<(Option<usize>, Option<usize>)> = sheet_specs
+            .iter()
+            .map(|sp| {
+                (
+                    sp.delib_col_key.and_then(|k| headers.get(k).copied()),
+                    sp.meetings_col_key.and_then(|k| headers.get(k).copied()),
+                )
+            })
+            .collect();
+
+        for row in rows.iter().skip(hdr_idx + 1) {
+            let Some(ibge7) = row.get(i_cod).and_then(|s| parse_ibge7_cell(s)) else {
+                continue;
+            };
+            for &(d_col, m_col) in &col_pairs {
+                if let Some(dc) = d_col
+                    && let Some(raw) = row.get(dc)
+                {
+                    match parse_munic_indicator_value(raw, false) {
+                        MunicAnswer::Yes => {
+                            let e = by_ibge.entry(ibge7.clone()).or_default();
+                            e.observed = true;
+                            e.deliberativos += 1;
+                        }
+                        MunicAnswer::No => {
+                            let e = by_ibge.entry(ibge7.clone()).or_default();
+                            e.observed = true;
+                        }
+                        MunicAnswer::InProgress | MunicAnswer::Missing => {}
+                    }
+                }
+                if let Some(mc) = m_col
+                    && let Some(raw) = row.get(mc)
+                    && let Some(cnt) = parse_munic_council_meetings(raw)
+                {
+                    let e = by_ibge.entry(ibge7.clone()).or_default();
+                    e.observed = true;
+                    if cnt >= 1 {
+                        e.ativos_12m += 1;
+                    }
+                    e.reunioes_12m = e.reunioes_12m.saturating_add(cnt);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_ibge.len() * 3);
+    for (ibge7, acc) in by_ibge {
+        if !acc.observed {
+            continue;
+        }
+        out.push(MunicPoint {
+            ibge7: ibge7.clone(),
+            year,
+            metric_key: "munic_conselhos_deliberativos_count",
+            value: acc.deliberativos as f64,
+            unit: "conselhos",
+            source_url,
+        });
+        out.push(MunicPoint {
+            ibge7: ibge7.clone(),
+            year,
+            metric_key: "munic_conselhos_ativos_12m_count",
+            value: acc.ativos_12m as f64,
+            unit: "conselhos",
+            source_url,
+        });
+        out.push(MunicPoint {
+            ibge7,
+            year,
+            metric_key: "munic_conselhos_reunioes_12m_total",
+            value: acc.reunioes_12m as f64,
+            unit: "reunioes",
+            source_url,
+        });
+    }
+    out
+}
+
 pub(crate) fn persist_munic_points_db(
     db: &CivicSqlDb,
     points: &[MunicPoint],
@@ -947,6 +1181,12 @@ pub async fn sync_ibge_munic_db(
             "munic_capacidade_institucional_2024_pct",
         );
         all_points.extend(pts);
+        all_points.extend(parse_munic_council_quality(
+            &sheets,
+            MUNIC_2024_COUNCIL_QUALITY_SPECS,
+            2024,
+            IBGE_MUNIC_2024_URL,
+        ));
         sheets_read.extend(s_names);
         used_files.push(path);
     }
@@ -972,6 +1212,12 @@ pub async fn sync_ibge_munic_db(
             "munic_capacidade_social_dh_2023_pct",
         );
         all_points.extend(pts);
+        all_points.extend(parse_munic_council_quality(
+            &sheets,
+            MUNIC_2023_COUNCIL_QUALITY_SPECS,
+            2023,
+            IBGE_MUNIC_2023_URL,
+        ));
         sheets_read.extend(s_names);
         used_files.push(path);
     }
@@ -3605,5 +3851,43 @@ P2;Recife;PE;12/05/2024;10/05/2024;2611606;Reconhecido;Hidrológico;12100;10;200
             .unwrap();
         assert_eq!(prov_yr, Some(2024));
         assert_eq!(prov_period.as_deref(), Some("2024"));
+    }
+
+    #[test]
+    fn parses_munic_council_deliberative_and_meetings_quality() {
+        let mut sheets = BTreeMap::new();
+        sheets.insert(
+            String::from("Governanca"),
+            vec![
+                vec![String::from("CodMun"), String::from("mgov272"), String::from("mgov28")],
+                vec![String::from("2611606"), String::from("Sim"), String::from("6")],
+                vec![String::from("2609600"), String::from("Não"), String::from("0")],
+            ],
+        );
+        sheets.insert(
+            String::from("Habitacao"),
+            vec![
+                vec![String::from("CodMun"), String::from("mhab112"), String::from("mhab12")],
+                vec![String::from("2611606"), String::from("Não"), String::from("4.0")],
+                vec![String::from("2609600"), String::from("-"), String::from("-")],
+            ],
+        );
+        let pts = parse_munic_council_quality(
+            &sheets,
+            MUNIC_2024_COUNCIL_QUALITY_SPECS,
+            2024,
+            IBGE_MUNIC_2024_URL,
+        );
+        let get = |ibge: &str, key: &str| -> Option<f64> {
+            pts.iter()
+                .find(|p| p.ibge7 == ibge && p.metric_key == key)
+                .map(|p| p.value)
+        };
+        assert_eq!(get("2611606", "munic_conselhos_deliberativos_count"), Some(1.0));
+        assert_eq!(get("2611606", "munic_conselhos_ativos_12m_count"), Some(2.0));
+        assert_eq!(get("2611606", "munic_conselhos_reunioes_12m_total"), Some(10.0));
+        assert_eq!(get("2609600", "munic_conselhos_deliberativos_count"), Some(0.0));
+        assert_eq!(get("2609600", "munic_conselhos_ativos_12m_count"), Some(0.0));
+        assert_eq!(get("2609600", "munic_conselhos_reunioes_12m_total"), Some(0.0));
     }
 }

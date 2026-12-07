@@ -2,9 +2,11 @@
 //! (Política Absoluta: Zero Dado Sintético em Produção).
 
 pub mod amendments;
+pub mod ana_snisb;
 pub mod anatel;
 pub mod camara;
 pub mod capag;
+pub mod cauc;
 pub mod cgu_emendas;
 pub mod cgu_sancoes;
 pub mod channels;

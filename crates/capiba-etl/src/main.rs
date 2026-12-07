@@ -3,8 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use capiba_etl::connectors::amendments::sync_transferegov_emendas_batch_db;
+use capiba_etl::connectors::ana_snisb::sync_ana_snisb_db;
 use capiba_etl::connectors::anatel::sync_anatel_db;
 use capiba_etl::connectors::capag::sync_capag_db;
+use capiba_etl::connectors::cauc::sync_cauc_db;
 use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
 use capiba_etl::connectors::cgu_sancoes::sync_cgu_sancoes_db;
 use capiba_etl::connectors::channels::seed_verified_federal_channels_db;
@@ -512,6 +514,8 @@ async fn main() {
     let mut sync_ipca = false;
     let mut sync_biomas = false;
     let mut sync_infodengue = false;
+    let mut sync_cauc = false;
+    let mut sync_snisb = false;
     let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
@@ -609,6 +613,8 @@ async fn main() {
             "--sync-ipca" => sync_ipca = true,
             "--sync-biomas" => sync_biomas = true,
             "--sync-infodengue" => sync_infodengue = true,
+            "--sync-cauc" => sync_cauc = true,
+            "--sync-snisb" => sync_snisb = true,
             "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
@@ -1428,6 +1434,32 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar InfoDengue / Fiocruz: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_cauc {
+        match sync_cauc_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar STN CAUC: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_snisb {
+        match sync_ana_snisb_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar ANA SNISB: {err}");
                 std::process::exit(1);
             }
         }
