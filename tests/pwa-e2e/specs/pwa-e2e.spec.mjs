@@ -1,6 +1,17 @@
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+async function dismissOnboardingIfOpen(page) {
+  const skipBtn = page.getByRole("button", { name: /Continuar sem configurar agora/i });
+  try {
+    await skipBtn.waitFor({ state: "visible", timeout: 2500 });
+    await skipBtn.click();
+    await expect(skipBtn).toBeHidden();
+  } catch {
+    // Modal was not shown on this load
+  }
+}
+
 test.describe("Capiba PWA E2E & Accessibility Gate", () => {
   test("loads app shell, probes, tabs, glossary badges, WASM & passes WCAG audit with 0 CSP/JS errors", async ({
     page,
@@ -13,7 +24,14 @@ test.describe("Capiba PWA E2E & Accessibility Gate", () => {
 
     page.on("pageerror", (err) => jsErrors.push(err.message));
     page.on("console", (msg) => {
-      if (msg.type() === "error") consoleErrors.push(msg.text());
+      if (msg.type() !== "error") return;
+      const text = msg.text();
+      const url = msg.location()?.url || "";
+      // Anonymous boot probes `/api/auth/me` to detect an existing session cookie; expected 401 only on that route.
+      if (text.includes("status of 401") && url.endsWith("/api/auth/me")) {
+        return;
+      }
+      consoleErrors.push(url ? `${text} (${url})` : text);
     });
     await page.addInitScript(() => {
       window.__capibaCspViolations = [];
@@ -28,9 +46,10 @@ test.describe("Capiba PWA E2E & Accessibility Gate", () => {
       expect(resp.status(), `endpoint ${ep}`).toBe(200);
     }
 
-    // 2. Main PWA shell load
-    await page.goto("/", { waitUntil: "networkidle" });
+    // 2. Main PWA shell load & LGPD zero-GPS onboarding modal dismissal
+    await page.goto("/", { waitUntil: "domcontentloaded" });
     await expect(page).toHaveTitle(/Capiba/i);
+    await dismissOnboardingIfOpen(page);
 
     // 3. Navigate across the 4 primary tabs cleanly
     for (const tab of ["reputation", "signal", "curation", "territory"]) {
@@ -56,7 +75,8 @@ test.describe("Capiba PWA E2E & Accessibility Gate", () => {
     // 5. Verify pass-broker static page loads without errors
     const pbResp = await page.goto("/pass-broker.html", { waitUntil: "domcontentloaded" });
     expect(pbResp?.status()).toBe(200);
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await dismissOnboardingIfOpen(page);
 
     // 6. Verify @axe-core/playwright WCAG audit on main view (zero serious/critical)
     const axeResults = await new AxeBuilder({ page })

@@ -525,7 +525,7 @@
             <span id="hero-scope-pill" class="badge badge-primary">Município inteiro</span>
             <span id="hero-ibge-code" class="hero-ibge-pill mono">IBGE —</span>
           </div>
-          <div id="city-hero-atmosphere" class="city-hero-atmosphere" aria-label="Ambiente físico, fuso horário e ciclo solar da cidade" hidden>
+          <div id="city-hero-atmosphere" class="city-hero-atmosphere" role="group" aria-label="Ambiente físico, fuso horário e ciclo solar da cidade" hidden>
             <span id="hero-atmo-meso" class="hero-atmo-pill"></span>
             <span id="hero-atmo-climate" class="hero-atmo-pill"></span>
             <span id="hero-atmo-tz" class="hero-atmo-pill"></span>
@@ -540,7 +540,7 @@
             </button>
           </div>
         </div>
-        <div class="city-hero-bento" aria-label="Indicadores rápidos da cidade">
+        <div class="city-hero-bento" role="region" aria-label="Indicadores rápidos da cidade">
           <div class="bento-kpi">
             <span class="bento-kpi-label">População (Censo)</span>
             <strong id="hero-kpi-pop" class="bento-kpi-value">—</strong>
@@ -578,10 +578,10 @@
             <p id="map-card-subtitle" class="card-subtitle">
               Alterne entre visão por Região/Distrito ou Bairro/Zona Rural no mapa, ou use os filtros abaixo para consultar Censo IBGE 2022, rede pública e Conselho Tutelar.
             </p>
-            <div id="rpa-map-container" class="map-frame" aria-label="Mapa vetorial interativo do município selecionado">
+            <div id="rpa-map-container" class="map-frame" role="region" aria-label="Mapa vetorial interativo do município selecionado">
               <p class="empty-state">Aguardando seleção do município…</p>
             </div>
-            <div id="rpa-chips" class="chip-list" aria-label="Seleção rápida de região ou distrito"></div>
+            <div id="rpa-chips" class="chip-list" role="group" aria-label="Seleção rápida de região ou distrito"></div>
             <div class="section-block" id="neighborhood-filter-block">
               <div class="field">
                 <label for="neighborhood-select">Filtrar por bairro, localidade ou zona rural</label>
@@ -732,7 +732,7 @@
               </div>
               <button type="button" id="btn-refresh-states-overview" class="btn btn-secondary btn-sm">Atualizar</button>
             </div>
-            <div id="brazil-uf-map" class="brazil-map-wrap u-mt-sm" aria-label="Mapa interativo dos 27 estados do Brasil">
+            <div id="brazil-uf-map" class="brazil-map-wrap u-mt-sm" role="region" aria-label="Mapa interativo dos 27 estados do Brasil">
               <p class="empty-state">Carregando panorama nacional das 27 UFs…</p>
             </div>
             <div id="brazil-uf-detail" class="item-meta u-mt-sm" aria-live="polite"></div>
