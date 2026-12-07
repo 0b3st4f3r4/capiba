@@ -1,0 +1,65 @@
+# Perfil Kubernetes/k3s High Availability com PostgreSQL gerenciado/CloudNativePG:
+# - Réplicas stateless >= 2 com RollingUpdate (maxUnavailable: 0, maxSurge: 1)
+# - PodDisruptionBudget (minAvailable: 1) e podAntiAffinity + topologySpreadConstraints
+# - CustodyLedger compartilhado em PostgreSQL (custody_ledger_kv + pg_advisory_xact_lock)
+# - Probes separados (/livez vs /readyz com dreno) e preStop (8s)
+#
+# Uso (forneça existingSecret ou global.secrets.* + global.database.{url,identityUrl}):
+#   helm upgrade --install capiba deploy/helm/capiba \
+#     -f deploy/helm/capiba/values-k3s-postgres-ha.yaml \
+#     --set global.secrets.existingSecret=capiba-prod-secrets
+
+global:
+  persistence:
+    enabled: false
+
+  database:
+    backend: "postgres"
+    custodyBackend: "postgres"
+
+  env:
+    hstsEnabled: "true"
+    trustProxy: "true"
+    allowInsecureDevSecrets: "false"
+    rateLimitReadPerMin: "1200"
+    rateLimitWritePerMin: "120"
+
+capiba-api:
+  enabled: true
+  replicas: 2
+  terminationGracePeriodSeconds: 50
+  preStopSleepSeconds: 8
+  pdb:
+    enabled: true
+    minAvailable: 1
+  bootstrapInit:
+    enabled: false
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 8000
+  ingress:
+    enabled: true
+    className: "traefik"
+    hosts:
+      - host: capiba.org
+        paths:
+          - path: /
+            pathType: Prefix
+  networkPolicy:
+    enabled: true
+
+capiba-etl:
+  enabled: true
+  bootstrapJob:
+    enabled: false
+
+capiba-backup:
+  enabled: true
+  apiServicePort: 80
+  verifyLedger:
+    enabled: true
+    schedule: "0 */6 * * *"
+  drDrill:
+    enabled: true
+    schedule: "0 4 * * *"

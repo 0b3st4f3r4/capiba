@@ -35,9 +35,12 @@ use crate::state::FederationRuntime;
 use crate::sync::{DtnRetryTracker, run_s2_sync_cycle_with_client_and_retries};
 
 pub const DEFAULT_MERKLE_ANCHOR_PATH: &str = "data/merkle_anchors.jsonl";
+const PG_SCHEDULER_ETL_LOCK_KEY: i64 = 824_197_632_001;
+const PG_SCHEDULER_MERKLE_LOCK_KEY: i64 = 824_197_632_002;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SchedulerConfig {
+    pub enabled: bool,
     pub etl_cron_hours: u64,
     pub merkle_anchor_hours: u64,
     pub merkle_anchor_path: PathBuf,
@@ -46,9 +49,16 @@ pub struct SchedulerConfig {
     pub static_data_dir: PathBuf,
 }
 
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self::new_default()
+    }
+}
+
 impl SchedulerConfig {
     pub fn new_default() -> Self {
         Self {
+            enabled: true,
             etl_cron_hours: 0,
             merkle_anchor_hours: 0,
             merkle_anchor_path: PathBuf::from(DEFAULT_MERKLE_ANCHOR_PATH),
@@ -61,6 +71,7 @@ impl SchedulerConfig {
 
 impl SchedulerConfig {
     pub fn from_env_source(env: &EnvSource) -> Self {
+        let enabled = env.get_bool("CAPIBA_SCHEDULER_ENABLED", true);
         let etl_cron_hours = env.get_u64("CAPIBA_ETL_CRON_HOURS", 0);
         let merkle_anchor_hours = env.get_u64("CAPIBA_MERKLE_ANCHOR_HOURS", 0);
         let merkle_anchor_path = env
@@ -79,6 +90,7 @@ impl SchedulerConfig {
             .unwrap_or_else(|| PathBuf::from("data/static"));
 
         Self {
+            enabled,
             etl_cron_hours,
             merkle_anchor_hours,
             merkle_anchor_path,
@@ -440,6 +452,10 @@ pub fn spawn_background_jobs_with_store(
     fed_ctx: Option<FederationJobContext>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
+    if !cfg.enabled {
+        tracing::info!("Agendador interno desativado explicitamente via CAPIBA_SCHEDULER_ENABLED=false");
+        return handles;
+    }
 
     if cfg.etl_cron_hours > 0 {
         let db_etl = db.clone();
@@ -462,16 +478,19 @@ pub fn spawn_background_jobs_with_store(
             ticker.tick().await; // pula tick imediato no startup
             loop {
                 ticker.tick().await;
-                let qsa_res = oltp_etl.evaluate_qsa_risk_alerts(None).await;
-                let notif_res = oltp_etl.sync_notifications_for_territory(None).await;
-                match (qsa_res, notif_res) {
-                    (Ok(alerts), Ok(notifs_cnt)) => {
-                        let alerts_cnt = alerts.len();
-                        let lk_dir = default_lakehouse_dir(&db_hint);
-                        match sync_lakehouse_from_db(&db_etl, &static_dir, Some(&lk_dir)).await {
+                let db_tick = db_etl.clone();
+                let oltp_tick = Arc::clone(&oltp_etl);
+                let hint_tick = db_hint.clone();
+                let static_tick = static_dir.clone();
+                match db_etl
+                    .try_with_advisory_lock_async(PG_SCHEDULER_ETL_LOCK_KEY, || async move {
+                        let alerts = oltp_tick.evaluate_qsa_risk_alerts(None).await?;
+                        let notifs_cnt = oltp_tick.sync_notifications_for_territory(None).await?;
+                        let lk_dir = default_lakehouse_dir(&hint_tick);
+                        match sync_lakehouse_from_db(&db_tick, &static_tick, Some(&lk_dir)).await {
                             Ok(lk) => {
                                 tracing::info!(
-                                    qsa_alerts = alerts_cnt,
+                                    qsa_alerts = alerts.len(),
                                     algedonic_notifications_added = notifs_cnt,
                                     lakehouse_silver = lk.silver_rows_written,
                                     lakehouse_vector = lk.vector_chunks_upserted,
@@ -480,15 +499,22 @@ pub fn spawn_background_jobs_with_store(
                             }
                             Err(e) => {
                                 tracing::warn!(
-                                    qsa_alerts = alerts_cnt,
+                                    qsa_alerts = alerts.len(),
                                     algedonic_notifications_added = notifs_cnt,
                                     error = %e,
                                     "QSA/notificações concluídos, mas falhou sincronização Lakehouse agendada"
                                 );
                             }
                         }
+                        Ok(())
+                    })
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!("Ciclo ETL ignorado nesta réplica (lock advisory mantido por outro pod)");
                     }
-                    (Err(e), _) | (_, Err(e)) => {
+                    Err(e) => {
                         tracing::warn!(error = %e, "Erro no ciclo agendado de ETL incremental");
                     }
                 }
@@ -497,6 +523,7 @@ pub fn spawn_background_jobs_with_store(
     }
 
     if cfg.merkle_anchor_hours > 0 {
+        let db_anchor = db.clone();
         let oltp_anchor = Arc::clone(&oltp);
         let anchor_path = cfg.merkle_anchor_path;
         let hours = cfg.merkle_anchor_hours;
@@ -514,17 +541,29 @@ pub fn spawn_background_jobs_with_store(
                 ticker.tick().await;
                 let path_clone = anchor_path.clone();
                 let kp_clone = Arc::clone(&keypair);
-                match run_merkle_anchor_once_store(oltp_anchor.as_ref(), &path_clone, kp_clone).await {
-                    Ok(Some(rec)) => {
-                        tracing::info!(
-                            checkpoint_id = rec.checkpoint_id,
-                            seq_end = rec.seq_end,
-                            merkle_root = %rec.merkle_root,
-                            "Âncora pública Merkle PQC gravada em JSONL"
-                        );
-                    }
-                    Ok(None) => {
-                        tracing::info!("Âncora Merkle PQC: nenhuma nova entrada desde o último checkpoint");
+                let oltp_tick = Arc::clone(&oltp_anchor);
+                match db_anchor
+                    .try_with_advisory_lock_async(PG_SCHEDULER_MERKLE_LOCK_KEY, || async move {
+                        match run_merkle_anchor_once_store(oltp_tick.as_ref(), &path_clone, kp_clone).await? {
+                            Some(rec) => {
+                                tracing::info!(
+                                    checkpoint_id = rec.checkpoint_id,
+                                    seq_end = rec.seq_end,
+                                    merkle_root = %rec.merkle_root,
+                                    "Âncora pública Merkle PQC gravada em JSONL"
+                                );
+                            }
+                            None => {
+                                tracing::info!("Âncora Merkle PQC: nenhuma nova entrada desde o último checkpoint");
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!("Âncora Merkle PQC ignorada nesta réplica (lock advisory mantido por outro pod)");
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "Erro ao gerar âncora Merkle PQC");

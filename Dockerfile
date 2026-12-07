@@ -12,7 +12,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY sql ./sql
 
-RUN cargo build --release --locked --bin capiba-api --bin capiba-etl
+RUN cargo build --release --locked --features postgres --bin capiba-api --bin capiba-etl
 
 # -----------------------------------------------------------------------------
 # Stage 2: Official Litestream static binary (multi-arch, optional at runtime)
@@ -68,7 +68,7 @@ EXPOSE 8000
 VOLUME ["/app/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/api/health" >/dev/null || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/readyz" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["capiba-api"]

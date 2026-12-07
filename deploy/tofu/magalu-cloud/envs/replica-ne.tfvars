@@ -7,6 +7,7 @@ instance_name         = "capiba-org-replica-ne"
 machine_type          = "BV1-1-10"
 domain                = "ne.capiba.org"
 repo_branch           = "main"
+capiba_image          = "ghcr.io/0b3st4f3r4/capiba:latest"
 bootstrap_etl_mode    = "skip"
 low_memory_profile    = true
 litestream_s3_prefix  = "capiba-prod"

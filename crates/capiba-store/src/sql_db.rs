@@ -1347,6 +1347,46 @@ impl CivicSqlDb {
             ))),
         }
     }
+
+    /// Runs `f` only if an exclusive non-blocking session advisory lock is acquired on PostgreSQL
+    /// (acquires and releases on the exact same pooled connection). In SQLite mode, executes `f`
+    /// directly and returns `Ok(true)`. Returns `Ok(false)` when another replica holds the lock.
+    pub async fn try_with_advisory_lock_async<F, Fut>(
+        &self,
+        lock_key: i64,
+        f: F,
+    ) -> StoreResult<bool>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = StoreResult<()>> + Send,
+    {
+        match self {
+            Self::Sqlite { .. } => {
+                #[cfg(not(feature = "postgres"))]
+                let _ = lock_key;
+                f().await?;
+                Ok(true)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres { pool, .. } => {
+                let client = pool.get().await.map_err(|e| pg_err("advisory_pool_get", e))?;
+                let row = client
+                    .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+                    .await
+                    .map_err(|e| pg_sql_err("try_advisory_lock", e))?;
+                let acquired: bool = row.try_get(0).map_err(|e| pg_err("try_advisory_col", e))?;
+                if !acquired {
+                    return Ok(false);
+                }
+                let run_res = f().await;
+                let _ = client
+                    .execute("SELECT pg_advisory_unlock($1)", &[&lock_key])
+                    .await;
+                run_res?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

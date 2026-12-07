@@ -1,5 +1,10 @@
 replicas: 1
-terminationGracePeriodSeconds: 30
+terminationGracePeriodSeconds: 50
+preStopSleepSeconds: 8
+
+pdb:
+  enabled: true
+  minAvailable: 1
 
 bootstrapInit:
   enabled: false
@@ -14,6 +19,7 @@ service:
 ingress:
   enabled: false
   className: ""
+  certManagerClusterIssuer: ""
   annotations: {}
   hosts:
     - host: capiba.local

@@ -14,6 +14,7 @@ pub mod mtls;
 pub mod routes;
 pub mod scheduler;
 pub mod security;
+pub mod sql_custody;
 pub mod state;
 pub mod sync;
 
@@ -47,7 +48,9 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
     let limiter = RateLimiter::new(security_cfg.clone());
 
     let mut router = Router::new()
-        // Health & Post-Quantum Cryptography
+        // Health, Kubernetes Probes & Post-Quantum Cryptography
+        .route("/livez", get(health::livez_handler))
+        .route("/readyz", get(health::readyz_handler))
         .route("/api/health", get(health::health_handler))
         .route("/api/crypto/public-key", get(health::crypto_public_key_handler))
         // Buscador Web (DuckDuckGo) & Assistente IA (DeepSeek)

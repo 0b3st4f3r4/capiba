@@ -31,7 +31,7 @@ global:
 capiba-api:
   enabled: true
   service:
-    type: LoadBalancer
+    type: ClusterIP
     port: 8000
   bootstrapInit:
     enabled: true

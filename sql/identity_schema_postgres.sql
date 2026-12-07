@@ -181,3 +181,10 @@ CREATE TABLE IF NOT EXISTS govbr_pending_signups (
     consumed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    checksum_sha256 TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);

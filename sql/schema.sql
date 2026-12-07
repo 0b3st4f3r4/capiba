@@ -933,3 +933,19 @@ CREATE TABLE IF NOT EXISTS federation_applied_events (
 
 CREATE INDEX IF NOT EXISTS idx_fed_applied_origin
     ON federation_applied_events(origin_node_id, origin_seq);
+
+-- Shared SQL custody ledger KV store (stateless HA when running on PostgreSQL)
+CREATE TABLE IF NOT EXISTS custody_ledger_kv (
+    table_name TEXT NOT NULL,
+    key_hex TEXT NOT NULL,
+    value_hex TEXT NOT NULL,
+    PRIMARY KEY (table_name, key_hex)
+);
+
+-- Versioned Expand-Migrate-Contract schema registry
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    checksum_sha256 TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);

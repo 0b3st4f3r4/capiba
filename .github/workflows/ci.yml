@@ -64,6 +64,7 @@ jobs:
           helm dependency build deploy/helm/capiba
           helm lint deploy/helm/capiba --set global.secrets.existingSecret=capiba-ci-secrets
           helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
+          helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s-postgres-ha.yaml --set global.secrets.existingSecret=capiba-ci-secrets
 
           if helm template capiba deploy/helm/capiba >/dev/null 2>&1; then
             echo "Erro: helm template padrão deve falhar fechado sem segredos fortes." >&2
@@ -76,11 +77,33 @@ jobs:
           for args in [
               ["helm", "template", "capiba", "deploy/helm/capiba", "--set", "global.secrets.existingSecret=capiba-ci-secrets"],
               ["helm", "template", "capiba", "deploy/helm/capiba", "-f", "deploy/helm/capiba/values-k3s.yaml"],
+              ["helm", "template", "capiba", "deploy/helm/capiba", "-f", "deploy/helm/capiba/values-k3s-postgres-ha.yaml", "--set", "global.secrets.existingSecret=capiba-ci-secrets"],
           ]:
               rendered = subprocess.check_output(args, text=True)
               docs = [d for d in yaml.safe_load_all(rendered) if d is not None]
               assert len(docs) > 0, f"Nenhum manifesto renderizado para {args}"
               print(f"OK ({len(docs)} manifestos): {' '.join(args)}")
+              if "values-k3s-postgres-ha.yaml" in args:
+                  pdbs = [d for d in docs if d.get("kind") == "PodDisruptionBudget"]
+                  assert len(pdbs) >= 1, "PodDisruptionBudget ausente no perfil values-k3s-postgres-ha.yaml"
+                  api_deploys = [
+                      d for d in docs
+                      if d.get("kind") == "Deployment"
+                      and "capiba-api" in d.get("metadata", {}).get("name", "")
+                  ]
+                  assert len(api_deploys) == 1, f"Esperado 1 Deployment capiba-api, obtido {len(api_deploys)}"
+                  dep = api_deploys[0]
+                  spec = dep["spec"]
+                  assert spec["replicas"] == 2, f"replicas esperado 2, obtido {spec['replicas']}"
+                  assert spec["strategy"]["type"] == "RollingUpdate", f"strategy.type inválido: {spec['strategy']}"
+                  container = spec["template"]["spec"]["containers"][0]
+                  assert container["livenessProbe"]["httpGet"]["path"] == "/livez"
+                  assert container["readinessProbe"]["httpGet"]["path"] == "/readyz"
+                  assert "preStop" in container.get("lifecycle", {}), "lifecycle.preStop ausente"
+                  env_map = {e["name"]: e.get("value") for e in container.get("env", [])}
+                  assert env_map.get("CAPIBA_OLTP_BACKEND") == "postgres"
+                  assert env_map.get("CAPIBA_CUSTODY_BACKEND") == "postgres"
+                  print("OK: asserções HA (replicas=2, RollingUpdate, PDB, /livez, /readyz, preStop, Postgres/Custody)")
 
           for path in [
               "deploy/litestream.yml",
@@ -144,4 +167,43 @@ jobs:
           cargo test -p capiba-store --features postgres -- --test-threads=1
           cargo test -p capiba-lakehouse --features postgres -- --test-threads=1
           cargo test -p capiba-etl --features postgres -- --test-threads=1
+          cargo test -p capiba-api --features postgres --lib sql_custody -- --test-threads=1
           cargo test -p capiba-api --features postgres --test postgres_infra_e2e -- --test-threads=1
+
+  publish-oci:
+    name: Build & Push GHCR OCI Image
+    needs: [verify, postgres-parity]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - name: Build and push OCI image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

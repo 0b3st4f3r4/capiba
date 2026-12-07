@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::http::HeaderMap;
@@ -13,8 +14,9 @@ use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalitie
 #[cfg(feature = "postgres")]
 use capiba_etl::brazil::{ensure_national_foundation_db, seed_fallback_municipalities_catalog_db};
 use capiba_federation::{
-    AllostaticCareLedger, CustodyHeads, CustodyLedger, FederationError, GuardianNodeInfo,
-    HyParViewOverlay, LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig, SolarWatchdogEngine,
+    AllostaticCareLedger, CustodyHeads, CustodyKvBackend, CustodyLedger, FederationError,
+    GuardianNodeInfo, HyParViewOverlay, LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig,
+    SolarWatchdogEngine,
 };
 use capiba_lakehouse::CapibaLakehouse;
 use capiba_lakehouse::vector::{
@@ -42,6 +44,7 @@ use crate::llm::LlmProvider;
 use crate::mtls::MtlsConfig;
 use crate::scheduler::SchedulerConfig;
 use crate::security::{SecurityConfig, is_loopback_bind};
+use crate::sql_custody::SqlCustodyBackend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -462,6 +465,7 @@ impl FederationRuntime {
         Ok(runtime)
     }
 
+    /// Opens a `FederationRuntime` over local `redb` storage at `custody_path`.
     pub fn open(custody_path: &Path, signing_seed: &str) -> StoreResult<Self> {
         if let Some(parent) = custody_path.parent()
             && !parent.as_os_str().is_empty()
@@ -470,13 +474,25 @@ impl FederationRuntime {
                 StoreError::BadRequest(format!("Falha ao criar diretório de custódia: {e}"))
             })?;
         }
+        let backend = Arc::new(
+            capiba_federation::RedbCustodyBackend::open(custody_path)
+                .map_err(|e| StoreError::Crypto(format!("Falha ao abrir RedbCustodyBackend: {e}")))?,
+        );
+        Self::open_with_backend(backend, signing_seed)
+    }
+
+    /// Opens a `FederationRuntime` over any pluggable [`CustodyKvBackend`] (`redb`, PostgreSQL, etc.).
+    pub fn open_with_backend(
+        backend: Arc<dyn CustodyKvBackend>,
+        signing_seed: &str,
+    ) -> StoreResult<Self> {
         let custody_mac_key = hmac_sha256(signing_seed.as_bytes(), b"capiba:custody-hmac:v1");
         let ed_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
         let pqc_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
 
         let metrics = Arc::new(LockFreeMetrics::new());
         let custody_ledger = Arc::new(
-            CustodyLedger::open_with_key(custody_path, custody_mac_key)
+            CustodyLedger::open_with_backend(backend, custody_mac_key)
                 .map_err(|e| StoreError::Crypto(format!("Falha ao abrir CustodyLedger: {e}")))?,
         );
         let overlay = HyParViewOverlay::new(16, 64)
@@ -638,6 +654,7 @@ pub struct AppState {
     pub geojson_enrich_locks: KeyedAsyncLockPool,
     pub hero_fetch_locks: KeyedAsyncLockPool,
     pub wiki_fetch_locks: KeyedAsyncLockPool,
+    pub draining: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -725,8 +742,61 @@ impl AppState {
             }
         };
 
+        let custody_backend_cfg = env
+            .get("CAPIBA_CUSTODY_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let use_sql_custody = match custody_backend_cfg.as_str() {
+            "" => use_postgres,
+            "postgres" | "postgresql" | "sql" | "sqlite_custody" | "postgres_custody" => true,
+            "redb" => false,
+            other => {
+                return Err(StoreError::BadRequest(format!(
+                    "CAPIBA_CUSTODY_BACKEND inválido ('{other}'); use 'redb' ou 'postgres'/'sql'."
+                )));
+            }
+        };
+
+        #[cfg(feature = "postgres")]
+        let pg_civic_pre = if use_postgres {
+            let pg_url = env
+                .get("CAPIBA_DATABASE_URL")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    StoreError::BadRequest(String::from(
+                        "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
+                    ))
+                })?;
+            Some(PostgresCivicStore::connect(&pg_url, role.is_read_replica())?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "postgres"))]
+        if use_postgres {
+            return Err(StoreError::BadRequest(String::from(
+                "CAPIBA_OLTP_BACKEND=postgres requer capiba-api compilado com --features postgres.",
+            )));
+        }
+
+        let custody_override: Option<Arc<dyn CustodyKvBackend>> = if use_sql_custody {
+            #[cfg(feature = "postgres")]
+            if let Some(ref pg_civic) = pg_civic_pre {
+                Some(Arc::new(SqlCustodyBackend::new(pg_civic.sql_db())?))
+            } else {
+                None
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut state = Self::new_with_paths_and_role_inner(
-            db_path,
+            db_path.clone(),
             identity_db_path,
             custody_path,
             static_data_dir,
@@ -736,43 +806,27 @@ impl AppState {
             &signing_seed,
             role,
             !use_postgres,
+            custody_override,
+            use_sql_custody && !use_postgres,
         )?;
-        if use_postgres {
-            #[cfg(feature = "postgres")]
-            {
-                let pg_url = env
-                    .get("CAPIBA_DATABASE_URL")
+        #[cfg(feature = "postgres")]
+        if let Some(pg_civic) = pg_civic_pre {
+            state.oltp = Arc::new(pg_civic.clone());
+            if role.has_identity_db() {
+                let pg_id_url = env
+                    .get("CAPIBA_IDENTITY_DATABASE_URL")
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         StoreError::BadRequest(String::from(
-                            "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
+                            "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
                         ))
                     })?;
-                let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
-                state.oltp = Arc::new(pg_civic.clone());
-                if role.has_identity_db() {
-                    let pg_id_url = env
-                        .get("CAPIBA_IDENTITY_DATABASE_URL")
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            StoreError::BadRequest(String::from(
-                                "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
-                            ))
-                        })?;
-                    let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
-                    state.identity_store = Some(Arc::new(pg_id.clone()));
-                    state.pg_identity = Some(pg_id);
-                }
-                state.pg_civic = Some(pg_civic);
+                let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
+                state.identity_store = Some(Arc::new(pg_id.clone()));
+                state.pg_identity = Some(pg_id);
             }
-            #[cfg(not(feature = "postgres"))]
-            {
-                return Err(StoreError::BadRequest(String::from(
-                    "CAPIBA_OLTP_BACKEND=postgres requer capiba-api compilado com --features postgres.",
-                )));
-            }
+            state.pg_civic = Some(pg_civic);
         }
         if let Some(lk_dir) = env
             .get("CAPIBA_LAKEHOUSE_DIR")
@@ -916,6 +970,8 @@ impl AppState {
             signing_seed,
             role,
             true,
+            None,
+            false,
         )
     }
 
@@ -931,6 +987,8 @@ impl AppState {
         signing_seed: &str,
         role: NodeRole,
         open_sqlite: bool,
+        custody_override: Option<Arc<dyn CustodyKvBackend>>,
+        use_sqlite_sql_custody: bool,
     ) -> StoreResult<Self> {
         if open_sqlite {
             if role.is_read_replica() {
@@ -955,7 +1013,25 @@ impl AppState {
             "capiba-node-{}",
             &keypair.public_key_info().key_fingerprint_sha256[..12]
         );
-        let federation = FederationRuntime::open_shared(&custody_path, signing_seed)?;
+        let federation = if let Some(backend) = custody_override {
+            Arc::new(Mutex::new(FederationRuntime::open_with_backend(
+                backend,
+                signing_seed,
+            )?))
+        } else if use_sqlite_sql_custody {
+            let sql_db = if role.is_read_replica() {
+                CivicSqlDb::open_sqlite_readonly(&db_path)?
+            } else {
+                CivicSqlDb::open_sqlite(&db_path)?
+            };
+            let backend = Arc::new(SqlCustodyBackend::new(sql_db)?);
+            Arc::new(Mutex::new(FederationRuntime::open_with_backend(
+                backend,
+                signing_seed,
+            )?))
+        } else {
+            FederationRuntime::open_shared(&custody_path, signing_seed)?
+        };
         let (metrics, custody_ledger) = {
             let rt = federation
                 .lock()
@@ -1017,7 +1093,17 @@ impl AppState {
             geojson_enrich_locks: KeyedAsyncLockPool::default(),
             hero_fetch_locks: KeyedAsyncLockPool::default(),
             wiki_fetch_locks: KeyedAsyncLockPool::default(),
+            draining: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn begin_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
     }
 
     pub fn nullifier_pepper(&self) -> Option<&[u8]> {

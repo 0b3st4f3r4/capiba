@@ -17,6 +17,14 @@ global:
       - ReadWriteOnce
     size: 5Gi
 
+  database:
+    # Use "sqlite" (RWO local/VPS) ou "postgres" (HA multi-réplica stateless no k3s)
+    backend: "sqlite"
+    existingSecret: ""
+    url: ""
+    identityUrl: ""
+    custodyBackend: ""
+
   secrets:
     # Defina existingSecret para apontar para um Secret gerenciado externamente (SealedSecrets / ExternalSecrets)
     existingSecret: ""
@@ -25,6 +33,7 @@ global:
     identityPepper: ""
     signingSeed: ""
     litestreamReplicaUrl: ""
+    litestreamIdentityReplicaUrl: ""
     litestreamAccessKeyId: ""
     litestreamSecretAccessKey: ""
     govbrClientId: ""
@@ -58,6 +67,7 @@ global:
     # Quando true e global.secrets.litestreamReplicaUrl definido, entrypoint.sh
     # restaura o SQLite (se ausente) e envolve capiba-api com replicação contínua WAL.
     enabled: false
+    replicateIdentity: false
     syncInterval: "10s"
     snapshotInterval: "24h"
     retention: "168h"
@@ -69,11 +79,15 @@ global:
 
 capiba-api:
   enabled: true
-  # Obrigatório manter replicas=1 + Recreate para SQLite WAL em PVC ReadWriteOnce
+  # SQLite WAL usa replicas=1 + Recreate; modo global.database.backend=postgres usa replicas>=2 + RollingUpdate
   replicas: 1
-  terminationGracePeriodSeconds: 30
+  terminationGracePeriodSeconds: 50
+  preStopSleepSeconds: 8
+  pdb:
+    enabled: true
+    minAvailable: 1
   bootstrapInit:
-    # Quando true, initContainer roda `capiba-etl --offline` caso o .db não exista no PVC
+    # Quando true e backend=sqlite, initContainer roda `capiba-etl --offline` caso o .db não exista no PVC
     enabled: false
     mode: "offline"
   service:
@@ -84,6 +98,7 @@ capiba-api:
   ingress:
     enabled: false
     className: ""
+    certManagerClusterIssuer: ""
     annotations: {}
     hosts:
       - host: capiba.local
@@ -134,6 +149,11 @@ capiba-backup:
   verifyLedger:
     enabled: true
     schedule: "0 */6 * * *"
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 3
+  drDrill:
+    enabled: false
+    schedule: "0 4 * * *"
     successfulJobsHistoryLimit: 3
     failedJobsHistoryLimit: 3
   resources:

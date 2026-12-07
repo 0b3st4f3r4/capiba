@@ -30,6 +30,7 @@ spec:
               imagePullPolicy: {{ include "capiba-backup.pullPolicy" . }}
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities:
                   drop:
                     - ALL
@@ -38,7 +39,8 @@ spec:
                 - -ec
                 - |
                   BASE_URL="http://{{ include "capiba-backup.apiServiceName" . }}:{{ .Values.apiServicePort | default 80 }}"
-                  echo "[capiba-backup] Auditando ledger SHA-256 em ${BASE_URL}..."
+                  echo "[capiba-backup] Auditando /readyz e ledger SHA-256 em ${BASE_URL}..."
+                  curl -fsS --connect-timeout 5 --max-time 10 "${BASE_URL}/readyz" | grep -q '"ready":true'
                   VERIFY="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/verify")"
                   echo "${VERIFY}" | grep -q '"valid":true'
                   ANCHORS="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/anchors")"

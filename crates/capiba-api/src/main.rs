@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use capiba_api::scheduler::{
     FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
@@ -13,7 +15,7 @@ use capiba_api::{AppState, create_router};
 use capiba_store::env_file::EnvSource;
 use tracing_subscriber::EnvFilter;
 
-async fn shutdown_signal() {
+async fn shutdown_signal(draining: Arc<AtomicBool>, drain_delay_secs: u64) {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
             tracing::warn!(error = %e, "Falha ao instalar handler SIGINT");
@@ -38,11 +40,16 @@ async fn shutdown_signal() {
 
     tokio::select! {
         () = ctrl_c => {
-            tracing::info!("Sinal SIGINT recebido: iniciando desligamento gracioso");
+            tracing::info!("Sinal SIGINT recebido: iniciando dreno (/readyz -> 503) e desligamento gracioso");
         }
         () = terminate => {
-            tracing::info!("Sinal SIGTERM recebido: iniciando desligamento gracioso");
+            tracing::info!("Sinal SIGTERM recebido: iniciando dreno (/readyz -> 503) e desligamento gracioso");
         }
+    }
+    draining.store(true, Ordering::SeqCst);
+    if drain_delay_secs > 0 {
+        tracing::info!(drain_delay_secs, "Aguardando janela de dreno de conexões em trânsito");
+        tokio::time::sleep(Duration::from_secs(drain_delay_secs)).await;
     }
 }
 
@@ -156,6 +163,7 @@ async fn run_server(
     }
 
     let role_for_shutdown = state.role;
+    let custody_backend_for_shutdown = state.custody_ledger.backend_name();
     let db_path_for_shutdown = state.db_path.clone();
     let identity_db_path_for_shutdown = state.identity_db_path.clone();
     let custody_path_for_shutdown = state.custody_path.clone();
@@ -171,6 +179,7 @@ async fn run_server(
         env_file = %env_file_display,
         db = %state.db_path.display(),
         oltp_backend = state.oltp.backend_kind().as_str(),
+        custody_backend = custody_backend_for_shutdown,
         pqc_scheme = %pub_info.signature_scheme,
         key_fp = %pub_info.key_fingerprint_sha256,
         worker_threads = worker_threads,
@@ -223,6 +232,8 @@ async fn run_server(
         fed_ctx,
     );
 
+    let draining_for_shutdown = Arc::clone(&state.draining);
+    let drain_delay_secs = env.get_u64("CAPIBA_SHUTDOWN_DRAIN_SECS", 0).min(60);
     let app = create_router(state);
     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
         Ok(l) => l,
@@ -236,7 +247,7 @@ async fn run_server(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(draining_for_shutdown, drain_delay_secs))
     .await
     {
         eprintln!("Erro no servidor HTTP Capiba: {e}");
@@ -256,12 +267,14 @@ async fn run_server(
     {
         checkpoint_wal_on_shutdown(&identity_db_path_for_shutdown);
     }
-    if let Some(backup_dir) = scheduler_for_shutdown.backup_dir.clone().or_else(|| {
-        custody_path_for_shutdown
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("backups"))
-    }) && custody_path_for_shutdown.is_file()
+    if custody_backend_for_shutdown == "redb"
+        && let Some(backup_dir) = scheduler_for_shutdown.backup_dir.clone().or_else(|| {
+            custody_path_for_shutdown
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("backups"))
+        })
+        && custody_path_for_shutdown.is_file()
         && backup_dir != Path::new("")
     {
         match backup_custody_and_anchors_once(

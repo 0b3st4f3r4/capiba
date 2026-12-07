@@ -14,6 +14,7 @@ pub mod error;
 pub mod federation_sync_repo;
 pub mod geo_repo;
 pub mod ledger_repo;
+pub mod migrations;
 pub mod notifications_repo;
 pub mod official_index;
 pub mod ports;

@@ -38,6 +38,18 @@ variable "trusted_idp_pubkeys" {
   default     = ""
 }
 
+variable "capiba_federation_peers" {
+  description = "URLs de peers federados confiáveis (separadas por vírgula) para sincronização Merkle/custódia."
+  type        = string
+  default     = ""
+}
+
+variable "capiba_operator_pubkeys" {
+  description = "Chaves públicas híbridas autorizadas para operadores federados (separadas por vírgula)."
+  type        = string
+  default     = ""
+}
+
 variable "mtls_enabled" {
   description = "Habilita terminação e autenticação mTLS sobre HTTPS na porta 8443 (deploy/Caddyfile.mtls)."
   type        = bool

@@ -140,6 +140,7 @@ if [[ "$1" == "capiba-api" && -n "$S3_BUCKET" && -n "$S3_ENDPOINT" ]]; then
 elif [[ "$1" == "capiba-api" && -n "$REPLICA_URL" ]]; then
     if command -v litestream >/dev/null 2>&1; then
         export CAPIBA_DB_PATH="$DB_PATH"
+        export CAPIBA_IDENTITY_DB_PATH="$IDENTITY_DB_PATH"
         export CAPIBA_LITESTREAM_REPLICA_URL="$REPLICA_URL"
 
         echo "[capiba-entrypoint] Restaurando banco via Litestream (se ausente localmente)..." >&2
@@ -148,6 +149,13 @@ elif [[ "$1" == "capiba-api" && -n "$REPLICA_URL" ]]; then
             -if-db-not-exists \
             -if-replica-exists \
             "$DB_PATH"
+        if role_uses_identity_db && [[ -n "${CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL:-}" ]]; then
+            litestream restore \
+                -config "$LITESTREAM_CONFIG" \
+                -if-db-not-exists \
+                -if-replica-exists \
+                "$IDENTITY_DB_PATH"
+        fi
 
         maybe_apply_corpus_bundle
         ensure_static_geojson

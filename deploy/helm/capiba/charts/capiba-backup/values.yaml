@@ -7,6 +7,12 @@ verifyLedger:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
 
+drDrill:
+  enabled: false
+  schedule: "0 4 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
 resources:
   requests:
     cpu: 50m

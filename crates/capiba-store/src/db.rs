@@ -217,6 +217,12 @@ pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
     ensure_identity_idempotent_columns(conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        "0001_identity_baseline",
+        "Identity vault baseline schema + schema_migrations",
+        IDENTITY_SCHEMA_SQL,
+    )?;
     if let Some(p) = conn.path().filter(|s| !s.is_empty()) {
         harden_private_file_permissions(Path::new(p))?;
     }
@@ -345,6 +351,12 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
     ensure_idempotent_columns(conn)?;
     migrate_table_rebuilds(conn)?;
     seed_policy_domains(conn)?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        "0001_civic_baseline",
+        "Civic SQLite baseline schema + custody_ledger_kv + schema_migrations",
+        SCHEMA_SQL,
+    )?;
     Ok(())
 }
 

@@ -1,0 +1,14 @@
+{{- $replicas := int (.Values.replicas | default 1) -}}
+{{- if and .Values.pdb .Values.pdb.enabled (gt $replicas 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "capiba-api.fullname" . }}
+  labels:
+    {{- include "capiba-api.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "capiba-api.selectorLabels" . | nindent 6 }}
+{{- end }}

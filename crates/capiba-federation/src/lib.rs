@@ -24,7 +24,8 @@ pub use capiba_stoch::disclosure::{
     BindingAxisTag, CoddStatusTag, Level1Cue, Level2AuditDrilldown, RegimeTag, RetrospectiveAudit,
 };
 pub use crate::custody::{
-    CustodyBackupReceipt, CustodyError, CustodyHeads, CustodyLedger, TapeRecord,
+    CustodyBackupReceipt, CustodyError, CustodyHeads, CustodyKvBackend, CustodyLedger,
+    CustodyReadOps, CustodyWriteOps, InMemoryCustodyBackend, RedbCustodyBackend, TapeRecord,
     ceremony_attempt_key,
 };
 pub use crate::emergency::LocalEmergencyController;

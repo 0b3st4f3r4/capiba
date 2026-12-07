@@ -50,7 +50,13 @@ services:
       CAPIBA_HSTS_ENABLED: "${CAPIBA_HSTS_ENABLED:-true}"
       CAPIBA_TRUST_PROXY: "${CAPIBA_TRUST_PROXY:-true}"
       CAPIBA_MERKLE_ANCHOR_HOURS: "${CAPIBA_MERKLE_ANCHOR_HOURS:-24}"
+      CAPIBA_OLTP_BACKEND: "${CAPIBA_OLTP_BACKEND:-}"
+      CAPIBA_DATABASE_URL: "${CAPIBA_DATABASE_URL:-}"
+      CAPIBA_IDENTITY_DATABASE_URL: "${CAPIBA_IDENTITY_DATABASE_URL:-}"
+      CAPIBA_CUSTODY_BACKEND: "${CAPIBA_CUSTODY_BACKEND:-}"
       CAPIBA_LITESTREAM_REPLICA_URL: "${CAPIBA_LITESTREAM_REPLICA_URL:-}"
+      CAPIBA_LITESTREAM_AGE_RECIPIENT: "${CAPIBA_LITESTREAM_AGE_RECIPIENT:-}"
+      CAPIBA_LITESTREAM_AGE_IDENTITY: "${CAPIBA_LITESTREAM_AGE_IDENTITY:-}"
       CAPIBA_LITESTREAM_S3_BUCKET: "${CAPIBA_LITESTREAM_S3_BUCKET:-}"
       CAPIBA_LITESTREAM_S3_ENDPOINT: "${CAPIBA_LITESTREAM_S3_ENDPOINT:-}"
       CAPIBA_LITESTREAM_S3_REGION: "${CAPIBA_LITESTREAM_S3_REGION:-br-se1}"
@@ -128,6 +134,8 @@ services:
     environment:
       CAPIBA_DB_PATH: /app/data/capiba_brasil.db
       CAPIBA_STATIC_DATA_DIR: /app/data/static
+      CAPIBA_OLTP_BACKEND: "${CAPIBA_OLTP_BACKEND:-}"
+      CAPIBA_DATABASE_URL: "${CAPIBA_DATABASE_URL:-}"
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       CAPIBA_SQLITE_CACHE_KB: "${CAPIBA_SQLITE_CACHE_KB:-4096}"
       CAPIBA_SQLITE_MMAP_BYTES: "${CAPIBA_SQLITE_MMAP_BYTES:-0}"
@@ -143,8 +151,31 @@ services:
     networks:
       - capiba_net
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: capiba-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-capiba}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-capiba_dev_local}"
+      POSTGRES_DB: "${POSTGRES_DB:-capiba}"
+    volumes:
+      - capiba_pg_data:/var/lib/postgresql/data
+      - ./deploy/postgres-init-identity-db.sql:/docker-entrypoint-initdb.d/01-identity.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-capiba} -d $${POSTGRES_DB:-capiba}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - capiba_net
+
 volumes:
   capiba_data:
+  capiba_pg_data:
   caddy_data:
   caddy_config:
 

@@ -31,6 +31,8 @@ locals {
     "CAPIBA_NODE_ROLE=${var.node_role}",
     "CAPIBA_NODE_ID=${local.effective_node_id}",
     var.trusted_idp_pubkeys != "" ? "CAPIBA_TRUSTED_IDP_PUBKEYS=${var.trusted_idp_pubkeys}" : "",
+    var.capiba_federation_peers != "" ? "CAPIBA_FEDERATION_PEERS=${var.capiba_federation_peers}" : "",
+    var.capiba_operator_pubkeys != "" ? "CAPIBA_OPERATOR_PUBKEYS=${var.capiba_operator_pubkeys}" : "",
     "CAPIBA_DOMAIN=${var.domain}",
     "CAPIBA_BIND=0.0.0.0:8000",
     "CAPIBA_DB_PATH=/app/data/capiba_brasil.db",

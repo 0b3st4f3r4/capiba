@@ -15,3 +15,13 @@ data:
             retention: {{ .Values.global.litestream.retention | default "168h" }}
             retention-check-interval: {{ .Values.global.litestream.retentionCheckInterval | default "1h" }}
             validation-interval: {{ .Values.global.litestream.validationInterval | default "12h" }}
+      {{- if or .Values.global.secrets.litestreamIdentityReplicaUrl .Values.global.litestream.replicateIdentity }}
+      - path: ${CAPIBA_IDENTITY_DB_PATH}
+        replicas:
+          - url: ${CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL}
+            sync-interval: {{ .Values.global.litestream.syncInterval | default "10s" }}
+            snapshot-interval: {{ .Values.global.litestream.snapshotInterval | default "24h" }}
+            retention: {{ .Values.global.litestream.retention | default "168h" }}
+            retention-check-interval: {{ .Values.global.litestream.retentionCheckInterval | default "1h" }}
+            validation-interval: {{ .Values.global.litestream.validationInterval | default "12h" }}
+      {{- end }}

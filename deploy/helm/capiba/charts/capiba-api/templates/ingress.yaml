@@ -7,9 +7,14 @@ metadata:
   name: {{ $fullName }}
   labels:
     {{- include "capiba-api.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- if or .Values.ingress.certManagerClusterIssuer .Values.ingress.annotations }}
   annotations:
+    {{- if .Values.ingress.certManagerClusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ .Values.ingress.certManagerClusterIssuer | quote }}
+    {{- end }}
+    {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 spec:
   {{- if .Values.ingress.className }}

@@ -147,6 +147,8 @@ helm upgrade --install "$RELEASE_NAME" "$CHART_DIR" \
   -f "$VALUES_K3S" \
   --namespace "$NAMESPACE" \
   --create-namespace \
+  --atomic \
+  --cleanup-on-fail \
   --wait \
   --timeout 180s
 

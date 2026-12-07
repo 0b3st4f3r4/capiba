@@ -1,0 +1,51 @@
+{{- if and .Values.drDrill .Values.drDrill.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "capiba-backup.fullname" . }}-dr-drill
+  labels:
+    {{- include "capiba-backup.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.drDrill.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.drDrill.successfulJobsHistoryLimit | default 3 }}
+  failedJobsHistoryLimit: {{ .Values.drDrill.failedJobsHistoryLimit | default 3 }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "capiba-backup.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: dr-drill
+              image: {{ include "capiba-backup.image" . | quote }}
+              imagePullPolicy: {{ include "capiba-backup.pullPolicy" . }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  BASE_URL="http://{{ include "capiba-backup.apiServiceName" . }}:{{ .Values.apiServicePort | default 80 }}"
+                  echo "[capiba-dr] Executando DR Drill em ${BASE_URL}..."
+                  curl -fsS --connect-timeout 5 --max-time 10 "${BASE_URL}/readyz" | grep -q '"ready":true'
+                  curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/verify" | grep -q '"valid":true'
+                  curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/anchors" | grep -q 'ed25519+ml-dsa-65'
+                  FED_STATUS="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/federation/status")"
+                  echo "${FED_STATUS}" | grep -q '"custody"'
+                  echo "[capiba-dr] DR Drill concluído com integridade verificada!"
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+{{- end }}

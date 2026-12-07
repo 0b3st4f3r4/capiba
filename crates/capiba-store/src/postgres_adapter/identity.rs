@@ -119,11 +119,14 @@ impl PostgresIdentityStore {
 
     pub async fn init_identity_schema(&self) -> StoreResult<()> {
         let client = self.id_client().await?;
-        client
-            .batch_execute(POSTGRES_IDENTITY_SCHEMA_SQL)
-            .await
-            .map_err(|e| pg_err("init_identity_schema", e))?;
-        Ok(())
+        crate::migrations::run_pg_serialized_migration(
+            &client,
+            crate::migrations::PG_IDENTITY_MIGRATION_LOCK_KEY,
+            "0001_identity_baseline",
+            "Identity vault PostgreSQL baseline schema + schema_migrations",
+            POSTGRES_IDENTITY_SCHEMA_SQL,
+        )
+        .await
     }
 }
 

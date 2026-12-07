@@ -4,7 +4,7 @@ description: Umbrella Helm chart do Capiba — API Rust + PWA Zero-Build, ETL Na
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://github.com/silvanoneto/capiba
+home: https://github.com/0b3st4f3r4/capiba
 keywords:
   - civic-tech
   - rust

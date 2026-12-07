@@ -72,6 +72,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $envFileSecret := $envFile.secretName | default "" -}}
 {{- $envFileMount := $envFile.mountPath | default "/etc/capiba-env" -}}
 {{- $pers := $global.persistence | default dict -}}
+{{- $db := $global.database | default dict -}}
+{{- $dbBackend := $db.backend | default "sqlite" -}}
+{{- $isPg := eq $dbBackend "postgres" -}}
+{{- $secretName := include "capiba-etl.secretName" $root -}}
+{{- $dbSecretName := $db.existingSecret | default $secretName -}}
 {{- $dbPath := $env.dbPath | default "/app/data/capiba_brasil.db" -}}
 {{- $persEnabled := true -}}
 {{- if hasKey $pers "enabled" -}}
@@ -103,22 +108,23 @@ spec:
             fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
+          {{- if not $isPg }}
           affinity:
             podAffinity:
-              preferredDuringSchedulingIgnoredDuringExecution:
-                - weight: 100
-                  podAffinityTerm:
-                    labelSelector:
-                      matchLabels:
-                        app.kubernetes.io/name: capiba-api
-                        app.kubernetes.io/instance: {{ $root.Release.Name }}
-                    topologyKey: kubernetes.io/hostname
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: capiba-api
+                      app.kubernetes.io/instance: {{ $root.Release.Name }}
+                  topologyKey: kubernetes.io/hostname
+          {{- end }}
           containers:
             - name: {{ .containerName }}
               image: {{ include "capiba-etl.image" $root | quote }}
               imagePullPolicy: {{ include "capiba-etl.pullPolicy" $root }}
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities:
                   drop:
                     - ALL
@@ -126,18 +132,29 @@ spec:
                 {{- range .args }}
                 - {{ . | quote }}
                 {{- end }}
+                {{- if not $isPg }}
                 - --db-path
                 - {{ $dbPath | quote }}
+                {{- end }}
               env:
+                - name: CAPIBA_OLTP_BACKEND
+                  value: {{ $dbBackend | quote }}
+                {{- if $isPg }}
+                - name: CAPIBA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $dbSecretName }}
+                      key: CAPIBA_DATABASE_URL
+                {{- end }}
                 - name: CAPIBA_SALT
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "capiba-etl.secretName" $root }}
+                      name: {{ $secretName }}
                       key: CAPIBA_SALT
                 - name: CAPIBA_SIGNING_SEED
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "capiba-etl.secretName" $root }}
+                      name: {{ $secretName }}
                       key: CAPIBA_SIGNING_SEED
                       optional: true
                 - name: RUST_LOG
@@ -151,14 +168,18 @@ spec:
               volumeMounts:
                 - name: data
                   mountPath: /app/data
+                - name: tmp
+                  mountPath: /tmp
                 {{- if $envFileSecret }}
                 - name: dotenv-secret
                   mountPath: {{ $envFileMount | quote }}
                   readOnly: true
                 {{- end }}
           volumes:
+            - name: tmp
+              emptyDir: {}
             - name: data
-              {{- if $persEnabled }}
+              {{- if and $persEnabled (not $isPg) }}
               persistentVolumeClaim:
                 claimName: {{ include "capiba-etl.pvcName" $root }}
               {{- else }}

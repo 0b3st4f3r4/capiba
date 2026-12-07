@@ -64,10 +64,14 @@ pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
 }
 
 pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreResult<()> {
-    client
-        .batch_execute(POSTGRES_SCHEMA_SQL)
-        .await
-        .map_err(|e| pg_err("init_schema", e))?;
+    crate::migrations::run_pg_serialized_migration(
+        client,
+        crate::migrations::PG_CIVIC_MIGRATION_LOCK_KEY,
+        "0001_civic_baseline",
+        "Civic PostgreSQL baseline schema + custody_ledger_kv + schema_migrations",
+        POSTGRES_SCHEMA_SQL,
+    )
+    .await?;
     for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
         client
             .execute(
