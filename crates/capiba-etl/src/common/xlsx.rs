@@ -1,36 +1,36 @@
-//! Leitor puro-Rust de planilhas `.xlsx` (`#![forbid(unsafe_code)]`, zero deps extras)
-//! usando `zip` + parser XML determinístico de `xl/sharedStrings.xml` e `xl/worksheets/sheet*.xml`.
+//! Pure-Rust `.xlsx` spreadsheet reader (`#![forbid(unsafe_code)]`, zero extra deps)
+//! using `zip` + deterministic XML parsing for `xl/sharedStrings.xml`, `xl/workbook.xml`,
+//! `xl/_rels/workbook.xml.rels`, and `xl/worksheets/sheet*.xml`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
 
-fn unescape_xml(raw: &str) -> String {
-    if !raw.contains('&') {
-        return raw.to_owned();
-    }
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
+use crate::common::csv::decode_html_entities;
+use crate::common::zip::{list_zip_file_entries, open_zip_archive, read_zip_entry_to_string};
 
-fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let pat_dq = format!("{name}=\"");
-    if let Some(idx) = attrs.find(&pat_dq) {
-        let rest = &attrs[idx + pat_dq.len()..];
-        if let Some(end) = rest.find('"') {
-            return Some(&rest[..end]);
-        }
-    }
-    let pat_sq = format!("{name}='");
-    if let Some(idx) = attrs.find(&pat_sq) {
-        let rest = &attrs[idx + pat_sq.len()..];
-        if let Some(end) = rest.find('\'') {
-            return Some(&rest[..end]);
+/// Extracts an XML attribute value with boundary checks so e.g. `ht=` never matches `t=`.
+/// A leading `:` is accepted as a boundary so `id` can match `r:id` when unprefixed.
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        let mut search_from = 0;
+        while let Some(rel) = attrs[search_from..].find(&pat) {
+            let idx = search_from + rel;
+            let boundary_ok = idx == 0
+                || attrs.as_bytes()[idx - 1].is_ascii_whitespace()
+                || attrs.as_bytes()[idx - 1] == b':';
+            if boundary_ok {
+                let rest = &attrs[idx + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(&rest[..end]);
+                }
+            }
+            search_from = idx + pat.len();
         }
     }
     None
@@ -77,7 +77,9 @@ fn extract_all_t_segments(xml_slice: &str) -> String {
         let Some(close_rel) = xml_slice[text_start..].find("</t>") else {
             break;
         };
-        out.push_str(&unescape_xml(&xml_slice[text_start..text_start + close_rel]));
+        out.push_str(&decode_html_entities(
+            &xml_slice[text_start..text_start + close_rel],
+        ));
         pos = text_start + close_rel + 4;
     }
     out
@@ -111,11 +113,32 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
     strings
 }
 
+/// Extracts the first `<v ...>...</v>` element text, supporting attributes such as
+/// `<v xml:space="preserve">` and decoding XML/HTML entities.
 fn extract_first_v(cell_body: &str) -> Option<String> {
-    let start_rel = cell_body.find("<v>")?;
-    let val_start = start_rel + 3;
-    let end_rel = cell_body[val_start..].find("</v>")?;
-    Some(unescape_xml(&cell_body[val_start..val_start + end_rel]))
+    let mut pos = 0;
+    while let Some(rel) = cell_body[pos..].find("<v") {
+        let start = pos + rel;
+        let after = &cell_body[start + 2..];
+        if !after
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/')
+        {
+            pos = start + 2;
+            continue;
+        }
+        let gt_rel = cell_body[start..].find('>')?;
+        if cell_body[start..start + gt_rel + 1].ends_with("/>") {
+            return None;
+        }
+        let val_start = start + gt_rel + 1;
+        let end_rel = cell_body[val_start..].find("</v>")?;
+        return Some(decode_html_entities(
+            &cell_body[val_start..val_start + end_rel],
+        ));
+    }
+    None
 }
 
 fn parse_single_row_body(row_body: &str, shared_strings: &[String]) -> Vec<String> {
@@ -137,8 +160,8 @@ fn parse_single_row_body(row_body: &str, shared_strings: &[String]) -> Vec<Strin
             break;
         };
         let open_tag = &row_body[c_start..c_start + c_gt_rel + 1];
-        let c_type = extract_attr(open_tag, "t").unwrap_or("");
-        let col_idx = extract_attr(open_tag, "r")
+        let c_type = extract_xml_attr(open_tag, "t").unwrap_or("");
+        let col_idx = extract_xml_attr(open_tag, "r")
             .and_then(col_ref_to_index)
             .unwrap_or(fallback_col);
         fallback_col = col_idx + 1;
@@ -175,9 +198,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn parse_worksheet_rows(sheet_xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
@@ -216,82 +237,113 @@ fn parse_worksheet_rows(sheet_xml: &str, shared_strings: &[String]) -> Vec<Vec<S
     rows
 }
 
-fn find_first_sheet_name<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
-    let mut sheet_names: Vec<String> = Vec::new();
-    for i in 0..archive.len() {
-        if let Ok(file) = archive.by_index(i)
-            && let Ok(name) = file.name().map(|n| n.into_owned())
-            && name.starts_with("xl/worksheets/sheet")
-            && name.ends_with(".xml")
-        {
-            sheet_names.push(name);
-        }
+fn read_shared_strings_from_archive<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> StoreResult<Vec<String>> {
+    if archive.by_name("xl/sharedStrings.xml").is_err() {
+        return Ok(Vec::new());
     }
+    let buf = read_zip_entry_to_string(archive, "xl/sharedStrings.xml")?;
+    Ok(parse_shared_strings(&buf))
+}
+
+fn find_first_sheet_name<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
+    let mut sheet_names: Vec<String> = list_zip_file_entries(archive)
+        .into_iter()
+        .filter(|name| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+        .collect();
     sheet_names.sort();
     sheet_names.into_iter().next()
 }
 
-/// Lê as linhas da primeira planilha de um arquivo `.xlsx` em memória ou disco.
-pub fn read_xlsx_rows_from_reader<R: Read + Seek>(reader: R) -> StoreResult<Vec<Vec<String>>> {
-    let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|e| StoreError::BadRequest(format!("Arquivo XLSX/ZIP inválido: {e}")))?;
-
-    let mut shared_strings = Vec::new();
-    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
-        let mut buf = String::new();
-        ss_file
-            .read_to_string(&mut buf)
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler sharedStrings.xml: {e}")))?;
-        shared_strings = parse_shared_strings(&buf);
+fn parse_workbook_sheet_targets<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Vec<(String, String)> {
+    let mut rel_targets: HashMap<String, String> = HashMap::new();
+    if let Ok(rels_xml) = read_zip_entry_to_string(archive, "xl/_rels/workbook.xml.rels") {
+        let mut pos = 0;
+        while let Some(rel) = rels_xml[pos..].find("<Relationship") {
+            let start = pos + rel;
+            let after = &rels_xml[start + 13..];
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+            {
+                pos = start + 13;
+                continue;
+            }
+            let Some(gt) = rels_xml[start..].find('>') else {
+                break;
+            };
+            let tag = &rels_xml[start..start + gt + 1];
+            if let (Some(id), Some(target)) =
+                (extract_xml_attr(tag, "Id"), extract_xml_attr(tag, "Target"))
+            {
+                let clean = target.trim_start_matches('/');
+                let full = if clean.starts_with("xl/") {
+                    clean.to_owned()
+                } else {
+                    format!("xl/{clean}")
+                };
+                rel_targets.insert(id.to_owned(), full);
+            }
+            pos = start + gt + 1;
+        }
     }
 
-    let sheet_name = find_first_sheet_name(&mut archive)
-        .ok_or_else(|| StoreError::BadRequest(String::from("Nenhuma planilha encontrada no XLSX.")))?;
-    let mut sheet_file = archive
-        .by_name(&sheet_name)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {sheet_name}: {e}")))?;
-    let mut sheet_xml = String::new();
-    sheet_file
-        .read_to_string(&mut sheet_xml)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler {sheet_name}: {e}")))?;
-
-    Ok(parse_worksheet_rows(&sheet_xml, &shared_strings))
+    let mut sheets = Vec::new();
+    if let Ok(wb_xml) = read_zip_entry_to_string(archive, "xl/workbook.xml") {
+        let mut pos = 0;
+        while let Some(rel) = wb_xml[pos..].find("<sheet") {
+            let start = pos + rel;
+            let after = &wb_xml[start + 6..];
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+            {
+                pos = start + 6;
+                continue;
+            }
+            let Some(gt) = wb_xml[start..].find('>') else {
+                break;
+            };
+            let tag = &wb_xml[start..start + gt + 1];
+            if let Some(raw_name) = extract_xml_attr(tag, "name") {
+                let name = decode_html_entities(raw_name);
+                let rid = extract_xml_attr(tag, "r:id").or_else(|| extract_xml_attr(tag, "id"));
+                if let Some(rid_val) = rid
+                    && let Some(path) = rel_targets.get(rid_val)
+                {
+                    sheets.push((name, path.clone()));
+                }
+            }
+            pos = start + gt + 1;
+        }
+    }
+    sheets
 }
 
-pub fn read_xlsx_rows_from_path(path: &Path) -> StoreResult<Vec<Vec<String>>> {
-    let file = File::open(path).map_err(|e| {
-        StoreError::BadRequest(format!("Falha ao abrir XLSX '{}': {e}", path.display()))
-    })?;
-    read_xlsx_rows_from_reader(file)
+fn resolve_sheet_zip_path(available: &[(String, String)], wanted: &str) -> Option<String> {
+    let wanted_norm = normalize_pt_ascii(wanted);
+    available
+        .iter()
+        .find(|(name, _)| {
+            name.trim().eq_ignore_ascii_case(wanted) || normalize_pt_ascii(name) == wanted_norm
+        })
+        .map(|(_, path)| path.clone())
 }
 
-pub fn read_xlsx_rows_from_bytes(bytes: &[u8]) -> StoreResult<Vec<Vec<String>>> {
-    read_xlsx_rows_from_reader(Cursor::new(bytes))
-}
-
-/// Faz leitura streaming em blocos de `64 KiB` da primeira planilha de um `.xlsx`
-/// sem carregar todo o XML da planilha em RAM (baixo consumo para planilhas INEP).
-pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
-    reader: R,
+fn stream_xlsx_sheet_by_zip_path<R: Read + Seek, F: FnMut(&[String])>(
+    archive: &mut zip::ZipArchive<R>,
+    sheet_zip_path: &str,
+    shared_strings: &[String],
     mut on_row: F,
 ) -> StoreResult<usize> {
-    let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|e| StoreError::BadRequest(format!("Arquivo XLSX/ZIP inválido: {e}")))?;
-
-    let mut shared_strings = Vec::new();
-    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
-        let mut buf = String::new();
-        ss_file
-            .read_to_string(&mut buf)
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler sharedStrings.xml: {e}")))?;
-        shared_strings = parse_shared_strings(&buf);
-    }
-
-    let sheet_name = find_first_sheet_name(&mut archive)
-        .ok_or_else(|| StoreError::BadRequest(String::from("Nenhuma planilha encontrada no XLSX.")))?;
-    let sheet_file = archive
-        .by_name(&sheet_name)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {sheet_name}: {e}")))?;
+    let sheet_file = archive.by_name(sheet_zip_path).map_err(|e| {
+        StoreError::BadRequest(format!("Failed to open sheet '{sheet_zip_path}': {e}"))
+    })?;
 
     let mut br = BufReader::with_capacity(64 * 1024, sheet_file);
     let mut buf = Vec::<u8>::with_capacity(128 * 1024);
@@ -301,9 +353,9 @@ pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
 
     loop {
         if !eof {
-            let n = br
-                .read(&mut chunk)
-                .map_err(|e| StoreError::BadRequest(format!("Erro ao streamar {sheet_name}: {e}")))?;
+            let n = br.read(&mut chunk).map_err(|e| {
+                StoreError::BadRequest(format!("Failed to stream sheet '{sheet_zip_path}': {e}"))
+            })?;
             if n == 0 {
                 eof = true;
             } else {
@@ -337,7 +389,7 @@ pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
             };
             let body_end = body_start + end_rel;
             let row_body = String::from_utf8_lossy(&buf[body_start..body_end]);
-            let cells = parse_single_row_body(&row_body, &shared_strings);
+            let cells = parse_single_row_body(&row_body, shared_strings);
             if cells.iter().any(|c| !c.is_empty()) {
                 on_row(&cells);
                 emitted += 1;
@@ -358,6 +410,114 @@ pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
     }
 
     Ok(emitted)
+}
+
+/// Reads all non-empty rows from the first worksheet of an `.xlsx` reader.
+pub fn read_xlsx_rows_from_reader<R: Read + Seek>(reader: R) -> StoreResult<Vec<Vec<String>>> {
+    let mut archive = open_zip_archive(reader, "xlsx")?;
+    let shared_strings = read_shared_strings_from_archive(&mut archive)?;
+
+    let sheet_name = find_first_sheet_name(&mut archive)
+        .ok_or_else(|| StoreError::BadRequest(String::from("No worksheet found in XLSX.")))?;
+    let sheet_xml = read_zip_entry_to_string(&mut archive, &sheet_name)?;
+    Ok(parse_worksheet_rows(&sheet_xml, &shared_strings))
+}
+
+/// Reads all non-empty rows from the first worksheet of an `.xlsx` file on disk.
+pub fn read_xlsx_rows_from_path(path: &Path) -> StoreResult<Vec<Vec<String>>> {
+    let file = File::open(path).map_err(|e| {
+        StoreError::BadRequest(format!("Failed to open XLSX '{}': {e}", path.display()))
+    })?;
+    read_xlsx_rows_from_reader(file)
+}
+
+/// Reads all non-empty rows from the first worksheet of an in-memory `.xlsx` byte slice.
+pub fn read_xlsx_rows_from_bytes(bytes: &[u8]) -> StoreResult<Vec<Vec<String>>> {
+    read_xlsx_rows_from_reader(Cursor::new(bytes))
+}
+
+/// Reads only the requested worksheets from an `.xlsx` reader, matching sheet names
+/// case-insensitively or by normalized ASCII (`normalize_pt_ascii`).
+pub fn read_xlsx_named_sheets_from_reader<R: Read + Seek>(
+    reader: R,
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    let mut archive = open_zip_archive(reader, "xlsx")?;
+    let available = parse_workbook_sheet_targets(&mut archive);
+
+    let mut selected: Vec<(String, String)> = Vec::new();
+    for &wanted in wanted_sheets {
+        if let Some(path) = resolve_sheet_zip_path(&available, wanted) {
+            selected.push((wanted.to_owned(), path));
+        }
+    }
+
+    if selected.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let shared_strings = read_shared_strings_from_archive(&mut archive)?;
+    let mut out = BTreeMap::new();
+    for (sheet_key, zip_path) in selected {
+        if archive.by_name(&zip_path).is_err() {
+            continue;
+        }
+        let sheet_xml = read_zip_entry_to_string(&mut archive, &zip_path)?;
+        out.insert(sheet_key, parse_worksheet_rows(&sheet_xml, &shared_strings));
+    }
+    Ok(out)
+}
+
+/// Reads only the requested worksheets from an `.xlsx` file on disk.
+pub fn read_xlsx_named_sheets_from_path(
+    path: &Path,
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    let file = File::open(path).map_err(|e| {
+        StoreError::BadRequest(format!("Failed to open XLSX '{}': {e}", path.display()))
+    })?;
+    read_xlsx_named_sheets_from_reader(file, wanted_sheets)
+}
+
+/// Reads only the requested worksheets from an in-memory `.xlsx` byte slice.
+pub fn read_xlsx_named_sheets_from_bytes(
+    bytes: &[u8],
+    wanted_sheets: &[&str],
+) -> StoreResult<BTreeMap<String, Vec<Vec<String>>>> {
+    read_xlsx_named_sheets_from_reader(Cursor::new(bytes), wanted_sheets)
+}
+
+/// Streams rows in 64 KiB chunks from the first worksheet of an `.xlsx` without loading
+/// the full worksheet XML into memory.
+pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
+    reader: R,
+    on_row: F,
+) -> StoreResult<usize> {
+    let mut archive = open_zip_archive(reader, "xlsx")?;
+    let shared_strings = read_shared_strings_from_archive(&mut archive)?;
+
+    let sheet_name = find_first_sheet_name(&mut archive)
+        .ok_or_else(|| StoreError::BadRequest(String::from("No worksheet found in XLSX.")))?;
+    stream_xlsx_sheet_by_zip_path(&mut archive, &sheet_name, &shared_strings, on_row)
+}
+
+/// Streams rows in 64 KiB chunks from a named worksheet of an `.xlsx` without loading
+/// the full worksheet XML into memory. Returns `Ok(0)` when the sheet is not found.
+pub fn stream_xlsx_named_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
+    reader: R,
+    target_sheet_name: &str,
+    on_row: F,
+) -> StoreResult<usize> {
+    let mut archive = open_zip_archive(reader, "xlsx")?;
+    let available = parse_workbook_sheet_targets(&mut archive);
+    let Some(sheet_zip_path) = resolve_sheet_zip_path(&available, target_sheet_name) else {
+        return Ok(0);
+    };
+    if archive.by_name(&sheet_zip_path).is_err() {
+        return Ok(0);
+    }
+    let shared_strings = read_shared_strings_from_archive(&mut archive)?;
+    stream_xlsx_sheet_by_zip_path(&mut archive, &sheet_zip_path, &shared_strings, on_row)
 }
 
 #[cfg(test)]
@@ -414,9 +574,91 @@ mod tests {
 
         let rows = read_xlsx_rows_from_bytes(&buf.into_inner()).expect("parse xlsx");
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], vec!["Código Município Completo", "", "CAPAG", "Nota & Risco"]);
+        assert_eq!(
+            rows[0],
+            vec!["Código Município Completo", "", "CAPAG", "Nota & Risco"]
+        );
         assert_eq!(rows[1], vec!["2611606", "", "A", "12.34"]);
         assert_eq!(rows[2], vec!["3550308", "", "B+", "5.6"]);
+    }
+
+    #[test]
+    fn handles_attr_boundaries_v_attributes_entities_and_named_streaming() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t xml:space="preserve">Coração &amp; Ação &#231; &#xE3;</t></si>
+</sst>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Resumo" sheetId="1" r:id="rId1"/>
+    <sheet name="Gest&#227;o" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#,
+            )
+            .unwrap();
+
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(
+                br#"<worksheet><sheetData><row r="1"><c r="A1"><v>ignore</v></c></row></sheetData></worksheet>"#,
+            )
+            .unwrap();
+
+            zw.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+            zw.write_all(
+                br#"<worksheet><sheetData>
+  <row r="1">
+    <c r="A1" ht="s" t="s"><v xml:space="preserve">0</v></c>
+    <c r="B1" ht="s"><v xml:space="preserve">42.5</v></c>
+  </row>
+</sheetData></worksheet>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let raw = buf.into_inner();
+        let named = read_xlsx_named_sheets_from_bytes(&raw, &["Gestao", "Missing"]).unwrap();
+        assert!(named.contains_key("Gestao"));
+        assert!(!named.contains_key("Missing"));
+        let rows = named.get("Gestao").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], "Coração & Ação ç ã");
+        assert_eq!(rows[0][1], "42.5");
+
+        let mut streamed = Vec::new();
+        let count = stream_xlsx_named_sheet_rows(Cursor::new(&raw), "Gestao", |row| {
+            streamed.push(row.to_vec());
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(streamed, *rows);
+
+        let missing_count =
+            stream_xlsx_named_sheet_rows(Cursor::new(&raw), "DoesNotExist", |_| {}).unwrap();
+        assert_eq!(missing_count, 0);
     }
 
     #[test]

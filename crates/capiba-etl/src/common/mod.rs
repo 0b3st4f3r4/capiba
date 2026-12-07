@@ -8,6 +8,7 @@ pub mod hash;
 pub mod http;
 pub mod provenance;
 pub mod xlsx;
+pub mod zip;
 
 /// Limite exato de inteiros representáveis sem perda em `f64` (`2^53`).
 pub const FP64_EXACT_INT_LIMIT: i64 = 1_i64 << 53;

@@ -21,8 +21,7 @@ use crate::common::checked_scale_metric_x10000;
 use crate::common::csv::digits_only;
 use crate::common::hash::{hash_multiple_files, sha256_file};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::common::xlsx::stream_xlsx_first_sheet_rows;
-use crate::connectors::ibge_munic_sinisa_s2id::read_xlsx_named_sheets_from_path;
+use crate::common::xlsx::{read_xlsx_named_sheets_from_path, stream_xlsx_first_sheet_rows};
 
 pub const IBGE_MUNIC_2020_URL: &str =
     "https://ftp.ibge.gov.br/Perfil_Municipios/2020/Base_de_Dados/Base_MUNIC_2020.xlsx";
