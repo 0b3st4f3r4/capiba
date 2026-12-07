@@ -160,8 +160,14 @@ pub fn step(s: &State) -> Result<Regime, Error> {
         });
     }
 
-    // Question 2 (`41` §5): instrument completeness & open `T1` reopening ahead of sealed
-    // channel corruption so unsealed slots or `T1` reopenings stay quarantined on `III-A`.
+    // Question 2 (`41` §5, `90` §3): governance-alarm corruption triggers Regime III-B ahead of
+    // incomplete slots or `T1` reopenings; intact channels quarantine unsealed slots or reopenings.
+    if s.params.gov_corrupt {
+        return Ok(Regime::AlgedonicHalt {
+            cause: HaltCause::GovernanceChannel,
+        });
+    }
+
     match &s.guards.instrument {
         Instrument::Incomplete(slot) => return Ok(Regime::Quarantine { missing: *slot }),
         Instrument::Sealed(_) => {}
@@ -173,12 +179,7 @@ pub fn step(s: &State) -> Result<Regime, Error> {
         });
     }
 
-    // Channel integrity and step floors once all seven guard slots are sealed (`41` §5).
-    if s.params.gov_corrupt {
-        return Ok(Regime::AlgedonicHalt {
-            cause: HaltCause::GovernanceChannel,
-        });
-    }
+    // Step floors once all seven guard slots are sealed and channels are intact (`41` §5, `90` §3).
     if s.params.vital_floor_breached {
         return Ok(Regime::InwardAction {
             breached: Constraint::VitalFloor,
@@ -343,6 +344,29 @@ mod tests {
         .unwrap();
         assert_eq!(
             step(&incomplete_survivable),
+            Ok(Regime::AlgedonicHalt {
+                cause: HaltCause::GovernanceChannel
+            })
+        );
+
+        let incomplete_survivable_clean_channel = State::seal(
+            ControlTape::Attested,
+            Bounds::new(400, 800, 1000, 0),
+            Capacity::new(200, 0, 1000),
+            Guards::new(Instrument::Incomplete(MissingSlot::new(3).unwrap())),
+            Params::new(
+                10,
+                10,
+                true,
+                true,
+                true,
+                false,
+                Thresholds::new(100_000, 50_000),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            step(&incomplete_survivable_clean_channel),
             Ok(Regime::Quarantine {
                 missing: MissingSlot::new(3).unwrap()
             })
@@ -558,9 +582,13 @@ mod grid_tests {
 
         assert_eq!(states, 96, "grid A is 2^5 * 3");
         // Under survival latency (tts < ttr_eff), halts fire across all three instrument
-        // conditions (16 * 3 = 48 states); the 32 non-latency incomplete states quarantine.
-        assert_eq!(histogram[3], 32, "non-latency incomplete instruments quarantine");
-        assert_eq!(histogram[0] + histogram[2] + histogram[4], 64);
+        // conditions (16 * 3 = 48 states); among the 32 non-latency incomplete states, the
+        // 16 with gov_corrupt escalate to Regime III-B while the 16 intact-channel states quarantine.
+        assert_eq!(
+            histogram[3], 16,
+            "non-latency incomplete instruments with intact governance channel quarantine"
+        );
+        assert_eq!(histogram[0] + histogram[2] + histogram[4], 80);
         assert_eq!(histogram[1], 0, "no probe in this geometry");
         assert_eq!(histogram[5], 0, "no no-action in this geometry");
     }
@@ -863,14 +891,30 @@ mod grid_tests {
             })
         );
 
-        // Counter-inductive reopening with intact clocks and sealed instrument quarantines at T1,
-        // even ahead of sealed governance-channel corruption (`41` §5).
+        // Governance-channel corruption preempts counter-inductive reopening when tts >= ttr_eff
+        // (`41` §5, `90` §3); intact governance channel routes `reopen_sealed` to T1 quarantine.
         s = State::seal(
             ControlTape::Attested,
             Bounds::new(g.l, g.u, 1000, 0),
             Capacity::new(g.c, 0, 1000),
             Guards::new(sealed_instrument()),
             Params::new(100, 100, true, false, false, true, Thresholds::new(0, 0))
+                .with_reopen_sealed(true),
+        )
+        .unwrap();
+        assert_eq!(
+            step(&s),
+            Ok(Regime::AlgedonicHalt {
+                cause: HaltCause::GovernanceChannel
+            })
+        );
+
+        s = State::seal(
+            ControlTape::Attested,
+            Bounds::new(g.l, g.u, 1000, 0),
+            Capacity::new(g.c, 0, 1000),
+            Guards::new(sealed_instrument()),
+            Params::new(100, 100, true, false, false, false, Thresholds::new(0, 0))
                 .with_reopen_sealed(true),
         )
         .unwrap();

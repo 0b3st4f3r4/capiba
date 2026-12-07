@@ -120,6 +120,8 @@ pub struct ReputationMetrics {
     pub overdue_or_escalated: i64,
     pub open_within_sla_signals: i64,
     pub resolution_confirmed_ppm: Option<i64>,
+    /// Cota superior não-censurada (Peterson/Manski) de resolução confirmada incluindo sinais no prazo.
+    pub resolution_confirmed_upper_ppm: Option<i64>,
     pub sla_compliance_ppm: Option<i64>,
     pub response_integrity_ppm: Option<i64>,
     pub leontief_floor_ppm: Option<i64>,
@@ -189,6 +191,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
             overdue_or_escalated: input.overdue_or_escalated,
             open_within_sla_signals: 0,
             resolution_confirmed_ppm: None,
+            resolution_confirmed_upper_ppm: None,
             sla_compliance_ppm: None,
             response_integrity_ppm: None,
             leontief_floor_ppm: None,
@@ -292,13 +295,21 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         overdue_or_escalated: input.overdue_or_escalated,
         open_within_sla_signals,
         resolution_confirmed_ppm: Some(res_ppm),
+        resolution_confirmed_upper_ppm: Some(res_upper_ppm),
         sla_compliance_ppm: Some(sla_ppm),
         response_integrity_ppm: int_ppm,
         leontief_floor_ppm: Some(floor_ppm),
         binding_axis: Some(binding_axis),
         verdict,
         min_quorum: input.min_quorum,
-        resolution_verdict: classify_axis(Some(res_ppm), eligible, input.min_quorum),
+        resolution_verdict: {
+            let raw_res = classify_axis(Some(res_ppm), eligible, input.min_quorum);
+            if peterson_straddle_boundary && raw_res == ReputationVerdict::Collapse {
+                ReputationVerdict::Boundary
+            } else {
+                raw_res
+            }
+        },
         sla_verdict: classify_axis(Some(sla_ppm), eligible, input.min_quorum),
         integrity_verdict: classify_axis(int_ppm, input.responses_total, input.min_quorum),
         spread_ppm: Some(spread_ppm),
@@ -1429,9 +1440,11 @@ mod tests {
             deltas: TemporalDeltas::default(),
         });
         assert_eq!(within_sla.resolution_confirmed_ppm, Some(0));
+        assert_eq!(within_sla.resolution_confirmed_upper_ppm, Some(SCALE));
         assert_eq!(within_sla.sla_compliance_ppm, Some(SCALE));
         assert_eq!(within_sla.open_within_sla_signals, 5);
         assert_eq!(within_sla.verdict, ReputationVerdict::Boundary);
+        assert_eq!(within_sla.resolution_verdict, ReputationVerdict::Boundary);
 
         // Quando SLA vence (>50% vencidos), o colapso real dispara normalmente.
         let expired = compute_anti_shadow_reputation(ReputationInput {

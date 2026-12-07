@@ -430,6 +430,7 @@ pub struct SealedState {
     ttr_eff_ms: i64,
     gov_channel_ok: bool,
     reversible: bool,
+    reopen_sealed: bool,
 }
 
 impl SealedState {
@@ -500,7 +501,15 @@ impl SealedState {
             ttr_eff_ms,
             gov_channel_ok,
             reversible,
+            reopen_sealed: false,
         })
+    }
+
+    /// Marca reabertura contra-indutiva atestada no quadro (`T1`).
+    #[must_use]
+    pub const fn with_reopen_sealed(mut self, reopen_sealed: bool) -> Self {
+        self.reopen_sealed = reopen_sealed;
+        self
     }
 
     #[must_use]
@@ -560,7 +569,8 @@ pub fn step(state: &SealedState) -> Regime {
             state.thresholds.accept_ppm,
             state.thresholds.band_width_ppm,
         ),
-    );
+    )
+    .with_reopen_sealed(state.reopen_sealed);
 
     let Ok(core_state) = core::State::seal(
         ControlTape::Attested,
@@ -736,6 +746,7 @@ pub struct SealedTranscript {
     thresholds: Thresholds,
     skeleton_ok: bool,
     unverified_citations: usize,
+    reopen_sealed: bool,
 }
 
 impl SealedTranscript {
@@ -775,7 +786,15 @@ impl SealedTranscript {
             thresholds,
             skeleton_ok,
             unverified_citations,
+            reopen_sealed: false,
         })
+    }
+
+    /// Marca reabertura contra-indutiva atestada (`CounterInductiveReopen`, `T1`).
+    #[must_use]
+    pub const fn with_reopen_sealed(mut self, reopen_sealed: bool) -> Self {
+        self.reopen_sealed = reopen_sealed;
+        self
     }
 }
 
@@ -793,6 +812,9 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
     }
     if transcript.unverified_citations > 0 {
         return Verdict::Unparsable(UnparsableReason::UnverifiedCitation);
+    }
+    if transcript.reopen_sealed {
+        return Verdict::Unparsable(UnparsableReason::CounterInductiveReopen);
     }
 
     let r = transcript.readings;
@@ -847,7 +869,8 @@ pub fn accept(transcript: &SealedTranscript) -> Verdict {
     let declared = match (prop, weakest_site) {
         (Some(p), Some(s)) => core::Declared::new(Some(p), Some(s.to_core_site()), Some(0)),
         _ => core::Declared::none(),
-    };
+    }
+    .with_reopen_sealed(transcript.reopen_sealed);
 
     let sentence = core::Sentence::new(
         ControlTape::Attested,
@@ -1425,6 +1448,75 @@ mod tests {
         assert_eq!(
             safe_two_list_capture_recapture(u64::MAX, 0, 1, true),
             Err(OperatorError::Overflow)
+        );
+    }
+
+    #[test]
+    fn dec131_reopen_sealed_routes_to_t1_quarantine_or_channel_halt() {
+        let state_clean = SealedState::seal(
+            ControlTape::Attested,
+            Bounds {
+                lower_ppm: 600_000,
+                upper_ppm: 900_000,
+                capacity_ppm: 300_000,
+            },
+            Instrument::Sealed([800_000; 7]),
+            Thresholds {
+                accept_ppm: 500_000,
+                band_width_ppm: 50_000,
+            },
+            10_000,
+            100,
+            true,
+        )
+        .unwrap()
+        .with_reopen_sealed(true);
+        assert_eq!(step(&state_clean), Regime::Quarantine(GuardSite::T1Framing));
+
+        let state_corrupt = SealedState::seal(
+            ControlTape::Attested,
+            Bounds {
+                lower_ppm: 600_000,
+                upper_ppm: 900_000,
+                capacity_ppm: 300_000,
+            },
+            Instrument::Sealed([800_000; 7]),
+            Thresholds {
+                accept_ppm: 500_000,
+                band_width_ppm: 50_000,
+            },
+            10_000,
+            100,
+            false,
+        )
+        .unwrap()
+        .with_reopen_sealed(true);
+        assert_eq!(
+            step(&state_corrupt),
+            Regime::AlgedonicHalt(HaltCause::GovernanceCorruption)
+        );
+
+        let tx_reopen = SealedTranscript::seal(
+            ControlTape::Attested,
+            Budget {
+                limit_ms: 1_000,
+                elapsed_ms: 100,
+                max_tools: 10,
+                used_tools: 1,
+            },
+            axial_readings_from_sites([Score::Present(800_000); 7]),
+            Thresholds {
+                accept_ppm: 500_000,
+                band_width_ppm: 0,
+            },
+            true,
+            0,
+        )
+        .unwrap()
+        .with_reopen_sealed(true);
+        assert_eq!(
+            accept(&tx_reopen),
+            Verdict::Unparsable(UnparsableReason::CounterInductiveReopen)
         );
     }
 }

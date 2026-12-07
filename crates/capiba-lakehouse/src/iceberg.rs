@@ -199,6 +199,18 @@ impl SilverRow {
             Self::QsaRelation { .. } => None,
         }
     }
+
+    /// Data de disponibilidade bitemporal (`t_disp`) da linha Silver para cortes point-in-time (`t_cut`, Cap. 88).
+    #[must_use]
+    pub fn recorded_at(&self) -> &str {
+        match self {
+            Self::OfficialIndicator { recorded_at, .. }
+            | Self::BudgetLoa { recorded_at, .. }
+            | Self::ContractPncp { recorded_at, .. }
+            | Self::QsaRelation { recorded_at, .. }
+            | Self::CivicEventPublic { recorded_at, .. } => recorded_at.as_str(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,14 +759,31 @@ impl FileIcebergCatalog {
         as_of_snapshot_id: Option<i64>,
         uf_filter: Option<&str>,
     ) -> LakehouseResult<Vec<GoldTerritorySnapshot>> {
-        let (ind_snap, ind_rows) =
+        self.compute_gold_snapshots_sync_as_of(as_of_snapshot_id, uf_filter, None)
+    }
+
+    /// Recomputa snapshots Gold com corte bitemporal opcional `recorded_at <= t_cut` (`Cap. 88`, `DEC-138`).
+    pub fn compute_gold_snapshots_sync_as_of(
+        &self,
+        as_of_snapshot_id: Option<i64>,
+        uf_filter: Option<&str>,
+        as_of_recorded_at: Option<&str>,
+    ) -> LakehouseResult<Vec<GoldTerritorySnapshot>> {
+        let (ind_snap, mut ind_rows) =
             self.read_table_rows(SilverTable::OfficialIndicators, as_of_snapshot_id)?;
-        let (_loa_snap, loa_rows) =
+        let (_loa_snap, mut loa_rows) =
             self.read_table_rows(SilverTable::BudgetLoaSiconfi, as_of_snapshot_id)?;
-        let (_ctr_snap, ctr_rows) =
+        let (_ctr_snap, mut ctr_rows) =
             self.read_table_rows(SilverTable::ContractsPncp, as_of_snapshot_id)?;
-        let (_ev_snap, ev_rows) =
+        let (_ev_snap, mut ev_rows) =
             self.read_table_rows(SilverTable::CivicEventsPublic, as_of_snapshot_id)?;
+
+        if let Some(t_cut) = as_of_recorded_at.map(str::trim).filter(|s| !s.is_empty()) {
+            ind_rows.retain(|r| r.recorded_at() <= t_cut);
+            loa_rows.retain(|r| r.recorded_at() <= t_cut);
+            ctr_rows.retain(|r| r.recorded_at() <= t_cut);
+            ev_rows.retain(|r| r.recorded_at() <= t_cut);
+        }
 
         let uf_norm = uf_filter
             .map(str::trim)
@@ -2507,6 +2536,29 @@ mod tests {
         assert!(!t_gap.liquidity_tail_ruin_risk);
         assert_eq!(t_gap.trajectory_hiatus_years, 3);
         assert_eq!(t_gap.reserve_history_years_n, 2);
+
+        // DEC-138: corte bitemporal `t_cut` exclui revisões posteriores (`recorded_at > t_cut`) no replay Gold.
+        let as_of_2024 = cat
+            .compute_gold_snapshots_sync_as_of(None, Some("PE"), Some("2024-12-31T23:59:59Z"))
+            .unwrap();
+        assert!(
+            !as_of_2024.iter().any(|r| r.territory_id == "br-pe-neg"),
+            "br-pe-neg (recorded_at 2025-02-01) não deve existir em t_cut 2024-12-31"
+        );
+        let t_tail_2024 = as_of_2024
+            .iter()
+            .find(|r| r.territory_id == "br-pe-tail")
+            .expect("br-pe-tail presente via safras até 2023");
+        assert_eq!(t_tail_2024.valid_year, 2023);
+        assert_eq!(t_tail_2024.reserve_brl, Some(400_000));
+
+        let as_of_before = cat
+            .compute_gold_snapshots_sync_as_of(None, Some("PE"), Some("2020-01-01T00:00:00Z"))
+            .unwrap();
+        assert!(
+            as_of_before.is_empty(),
+            "replay anterior a todas as linhas Silver (`recorded_at >= 2021-02-01`) deve ficar vazio"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
