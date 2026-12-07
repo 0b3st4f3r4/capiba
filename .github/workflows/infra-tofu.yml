@@ -115,10 +115,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: "1.9.0"
 
@@ -155,10 +155,10 @@ jobs:
     environment: ${{ inputs.environment }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: "1.9.0"
 
@@ -262,6 +262,10 @@ jobs:
           TF_VAR_litestream_s3_prefix: ${{ vars.CAPIBA_LITESTREAM_S3_PREFIX || '' }}
           TF_VAR_litestream_access_key_id: ${{ secrets.LITESTREAM_ACCESS_KEY_ID || '' }}
           TF_VAR_litestream_secret_access_key: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY || '' }}
+          TF_VAR_litestream_age_recipient: ${{ vars.CAPIBA_LITESTREAM_AGE_RECIPIENT || '' }}
+          TF_VAR_litestream_age_identity: ${{ secrets.CAPIBA_LITESTREAM_AGE_IDENTITY || '' }}
+          CAPIBA_SSH_ALLOWED_CIDRS_JSON: ${{ vars.CAPIBA_SSH_ALLOWED_CIDRS_JSON || '' }}
+          CAPIBA_MTLS_ALLOWED_CIDRS_JSON: ${{ vars.CAPIBA_MTLS_ALLOWED_CIDRS_JSON || '' }}
           TF_VAR_dados_gov_api_key: ${{ secrets.DADOS_GOV_API_KEY || '' }}
           CAPIBA_DOMAIN_OVERRIDE: ${{ vars.CAPIBA_DOMAIN || '' }}
           CAPIBA_BRANCH_OVERRIDE: ${{ vars.CAPIBA_REPO_BRANCH || '' }}
@@ -279,6 +283,12 @@ jobs:
         run: |
           if [ -z "${TF_VAR_litestream_s3_prefix:-}" ]; then
             unset TF_VAR_litestream_s3_prefix
+          fi
+          if [ -n "${CAPIBA_SSH_ALLOWED_CIDRS_JSON:-}" ]; then
+            export TF_VAR_ssh_allowed_cidrs="$CAPIBA_SSH_ALLOWED_CIDRS_JSON"
+          fi
+          if [ -n "${CAPIBA_MTLS_ALLOWED_CIDRS_JSON:-}" ]; then
+            export TF_VAR_mtls_allowed_cidrs="$CAPIBA_MTLS_ALLOWED_CIDRS_JSON"
           fi
 
           TOFU_ARGS=(

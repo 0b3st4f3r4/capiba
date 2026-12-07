@@ -390,10 +390,45 @@ export async function handleGenerateDispatchPack(signalId) {
         window.print();
         return;
       }
-      printWin.document.write(
-        `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>${escapeHtml(current.label)} — Capiba</title><link rel="stylesheet" href="./css/01-tokens.css"><link rel="stylesheet" href="./css/02-layout.css"><link rel="stylesheet" href="./css/03-components.css"><link rel="stylesheet" href="./css/04d-civic-panels.css"></head><body class="app-main"><pre class="formal-letter-pre">${escapeHtml(current.markdown)}</pre><footer class="section-block mono">Esquema: ${escapeHtml(pack.signature_scheme || "")}<br>SHA-256: ${escapeHtml(pack.payload_sha256 || "")}<br>Chave Pública: ${escapeHtml(pack.public_key_fingerprint || "")}</footer></body></html>`
+      const pdoc = printWin.document;
+      pdoc.documentElement.lang = "pt-BR";
+      pdoc.head.replaceChildren();
+      pdoc.body.replaceChildren();
+      pdoc.body.className = "app-main";
+
+      const meta = pdoc.createElement("meta");
+      meta.setAttribute("charset", "UTF-8");
+      const title = pdoc.createElement("title");
+      title.textContent = `${current.label} — Capiba`;
+      pdoc.head.append(meta, title);
+
+      for (const href of [
+        "./css/01-tokens.css",
+        "./css/02-layout.css",
+        "./css/03-components.css",
+        "./css/04d-civic-panels.css"
+      ]) {
+        const link = pdoc.createElement("link");
+        link.rel = "stylesheet";
+        link.href = new URL(href, window.location.href).href;
+        pdoc.head.appendChild(link);
+      }
+
+      const pre = pdoc.createElement("pre");
+      pre.className = "formal-letter-pre";
+      pre.textContent = current.markdown || "";
+
+      const footer = pdoc.createElement("footer");
+      footer.className = "section-block mono";
+      footer.append(
+        pdoc.createTextNode(`Esquema: ${pack.signature_scheme || ""}`),
+        pdoc.createElement("br"),
+        pdoc.createTextNode(`SHA-256: ${pack.payload_sha256 || ""}`),
+        pdoc.createElement("br"),
+        pdoc.createTextNode(`Chave Pública: ${pack.public_key_fingerprint || ""}`)
       );
-      printWin.document.close();
+
+      pdoc.body.append(pre, footer);
       printWin.focus();
       printWin.print();
     });

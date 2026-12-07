@@ -437,8 +437,9 @@ pub fn migrate_identity_db(
             (has_accounts, "citizen_accounts"),
         ] {
             if present {
-                pub_tx.execute(&format!("DROP TABLE IF EXISTS {tbl}"), &[])?;
-                rep.tables_dropped.push(String::from(tbl));
+                let safe_tbl = capiba_store::db::validate_sql_identifier(tbl)?;
+                pub_tx.execute(&format!("DROP TABLE IF EXISTS {safe_tbl}"), &[])?;
+                rep.tables_dropped.push(String::from(safe_tbl));
             }
         }
         Ok(())

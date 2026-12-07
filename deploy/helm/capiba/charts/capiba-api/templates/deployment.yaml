@@ -55,6 +55,7 @@ spec:
           imagePullPolicy: {{ include "capiba-api.pullPolicy" . }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
@@ -94,6 +95,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
             {{- if $envFileSecret }}
             - name: dotenv-secret
               mountPath: {{ $envFileMount | quote }}
@@ -106,6 +109,7 @@ spec:
           imagePullPolicy: {{ include "capiba-api.pullPolicy" . }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
@@ -233,6 +237,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
             - name: litestream-config
               mountPath: /etc/capiba
               readOnly: true
@@ -242,6 +248,8 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: data
           {{- if $persEnabled }}
           persistentVolumeClaim:

@@ -104,9 +104,15 @@ variable "ssh_public_key" {
 }
 
 variable "ssh_allowed_cidrs" {
-  description = "Lista de CIDRs IPv4 autorizados para acesso SSH na porta 22."
+  description = "Lista de CIDRs IPv4 autorizados para acesso SSH na porta 22 (vazio = bloqueado por padrão)."
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  default     = []
+}
+
+variable "mtls_allowed_cidrs" {
+  description = "Lista de CIDRs IPv4 autorizados para mTLS Federation na porta 8443 quando mtls_enabled = true."
+  type        = list(string)
+  default     = []
 }
 
 variable "allocate_public_ipv4" {
@@ -302,6 +308,19 @@ variable "litestream_access_key_id" {
 
 variable "litestream_secret_access_key" {
   description = "Secret Access Key do bucket S3 nacional para Litestream."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "litestream_age_recipient" {
+  description = "Chave pública age1... para cifragem client-side dos snapshots/WAL Litestream v0.3 no S3."
+  type        = string
+  default     = ""
+}
+
+variable "litestream_age_identity" {
+  description = "Chave privada AGE-SECRET-KEY-1... para restauração/verificação de snapshots Litestream cifrados com age."
   type        = string
   default     = ""
   sensitive   = true

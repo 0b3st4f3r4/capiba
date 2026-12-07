@@ -4,6 +4,7 @@ import www_redirect
 
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
+	import capiba_security_headers
 
 	reverse_proxy {$CAPIBA_PRIMARY_UPSTREAM:capiba-api:8000} {
 		import capiba_proxy_base_headers

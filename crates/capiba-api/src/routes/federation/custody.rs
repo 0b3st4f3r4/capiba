@@ -289,9 +289,13 @@ pub async fn s3star_reconcile_handler(
         };
         for qv in &snap.quarantine_votes {
             let voter = decode_hex_32_store(&qv.voter_hex, "voter_hex")?;
-            let digest = match qv.fraud_digest_hex.as_deref() {
+            let digest = match qv.fraud_digest_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(h) => decode_hex_32_store(h, "fraud_digest_hex")?,
-                None => sha256(b"capiba:fraud:default"),
+                None => {
+                    return Err(ApiError(StoreError::BadRequest(String::from(
+                        "fraud_digest_hex obrigatório (32 bytes hex) em cada voto de quarentena S3*.",
+                    ))));
+                }
             };
             let _ = branch
                 .vote_quarantine(&policy, voter, digest)

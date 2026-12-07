@@ -569,7 +569,7 @@ pub async fn auth_govbr_config_handler(State(state): State<AppState>) -> Json<Va
     }))
 }
 
-fn append_redirect_query(base: &str, pairs: &[(&str, &str)]) -> String {
+fn format_redirect_with_pairs(base: &str, pairs: &[(&str, &str)], as_fragment: bool) -> String {
     let base_trimmed = base.trim();
     let is_abs = base_trimmed.starts_with("http://") || base_trimmed.starts_with("https://");
     let synthetic = if is_abs {
@@ -583,7 +583,23 @@ fn append_redirect_query(base: &str, pairs: &[(&str, &str)]) -> String {
         format!("https://capiba.local{path}")
     };
     if let Ok(mut url) = Url::parse(&synthetic) {
-        {
+        if as_fragment {
+            let mut dummy = url.clone();
+            {
+                let mut qp = dummy.query_pairs_mut();
+                qp.clear();
+                for &(k, v) in pairs {
+                    qp.append_pair(k, v);
+                }
+            }
+            if let Some(encoded_pairs) = dummy.query() {
+                let combined = match url.fragment() {
+                    Some(existing) if !existing.is_empty() => format!("{existing}&{encoded_pairs}"),
+                    _ => encoded_pairs.to_owned(),
+                };
+                url.set_fragment(Some(&combined));
+            }
+        } else {
             let mut qp = url.query_pairs_mut();
             for &(k, v) in pairs {
                 qp.append_pair(k, v);
@@ -597,9 +613,21 @@ fn append_redirect_query(base: &str, pairs: &[(&str, &str)]) -> String {
             out.push('?');
             out.push_str(q);
         }
+        if let Some(f) = url.fragment() {
+            out.push('#');
+            out.push_str(f);
+        }
         return out;
     }
     String::from("/")
+}
+
+fn append_redirect_query(base: &str, pairs: &[(&str, &str)]) -> String {
+    format_redirect_with_pairs(base, pairs, false)
+}
+
+fn append_redirect_fragment(base: &str, pairs: &[(&str, &str)]) -> String {
+    format_redirect_with_pairs(base, pairs, true)
 }
 
 pub async fn auth_govbr_start_handler(
@@ -760,7 +788,7 @@ pub async fn auth_govbr_callback_handler(
                 state.govbr.frontend_url.clone()
             };
             let target =
-                append_redirect_query(&dest_base, &[("govbr_pending", &pending_token)]);
+                append_redirect_fragment(&dest_base, &[("govbr_pending", &pending_token)]);
             Ok(Redirect::temporary(&target).into_response())
         }
     }
@@ -768,12 +796,26 @@ pub async fn auth_govbr_callback_handler(
 
 pub async fn auth_govbr_pending_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<GovBrPendingQuery>,
 ) -> ApiResult<Json<Value>> {
+    let header_tok = headers
+        .get("x-capiba-govbr-pending")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_tok = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let token = header_tok.or(query_tok).ok_or_else(|| {
+        ApiError(StoreError::BadRequest(String::from(
+            "Token Gov.br pendente ausente (envie header X-Capiba-GovBr-Pending).",
+        )))
+    })?;
     let id_store = state.require_identity_store()?;
-    let preview = id_store
-        .get_govbr_pending_signup_preview(&query.token)
-        .await?;
+    let preview = id_store.get_govbr_pending_signup_preview(token).await?;
     Ok(Json(preview))
 }
 

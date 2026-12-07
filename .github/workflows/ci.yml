@@ -20,24 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain (stable + wasm32 + clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Setup Node.js (PWA syntax check)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Setup Helm (Umbrella chart lint & template check)
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: "v3.16.4"
 
@@ -62,14 +62,19 @@ jobs:
       - name: Lint and template Kubernetes Umbrella Helm chart
         run: |
           helm dependency build deploy/helm/capiba
-          helm lint deploy/helm/capiba
+          helm lint deploy/helm/capiba --set global.secrets.existingSecret=capiba-ci-secrets
           helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
+
+          if helm template capiba deploy/helm/capiba >/dev/null 2>&1; then
+            echo "Erro: helm template padrão deve falhar fechado sem segredos fortes." >&2
+            exit 1
+          fi
 
           python3 - <<'EOF'
           import subprocess, yaml
 
           for args in [
-              ["helm", "template", "capiba", "deploy/helm/capiba"],
+              ["helm", "template", "capiba", "deploy/helm/capiba", "--set", "global.secrets.existingSecret=capiba-ci-secrets"],
               ["helm", "template", "capiba", "deploy/helm/capiba", "-f", "deploy/helm/capiba/values-k3s.yaml"],
           ]:
               rendered = subprocess.check_output(args, text=True)
@@ -80,6 +85,7 @@ jobs:
           for path in [
               "deploy/litestream.yml",
               "deploy/litestream-s3-nacional.yml",
+              "deploy/litestream-s3-nacional-age.yml",
               "docker-compose.yml",
               ".github/workflows/ci.yml",
               ".github/workflows/pages.yml",
@@ -113,15 +119,15 @@ jobs:
       CAPIBA_TEST_IDENTITY_POSTGRES_URL: postgres://capiba:capiba_ci_password@127.0.0.1:5432/capiba_identity
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain (stable + clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Create identity database on PostgreSQL 16
         run: |

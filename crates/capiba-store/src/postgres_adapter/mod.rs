@@ -11,6 +11,7 @@ mod identity;
 mod ledger;
 mod signals;
 mod territory;
+mod tls;
 mod vault_notif_fed;
 
 use capiba_core::civic_stoch::{ExilePhase, RehabLattice};
@@ -19,7 +20,8 @@ use deadpool_postgres::{
     Config as PoolConfig, GenericClient, ManagerConfig, Pool, RecyclingMethod, Runtime,
 };
 use serde_json::{Value, json};
-use tokio_postgres::NoTls;
+
+use self::tls::{MakeRustlsConnect, infer_default_ssl_mode};
 
 use crate::db::DEFAULT_POLICY_DOMAINS;
 use crate::error::{StoreError, StoreResult};
@@ -52,10 +54,12 @@ pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
     }
     let mut cfg = PoolConfig::new();
     cfg.url = Some(url.to_owned());
+    cfg.ssl_mode = infer_default_ssl_mode(url);
     cfg.manager = Some(ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     });
-    cfg.create_pool(Some(Runtime::Tokio1), NoTls)
+    let tls = MakeRustlsConnect::from_env()?;
+    cfg.create_pool(Some(Runtime::Tokio1), tls)
         .map_err(|e| pg_err("create_pool", e))
 }
 

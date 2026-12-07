@@ -1542,17 +1542,19 @@ fn sanitize_exported_corpus_sqlite(snapshot_path: &Path) -> StoreResult<()> {
 
     for tbl in tables {
         if !CORPUS_EXPORT_TABLES.contains(&tbl.as_str()) {
-            let escaped = tbl.replace('"', "\"\"");
+            let safe_tbl = capiba_store::db::validate_sql_identifier(&tbl)?;
+            let escaped = safe_tbl.replace('"', "\"\"");
             let triggers: Vec<String> = {
                 let mut tstmt = conn.prepare(
                     "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1",
                 )?;
                 tstmt
-                    .query_map([&tbl], |r| r.get(0))?
+                    .query_map([safe_tbl], |r| r.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             for trg in triggers {
-                let trg_escaped = trg.replace('"', "\"\"");
+                let safe_trg = capiba_store::db::validate_sql_identifier(&trg)?;
+                let trg_escaped = safe_trg.replace('"', "\"\"");
                 conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trg_escaped}\";"))?;
             }
             conn.execute_batch(&format!("DELETE FROM \"{escaped}\";"))?;

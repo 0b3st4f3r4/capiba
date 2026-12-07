@@ -41,6 +41,7 @@ COPY --chown=capiba:capiba web/ /app/web/
 COPY --chown=capiba:capiba sql/ /app/sql/
 COPY --chown=capiba:capiba deploy/litestream.yml /etc/capiba/litestream.yml
 COPY --chown=capiba:capiba deploy/litestream-s3-nacional.yml /etc/capiba/litestream-s3-nacional.yml
+COPY --chown=capiba:capiba deploy/litestream-s3-nacional-age.yml /etc/capiba/litestream-s3-nacional-age.yml
 COPY --chmod=0755 deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN mkdir -p /app/data/static /app/data/raw \

@@ -337,6 +337,13 @@ pub async fn run_distributed_frost_ceremony_once_store(
     threshold: u16,
 ) -> StoreResult<DistributedFrostCeremonyOutcome> {
     let (merkle_root_hex, ledger_seq) = read_ledger_head_from_store(oltp).await?;
+    let assembly_id_hex = hex::encode(capiba_core::sha256::sha256(
+        format!(
+            "capiba:assembly:v2|{}|{}|{}",
+            coordinator_url, client_cfg.territory_scope, client_cfg.frost_epoch
+        )
+        .as_bytes(),
+    ));
     client
         .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
             coordinator_url: coordinator_url.to_owned(),
@@ -350,7 +357,7 @@ pub async fn run_distributed_frost_ceremony_once_store(
             valid_ts: None,
             tx_ts: None,
             ceremony_id_hex: None,
-            assembly_id_hex: None,
+            assembly_id_hex: Some(assembly_id_hex),
             ucan_cid_hex: None,
             attempt: None,
             verify_on_peers: true,
@@ -368,6 +375,13 @@ pub async fn run_distributed_frost_ceremony_once_db(
     threshold: u16,
 ) -> StoreResult<DistributedFrostCeremonyOutcome> {
     let (merkle_root_hex, ledger_seq) = read_ledger_head_from_db(db).await?;
+    let assembly_id_hex = hex::encode(capiba_core::sha256::sha256(
+        format!(
+            "capiba:assembly:v2|{}|{}|{}",
+            coordinator_url, client_cfg.territory_scope, client_cfg.frost_epoch
+        )
+        .as_bytes(),
+    ));
     client
         .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
             coordinator_url: coordinator_url.to_owned(),
@@ -381,7 +395,7 @@ pub async fn run_distributed_frost_ceremony_once_db(
             valid_ts: None,
             tx_ts: None,
             ceremony_id_hex: None,
-            assembly_id_hex: None,
+            assembly_id_hex: Some(assembly_id_hex),
             ucan_cid_hex: None,
             attempt: None,
             verify_on_peers: true,

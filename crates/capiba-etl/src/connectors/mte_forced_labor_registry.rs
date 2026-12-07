@@ -21,6 +21,7 @@ use serde_json::json;
 use crate::common::csv::{decode_cp1252_line, detect_csv_delimiter, normalize_header_key, parse_delimited_line};
 use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::privacy::apply_k_anonymity_count;
 use crate::common::{checked_scale_metric_x10000, merge_json_objects, normalize_iso_date};
 
 pub const MTE_LISTA_SUJA_CSV_URL: &str =
@@ -348,12 +349,26 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
         for tid in &scoped_tids {
             if let Some(agg) = by_tid.get(tid) {
                 muns_ingested += 1;
-                for (key, val, unit) in [
-                    ("mte_lista_suja_empregadores_total", agg.empregadores_total, "empregadores"),
-                    ("mte_lista_suja_empregadores_pj", agg.empregadores_pj, "empregadores"),
-                    ("mte_lista_suja_trabalhadores_resgatados", agg.workers_rescued, "trabalhadores"),
+                for (key, val_opt, unit) in [
+                    (
+                        "mte_lista_suja_empregadores_total",
+                        Some(agg.empregadores_total),
+                        "empregadores",
+                    ),
+                    (
+                        "mte_lista_suja_empregadores_pj",
+                        Some(agg.empregadores_pj),
+                        "empregadores",
+                    ),
+                    (
+                        "mte_lista_suja_trabalhadores_resgatados",
+                        apply_k_anonymity_count(agg.workers_rescued),
+                        "trabalhadores",
+                    ),
                 ] {
-                    if let Some(scaled) = checked_scale_metric_x10000(val as f64) {
+                    if let Some(val) = val_opt
+                        && let Some(scaled) = checked_scale_metric_x10000(val as f64)
+                    {
                         tx.execute(
                             INDICATOR_UPSERT_SQL,
                             &[
@@ -580,6 +595,27 @@ mod tests {
             .get_i64(0)
             .unwrap();
         assert_eq!(ipo_emp, 10_000);
+
+        // Ipojuca tem 4 trabalhadores resgatados (< 5): suprimido pelo k-anonimato; Recife tem 7 (>= 5): mantido.
+        assert!(
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-ipojuca' AND metric_key='mte_lista_suja_trabalhadores_resgatados'",
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='mte_lista_suja_trabalhadores_resgatados'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap(),
+            70_000
+        );
 
         let olinda_st = db
             .query_opt(

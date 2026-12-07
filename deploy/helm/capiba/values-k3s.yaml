@@ -13,6 +13,8 @@ global:
     size: 1Gi
 
   secrets:
+    salt: "capiba-dev-salt-brasil-v1"
+    identityPepper: "capiba-dev-pepper-brasil-v1"
     signingSeed: "capiba-dev-pqc-signing-seed-brasil-v1"
 
   env:

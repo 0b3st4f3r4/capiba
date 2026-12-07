@@ -154,7 +154,7 @@ pub struct GovBrCallbackQuery {
 
 #[derive(Deserialize)]
 pub struct GovBrPendingQuery {
-    pub token: String,
+    pub token: Option<String>,
 }
 
 #[derive(Deserialize)]

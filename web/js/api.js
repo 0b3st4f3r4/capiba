@@ -91,8 +91,16 @@ export function getLocalPseudonymId() {
   const key = "capiba_citizen_token";
   let token = window.localStorage.getItem(key);
   if (!token) {
-    const rand = Math.random().toString(36).slice(2, 10);
-    token = `cidadao-br-${Date.now().toString(36)}-${rand}`;
+    const bytes = new Uint8Array(12);
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      globalThis.crypto.getRandomValues(bytes);
+    } else if (typeof globalThis.crypto?.randomUUID === "function") {
+      token = `cidadao-br-${globalThis.crypto.randomUUID()}`;
+      window.localStorage.setItem(key, token);
+      return token;
+    }
+    const randHex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    token = `cidadao-br-${Date.now().toString(36)}-${randHex}`;
     window.localStorage.setItem(key, token);
   }
   return token;

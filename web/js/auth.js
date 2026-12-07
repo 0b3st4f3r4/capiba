@@ -474,7 +474,9 @@ function enterTwoFactorChallengeView(res, returnMode = "login") {
 
 export async function handleGovBrCallbackParams() {
   const params = new URLSearchParams(window.location.search);
-  const govbrPending = params.get("govbr_pending");
+  const hashRaw = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
+  const hashParams = new URLSearchParams(hashRaw);
+  const govbrPending = hashParams.get("govbr_pending") || params.get("govbr_pending");
   const govbrError = params.get("govbr_error");
   const govbrLogin = params.get("govbr_login");
   if (!govbrPending && !govbrError && !govbrLogin) return;
@@ -482,8 +484,10 @@ export async function handleGovBrCallbackParams() {
   params.delete("govbr_pending");
   params.delete("govbr_error");
   params.delete("govbr_login");
+  hashParams.delete("govbr_pending");
   const cleanSearch = params.toString();
-  const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${window.location.hash}`;
+  const cleanHash = hashParams.toString();
+  const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${cleanHash ? `#${cleanHash}` : ""}`;
   window.history.replaceState({}, "", cleanUrl);
 
   if (govbrError) {
@@ -506,9 +510,9 @@ export async function handleGovBrCallbackParams() {
 
   if (govbrPending) {
     try {
-      const preview = await apiRequest(
-        `/api/auth/govbr/pending?token=${encodeURIComponent(govbrPending)}`
-      );
+      const preview = await apiRequest("/api/auth/govbr/pending", {
+        headers: { "X-Capiba-GovBr-Pending": govbrPending }
+      });
       pendingGovBrToken = govbrPending;
       const summary = $("#govbr-complete-summary");
       if (summary) {
@@ -892,6 +896,11 @@ export async function handleLogout() {
     // ignore network errors on logout
   }
   clearCachedEligibilityPasses();
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: "CAPIBA_CLEAR_AUTH_CACHE" });
+  } catch {
+    // Optional SW cleanup
+  }
   setAuthSession(null);
   showToast("Você saiu da conta.");
 }

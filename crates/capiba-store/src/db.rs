@@ -156,17 +156,60 @@ pub fn open_readonly_connection(path: &Path) -> StoreResult<Connection> {
     Ok(conn)
 }
 
+/// Validates an ASCII SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 128 chars) before interpolation.
+pub fn validate_sql_identifier(ident: &str) -> StoreResult<&str> {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return Err(StoreError::BadRequest(format!(
+            "Identificador SQL inválido (comprimento fora de 1..=128): '{ident}'"
+        )));
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(StoreError::BadRequest(format!(
+            "Identificador SQL inválido: '{ident}'"
+        )));
+    }
+    Ok(ident)
+}
+
+/// Applies strict `0o600` owner-only permissions on Unix for sensitive SQLite databases and WAL/SHM sidecars.
+pub fn harden_private_file_permissions(path: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    if path.to_str() != Some(":memory:") && !path.as_os_str().is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o600);
+        if path.exists() {
+            std::fs::set_permissions(path, mode.clone()).map_err(|e| {
+                StoreError::Crypto(format!(
+                    "Falha ao aplicar permissão 0o600 em '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if let Err(e) = std::fs::set_permissions(&sidecar, mode.clone())
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(StoreError::Crypto(format!(
+                    "Falha ao aplicar permissão 0o600 em '{}': {e}",
+                    sidecar.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 pub fn open_identity_connection(path: &Path) -> StoreResult<Connection> {
     let conn = open_connection(path)?;
-    #[cfg(unix)]
-    if path.to_str() != Some(":memory:") {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            crate::error::StoreError::Crypto(format!(
-                "Falha ao aplicar permissão 0o600 no banco de identidade: {e}"
-            ))
-        })?;
-    }
+    harden_private_file_permissions(path)?;
     Ok(conn)
 }
 
@@ -174,6 +217,9 @@ pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
     ensure_identity_idempotent_columns(conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    if let Some(p) = conn.path().filter(|s| !s.is_empty()) {
+        harden_private_file_permissions(Path::new(p))?;
+    }
     Ok(())
 }
 
@@ -260,10 +306,11 @@ fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
         "signal_community_attestations",
         "s3star_witness_attestations",
     ] {
-        let cols = table_column_names(conn, tbl)?;
+        let safe_tbl = validate_sql_identifier(tbl)?;
+        let cols = table_column_names(conn, safe_tbl)?;
         if !cols.is_empty() && !cols.iter().any(|c| c == "action_nullifier") {
             conn.execute(
-                &format!("ALTER TABLE {tbl} ADD COLUMN action_nullifier TEXT"),
+                &format!("ALTER TABLE {safe_tbl} ADD COLUMN action_nullifier TEXT"),
                 [],
             )?;
         }
@@ -302,7 +349,8 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
 }
 
 fn table_column_names(conn: &Connection, table: &str) -> StoreResult<Vec<String>> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let safe_table = validate_sql_identifier(table)?;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({safe_table})"))?;
     let cols = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -919,7 +967,8 @@ pub fn seed_policy_domains(conn: &Connection) -> StoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_u64_option, init_schema, open_connection, open_readonly_connection,
+        clamp_u64_option, init_identity_schema, init_schema, open_connection,
+        open_identity_connection, open_readonly_connection, validate_sql_identifier,
     };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1158,5 +1207,60 @@ mod tests {
             conn.execute("DELETE FROM equivocation_certificates WHERE id = 'eq-1'", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_sql_identifier_accepts_safe_and_rejects_injection() {
+        assert_eq!(
+            validate_sql_identifier("citizen_accounts").unwrap(),
+            "citizen_accounts"
+        );
+        assert_eq!(validate_sql_identifier("_tmp_1").unwrap(), "_tmp_1");
+        assert!(validate_sql_identifier("").is_err());
+        assert!(validate_sql_identifier("1abc").is_err());
+        assert!(validate_sql_identifier("users; DROP TABLE users").is_err());
+        assert!(validate_sql_identifier("users\"--").is_err());
+        assert!(validate_sql_identifier(&"a".repeat(129)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_db_and_sidecars_enforce_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_id_perm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id_path = dir.join("capiba_identity.db");
+
+        let conn = open_identity_connection(&id_path).expect("open id");
+        init_identity_schema(&conn).expect("init id schema");
+
+        let db_mode = std::fs::metadata(&id_path)
+            .expect("db meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600);
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{suffix}", id_path.display()));
+            if sidecar.exists() {
+                let sc_mode = std::fs::metadata(&sidecar)
+                    .expect("sidecar meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(sc_mode, 0o600, "sidecar {suffix} must be 0o600");
+            }
+        }
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

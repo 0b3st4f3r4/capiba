@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v68";
+const CACHE_NAME = "capiba-shell-v69";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
@@ -144,6 +144,8 @@ self.addEventListener("message", (event) => {
     self.skipWaiting();
   } else if (event.data.type === "CAPIBA_SET_API_ORIGIN") {
     configuredApiOrigin = normalizeOrigin(event.data.apiBaseUrl);
+  } else if (event.data.type === "CAPIBA_CLEAR_AUTH_CACHE") {
+    event.waitUntil(caches.delete(API_READ_CACHE));
   }
 });
 

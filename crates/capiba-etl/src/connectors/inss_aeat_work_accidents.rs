@@ -25,6 +25,7 @@ use crate::common::checked_scale_metric_x10000;
 use crate::common::csv::{digits_only, is_valid_zip_file};
 use crate::common::hash::sha256_file;
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::privacy::apply_k_anonymity_count;
 use crate::common::xlsx::read_xlsx_all_sheets_ordered_from_bytes;
 use crate::common::zip::{list_zip_file_entries, open_zip_archive, read_zip_entry_bytes};
 
@@ -35,7 +36,17 @@ const SRC_AEAT_CODE: &str = "inss_aeat_acidentes_trabalho";
 const SRC_AEAT_NAME: &str =
     "INSS / Previdência Social — AEAT 2024 (Acidentes do Trabalho por Município)";
 
-use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
+const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
+        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+        source_name, source_url, is_provisional, reference_period, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+        metric_value_x10000 = EXCLUDED.metric_value_x10000,
+        unit = EXCLUDED.unit,
+        source_url = EXCLUDED.source_url,
+        is_provisional = 0,
+        reference_period = EXCLUDED.reference_period,
+        updated_at = EXCLUDED.updated_at";
 
 /// Official IBGE UF order used in AEAT Chapter 58 so state subtotal headers (`São Paulo`,
 /// `Rio de Janeiro`, `Goiás`, `Espírito Santo`) are unambiguously distinguished from homonymous municipalities.
@@ -441,12 +452,12 @@ fn persist_aeat_db(
             let ref_period = year.to_string();
             let mut local_count = 0_i64;
             for (key, val_opt) in [
-                ("aeat_cat_registrada_total", m.cat_registered_total),
-                ("aeat_cat_tipico", m.cat_typical),
-                ("aeat_cat_trajeto", m.cat_commute),
-                ("aeat_cat_doenca_trabalho", m.cat_occupational_disease),
-                ("aeat_sem_cat_concessoes_novas", m.non_cat_new_concessions),
-                ("aeat_obitos_trabalho", m.fatalities),
+                ("aeat_cat_registrada_total", m.cat_registered_total.and_then(apply_k_anonymity_count)),
+                ("aeat_cat_tipico", m.cat_typical.and_then(apply_k_anonymity_count)),
+                ("aeat_cat_trajeto", m.cat_commute.and_then(apply_k_anonymity_count)),
+                ("aeat_cat_doenca_trabalho", m.cat_occupational_disease.and_then(apply_k_anonymity_count)),
+                ("aeat_sem_cat_concessoes_novas", m.non_cat_new_concessions.and_then(apply_k_anonymity_count)),
+                ("aeat_obitos_trabalho", m.fatalities.and_then(apply_k_anonymity_count)),
             ] {
                 if let Some(val) = val_opt
                     && let Some(scaled) = checked_scale_metric_x10000(val as f64)
@@ -646,7 +657,27 @@ mod tests {
         assert_eq!(y2024.fatalities, Some(0));
 
         let upserted = persist_aeat_db(&db, &out.by_year_tid, "sha_aeat").unwrap();
-        assert_eq!(upserted, 12);
+        // 2023 drops cat_occupational_disease=2 and fatalities=1 (< 5); 2024 keeps 0 (MeasuredZero) -> 10.
+        assert_eq!(upserted, 10);
+        assert!(
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-ro-alta-floresta' AND metric_key='aeat_obitos_trabalho' AND reference_year=2023",
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-ro-alta-floresta' AND metric_key='aeat_obitos_trabalho' AND reference_year=2024",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

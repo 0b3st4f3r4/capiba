@@ -535,8 +535,13 @@ async fn assistant_byok_precedence_ssrf_and_startup_secrets_fail_closed() {
     let allow_dev_env = EnvSource::parse("CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true\n");
     assert!(validate_startup_secrets("0.0.0.0:8000", &allow_dev_env).is_ok());
 
-    let strong_env = EnvSource::parse(
+    let short_env = EnvSource::parse(
         "CAPIBA_SALT=prod-salt-999\nCAPIBA_IDENTITY_PEPPER=prod-pepper-888\nCAPIBA_SIGNING_SEED=prod-seed-777\n",
+    );
+    assert!(validate_startup_secrets("0.0.0.0:8000", &short_env).is_err());
+
+    let strong_env = EnvSource::parse(
+        "CAPIBA_SALT=prod-salt-999-strong-01\nCAPIBA_IDENTITY_PEPPER=prod-pepper-888-strong-02\nCAPIBA_SIGNING_SEED=prod-seed-777-strong-03\n",
     );
     assert!(validate_startup_secrets("0.0.0.0:8000", &strong_env).is_ok());
 

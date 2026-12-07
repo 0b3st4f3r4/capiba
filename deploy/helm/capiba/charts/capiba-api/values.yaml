@@ -24,6 +24,7 @@ ingress:
 
 networkPolicy:
   enabled: true
+  extraEgress: []
 
 resources:
   requests:

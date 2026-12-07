@@ -91,6 +91,8 @@ locals {
     var.litestream_s3_prefix != "" ? "CAPIBA_LITESTREAM_S3_PREFIX=${var.litestream_s3_prefix}" : "",
     var.litestream_access_key_id != "" ? "LITESTREAM_ACCESS_KEY_ID=${var.litestream_access_key_id}" : "",
     var.litestream_secret_access_key != "" ? "LITESTREAM_SECRET_ACCESS_KEY=${var.litestream_secret_access_key}" : "",
+    var.litestream_age_recipient != "" ? "CAPIBA_LITESTREAM_AGE_RECIPIENT=${var.litestream_age_recipient}" : "",
+    var.litestream_age_identity != "" ? "CAPIBA_LITESTREAM_AGE_IDENTITY=${var.litestream_age_identity}" : "",
     var.dados_gov_api_key != "" ? "DADOS_GOV_API_KEY=${var.dados_gov_api_key}" : "",
   ])
 
@@ -168,15 +170,15 @@ resource "mgc_network_security_groups_rules" "allow_https_udp" {
 }
 
 resource "mgc_network_security_groups_rules" "allow_mtls_tcp" {
-  count             = var.enabled && var.mtls_enabled ? 1 : 0
+  for_each          = var.enabled && var.mtls_enabled ? toset(var.mtls_allowed_cidrs) : toset([])
   security_group_id = mgc_network_security_groups.capiba[0].id
-  description       = "Permitir mTLS Federation HTTPS TCP"
+  description       = "Permitir mTLS Federation HTTPS TCP (${each.value})"
   direction         = "ingress"
   ethertype         = "IPv4"
   protocol          = "tcp"
   port_range_min    = 8443
   port_range_max    = 8443
-  remote_cidr_ip    = "0.0.0.0/0"
+  remote_cidr_ip    = each.value
 }
 
 resource "mgc_virtual_machine_instances" "capiba" {
@@ -213,6 +215,11 @@ resource "mgc_virtual_machine_instances" "capiba" {
     precondition {
       condition     = var.canary_weight_percent == 0 || var.preprod_upstream != ""
       error_message = "canary_weight_percent > 0 exige preprod_upstream preenchido (ex.: pre-prod.capiba.org:443)."
+    }
+
+    precondition {
+      condition     = !var.mtls_enabled || length(var.mtls_allowed_cidrs) > 0
+      error_message = "mtls_enabled = true exige mtls_allowed_cidrs explícito (nunca 0.0.0.0/0 por padrão)."
     }
   }
 }

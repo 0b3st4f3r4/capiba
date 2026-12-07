@@ -25,6 +25,7 @@ use crate::common::csv::digits_only;
 use crate::common::dbc::{DbcTable, is_valid_dbc_file, read_dbc_file};
 use crate::common::hash::hash_multiple_files;
 use crate::common::http::{list_ftp_dir_curl, source_cache_dir, stream_download_ftp_curl};
+use crate::common::privacy::{apply_k_anonymity_count, apply_k_anonymity_rate_pct};
 
 pub const SIHSUS_FTP_DIR_URL: &str = "ftp://ftp.datasus.gov.br/dissemin/publicos/SIHSUS/200801_/Dados/";
 
@@ -32,7 +33,17 @@ const SRC_SIH_CODE: &str = "datasus_sih_od_regic";
 const SRC_SIH_NAME: &str =
     "DATASUS SIH/SUS — Matriz Origem × Destino (Pareada com IBGE REGIC 2018)";
 
-use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
+const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
+        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+        source_name, source_url, is_provisional, reference_period, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+        metric_value_x10000 = EXCLUDED.metric_value_x10000,
+        unit = EXCLUDED.unit,
+        source_url = EXCLUDED.source_url,
+        is_provisional = EXCLUDED.is_provisional,
+        reference_period = EXCLUDED.reference_period,
+        updated_at = EXCLUDED.updated_at";
 
 const VALID_UFS: &[&str] = &[
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT", "PA", "PB",
@@ -361,68 +372,72 @@ fn persist_sih_od_db(
                 continue;
             };
 
-            let evasion_pct = (m.resident_total > 0).then(|| {
-                (m.resident_evasion_total as f64 / m.resident_total as f64) * 100.0
-            });
+            let evasion_pct = apply_k_anonymity_rate_pct(m.resident_evasion_total, m.resident_total);
             // Minimum 10 resident ICSAP admissions required for a stable ICSAP evasion rate.
             let icsap_evasion_pct = (m.resident_icsap_total >= 10).then(|| {
                 (m.resident_icsap_evasion as f64 / m.resident_icsap_total as f64) * 100.0
             });
-            let non_res_share_pct = (m.local_attended_total > 0).then(|| {
-                (m.non_resident_received as f64 / m.local_attended_total as f64) * 100.0
-            });
-            let net_flow = m.non_resident_received - m.resident_evasion_total;
+            let non_res_share_pct =
+                apply_k_anonymity_rate_pct(m.non_resident_received, m.local_attended_total);
+            let k_count = |v: i64| apply_k_anonymity_count(v).map(|n| n as f64);
+            let net_flow = match (
+                apply_k_anonymity_count(m.non_resident_received),
+                apply_k_anonymity_count(m.resident_evasion_total),
+            ) {
+                (Some(rx), Some(ev)) => Some((rx - ev) as f64),
+                _ => None,
+            };
             let regic_flag = regic_hubs
                 .get(tid)
                 .map(|is_hub| if *is_hub { 1.0 } else { 0.0 });
 
             let mut local_count = 0_i64;
             for (key, val_opt, unit) in [
-                ("sih_aih_residentes_total", Some(m.resident_total as f64), "count"),
+                ("sih_aih_residentes_total", k_count(m.resident_total), "count"),
                 (
                     "sih_aih_residentes_evasao_total",
-                    Some(m.resident_evasion_total as f64),
+                    k_count(m.resident_evasion_total),
                     "count",
                 ),
                 ("sih_taxa_evasao_residentes_pct", evasion_pct, "percent"),
                 (
                     "sih_aih_residentes_icsap_total",
-                    Some(m.resident_icsap_total as f64),
+                    k_count(m.resident_icsap_total),
                     "count",
                 ),
                 (
                     "sih_aih_residentes_icsap_evasao",
-                    Some(m.resident_icsap_evasion as f64),
+                    k_count(m.resident_icsap_evasion),
                     "count",
                 ),
                 ("sih_taxa_evasao_icsap_pct", icsap_evasion_pct, "percent"),
                 (
                     "sih_aih_residentes_evasao_alta_complexidade",
-                    Some(m.resident_evasion_high_complexity as f64),
+                    k_count(m.resident_evasion_high_complexity),
                     "count",
                 ),
                 (
                     "sih_aih_atendidas_local_total",
-                    Some(m.local_attended_total as f64),
+                    k_count(m.local_attended_total),
                     "count",
                 ),
                 (
                     "sih_aih_nao_residentes_recebidas",
-                    Some(m.non_resident_received as f64),
+                    k_count(m.non_resident_received),
                     "count",
                 ),
                 ("sih_fracao_nao_residentes_pct", non_res_share_pct, "percent"),
                 (
                     "sih_aih_nao_residentes_alta_complexidade",
-                    Some(m.non_resident_high_complexity as f64),
+                    k_count(m.non_resident_high_complexity),
                     "count",
                 ),
                 (
                     "sih_aih_nao_residentes_media_complexidade",
-                    Some(m.non_resident_med_complexity as f64),
+                    k_count(m.non_resident_med_complexity),
                     "count",
                 ),
-                ("sih_aih_fluxo_liquido_externo", Some(net_flow as f64), "count"),
+                ("sih_aih_fluxo_liquido_externo", net_flow, "count"),
                 ("sih_polo_regic_saude_pactuado", regic_flag, "flag"),
             ] {
                 if let Some(val) = val_opt
@@ -766,9 +781,17 @@ mod tests {
         };
         let (muns, inds) = persist_sih_od_db(&db, &tid_map, &regic, &acc, &ctx).unwrap();
         assert_eq!(muns, 2);
-        // Olinda has res_icsap_total = 2 < 10 -> no sih_taxa_evasao_icsap_pct & no REGIC -> 12 metrics.
-        // Recife has res_total=0 -> no resident evasion pct, res_icsap_total=0 -> no icsap pct, PLUS REGIC=1 -> 12 metrics.
-        assert_eq!(inds, 24);
+        // k-anonymity (< 5) suppresses small non-zero counts while keeping MeasuredZero (0) & REGIC=1:
+        // Olinda preserves 3 MeasuredZero non-resident metrics; Recife preserves 5 MeasuredZero resident metrics + REGIC = 6.
+        assert_eq!(inds, 9);
+        assert!(
+            db.query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-olinda' AND metric_key = 'sih_aih_residentes_total'",
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
         let recife_hub = db
             .query_rows(
                 "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id = 'br-pe-recife' AND metric_key = 'sih_polo_regic_saude_pactuado'",

@@ -20,10 +20,10 @@ global:
   secrets:
     # Defina existingSecret para apontar para um Secret gerenciado externamente (SealedSecrets / ExternalSecrets)
     existingSecret: ""
-    # Em produção, gere valores com `openssl rand -hex 32`
-    salt: "change-me-in-production-replace-with-64-hex-chars-salt"
-    identityPepper: "change-me-in-production-replace-with-64-hex-chars-pepper"
-    signingSeed: "change-me-in-production-replace-with-64-hex-chars-seed"
+    # Em produção, gere valores com `openssl rand -hex 32` (>= 16 chars; falha fechado se vazio e allowInsecureDevSecrets=false)
+    salt: ""
+    identityPepper: ""
+    signingSeed: ""
     litestreamReplicaUrl: ""
     litestreamAccessKeyId: ""
     litestreamSecretAccessKey: ""
@@ -93,6 +93,7 @@ capiba-api:
     tls: []
   networkPolicy:
     enabled: true
+    extraEgress: []
   resources:
     requests:
       cpu: 100m

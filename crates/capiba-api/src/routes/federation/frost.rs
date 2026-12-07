@@ -75,9 +75,18 @@ pub async fn frost_ceremony_handler(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("frost-cp-{}", Uuid::new_v4()));
 
-    let assembly_id = match req.assembly_id_hex.as_deref() {
+    let assembly_id = match req
+        .assembly_id_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(h) => decode_hex_32_store(h, "assembly_id_hex")?,
-        None => sha256(b"capiba:frost-assembly:v1"),
+        None => {
+            return Err(ApiError(StoreError::BadRequest(String::from(
+                "assembly_id_hex obrigatório (32 bytes hex) para isolar domínio da cerimônia FROST.",
+            ))));
+        }
     };
     let ucan_cid = match req.ucan_cid_hex.as_deref() {
         Some(h) => decode_hex_32_store(h, "ucan_cid_hex")?,
@@ -505,9 +514,18 @@ pub async fn frost_super_checkpoint_handler(
             Some(h) => decode_hex_32_store(h, "ceremony_id_hex")?,
             None => sha256(format!("ceremony:{checkpoint_id}").as_bytes()),
         };
-        let assembly_id = match req.assembly_id_hex.as_deref() {
+        let assembly_id = match req
+            .assembly_id_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(h) => decode_hex_32_store(h, "assembly_id_hex")?,
-            None => sha256(b"capiba:frost-assembly:v1"),
+            None => {
+                return Err(ApiError(StoreError::BadRequest(String::from(
+                    "assembly_id_hex obrigatório (32 bytes hex) para isolar domínio da cerimônia FROST.",
+                ))));
+            }
         };
         let ucan_cid = match req.ucan_cid_hex.as_deref() {
             Some(h) => decode_hex_32_store(h, "ucan_cid_hex")?,

@@ -252,6 +252,58 @@ async fn federation_status_hyparview_2pc_frost_3of5_custody_and_peaceful_fork_ma
         "FROST ceremony replay must be rejected: {replay_res}"
     );
 
+    // 3b. Missing assembly_id_hex or S3* fraud_digest_hex MUST be rejected (400 Bad Request, no fixed fallback)
+    let n_frost_missing = "frost-op-missing-aid";
+    let msg_frost_missing =
+        format!("capiba:federation:frost:v1|BR-PE|ipfs://bafy-capiba-test|{n_frost_missing}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_frost_missing);
+    let (st, _, missing_aid_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/ceremony",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_frost_missing),
+        ],
+        Some(json!({
+            "territory_scope": "BR-PE",
+            "checkpoint_id": "cp-frost-missing-aid",
+            "external_anchor_ref": "ipfs://bafy-capiba-test",
+            "threshold": 3,
+            "total_signers": 5,
+            "ucan_cid_hex": ucan_hex,
+            "attempt": 1
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "missing assembly_id_hex must be rejected: {missing_aid_res}"
+    );
+
+    let (st, _, missing_digest_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/s3star/reconcile",
+        &[],
+        Some(json!({
+            "subject_id_hex": hex::encode([0x44_u8; 32]),
+            "rehab_snapshots": [{
+                "generation": 0,
+                "phase": "active",
+                "quarantine_votes": [{ "voter_hex": hex::encode([0x11_u8; 32]) }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "missing fraud_digest_hex must be rejected: {missing_digest_res}"
+    );
+
     // 4. Peaceful ForkManifest export:
     // 4a. Read/export (apply_refusal: false) stays open per Entrenched Clause IV
     let fork_id = "capiba-recife-community-fork";

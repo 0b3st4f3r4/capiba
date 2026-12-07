@@ -130,6 +130,36 @@ fn strip_crlf(raw: &str) -> String {
     raw.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_email_bodies(display_name: &str, intro: &str, code: &str) -> (String, String) {
+    let safe_name = strip_crlf(display_name);
+    let safe_code = strip_crlf(code);
+    let text_body = format!(
+        "Olá, {safe_name}.\n\n{intro}\n\nCódigo: {safe_code}\n\nEste código expira em 10 minutos e não deve ser compartilhado.\nSe você não solicitou este acesso, ignore esta mensagem.\n\nCapiba · Comuns de Contrapoder Cívico"
+    );
+    let html_name = escape_html(&safe_name);
+    let html_intro = escape_html(intro);
+    let html_code = escape_html(&safe_code);
+    let html_body = format!(
+        "<p>Olá, <strong>{html_name}</strong>.</p><p>{html_intro}</p><p style=\"font-size:24px;font-weight:700;letter-spacing:4px;font-family:monospace;\">{html_code}</p><p>Este código expira em <strong>10 minutos</strong>. Se você não solicitou este acesso, ignore esta mensagem.</p>"
+    );
+    (text_body, html_body)
+}
+
 fn extract_envelope_addr(from_header: &str) -> String {
     let cleaned = strip_crlf(from_header);
     if let (Some(start), Some(end)) = (cleaned.find('<'), cleaned.rfind('>'))
@@ -165,15 +195,9 @@ pub async fn send_two_factor_code_email(
     purpose: &str,
 ) -> Result<EmailDeliveryReport, StoreError> {
     let (subject, intro) = purpose_labels(purpose);
-    let safe_name = strip_crlf(display_name);
     let safe_to = strip_crlf(to_email);
     let safe_from = strip_crlf(&cfg.from);
-    let text_body = format!(
-        "Olá, {safe_name}.\n\n{intro}\n\nCódigo: {code}\n\nEste código expira em 10 minutos e não deve ser compartilhado.\nSe você não solicitou este acesso, ignore esta mensagem.\n\nCapiba · Comuns de Contrapoder Cívico"
-    );
-    let html_body = format!(
-        "<p>Olá, <strong>{safe_name}</strong>.</p><p>{intro}</p><p style=\"font-size:24px;font-weight:700;letter-spacing:4px;font-family:monospace;\">{code}</p><p>Este código expira em <strong>10 minutos</strong>. Se você não solicitou este acesso, ignore esta mensagem.</p>"
-    );
+    let (text_body, html_body) = build_email_bodies(display_name, intro, code);
 
     if let Some(ref webhook_url) = cfg.webhook_url {
         let is_loopback = reqwest::Url::parse(webhook_url)
@@ -523,4 +547,23 @@ async fn send_smtp_message(
         text_body,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_html_body_escapes_display_name_and_crlf() {
+        let (text, html) = build_email_bodies(
+            "Maria <script>alert(1)</script>\r\nBcc: evil@attacker.tld",
+            "Use o código & confirme:",
+            "123456<tag>",
+        );
+        assert!(!text.contains('\r'));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<tag>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&amp; confirme:"));
+    }
 }

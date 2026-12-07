@@ -123,6 +123,16 @@ impl CustodyLedger {
             }
             tx.commit().map_err(map_storage)?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                CustodyError::Storage(format!(
+                    "Falha ao aplicar permissão 0o600 em '{}': {e}",
+                    db_path.display()
+                ))
+            })?;
+        }
         Ok(Self {
             db,
             db_path,
@@ -1251,6 +1261,17 @@ mod vault_seal_index_tests {
 
         let heads = ledger.verify_full_chain().expect("chain valid");
         assert_eq!(heads.control_active_seq, rec.seq);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir)
+                .expect("custody file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "custody ledger db must have 0o600 permissions");
+        }
 
         drop(ledger);
         let _ = std::fs::remove_dir_all(&dir);

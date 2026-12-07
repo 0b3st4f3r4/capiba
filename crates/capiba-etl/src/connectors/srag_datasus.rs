@@ -27,6 +27,7 @@ use serde::Serialize;
 use crate::common::csv::{decode_cp1252_line, parse_csv_line_semicolon};
 use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::privacy::{apply_k_anonymity_count, apply_k_anonymity_rate_pct};
 use crate::common::{checked_scale_metric_x10000, normalize_iso_date};
 
 pub const SRAG_2024_URL: &str =
@@ -254,8 +255,7 @@ pub(crate) fn persist_srag_years_db(
                     }
                     total_casos += agg.casos;
 
-                    let letalidade_opt = (agg.casos >= 5)
-                        .then(|| ((agg.obitos as f64) / (agg.casos as f64)) * 100.0);
+                    let letalidade_opt = apply_k_anonymity_rate_pct(agg.obitos, agg.casos);
                     let delay_opt = (agg.delay_samples >= 1)
                         .then(|| (agg.delay_days_sum as f64) / (agg.delay_samples as f64));
                     let prov_flag = i64::from(yp.stats.is_provisional);
@@ -265,10 +265,26 @@ pub(crate) fn persist_srag_years_db(
                     };
 
                     let pairs: [(&str, Option<f64>, &str); 6] = [
-                        ("srag_casos_total", Some(agg.casos as f64), "casos"),
-                        ("srag_uti_total", Some(agg.uti as f64), "casos"),
-                        ("srag_obitos_total", Some(agg.obitos as f64), "obitos"),
-                        ("srag_covid_casos_total", Some(agg.covid_casos as f64), "casos"),
+                        (
+                            "srag_casos_total",
+                            apply_k_anonymity_count(agg.casos).map(|v| v as f64),
+                            "casos",
+                        ),
+                        (
+                            "srag_uti_total",
+                            apply_k_anonymity_count(agg.uti).map(|v| v as f64),
+                            "casos",
+                        ),
+                        (
+                            "srag_obitos_total",
+                            apply_k_anonymity_count(agg.obitos).map(|v| v as f64),
+                            "obitos",
+                        ),
+                        (
+                            "srag_covid_casos_total",
+                            apply_k_anonymity_count(agg.covid_casos).map(|v| v as f64),
+                            "casos",
+                        ),
                         ("srag_taxa_letalidade_pct", letalidade_opt, "%"),
                         ("srag_atraso_notificacao_medio_dias", delay_opt, "dias"),
                     ];
@@ -601,7 +617,14 @@ mod tests {
         assert_eq!(rec_let.get_i64(0).unwrap(), 200_000);
         assert_eq!(rec_let.get_i64(1).unwrap(), 1);
 
-        // Olinda tem casos=2 (<5): letalidade NÃO pode ser emitida!
+        // Olinda tem casos=2 (<5): casos e letalidade NÃO podem ser emitidos (k-anonimato)!
+        let oli_casos = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-olinda' AND metric_key='srag_casos_total'",
+                &[],
+            )
+            .unwrap();
+        assert!(oli_casos.is_none());
         let oli_let = db
             .query_opt(
                 "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-olinda' AND metric_key='srag_taxa_letalidade_pct'",
@@ -609,5 +632,13 @@ mod tests {
             )
             .unwrap();
         assert!(oli_let.is_none());
+        // Recife tem obitos=1 (<5): óbitos absolutos suprimidos enquanto taxa com casos=5 é mantida.
+        let rec_obitos = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_obitos_total'",
+                &[],
+            )
+            .unwrap();
+        assert!(rec_obitos.is_none());
     }
 }

@@ -482,12 +482,15 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

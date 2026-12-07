@@ -4,6 +4,7 @@ import www_redirect
 
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
+	import capiba_security_headers
 
 	@reads {
 		method GET HEAD OPTIONS

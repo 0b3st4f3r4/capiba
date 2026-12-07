@@ -50,11 +50,19 @@ struct SipiaCtRecord {
     lon: Option<f64>,
 }
 
+const MAX_SIPIA_CSV_BYTES: u64 = 64 * 1024 * 1024;
+
 fn parse_sipia_csv_reader<R: Read>(reader: R) -> StoreResult<Vec<SipiaCtRecord>> {
     let mut raw = Vec::new();
-    let mut r = reader;
-    r.read_to_end(&mut raw)
+    let mut limited = reader.take(MAX_SIPIA_CSV_BYTES.saturating_add(1));
+    limited
+        .read_to_end(&mut raw)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao ler CSV SIPIA: {e}")))?;
+    if (raw.len() as u64) > MAX_SIPIA_CSV_BYTES {
+        return Err(StoreError::BadRequest(format!(
+            "CSV SIPIA excede o limite máximo de segurança ({MAX_SIPIA_CSV_BYTES} bytes)."
+        )));
+    }
     let text = decode_latin1_or_utf8(&raw);
     let mut lines = text.lines();
     let header_line = lines.next().unwrap_or("");

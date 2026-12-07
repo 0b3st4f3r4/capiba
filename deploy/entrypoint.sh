@@ -93,7 +93,15 @@ maybe_apply_corpus_bundle() {
 if [[ "$1" == "capiba-api" && -n "$S3_BUCKET" && -n "$S3_ENDPOINT" ]]; then
     if command -v litestream >/dev/null 2>&1; then
         if [[ "$LITESTREAM_CONFIG" == "/etc/capiba/litestream.yml" ]]; then
-            LITESTREAM_CONFIG="/etc/capiba/litestream-s3-nacional.yml"
+            if [[ -n "${CAPIBA_LITESTREAM_AGE_RECIPIENT:-}" ]]; then
+                if [[ -z "${CAPIBA_LITESTREAM_AGE_IDENTITY:-}" ]]; then
+                    echo "[capiba-entrypoint] ERRO: CAPIBA_LITESTREAM_AGE_RECIPIENT definido sem CAPIBA_LITESTREAM_AGE_IDENTITY (fail-closed)." >&2
+                    exit 1
+                fi
+                LITESTREAM_CONFIG="/etc/capiba/litestream-s3-nacional-age.yml"
+            else
+                LITESTREAM_CONFIG="/etc/capiba/litestream-s3-nacional.yml"
+            fi
         fi
         export CAPIBA_DB_PATH="$DB_PATH"
         export CAPIBA_IDENTITY_DB_PATH="$IDENTITY_DB_PATH"

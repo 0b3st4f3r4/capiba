@@ -228,6 +228,7 @@ pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
             HeaderName::from_static("x-capiba-nonce"),
             HeaderName::from_static("x-capiba-operator-pubkey"),
             HeaderName::from_static("x-capiba-operator-sig"),
+            HeaderName::from_static("x-capiba-govbr-pending"),
         ])
         .expose_headers([
             HeaderName::from_static("x-capiba-total-count"),
@@ -422,6 +423,15 @@ pub fn is_loopback_bind(bind_addr: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+fn is_insecure_secret_value(val: &str, dev_default: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() < 16 || trimmed == dev_default {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("change-me") || lower.contains("replace-with")
+}
+
 /// Validates that development secrets are not used on non-loopback binds or on
 /// loopback exposed via reverse proxy (`CAPIBA_TRUST_PROXY=true`) or HSTS
 /// (`CAPIBA_HSTS_ENABLED=true`), unless `CAPIBA_ALLOW_INSECURE_DEV_SECRETS=true` is explicit.
@@ -449,20 +459,19 @@ pub fn validate_startup_secrets(bind_addr: &str, env: &EnvSource) -> Result<(), 
 
     let mut problems: Vec<&'static str> = Vec::new();
     match env.get("CAPIBA_SALT") {
-        Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SALT => {}
+        Some(v) if !is_insecure_secret_value(&v, DEFAULT_DEV_SALT) => {}
         _ => problems.push("CAPIBA_SALT"),
     }
     if role.has_identity_db() {
         match env.get("CAPIBA_IDENTITY_PEPPER") {
             Some(v)
-                if !v.trim().is_empty()
-                    && v.trim() != DEFAULT_DEV_IDENTITY_PEPPER
+                if !is_insecure_secret_value(&v, DEFAULT_DEV_IDENTITY_PEPPER)
                     && v.trim() != DEFAULT_DEV_SALT => {}
             _ => problems.push("CAPIBA_IDENTITY_PEPPER"),
         }
     }
     match env.get("CAPIBA_SIGNING_SEED") {
-        Some(v) if !v.trim().is_empty() && v.trim() != DEFAULT_DEV_SIGNING_SEED => {}
+        Some(v) if !is_insecure_secret_value(&v, DEFAULT_DEV_SIGNING_SEED) => {}
         _ => problems.push("CAPIBA_SIGNING_SEED"),
     }
 
@@ -1380,5 +1389,15 @@ mod tests {
             strong_secrets_prefix()
         ));
         assert!(validate_startup_secrets("0.0.0.0:8080", &valid_fed).is_ok());
+
+        let placeholder_pepper = EnvSource::parse(
+            "CAPIBA_SALT=1234567890abcdef1234\nCAPIBA_IDENTITY_PEPPER=change-me-in-production-replace-with-64-hex-chars-pepper\nCAPIBA_SIGNING_SEED=fedcba0987654321fedcba0987654321",
+        );
+        assert!(validate_startup_secrets("0.0.0.0:8080", &placeholder_pepper).is_err());
+
+        let short_seed = EnvSource::parse(
+            "CAPIBA_SALT=1234567890abcdef1234\nCAPIBA_IDENTITY_PEPPER=abcdef0123456789abcdef0123456789\nCAPIBA_SIGNING_SEED=too-short",
+        );
+        assert!(validate_startup_secrets("0.0.0.0:8080", &short_seed).is_err());
     }
 }

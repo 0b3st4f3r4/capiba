@@ -7,6 +7,7 @@ pub mod csv;
 pub mod dbc;
 pub mod hash;
 pub mod http;
+pub mod privacy;
 pub mod provenance;
 pub mod xlsx;
 pub mod zip;

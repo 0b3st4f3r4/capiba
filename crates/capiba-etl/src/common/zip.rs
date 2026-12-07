@@ -8,6 +8,10 @@ use std::path::Path;
 use capiba_store::error::{StoreError, StoreResult};
 use zip::ZipArchive;
 
+pub const MAX_ZIP_ENTRIES: usize = 4_096;
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
+
 /// Returns `true` when a ZIP entry path belongs to macOS resource-fork metadata.
 #[inline]
 pub fn is_macosx_metadata_entry(name: &str) -> bool {
@@ -17,13 +21,21 @@ pub fn is_macosx_metadata_entry(name: &str) -> bool {
         || name.ends_with("/__MACOSX")
 }
 
-/// Opens a [`ZipArchive`] from a seekable reader with contextual error reporting.
+/// Opens a [`ZipArchive`] from a seekable reader with contextual error reporting
+/// and entry-count bomb protection (`MAX_ZIP_ENTRIES`).
 pub fn open_zip_archive<R: Read + Seek>(
     reader: R,
     context: &str,
 ) -> StoreResult<ZipArchive<R>> {
-    ZipArchive::new(reader)
-        .map_err(|e| StoreError::BadRequest(format!("Invalid ZIP archive ({context}): {e}")))
+    let archive = ZipArchive::new(reader)
+        .map_err(|e| StoreError::BadRequest(format!("Invalid ZIP archive ({context}): {e}")))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(StoreError::BadRequest(format!(
+            "ZIP archive '{context}' exceeds maximum entries ({} > {MAX_ZIP_ENTRIES}).",
+            archive.len()
+        )));
+    }
+    Ok(archive)
 }
 
 /// Opens a [`ZipArchive`] from a filesystem path with contextual error reporting.
@@ -84,34 +96,72 @@ where
     None
 }
 
-/// Reads an archive entry into a UTF-8 `String`.
+/// Reads an archive entry into a UTF-8 `String` up to `max_bytes`, checking declared
+/// size, compression ratio, and actual decompressed byte count.
+pub fn read_zip_entry_to_string_bounded<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_name: &str,
+    max_bytes: u64,
+) -> StoreResult<String> {
+    let raw = read_zip_entry_bytes_bounded(archive, entry_name, max_bytes)?;
+    String::from_utf8(raw).map_err(|e| {
+        StoreError::BadRequest(format!("ZIP entry '{entry_name}' is not valid UTF-8: {e}"))
+    })
+}
+
+/// Reads an archive entry into a UTF-8 `String` bounded by [`MAX_ZIP_ENTRY_BYTES`].
 pub fn read_zip_entry_to_string<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     entry_name: &str,
 ) -> StoreResult<String> {
-    let mut file = archive.by_name(entry_name).map_err(|e| {
+    read_zip_entry_to_string_bounded(archive, entry_name, MAX_ZIP_ENTRY_BYTES)
+}
+
+/// Reads an archive entry into raw bytes up to `max_bytes`, defending against zip bombs
+/// and spoofed central-directory sizes via bounded `Read::take`.
+pub fn read_zip_entry_bytes_bounded<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_name: &str,
+    max_bytes: u64,
+) -> StoreResult<Vec<u8>> {
+    let file = archive.by_name(entry_name).map_err(|e| {
         StoreError::BadRequest(format!("Failed to open ZIP entry '{entry_name}': {e}"))
     })?;
-    let mut out = String::new();
-    file.read_to_string(&mut out).map_err(|e| {
-        StoreError::BadRequest(format!("Failed to read ZIP entry '{entry_name}': {e}"))
+    let declared_size = file.size();
+    let compressed_size = file.compressed_size();
+    if declared_size > max_bytes {
+        return Err(StoreError::BadRequest(format!(
+            "ZIP entry '{entry_name}' exceeds maximum size ({declared_size} > {max_bytes} bytes)."
+        )));
+    }
+    if declared_size > 10 * 1024 * 1024
+        && compressed_size > 0
+        && (declared_size / compressed_size) > MAX_ZIP_COMPRESSION_RATIO
+    {
+        return Err(StoreError::BadRequest(format!(
+            "ZIP entry '{entry_name}' rejected by anti-zip-bomb ratio guard ({declared_size}/{compressed_size} > {MAX_ZIP_COMPRESSION_RATIO}x)."
+        )));
+    }
+
+    let mut out = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut out).map_err(|e| {
+        StoreError::BadRequest(format!("Failed to extract ZIP entry '{entry_name}': {e}"))
     })?;
+    if (out.len() as u64) > max_bytes {
+        return Err(StoreError::BadRequest(format!(
+            "ZIP entry '{entry_name}' decompressed payload exceeded maximum size ({max_bytes} bytes)."
+        )));
+    }
     Ok(out)
 }
 
-/// Reads an archive entry into raw bytes.
+/// Reads an archive entry into raw bytes bounded by [`MAX_ZIP_ENTRY_BYTES`].
 pub fn read_zip_entry_bytes<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     entry_name: &str,
 ) -> StoreResult<Vec<u8>> {
-    let mut file = archive.by_name(entry_name).map_err(|e| {
-        StoreError::BadRequest(format!("Failed to open ZIP entry '{entry_name}': {e}"))
-    })?;
-    let mut out = Vec::new();
-    file.read_to_end(&mut out).map_err(|e| {
-        StoreError::BadRequest(format!("Failed to extract ZIP entry '{entry_name}': {e}"))
-    })?;
-    Ok(out)
+    read_zip_entry_bytes_bounded(archive, entry_name, MAX_ZIP_ENTRY_BYTES)
 }
 
 #[cfg(test)]
@@ -146,6 +196,27 @@ mod tests {
         assert_eq!(
             read_zip_entry_to_string(&mut archive, "nested/data.csv").unwrap(),
             "ok"
+        );
+    }
+
+    #[test]
+    fn bounded_zip_readers_reject_oversized_entries() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("big.txt", opts).unwrap();
+            zw.write_all(&[b'a'; 64]).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut archive = open_zip_archive(Cursor::new(buf.into_inner()), "bomb-test").unwrap();
+        assert!(read_zip_entry_bytes_bounded(&mut archive, "big.txt", 32).is_err());
+        assert!(read_zip_entry_to_string_bounded(&mut archive, "big.txt", 32).is_err());
+        assert_eq!(
+            read_zip_entry_bytes_bounded(&mut archive, "big.txt", 64)
+                .unwrap()
+                .len(),
+            64
         );
     }
 }

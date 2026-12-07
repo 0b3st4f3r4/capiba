@@ -1,0 +1,46 @@
+# Configuração Litestream v0.3 com cifragem client-side `age:` — S3 Nacional (Zero-Knowledge Object Storage)
+#
+# Compatível com Magalu Cloud Object Storage / SaveInCloud Storin / S3-compatível.
+# Exige:
+#   - CAPIBA_LITESTREAM_AGE_RECIPIENT (chave pública `age1...`)
+#   - CAPIBA_LITESTREAM_AGE_IDENTITY (chave privada `AGE-SECRET-KEY-1...`, injetada via Secret)
+#   - LITESTREAM_ACCESS_KEY_ID / LITESTREAM_SECRET_ACCESS_KEY
+
+dbs:
+  - path: ${CAPIBA_DB_PATH}
+    replicas:
+      - type: s3
+        bucket: ${CAPIBA_LITESTREAM_S3_BUCKET}
+        path: ${CAPIBA_LITESTREAM_S3_PREFIX}/capiba_brasil.db
+        endpoint: ${CAPIBA_LITESTREAM_S3_ENDPOINT}
+        region: ${CAPIBA_LITESTREAM_S3_REGION}
+        force-path-style: true
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h
+        retention-check-interval: 1h
+        validation-interval: 12h
+        age:
+          identities:
+            - ${CAPIBA_LITESTREAM_AGE_IDENTITY}
+          recipients:
+            - ${CAPIBA_LITESTREAM_AGE_RECIPIENT}
+
+  - path: ${CAPIBA_IDENTITY_DB_PATH}
+    replicas:
+      - type: s3
+        bucket: ${CAPIBA_LITESTREAM_S3_BUCKET}
+        path: ${CAPIBA_LITESTREAM_S3_PREFIX}/capiba_identity.db
+        endpoint: ${CAPIBA_LITESTREAM_S3_ENDPOINT}
+        region: ${CAPIBA_LITESTREAM_S3_REGION}
+        force-path-style: true
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h
+        retention-check-interval: 1h
+        validation-interval: 12h
+        age:
+          identities:
+            - ${CAPIBA_LITESTREAM_AGE_IDENTITY}
+          recipients:
+            - ${CAPIBA_LITESTREAM_AGE_RECIPIENT}
