@@ -497,7 +497,10 @@ fn read_all_csvs_from_zip(zip_path: &Path) -> StoreResult<Vec<Vec<u8>>> {
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP CGU: {e}")))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP CGU inválido: {e}")))?
+            .into_owned();
         if entry.is_dir() || name.starts_with("__MACOSX/") {
             continue;
         }

@@ -976,7 +976,7 @@ fn find_cnes_zip_entry(archive: &mut zip::ZipArchive<File>, prefix: &str) -> Opt
     (0..archive.len())
         .filter_map(|i| {
             let e = archive.by_index(i).ok()?;
-            let name = e.name().to_ascii_lowercase();
+            let name = e.name().ok()?.to_ascii_lowercase();
             let base = name.rsplit('/').next().unwrap_or(&name);
             (base.starts_with(&p_low) && base.ends_with(".csv")).then_some((i, e.size()))
         })

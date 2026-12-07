@@ -2150,14 +2150,13 @@ fn read_inner_xlsx_from_zip(
     let needle_low = filename_needle.to_ascii_lowercase();
     let mut entry_name = None;
     for i in 0..outer.len() {
-        if let Ok(e) = outer.by_index(i) {
-            let name = e.name().to_owned();
-            if name.to_ascii_lowercase().contains(&needle_low)
-                && name.to_ascii_lowercase().ends_with(".xlsx")
-            {
-                entry_name = Some(name);
-                break;
-            }
+        if let Ok(e) = outer.by_index(i)
+            && let Ok(name) = e.name().map(|n| n.into_owned())
+            && name.to_ascii_lowercase().contains(&needle_low)
+            && name.to_ascii_lowercase().ends_with(".xlsx")
+        {
+            entry_name = Some(name);
+            break;
         }
     }
     let Some(target) = entry_name else {

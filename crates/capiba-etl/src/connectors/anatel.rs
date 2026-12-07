@@ -104,7 +104,9 @@ pub(crate) fn select_latest_anatel_zip_entry(
         let Ok(file) = archive.by_index(i) else {
             continue;
         };
-        let name = file.name().to_owned();
+        let Ok(name) = file.name().map(|n| n.into_owned()) else {
+            continue;
+        };
         let low = name.to_ascii_lowercase();
         if !low.ends_with(".csv")
             || !low.contains(&needle_low)

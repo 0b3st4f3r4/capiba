@@ -1015,7 +1015,10 @@ pub(crate) fn stream_tce_rs_contrato_zip_summary(
         if entry.is_dir() {
             continue;
         }
-        let fname = entry.name().to_ascii_lowercase();
+        let fname = entry
+            .name()
+            .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP TCE-RS inválido: {e}")))?
+            .to_ascii_lowercase();
         // Processa apenas `contrato.csv` (evita ler `pessoas.csv` ou `responsavel_con.csv` com CPFs)
         if !fname.ends_with("contrato.csv") {
             continue;

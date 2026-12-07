@@ -219,11 +219,12 @@ fn parse_worksheet_rows(sheet_xml: &str, shared_strings: &[String]) -> Vec<Vec<S
 fn find_first_sheet_name<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
     let mut sheet_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
-        if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_owned();
-            if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
-                sheet_names.push(name);
-            }
+        if let Ok(file) = archive.by_index(i)
+            && let Ok(name) = file.name().map(|n| n.into_owned())
+            && name.starts_with("xl/worksheets/sheet")
+            && name.ends_with(".xml")
+        {
+            sheet_names.push(name);
         }
     }
     sheet_names.sort();

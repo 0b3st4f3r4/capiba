@@ -426,7 +426,10 @@ pub async fn sync_sipia_cts_db(
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP SIPIA: {e}")))?;
-            let nm = entry.name().to_lowercase();
+            let nm = entry
+                .name()
+                .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP SIPIA inválido: {e}")))?
+                .to_lowercase();
             if nm.ends_with(".csv") {
                 collected.extend(parse_sipia_csv_reader(entry)?);
             } else if nm.ends_with(".json") {

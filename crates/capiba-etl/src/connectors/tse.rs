@@ -491,11 +491,12 @@ fn select_zip_csv_entries(
 ) -> Vec<String> {
     let mut all_csv: Vec<String> = Vec::new();
     for i in 0..archive.len() {
-        if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_owned();
-            if name.to_ascii_lowercase().ends_with(".csv") && !name.contains("__MACOSX") {
-                all_csv.push(name);
-            }
+        if let Ok(file) = archive.by_index(i)
+            && let Ok(name) = file.name().map(|n| n.into_owned())
+            && name.to_ascii_lowercase().ends_with(".csv")
+            && !name.contains("__MACOSX")
+        {
+            all_csv.push(name);
         }
     }
     all_csv.sort();
@@ -2502,8 +2503,9 @@ fn select_accounts_zip_csv_entries(
 ) -> Vec<String> {
     let mut all_csv: Vec<String> = Vec::new();
     for i in 0..archive.len() {
-        if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_owned();
+        if let Ok(file) = archive.by_index(i)
+            && let Ok(name) = file.name().map(|n| n.into_owned())
+        {
             let low = name.to_ascii_lowercase();
             if low.ends_with(".csv")
                 && !name.contains("__MACOSX")
@@ -2515,11 +2517,12 @@ fn select_accounts_zip_csv_entries(
     }
     if all_csv.is_empty() {
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                let name = file.name().to_owned();
-                if name.to_ascii_lowercase().ends_with(".csv") && !name.contains("__MACOSX") {
-                    all_csv.push(name);
-                }
+            if let Ok(file) = archive.by_index(i)
+                && let Ok(name) = file.name().map(|n| n.into_owned())
+                && name.to_ascii_lowercase().ends_with(".csv")
+                && !name.contains("__MACOSX")
+            {
+                all_csv.push(name);
             }
         }
     }

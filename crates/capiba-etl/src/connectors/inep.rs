@@ -741,7 +741,7 @@ pub async fn sync_inep_schools_db(
             let csv_idx = (0..archive.len())
                 .filter_map(|i| {
                     let entry = archive.by_index(i).ok()?;
-                    let name_low = entry.name().to_lowercase();
+                    let name_low = entry.name().ok()?.to_lowercase();
                     if !name_low.ends_with(".csv") {
                         return None;
                     }

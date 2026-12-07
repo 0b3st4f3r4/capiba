@@ -683,7 +683,10 @@ pub async fn sync_falabr_ouvidorias_db(
         let entry = archive
             .by_index(idx)
             .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP Fala.BR: {e}")))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP Fala.BR inválido: {e}")))?
+            .into_owned();
         if !name.to_ascii_lowercase().ends_with(".csv") {
             continue;
         }
@@ -2059,7 +2062,11 @@ async fn sync_falabr_lai_with_raw_dir_db(
             let entry = archive.by_index(idx).map_err(|e| {
                 StoreError::BadRequest(format!("Erro entrada ZIP Fala.BR LAI: {e}"))
             })?;
-            let name_low = entry.name().to_ascii_lowercase();
+            let entry_name = entry
+                .name()
+                .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP Fala.BR LAI inválido: {e}")))?
+                .into_owned();
+            let name_low = entry_name.to_ascii_lowercase();
             // Lê exclusivamente `*_Pedidos_csv_*.csv`, ignorando `Solicitantes*` (demográficos),
             // `PedidosLinkArquivo*` e `Recursos*`.
             if !name_low.ends_with(".csv")
@@ -2070,7 +2077,7 @@ async fn sync_falabr_lai_with_raw_dir_db(
             {
                 continue;
             }
-            let fallback_yr = extract_year_from_filename(entry.name()).or(Some(yr));
+            let fallback_yr = extract_year_from_filename(&entry_name).or(Some(yr));
             let reader = BufReader::with_capacity(64 * 1024, entry);
             let (rows, mun_rows, fed_rows) = stream_parse_falabr_lai_csv(
                 reader,

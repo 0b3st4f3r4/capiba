@@ -326,7 +326,12 @@ fn process_inep_zip_file(
     let mut outer = zip::ZipArchive::new(f)
         .map_err(|e| StoreError::BadRequest(format!("ZIP INEP inválido: {e}")))?;
     let xlsx_name = (0..outer.len())
-        .filter_map(|i| outer.by_index(i).ok().map(|e| e.name().to_owned()))
+        .filter_map(|i| {
+            outer
+                .by_index(i)
+                .ok()
+                .and_then(|e| e.name().ok().map(|n| n.into_owned()))
+        })
         .find(|n| {
             let low = n.to_ascii_lowercase();
             low.ends_with(".xlsx") && !low.contains("__macosx")

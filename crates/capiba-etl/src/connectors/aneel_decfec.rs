@@ -473,7 +473,12 @@ pub(crate) fn persist_aneel_decfec_from_files_db(
     let mut archive = zip::ZipArchive::new(zf)
         .map_err(|e| StoreError::BadRequest(format!("ZIP ANEEL inválido: {e}")))?;
     let csv_name = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_owned()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .find(|n| n.to_ascii_lowercase().ends_with(".csv"))
         .ok_or_else(|| StoreError::BadRequest(String::from("Nenhum CSV dentro do ZIP ANEEL.")))?;
     let csv_entry = archive

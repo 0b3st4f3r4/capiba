@@ -1270,7 +1270,10 @@ pub(crate) fn stream_pgfn_zip_into_stats(
         if entry.is_dir() {
             continue;
         }
-        let name_low = entry.name().to_ascii_lowercase();
+        let name_low = entry
+            .name()
+            .map_err(|e| StoreError::BadRequest(format!("Nome de entrada ZIP PGFN inválido: {e}")))?
+            .to_ascii_lowercase();
         if !name_low.ends_with(".csv") && !name_low.ends_with(".txt") {
             continue;
         }

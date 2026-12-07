@@ -375,7 +375,10 @@ fn extract_and_verify_entry(
         let _ = fs::remove_file(&part_path);
         return Err(StoreError::Crypto(format!(
             "Checksum/tamanho inválido para '{}': esperado {expected_sha256} ({expected_size}B), obtido {actual_sha} ({actual_size}B).",
-            entry.name()
+            entry
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| dest_path.display().to_string())
         )));
     }
 
