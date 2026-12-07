@@ -46,3 +46,42 @@
 - **`cnes.rs:80-145, 871-918, 1115-1308` (`[P1]`):** o filtro atual descarta `CONCLA 2xxx` conveniado ao SUS, amputando leitos/UTI contratados — mas liberar `2xxx` sem filtro inflaria clínicas privadas para `"ubs"`; arbitrada a esfera `"private_sus_contracted"` com critério restrito (`qt_sus > 0` ou vínculo SUS em `{5,7,20,21,36,39,62,70,73}`, vedando `tp_unidade == 22` e vedando mapeamento para `"ubs"`).
 - **`facility_geo.rs:550-635` & `suas.rs:34-84, 360-402` (`[P2]`):** expor contadores de coordenadas ausentes/inválidas sem sobrescrever `updated_at` nem coagir unidades desconhecidas para `"CRAS"`.
 - **Oportunidades Zero-PII (`Fase 7B`):** *Censo SUAS Unidades de Acolhimento* (`P1`, estritamente municipal sem geocodificação de abrigos sigilosos), *IBGE Censo 2022 Domicílios Coletivos* (`P2`, fora de `populacao_total`) e *SENAPPEN SISDEPEN* (`P2`, com rótulo explícito de município-sede do estabelecimento); *CNJ SNA* **podado** por mismatch comarca $\ne$ `ibge7` e risco Zero-PII em células pequenas ($n < 5$).
+
+---
+
+## Unidade VII.2 — `Cap. 94` (*Yesterday's Crosswind in the String*)
+
+**Foco estocológico:** $T_2 \oplus T_3 \oplus T_4 \oplus T_5$ · horizonte $t \in (t_{\mathrm{disp}}, t_0)$ · *pushforward* não-compensatório ($R_t, O_t, Q_t, W_{\mathrm{allostatic},t}, \Theta_{\mathrm{basin},t}$), quarentena de bandas invertidas ($L > U$, Stoye `94:53`), viés de suporte / truncamento *anti-Gettier* (`94:57-82`) e limites exatos de Manski vs. contrafactuais sintéticos (`94:95-106`).
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#324`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u2_cap94_stoch_reader.md`
+- Claude (`@capiba-architect`, `#325`; `@cross-verifier`, `#327`): `scratch/parte7_u2_cap94_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u2_cap94_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u2_cap94_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Recusa Stage-1 de extensões invertidas e exaustão (`capiba-stoch/src/core/accept.rs:4-7, 257` & `math/mod.rs:166-170`):** o núcleo estocológico recusa `L > U`, `R_res < 0` e `C <= 0`, impedindo que intervalos invertidos sejam promovidos ao interior admissível (`94:39`).
+2. **Guarda de censura à direita de Peterson (`capiba-core/src/reputation.rs:269-286`, `DEC-075`):** protege sinais dentro do SLA contra `Collapse` prematuro e impede `Interior` sem resposta material oficial.
+3. **Desgaste alostático e *pushforward* longitudinal (`capiba-federation/src/governance.rs:473-624`, `capiba-lakehouse/src/iceberg.rs:946-1110`):** `AllostaticCareLedger` persiste $W_{\mathrm{allostatic},t}$ em `CustodyLedger`, enquanto a dobra Iceberg preserva `trajectory_hiatus_years`, `fiscal_liquidity_deficit`, guarda de colapso provisório e `theta_basin_ppm` ex-post fora da tríade.
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero inversor paramétrico de Pareto truncado ($(\alpha, y_0, y_{\mathrm{cens}})$) ou motor de alavancagem Kelly (`f*`, `f_0`, `f_solv`, `94:67-93`) em runtime:** dados municipais públicos não operam como difusão contínua de portfólio.
+2. **Zero injeção online de tempestades contrafactuais sintéticas ($\varepsilon_{\mathrm{cf}}, y_{\mathrm{cf}}$) ou DRO Wasserstein-1/$\phi$-divergência (`94:95-106`):** violaria o invariante *Zero Dado Sintético* se misturado a escores públicos.
+3. **Zero estimador pseudoverdadeiro $\theta^\ast$ de Stoye (`94:53`) e zero otimizador monetário $p^\ast_{\mathrm{CL}}(L_{\mathrm{affected}})$ (`94:51`, `DEC-013`).**
+4. **Podada a interpolação de hiatos em `iceberg.rs:1054-1071`:** arbitragem verificou que `br-pe-gap` (`iceberg.rs:2516-2539`, `P2-4B2`) asserziona explicitamente que hiatos (`2020->2024`) não sintetizam `liquidity_tail_ruin_risk`.
+
+### Lente 3 — O que avançamos no Capiba (`DEC-157` + espelho `DEC-158` para Wave 7, módulos limpos)
+1. **`[P1]` Quarentena de bandas invertidas em `evaluate_triad_bands` (`crates/capiba-core/src/reputation.rs:448-487` × `official_index.rs:1134-1174`):**
+   - Detectar `lo_ppm > hi_ppm`, expor `inverted_axes: Vec<&'static str>`, forçar `binding_axis_inconclusive = true` e `min_lo_ppm = None, min_hi_ppm = None` quando `!inverted_axes.is_empty()`, preservando `independently_breached_axes` e incluindo eixos invertidos em `tied_or_overlapping_axes` (+ teste unitário `lo_ppm > hi_ppm`). Verificado em `official_index.rs:1162-1226` que `None` não infla `base_outcome_ppm`/`final_score_ppm` (refutando o receio `C3` do DeepSeek).
+2. **`[P1 — redesenho aditivo evitando regressão C1/C2]` Transparência de censura de suporte em `diagnostics.rs:545-655` (`MurphyBrierReport`):**
+   - Manter `beats_climatology` intacto (preserva o teste `n = 8` em `diagnostics.rs:1010-1019` e impede travamento permanente quando `public_contracts.updated_at` cresce em refreshes rotineiros de `lakehouse_sync.rs:2642`), adicionando campos aditivos em `i128` sobre `n + excl >= 1`: `excluded_share_ppm`, `brier_manski_lower_ppm`, `brier_manski_upper_ppm` e `support_censoring_warning = lookahead_excluded_n > 0 && excluded_share_ppm >= 200_000`.
+3. **`[P2 — escopado apenas a lakehouse_sync.rs:1268]` Exposição assinada de super-empenho no fallback LOA:**
+   - Remover `.max(0)` usando diferença assinada `((i128::from(loa_auth) - i128::from(loa_comm)) / 100) as i64` para expor `loa_comm > loa_auth` como `fiscal_liquidity_deficit = true` (preservando `br-pe-crossyr` `:3616` e mantendo `iceberg.rs:1054-1071` intocado).
+4. **`[P2-DOC]` Sincronia de rustdoc em `crates/capiba-stoch/src/core/step.rs:88-90`:** atualizar o comentário do módulo em espelho com `stochology` (`DEC-158`) para refletir `gov_corrupt` verificado antes de `Incomplete`/`reopen_sealed`.
+
+### Lente 4 — O que questionamos e enfileiramos no `stochology` (`DEC-158`)
+1. **`book-src/94-yesterdays-crosswind-in-the-string.md` 100% `KEEP-CLEAN`:** oráculos CI (`check_style_and_citations`, `check_crossrefs`, `check_notation`, `check_symbolic_math` 13/13) aprovados e ataques `A1`–`A6` do DeepSeek 100% refutados contra o texto em `#327` (`X = g_gross - Y`, `W_0 = 1`, guarda literal `y_max > g_gross - r` em `94:87`, clamp `m_{vital,2} = 0` em `94:42`, $\varepsilon_{\mathrm{cf}}$ externo em `94:103` e pesos $\sigma$ de Stoye em `94:53`).
+2. **`[P2-DOC]` `crates/stoch-core/src/step.rs:88-90` (espelhado em `capiba-stoch`):** atualizar rustdoc defasado (`"incomplete instrumentation quarantines, followed by channel integrity"`) após `664e136c` ter movido `gov_corrupt` (`:165-169`) para antes de `Incomplete`/`reopen_sealed`.
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §2, `DEC-159`)
+- **Fase 7A:** `infodengue.rs:130-165, 316-370` (`[P1]` persistir acumulado anual sem cauda provisória + pico anual `1..=4` + snapshot semanal separado e validar `min <= max`), `registro_civil.rs:4-9, 44-59, 336-360` (`[P1]` `parse_sidra_count_value` mapeando `"-"` -> `Some(0.0)` estritamente para contagens, mantendo `".."/"..."/"X"` -> `None`), `anatel.rs:251-265` (`[P2]` último `(yr, mes)` por município com `reference_period = "YYYY-MM"` e `is_provisional = 1`, sem limiar mágico `80%`).
+- **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **STN `SADIPEM/PVL`** (`[P1]`, selo lateral proibido de somar com SICONFI RGF DCL / `reserve_i64`), **IBGE `PAM 5457`** (`[P2]`, `area_plantada > 0`, última safra `is_provisional = 1`, fora de `s_vital_ppm`) e **BACEN `SICOR/PROAGRO`** (`[P3 — opcional]`, estritamente auditoria cruzada `T3×T6` contra `S2iD`+`PAM`, vedado em `m_vital`/solvência pública).

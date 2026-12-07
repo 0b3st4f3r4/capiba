@@ -47,3 +47,40 @@
 
 4. **`[PODA EXPLÍCITA — NÃO COLETAR]` CNJ `SNA` (Sistema Nacional de Adoção e Acolhimento)**
    - **Motivo:** Granularidade por **comarca judiciária** ($\ne$ `ibge7`, exigindo partição jurisdicional frágil) combinada com contagens pequenas ($n < 5$) que elevam o risco de reidentificação indireta (Zero-PII) de crianças e adolescentes; o estoque municipal seguro de acolhimento já é coberto com `ibge7` nativo pelo **Censo SUAS: Unidades de Acolhimento**.
+
+---
+
+## §2 — Unidade VII.2 (`Cap. 94`: Viés de Suporte, Truncamento & *Pushforward* Fiscal/Climático)
+
+### Fase 7A — Bugs em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P1 | Apagamento de Pico & Intervalo Invertido]` `crates/capiba-etl/src/connectors/infodengue.rs:130-165, 316-370`**
+   - **Achado:** O conector já decodifica `SE = YYYYWW` (sem bug `%Y-%W`) e marca as 4 últimas semanas com `is_provisional` (`:161-164`), mas `:316-319` reduz as 52 semanas do ano à **última semana (`W52`/provisória)** via `snapshots_by_year.insert(pt.reference_year, pt)`, apagando o pico epidêmico e o acumulado anual sob revisão retroativa; além disso, `:139-140` não valida `casos_est_min <= casos_est_max`.
+   - **Correção especificada:**
+     - Persistir acumulado anual observado (excluindo a cauda provisória em safras fechadas) e pico anual de nível de alerta (`1..=4`, `ScaleKind::Ordinal`), mantendo o snapshot semanal mais recente em chave separada;
+     - Rejeitar ou marcar em quarentena séries/pontos com `casos_est_min > casos_est_max`.
+
+2. **`[P1 | Falsa Censura à Esquerda de Zeros Absolutos SIDRA]` `crates/capiba-etl/src/connectors/registro_civil.rs:4-9, 44-59, 336-360`**
+   - **Achado:** O conector consome exclusivamente 3 contagens SIDRA (`2609/217` nascidos vivos, `2684/223` óbitos totais e infantis `< 1a`, com proteção `births >= 100.0` em `:351`), mas `:49-51` descarta `"-"` (zero absoluto na convenção oficial do IBGE SIDRA) como `None` junto com `".."`, `"..."` e `"X"`, ocultando municípios que mediram `0` óbitos infantis.
+   - **Cuidado contra regressão (`E2`):** `"-"` significa zero absoluto apenas em colunas de **contagem** — nunca aplicar zero-fill em colunas de taxa/proporção (onde `"-"` indica não aplicável) e proteger eventuais razões YoY contra divisão por zero (`y_prev > 0`).
+   - **Correção especificada:** Introduzir helper explícito `parse_sidra_count_value` mapeando `"-"` para `Some(0.0)` (`MeasuredZero`) **estritamente para contagens**, mantendo `".."` / `"..."` / `"X"` como `None`.
+
+3. **`[P2 | Descarte de Municípios Defasados por Competência Parcial]` `crates/capiba-etl/src/connectors/anatel.rs:251-265`**
+   - **Achado:** No formato longo, `by_ym_ibge.remove(&best_ym)` elimina 100% dos municípios cujas operadoras só reportaram `best_ym - 1` assim que uma única linha publica um mês mais recente parcial.
+   - **Correção especificada:** Sem limiar mágico (`80%` rejeitado na arbitragem por introduzir viés seletivo contra municípios pequenos/remotos); resolver o último `(yr, mes)` reportado **por município** dentro do ano, gravando `reference_period = "YYYY-MM"` e `is_provisional = 1` nas competências parciais/defasadas.
+
+### Fase 7B — Oportunidades de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1]` STN / Tesouro Transparente — `SADIPEM / PVL` (Pleitos de Operações de Crédito e Garantias)**
+   - **Acesso:** JSON aberto sem chave (`apidatalake.tesouro.gov.br/ords/sadipem/tt/pvl`), chave nativa `cod_ibge` (`ibge7`), Zero-PII.
+   - **Valor estocológico:** Captura o *pipeline* de obrigações de crédito, garantias da União, AROs e pleitos **indeferidos/arquivados** antes do vencimento financeiro (`94:29`).
+   - **Regra obrigatória de isolamento:** **PROIBIDO** somar ou fundir com `SICONFI RGF DCL` ou `reserve_i64` (evitar dupla contagem e mismatch mensal × quadrimestral); gravar exclusivamente em selo diagnóstico lateral separando pleitos `deferidos` vs `indeferidos`.
+
+2. **`[P2]` IBGE — `PAM` (Produção Agrícola Municipal, SIDRA `agregados/5457`: Área Plantada × Área Colhida)**
+   - **Acesso:** API SIDRA aberta (`N6` `ibge7`, sem chave), Zero-PII.
+   - **Valor estocológico:** Mede perda física agrícola `(area_plantada - area_colhida) / area_plantada` (guarda `area_plantada > 0`) nos 5.570 municípios, resgatando choques climáticos rurais onde não há pluviômetro (`94:19, 65`).
+   - **Regra de maturidade:** Marcar a última safra preliminar com `is_provisional = 1`, estritamente fora de `s_vital_ppm`.
+
+3. **`[P3 — opcional]` BACEN — `SICOR / PROAGRO` (API Olinda BCB)**
+   - **Acesso:** OData JSON aberto sem chave, agregado por `ibge7`, Zero-PII.
+   - **Escopo estritamente restrito:** Uso exclusivo para **auditoria cruzada `T3 × T6`** de indenizações atuariais rurais contra decretos autodeclarados do `S2iD` e perdas em `IBGE PAM` — **PROIBIDO** entrar em `m_vital` ou em indicadores de solvência pública municipal (crédito rural privado tem universo e defasagem alheios ao ente público).
