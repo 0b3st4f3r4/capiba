@@ -484,7 +484,7 @@ pub(crate) fn parse_cgu_cepim_csv(raw_bytes: &[u8]) -> Vec<CguSanctionRecord> {
     out
 }
 
-fn read_first_csv_from_zip(zip_path: &Path) -> StoreResult<Vec<u8>> {
+fn read_all_csvs_from_zip(zip_path: &Path) -> StoreResult<Vec<Vec<u8>>> {
     let f = File::open(zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
     let mut archive = zip::ZipArchive::new(f)
@@ -492,13 +492,38 @@ fn read_first_csv_from_zip(zip_path: &Path) -> StoreResult<Vec<u8>> {
     if archive.is_empty() {
         return Err(StoreError::BadRequest(format!("ZIP vazio: {}", zip_path.display())));
     }
-    let mut buf = Vec::new();
-    archive
-        .by_index(0)
-        .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP CGU: {e}")))?
-        .read_to_end(&mut buf)
-        .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV CGU: {e}")))?;
-    Ok(buf)
+    let mut csvs = Vec::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| StoreError::BadRequest(format!("Erro entrada ZIP CGU: {e}")))?;
+        let name = entry.name().to_owned();
+        if entry.is_dir() || name.starts_with("__MACOSX/") {
+            continue;
+        }
+        if !name.to_ascii_lowercase().ends_with(".csv") {
+            continue;
+        }
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| StoreError::BadRequest(format!("Erro leitura CSV CGU ({name}): {e}")))?;
+        csvs.push(buf);
+    }
+    if csvs.is_empty() {
+        return Err(StoreError::BadRequest(format!(
+            "Nenhum arquivo .csv encontrado em {}",
+            zip_path.display()
+        )));
+    }
+    Ok(csvs)
+}
+
+fn json_flag_is_true(meta_json: &str, key: &str) -> bool {
+    serde_json::from_str::<Value>(meta_json)
+        .ok()
+        .and_then(|v| v.get(key).and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 async fn download_cgu_registry_zip(
@@ -671,6 +696,19 @@ pub fn persist_cgu_sanctions_as_of_db(
     let mut sanctioned_count_by_terr: HashMap<String, HashSet<String>> = HashMap::new();
 
     db.in_transaction(|tx| {
+        let clear_overlay = json!({
+            "cgu_sanctioned": false,
+            "has_active_sanction": false,
+            "cgu_sanctions_count": 0,
+            "cgu_active_sanctions_count": 0,
+            "cgu_expired_sanctions_count": 0,
+            "cgu_suspended_sanctions_count": 0,
+            "cgu_sanctions": [],
+            "cgu_payload_sha256": payload_sha256,
+            "cgu_checked_at": &now,
+        })
+        .to_string();
+
         for (cid, cnpj_raw, existing_meta) in &contractors {
             let cnpj_14 = digits_only(cnpj_raw);
             if let Some(hits) = by_cnpj.get(&cnpj_14) {
@@ -692,6 +730,14 @@ pub fn persist_cgu_sanctions_as_of_db(
                             .insert(cid.clone());
                     }
                 }
+            } else if json_flag_is_true(existing_meta, "cgu_sanctioned")
+                || json_flag_is_true(existing_meta, "has_active_sanction")
+            {
+                let cleared = merge_json_objects(existing_meta, &clear_overlay);
+                tx.execute(
+                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(cleared), SqlParam::from(cid)],
+                )?;
             }
         }
 
@@ -714,6 +760,14 @@ pub fn persist_cgu_sanctions_as_of_db(
                         .or_default()
                         .insert(fid.clone());
                 }
+            } else if json_flag_is_true(existing_meta, "cgu_sanctioned")
+                || json_flag_is_true(existing_meta, "has_active_sanction")
+            {
+                let cleared = merge_json_objects(existing_meta, &clear_overlay);
+                tx.execute(
+                    "UPDATE public_facilities SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(cleared), SqlParam::from(fid)],
+                )?;
             }
         }
 
@@ -866,20 +920,78 @@ pub async fn sync_cgu_sancoes_db(
     let combined_hash = hash_multiple_files(&zip_paths)
         .unwrap_or_else(|_| sha256_hex(b"cgu_sancoes"));
 
-    let mut records = Vec::new();
-    let ceis_bytes = read_first_csv_from_zip(&zip_paths[0])?;
-    records.extend(parse_cgu_ceis_cnep_csv(&ceis_bytes, "CEIS"));
-    let cnep_bytes = read_first_csv_from_zip(&zip_paths[1])?;
-    records.extend(parse_cgu_ceis_cnep_csv(&cnep_bytes, "CNEP"));
-    let cepim_bytes = read_first_csv_from_zip(&zip_paths[2])?;
-    records.extend(parse_cgu_cepim_csv(&cepim_bytes));
+    let mut ceis_records = Vec::new();
+    for buf in read_all_csvs_from_zip(&zip_paths[0])? {
+        ceis_records.extend(parse_cgu_ceis_cnep_csv(&buf, "CEIS"));
+    }
+    let mut cnep_records = Vec::new();
+    for buf in read_all_csvs_from_zip(&zip_paths[1])? {
+        cnep_records.extend(parse_cgu_ceis_cnep_csv(&buf, "CNEP"));
+    }
+    let mut cepim_records = Vec::new();
+    for buf in read_all_csvs_from_zip(&zip_paths[2])? {
+        cepim_records.extend(parse_cgu_cepim_csv(&buf));
+    }
 
-    let mut rep = persist_cgu_sanctions_db(
-        db,
-        &records,
-        &combined_hash,
-        &format!("{CGU_PORTAL_BASE}/ceis"),
-    )?;
+    let ceis_cnt = ceis_records.len();
+    let cnep_cnt = cnep_records.len();
+    let cepim_cnt = cepim_records.len();
+
+    // Guarda T2: carga nacional incompleta não pode gravar `measured_zero` sobre os municípios.
+    let mut rep = if ceis_cnt == 0 || cnep_cnt == 0 || cepim_cnt == 0 {
+        let now = utc_now_iso();
+        let ref_year = now.get(..4).and_then(|s| s.parse::<i64>().ok()).unwrap_or(2026);
+        let source_url = format!("{CGU_PORTAL_BASE}/ceis");
+        let meta = ProvenanceMeta {
+            source_total_records: Some((ceis_cnt + cnep_cnt + cepim_cnt) as i64),
+            is_truncated: true,
+            reference_period: None,
+            is_provisional: true,
+            budget_basis: None,
+        };
+        db.in_transaction(|tx| {
+            upsert_data_provenance_with_meta_db(
+                tx,
+                "br",
+                "A",
+                "cgu_ceis_cnep_cepim",
+                "CGU / Portal da Transparência — CEIS, CNEP e CEPIM (PJ Antifraude)",
+                "source_unavailable",
+                Some(ref_year),
+                (ceis_cnt + cnep_cnt + cepim_cnt) as i64,
+                Some(&source_url),
+                Some(&combined_hash),
+                &format!(
+                    "Dump CGU incompleto/quebrado (CEIS={ceis_cnt}, CNEP={cnep_cnt}, CEPIM={cepim_cnt}): recusado measured_zero."
+                ),
+                &now,
+                &meta,
+            )
+        })?;
+        CguSanctionsSyncReport {
+            ceis_pj_records: ceis_cnt,
+            cnep_pj_records: cnep_cnt,
+            cepim_records: cepim_cnt,
+            ceaf_expulsions_total: 0,
+            unique_sanctioned_cnpjs: 0,
+            matched_contractors: 0,
+            matched_osc_facilities: 0,
+            territories_flagged: 0,
+            payload_sha256: Some(combined_hash.clone()),
+            source_url,
+        }
+    } else {
+        let mut records = Vec::with_capacity(ceis_cnt + cnep_cnt + cepim_cnt);
+        records.extend(ceis_records);
+        records.extend(cnep_records);
+        records.extend(cepim_records);
+        persist_cgu_sanctions_db(
+            db,
+            &records,
+            &combined_hash,
+            &format!("{CGU_PORTAL_BASE}/ceis"),
+        )?
+    };
 
     // CEAF (Expulsões de Servidores — Zero-PII agregado por UF/esfera)
     let ceaf_dest = cache_dir.join("ceaf.zip");
@@ -891,10 +1003,21 @@ pub async fn sync_cgu_sancoes_db(
         ceaf_ready = true;
     }
     if ceaf_ready
-        && let Ok(ceaf_bytes) = read_first_csv_from_zip(&ceaf_dest)
+        && let Ok(ceaf_csvs) = read_all_csvs_from_zip(&ceaf_dest)
     {
         let ceaf_sha = crate::common::hash::sha256_file(&ceaf_dest)
-            .unwrap_or_else(|_| sha256_hex(&ceaf_bytes));
+            .unwrap_or_else(|_| sha256_hex(&ceaf_csvs[0]));
+        let mut ceaf_bytes = Vec::new();
+        for (i, buf) in ceaf_csvs.iter().enumerate() {
+            if i == 0 {
+                ceaf_bytes.extend_from_slice(buf);
+            } else {
+                // Pula cabeçalho das partições adicionais.
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    ceaf_bytes.extend_from_slice(&buf[pos + 1..]);
+                }
+            }
+        }
         let ceaf_summary = parse_cgu_ceaf_csv_aggregated(&ceaf_bytes);
         let _ = persist_cgu_ceaf_summary_db(
             db,
@@ -1178,5 +1301,106 @@ mod tests {
             .get_i64(0)
             .unwrap();
         assert_eq!(stored_year, expected_year);
+    }
+
+    #[test]
+    fn multi_csv_zip_skips_readme_clears_stale_sanctions_and_guards_empty_dump() {
+        use std::io::Write;
+        let tmp_dir = std::env::temp_dir().join(format!("capiba-cgu-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cgu_dir = tmp_dir.join("cgu_sancoes");
+        std::fs::create_dir_all(&cgu_dir).expect("mkdir");
+
+        let write_zip = |path: &Path, entries: &[(&str, &str)]| {
+            let f = File::create(path).expect("zip create");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in entries {
+                zw.start_file(name, opts).expect("start file");
+                zw.write_all(body.as_bytes()).expect("write");
+            }
+            zw.finish().expect("finish");
+        };
+
+        // 1. Multi-CSV ZIP ignorando README.txt na posição 0
+        let test_zip = tmp_dir.join("multi.zip");
+        let csv_p1 = "\"CADASTRO\";\"CÓDIGO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME\";\"CATEGORIA\";\"DATA INÍCIO\";\"DATA FINAL\";\"ÓRGÃO\";\"UF\"\n\
+                      \"CEIS\";\"1\";\"J\";\"11.111.111/0001-11\";\"A\";\"IMP\";\"01/01/2025\";\"01/01/2028\";\"CGU\";\"PE\"\n";
+        let csv_p2 = "\"CADASTRO\";\"CÓDIGO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\";\"NOME\";\"CATEGORIA\";\"DATA INÍCIO\";\"DATA FINAL\";\"ÓRGÃO\";\"UF\"\n\
+                      \"CEIS\";\"2\";\"J\";\"22.222.222/0001-22\";\"B\";\"IMP\";\"01/01/2025\";\"01/01/2028\";\"CGU\";\"PE\"\n";
+        write_zip(&test_zip, &[("00_README.txt", "ignorar"), ("part1.csv", csv_p1), ("part2.csv", csv_p2)]);
+        let all_bufs = read_all_csvs_from_zip(&test_zip).expect("read all");
+        assert_eq!(all_bufs.len(), 2);
+
+        // 2. Reconciliação limpa cgu_sanctioned=true obsoleto em contractor e OSC ausentes do novo dump
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('ctr-stale', '11111111000111', 'Reabilitada Ltda', 'PNCP', '{\"cgu_sanctioned\":true,\"has_active_sanction\":true,\"tag\":\"keep\"}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_facilities (id, territory_id, facility_type, name, source_name, external_id, metadata_json, updated_at)
+                 VALUES ('osc-stale', 'br-pe-recife', 'osc', 'OSC Reabilitada', 'IPEA', '22222222000122', '{\"cgu_sanctioned\":true,\"has_active_sanction\":true}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        }).expect("seed");
+
+        let other_rec = CguSanctionRecord {
+            registry: String::from("CEIS"),
+            sanction_code: String::from("99"),
+            cnpj: String::from("99999999000199"),
+            entity_name: String::from("Outra PJ"),
+            category: String::from("IMP"),
+            start_date: Some(String::from("2025-01-01")),
+            end_date: Some(String::from("2028-01-01")),
+            sanctioning_organ: Some(String::from("CGU")),
+            uf: Some(String::from("DF")),
+            fine_cents: None,
+            situacao: None,
+            observacoes: None,
+        };
+        persist_cgu_sanctions_as_of_db(&db, &[other_rec], "sha-reconcile", "https://cgu", "2026-12-07")
+            .expect("reconcile");
+        let ctr_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM contractors WHERE id = 'ctr-stale'", &[])
+                .unwrap().unwrap().get_string(0).unwrap(),
+        ).unwrap();
+        assert_eq!(ctr_meta["cgu_sanctioned"].as_bool(), Some(false));
+        assert_eq!(ctr_meta["has_active_sanction"].as_bool(), Some(false));
+        assert_eq!(ctr_meta["tag"].as_str(), Some("keep"));
+
+        let osc_meta: Value = serde_json::from_str(
+            &db.query_opt("SELECT metadata_json FROM public_facilities WHERE id = 'osc-stale'", &[])
+                .unwrap().unwrap().get_string(0).unwrap(),
+        ).unwrap();
+        assert_eq!(osc_meta["cgu_sanctioned"].as_bool(), Some(false));
+        assert_eq!(osc_meta["has_active_sanction"].as_bool(), Some(false));
+
+        // 3. sync_cgu_sancoes_db recusa measured_zero quando CNEP está vazio
+        write_zip(&cgu_dir.join("ceis.zip"), &[("ceis.csv", csv_p1)]);
+        write_zip(&cgu_dir.join("cnep.zip"), &[("cnep.csv", "\"CADASTRO\";\"TIPO DE PESSOA\";\"CPF OU CNPJ DO SANCIONADO\"\n")]);
+        write_zip(&cgu_dir.join("cepim.zip"), &[("cepim.csv", "\"CNPJ ENTIDADE\";\"NOME ENTIDADE\"\n\"33.333.333/0001-33\";\"OSC\"\n")]);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rep = rt.block_on(sync_cgu_sancoes_db(&db, &tmp_dir, false)).expect("incomplete guard");
+        assert_eq!(rep.ceis_pj_records, 1);
+        assert_eq!(rep.cnep_pj_records, 0);
+        let st: String = db.query_opt(
+            "SELECT status FROM territory_data_provenance WHERE territory_id = 'br' AND source_code = 'cgu_ceis_cnep_cepim'",
+            &[],
+        ).unwrap().unwrap().get_string(0).unwrap();
+        assert_eq!(st, "source_unavailable");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

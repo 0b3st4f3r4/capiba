@@ -27,7 +27,10 @@ use crate::common::csv::{
 use crate::common::hash::{hash_multiple_files, sha256_file as sha256_file_streaming};
 use crate::common::http::build_http_client;
 use crate::common::provenance::BatchImportReport;
-use crate::common::{merge_json_objects, merge_official_channels_upsert_sql, scale_metric_x10000};
+use crate::common::{
+    checked_cents_to_x10000, checked_scale_non_negative_x10000, merge_json_objects,
+    merge_official_channels_upsert_sql,
+};
 use crate::connectors::camara::{
     CamaraDeputiesReport, ensure_federal_houses_db, sync_camara_deputies_2022_db,
 };
@@ -2728,8 +2731,43 @@ fn ingest_tse_accounts_stream_into_acc<R: BufRead>(
     Ok(())
 }
 
+fn repair_tse_polluted_contract_updated_at_tx(tx: &impl SqlExec) -> StoreResult<usize> {
+    let rows = tx.query_rows(
+        "SELECT id, start_date, updated_at
+         FROM public_contracts
+         WHERE metadata_json LIKE '%\"tse_contractor_campaign_match\":true%'
+           AND start_date IS NOT NULL
+           AND length(start_date) = 10",
+        &[],
+    )?;
+    let mut repaired = 0_usize;
+    for r in rows {
+        let id = r.get_string(0)?;
+        let start_date = r.get_string(1)?;
+        let updated_at = r.get_string(2)?;
+        let valid_date = start_date.as_bytes().get(4) == Some(&b'-')
+            && start_date.as_bytes().get(7) == Some(&b'-')
+            && start_date[0..4].bytes().all(|b| b.is_ascii_digit())
+            && start_date[5..7].bytes().all(|b| b.is_ascii_digit())
+            && start_date[8..10].bytes().all(|b| b.is_ascii_digit());
+        if !valid_date {
+            continue;
+        }
+        let restored = format!("{start_date}T00:00:00Z");
+        if updated_at.as_str() > restored.as_str() {
+            tx.execute(
+                "UPDATE public_contracts SET updated_at = ?1 WHERE id = ?2",
+                &[SqlParam::from(restored), SqlParam::from(id)],
+            )?;
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
+}
+
 /// Cruza doadores/fornecedores PJ de `prestacao_de_contas_eleitorais` contra `contractors`
-/// e `public_contracts` (enriquecendo `metadata_json` sem PII) e grava indicadores + proveniência.
+/// e `public_contracts` (enriquecendo `metadata_json` sem PII e preservando `updated_at`
+/// bitemporal para S3*) e grava indicadores + proveniência.
 pub fn persist_tse_accounts_crossref_db(
     tx: &impl SqlExec,
     acc: &TseAccountsAccumulator,
@@ -2738,6 +2776,7 @@ pub fn persist_tse_accounts_crossref_db(
     payload_sha256: &str,
     now: &str,
 ) -> StoreResult<TseAccountsCrossRefReport> {
+    let _repaired_s3_clocks = repair_tse_polluted_contract_updated_at_tx(tx)?;
     let contractors: Vec<(String, String, String)> = tx
         .query_rows(
             "SELECT id, cnpj, COALESCE(metadata_json, '{}') FROM contractors",
@@ -2831,13 +2870,14 @@ pub fn persist_tse_accounts_crossref_db(
                 "tse_supplier_total_cents": agg.supplier_cents,
                 "tse_cycles": cycles,
                 "tse_accounts_sha256": payload_sha256,
+                "tse_enriched_at": now,
             })
             .to_string();
             for (pc_id, pc_tid, pc_meta) in pc_list {
                 let pc_merged = merge_json_objects(pc_meta, &pc_overlay);
                 tx.execute(
-                    "UPDATE public_contracts SET metadata_json = ?1, updated_at = ?2 WHERE id = ?3",
-                    &[SqlParam::from(pc_merged), SqlParam::from(now), SqlParam::from(pc_id)],
+                    "UPDATE public_contracts SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(pc_merged), SqlParam::from(pc_id)],
                 )?;
                 contracts_updated += 1;
                 *matched_contracts_by_terr.entry(pc_tid.clone()).or_insert(0) += 1;
@@ -2845,97 +2885,122 @@ pub fn persist_tse_accounts_crossref_db(
         }
     }
 
+    let current_year = i64::from(chrono::Datelike::year(&chrono::Utc::now()));
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, is_provisional, reference_period, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'TSE Dados Abertos — Prestação de Contas (Zero-PII)', ?6, 0, ?7, ?8)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'TSE Dados Abertos — Prestação de Contas (Zero-PII)', ?6, ?7, ?8, ?9)
          ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
             metric_value_x10000 = EXCLUDED.metric_value_x10000,
             source_url = EXCLUDED.source_url,
+            is_provisional = EXCLUDED.is_provisional,
+            reference_period = EXCLUDED.reference_period,
             updated_at = EXCLUDED.updated_at";
 
     let mut territory_counts: HashMap<String, usize> = HashMap::new();
     for ((tid, yr), &(don_cents, sup_cents, pf_cnt)) in &acc.by_terr_year {
         let yr_str = yr.to_string();
+        let is_prov = i64::from(*yr >= current_year);
         let mut upserts = 0_usize;
         if don_cents > 0 {
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(tid),
-                    SqlParam::from("tse_doadores_pj_total_brl"),
-                    SqlParam::Int(scale_metric_x10000((don_cents as f64) / 100.0)),
-                    SqlParam::from("BRL"),
-                    SqlParam::Int(*yr),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&yr_str),
-                    SqlParam::from(now),
-                ],
-            )?;
-            upserts += 1;
+            if let Some(scaled) = checked_cents_to_x10000(i128::from(don_cents)) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tse_doadores_pj_total_brl"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("BRL"),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now),
+                    ],
+                )?;
+                upserts += 1;
+            } else {
+                eprintln!("WARN tse_doadores_pj_total_brl overflow em {tid} ({yr}): skipped");
+            }
         }
         if sup_cents > 0 {
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(tid),
-                    SqlParam::from("tse_fornecedores_pj_total_brl"),
-                    SqlParam::Int(scale_metric_x10000((sup_cents as f64) / 100.0)),
-                    SqlParam::from("BRL"),
-                    SqlParam::Int(*yr),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&yr_str),
-                    SqlParam::from(now),
-                ],
-            )?;
-            upserts += 1;
+            if let Some(scaled) = checked_cents_to_x10000(i128::from(sup_cents)) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tse_fornecedores_pj_total_brl"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("BRL"),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now),
+                    ],
+                )?;
+                upserts += 1;
+            } else {
+                eprintln!("WARN tse_fornecedores_pj_total_brl overflow em {tid} ({yr}): skipped");
+            }
         }
         if pf_cnt > 0 {
-            tx.execute(
-                ind_sql,
-                &[
-                    SqlParam::from(tid),
-                    SqlParam::from("tse_doadores_pf_mascarados_count"),
-                    SqlParam::Int(scale_metric_x10000(pf_cnt as f64)),
-                    SqlParam::from("registros"),
-                    SqlParam::Int(*yr),
-                    SqlParam::from(source_url),
-                    SqlParam::from(&yr_str),
-                    SqlParam::from(now),
-                ],
-            )?;
-            upserts += 1;
+            if let Some(scaled) = checked_scale_non_negative_x10000(pf_cnt as f64) {
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tse_doadores_pf_mascarados_count"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("registros"),
+                        SqlParam::Int(*yr),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now),
+                    ],
+                )?;
+                upserts += 1;
+            } else {
+                eprintln!("WARN tse_doadores_pf_mascarados_count overflow em {tid} ({yr}): skipped");
+            }
         }
         *territory_counts.entry(tid.clone()).or_insert(0) += upserts;
     }
 
     let def_yr_str = default_year.to_string();
+    let def_is_prov = i64::from(default_year >= current_year);
     for (tid, &cnt) in &matched_contracts_by_terr {
-        tx.execute(
-            ind_sql,
-            &[
-                SqlParam::from(tid),
-                SqlParam::from("tse_contratos_cruzados_campanha_count"),
-                SqlParam::Int(scale_metric_x10000(cnt as f64)),
-                SqlParam::from("contratos"),
-                SqlParam::Int(default_year),
-                SqlParam::from(source_url),
-                SqlParam::from(&def_yr_str),
-                SqlParam::from(now),
-            ],
-        )?;
+        if let Some(scaled) = checked_scale_non_negative_x10000(cnt as f64) {
+            tx.execute(
+                ind_sql,
+                &[
+                    SqlParam::from(tid),
+                    SqlParam::from("tse_contratos_cruzados_campanha_count"),
+                    SqlParam::Int(scaled),
+                    SqlParam::from("contratos"),
+                    SqlParam::Int(default_year),
+                    SqlParam::from(source_url),
+                    SqlParam::Int(def_is_prov),
+                    SqlParam::from(&def_yr_str),
+                    SqlParam::from(now),
+                ],
+            )?;
+        } else {
+            eprintln!("WARN tse_contratos_cruzados_campanha_count overflow em {tid} ({default_year}): skipped");
+        }
         *territory_counts.entry(tid.clone()).or_insert(0) += cnt;
     }
 
     let source_code = format!("tse_prestacao_contas_{default_year}");
-    let prov_meta = ProvenanceMeta {
-        source_total_records: Some(acc.rows_read as i64),
-        is_truncated: false,
-        reference_period: Some(&def_yr_str),
-        is_provisional: false,
-        budget_basis: None,
-    };
     for (tid, &cnt) in &territory_counts {
+        let prov_meta = ProvenanceMeta {
+            source_total_records: Some(cnt as i64),
+            is_truncated: false,
+            reference_period: Some(&def_yr_str),
+            is_provisional: default_year >= current_year,
+            budget_basis: None,
+        };
         upsert_data_provenance_with_meta_db(
             tx,
             tid,
@@ -3587,6 +3652,11 @@ mod tests {
             )
             .expect("contractor cnpj");
         let cnpj_digits = digits_only(&cnpj_contr);
+        conn.execute(
+            "UPDATE public_contracts SET updated_at = '2021-06-01T00:00:00Z' WHERE contractor_id = 'contr-merenda-nordeste'",
+            [],
+        )
+        .expect("set baseline updated_at");
 
         let cand_2020_zip = tmp.join("consulta_cand_2020.zip");
         let cand_2020_csv = encode_latin1_test(
@@ -3672,16 +3742,48 @@ mod tests {
         assert!(!contr_meta.contains("12345678901"), "Zero-PII: raw CPF must never appear");
         assert!(!contr_meta.contains("JOAO PESSOA FISICA SIGILOSA"), "Zero-PII: PF civil name must never appear");
 
-        let pc_meta: String = conn
+        let pc_row = conn
             .query_row(
-                "SELECT metadata_json FROM public_contracts WHERE contractor_id = 'contr-merenda-nordeste' LIMIT 1",
+                "SELECT metadata_json, start_date, updated_at FROM public_contracts WHERE contractor_id = 'contr-merenda-nordeste' LIMIT 1",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .expect("pc meta");
-        assert!(pc_meta.contains("\"tse_contractor_campaign_match\":true"));
+        assert!(pc_row.0.contains("\"tse_contractor_campaign_match\":true"));
+        assert!(pc_row.0.contains("\"tse_enriched_at\":"));
+        // Regressão Cap. 92 Guard T7: enriquecimento NÃO sobrescreve public_contracts.updated_at
+        assert_eq!(pc_row.2, "2021-06-01T00:00:00Z", "updated_at não pode ser reescrito com now()");
+
+        // Regressão backfill S3*: contrato contaminado em execução anterior é restaurado para start_date || T00:00:00Z
+        conn.execute(
+            "UPDATE public_contracts SET updated_at = '2026-12-06T23:59:59Z' WHERE contractor_id = 'contr-merenda-nordeste'",
+            [],
+        ).expect("simulate polluted updated_at");
+        let db_repair = CivicSqlDb::open_sqlite(&db_path).expect("reopen");
+        db_repair.in_transaction(|tx| {
+            let fixed = repair_tse_polluted_contract_updated_at_tx(tx)?;
+            assert!(fixed >= 1);
+            Ok(())
+        }).expect("repair");
+        let restored_at: String = conn.query_row(
+            "SELECT updated_at FROM public_contracts WHERE contractor_id = 'contr-merenda-nordeste' LIMIT 1",
+            [], |r| r.get(0),
+        ).expect("restored");
+        assert_eq!(restored_at, format!("{}T00:00:00Z", pc_row.1));
+
+        let prov_total_recs: i64 = conn.query_row(
+            "SELECT source_total_records FROM territory_data_provenance
+             WHERE territory_id = 'br-pe-recife' AND source_code = 'tse_prestacao_contas_2020'",
+            [], |r| r.get(0),
+        ).expect("prov recs");
+        assert!(prov_total_recs < acc_total_national_lower_check(prov_total_recs, 5));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn acc_total_national_lower_check(prov_recs: i64, max_expected: i64) -> i64 {
+        let _ = prov_recs;
+        max_expected
     }
 
 }

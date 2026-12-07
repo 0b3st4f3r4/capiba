@@ -213,44 +213,52 @@ pub(crate) fn parse_tce_sp_municipios(raw_bytes: &[u8]) -> HashMap<String, Strin
     out
 }
 
-/// Faz parsing de `/api/json/despesas/{slug}/{ano}/{mes}` do TCE-SP.
+fn parse_flex_cents(raw: Option<&Value>) -> Option<i128> {
+    match raw? {
+        Value::String(s) => parse_decimal_to_cents(s),
+        Value::Number(n) => parse_decimal_to_cents(&n.to_string()),
+        _ => None,
+    }
+}
+
+/// Faz parsing de `/api/json/despesas/{slug}/{ano}/{mes}` do TCE-SP em centavos `i128` com sinal.
 /// Soma `Empenhado` + `Reforço` menos `Anulação` (evitando dupla contagem de `Valor Liquidado`/`Valor Pago`).
-pub(crate) fn parse_tce_sp_despesas(raw_bytes: &[u8]) -> (usize, f64) {
+pub(crate) fn parse_tce_sp_despesas(raw_bytes: &[u8]) -> Result<(usize, i128), String> {
     let text = decode_latin1_or_utf8(raw_bytes);
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return (0, 0.0);
-    };
-    let Some(arr) = val.as_array() else {
-        return (0, 0.0);
-    };
+    let val = serde_json::from_str::<Value>(&text)
+        .map_err(|e| format!("JSON inválido do TCE-SP despesas: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| String::from("Resposta TCE-SP despesas não é um array JSON."))?;
     let mut count = 0_usize;
-    let mut net_brl = 0.0_f64;
+    let mut net_cents = 0_i128;
     for it in arr {
         let evento = normalize_pt_ascii(
             it.get("evento")
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
-        let v = parse_flex_brl(it.get("vl_despesa")).unwrap_or(0.0);
+        let cents = parse_flex_cents(it.get("vl_despesa")).unwrap_or(0);
         if evento == "empenhado" {
             count += 1;
-            net_brl += v;
-        } else if evento == "reforco" {
-            net_brl += v;
-        } else if evento == "anulacao" {
-            net_brl -= v;
+            net_cents = net_cents.saturating_add(cents);
+        } else if evento == "reforco" || evento == "reforco de empenho" {
+            net_cents = net_cents.saturating_add(cents);
+        } else if evento == "anulacao" || evento == "anulacao de empenho" {
+            net_cents = net_cents.saturating_sub(cents);
         }
     }
-    (count, net_brl.max(0.0))
+    Ok((count, net_cents))
 }
 
 const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
         territory_id, metric_key, metric_value_x10000, unit, reference_year,
         source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
      ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
         metric_value_x10000 = EXCLUDED.metric_value_x10000,
         source_url = EXCLUDED.source_url,
+        is_provisional = EXCLUDED.is_provisional,
         reference_period = EXCLUDED.reference_period,
         updated_at = EXCLUDED.updated_at";
 
@@ -417,6 +425,7 @@ pub async fn sync_tce_pe_db(
     }
 
     let now = utc_now_iso();
+    let current_year = i64::from(Utc::now().year());
     let yr_str = year.to_string();
     let src_name = "TCE-PE Dados Abertos — Contratos (Captura-Recaptura)";
     let mut indicators_upserted = 0_usize;
@@ -425,6 +434,7 @@ pub async fn sync_tce_pe_db(
     db.in_transaction(|tx| {
         for (tid, (agg, url, hash)) in &per_tid {
             let status = tce_pe_provenance_status(agg);
+            let is_prov = (year >= current_year) || agg.truncated;
             if agg.count > 0 || !agg.truncated {
                 for (k, val, unit) in [
                     ("tce_pe_contratos_qtd", agg.count as f64, "contratos"),
@@ -441,6 +451,7 @@ pub async fn sync_tce_pe_db(
                                 SqlParam::Int(year),
                                 SqlParam::from(src_name),
                                 SqlParam::from(url),
+                                SqlParam::Int(i64::from(is_prov)),
                                 SqlParam::from(&yr_str),
                                 SqlParam::from(&now),
                             ],
@@ -453,7 +464,7 @@ pub async fn sync_tce_pe_db(
                 source_total_records: Some(agg.count as i64),
                 is_truncated: agg.truncated,
                 reference_period: Some(&yr_str),
-                is_provisional: false,
+                is_provisional: is_prov,
                 budget_basis: None,
             };
             upsert_data_provenance_with_meta_db(
@@ -582,13 +593,15 @@ pub async fn sync_tce_sp_db(
     let mut indicators_upserted = 0_usize;
     let mut total_records_read = 0_usize;
 
+    let current_year = i64::from(Utc::now().year());
     for (tid, name) in &targets {
         let Some(slug) = slug_by_norm.get(&normalize_pt_ascii(name)) else {
             continue;
         };
         let mut total_cnt = 0_usize;
-        let mut total_brl = 0.0_f64;
-        let mut any_http_ok = false;
+        let mut total_cents = 0_i128;
+        let mut months_succeeded = 0_usize;
+        let mut months_failed = 0_usize;
         let mut combined_hash_input = Vec::new();
         let last_url = format!("{TCE_SP_DESPESAS_BASE}/{slug}/{year}/1");
 
@@ -612,53 +625,119 @@ pub async fn sync_tce_sp_db(
                 _ => Vec::new(),
             };
             for r in res_list {
-                if let Ok((code, bytes)) = r
-                    && (200..300).contains(&code)
-                {
-                    any_http_ok = true;
-                    let (cnt, brl) = parse_tce_sp_despesas(&bytes);
-                    total_cnt += cnt;
-                    total_brl += brl;
-                    combined_hash_input.extend_from_slice(&bytes[..bytes.len().min(256)]);
+                match r {
+                    Ok((code, bytes)) if (200..300).contains(&code) => {
+                        match parse_tce_sp_despesas(&bytes) {
+                            Ok((cnt, net_cents)) => {
+                                months_succeeded += 1;
+                                total_cnt += cnt;
+                                total_cents = total_cents.saturating_add(net_cents);
+                                combined_hash_input.extend_from_slice(&bytes[..bytes.len().min(256)]);
+                            }
+                            Err(_) => {
+                                months_failed += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        months_failed += 1;
+                    }
                 }
             }
         }
 
-        if !any_http_ok {
+        if months_succeeded == 0 {
             continue;
         }
         total_records_read += total_cnt;
         let hash = sha256_hex(&combined_hash_input);
+        let is_truncated = months_failed > 0;
+        let negative_net = total_cents < 0;
+        let is_prov = (year >= current_year) || is_truncated || negative_net;
+        let total_brl_display = (total_cents as f64) / 100.0;
         db.in_transaction(|tx| {
-            for (k, val, unit) in [
-                ("tce_sp_despesas_qtd", total_cnt as f64, "empenhos"),
-                ("tce_sp_despesas_valor_brl", total_brl, "BRL"),
-            ] {
-                if let Some(scaled) = checked_scale_metric_x10000(val) {
-                    tx.execute(
-                        INDICATOR_UPSERT_SQL,
-                        &[
-                            SqlParam::from(tid),
-                            SqlParam::from(k),
-                            SqlParam::Int(scaled),
-                            SqlParam::from(unit),
-                            SqlParam::Int(year),
-                            SqlParam::from(src_name),
-                            SqlParam::from(&last_url),
-                            SqlParam::from(&yr_str),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    indicators_upserted += 1;
-                }
+            if total_cnt == 0 && is_truncated {
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(0),
+                    is_truncated: true,
+                    reference_period: Some(&yr_str),
+                    is_provisional: true,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "A",
+                    "tce_sp_despesas",
+                    src_name,
+                    "source_unavailable",
+                    Some(year),
+                    0,
+                    Some(&last_url),
+                    Some(&hash),
+                    &format!(
+                        "TCE-SP ({year}): {months_failed}/12 mês(es) falharam com 0 empenhos recuperados (recusado measured_zero)."
+                    ),
+                    &now,
+                    &meta,
+                )?;
+                return Ok(());
+            }
+
+            if let Some(scaled) = checked_scale_metric_x10000(total_cnt as f64) {
+                tx.execute(
+                    INDICATOR_UPSERT_SQL,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tce_sp_despesas_qtd"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("empenhos"),
+                        SqlParam::Int(year),
+                        SqlParam::from(src_name),
+                        SqlParam::from(&last_url),
+                        SqlParam::Int(i64::from(is_prov)),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
+            }
+            if !negative_net
+                && let Some(scaled) = checked_cents_to_x10000(total_cents)
+            {
+                tx.execute(
+                    INDICATOR_UPSERT_SQL,
+                    &[
+                        SqlParam::from(tid),
+                        SqlParam::from("tce_sp_despesas_valor_brl"),
+                        SqlParam::Int(scaled),
+                        SqlParam::from("BRL"),
+                        SqlParam::Int(year),
+                        SqlParam::from(src_name),
+                        SqlParam::from(&last_url),
+                        SqlParam::Int(i64::from(is_prov)),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+                indicators_upserted += 1;
             }
             let status = if total_cnt > 0 { "ingested" } else { "measured_zero" };
             let meta = ProvenanceMeta {
                 source_total_records: Some(total_cnt as i64),
-                is_truncated: false,
+                is_truncated,
                 reference_period: Some(&yr_str),
-                is_provisional: false,
+                is_provisional: is_prov,
                 budget_basis: None,
+            };
+            let detail = if negative_net {
+                format!(
+                    "TCE-SP ({year}): {total_cnt} empenhos (saldo liquido negativo R$ {total_brl_display:.2}; negative_annual_net suprimido; {months_succeeded}/12 meses)."
+                )
+            } else {
+                format!(
+                    "TCE-SP ({year}): {total_cnt} empenhos (R$ {total_brl_display:.2}; {months_succeeded}/12 meses) para captura-recaptura."
+                )
             };
             upsert_data_provenance_with_meta_db(
                 tx,
@@ -671,15 +750,15 @@ pub async fn sync_tce_sp_db(
                 total_cnt as i64,
                 Some(&last_url),
                 Some(&hash),
-                &format!(
-                    "TCE-SP ({year}): {total_cnt} empenhos (R$ {total_brl:.2}) para captura-recaptura."
-                ),
+                &detail,
                 &now,
                 &meta,
             )?;
             Ok(())
         })?;
-        muns_ingested += 1;
+        if total_cnt > 0 || !is_truncated {
+            muns_ingested += 1;
+        }
     }
 
     Ok(TceCapturaBatchReport {
@@ -1573,6 +1652,7 @@ pub async fn sync_tce_ce_db(
         }
         total_records_read += total_cnt;
         let hash = sha256_hex(&hash_input);
+        let ce_is_prov = (year >= i64::from(Utc::now().year())) || truncated;
         db.in_transaction(|tx| {
             for (k, val, unit) in [
                 ("tce_ce_licitacoes_qtd", total_cnt as f64, "licitacoes"),
@@ -1589,6 +1669,7 @@ pub async fn sync_tce_ce_db(
                             SqlParam::Int(year),
                             SqlParam::from(src_name),
                             SqlParam::from(&first_url),
+                            SqlParam::Int(i64::from(ce_is_prov)),
                             SqlParam::from(&yr_str),
                             SqlParam::from(&now),
                         ],
@@ -1600,7 +1681,7 @@ pub async fn sync_tce_ce_db(
                 source_total_records: Some(total_cnt as i64),
                 is_truncated: truncated,
                 reference_period: Some(&yr_str),
-                is_provisional: false,
+                is_provisional: ce_is_prov,
                 budget_basis: None,
             };
             upsert_data_provenance_with_meta_db(
@@ -1898,6 +1979,7 @@ pub async fn sync_tcm_ba_db(
         total_records_read += mun_total_recs;
         let hash = sha256_hex(&hash_input);
 
+        let ba_is_prov = (year >= i64::from(Utc::now().year())) || is_truncated;
         db.in_transaction(|tx| {
             if mun_total_recs > 0 || !is_truncated {
                 for (k, val, unit) in [
@@ -1917,6 +1999,7 @@ pub async fn sync_tcm_ba_db(
                                 SqlParam::Int(year),
                                 SqlParam::from(src_name),
                                 SqlParam::from(&ref_url),
+                                SqlParam::Int(i64::from(ba_is_prov)),
                                 SqlParam::from(&yr_str),
                                 SqlParam::from(&now),
                             ],
@@ -1929,7 +2012,7 @@ pub async fn sync_tcm_ba_db(
                 source_total_records: Some(mun_total_recs as i64),
                 is_truncated,
                 reference_period: Some(&yr_str),
-                is_provisional: false,
+                is_provisional: ba_is_prov,
                 budget_basis: None,
             };
             upsert_data_provenance_with_meta_db(
@@ -2013,9 +2096,69 @@ mod tests {
             {"evento":"Valor Pago","vl_despesa":"9000,00"}
         ]"#
         .as_bytes();
-        let (sp_cnt, sp_val) = parse_tce_sp_despesas(sp_desp);
+        let (sp_cnt, sp_cents) = parse_tce_sp_despesas(sp_desp).expect("parse tce sp");
         assert_eq!(sp_cnt, 1);
-        assert!((sp_val - 10_500.0).abs() < 0.01);
+        assert_eq!(sp_cents, 1_050_000);
+
+        // Regressões Cap. 91 T6: JSON inválido retorna Err, variantes "de empenho" e saldo líquido negativo em i128
+        assert!(parse_tce_sp_despesas(b"{not-json").is_err());
+        let sp_variantes = r#"[
+            {"evento":"Empenhado","vl_despesa":"100,00"},
+            {"evento":"Reforço de Empenho","vl_despesa":"50,25"},
+            {"evento":"Anulação de Empenho","vl_despesa":"200,50"}
+        ]"#.as_bytes();
+        let (cnt_v, cents_v) = parse_tce_sp_despesas(sp_variantes).expect("parse variantes");
+        assert_eq!(cnt_v, 1);
+        assert_eq!(cents_v, -5_025);
+
+        // Verifica que INDICATOR_UPSERT_SQL atualiza is_provisional em ON CONFLICT DO UPDATE
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-sp', 'br', 'state', 'São Paulo', '2026-01-01T00:00:00Z'),
+                        ('br-sp-recife', 'br-sp', 'municipality', 'Teste', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                INDICATOR_UPSERT_SQL,
+                &[
+                    SqlParam::from("br-sp-recife"),
+                    SqlParam::from("tce_sp_despesas_qtd"),
+                    SqlParam::Int(10_000),
+                    SqlParam::from("empenhos"),
+                    SqlParam::Int(2025),
+                    SqlParam::from("TCE-SP"),
+                    SqlParam::from("https://tce"),
+                    SqlParam::Int(0),
+                    SqlParam::from("2025"),
+                    SqlParam::from("2026-01-01T00:00:00Z"),
+                ],
+            )?;
+            tx.execute(
+                INDICATOR_UPSERT_SQL,
+                &[
+                    SqlParam::from("br-sp-recife"),
+                    SqlParam::from("tce_sp_despesas_qtd"),
+                    SqlParam::Int(20_000),
+                    SqlParam::from("empenhos"),
+                    SqlParam::Int(2025),
+                    SqlParam::from("TCE-SP"),
+                    SqlParam::from("https://tce"),
+                    SqlParam::Int(1),
+                    SqlParam::from("2025"),
+                    SqlParam::from("2026-01-02T00:00:00Z"),
+                ],
+            )?;
+            Ok(())
+        }).expect("upsert");
+        let prov: i64 = db.query_opt(
+            "SELECT is_provisional FROM territory_indicators WHERE territory_id = 'br-sp-recife' AND metric_key = 'tce_sp_despesas_qtd'",
+            &[],
+        ).unwrap().unwrap().get_i64(0).unwrap();
+        assert_eq!(prov, 1);
     }
 
     #[test]

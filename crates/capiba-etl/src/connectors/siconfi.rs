@@ -604,6 +604,47 @@ fn current_utc_year() -> i64 {
     i64::from(chrono::Utc::now().year())
 }
 
+fn normalize_siconfi_header(s: &str) -> String {
+    let pre: String = s
+        .chars()
+        .map(|c| match c {
+            'º' | '°' => 'o',
+            'ª' => 'a',
+            _ => c,
+        })
+        .collect();
+    normalize_pt_ascii(&pre)
+}
+
+fn parse_siconfi_f64(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let clean = trimmed.replace(' ', "");
+            let normalized = if clean.contains(',') && clean.contains('.') {
+                clean.replace('.', "").replace(',', ".")
+            } else if clean.contains(',') {
+                clean.replace(',', ".")
+            } else {
+                clean
+            };
+            normalized.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+        _ => None,
+    }
+}
+
+fn matches_rgf_period(col_norm: &str, periodo: i64) -> bool {
+    col_norm.contains(&format!("{periodo}o quadrimestre"))
+        || col_norm.contains(&format!("{periodo} quadrimestre"))
+        || col_norm.contains(&format!("{periodo}o semestre"))
+        || col_norm.contains(&format!("{periodo} semestre"))
+}
+
 /// Interpreta o payload JSON do `RREO-Anexo 02` (Despesas por Função Exceto Intra-Orçamentárias),
 /// preenchendo `authorized_cents` real (`DOTAÇÃO ATUALIZADA (a)`) para `budget_basis='loa_authorized'`.
 pub(crate) fn parse_siconfi_rreo_02_rows(
@@ -642,8 +683,8 @@ pub(crate) fn parse_siconfi_rreo_02_rows(
 
         let conta = it.get("conta").and_then(Value::as_str).unwrap_or("");
         let conta_norm = normalize_pt_ascii(conta);
-        let coluna_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
-        let Some(valor_reais) = it.get("valor").and_then(Value::as_f64) else {
+        let coluna_norm = normalize_siconfi_header(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let Some(valor_reais) = parse_siconfi_f64(it.get("valor")) else {
             continue;
         };
         if valor_reais <= 0.0 {
@@ -737,8 +778,8 @@ pub(crate) fn parse_siconfi_rreo_01_summary(
             continue;
         }
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
-        let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
-        let Some(v) = it.get("valor").and_then(Value::as_f64) else {
+        let col_norm = normalize_siconfi_header(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let Some(v) = parse_siconfi_f64(it.get("valor")) else {
             continue;
         };
         match cod {
@@ -815,15 +856,15 @@ pub(crate) fn parse_siconfi_rgf_metrics(
         }
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("");
         let col_raw = it.get("coluna").and_then(Value::as_str).unwrap_or("");
-        let col_norm = normalize_pt_ascii(col_raw);
-        let Some(v) = it.get("valor").and_then(Value::as_f64) else {
+        let col_norm = normalize_siconfi_header(col_raw);
+        let Some(v) = parse_siconfi_f64(it.get("valor")) else {
             continue;
         };
 
         if cod == "DespesaComPessoalTotal" {
             if col_raw.contains('%') && col_norm.contains("sobre a rcl") {
                 dtp_pct = Some(v);
-            } else if col_norm == "valor" || col_norm.contains("quadrimestre") || col_norm.contains("semestre") {
+            } else if col_norm == "valor" || matches_rgf_period(&col_norm, periodo) {
                 dtp_val = Some(v);
             }
         } else if cod == "ReceitaCorrenteLiquidaAjustada" && col_norm == "valor" {
@@ -835,15 +876,12 @@ pub(crate) fn parse_siconfi_rgf_metrics(
                 dcl_val = Some(v);
             }
         } else if cod == "DividaConsolidadaLiquida" {
-            let matches_period = col_norm.contains(&format!("{periodo}o quadrimestre"))
-                || col_norm.contains(&format!("{periodo}o semestre"))
-                || col_norm == "valor";
+            let matches_period = matches_rgf_period(&col_norm, periodo) || col_norm == "valor";
             if matches_period && dcl_val.is_none() {
                 dcl_val = Some(v);
             }
         } else if cod == "ReceitaCorrenteLiquidaAjustadaParaCalculoDosLimitesDeEndividamento" {
-            let matches_period = col_norm.contains(&format!("{periodo}o quadrimestre"))
-                || col_norm.contains(&format!("{periodo}o semestre"))
+            let matches_period = matches_rgf_period(&col_norm, periodo)
                 || col_norm == "valor"
                 || col_norm.starts_with("valor ate");
             if matches_period && rcl_divida_adj.is_none() {
@@ -870,8 +908,8 @@ pub(crate) fn parse_siconfi_rgf_metrics(
     }
 
     let is_provisional = match periodicidade {
-        "S" => periodo < 2 || year > current_year,
-        _ => periodo < 3 || year > current_year,
+        "S" => periodo < 2 || year >= current_year,
+        _ => periodo < 3 || year >= current_year,
     };
 
     Ok(Some(SiconfiRgfMetrics {
@@ -1187,21 +1225,33 @@ pub(crate) fn parse_siconfi_dca_ab_metrics(
     let mut ativo_circ: Option<i128> = None;
     let mut passivo_circ: Option<i128> = None;
 
+    let prev_year_col = format!("31/12/{}", year - 1);
+    let curr_year_col = format!("31/12/{year}");
+    let curr_year_str = year.to_string();
+
     for it in items {
         let cod = it.get("cod_conta").and_then(Value::as_str).unwrap_or("").trim();
         let cod_norm = normalize_pt_ascii(cod);
         let conta_norm = normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
-        let col_norm = normalize_pt_ascii(it.get("coluna").and_then(Value::as_str).unwrap_or(""));
+        let col_raw = it.get("coluna").and_then(Value::as_str).unwrap_or("").trim();
+        let col_norm = normalize_pt_ascii(col_raw);
         let rotulo_norm = normalize_pt_ascii(it.get("rotulo").and_then(Value::as_str).unwrap_or(""));
         if conta_norm.contains("saldo do exercicio anterior")
             || cod_norm.contains("saldo do exercicio anterior")
             || col_norm.contains("saldo do exercicio anterior")
             || rotulo_norm.contains("saldo do exercicio anterior")
             || col_norm.contains("exercicio anterior")
+            || col_raw == prev_year_col
         {
             continue;
         }
-        if !col_norm.is_empty() && !col_norm.contains("saldo") && !col_norm.contains("exercicio") && col_norm != "valor" {
+        let col_ok = col_raw.is_empty()
+            || col_raw == curr_year_col
+            || col_norm.contains("saldo")
+            || col_norm.contains("exercicio")
+            || col_norm == "valor"
+            || col_raw.contains(&curr_year_str);
+        if !col_ok {
             continue;
         }
         let Some(cents) = json_value_to_cents(it.get("valor")) else {
@@ -1210,17 +1260,26 @@ pub(crate) fn parse_siconfi_dca_ab_metrics(
 
         if cod == "CaixaEEquivalentesDeCaixa"
             || cod == "1.1.1.0.00.00.00"
+            || cod == "P1.1.1.0.0.00.00"
+            || cod == "1.1.1.0.0.00.00"
             || conta_norm == "caixa e equivalentes de caixa"
+            || conta_norm.ends_with(" caixa e equivalentes de caixa")
         {
             caixa_eq = Some(cents);
         } else if cod == "AtivoCirculante"
             || cod == "1.1.0.0.00.00.00"
+            || cod == "P1.1.0.0.0.00.00"
+            || cod == "1.1.0.0.0.00.00"
             || conta_norm == "ativo circulante"
+            || conta_norm.ends_with(" ativo circulante")
         {
             ativo_circ = Some(cents);
         } else if cod == "PassivoCirculante"
             || cod == "2.1.0.0.00.00.00"
+            || cod == "P2.1.0.0.0.00.00"
+            || cod == "2.1.0.0.0.00.00"
             || conta_norm == "passivo circulante"
+            || conta_norm.ends_with(" passivo circulante")
         {
             passivo_circ = Some(cents);
         }
@@ -3636,6 +3695,37 @@ mod tests {
             .expect("rgf ok")
             .expect("rgf some");
         assert_eq!(m_rgf.despesa_pessoal_rcl_pct, Some(44.2));
+
+        // 4. Regressão Cap. 90 T5: cabeçalho real STN com 'º' (U+00BA) + valor stringificado
+        let rgf_ordinal = r#"{
+            "items": [
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DespesaComPessoalTotal","coluna":"Até o 3º Quadrimestre","valor":"120000000.00"},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"ReceitaCorrenteLiquidaAjustada","coluna":"Valor","valor":"300000000.00"},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"DividaConsolidadaLiquida","coluna":"Até o 3º Quadrimestre","valor":"90000000.00"},
+                {"co_poder":"E","instituicao":"Prefeitura Municipal de Olinda - PE","cod_conta":"ReceitaCorrenteLiquidaAjustadaParaCalculoDosLimitesDeEndividamento","coluna":"Até o 3º Quadrimestre","valor":"300000000.00"}
+            ]
+        }"#.as_bytes();
+        let m_ord = parse_siconfi_rgf_metrics(rgf_ordinal, 2024, 3, "Q", 2026)
+            .expect("rgf ord")
+            .expect("some rgf ord");
+        assert!((m_ord.despesa_pessoal_rcl_pct.unwrap() - 40.0).abs() < 1e-6);
+        assert!((m_ord.dcl_rcl_pct.unwrap() - 30.0).abs() < 1e-6);
+
+        // 5. DCA-Anexo I-AB no formato vivo da STN (coluna "31/12/2024", cod_conta "P1.1.1.0.0.00.00")
+        let dca_ab_live = r#"{
+            "items": [
+                {"cod_conta":"P1.1.1.0.0.00.00","conta":"1.1.1.0.0.00.00 - Caixa e Equivalentes de Caixa","coluna":"31/12/2023","valor":111.00},
+                {"cod_conta":"P1.1.1.0.0.00.00","conta":"1.1.1.0.0.00.00 - Caixa e Equivalentes de Caixa","coluna":"31/12/2024","valor":802570332.31},
+                {"cod_conta":"P1.1.0.0.0.00.00","conta":"1.1.0.0.0.00.00 - Ativo Circulante","coluna":"31/12/2024","valor":4986386745.71},
+                {"cod_conta":"P2.1.0.0.0.00.00","conta":"2.1.0.0.0.00.00 - Passivo Circulante","coluna":"31/12/2024","valor":1234567890.12}
+            ]
+        }"#.as_bytes();
+        let ab_live = parse_siconfi_dca_ab_metrics(dca_ab_live, 2024)
+            .expect("ab live ok")
+            .expect("ab live some");
+        assert_eq!(ab_live.caixa_equivalentes_cents, Some(80_257_033_231));
+        assert_eq!(ab_live.ativo_circulante_cents, Some(498_638_674_571));
+        assert_eq!(ab_live.passivo_circulante_cents, Some(123_456_789_012));
         assert_eq!(m_rgf.dcl_rcl_pct, None);
 
         // 4. parse_siconfi_extrato_entregas detecta retificações via status_relatorio ("RE"/"Retificado") e múltiplas entregas

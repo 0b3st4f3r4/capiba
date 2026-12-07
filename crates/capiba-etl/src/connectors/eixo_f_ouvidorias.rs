@@ -80,6 +80,8 @@ pub struct FalabrOuvidoriasReport {
     pub municipalities_updated: usize,
     pub indicators_upserted: usize,
     pub years_covered: Vec<i64>,
+    #[serde(default)]
+    pub unattributed_municipal_rows: usize,
     pub detail: String,
 }
 
@@ -173,13 +175,34 @@ pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
     reader: &mut R,
     fallback_year: Option<i64>,
     uf_filter: Option<&str>,
     years_filter: &[i64],
     agg: &mut BTreeMap<((String, String), i64), FalabrMunYearAgg>,
+    adherent_muns: Option<&mut BTreeSet<(String, String)>>,
+) -> StoreResult<(usize, usize)> {
+    stream_parse_falabr_csv_with_adherence_and_unattributed(
+        reader,
+        fallback_year,
+        uf_filter,
+        years_filter,
+        agg,
+        adherent_muns,
+        None,
+    )
+}
+
+pub(crate) fn stream_parse_falabr_csv_with_adherence_and_unattributed<R: BufRead>(
+    reader: &mut R,
+    fallback_year: Option<i64>,
+    uf_filter: Option<&str>,
+    years_filter: &[i64],
+    agg: &mut BTreeMap<((String, String), i64), FalabrMunYearAgg>,
     mut adherent_muns: Option<&mut BTreeSet<(String, String)>>,
+    mut unattributed_municipal_rows: Option<&mut usize>,
 ) -> StoreResult<(usize, usize)> {
     let mut buf = Vec::with_capacity(4096);
     if reader
@@ -206,8 +229,6 @@ pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
     let i_data_reg = find_col(&["data_registro", "data_de_registro"]);
     let i_mun_org = find_col(&["municipio_do_orgao", "municipio_orgao"]);
     let i_uf_org = find_col(&["uf_do_orgao", "uf_orgao"]);
-    let i_mun_manif = find_col(&["municipio_manifestacao"]);
-    let i_uf_manif = find_col(&["uf_do_municipio_manifestacao", "uf_manifestacao"]);
     let i_dias_res = find_col(&["dias_para_resolucao", "tempo_resolucao"]);
     let i_dias_atraso = find_col(&["dias_de_atraso"]);
     let i_situacao = find_col(&["situacao"]);
@@ -241,9 +262,8 @@ pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
             continue;
         }
 
-        // Prioriza município/UF do órgão municipal destinatário; fallback para município da manifestação.
-        // Campos do manifestante (faixa etária, raça, gênero, município manifestante) e assunto são
-        // estritamente ignorados/descartados (Zero-PII).
+        // Exige município/UF válidos do órgão municipal destinatário (Zero-PII e sem
+        // fallback para `municipio_manifestacao` do cidadão, evitando falso-aderente em T1).
         let (mun_raw, uf_raw) = match (get(i_mun_org), get(i_uf_org)) {
             (Some(m), Some(u))
                 if !m.is_empty()
@@ -254,18 +274,12 @@ pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
             {
                 (m, u)
             }
-            _ => match (get(i_mun_manif), get(i_uf_manif)) {
-                (Some(m), Some(u))
-                    if !m.is_empty()
-                        && !m.eq_ignore_ascii_case("nao informado")
-                        && !m.eq_ignore_ascii_case("não informado")
-                        && u.len() == 2
-                        && !u.eq_ignore_ascii_case("NI") =>
-                {
-                    (m, u)
+            _ => {
+                if let Some(ref mut cnt) = unattributed_municipal_rows {
+                    **cnt += 1;
                 }
-                _ => continue,
-            },
+                continue;
+            }
         };
 
         let uf_upper = uf_raw.to_ascii_uppercase();
@@ -628,6 +642,7 @@ pub async fn sync_falabr_ouvidorias_db(
                     municipalities_updated: 0,
                     indicators_upserted: 0,
                     years_covered: Vec::new(),
+                    unattributed_municipal_rows: 0,
                     detail: format!("Falha ao baixar Fala.BR e-Ouv: {err}"),
                 });
             }
@@ -644,6 +659,7 @@ pub async fn sync_falabr_ouvidorias_db(
             municipalities_updated: 0,
             indicators_upserted: 0,
             years_covered: Vec::new(),
+            unattributed_municipal_rows: 0,
             detail: format!(
                 "Cache Fala.BR ausente em {} e modo offline ativo.",
                 zip_path.display()
@@ -659,6 +675,7 @@ pub async fn sync_falabr_ouvidorias_db(
     let mut csv_files_read = 0_usize;
     let mut total_rows = 0_usize;
     let mut total_mun_rows = 0_usize;
+    let mut total_unattributed_municipal_rows = 0_usize;
     let mut agg: BTreeMap<((String, String), i64), FalabrMunYearAgg> = BTreeMap::new();
     let mut adherent_muns: BTreeSet<(String, String)> = BTreeSet::new();
 
@@ -672,13 +689,14 @@ pub async fn sync_falabr_ouvidorias_db(
         }
         let fallback_yr = extract_year_from_filename(&name);
         let mut reader = BufReader::with_capacity(64 * 1024, entry);
-        let (rows, mun_rows) = stream_parse_falabr_csv_with_adherence(
+        let (rows, mun_rows) = stream_parse_falabr_csv_with_adherence_and_unattributed(
             &mut reader,
             fallback_yr,
             norm_uf.as_deref(),
             years_filter,
             &mut agg,
             Some(&mut adherent_muns),
+            Some(&mut total_unattributed_municipal_rows),
         )?;
         csv_files_read += 1;
         total_rows += rows;
@@ -697,6 +715,39 @@ pub async fn sync_falabr_ouvidorias_db(
             FALABR_OUVIDORIA_ZIP_URL,
         )?;
 
+    // Registra auditoria nacional explícita com unattributed_municipal_rows em provenance.
+    if total_rows > 0 {
+        let now = utc_now_iso();
+        let ref_yr = years_covered.iter().copied().max().unwrap_or_else(|| i64::from(Utc::now().year()));
+        let yr_str = ref_yr.to_string();
+        let meta = ProvenanceMeta {
+            source_total_records: Some(total_rows as i64),
+            is_truncated: false,
+            reference_period: Some(&yr_str),
+            is_provisional: ref_yr >= i64::from(Utc::now().year()),
+            budget_basis: None,
+        };
+        let _ = db.in_transaction(|tx| {
+            upsert_data_provenance_with_meta_db(
+                tx,
+                "br",
+                "F",
+                "falabr_cgu_ouvidorias",
+                "CGU / Fala.BR e-Ouv — Manifestações Municipais Agregadas (Zero-PII)",
+                "ingested",
+                Some(ref_yr),
+                total_mun_rows as i64,
+                Some(FALABR_OUVIDORIA_ZIP_URL),
+                Some(&payload_sha256),
+                &format!(
+                    "Streaming Zero-PII: municipal_rows={total_mun_rows}, unattributed_municipal_rows={total_unattributed_municipal_rows}, muns_updated={muns_updated}."
+                ),
+                &now,
+                &meta,
+            )
+        });
+    }
+
     Ok(FalabrOuvidoriasReport {
         status: String::from("ingested"),
         source_url: String::from(FALABR_OUVIDORIA_ZIP_URL),
@@ -708,8 +759,9 @@ pub async fn sync_falabr_ouvidorias_db(
         municipalities_updated: muns_updated,
         indicators_upserted,
         years_covered,
+        unattributed_municipal_rows: total_unattributed_municipal_rows,
         detail: format!(
-            "Fala.BR e-Ouv processado em streaming Zero-PII: {total_mun_rows} registros municipais em {muns_updated} municípios."
+            "Fala.BR e-Ouv processado em streaming Zero-PII: {total_mun_rows} registros municipais em {muns_updated} municípios (unattributed_municipal_rows={total_unattributed_municipal_rows})."
         ),
     })
 }
@@ -2604,6 +2656,34 @@ data registro;município do Órgão;uf do Órgão;dias para resolução;dias de 
         assert_eq!(uba.total, 5);
         assert_eq!(uba.resolved, 3);
         assert_eq!(uba.archived_without_response, 1);
+
+        // Regressão Cap. 86 T1: esfera Municipal sem municipio_do_orgao válido NÃO usa fallback para municipio_manifestacao
+        let unattr_csv = "\
+data registro;município manifestante;uf do município manifestante;município manifestação;uf do município manifestação;município do Órgão;uf do Órgão;dias para resolução;dias de atraso;situação;esfera
+01/01/2025;RECIFE;PE;OLINDA;PE;Não informado;;5;0;Concluída;Municipal
+02/01/2025;RECIFE;PE;CARUARU;PE;;;5;0;Concluída;Municipal
+03/01/2025;RECIFE;PE;OLINDA;PE;GARANHUNS;PE;4;0;Concluída;Municipal
+";
+        let mut cur_u = Cursor::new(unattr_csv.as_bytes());
+        let mut agg_u = BTreeMap::new();
+        let mut adh_u = BTreeSet::new();
+        let mut unattributed = 0_usize;
+        let (rows_u, mun_rows_u) = stream_parse_falabr_csv_with_adherence_and_unattributed(
+            &mut cur_u,
+            Some(2025),
+            None,
+            &[2025],
+            &mut agg_u,
+            Some(&mut adh_u),
+            Some(&mut unattributed),
+        )
+        .expect("parse unattr");
+        assert_eq!(rows_u, 3);
+        assert_eq!(mun_rows_u, 1);
+        assert_eq!(unattributed, 2);
+        assert!(!adh_u.contains(&(String::from("olinda"), String::from("PE"))));
+        assert!(!adh_u.contains(&(String::from("caruaru"), String::from("PE"))));
+        assert!(adh_u.contains(&(String::from("garanhuns"), String::from("PE"))));
 
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
         db.init_schema().expect("schema");

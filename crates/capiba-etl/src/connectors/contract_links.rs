@@ -490,25 +490,33 @@ fn extract_contract_fiscal_year(start_date: &str, fallback_year: i64) -> i64 {
     fallback_year
 }
 
-/// Pré-computa mediana (`n >= 1`), P90, P99 e razão `max / sum` (`n >= MIN_CONTRACTS_FOR_CONCENTRATION = 5`)
-/// de contratos + aditivos estritamente por `(município, exercício)` em `i128` exato, propagando
-/// `is_provisional = 1` quando `pncp_contracts` estiver truncado (`is_truncated = 1`).
+/// Pré-computa mediana (`n >= 1`), `max_share_pct` (`!truncated && n >= 5`),
+/// `P90` (`!truncated && n >= 10`) e `P99` (`!truncated && n >= 100`)
+/// de contratos + aditivos estritamente por `(município, exercício)` em `i128` exato,
+/// suprimindo métricas de cauda sob truncamento MNAR (`pncp_contracts`, `tce_*`, `tcm_*`)
+/// e limpando eventuais resíduos obsoletos de execuções anteriores.
 pub(crate) fn compute_contract_tail_quantiles_tx(
     tx: &impl SqlExec,
     terr_map: &HashMap<String, (String, Option<String>)>,
     fallback_year: i64,
     now: &str,
 ) -> StoreResult<usize> {
-    let truncated_pncp_muns: HashSet<String> = tx
-        .query_rows(
-            "SELECT territory_id
-             FROM territory_data_provenance
-             WHERE source_code = 'pncp_contracts' AND is_truncated = 1",
-            &[],
-        )?
-        .into_iter()
-        .filter_map(|r| r.get_string(0).ok())
-        .collect();
+    let mut truncated_by_mun_year: HashSet<(String, Option<i64>)> = HashSet::new();
+    for r in tx.query_rows(
+        "SELECT territory_id, reference_year
+         FROM territory_data_provenance
+         WHERE (source_code = 'pncp_contracts'
+                OR source_code LIKE 'tce_%'
+                OR source_code LIKE 'tcm_%')
+           AND is_truncated = 1",
+        &[],
+    )? {
+        if let Ok(tid) = r.get_string(0) {
+            let mun_tid = resolve_municipality_ancestor(&tid, terr_map);
+            let ref_yr = r.get_opt_i64(1).ok().flatten();
+            truncated_by_mun_year.insert((mun_tid, ref_yr));
+        }
+    }
 
     let rows = tx.query_rows(
         "SELECT territory_id, initial_value_cents, amendments_value_cents, COALESCE(start_date, '')
@@ -530,6 +538,7 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
         by_mun_year.entry((mun_tid, yr)).or_default().push(tot_c);
     }
 
+    let src_name = "Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)";
     let ind_sql = "INSERT INTO territory_indicators (
             territory_id, metric_key, metric_value_x10000, unit, reference_year,
             source_name, source_url, is_provisional, reference_period, updated_at
@@ -539,6 +548,11 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
             is_provisional = EXCLUDED.is_provisional,
             reference_period = EXCLUDED.reference_period,
             updated_at = EXCLUDED.updated_at";
+    let delete_tail_sql = "DELETE FROM territory_indicators
+         WHERE territory_id = ?1
+           AND metric_key = ?2
+           AND reference_year = ?3
+           AND source_name = ?4";
 
     let mut upserted = 0_usize;
     for ((mun_tid, ref_year), mut vals) in by_mun_year {
@@ -551,11 +565,13 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
         if sum_cents <= 0 {
             continue;
         }
-        let is_prov = i64::from(truncated_pncp_muns.contains(&mun_tid));
+        let is_truncated = truncated_by_mun_year.contains(&(mun_tid.clone(), Some(ref_year)))
+            || truncated_by_mun_year.contains(&(mun_tid.clone(), None));
+        let is_prov = i64::from(is_truncated);
         let yr_str = ref_year.to_string();
 
-        // Mediana robusta pode ser emitida para `n >= 1`, enquanto métricas de cauda e
-        // concentração (`P90`, `P99`, `max_share_pct`) exigem `n >= MIN_CONTRACTS_FOR_CONCENTRATION` (5).
+        // Mediana robusta pode ser emitida mesmo sob truncamento (marcada como provisória).
+        // Métricas de cauda (`max_share_pct`, `P90`, `P99`) saturam sob truncamento MNAR ou n pequeno.
         let median_cents = if n % 2 == 1 {
             vals[n / 2]
         } else {
@@ -567,27 +583,51 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
             "BRL",
         )];
 
-        if n >= MIN_CONTRACTS_FOR_CONCENTRATION {
+        let emit_max_share = !is_truncated && n >= MIN_CONTRACTS_FOR_CONCENTRATION;
+        let emit_p90 = !is_truncated && n >= 10;
+        let emit_p99 = !is_truncated && n >= 100;
+
+        if emit_p90 {
             let p90_idx = (n * 90).div_ceil(100).saturating_sub(1).min(n - 1);
+            metrics.push((
+                "contracts_value_p90_brl",
+                checked_cents_to_x10000(vals[p90_idx]),
+                "BRL",
+            ));
+        }
+        if emit_p99 {
             let p99_idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
-            let p90_cents = vals[p90_idx];
-            let p99_cents = vals[p99_idx];
+            metrics.push((
+                "contracts_value_p99_brl",
+                checked_cents_to_x10000(vals[p99_idx]),
+                "BRL",
+            ));
+        }
+        if emit_max_share {
             let max_cents = vals[n - 1];
             let max_share_x10000 = max_cents
                 .checked_mul(1_000_000)
                 .and_then(|num| num.checked_div(sum_cents))
                 .and_then(|v| i64::try_from(v).ok());
-            metrics.push((
-                "contracts_value_p90_brl",
-                checked_cents_to_x10000(p90_cents),
-                "BRL",
-            ));
-            metrics.push((
-                "contracts_value_p99_brl",
-                checked_cents_to_x10000(p99_cents),
-                "BRL",
-            ));
             metrics.push(("contracts_max_share_pct", max_share_x10000, "pct"));
+        }
+
+        for (suppressed_flag, key) in [
+            (!emit_p90, "contracts_value_p90_brl"),
+            (!emit_p99, "contracts_value_p99_brl"),
+            (!emit_max_share, "contracts_max_share_pct"),
+        ] {
+            if suppressed_flag {
+                tx.execute(
+                    delete_tail_sql,
+                    &[
+                        SqlParam::from(&mun_tid),
+                        SqlParam::from(key),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(src_name),
+                    ],
+                )?;
+            }
         }
 
         for (key, scaled_opt, unit) in metrics {
@@ -801,8 +841,8 @@ mod tests {
         .expect("seed");
 
         let rep = sync_contract_facility_links_db(&db).expect("sync");
-        // Olinda 2024 (1: median) + Olinda 2025 (4) + Recife 2025 (4) = 9
-        assert_eq!(rep.tail_quantile_indicators_upserted, 9);
+        // Olinda 2024 (1: median, n=2<5) + Olinda 2025 (1: apenas median porque is_truncated=1) + Recife 2025 (2: median + max_share para n=5 < 10) = 4
+        assert_eq!(rep.tail_quantile_indicators_upserted, 4);
 
         let get_row = |tid: &str, key: &str, yr: i64| -> Option<(i64, i64)> {
             db.query_opt(
@@ -814,20 +854,55 @@ mod tests {
             .map(|r| (r.get_i64(0).unwrap(), r.get_i64(1).unwrap()))
         };
 
-        // 2024 em Olinda: não misturado com 2025; apenas mediana emitida (n=2 < 5) e is_provisional=1
-        assert_eq!(get_row("br-pe-olinda", "contracts_value_median_brl", 2024), Some((70_000_000, 1)));
+        // 2024 em Olinda: sem provedor truncado -> is_provisional=0, apenas mediana (n=2 < 5)
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_median_brl", 2024), Some((70_000_000, 0)));
         assert_eq!(get_row("br-pe-olinda", "contracts_value_p90_brl", 2024), None);
         assert_eq!(get_row("br-pe-olinda", "contracts_value_p99_brl", 2024), None);
         assert_eq!(get_row("br-pe-olinda", "contracts_max_share_pct", 2024), None);
 
-        // 2025 em Olinda: [100k, 200k, 300k, 400k, 1000k], sum = 2000k -> med=300k, p90=1000k, max_share=50%
+        // 2025 em Olinda (pncp_contracts truncado): Saturação MNAR suprime P90/P99/max_share e marca mediana provisória
         assert_eq!(get_row("br-pe-olinda", "contracts_value_median_brl", 2025), Some((30_000_000, 1)));
-        assert_eq!(get_row("br-pe-olinda", "contracts_value_p90_brl", 2025), Some((100_000_000, 1)));
-        assert_eq!(get_row("br-pe-olinda", "contracts_value_p99_brl", 2025), Some((100_000_000, 1)));
-        assert_eq!(get_row("br-pe-olinda", "contracts_max_share_pct", 2025), Some((500_000, 1)));
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p90_brl", 2025), None);
+        assert_eq!(get_row("br-pe-olinda", "contracts_value_p99_brl", 2025), None);
+        assert_eq!(get_row("br-pe-olinda", "contracts_max_share_pct", 2025), None);
 
-        // 2025 em Recife (PNCP não truncado): is_provisional = 0
-        assert_eq!(get_row("br-pe-recife", "contracts_value_max_share_pct", 2025), None);
+        // 2025 em Recife (não truncado, n=5 < 10): mediana + max_share emitidos (is_provisional=0); P90 (n>=10) e P99 (n>=100) suprimidos
+        assert_eq!(get_row("br-pe-recife", "contracts_value_median_brl", 2025), Some((10_000_000, 0)));
         assert_eq!(get_row("br-pe-recife", "contracts_max_share_pct", 2025), Some((600_000, 0)));
+        assert_eq!(get_row("br-pe-recife", "contracts_value_p90_brl", 2025), None);
+        assert_eq!(get_row("br-pe-recife", "contracts_value_p99_brl", 2025), None);
+
+        // Testa n=10 em Recife (emite P90, suprime P99) e posterior limpeza residual quando tce_pe trunca 2025
+        db.in_transaction(|tx| {
+            for idx in 6..=10 {
+                tx.execute(
+                    "INSERT INTO public_contracts (
+                        id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                        object_summary, initial_value_cents, amendments_value_cents, start_date, source_name, updated_at
+                     ) VALUES (?1, '99/2025', 'ctr-1', 'pref-recife', 'br-pe-recife', 'saude', 'RX', 200000, 0, '2025-06-10', 'PNCP', '2026-01-01T00:00:00Z')",
+                    &[SqlParam::from(format!("rc-25-{idx}"))],
+                )?;
+            }
+            Ok(())
+        }).expect("seed recife 10");
+        sync_contract_facility_links_db(&db).expect("sync n=10");
+        assert!(get_row("br-pe-recife", "contracts_value_p90_brl", 2025).is_some());
+        assert_eq!(get_row("br-pe-recife", "contracts_value_p99_brl", 2025), None);
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territory_data_provenance (
+                    territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, is_truncated, detail, checked_at
+                 ) VALUES ('br-pe-recife', 'A', 'tce_pe_contratos', 'TCE-PE', 'ingested', 2025, 10, 1, 'truncated', '2026-01-02T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        }).expect("seed tce trunc");
+        sync_contract_facility_links_db(&db).expect("sync post-trunc");
+        // Resíduos P90 e max_share devem ter sido deletados pelo DELETE residual
+        assert_eq!(get_row("br-pe-recife", "contracts_value_p90_brl", 2025), None);
+        assert_eq!(get_row("br-pe-recife", "contracts_max_share_pct", 2025), None);
+        assert_eq!(get_row("br-pe-recife", "contracts_value_median_brl", 2025).map(|r| r.1), Some(1));
     }
 }

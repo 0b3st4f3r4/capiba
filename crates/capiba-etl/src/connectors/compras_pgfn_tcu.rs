@@ -137,9 +137,13 @@ pub struct ComprasGovItem {
     pub modalidade_nome: String,
     pub objeto_compra: String,
     pub valor_estimado_brl: f64,
+    #[serde(default)]
+    pub valor_estimado_cents: Option<i128>,
     pub valor_homologado_brl: f64,
     #[serde(default)]
     pub valor_homologado_cents: Option<i64>,
+    #[serde(default)]
+    pub valor_homologado_cents_i128: Option<i128>,
     pub data_publicacao: String,
     pub year: i64,
     pub orgao_cnpj: String,
@@ -250,6 +254,8 @@ pub(crate) fn parse_compras_gov_14133_page(
             .filter(|s| !s.is_empty())
             .unwrap_or("Contratação PNCP 14.133")
             .to_owned();
+        let valor_estimado_cents = json_brl_to_cents(it.get("valorTotalEstimado"))
+            .filter(|&c| c > 0);
         let valor_estimado_brl = parse_json_f64(it.get("valorTotalEstimado"))
             .unwrap_or(0.0)
             .max(0.0);
@@ -259,7 +265,7 @@ pub(crate) fn parse_compras_gov_14133_page(
             .unwrap_or(0.0)
             .max(0.0);
         let valor_homologado_cents = valor_homologado_cents_i128
-            .map(|c| i64::try_from(c).unwrap_or(i64::MAX));
+            .and_then(|c| i64::try_from(c).ok());
         let data_publicacao = it
             .get("dataPublicacaoPncp")
             .or_else(|| it.get("dataInclusaoPncp"))
@@ -298,8 +304,10 @@ pub(crate) fn parse_compras_gov_14133_page(
             modalidade_nome,
             objeto_compra,
             valor_estimado_brl,
+            valor_estimado_cents,
             valor_homologado_brl,
             valor_homologado_cents,
+            valor_homologado_cents_i128,
             data_publicacao,
             year,
             orgao_cnpj,
@@ -317,20 +325,7 @@ pub(crate) fn parse_compras_gov_14133_page(
 }
 
 fn infer_domain_brief(obj: &str) -> &'static str {
-    let norm = normalize_pt_ascii(obj);
-    if norm.contains("educac") || norm.contains("escolar") || norm.contains("merenda") {
-        "educacao"
-    } else if norm.contains("saude") || norm.contains("medicament") || norm.contains("hospital") {
-        "saude"
-    } else if norm.contains("assistencia") || norm.contains("cras") || norm.contains("suas") {
-        "assistencia_social"
-    } else if norm.contains("paviment") || norm.contains("obra") || norm.contains("saneament") {
-        "infraestrutura_saneamento_habitacao"
-    } else if norm.contains("transport") || norm.contains("veicul") {
-        "mobilidade_transporte"
-    } else {
-        "orcamento_integridade_administracao"
-    }
+    crate::connectors::pncp::classify_policy_domain(obj, None)
 }
 
 pub async fn sync_compras_gov_14133_db(
@@ -424,6 +419,7 @@ pub async fn sync_compras_gov_14133_db(
         let mut seen_ncp: HashSet<String> = HashSet::new();
         let mut hash_input = Vec::new();
         let mut any_http_ok = false;
+        let mut modalities_failed = 0_usize;
         let mut reported_total = 0_usize;
         let mut truncated = false;
         let mut first_url = format!(
@@ -440,12 +436,15 @@ pub async fn sync_compras_gov_14133_db(
                     first_url = url.clone();
                 }
                 let Ok((status, bytes)) = get_bytes_with_retry(&client, &url, &[], 2).await else {
+                    modalities_failed += 1;
                     break;
                 };
                 if !(200..300).contains(&status) {
+                    modalities_failed += 1;
                     break;
                 }
                 let Ok(parsed) = parse_compras_gov_14133_page(&bytes, Some(ibge), year) else {
+                    modalities_failed += 1;
                     break;
                 };
                 any_http_ok = true;
@@ -469,6 +468,10 @@ pub async fn sync_compras_gov_14133_db(
             }
         }
 
+        if modalities_failed > 0 {
+            truncated = true;
+        }
+
         if !any_http_ok {
             muns_unavail += 1;
             continue;
@@ -481,17 +484,83 @@ pub async fn sync_compras_gov_14133_db(
             .iter()
             .filter(|i| is_compras_gov_dispensa(i))
             .count();
-        let sum_est: f64 = mun_items.iter().map(|i| i.valor_estimado_brl).sum();
-        let sum_hom: f64 = mun_items.iter().map(|i| i.valor_homologado_brl).sum();
+        let sum_est_cents: i128 = mun_items
+            .iter()
+            .filter_map(|i| {
+                i.valor_estimado_cents.or_else(|| {
+                    crate::common::parse_decimal_to_cents(&format!("{:.2}", i.valor_estimado_brl))
+                })
+            })
+            .fold(0_i128, i128::saturating_add);
+        let sum_hom_cents: i128 = mun_items
+            .iter()
+            .filter_map(|i| {
+                i.valor_homologado_cents_i128
+                    .or_else(|| i.valor_homologado_cents.map(i128::from))
+                    .or_else(|| {
+                        crate::common::parse_decimal_to_cents(&format!(
+                            "{:.2}",
+                            i.valor_homologado_brl
+                        ))
+                    })
+            })
+            .fold(0_i128, i128::saturating_add);
+        let effective_truncated = truncated || reported_total > total_qtd;
+        let effective_prov = is_prov || effective_truncated;
 
         db.in_transaction(|tx| {
-            for (k, v, unit) in [
-                ("compras_gov_14133_qtd", total_qtd as f64, "contratacoes"),
-                ("compras_gov_14133_dispensas_qtd", dispensas_qtd as f64, "contratacoes"),
-                ("compras_gov_14133_valor_estimado_brl", sum_est, "BRL"),
-                ("compras_gov_14133_valor_homologado_brl", sum_hom, "BRL"),
+            if total_qtd == 0 && modalities_failed > 0 {
+                muns_unavail += 1;
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(reported_total as i64),
+                    is_truncated: true,
+                    reference_period: Some(&yr_str),
+                    is_provisional: effective_prov,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "A",
+                    "compras_gov_14133",
+                    src_name,
+                    "source_unavailable",
+                    Some(year),
+                    0,
+                    Some(&first_url),
+                    Some(&payload_sha),
+                    &format!(
+                        "Compras.gov.br PNCP 14.133 ({year}): {modalities_failed} modalidade(s) falharam com 0 itens recuperados (recusado measured_zero)."
+                    ),
+                    &now,
+                    &meta,
+                )?;
+                return Ok(());
+            }
+
+            for (k, scaled_opt, unit) in [
+                (
+                    "compras_gov_14133_qtd",
+                    checked_scale_metric_x10000(total_qtd as f64),
+                    "contratacoes",
+                ),
+                (
+                    "compras_gov_14133_dispensas_qtd",
+                    checked_scale_metric_x10000(dispensas_qtd as f64),
+                    "contratacoes",
+                ),
+                (
+                    "compras_gov_14133_valor_estimado_brl",
+                    crate::common::checked_cents_to_x10000(sum_est_cents),
+                    "BRL",
+                ),
+                (
+                    "compras_gov_14133_valor_homologado_brl",
+                    crate::common::checked_cents_to_x10000(sum_hom_cents),
+                    "BRL",
+                ),
             ] {
-                if let Some(scaled) = checked_scale_metric_x10000(v) {
+                if let Some(scaled) = scaled_opt {
                     tx.execute(
                         INDICATOR_UPSERT_SQL,
                         &[
@@ -502,7 +571,7 @@ pub async fn sync_compras_gov_14133_db(
                             SqlParam::Int(year),
                             SqlParam::from(src_name),
                             SqlParam::from(&first_url),
-                            SqlParam::Int(if is_prov { 1 } else { 0 }),
+                            SqlParam::Int(if effective_prov { 1 } else { 0 }),
                             SqlParam::from(&yr_str),
                             SqlParam::from(&now),
                         ],
@@ -527,11 +596,12 @@ pub async fn sync_compras_gov_14133_db(
             };
             let meta = ProvenanceMeta {
                 source_total_records: Some(reported_total.max(total_qtd) as i64),
-                is_truncated: truncated || reported_total > total_qtd,
+                is_truncated: effective_truncated,
                 reference_period: Some(&yr_str),
-                is_provisional: is_prov,
+                is_provisional: effective_prov,
                 budget_basis: None,
             };
+            let sum_hom_reais = (sum_hom_cents as f64) / 100.0;
             upsert_data_provenance_with_meta_db(
                 tx,
                 tid,
@@ -544,7 +614,7 @@ pub async fn sync_compras_gov_14133_db(
                 Some(&first_url),
                 Some(&payload_sha),
                 &format!(
-                    "Compras.gov.br PNCP 14.133 ({year}): {total_qtd} contratações ({dispensas_qtd} dispensas, R$ {sum_hom:.2} homologados)."
+                    "Compras.gov.br PNCP 14.133 ({year}): {total_qtd} contratações ({dispensas_qtd} dispensas, R$ {sum_hom_reais:.2} homologados; modalities_failed={modalities_failed})."
                 ),
                 &now,
                 &meta,
@@ -2836,8 +2906,10 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
             modalidade_nome: String::from(nome),
             objeto_compra: String::from("Objeto"),
             valor_estimado_brl: 100.0,
+            valor_estimado_cents: Some(10_000),
             valor_homologado_brl: 100.0,
             valor_homologado_cents: None,
+            valor_homologado_cents_i128: None,
             data_publicacao: String::from("2025-01-10"),
             year: 2025,
             orgao_cnpj: String::from("10565000000192"),
@@ -2850,5 +2922,30 @@ CPF_CNPJ;TIPO_PESSOA;TIPO_DEVEDOR;NOME_DEVEDOR;UF_DEVEDOR;MUNICIPIO_DEVEDOR;NUME
         assert!(is_compras_gov_dispensa(&mk(Some(8), "Dispensa de Licitação")));
         assert!(is_compras_gov_dispensa(&mk(None, "Dispensa")));
         assert!(!is_compras_gov_dispensa(&mk(Some(9), "Inexigibilidade")));
+    }
+
+    #[test]
+    fn compras_gov_handles_i64_overflow_and_word_boundary_domains() {
+        let huge_payload = br#"{
+            "resultado": [{
+                "numeroControlePNCP": "12345678000199-1-000001/2025",
+                "anoCompraPncp": 2025,
+                "orgaoEntidadeCnpj": "12345678000199",
+                "unidadeOrgaoCodigoIbge": 2611606,
+                "codigoModalidade": 8,
+                "modalidadeNome": "Dispensa",
+                "objetoCompra": "Terceirizacao de mao de obra administrativa",
+                "valorTotalEstimado": 1000.00,
+                "valorTotalHomologado": "99999999999999999999.00",
+                "dataPublicacaoPncp": "2025-01-10T08:00:00",
+                "contratacaoExcluida": false
+            }]
+        }"#;
+        let parsed = parse_compras_gov_14133_page(huge_payload, Some("2611606"), 2025).expect("parse");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].valor_homologado_cents, None);
+        assert_eq!(infer_domain_brief(&parsed.items[0].objeto_compra), "orcamento_integridade_administracao");
+        assert_eq!(infer_domain_brief("Atendimento as suas necessidades administrativas"), "orcamento_integridade_administracao");
+        assert_eq!(infer_domain_brief("Manobra operacional de transporte coletivo"), "mobilidade_transporte");
     }
 }

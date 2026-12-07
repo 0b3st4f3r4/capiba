@@ -281,104 +281,148 @@ pub fn compute_429_backoff_ms(attempt: usize, retry_after_header: Option<&str>, 
         .unwrap_or(exp)
 }
 
-/// Classifica um contrato PNCP em um dos 10 macrocampos LOA oficiais (`policy_domains.code`),
-/// combinando o texto do objeto contratual com o nome da unidade administrativa contratante.
-pub fn classify_policy_domain(object_summary: &str, unit_name: Option<&str>) -> &'static str {
-    let combined = match unit_name {
-        Some(u) if !u.trim().is_empty() => format!("{u} {object_summary}"),
-        _ => object_summary.to_owned(),
-    };
-    let norm = normalize_pt_ascii(&combined);
+fn has_token(tokens: &[&str], needle: &str) -> bool {
+    tokens.contains(&needle)
+}
 
-    if norm.contains("conselho tutelar")
-        || norm.contains("crianca")
-        || norm.contains("adolescent")
-        || norm.contains("infancia")
-        || norm.contains("juventud")
-    {
-        "infancia_juventude"
-    } else if norm.contains("escolar")
-        || norm.contains("merenda")
-        || norm.contains("creche")
-        || norm.contains("educac")
-        || norm.contains("ensino")
-        || norm.contains("escola")
-        || norm.contains("fnde")
-        || norm.contains("didatic")
-    {
-        "educacao"
-    } else if norm.contains("saude")
-        || norm.contains("medicament")
-        || norm.contains("hospital")
-        || norm.contains("ubs")
-        || norm.contains("upa")
-        || norm.contains("clinic")
-        || norm.contains("odonto")
-        || norm.contains("ambulanc")
-        || norm.contains("enferm")
-        || norm.contains("vacin")
-        || norm.contains("sus")
-        || norm.contains("laboratori")
-    {
-        "saude"
-    } else if norm.contains("assistencia social")
-        || norm.contains("cras")
-        || norm.contains("creas")
-        || norm.contains("suas")
-        || norm.contains("desenvolvimento social")
-        || norm.contains("cesta basica")
-        || norm.contains("acolhimento")
-    {
-        "assistencia_social"
-    } else if norm.contains("cultur")
-        || norm.contains("esport")
-        || norm.contains("lazer")
-        || norm.contains("teatro")
-        || norm.contains("biblioteca")
-        || norm.contains("patrimonio historico")
-        || norm.contains("turism")
-    {
-        "cultura_esporte_lazer"
-    } else if norm.contains("paviment")
-        || norm.contains("asfalto")
-        || norm.contains("saneament")
-        || norm.contains("drenag")
-        || norm.contains("habitac")
-        || norm.contains("iluminacao publica")
-        || norm.contains("infraestrutur")
-        || norm.contains("engenharia")
-        || norm.contains("obra")
-        || norm.contains("esgot")
-    {
-        "infraestrutura_saneamento_habitacao"
-    } else if norm.contains("transporte")
-        || norm.contains("onibus")
-        || norm.contains("transito")
-        || norm.contains("mobilid")
-        || norm.contains("semafor")
-        || norm.contains("viario")
-        || norm.contains("cttu")
-    {
-        "mobilidade_transporte"
-    } else if norm.contains("seguranca")
-        || norm.contains("guarda")
-        || norm.contains("vigilanc")
-        || norm.contains("policia")
-        || norm.contains("videomonitor")
-    {
-        "seguranca_ordem_publica"
-    } else if norm.contains("meio ambiente")
-        || norm.contains("ambiental")
-        || norm.contains("residuo")
-        || norm.contains("lixo")
-        || norm.contains("limpeza urbana")
-        || norm.contains("defesa civil")
-        || norm.contains("arboriz")
-    {
-        "meio_ambiente_defesa_civil"
-    } else {
-        "orcamento_integridade_administracao"
+fn has_token_prefix(tokens: &[&str], prefix: &str) -> bool {
+    tokens.iter().any(|t| t.starts_with(prefix))
+}
+
+fn has_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
+    if phrase.is_empty() || tokens.len() < phrase.len() {
+        return false;
     }
+    tokens.windows(phrase.len()).any(|w| w == phrase)
+}
+
+fn classify_policy_domain_text(text: &str) -> Option<&'static str> {
+    let norm = normalize_pt_ascii(text);
+    if norm.is_empty() {
+        return None;
+    }
+    // Neutraliza "mao de obra" antes da tokenização para não disparar o token isolado "obra".
+    let scrubbed = norm.replace("mao de obra", " ");
+    let tokens: Vec<&str> = scrubbed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Saúde é avaliada antes de infância/juventude para classificar corretamente "Hospital da Criança".
+    if has_token(&tokens, "saude")
+        || has_token(&tokens, "ubs")
+        || has_token(&tokens, "upa")
+        || has_token(&tokens, "sus")
+        || has_token_prefix(&tokens, "medicament")
+        || has_token_prefix(&tokens, "hospital")
+        || has_token_prefix(&tokens, "clinic")
+        || has_token_prefix(&tokens, "odonto")
+        || has_token_prefix(&tokens, "ambulanc")
+        || has_token_prefix(&tokens, "enferm")
+        || has_token_prefix(&tokens, "vacin")
+        || has_token_prefix(&tokens, "laboratori")
+    {
+        Some("saude")
+    } else if has_phrase(&tokens, &["conselho", "tutelar"])
+        || has_token_prefix(&tokens, "crianca")
+        || has_token_prefix(&tokens, "adolescent")
+        || has_token_prefix(&tokens, "infancia")
+        || has_token_prefix(&tokens, "juventud")
+    {
+        Some("infancia_juventude")
+    } else if has_token(&tokens, "fnde")
+        || has_token(&tokens, "escola")
+        || has_token(&tokens, "escolas")
+        || has_token(&tokens, "creche")
+        || has_token(&tokens, "creches")
+        || has_token(&tokens, "ensino")
+        || has_token(&tokens, "merenda")
+        || has_token_prefix(&tokens, "escolar")
+        || has_token_prefix(&tokens, "educac")
+        || has_token_prefix(&tokens, "didatic")
+    {
+        Some("educacao")
+    } else if has_phrase(&tokens, &["assistencia", "social"])
+        || has_phrase(&tokens, &["desenvolvimento", "social"])
+        || has_phrase(&tokens, &["cesta", "basica"])
+        || has_token(&tokens, "cras")
+        || has_token(&tokens, "creas")
+        || has_token(&tokens, "cadsuas")
+        || has_phrase(&tokens, &["censo", "suas"])
+        || has_phrase(&tokens, &["sistema", "unico", "de", "assistencia", "social"])
+        || has_token_prefix(&tokens, "acolhimento")
+    {
+        Some("assistencia_social")
+    } else if has_phrase(&tokens, &["patrimonio", "historico"])
+        || has_token_prefix(&tokens, "cultur")
+        || has_token_prefix(&tokens, "esport")
+        || has_token_prefix(&tokens, "lazer")
+        || has_token_prefix(&tokens, "teatro")
+        || has_token_prefix(&tokens, "biblioteca")
+        || has_token_prefix(&tokens, "turism")
+    {
+        Some("cultura_esporte_lazer")
+    } else if has_phrase(&tokens, &["iluminacao", "publica"])
+        || has_token(&tokens, "obra")
+        || has_token(&tokens, "obras")
+        || has_token_prefix(&tokens, "paviment")
+        || has_token_prefix(&tokens, "asfalto")
+        || has_token_prefix(&tokens, "saneament")
+        || has_token_prefix(&tokens, "drenag")
+        || has_token_prefix(&tokens, "habitac")
+        || has_token_prefix(&tokens, "infraestrutur")
+        || has_token_prefix(&tokens, "engenharia")
+        || has_token_prefix(&tokens, "esgot")
+    {
+        Some("infraestrutura_saneamento_habitacao")
+    } else if has_token(&tokens, "cttu")
+        || has_token(&tokens, "onibus")
+        || has_token(&tokens, "transito")
+        || has_token(&tokens, "viario")
+        || has_token_prefix(&tokens, "transporte")
+        || has_token_prefix(&tokens, "mobilid")
+        || has_token_prefix(&tokens, "semafor")
+    {
+        Some("mobilidade_transporte")
+    } else if has_phrase(&tokens, &["guarda", "municipal"])
+        || has_phrase(&tokens, &["guarda", "civil"])
+        || has_token(&tokens, "gcm")
+        || has_token_prefix(&tokens, "seguranca")
+        || has_token_prefix(&tokens, "vigilanc")
+        || has_token_prefix(&tokens, "policia")
+        || has_token_prefix(&tokens, "videomonitor")
+    {
+        Some("seguranca_ordem_publica")
+    } else if has_phrase(&tokens, &["meio", "ambiente"])
+        || has_phrase(&tokens, &["limpeza", "urbana"])
+        || has_phrase(&tokens, &["defesa", "civil"])
+        || has_token(&tokens, "lixo")
+        || has_token_prefix(&tokens, "ambiental")
+        || has_token_prefix(&tokens, "residuo")
+        || has_token_prefix(&tokens, "arboriz")
+    {
+        Some("meio_ambiente_defesa_civil")
+    } else {
+        None
+    }
+}
+
+/// Classifica um contrato PNCP em um dos 10 macrocampos LOA oficiais (`policy_domains.code`),
+/// avaliando prioritariamente o texto do objeto contratual por tokens/fronteiras de palavra
+/// antes de recorrer ao nome da unidade administrativa contratante.
+pub fn classify_policy_domain(object_summary: &str, unit_name: Option<&str>) -> &'static str {
+    if let Some(domain) = classify_policy_domain_text(object_summary) {
+        return domain;
+    }
+    if let Some(u) = unit_name
+        && let Some(domain) = classify_policy_domain_text(u)
+    {
+        return domain;
+    }
+    "orcamento_integridade_administracao"
 }
 
 fn infer_supplier_entity_kind(supplier_name: &str) -> &'static str {
@@ -2178,6 +2222,47 @@ mod tests {
         assert_eq!(
             classify_policy_domain("Locacao de sistema contabil", Some("SECRETARIA DE FINANCAS")),
             "orcamento_integridade_administracao"
+        );
+        // Regressões Cap. 86 Guard T1 (colisões de substring / fronteira de palavra e prioridade objeto > unidade)
+        for admin_trap in [
+            "Substituicao de divisórias administrativas",
+            "Manutencao de subestacao eletrica predial",
+            "Subsidio para tarifa administrativa",
+            "Impermeabilizacao de subsolo do anexo",
+            "Ocupacao de espaco de protocolo",
+            "Desocupacao de sala administrativa",
+            "Lavagem de roupas e uniformes de portaria",
+            "Plano de gestao sustentavel de papel",
+            "Suspensao temporaria de contrato de locacao",
+            "Atendimento a suas necessidades administrativas",
+            "Cobranca administrativa de taxas diversas",
+            "Compra de dobradica e fechadura para almoxarifado",
+            "Manobra financeira de prestacao de contas",
+            "Terceirizacao de mao de obra de apoio administrativo",
+            "Servico de guarda de documentos em arquivo central",
+            "Salvaguarda de acervo digital contabil",
+        ] {
+            assert_eq!(
+                classify_policy_domain(admin_trap, Some("SECRETARIA DE FINANCAS")),
+                "orcamento_integridade_administracao",
+                "falso positivo em domínio vital para: {admin_trap}"
+            );
+        }
+        assert_eq!(
+            classify_policy_domain("Reforma do Hospital da Criança", None),
+            "saude"
+        );
+        assert_eq!(
+            classify_policy_domain("Aquisicao de merenda escolar", Some("FUNDO MUNICIPAL DE SAUDE")),
+            "educacao"
+        );
+        assert_eq!(
+            classify_policy_domain("Obra de pavimentacao de via urbana", None),
+            "infraestrutura_saneamento_habitacao"
+        );
+        assert_eq!(
+            classify_policy_domain("Uniformes da Guarda Municipal", None),
+            "seguranca_ordem_publica"
         );
     }
 
