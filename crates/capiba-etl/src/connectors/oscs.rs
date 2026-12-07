@@ -682,6 +682,7 @@ pub async fn sync_oscs_ipea_db(
                     && osc.civic_priority >= 3
                 {
                     let oid = format!("org-ipea-{}", osc.cnpj);
+                    let org_type = classify_community_org_type(display_name);
                     let contact = json!({
                         "cnpj": osc.cnpj,
                         "razao_social": osc.razao_social,
@@ -695,15 +696,17 @@ pub async fn sync_oscs_ipea_db(
                         "INSERT INTO community_orgs (
                             id, name, territory_id, org_type, verification_status,
                             contact_public_json, created_at
-                         ) VALUES (?1, ?2, ?3, 'osc_mapa_ipea', 'pending', ?4, ?5)
+                         ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)
                          ON CONFLICT(id) DO UPDATE SET
                             name = excluded.name,
                             territory_id = excluded.territory_id,
+                            org_type = excluded.org_type,
                             contact_public_json = excluded.contact_public_json",
                         &[
                             SqlParam::from(&oid),
                             SqlParam::from(display_name),
                             SqlParam::from(&resolved_tid),
+                            SqlParam::from(org_type),
                             SqlParam::from(&contact),
                             SqlParam::from(&now),
                         ],
@@ -856,7 +859,36 @@ pub async fn sync_oscs_ipea_db(
     })
 }
 
-
+/// Classifies participatory sectoral municipal councils (`conselho_setorial_paritario`) distinct
+/// from ordinary CSOs (`osc_mapa_ipea`), excluding executive `Conselho Tutelar` (`authority_units`).
+#[must_use]
+pub fn classify_community_org_type(name: &str) -> &'static str {
+    let norm = normalize_pt_ascii(name);
+    if norm.contains("conselho tutelar") {
+        return "osc_mapa_ipea";
+    }
+    const COUNCIL_PATTERNS: &[&str] = &[
+        "conselho municipal de saude",
+        "conselho de saude",
+        "conselho municipal de educacao",
+        "conselho de educacao",
+        "cacs-fundeb",
+        "cacs fundeb",
+        "conselho do fundeb",
+        "conselho municipal de assistencia social",
+        "conselho de assistencia social",
+        "cmas",
+        "cmdca",
+        "conselho municipal dos direitos da crianca",
+        "conselho alimentar escolar",
+        "cae ",
+    ];
+    if COUNCIL_PATTERNS.iter().any(|pat| norm.contains(pat)) {
+        "conselho_setorial_paritario"
+    } else {
+        "osc_mapa_ipea"
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -986,5 +1018,30 @@ mod tests {
         assert_eq!(sel_fwd[0].cnpj, "10000000000001");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_community_org_type_identifies_sectoral_councils() {
+        assert_eq!(
+            classify_community_org_type("Conselho Municipal de Saúde do Recife"),
+            "conselho_setorial_paritario"
+        );
+        assert_eq!(
+            classify_community_org_type("CMDCA - Conselho Municipal dos Direitos da Criança"),
+            "conselho_setorial_paritario"
+        );
+        assert_eq!(
+            classify_community_org_type("Conselho do CACS-FUNDEB Municipal"),
+            "conselho_setorial_paritario"
+        );
+        // Conselho Tutelar is an authority_unit, not classified as sectoral participatory council here
+        assert_eq!(
+            classify_community_org_type("Conselho Tutelar RPA 6"),
+            "osc_mapa_ipea"
+        );
+        assert_eq!(
+            classify_community_org_type("Associação de Moradores do Ibura"),
+            "osc_mapa_ipea"
+        );
     }
 }

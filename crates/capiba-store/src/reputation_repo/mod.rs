@@ -599,6 +599,84 @@ pub(crate) struct MandateAttributionBreakdown {
     pub(crate) term_end: Option<String>,
     pub(crate) effective_window_end: String,
     pub(crate) status: String,
+    pub(crate) all_signal_created_at: Vec<String>,
+}
+
+/// Non-punitive 90-day pre-election window context (`EVO-A08`),
+/// comparing first-round pre-election volume against prior 90-day baseline windows.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PreElectionWindow90d {
+    pub election_year: i64,
+    pub election_date: String,
+    pub window_start: String,
+    pub signals_in_90d_window: i64,
+    pub baseline_90d_median: i64,
+    pub baseline_buckets_sampled: usize,
+    pub pre_election_surge_alert: bool,
+}
+
+/// Evaluates whether non-flagged signals in `[election_date - 90d ..= election_date]`
+/// exceed `max(3, 2 * baseline_90d_median)` relative to prior 90-day windows (`EVO-A08`).
+pub(crate) fn evaluate_pre_election_window_90d(
+    election_year: Option<i64>,
+    signal_created_at: &[String],
+) -> Option<PreElectionWindow90d> {
+    use chrono::Datelike as _;
+
+    let year = election_year.filter(|&y| (1988..=2100).contains(&y))?;
+    let oct1 = chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, 10, 1)?;
+    let days_to_sunday = (7 - oct1.weekday().num_days_from_sunday()) % 7;
+    let election_date = oct1 + chrono::Duration::days(i64::from(days_to_sunday));
+    let window_start = election_date - chrono::Duration::days(90);
+
+    let mut signals_in_90d_window: i64 = 0;
+    let mut bucket_counts: BTreeMap<i64, i64> = BTreeMap::new();
+
+    for raw in signal_created_at {
+        let Some(dt) = parse_utc_instant(raw, false) else {
+            continue;
+        };
+        let d = dt.date_naive();
+        if d >= window_start && d <= election_date {
+            signals_in_90d_window += 1;
+        } else if d < window_start {
+            let days_before = (window_start - d).num_days();
+            if days_before >= 1 {
+                let bucket_idx = (days_before - 1) / 90;
+                *bucket_counts.entry(bucket_idx).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let (baseline_90d_median, baseline_buckets_sampled) = if let Some(&max_idx) = bucket_counts.keys().max() {
+        let span = max_idx.min(15);
+        let mut series: Vec<i64> = (0..=span)
+            .map(|idx| bucket_counts.get(&idx).copied().unwrap_or(0))
+            .collect();
+        series.sort_unstable();
+        let n = series.len();
+        let median = if n % 2 == 1 {
+            series[n / 2]
+        } else {
+            (series[n / 2 - 1] + series[n / 2]) / 2
+        };
+        (median, n)
+    } else {
+        (0, 0)
+    };
+
+    let surge_threshold = baseline_90d_median.saturating_mul(2).max(3);
+    let pre_election_surge_alert = signals_in_90d_window >= surge_threshold;
+
+    Some(PreElectionWindow90d {
+        election_year: year,
+        election_date: election_date.format("%Y-%m-%d").to_string(),
+        window_start: window_start.format("%Y-%m-%d").to_string(),
+        signals_in_90d_window,
+        baseline_90d_median,
+        baseline_buckets_sampled,
+        pre_election_surge_alert,
+    })
 }
 
 pub(crate) fn parse_utc_instant(
@@ -670,6 +748,7 @@ pub(crate) fn classify_mandate_signals(
         term_end: term_end_clean.map(String::from),
         effective_window_end,
         status: String::from(status),
+        all_signal_created_at: candidates.iter().map(|(_, ca, _, _)| ca.clone()).collect(),
     };
 
     for (sig_id, created_at, updated_at, trust_tier) in candidates {

@@ -155,6 +155,24 @@ pub(crate) fn assess_signal_vital_halt(
     (sla_overdue, vital_assessment.halt_triggered)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurstAnomalyKind {
+    None,
+    SingleReporterQuarantine,
+    MultiAuthorOrganicReview,
+}
+
+impl BurstAnomalyKind {
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::SingleReporterQuarantine => Some("single_reporter_quarantine"),
+            Self::MultiAuthorOrganicReview => Some("multi_author_organic_review"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalReceiptOut {
     pub signal_id: String,
@@ -170,6 +188,8 @@ pub struct SignalReceiptOut {
     pub created_at: String,
     #[serde(default)]
     pub reporter_pep_declared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_review_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,14 +462,32 @@ pub(crate) fn select_primary_authority(targets: &[ResolvedTarget]) -> String {
     targets[0].authority_unit_id.clone()
 }
 
-pub(super) fn is_burst_anomaly(
+pub(crate) fn classify_burst_counts(
+    cnt: i64,
+    distinct_reporters: i64,
+    same_reporter_cnt: i64,
+    same_reporter_territory_cnt: i64,
+    cfg: AlgedoniaConfig,
+) -> BurstAnomalyKind {
+    let limit = cfg.burst_max_unverified_signals.max(1);
+    let cross_domain_limit = limit.saturating_mul(3);
+    if same_reporter_cnt >= limit || same_reporter_territory_cnt >= cross_domain_limit {
+        BurstAnomalyKind::SingleReporterQuarantine
+    } else if cnt >= limit && distinct_reporters >= 3 {
+        BurstAnomalyKind::MultiAuthorOrganicReview
+    } else {
+        BurstAnomalyKind::None
+    }
+}
+
+pub(super) fn classify_burst_anomaly(
     conn: &Connection,
     territory_id: &str,
     policy_domain_code: &str,
     reporter_pseudonym_hash: &str,
     now: DateTime<Utc>,
     cfg: AlgedoniaConfig,
-) -> StoreResult<bool> {
+) -> StoreResult<BurstAnomalyKind> {
     let window_start = (now - Duration::minutes(cfg.burst_window_minutes))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
@@ -472,11 +510,13 @@ pub(super) fn is_burst_anomaly(
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-    let limit = cfg.burst_max_unverified_signals.max(1);
-    let cross_domain_limit = limit.saturating_mul(3);
-    Ok((cnt >= limit && distinct_reporters >= 3)
-        || same_reporter_cnt >= limit
-        || same_reporter_territory_cnt >= cross_domain_limit)
+    Ok(classify_burst_counts(
+        cnt,
+        distinct_reporters,
+        same_reporter_cnt,
+        same_reporter_territory_cnt,
+        cfg,
+    ))
 }
 
 pub fn resolve_municipality_id_sqlite(conn: &Connection, territory_id: &str) -> StoreResult<String> {
@@ -553,7 +593,7 @@ pub fn submit_signal(
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
 
-    let burst = is_burst_anomaly(
+    let burst_kind = classify_burst_anomaly(
         &tx,
         &input.territory_id,
         &domain_code,
@@ -561,7 +601,12 @@ pub fn submit_signal(
         now,
         cfg,
     )?;
-    let trust_tier = if burst { "flagged_anomaly" } else { "logged" };
+    let burst_review_kind = burst_kind.as_str().map(String::from);
+    let trust_tier = if burst_kind != BurstAnomalyKind::None {
+        "flagged_anomaly"
+    } else {
+        "logged"
+    };
     let score_x100 = compute_algedonic_score_x100(input.severity, 0, 0, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
 
@@ -694,6 +739,7 @@ pub fn submit_signal(
             "location_verification_status": input.location_verification_status,
             "reporter_pep_declared": input.reporter_pep_declared,
             "trust_tier": trust_tier,
+            "burst_review_kind": burst_review_kind,
             "algedonic_score": score,
             "algedonic_score_x100": score_x100,
         }),
@@ -715,6 +761,7 @@ pub fn submit_signal(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: input.reporter_pep_declared,
+        burst_review_kind,
     })
 }
 
@@ -1044,6 +1091,7 @@ pub fn corroborate_signal_full(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared,
+        burst_review_kind: None,
     })
 }
 

@@ -50,7 +50,7 @@ use super::queries::{
     pg_load_signal_institutional_claims, pg_validate_reopen_preconditions,
 };
 use super::{
-    is_unique_violation, pg_infer_dimensions_from_facility, pg_is_burst_anomaly,
+    is_unique_violation, pg_classify_burst_anomaly, pg_infer_dimensions_from_facility,
     pg_resolve_matrix_targets,
 };
 
@@ -533,7 +533,7 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
 
-    let burst = pg_is_burst_anomaly(
+    let burst_kind = pg_classify_burst_anomaly(
         &tx,
         &input.territory_id,
         &domain_code,
@@ -542,7 +542,12 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
         cfg,
     )
     .await?;
-    let trust_tier = if burst { "flagged_anomaly" } else { "logged" };
+    let burst_review_kind = burst_kind.as_str().map(String::from);
+    let trust_tier = if burst_kind != crate::algedonia_repo::BurstAnomalyKind::None {
+        "flagged_anomaly"
+    } else {
+        "logged"
+    };
     let score_x100 =
         compute_algedonic_score_x100(input.severity, 0, 0, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
@@ -690,6 +695,7 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             "location_verification_status": input.location_verification_status,
             "reporter_pep_declared": input.reporter_pep_declared,
             "trust_tier": trust_tier,
+            "burst_review_kind": burst_review_kind,
             "algedonic_score": score,
             "algedonic_score_x100": score_x100,
         }),
@@ -719,6 +725,7 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: input.reporter_pep_declared,
+        burst_review_kind,
     })
 }
 
@@ -1001,6 +1008,7 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared,
+        burst_review_kind: None,
     })
 }
 
@@ -2104,6 +2112,7 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: false,
+        burst_review_kind: None,
     })
 }
 

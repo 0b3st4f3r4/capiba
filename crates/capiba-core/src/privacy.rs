@@ -16,7 +16,7 @@ pub const CAPABILITY_RETENTION_HOURS: u64 = 24;
 pub const MEDIATED_RATE_LIMIT_WINDOW_HOURS: u64 = 1;
 pub const AUDIT_RETENTION_POLICY_LABEL: &str = "zero_pii_immutable_custody_v1";
 
-const INDIVIDUAL_VIOLATION_TERMS: &[&str] = &[
+const ABSOLUTE_BLOCK_TERMS: &[&str] = &[
     "abuso sexual",
     "abuso infantil",
     "estupro",
@@ -25,24 +25,84 @@ const INDIVIDUAL_VIOLATION_TERMS: &[&str] = &[
     "espancando menor",
     "agredindo crianca",
     "agredindo menor",
-    "maus-tratos",
-    "maus tratos",
     "agressao fisica",
-    "violencia domestica",
     "violencia sexual",
     "crianca abandonada",
-    "abandono de menor",
-    "abandono de incapaz",
     "menor agredido",
     "filho apanhando",
     "filha apanhando",
     "exploracao sexual",
-    "trabalho infantil",
     "pornografia infantil",
     "pedofilia",
-    "ato infracional",
     "carcere privado",
 ];
+
+const CONTEXTUAL_POLICY_TERMS: &[&str] = &[
+    "maus-tratos",
+    "maus tratos",
+    "violencia domestica",
+    "abandono de menor",
+    "abandono de incapaz",
+    "trabalho infantil",
+    "ato infracional",
+];
+
+const STRUCTURAL_COLLECTIVE_MARKERS: &[&str] = &[
+    "falta de",
+    "ausencia de",
+    "deficit de",
+    "sem equipe",
+    "sem psicologo",
+    "sem assistente social",
+    "sem conselheiro",
+    "rede de protecao",
+    "politica publica",
+    "estrutura do cras",
+    "estrutura do creas",
+    "conselho tutelar sem",
+    "capacitacao",
+    "vagas insuficientes",
+    "orcamento para",
+    "prevencao",
+    "combate ao",
+    "enfrentamento",
+];
+
+const INDIVIDUAL_CASE_MARKERS: &[&str] = &[
+    "meu filho",
+    "minha filha",
+    "meu sobrinho",
+    "minha sobrinha",
+    "vizinho",
+    "vizinha",
+    "crianca chamada",
+    "menino chamado",
+    "menina chamada",
+    "na casa",
+    "no apartamento",
+    "anos de idade",
+    "menor de ",
+    "pai bate",
+    "mae bate",
+];
+
+fn detect_blocked_eca_term(normalized: &str) -> Option<&'static str> {
+    if let Some(term) = ABSOLUTE_BLOCK_TERMS
+        .iter()
+        .copied()
+        .find(|term| normalized.contains(term))
+    {
+        return Some(term);
+    }
+    let has_individual = INDIVIDUAL_CASE_MARKERS.iter().any(|m| normalized.contains(m));
+    let has_structural = STRUCTURAL_COLLECTIVE_MARKERS
+        .iter()
+        .any(|m| normalized.contains(m));
+    CONTEXTUAL_POLICY_TERMS
+        .iter()
+        .copied()
+        .find(|term| normalized.contains(term) && (has_individual || !has_structural))
+}
 
 /// Collective/structural text verified free of PII and individual child-case indicators.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,14 +368,11 @@ pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
         ));
     }
 
-    for &term in INDIVIDUAL_VIOLATION_TERMS {
-        if normalized.contains(term) {
-            requires_redirect = true;
-            reasons.push(format!(
-                "Detectado indício de violação individual ('{term}'): acione os canais sigilosos oficiais."
-            ));
-            break;
-        }
+    if let Some(term) = detect_blocked_eca_term(&normalized) {
+        requires_redirect = true;
+        reasons.push(format!(
+            "Detectado indício de violação individual ('{term}'): acione os canais sigilosos oficiais."
+        ));
     }
 
     if !reasons.is_empty() {
@@ -378,14 +435,11 @@ pub fn sanitize_signal_text(raw: &str) -> Result<SanitizedSummary, PrivacyViolat
         ));
     }
 
-    for &term in INDIVIDUAL_VIOLATION_TERMS {
-        if normalized.contains(term) {
-            requires_redirect = true;
-            reasons.push(format!(
-                "Detectado indício de violação individual ('{term}'): use os canais sigilosos oficiais."
-            ));
-            break;
-        }
+    if let Some(term) = detect_blocked_eca_term(&normalized) {
+        requires_redirect = true;
+        reasons.push(format!(
+            "Detectado indício de violação individual ('{term}'): use os canais sigilosos oficiais."
+        ));
     }
 
     if !reasons.is_empty() {
@@ -455,5 +509,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn contextual_eca_allows_structural_collective_policy_demands_without_pii() {
+        // Collective/structural staffing demand about trabalho infantil or violencia domestica -> OK
+        assert!(
+            sanitize_signal_text(
+                "CRAS e Conselho Tutelar sem equipe suficiente e sem psicologo para enfrentamento ao trabalho infantil."
+            )
+            .is_ok()
+        );
+        assert!(
+            sanitize_signal_text(
+                "Rede de protecao e CREAS operam com falta de assistente social para politica publica de combate ao violencia domestica."
+            )
+            .is_ok()
+        );
+
+        // Even with structural wording, individual markers or PII are strictly blocked
+        let ind_err = sanitize_signal_text(
+            "Falta de equipe no CREAS para atender meu filho que sofre maus-tratos na casa."
+        )
+        .expect_err("individual case marker must still block");
+        assert!(ind_err.requires_official_redirect);
+
+        let pii_err = sanitize_signal_text(
+            "Falta de equipe para enfrentamento ao trabalho infantil, contato 123.456.789-00."
+        )
+        .expect_err("PII must always block");
+        assert!(!pii_err.requires_official_redirect);
+
+        // Absolute severe terms are NEVER relaxed regardless of structural wording
+        let abs_err = sanitize_signal_text(
+            "Rede de protecao sem equipe para enfrentamento a abuso sexual e estupro."
+        )
+        .expect_err("absolute term must never be relaxed");
+        assert!(abs_err.requires_official_redirect);
     }
 }

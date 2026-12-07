@@ -1,6 +1,25 @@
-    use super::{assess_signal_vital_halt, generate_protocol_code};
+    use super::{
+        AlgedoniaConfig, BurstAnomalyKind, assess_signal_vital_halt, classify_burst_counts,
+        generate_protocol_code,
+    };
     use chrono::{Duration, Utc};
     use std::collections::HashSet;
+
+    #[test]
+    fn classify_burst_distinguishes_single_reporter_quarantine_from_organic_multi_author_review() {
+        let cfg = AlgedoniaConfig::default(); // limit = 5, cross = 15
+        assert_eq!(classify_burst_counts(4, 4, 1, 1, cfg), BurstAnomalyKind::None);
+        // Same noisy reporter >= 5 -> strict single_reporter_quarantine
+        assert_eq!(
+            classify_burst_counts(5, 1, 5, 5, cfg),
+            BurstAnomalyKind::SingleReporterQuarantine
+        );
+        // 5 distinct citizens -> multi_author_organic_review eligible for OSC/council verification
+        assert_eq!(
+            classify_burst_counts(5, 5, 1, 1, cfg),
+            BurstAnomalyKind::MultiAuthorOrganicReview
+        );
+    }
 
     #[test]
     fn dec144_assess_signal_vital_halt_floors_severity4_remaining_3h() {

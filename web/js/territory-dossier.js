@@ -3,6 +3,7 @@
 import {
   BRANCH_LABELS,
   FACILITY_TYPE_LABELS,
+  ORG_TYPE_LABELS,
   SPHERE_LABELS,
   TERRITORY_LEVEL_LABELS,
   TIER_LABELS,
@@ -165,7 +166,7 @@ export async function loadTerritoryDossier(territoryId) {
                     ${org.verification_status === "verified" ? "Verificada" : escapeHtml(org.verification_status)}
                   </span>
                 </div>
-                <div class="item-meta">Tipo: ${escapeHtml(org.org_type)}</div>
+                <div class="item-meta">Tipo: ${escapeHtml(ORG_TYPE_LABELS[org.org_type] || org.org_type)}</div>
               </li>
             `
               )

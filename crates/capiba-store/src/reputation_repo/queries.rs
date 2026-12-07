@@ -690,18 +690,43 @@ pub fn get_entity_reputation_profile(
                 (tname, level, Some(String::from(entity_id)), rel)
             }
             "mandate" => {
-                let row: Option<(String, String, Option<String>, String, String)> = conn
+                struct MandateProfileMeta {
+                    holder: String,
+                    role: String,
+                    party: Option<String>,
+                    auid: String,
+                    office: String,
+                    election_year: Option<i64>,
+                }
+                let row: Option<MandateProfileMeta> = conn
                     .query_row(
                         "SELECT m.holder_name, m.role_title, m.party_acronym,
-                                m.authority_unit_id, u.name
+                                m.authority_unit_id, u.name, m.election_year
                          FROM mandates m
                          JOIN authority_units u ON u.id = m.authority_unit_id
                          WHERE m.id = ?1",
                         [entity_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| {
+                            Ok(MandateProfileMeta {
+                                holder: r.get(0)?,
+                                role: r.get(1)?,
+                                party: r.get(2)?,
+                                auid: r.get(3)?,
+                                office: r.get(4)?,
+                                election_year: r.get(5)?,
+                            })
+                        },
                     )
                     .optional()?;
-                let Some((holder, role, party, auid, office)) = row else {
+                let Some(MandateProfileMeta {
+                    holder,
+                    role,
+                    party,
+                    auid,
+                    office,
+                    election_year: mandate_election_year,
+                }) = row
+                else {
                     return Err(StoreError::NotFound(format!(
                         "Mandato inexistente: {entity_id}"
                     )));
@@ -792,6 +817,18 @@ pub fn get_entity_reputation_profile(
                     .and_then(Value::as_str)
                     .map(String::from);
                 let attr = resolve_mandate_signals_and_attribution(conn, entity_id, &now_str)?;
+                let eff_election_year = mandate_election_year.or_else(|| {
+                    votes
+                        .first()
+                        .and_then(|v| v.get("election_year"))
+                        .and_then(Value::as_i64)
+                });
+                let pre_election_window_90d = attr.as_ref().and_then(|a| {
+                    super::evaluate_pre_election_window_90d(
+                        eff_election_year,
+                        &a.all_signal_created_at,
+                    )
+                });
                 let rel = json!({
                     "authority_unit_id": auid,
                     "office_name": office,
@@ -805,6 +842,7 @@ pub fn get_entity_reputation_profile(
                         "start": a.term_start,
                         "end": a.effective_window_end,
                     })),
+                    "pre_election_window_90d": pre_election_window_90d,
                     "attribution_breakdown": attr.as_ref().map(|a| json!({
                         "in_term_signals": a.in_term_signals,
                         "pre_term_inherited_signals": a.pre_term_inherited_signals,

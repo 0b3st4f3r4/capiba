@@ -327,6 +327,7 @@ export async function handleSubmitSignal(event) {
             : ""
         }
         ${p.guidance ? `<p><strong>Orientação oficial:</strong> ${escapeHtml(p.guidance)}</p>` : ""}
+        <p class="item-meta"><strong>Dica de reescrita estrutural:</strong> para relatar carência coletiva da rede pública, descreva falta de equipe, estrutura ou insumos no equipamento sem nomes, documentos ou relatos de casos individuais.</p>
         <div class="emergency-actions">
           <a class="btn btn-danger btn-sm" href="tel:100">Ligar Disque 100 (Direitos Humanos)</a>
           <a class="btn btn-secondary btn-sm" href="tel:190">Ligar 190 (Polícia Militar)</a>

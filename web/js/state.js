@@ -241,6 +241,15 @@ export const FACILITY_TYPE_LABELS = {
   other: "Outro"
 };
 
+export const ORG_TYPE_LABELS = {
+  conselho_setorial_paritario: "Conselho Setorial Paritário",
+  osc_mapa_ipea: "OSC (Mapa IPEA)",
+  associacao_comunitaria: "Associação Comunitária",
+  frente_popular: "Frente Popular",
+  coletivo_juvenil: "Coletivo Juvenil",
+  sindicato_rural: "Sindicato Rural"
+};
+
 export const SPHERE_LABELS = {
   sub_municipal: "Submunicipal (Região / CT)",
   municipal: "Municipal",

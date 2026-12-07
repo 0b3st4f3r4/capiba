@@ -420,3 +420,32 @@ fn mandate_profile_pairs_electoral_votes_amendments_and_idhm_rcl_without_pii() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pre_election_window_90d_detects_surge_vs_baseline_without_mutating_triad() {
+    let timestamps = vec![
+        String::from("2024-02-01T12:00:00Z"),
+        String::from("2024-02-15T12:00:00Z"),
+        String::from("2024-05-01T12:00:00Z"),
+        String::from("2024-05-20T12:00:00Z"),
+        String::from("2024-07-10T12:00:00Z"),
+        String::from("2024-08-05T12:00:00Z"),
+        String::from("2024-09-01T12:00:00Z"),
+        String::from("2024-09-25T12:00:00Z"),
+    ];
+    let res = crate::reputation_repo::evaluate_pre_election_window_90d(Some(2024), &timestamps)
+        .expect("window");
+    assert_eq!(res.election_date, "2024-10-06");
+    assert_eq!(res.window_start, "2024-07-08");
+    assert_eq!(res.signals_in_90d_window, 4);
+    assert_eq!(res.baseline_90d_median, 2);
+    assert!(res.pre_election_surge_alert);
+
+    let calm = crate::reputation_repo::evaluate_pre_election_window_90d(
+        Some(2024),
+        &timestamps[..6],
+    )
+    .expect("calm window");
+    assert_eq!(calm.signals_in_90d_window, 2);
+    assert!(!calm.pre_election_surge_alert);
+}

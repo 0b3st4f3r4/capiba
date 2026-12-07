@@ -565,7 +565,7 @@ pub(super) async fn pg_get_reputation_profile_port(store: &PostgresCivicStore, e
                 let row = client
                     .query_opt(
                         "SELECT m.holder_name, m.role_title, m.party_acronym,
-                                m.authority_unit_id, u.name
+                                m.authority_unit_id, u.name, m.election_year::BIGINT
                          FROM mandates m
                          JOIN authority_units u ON u.id = m.authority_unit_id
                          WHERE m.id = $1",
@@ -583,6 +583,7 @@ pub(super) async fn pg_get_reputation_profile_port(store: &PostgresCivicStore, e
                 let party: Option<String> = r.get(2);
                 let auid: String = r.get(3);
                 let office: String = r.get(4);
+                let mandate_election_year: Option<i64> = r.get(5);
                 let holder_name_match = holder.clone();
                 let display = match party {
                     Some(p) if !p.is_empty() => format!("{holder} ({p})"),
@@ -683,6 +684,18 @@ pub(super) async fn pg_get_reputation_profile_port(store: &PostgresCivicStore, e
                     &client, entity_id, &now_str,
                 )
                 .await?;
+                let eff_election_year = mandate_election_year.or_else(|| {
+                    votes
+                        .first()
+                        .and_then(|v| v.get("election_year"))
+                        .and_then(Value::as_i64)
+                });
+                let pre_election_window_90d = attr.as_ref().and_then(|a| {
+                    crate::reputation_repo::evaluate_pre_election_window_90d(
+                        eff_election_year,
+                        &a.all_signal_created_at,
+                    )
+                });
                 let rel = json!({
                     "authority_unit_id": auid,
                     "office_name": office,
@@ -696,6 +709,7 @@ pub(super) async fn pg_get_reputation_profile_port(store: &PostgresCivicStore, e
                         "start": a.term_start,
                         "end": a.effective_window_end,
                     })),
+                    "pre_election_window_90d": pre_election_window_90d,
                     "attribution_breakdown": attr.as_ref().map(|a| json!({
                         "in_term_signals": a.in_term_signals,
                         "pre_term_inherited_signals": a.pre_term_inherited_signals,

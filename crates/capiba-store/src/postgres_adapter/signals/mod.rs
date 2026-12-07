@@ -469,14 +469,14 @@ pub(super) async fn pg_resolve_matrix_targets<C: GenericClient + Sync>(
     Ok(resolved)
 }
 
-pub(super) async fn pg_is_burst_anomaly<C: GenericClient + Sync>(
+pub(super) async fn pg_classify_burst_anomaly<C: GenericClient + Sync>(
     client: &C,
     territory_id: &str,
     policy_domain_code: &str,
     reporter_pseudonym_hash: &str,
     now: DateTime<Utc>,
     cfg: AlgedoniaConfig,
-) -> StoreResult<bool> {
+) -> StoreResult<crate::algedonia_repo::BurstAnomalyKind> {
     let window_start = (now - Duration::minutes(cfg.burst_window_minutes))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
@@ -504,11 +504,13 @@ pub(super) async fn pg_is_burst_anomaly<C: GenericClient + Sync>(
     let distinct_reporters: i64 = row.get(1);
     let same_reporter_cnt: i64 = row.get(2);
     let same_reporter_territory_cnt: i64 = row.get(3);
-    let limit = cfg.burst_max_unverified_signals.max(1);
-    let cross_domain_limit = limit.saturating_mul(3);
-    Ok((cnt >= limit && distinct_reporters >= 3)
-        || same_reporter_cnt >= limit
-        || same_reporter_territory_cnt >= cross_domain_limit)
+    Ok(crate::algedonia_repo::classify_burst_counts(
+        cnt,
+        distinct_reporters,
+        same_reporter_cnt,
+        same_reporter_territory_cnt,
+        cfg,
+    ))
 }
 
 mod mutations;

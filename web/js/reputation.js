@@ -618,6 +618,21 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
                   </div>`
                 : ""
             }
+            ${
+              p.related?.pre_election_window_90d
+                ? `<div class="item-meta" style="margin-top:0.35rem;">
+                    <strong>Janela Pré-Eleitoral 90d (${escapeHtml(p.related.pre_election_window_90d.election_year)}):</strong>
+                    ${escapeHtml(p.related.pre_election_window_90d.window_start)} &rarr; ${escapeHtml(p.related.pre_election_window_90d.election_date)} ·
+                    sinais na janela: ${escapeHtml(p.related.pre_election_window_90d.signals_in_90d_window)} ·
+                    mediana histórica 90d: ${escapeHtml(p.related.pre_election_window_90d.baseline_90d_median)}
+                    ${
+                      p.related.pre_election_window_90d.pre_election_surge_alert
+                        ? `<span class="badge badge-warn">Pico pré-eleitoral &ge;2x mediana (contextual)</span>`
+                        : `<span class="badge">Dentro da linha de base</span>`
+                    }
+                  </div>`
+                : ""
+            }
             <p class="item-meta" role="note" style="margin-top:0.4rem;">
               Nota de cobertura (DEC-033): relatos digitais representam apenas quem tem acesso ao canal; ausência de relato &ne; ausência de carência.
             </p>
