@@ -277,6 +277,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(capital::capital_equivocations_handler),
         )
         .route(
+            "/api/capital/forensic-pack/{territory_id}",
+            get(capital::capital_forensic_pack_handler),
+        )
+        .route(
+            "/api/stewardship/accounting",
+            post(capital::record_stewardship_accounting_handler),
+        )
+        .route(
             "/api/audit/silent-high-value",
             get(capital::audit_silent_queue_handler),
         )

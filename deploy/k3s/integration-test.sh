@@ -7,6 +7,7 @@ set -euo pipefail
 #   ./deploy/k3s/integration-test.sh --skip-build    # Reutiliza imagem capiba:k3s-test já construída
 #   ./deploy/k3s/integration-test.sh --skip-import   # Pula k3s ctr import (quando imagem já está no k3s)
 #   ./deploy/k3s/integration-test.sh --keep          # Mantém namespace capiba-k3s-test após o teste
+#   ./deploy/k3s/integration-test.sh --smoke-e2e     # Executa deploy/scripts/smoke-e2e.sh via port-forward
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CHART_DIR="${ROOT_DIR}/deploy/helm/capiba"
@@ -18,6 +19,8 @@ NAMESPACE="${CAPIBA_K3S_NAMESPACE:-capiba-k3s-test}"
 SKIP_BUILD=false
 SKIP_IMPORT=false
 KEEP_NAMESPACE=false
+RUN_SMOKE_E2E=false
+PORT_FORWARD_PID=""
 
 for arg in "$@"; do
   case "$arg" in
@@ -29,6 +32,9 @@ for arg in "$@"; do
       ;;
     --keep)
       KEEP_NAMESPACE=true
+      ;;
+    --smoke-e2e)
+      RUN_SMOKE_E2E=true
       ;;
     -h|--help)
       sed -n '3,9p' "$0"
@@ -53,6 +59,9 @@ run_kubectl() {
 }
 
 cleanup() {
+  if [[ -n "${PORT_FORWARD_PID:-}" ]]; then
+    kill "${PORT_FORWARD_PID}" >/dev/null 2>&1 || true
+  fi
   if [[ "$KEEP_NAMESPACE" == "false" ]]; then
     echo "[k3s-test] Limpando release e namespace '${NAMESPACE}'..."
     helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" >/dev/null 2>&1 || true
@@ -170,5 +179,13 @@ run_kubectl get pods,svc,pvc,ingress,cronjob -n "$NAMESPACE"
 
 echo "[k3s-test] Executando suite helm test (2ª rodada — pós-restart com PVC preservado)..."
 helm test "$RELEASE_NAME" -n "$NAMESPACE" --logs
+
+if [[ "$RUN_SMOKE_E2E" == "true" ]] && [[ -x "${ROOT_DIR}/deploy/scripts/smoke-e2e.sh" ]]; then
+  echo "[k3s-test] Executando smoke-e2e.sh via port-forward..."
+  run_kubectl port-forward -n "$NAMESPACE" "svc/${RELEASE_NAME}-capiba-api" 18080:80 >/dev/null 2>&1 &
+  PORT_FORWARD_PID=$!
+  sleep 2
+  "${ROOT_DIR}/deploy/scripts/smoke-e2e.sh" "http://127.0.0.1:18080"
+fi
 
 echo "[k3s-test] SUCESSO: todos os testes de integração no k3s passaram!"

@@ -420,6 +420,18 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           ${renderMethodologyBadgeHtml("algedonic_signals", { inverseOnly: true })}
         </div>
         ${
+          official.fiscal_solvency &&
+          (official.fiscal_solvency.capag_grade ||
+            official.fiscal_solvency.rgf_personnel_expense_rcl_pct != null ||
+            official.fiscal_solvency.rgf_dcl_rcl_pct != null)
+            ? `<div class="chip-list" style="margin-top:0.35rem;">
+                ${official.fiscal_solvency.capag_grade ? `<span class="badge badge-primary">CAPAG: ${escapeHtml(official.fiscal_solvency.capag_grade)}</span>` : ""}
+                ${official.fiscal_solvency.rgf_personnel_expense_rcl_pct != null ? `<span class="badge ${Number(official.fiscal_solvency.rgf_personnel_expense_rcl_pct) >= 54 ? "badge-danger" : Number(official.fiscal_solvency.rgf_personnel_expense_rcl_pct) >= 48.6 ? "badge-gold" : "badge-muted"}">RGF Pessoal/RCL: ${escapeHtml(formatNumber(official.fiscal_solvency.rgf_personnel_expense_rcl_pct))}%</span>` : ""}
+                ${official.fiscal_solvency.rgf_dcl_rcl_pct != null ? `<span class="badge ${Number(official.fiscal_solvency.rgf_dcl_rcl_pct) >= 120 ? "badge-danger" : Number(official.fiscal_solvency.rgf_dcl_rcl_pct) >= 108 ? "badge-gold" : "badge-muted"}">RGF DCL/RCL: ${escapeHtml(formatNumber(official.fiscal_solvency.rgf_dcl_rcl_pct))}%</span>` : ""}
+              </div>`
+            : ""
+        }
+        ${
           official.binding_axis_inconclusive || truncated.length || official.indicators?.loa_budget_basis === "dca_committed"
             ? `<div class="chip-list" style="margin-top:0.4rem;">
                 ${official.binding_axis_inconclusive ? `<span class="badge badge-gold">Eixo limitante inconclusivo (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}

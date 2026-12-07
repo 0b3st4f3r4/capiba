@@ -31,6 +31,10 @@ spec:
           BASE_URL="http://{{ include "capiba.apiServiceName" . }}:{{ (index .Values "capiba-api").service.port | default 80 }}"
           echo "[helm-test] Verificando API Capiba em ${BASE_URL}..."
 
+          curl -fsS "${BASE_URL}/livez" >/dev/null
+          curl -fsS "${BASE_URL}/readyz" >/dev/null
+          curl -fsS "${BASE_URL}/metrics" | grep -q 'capiba_http_requests_total'
+
           HEALTH="$(curl -fsS "${BASE_URL}/api/health")"
           echo "[helm-test] /api/health -> ${HEALTH}"
           echo "${HEALTH}" | grep -q '"status":"ok"'

@@ -1,6 +1,6 @@
 /* Capiba PWA — HyParView/FROST Federation, Level1Cue (8 bits/cue), Lakehouse ForkManifest, CSR Graph & RehabLattice CRDT */
 
-import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
+import { $, nav, renderErrorState, renderPaginatedList, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatMathHtml, formatNumber, shortHash } from "./format.js";
 import { apiRequest, createSlotSignal, getApiBaseUrl } from "./api.js";
 import {
@@ -183,10 +183,11 @@ async function renderFederationCard(statusRes, cueRes, drillRes) {
         <span class="badge badge-muted">seq #${escapeHtml(custody.control_active_seq ?? 0)}</span>
       </summary>
       <div class="level2-drilldown-body">
-        <div class="chip-list u-mt-0">
+        <div class="chip-list u-m-0">
           <span class="badge badge-primary">Controle ativo seq #${escapeHtml(custody.control_active_seq ?? 0)} (${escapeHtml(custody.control_total_sealed ?? 0)} selados)</span>
           <span class="badge badge-muted">Contingência seq #${escapeHtml(custody.contingency_active_seq ?? 0)} (${escapeHtml(custody.contingency_total_sealed ?? 0)} selados)</span>
           <span class="badge ${(custody.reopen_total ?? 0) > 0 ? "badge-gold" : "badge-muted"}">Reaberturas: ${escapeHtml(custody.reopen_total ?? 0)}</span>
+          <span class="badge badge-muted">CareLedger / S3*: ${escapeHtml(st.fork_lineage?.protocol || "r2-refuse")}</span>
         </div>
         ${
           custody.tip_hash
@@ -444,8 +445,8 @@ async function renderRehabLatticeCard(orgsRes) {
     return;
   }
 
-  const orgs = Array.isArray(orgsRes.value) ? orgsRes.value.slice(0, 8) : [];
-  if (!orgs.length) {
+  const allOrgs = Array.isArray(orgsRes.value) ? orgsRes.value : [];
+  if (!allOrgs.length) {
     card.innerHTML = `
       <h2 class="card-title u-mb-xs">Governança Comunitária — RehabLattice CRDT</h2>
       <p class="empty-state">Nenhuma organização popular cadastrada no recorte selecionado.</p>
@@ -453,61 +454,83 @@ async function renderRehabLatticeCard(orgsRes) {
     return;
   }
 
-  const rehabSettled = await Promise.allSettled(
-    orgs.map((org) =>
-      apiRequest(`/api/community-orgs/${encodeURIComponent(org.id)}/rehab`, {
-        signal: createSlotSignal(`rehab-${org.id}`)
-      })
-    )
-  );
+  const drawRehabPage = async (pageNum) => {
+    const pageSize = 8;
+    const totalPages = Math.max(1, Math.ceil(allOrgs.length / pageSize));
+    const safePage = Math.min(Math.max(1, pageNum), totalPages);
+    const start = (safePage - 1) * pageSize;
+    const pageOrgs = allOrgs.slice(start, start + pageSize);
 
-  card.innerHTML = `
-    <div class="item-head">
-      <div>
-        <h2 class="card-title u-mb-xs">Governança de OSCs — Reticulado RehabLattice (CRDT)</h2>
-        <p class="card-subtitle u-m-0">
-          Estado monótono de quarentena, canário, farmacovigilância e teto de condutância sem expor dados pessoais.
-        </p>
-      </div>
-      <span class="badge badge-muted">${escapeHtml(orgs.length)} OSC(s)</span>
-    </div>
-    <ul class="item-list u-mt-sm">
-      ${orgs
-        .map((org, idx) => {
-          const r = rehabSettled[idx]?.status === "fulfilled" ? rehabSettled[idx].value : null;
-          const phaseInfo = REHAB_PHASE_BADGE[r?.phase] || {
-            label: r?.phase || org.verification_status || "Pendente",
-            cls: "badge-muted"
-          };
-          return `
-            <li class="item-row">
-              <div class="item-head">
-                <strong>${escapeHtml(org.name)}</strong>
-                <span class="badge ${phaseInfo.cls}">${escapeHtml(phaseInfo.label)}</span>
-              </div>
-              <div class="item-meta">
-                ID: <span class="mono">${escapeHtml(org.id)}</span> · Tipo: ${escapeHtml(org.org_type)}
-              </div>
-              ${
-                r
-                  ? `<div class="chip-list u-mt-xs">
-                      <span class="badge badge-primary">Geração ${escapeHtml(r.generation)}</span>
-                      <span class="badge badge-muted">Condutância máx.: ${escapeHtml(ppmToPctStr(r.conductance_cap_millionths))}</span>
-                      <span class="badge ${r.has_witness_power ? "badge-success" : "badge-danger"}">
-                        Poder de testemunho: ${r.has_witness_power ? "Ativo" : "Suspenso"}
-                      </span>
-                      <span class="badge ${r.attested_fraud_count > 0 ? "badge-danger" : "badge-muted"}">
-                        Fraudes atestadas: ${escapeHtml(r.attested_fraud_count)} · Vigília: ${escapeHtml(r.vigil_ticks)}
-                      </span>
-                    </div>`
-                  : `<p class="item-meta u-mt-xs u-mb-0">Estado RehabLattice indisponível.</p>`
-              }
-            </li>
-          `;
+    const rehabSettled = await Promise.allSettled(
+      pageOrgs.map((org) =>
+        apiRequest(`/api/community-orgs/${encodeURIComponent(org.id)}/rehab`, {
+          signal: createSlotSignal(`rehab-${org.id}`)
         })
-        .join("")}
-    </ul>
-  `;
+      )
+    );
+    const rehabById = new Map();
+    pageOrgs.forEach((org, idx) => {
+      rehabById.set(
+        org.id,
+        rehabSettled[idx]?.status === "fulfilled" ? rehabSettled[idx].value : null
+      );
+    });
+
+    card.innerHTML = `
+      <div class="item-head">
+        <div>
+          <h2 class="card-title u-mb-xs">Governança de OSCs — Reticulado RehabLattice (CRDT)</h2>
+          <p class="card-subtitle u-m-0">
+            Estado monótono de quarentena, canário, farmacovigilância e teto de condutância sem expor dados pessoais.
+          </p>
+        </div>
+        <span class="badge badge-muted">${escapeHtml(allOrgs.length)} OSC(s)</span>
+      </div>
+      <div class="item-list-paginated js-rehab-orgs-slot u-mt-sm"></div>
+    `;
+    const slotEl = card.querySelector(".js-rehab-orgs-slot");
+    renderPaginatedList(slotEl, allOrgs, {
+      pageSize,
+      page: safePage,
+      ariaLabel: "Paginação de organizações no RehabLattice",
+      renderItem: (org) => {
+        const r = rehabById.get(org.id) || null;
+        const phaseInfo = REHAB_PHASE_BADGE[r?.phase] || {
+          label: r?.phase || org.verification_status || "Pendente",
+          cls: "badge-muted"
+        };
+        return `
+          <article class="item-row">
+            <div class="item-head">
+              <strong>${escapeHtml(org.name)}</strong>
+              <span class="badge ${phaseInfo.cls}">${escapeHtml(phaseInfo.label)}</span>
+            </div>
+            <div class="item-meta">
+              ID: <span class="mono">${escapeHtml(org.id)}</span> · Tipo: ${escapeHtml(org.org_type)}
+            </div>
+            ${
+              r
+                ? `<div class="chip-list u-mt-xs">
+                    <span class="badge badge-primary">Geração ${escapeHtml(r.generation)}</span>
+                    <span class="badge badge-muted">Condutância máx.: ${escapeHtml(ppmToPctStr(r.conductance_cap_millionths))}</span>
+                    <span class="badge ${r.has_witness_power ? "badge-success" : "badge-danger"}">
+                      Poder de testemunho: ${r.has_witness_power ? "Ativo" : "Suspenso"}
+                    </span>
+                    <span class="badge ${r.attested_fraud_count > 0 ? "badge-danger" : "badge-muted"}">
+                      Fraudes atestadas: ${escapeHtml(r.attested_fraud_count)} · Vigília: ${escapeHtml(r.vigil_ticks)}
+                    </span>
+                  </div>`
+                : `<p class="item-meta u-mt-xs u-mb-0">Estado RehabLattice indisponível.</p>`
+            }
+          </article>
+        `;
+      },
+      onPageChange: (nextPage) => {
+        drawRehabPage(nextPage);
+      }
+    });
+  };
+  await drawRehabPage(1);
 }
 
 export async function loadFederationAndLakehousePanel(options = {}) {

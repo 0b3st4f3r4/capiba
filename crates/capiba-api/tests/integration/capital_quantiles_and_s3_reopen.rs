@@ -453,5 +453,115 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         .expect("ct-unlinked-silent deve reabrir após novo desembolso");
     assert_eq!(reopened_disb["s3star_reopened"], true);
 
+    // 8. EVO-A05: B2Counterpower PQC Forensic Pack verification
+    let (st_pk, pk_val) = send(&app, Method::GET, "/api/crypto/public-key", None, None).await;
+    assert_eq!(st_pk, StatusCode::OK, "public-key failed: {pk_val}");
+    let pk_info: capiba_store::pqc::HybridPublicKeyInfo =
+        serde_json::from_value(pk_val).expect("HybridPublicKeyInfo");
+
+    let (st_pack, pack) = send(
+        &app,
+        Method::GET,
+        "/api/capital/forensic-pack/br-pe-recife",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_pack, StatusCode::OK, "forensic pack failed: {pack}");
+    assert_eq!(pack["schema"], "capiba:b2-forensic-pack:v1");
+    assert_eq!(pack["territory_id"], "br-pe-recife");
+    assert_eq!(pack["zero_pii_attestation"], true);
+    assert_eq!(pack["evidence"]["ledger_verification"]["valid"], true);
+    let canon_json = pack["canonical_evidence_json"].as_str().expect("canon json");
+    let expected_pack_hash = sha256_hex(canon_json.as_bytes());
+    assert_eq!(pack["pack_sha256_hex"], expected_pack_hash);
+    let sig_msg = pack["signing_message"].as_str().expect("signing message");
+    assert_eq!(
+        sig_msg,
+        format!("capiba:forensic-pack:v1|br-pe-recife|{expected_pack_hash}")
+    );
+    let sig_env: capiba_store::pqc::HybridSignatureEnvelope =
+        serde_json::from_value(pack["signature_envelope"].clone()).expect("sig envelope");
+    assert!(
+        capiba_store::pqc::verify_with_public_key(&pk_info, sig_msg.as_bytes(), &sig_env),
+        "forensic pack PQC hybrid signature must verify"
+    );
+
+    // 9. EVO-A05: Stewardship accounting enforces <= 5% single-funder cap (Clausula Petrea I)
+    let funder_hash = sha256_hex(b"funder-associacao-recife-01");
+    let (st_anon, _) = send(
+        &app,
+        Method::POST,
+        "/api/stewardship/accounting",
+        None,
+        Some(json!({
+            "funder_hash_hex": funder_hash,
+            "funder_label": "Fundo Civico Comunitario A",
+            "fiscal_year": 2026,
+            "contribution_cents": 50_000_000,
+            "cumulative_funder_cents": 50_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Custeio de auditoria independente"
+        })),
+    )
+    .await;
+    assert_eq!(st_anon, StatusCode::UNAUTHORIZED, "anonymous stewardship write must fail 401");
+
+    let (st_exact, res_exact) = send(
+        &app,
+        Method::POST,
+        "/api/stewardship/accounting",
+        Some(&tok1),
+        Some(json!({
+            "funder_hash_hex": funder_hash,
+            "funder_label": "Fundo Civico Comunitario A",
+            "fiscal_year": 2026,
+            "contribution_cents": 50_000_000,
+            "cumulative_funder_cents": 50_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Custeio de auditoria independente dentro do limite de 5%"
+        })),
+    )
+    .await;
+    assert_eq!(st_exact, StatusCode::CREATED, "exact 5% cap failed: {res_exact}");
+    assert_eq!(res_exact["clausula_petrea_compliant"], true);
+    assert_eq!(res_exact["funder_share_ppm"], 50_000);
+    assert_eq!(res_exact["ledger_entry"]["event_type"], "stewardship_accounting_entry");
+
+    let ledger_count_before: i64 = {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.query_row("SELECT COUNT(*) FROM audit_ledger", [], |r| r.get(0))
+            .expect("count audit_ledger")
+    };
+
+    let (st_over, res_over) = send(
+        &app,
+        Method::POST,
+        "/api/stewardship/accounting",
+        Some(&tok1),
+        Some(json!({
+            "funder_hash_hex": funder_hash,
+            "funder_label": "Fundo Civico Comunitario A",
+            "fiscal_year": 2026,
+            "contribution_cents": 1,
+            "cumulative_funder_cents": 50_000_001,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Excedente de 1 centavo acima da Clausula Petrea I"
+        })),
+    )
+    .await;
+    assert_eq!(st_over, StatusCode::BAD_REQUEST, "over 5% cap must return 400: {res_over}");
+
+    let ledger_count_after: i64 = {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.query_row("SELECT COUNT(*) FROM audit_ledger", [], |r| r.get(0))
+            .expect("count audit_ledger")
+    };
+    assert_eq!(
+        ledger_count_after,
+        ledger_count_before,
+        "rejected stewardship entry must not mutate audit_ledger"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

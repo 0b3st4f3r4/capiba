@@ -707,6 +707,8 @@
             <button type="button" class="chip active js-capital-subtab" data-capital-tab="contracts" aria-selected="true">Contratos PNCP (<span id="cap-count-contracts">0</span>)</button>
             <button type="button" class="chip js-capital-subtab" data-capital-tab="qsa" aria-selected="false">Alertas QSA × TSE (<span id="cap-count-qsa">0</span>)</button>
             <button type="button" class="chip js-capital-subtab" data-capital-tab="amendments" aria-selected="false">Emendas Parlamentares (<span id="cap-count-amendments">0</span>)</button>
+            <button type="button" class="chip js-capital-subtab" data-capital-tab="loa" aria-selected="false">Execução LOA (<span id="cap-count-loa">0</span>)</button>
+            <button type="button" class="chip js-capital-subtab" data-capital-tab="equivocations" aria-selected="false">Equivocações (<span id="cap-count-equivocations">0</span>)</button>
           </div>
           <div id="capital-panel-contracts" aria-live="polite">
             <p class="empty-state">Carregando contratos públicos reais…</p>
@@ -716,6 +718,12 @@
           </div>
           <div id="capital-panel-amendments" hidden aria-live="polite">
             <p class="empty-state">Carregando emendas parlamentares…</p>
+          </div>
+          <div id="capital-panel-loa" hidden aria-live="polite">
+            <p class="empty-state">Carregando execução orçamentária (LOA)…</p>
+          </div>
+          <div id="capital-panel-equivocations" hidden aria-live="polite">
+            <p class="empty-state">Carregando certificados de equivocação…</p>
           </div>
         </article>
       </div>

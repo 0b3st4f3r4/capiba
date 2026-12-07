@@ -391,3 +391,51 @@ ctxA.storage.set("city", "recife");
 assert.equal(ctxB.state.selectedOverviewUf, null, "createAppContext must isolate state");
 assert.equal(ctxB.storage.get("city"), null, "createAppContext must isolate storage namespace");
 console.log("OK: Frontend DI isolation (createAppContext) and security guards passed");
+
+// DTN bundle preview contract (`EVO-C03`)
+const offlineQueueMod = await import(pathToFileURL(path.join(WEB_DIR, "offline-queue.js")).href);
+const dtnRes = await offlineQueueMod.importDtnBundleJson(
+  JSON.stringify([
+    {
+      territory_id: "br-pe-recife-ibura",
+      policy_domain_code: "saude",
+      severity: 5,
+      summary: "Posto sem insumos basicos ha 3 dias."
+    }
+  ])
+);
+assert.equal(dtnRes.imported, 1, "seed item imported for DTN preview test");
+const previewRes = await offlineQueueMod.previewDtnBundleJson(
+  JSON.stringify([
+    {
+      territory_id: "br-pe-recife-ibura",
+      policy_domain_code: "saude",
+      severity: 5,
+      summary: "Posto sem insumos basicos ha 3 dias."
+    },
+    {
+      territory_id: "br-pe-recife-ibura",
+      policy_domain_code: "educacao",
+      severity: 3,
+      summary: "Escola sem merenda na terça-feira."
+    },
+    { territory_id: "", summary: "" }
+  ])
+);
+assert.equal(previewRes.total, 3);
+assert.equal(previewRes.duplicates, 1, "previewDtnBundleJson must count existing duplicates");
+assert.equal(previewRes.invalid, 1, "previewDtnBundleJson must count invalid entries");
+assert.equal(previewRes.valid, 1, "previewDtnBundleJson must expose net valid entries");
+assert.equal(previewRes.previewItems.length, 1);
+await assert.rejects(
+  () =>
+    offlineQueueMod.previewDtnBundleJson(
+      JSON.stringify({
+        schema: "capiba:dtn-bundle:v1",
+        bundle_sha256: "0".repeat(64),
+        items: [{ territory_id: "br-pe-recife", summary: "Adulterado" }]
+      })
+    ),
+  /adulteração detectada/i
+);
+console.log("OK: previewDtnBundleJson contract verified");

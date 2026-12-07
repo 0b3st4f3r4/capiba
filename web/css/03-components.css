@@ -1206,3 +1206,29 @@ dialog.modal-dialog-native.omnibox-dialog {
     animation-duration: 2.4s;
   }
 }
+
+/* ============================================================================
+   PAGINATION BAR (EVO-A03)
+   ============================================================================ */
+.item-list-paginated {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+}
+
+.pagination-meta {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}

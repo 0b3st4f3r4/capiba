@@ -14,6 +14,7 @@ PREPROD_UPSTREAM=""
 SYNC_CMD=""
 FREEZE_SETTLE_SECONDS=3
 SKIP_HEALTHCHECK=false
+RUN_SMOKE_E2E="${CAPIBA_RUN_SMOKE_E2E:-false}"
 DRY_RUN=false
 
 usage() {
@@ -31,6 +32,7 @@ Opções:
   --sync-cmd <comando>            Comando opcional executado na etapa [sync] do blue-green-cutover
   --freeze-settle-seconds <seg>   Pausa após parar capiba-api no freeze (padrão: 3)
   --skip-healthcheck              Não valida GET /api/health no upstream alvo antes do swap
+  --smoke-e2e                     Executa deploy/scripts/smoke-e2e.sh somente-leitura no upstream antes do swap
   --dry-run                       Mostra o plano completo sem alterar .env, containers ou Caddy
   -h, --help                      Mostra esta ajuda
 EOF
@@ -94,6 +96,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-healthcheck)
             SKIP_HEALTHCHECK=true
+            shift
+            ;;
+        --smoke-e2e)
+            RUN_SMOKE_E2E=true
             shift
             ;;
         --dry-run)
@@ -168,6 +174,9 @@ check_target_health() {
     if ! curl -fsS --max-time 5 "$health_url" >/dev/null; then
         echo "Erro: healthcheck falhou em $health_url. Abortando swap." >&2
         exit 1
+    fi
+    if [[ "$RUN_SMOKE_E2E" == true ]] && [[ -x "$REPO_ROOT/deploy/scripts/smoke-e2e.sh" ]]; then
+        CAPIBA_SKIP_VAULT_WRITE=true "$REPO_ROOT/deploy/scripts/smoke-e2e.sh" "$health_base"
     fi
 }
 

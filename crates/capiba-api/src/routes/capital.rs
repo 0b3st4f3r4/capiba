@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use capiba_core::sha256::sha256_hex;
+use capiba_core::capital::evaluate_stewardship_funder_cap;
+use capiba_core::sha256::{parse_sha256_hex, sha256_hex};
 use capiba_store::auth_repo::{
     current_epoch_day, verify_territorial_eligibility_pass_against_trusted,
 };
@@ -24,7 +25,7 @@ use serde::Deserialize;
 
 use crate::dto::{
     AmendmentsQuery, AuditQueueQuery, EquivocationsQuery, FieldAuditReq, LedgerEventApiOut,
-    LoaQuery, QsaAlertsQuery,
+    LoaQuery, QsaAlertsQuery, StewardshipAccountingReq,
 };
 use crate::error::ApiResult;
 use crate::security::{
@@ -442,4 +443,237 @@ pub async fn create_field_audit_handler(
         });
         Ok((StatusCode::ACCEPTED, Json(body_val)))
     }
+}
+
+/// `GET /api/capital/forensic-pack/{territory_id}`: generates a zero-PII, PQC-signed B2Counterpower
+/// forensic pack bundling contracts, LOA execution, amendments, QSA alerts, equivocations,
+/// S3* queue, ledger integrity, and lakehouse manifest digests.
+pub async fn capital_forensic_pack_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let resolved_tid = match state.oltp.resolve_municipality_info(&territory_id).await? {
+        Some(info) => info.municipality_id,
+        None => {
+            return Err(StoreError::NotFound(format!(
+                "Território '{territory_id}' não encontrado para pacote forense."
+            ))
+            .into());
+        }
+    };
+
+    let contracts = state
+        .oltp
+        .list_contracts_with_audit_scoped(None, None, None, Some(&resolved_tid), false)
+        .await?;
+    let amendments = state
+        .oltp
+        .list_parliamentary_amendments(Some(&resolved_tid), None, None, 200)
+        .await?;
+    let loa_execution = state
+        .oltp
+        .get_loa_execution(Some(&resolved_tid), None, None)
+        .await?;
+    let qsa_alerts = state
+        .oltp
+        .evaluate_qsa_risk_alerts(Some(&resolved_tid))
+        .await?;
+    let equivocations = state
+        .oltp
+        .list_equivocation_certificates(None, None, Some(&resolved_tid))
+        .await?;
+    let silent_queue = state
+        .oltp
+        .get_silent_high_value_audit_queue_scoped(None, Some(&resolved_tid), 50)
+        .await?;
+    let ledger_verify = state.oltp.verify_full_chain().await?;
+    let latest_checkpoint = state.oltp.latest_checkpoint().await?;
+    let fork_manifest = state.lakehouse.build_full_fork_manifest().await.ok();
+
+    let evidence = serde_json::json!({
+        "territory_id": resolved_tid,
+        "contracts_count": contracts.len(),
+        "contracts": contracts,
+        "amendments_count": amendments.len(),
+        "amendments": amendments,
+        "loa_execution_count": loa_execution.len(),
+        "loa_execution": loa_execution,
+        "qsa_alerts_count": qsa_alerts.len(),
+        "qsa_alerts": qsa_alerts,
+        "equivocation_certificates_count": equivocations.len(),
+        "equivocation_certificates": equivocations,
+        "silent_high_value_queue_count": silent_queue.len(),
+        "silent_high_value_queue": silent_queue,
+        "ledger_verification": {
+            "valid": ledger_verify.valid,
+            "checked_entries": ledger_verify.checked_entries,
+            "last_entry_hash": ledger_verify.last_entry_hash,
+        },
+        "latest_checkpoint": latest_checkpoint,
+        "lakehouse_manifest_sha256_hex": fork_manifest.as_ref().map(|m| m.manifest_sha256_hex.clone()),
+        "lakehouse_graph_sha256_hex": fork_manifest.as_ref().and_then(|m| m.graph_sha256_hex.clone()),
+    });
+
+    let canonical_evidence_json = capiba_store::ledger_repo::canonical_json(&evidence);
+    let pack_sha256_hex = sha256_hex(canonical_evidence_json.as_bytes());
+    let signing_message = format!("capiba:forensic-pack:v1|{resolved_tid}|{pack_sha256_hex}");
+    let signature_envelope = state.keypair.sign(signing_message.as_bytes())?;
+    let signing_public_key = state.keypair.public_key_info();
+
+    Ok(Json(serde_json::json!({
+        "schema": "capiba:b2-forensic-pack:v1",
+        "territory_id": resolved_tid,
+        "generated_at": Utc::now().to_rfc3339(),
+        "zero_pii_attestation": true,
+        "signing_message": signing_message,
+        "pack_sha256_hex": pack_sha256_hex,
+        "canonical_evidence_json": canonical_evidence_json,
+        "evidence": evidence,
+        "signature_scheme": signature_envelope.signature_scheme,
+        "signature_envelope": signature_envelope,
+        "signing_public_key": signing_public_key,
+    })))
+}
+
+/// `POST /api/stewardship/accounting`: records an immutable zero-PII stewardship accounting entry
+/// enforcing Cláusula Pétrea I (`<= 5%` cumulative annual cap per funder).
+pub async fn record_stewardship_accounting_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<StewardshipAccountingReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let funder_hash_hex = parse_sha256_hex(&body.funder_hash_hex).ok_or_else(|| {
+        StoreError::BadRequest(String::from(
+            "funder_hash_hex inválido (esperado SHA-256 hexadecimal de 64 caracteres sem PII).",
+        ))
+    })?;
+    let funder_label = body.funder_label.trim();
+    if funder_label.is_empty() || funder_label.len() > 160 {
+        return Err(StoreError::BadRequest(String::from(
+            "funder_label deve ter entre 1 e 160 caracteres.",
+        ))
+        .into());
+    }
+    let purpose = body.purpose.trim();
+    if purpose.is_empty() || purpose.len() > 280 {
+        return Err(StoreError::BadRequest(String::from(
+            "purpose deve ter entre 1 e 280 caracteres.",
+        ))
+        .into());
+    }
+    if !(2020..=2100).contains(&body.fiscal_year) {
+        return Err(StoreError::BadRequest(String::from(
+            "fiscal_year fora do intervalo permitido (2020..=2100).",
+        ))
+        .into());
+    }
+    if body.contribution_cents <= 0
+        || body.cumulative_funder_cents < body.contribution_cents
+        || body.annual_budget_cents <= 0
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "Valores inválidos para contribuição, acumulado do financiador ou orçamento anual.",
+        ))
+        .into());
+    }
+    let receipt_sha256 = body
+        .receipt_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            parse_sha256_hex(raw).ok_or_else(|| {
+                StoreError::BadRequest(String::from(
+                    "receipt_sha256 inválido (esperado hexadecimal de 64 caracteres).",
+                ))
+            })
+        })
+        .transpose()?;
+
+    let auth_msg = format!(
+        "capiba:stewardship-accounting:v1|{}|{}|{}|{}|{}",
+        funder_hash_hex,
+        body.fiscal_year,
+        body.contribution_cents,
+        body.cumulative_funder_cents,
+        body.annual_budget_cents,
+    );
+    if state.identity_store.is_some() {
+        authorize_operator_or_citizen_async(
+            &state,
+            &headers,
+            !state.operator_public_keys_hex.is_empty(),
+            body.nonce.as_deref(),
+            body.signature_hex.as_deref(),
+            "stewardship-accounting",
+            auth_msg.as_bytes(),
+        )
+        .await?;
+    } else if !has_operator_headers(&headers)
+        || verify_operator_headers_async(
+            &state,
+            &headers,
+            body.nonce.as_deref(),
+            body.signature_hex.as_deref(),
+            "stewardship-accounting",
+            auth_msg.as_bytes(),
+        )
+        .await?
+        .is_none()
+    {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura de operador obrigatória nesta configuração de nó."),
+        }
+        .into());
+    }
+
+    let check = evaluate_stewardship_funder_cap(
+        body.cumulative_funder_cents,
+        body.annual_budget_cents,
+    )
+    .ok_or_else(|| {
+        StoreError::BadRequest(String::from(
+            "Falha ao avaliar teto da Cláusula Pétrea I sobre orçamento anual.",
+        ))
+    })?;
+    if check.exceeds_cap {
+        return Err(StoreError::BadRequest(format!(
+            "Cláusula Pétrea I violada: participação do financiador atingiria {} ppm ({:.2}%), acima do teto máximo de {} ppm (5.00%).",
+            check.funder_share_ppm,
+            f64::from(check.funder_share_ppm as i32) / 10_000.0,
+            check.max_allowed_ppm,
+        ))
+        .into());
+    }
+
+    let entity_id = format!("stewardship:{}:{}", body.fiscal_year, &funder_hash_hex[..16]);
+    let payload = serde_json::json!({
+        "funder_hash_hex": funder_hash_hex,
+        "funder_label": funder_label,
+        "fiscal_year": body.fiscal_year,
+        "contribution_cents": body.contribution_cents,
+        "cumulative_funder_cents": body.cumulative_funder_cents,
+        "annual_budget_cents": body.annual_budget_cents,
+        "funder_share_ppm": check.funder_share_ppm,
+        "max_allowed_ppm": check.max_allowed_ppm,
+        "clausula_petrea_compliant": true,
+        "purpose": purpose,
+        "receipt_sha256": receipt_sha256,
+    });
+    let entry = state
+        .oltp
+        .append_event("stewardship_accounting_entry", &entity_id, &payload, None)
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "recorded": true,
+            "clausula_petrea_compliant": true,
+            "funder_share_ppm": check.funder_share_ppm,
+            "max_allowed_ppm": check.max_allowed_ppm,
+            "ledger_entry": LedgerEventApiOut::from(entry),
+        })),
+    ))
 }

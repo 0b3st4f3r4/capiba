@@ -15,6 +15,41 @@ pub const HIGH_VALUE_SILENCE_CENTS: i64 = 50_000_000; // R$ 500,000.00
 pub const MIN_HIGH_VALUE_SILENCE_CENTS: i64 = 5_000_000; // R$ 50,000.00
 pub const MIN_CONTRACTS_FOR_CONCENTRATION: usize = 5;
 pub const DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM: i64 = 50_000; // 5% auditable draw below threshold
+/// Cláusula Pétrea I: maximum share of annual stewardship budget from any single funder (5.0% = 50,000 ppm).
+pub const STEWARDSHIP_MAX_SINGLE_FUNDER_PPM: i64 = 50_000;
+
+/// Result of Cláusula Pétrea I check capping a single stewardship funder at 5% of annual budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StewardshipCapCheck {
+    pub funder_share_ppm: i64,
+    pub max_allowed_ppm: i64,
+    pub exceeds_cap: bool,
+}
+
+/// Evaluates a funder's cumulative annual contribution against the 5% (`50,000 ppm`) Cláusula Pétrea I cap.
+/// Uses pure integer ceiling division so even 1 centavo above 5.0000% sets `exceeds_cap = true`.
+#[must_use]
+pub fn evaluate_stewardship_funder_cap(
+    funder_total_cents: i64,
+    annual_budget_cents: i64,
+) -> Option<StewardshipCapCheck> {
+    if funder_total_cents < 0 || annual_budget_cents <= 0 {
+        return None;
+    }
+    let num = i128::from(funder_total_cents).checked_mul(i128::from(SCALE))?;
+    let den = i128::from(annual_budget_cents);
+    let share_ppm_i128 = if num == 0 {
+        0
+    } else {
+        num.checked_add(den - 1)? / den
+    };
+    let funder_share_ppm = i64::try_from(share_ppm_i128).unwrap_or(i64::MAX);
+    Some(StewardshipCapCheck {
+        funder_share_ppm,
+        max_allowed_ppm: STEWARDSHIP_MAX_SINGLE_FUNDER_PPM,
+        exceeds_cap: funder_share_ppm > STEWARDSHIP_MAX_SINGLE_FUNDER_PPM,
+    })
+}
 
 /// Concentration share (`C1` / `C3`) in parts per million, gated on `n >= 5` (`DEC-017`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,5 +557,30 @@ mod tests {
             ObservabilityStatus::ActiveMonitored
         );
         assert!(reopened_below_threshold.s3star_reopened);
+    }
+
+    #[test]
+    fn stewardship_funder_cap_enforces_clausula_petrea_5pct_ceiling() {
+        // Exact 5.0% allowed
+        let exact = evaluate_stewardship_funder_cap(50_000_000, 1_000_000_000).expect("valid");
+        assert_eq!(exact.funder_share_ppm, 50_000);
+        assert_eq!(exact.max_allowed_ppm, STEWARDSHIP_MAX_SINGLE_FUNDER_PPM);
+        assert!(!exact.exceeds_cap);
+
+        // Even 1 cent above 5.0% is rejected via integer ceiling division
+        let over_one_cent =
+            evaluate_stewardship_funder_cap(50_000_001, 1_000_000_000).expect("valid");
+        assert_eq!(over_one_cent.funder_share_ppm, 50_001);
+        assert!(over_one_cent.exceeds_cap);
+
+        // Zero contribution is valid
+        let zero = evaluate_stewardship_funder_cap(0, 1_000_000_000).expect("valid zero");
+        assert_eq!(zero.funder_share_ppm, 0);
+        assert!(!zero.exceeds_cap);
+
+        // Invalid inputs return None
+        assert!(evaluate_stewardship_funder_cap(-1, 1_000_000_000).is_none());
+        assert!(evaluate_stewardship_funder_cap(100, 0).is_none());
+        assert!(evaluate_stewardship_funder_cap(100, -50).is_none());
     }
 }

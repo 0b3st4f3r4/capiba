@@ -1,6 +1,6 @@
 /* Capiba PWA — Capital Traceability (PNCP, QSA × TSE, Amendments) & System 3* Audit Queue */
 
-import { $, nav, renderErrorState, renderSkeletonRows, showToast, state } from "./state.js";
+import { $, nav, renderErrorState, renderPaginatedList, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
@@ -158,7 +158,7 @@ export function switchCapitalSubtab(tabName) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   });
-  ["contracts", "qsa", "amendments"].forEach((key) => {
+  ["contracts", "qsa", "amendments", "loa", "equivocations"].forEach((key) => {
     const panel = $(`#capital-panel-${key}`);
     if (panel) panel.hidden = key !== tabName;
   });
@@ -212,6 +212,8 @@ export async function loadCapitalTraceability() {
   const contractsEl = $("#capital-panel-contracts");
   const qsaEl = $("#capital-panel-qsa");
   const amendEl = $("#capital-panel-amendments");
+  const loaEl = $("#capital-panel-loa");
+  const equivEl = $("#capital-panel-equivocations");
   if (!contractsEl || !qsaEl || !amendEl) return;
 
   const munId = state.activeMunicipality?.id || "";
@@ -221,12 +223,16 @@ export async function loadCapitalTraceability() {
   renderSkeletonRows(contractsEl, 3);
   renderSkeletonRows(qsaEl, 2);
   renderSkeletonRows(amendEl, 2);
+  if (loaEl) renderSkeletonRows(loaEl, 2);
+  if (equivEl) renderSkeletonRows(equivEl, 2);
 
-  const [contractsRes, qsaRes, amendRes, provRes] = await Promise.allSettled([
+  const [contractsRes, qsaRes, amendRes, provRes, loaRes, equivRes] = await Promise.allSettled([
     apiRequest(`/api/capital/contracts${contractsQs}`),
     apiRequest(`/api/capital/qsa-alerts${qs}`),
     apiRequest(`/api/capital/amendments${qs}`),
-    munId ? apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`) : Promise.resolve(null)
+    munId ? apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`) : Promise.resolve(null),
+    apiRequest(`/api/capital/loa${qs}`),
+    apiRequest(`/api/capital/equivocations${qs}`)
   ]);
 
   const contractsPayload = contractsRes.status === "fulfilled" ? contractsRes.value : null;
@@ -235,6 +241,8 @@ export async function loadCapitalTraceability() {
     (Array.isArray(contractsPayload) || Array.isArray(contractsPayload?.contracts));
   const qsaOk = qsaRes.status === "fulfilled" && Array.isArray(qsaRes.value);
   const amendOk = amendRes.status === "fulfilled" && Array.isArray(amendRes.value);
+  const loaOk = loaRes.status === "fulfilled" && Array.isArray(loaRes.value);
+  const equivOk = equivRes.status === "fulfilled" && Array.isArray(equivRes.value);
   const prov = provRes.status === "fulfilled" ? provRes.value : null;
   const pncpProv = Array.isArray(prov?.sources)
     ? prov.sources.find(
@@ -260,10 +268,14 @@ export async function loadCapitalTraceability() {
       : [];
   const qsaAlerts = qsaOk ? qsaRes.value : [];
   const amendments = amendOk ? amendRes.value : [];
+  const loaItems = loaOk ? loaRes.value : [];
+  const equivItems = equivOk ? equivRes.value : [];
 
   if ($("#cap-count-contracts")) $("#cap-count-contracts").textContent = contractsOk ? String(contracts.length) : "!";
   if ($("#cap-count-qsa")) $("#cap-count-qsa").textContent = qsaOk ? String(qsaAlerts.length) : "!";
   if ($("#cap-count-amendments")) $("#cap-count-amendments").textContent = amendOk ? String(amendments.length) : "!";
+  if ($("#cap-count-loa")) $("#cap-count-loa").textContent = loaOk ? String(loaItems.length) : "!";
+  if ($("#cap-count-equivocations")) $("#cap-count-equivocations").textContent = equivOk ? String(equivItems.length) : "!";
 
   if (!contractsOk) {
     renderErrorState(contractsEl, {
@@ -301,44 +313,50 @@ export async function loadCapitalTraceability() {
       : pncpProv
         ? `<div class="chip-list" style="margin-bottom:0.55rem;">${provBadges}</div>`
         : "";
-    contractsEl.innerHTML = contracts.length
-      ? `${tailQuantilesHtml}${concentrationHtml}<ul class="item-list">
-        ${contracts
-          .slice(0, 20)
-          .map(
-            (c) => `
-          <li class="item-row">
-            <div class="item-head">
-              <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
-              <span>
-                ${
-                  c.s3star_reopened
-                    ? `<span class="badge badge-danger">S3* reaberta</span>`
-                    : ""
-                }
-                <span class="badge ${c.facility_linkage_status === "linked" ? "badge-primary" : "badge-muted"}">
-                  ${c.facility_linkage_status === "linked" ? "Equipamento vinculado" : "Sem equipamento vinculado"}
+    if (!contracts.length) {
+      contractsEl.innerHTML = `${tailQuantilesHtml}<p class="empty-state empty-state--epistemic">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
+    } else {
+      contractsEl.innerHTML = `${tailQuantilesHtml}${concentrationHtml}<div class="item-list-paginated js-cap-contracts-slot"></div>`;
+      const slotEl = contractsEl.querySelector(".js-cap-contracts-slot");
+      const drawContractsPage = (pageNum) => {
+        renderPaginatedList(slotEl, contracts, {
+          pageSize: 20,
+          page: pageNum,
+          ariaLabel: "Paginação de contratos PNCP",
+          renderItem: (c) => `
+            <article class="item-row">
+              <div class="item-head">
+                <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
+                <span>
+                  ${
+                    c.s3star_reopened
+                      ? `<span class="badge badge-danger">S3* reaberta</span>`
+                      : ""
+                  }
+                  <span class="badge ${c.facility_linkage_status === "linked" ? "badge-primary" : "badge-muted"}">
+                    ${c.facility_linkage_status === "linked" ? "Equipamento vinculado" : "Sem equipamento vinculado"}
+                  </span>
+                  <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-primary"}">${escapeHtml(c.observability_label || c.status)}</span>
                 </span>
-                <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-primary"}">${escapeHtml(c.observability_label || c.status)}</span>
-              </span>
-            </div>
-            <div class="item-meta">${escapeHtml(c.object_summary)}</div>
-            <div class="item-meta">
-              CNPJ: <span class="mono">${escapeHtml(c.contractor_cnpj)}</span> · Órgão: ${escapeHtml(c.authority_name)} ·
-              Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${formatPaidDisbursementHtml(c, false)}
-            </div>
-            ${
-              c.s3star_reopened && Array.isArray(c.s3star_reopen_reasons) && c.s3star_reopen_reasons.length
-                ? `<div class="item-meta">${escapeHtml(c.s3star_reopen_reasons.join(" "))}</div>`
-                : ""
-            }
-            <div class="item-meta">Fonte: ${escapeHtml(c.source_name)} · Vigência: ${escapeHtml(c.start_date)}${c.end_date ? ` até ${escapeHtml(c.end_date)}` : ""}</div>
-          </li>
-        `
-          )
-          .join("")}
-      </ul>`
-      : `${tailQuantilesHtml}<p class="empty-state empty-state--epistemic">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
+              </div>
+              <div class="item-meta">${escapeHtml(c.object_summary)}</div>
+              <div class="item-meta">
+                CNPJ: <span class="mono">${escapeHtml(c.contractor_cnpj)}</span> · Órgão: ${escapeHtml(c.authority_name)} ·
+                Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${formatPaidDisbursementHtml(c, false)}
+              </div>
+              ${
+                c.s3star_reopened && Array.isArray(c.s3star_reopen_reasons) && c.s3star_reopen_reasons.length
+                  ? `<div class="item-meta">${escapeHtml(c.s3star_reopen_reasons.join(" "))}</div>`
+                  : ""
+              }
+              <div class="item-meta">Fonte: ${escapeHtml(c.source_name)} · Vigência: ${escapeHtml(c.start_date)}${c.end_date ? ` até ${escapeHtml(c.end_date)}` : ""}</div>
+            </article>
+          `,
+          onPageChange: drawContractsPage
+        });
+      };
+      drawContractsPage(1);
+    }
   }
 
   if (!qsaOk) {
@@ -383,14 +401,18 @@ export async function loadCapitalTraceability() {
       kind: amendRes.reason?.kind || "",
       onRetry: loadCapitalTraceability
     });
+  } else if (!amendments.length) {
+    amendEl.innerHTML = `<p class="empty-state empty-state--epistemic">Nenhuma emenda parlamentar (TransfereGov/MGI) ingerida para esta cidade ainda.</p>`;
   } else {
-    amendEl.innerHTML = amendments.length
-      ? `<ul class="item-list">
-        ${amendments
-          .slice(0, 20)
-          .map(
-            (em) => `
-          <li class="item-row">
+    amendEl.innerHTML = `<div class="item-list-paginated js-cap-amendments-slot"></div>`;
+    const slotEl = amendEl.querySelector(".js-cap-amendments-slot");
+    const drawAmendmentsPage = (pageNum) => {
+      renderPaginatedList(slotEl, amendments, {
+        pageSize: 20,
+        page: pageNum,
+        ariaLabel: "Paginação de emendas parlamentares",
+        renderItem: (em) => `
+          <article class="item-row">
             <div class="item-head">
               <strong>${escapeHtml(em.parliamentarian_name)}${em.party_acronym ? ` (${escapeHtml(em.party_acronym)})` : ""}</strong>
               <span class="badge badge-primary">${escapeHtml(em.domain_label || em.policy_domain_code)} · ${escapeHtml(em.fiscal_year)}</span>
@@ -401,12 +423,102 @@ export async function loadCapitalTraceability() {
               ${em.paid_brl === null || em.paid_brl === undefined || (Number(em.paid_brl || 0) === 0 && /transferegov/i.test(String(em.source_name || ""))) ? `<strong>Desembolso não informado pela fonte</strong>` : `Pago: <strong>${escapeHtml(formatBrl(em.paid_brl))}</strong>`} ·
               Fonte: ${escapeHtml(em.source_name)}
             </div>
-          </li>
-        `
-          )
-          .join("")}
-      </ul>`
-      : `<p class="empty-state empty-state--epistemic">Nenhuma emenda parlamentar (TransfereGov/MGI) ingerida para esta cidade ainda.</p>`;
+          </article>
+        `,
+        onPageChange: drawAmendmentsPage
+      });
+    };
+    drawAmendmentsPage(1);
+  }
+
+  if (loaEl) {
+    if (!loaOk) {
+      renderErrorState(loaEl, {
+        title: "Falha ao carregar execução LOA",
+        message: loaRes.reason?.message || "Erro de rede ou servidor.",
+        kind: loaRes.reason?.kind || "",
+        onRetry: loadCapitalTraceability
+      });
+    } else if (!loaItems.length) {
+      loaEl.innerHTML = `<p class="empty-state empty-state--epistemic">Nenhuma rubrica de execução orçamentária (LOA/DCA) ingerida para este território ainda.</p>`;
+    } else {
+      loaEl.innerHTML = `<div class="item-list-paginated js-cap-loa-slot"></div>`;
+      const slotEl = loaEl.querySelector(".js-cap-loa-slot");
+      const drawLoaPage = (pageNum) => {
+        renderPaginatedList(slotEl, loaItems, {
+          pageSize: 20,
+          page: pageNum,
+          ariaLabel: "Paginação da execução LOA",
+          renderItem: (row) => {
+            const execPct = row.execution_pct != null ? Number(row.execution_pct).toFixed(1) : "—";
+            const basisBadge =
+              row.budget_basis === "dca_committed"
+                ? `<span class="badge badge-gold">Base DCA (Empenhado)</span>`
+                : `<span class="badge badge-primary">LOA Autorizado</span>`;
+            return `
+              <article class="item-row">
+                <div class="item-head">
+                  <strong>${escapeHtml(row.domain_label || row.policy_domain_code)} · Função ${escapeHtml(row.loa_function_code)} (${escapeHtml(row.fiscal_year)})</strong>
+                  <span class="chip-list u-m-0">
+                    ${basisBadge}
+                    <span class="badge ${Number(row.execution_pct) < 50 ? "badge-danger" : "badge-success"}">${escapeHtml(execPct)}%</span>
+                  </span>
+                </div>
+                <div class="item-meta">
+                  Território: ${escapeHtml(row.territory_name || row.territory_id)} ·
+                  Autorizado: <strong>${escapeHtml(formatBrl(row.authorized_brl))}</strong> ·
+                  Pago: <strong>${escapeHtml(formatBrl(row.paid_brl))}</strong>
+                </div>
+                <div class="item-meta">Fonte: ${escapeHtml(row.source_name)}${row.reference_period ? ` · Período: ${escapeHtml(row.reference_period)}` : ""}</div>
+              </article>
+            `;
+          },
+          onPageChange: drawLoaPage
+        });
+      };
+      drawLoaPage(1);
+    }
+  }
+
+  if (equivEl) {
+    if (!equivOk) {
+      renderErrorState(equivEl, {
+        title: "Falha ao carregar certificados de equivocação",
+        message: equivRes.reason?.message || "Erro de rede ou servidor.",
+        kind: equivRes.reason?.kind || "",
+        onRetry: loadCapitalTraceability
+      });
+    } else if (!equivItems.length) {
+      equivEl.innerHTML = `<p class="empty-state empty-state--epistemic">Nenhum certificado de equivocação emitido neste território (ausência de contradição detectada nas fontes atuais).</p>`;
+    } else {
+      equivEl.innerHTML = `<div class="item-list-paginated js-cap-equiv-slot"></div>`;
+      const slotEl = equivEl.querySelector(".js-cap-equiv-slot");
+      const drawEquivPage = (pageNum) => {
+        renderPaginatedList(slotEl, equivItems, {
+          pageSize: 20,
+          page: pageNum,
+          ariaLabel: "Paginação de certificados de equivocação",
+          renderItem: (eq) => `
+            <article class="item-row">
+              <div class="item-head">
+                <strong>${escapeHtml(eq.entity_type)} · <span class="mono">${escapeHtml(eq.entity_id)}</span></strong>
+                <span class="badge badge-danger">Equivocação S3*</span>
+              </div>
+              <div class="item-meta">
+                Alegação A: <span class="mono">${escapeHtml(eq.claim_a_ref)}</span> ×
+                Alegação B: <span class="mono">${escapeHtml(eq.claim_b_ref)}</span>
+              </div>
+              <div class="item-meta">
+                SHA-256: <span class="mono">${escapeHtml(shortHash(eq.payload_sha256))}</span> ·
+                Emitido em: ${escapeHtml(eq.created_at)}
+              </div>
+            </article>
+          `,
+          onPageChange: drawEquivPage
+        });
+      };
+      drawEquivPage(1);
+    }
   }
 }
 

@@ -424,13 +424,14 @@ export async function exportDtnBundleJson() {
   );
 }
 
-export async function importDtnBundleJson(rawJson) {
+function parseDtnBundleEntries(rawJson) {
   const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
   if (!parsed || typeof parsed !== "object") {
     throw new Error("Pacote DTN inválido: JSON malformado.");
   }
 
   let incomingItems;
+  let shaVerified = false;
   if (Array.isArray(parsed)) {
     incomingItems = parsed;
   } else {
@@ -445,25 +446,75 @@ export async function importDtnBundleJson(rawJson) {
       if (recomputed !== String(parsed.bundle_sha256).trim().toLowerCase()) {
         throw new Error("Pacote DTN rejeitado: digest SHA-256 divergente (adulteração detectada).");
       }
+      shaVerified = true;
     }
     incomingItems = parsed.items;
   }
 
+  const normalized = [];
+  let invalid = 0;
+  for (let i = 0; i < incomingItems.length; i += 1) {
+    const entry = incomingItems[i];
+    const payload = sanitizeOfflineSignalPayload(entry?.payload || entry);
+    if (!payload.territory_id || !payload.summary) {
+      invalid += 1;
+      continue;
+    }
+    const queuedAt = entry?.queued_at || new Date().toISOString();
+    const dtnId = computeDtnId(payload, queuedAt, entry?.dtn_id);
+    const signedEnvelope = sanitizeSignedEnvelope(entry?.signed_envelope);
+    normalized.push({ dtn_id: dtnId, queued_at: queuedAt, payload, signed_envelope: signedEnvelope });
+  }
+  normalized.sort(compareSignalPriority);
+  return {
+    total: incomingItems.length,
+    invalid,
+    bundle_sha256_verified: shaVerified,
+    entries: normalized
+  };
+}
+
+export async function previewDtnBundleJson(rawJson) {
+  const { total, invalid, bundle_sha256_verified, entries } = parseDtnBundleEntries(rawJson);
   const existing = await listPendingSignals();
   const seenIds = new Set(existing.map((item) => item.dtn_id).filter(Boolean));
   const seenKeys = new Set(existing.map((item) => makeDedupeKey(item)));
 
-  const sortedIncoming = incomingItems
-    .slice()
-    .map((entry) => {
-      const payload = sanitizeOfflineSignalPayload(entry?.payload || entry);
-      const queuedAt = entry?.queued_at || new Date().toISOString();
-      const dtnId = computeDtnId(payload, queuedAt, entry?.dtn_id);
-      const signedEnvelope = sanitizeSignedEnvelope(entry?.signed_envelope);
-      return { dtn_id: dtnId, queued_at: queuedAt, payload, signed_envelope: signedEnvelope };
-    })
-    .filter((entry) => entry.payload.territory_id && entry.payload.summary)
-    .sort(compareSignalPriority);
+  let duplicates = 0;
+  const freshEntries = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const dedupeKey = makeDedupeKey(entry);
+    if (seenIds.has(entry.dtn_id) || seenKeys.has(dedupeKey)) {
+      duplicates += 1;
+      continue;
+    }
+    seenIds.add(entry.dtn_id);
+    seenKeys.add(dedupeKey);
+    freshEntries.push(entry);
+  }
+
+  return {
+    total,
+    valid: freshEntries.length,
+    duplicates,
+    invalid,
+    bundle_sha256_verified,
+    previewItems: freshEntries.map((entry) => ({
+      dtn_id: entry.dtn_id,
+      territory_id: entry.payload.territory_id,
+      policy_domain_code: entry.payload.policy_domain_code,
+      severity: entry.payload.severity,
+      summary: entry.payload.summary.slice(0, 120)
+    }))
+  };
+}
+
+export async function importDtnBundleJson(rawJson) {
+  const { entries: sortedIncoming } = parseDtnBundleEntries(rawJson);
+  const existing = await listPendingSignals();
+  const seenIds = new Set(existing.map((item) => item.dtn_id).filter(Boolean));
+  const seenKeys = new Set(existing.map((item) => makeDedupeKey(item)));
 
   let imported = 0;
   let skippedDuplicates = 0;

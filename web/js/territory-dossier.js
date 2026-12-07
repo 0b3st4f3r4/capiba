@@ -9,6 +9,7 @@ import {
   $,
   nav,
   renderErrorState,
+  renderPaginatedList,
   renderSkeletonRows,
   state
 } from "./state.js";
@@ -115,35 +116,10 @@ export async function loadTerritoryDossier(territoryId) {
           </div>`
         : "";
 
+    const facilitiesList = Array.isArray(dossier.facilities) ? dossier.facilities : [];
     const facilitiesHtml =
-      dossier.facilities && dossier.facilities.length > 0
-        ? `<ul class="item-list">
-            ${dossier.facilities
-              .slice(0, 12)
-              .map(
-                (f) => `
-              <li class="item-row">
-                <div class="item-head">
-                  <strong>${escapeHtml(f.name)}</strong>
-                  <span class="badge badge-muted">${escapeHtml(FACILITY_TYPE_LABELS[f.facility_type] || f.facility_type)} · ${escapeHtml(SPHERE_LABELS[f.managing_sphere] || f.managing_sphere)}</span>
-                </div>
-                ${f.address ? `<div class="item-meta">${escapeHtml(f.address)}</div>` : ""}
-                <div class="btn-row" style="margin-top:0.45rem;">
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-sm js-report-facility"
-                    data-territory-id="${escapeHtml(f.territory_id)}"
-                    data-facility-id="${escapeHtml(f.id)}"
-                    data-domain="${escapeHtml(f.policy_domain_code || "")}"
-                  >
-                    Relatar ${escapeHtml(sigTerm.singular)} neste equipamento
-                  </button>
-                </div>
-              </li>
-            `
-              )
-              .join("")}
-          </ul>`
+      facilitiesList.length > 0
+        ? `<div class="item-list-paginated js-dossier-facilities-list"></div>`
         : `<p class="empty-state">Nenhum equipamento público cadastrado neste recorte.</p>`;
 
     const authoritiesHtml =
@@ -254,24 +230,7 @@ export async function loadTerritoryDossier(territoryId) {
               </li>`
             )
             .join("");
-          const srcRows = (provenance.sources || [])
-            .slice(0, 12)
-            .map(
-              (s) => `
-              <li class="item-row">
-                <div class="item-head">
-                  <strong>Eixo ${escapeHtml(s.axis_code)} · ${escapeHtml(s.source_label)}</strong>
-                  <span class="badge ${provStatusClass[s.status] || "badge-muted"}">
-                    ${escapeHtml(provStatusLabel[s.status] || s.status)} (${escapeHtml(s.records_count || 0)})
-                  </span>
-                </div>
-                <div class="item-meta">
-                  ${escapeHtml(s.detail || "")}
-                  ${s.payload_sha256 ? ` · SHA-256 <span class="mono">${escapeHtml(shortHash(s.payload_sha256))}</span>` : ""}
-                </div>
-              </li>`
-            )
-            .join("");
+          const sourcesList = Array.isArray(provenance.sources) ? provenance.sources : [];
           return `
             <div class="chip-list" style="margin-bottom:0.5rem;">
               <span class="badge badge-success">Ingeridas: ${escapeHtml(provenance.ingested_sources)}</span>
@@ -282,7 +241,7 @@ export async function loadTerritoryDossier(territoryId) {
               ${provenance.unavailable_sources > 0 ? `<span class="badge badge-gold">Indisponíveis: ${escapeHtml(provenance.unavailable_sources)}</span>` : ""}
             </div>
             <ul class="item-list">${axesRows}</ul>
-            ${srcRows ? `<details style="margin-top:0.5rem;"><summary class="item-meta" style="cursor:pointer;">Ver fontes oficiais registradas (${escapeHtml((provenance.sources || []).length)})</summary><ul class="item-list" style="margin-top:0.4rem;">${srcRows}</ul></details>` : ""}
+            ${sourcesList.length ? `<details style="margin-top:0.5rem;"><summary class="item-meta" style="cursor:pointer;">Ver fontes oficiais registradas (${escapeHtml(sourcesList.length)})</summary><div class="item-list-paginated js-dossier-sources-list" style="margin-top:0.4rem;"></div></details>` : ""}
           `;
         })()
       : `<p class="empty-state">Proveniência oficial ainda não carregada para este município.</p>`;
@@ -465,11 +424,15 @@ export async function loadTerritoryDossier(territoryId) {
               solvency.constitutional_transfers_to_rcl_pct != null ||
               solvency.discretionary_amendments_to_rcl_pct != null ||
               solvency.emendas_pix_to_rcl_pct != null ||
-              solvency.transfers_plus_amendments_to_rcl_pct != null)
+              solvency.transfers_plus_amendments_to_rcl_pct != null ||
+              solvency.rgf_personnel_expense_rcl_pct != null ||
+              solvency.rgf_dcl_rcl_pct != null)
               ? `<div class="chip-list" style="margin-top:0.35rem;">
                   <span class="badge badge-primary">Nota CAPAG (${escapeHtml(solvency.capag_scale_kind || "ordinal")}): ${escapeHtml(solvency.capag_grade || "N/D")}</span>
                   ${solvency.capag_ind2_savings != null ? `<span class="badge badge-muted">Poupança Corrente: ${escapeHtml(formatNumber(solvency.capag_ind2_savings))}</span>` : ""}
                   ${solvency.capag_ind3_liquidity != null ? `<span class="badge badge-muted">Liquidez: ${escapeHtml(formatNumber(solvency.capag_ind3_liquidity))}</span>` : ""}
+                  ${solvency.rgf_personnel_expense_rcl_pct != null ? `<span class="badge ${Number(solvency.rgf_personnel_expense_rcl_pct) >= 54 ? "badge-danger" : Number(solvency.rgf_personnel_expense_rcl_pct) >= 48.6 ? "badge-gold" : "badge-muted"}">RGF Pessoal/RCL: ${escapeHtml(formatNumber(solvency.rgf_personnel_expense_rcl_pct))}%</span>` : ""}
+                  ${solvency.rgf_dcl_rcl_pct != null ? `<span class="badge ${Number(solvency.rgf_dcl_rcl_pct) >= 120 ? "badge-danger" : Number(solvency.rgf_dcl_rcl_pct) >= 108 ? "badge-gold" : "badge-muted"}">RGF DCL/RCL: ${escapeHtml(formatNumber(solvency.rgf_dcl_rcl_pct))}%</span>` : ""}
                   ${solvency.constitutional_transfers_to_rcl_pct != null ? `<span class="badge badge-muted">Transf. Constitucionais (FPM/FUNDEB)/RCL: ${escapeHtml(formatNumber(solvency.constitutional_transfers_to_rcl_pct))}% <button type="button" class="glossary-btn" data-glossary-term="federalismo-fiscal" aria-label="Explicar transferência constitucional vs emenda">?</button></span>` : ""}
                   ${solvency.discretionary_amendments_to_rcl_pct != null ? `<span class="badge badge-muted">Emendas Discricionárias/RCL: ${escapeHtml(formatNumber(solvency.discretionary_amendments_to_rcl_pct))}%</span>` : ""}
                   ${solvency.emendas_pix_to_rcl_pct != null ? `<span class="badge badge-muted">Emendas Pix/RCL: ${escapeHtml(formatNumber(solvency.emendas_pix_to_rcl_pct))}%</span>` : ""}
@@ -518,8 +481,8 @@ export async function loadTerritoryDossier(territoryId) {
                   ${formatMathHtml("S_epi:")} ${escapeHtml(ppmToPctStr(pt.s_epi_ppm))} ·
                   ${formatMathHtml("S_vital:")} ${escapeHtml(ppmToPctStr(pt.s_vital_ppm))} ·
                   ${formatMathHtml("S_gov:")} ${escapeHtml(ppmToPctStr(pt.s_gov_ppm))} ·
-                  Θ<sub>basin</sub>: ${escapeHtml(ppmToPctStr(pt.theta_basin_ppm))} ·
-                  Reserva: ${pt.reserve_known ? escapeHtml(formatNumber(pt.reserve_i64)) : "Desconhecida (Codd)"}
+                  Θ<sub>basin</sub>: ${escapeHtml(ppmToPctStr(pt.theta_basin_ppm))}${pt.theta_basin_source ? ` (${escapeHtml(pt.theta_basin_source)})` : ""} ·
+                  Reserva: ${pt.reserve_known ? escapeHtml(formatNumber(pt.reserve_i64)) : "Desconhecida (Codd)"}${pt.reserve_history_years_n ? ` (${escapeHtml(pt.reserve_history_years_n)}a)` : ""}
                 </div>
                 <div class="item-meta">
                   Bitemporal: ex_ante ${escapeHtml(ppmToPctStr(pt.bitemporal_ex_ante_ppm))} ·
@@ -681,6 +644,82 @@ export async function loadTerritoryDossier(territoryId) {
       </details>
     `;
 
+    const facSlot = card.querySelector(".js-dossier-facilities-list");
+    if (facSlot && facilitiesList.length > 0) {
+      const drawFacilitiesPage = (pageNum) => {
+        renderPaginatedList(facSlot, facilitiesList, {
+          pageSize: 12,
+          page: pageNum,
+          ariaLabel: "Paginação de equipamentos públicos",
+          renderItem: (f) => `
+            <article class="item-row">
+              <div class="item-head">
+                <strong>${escapeHtml(f.name)}</strong>
+                <span class="badge badge-muted">${escapeHtml(FACILITY_TYPE_LABELS[f.facility_type] || f.facility_type)} · ${escapeHtml(SPHERE_LABELS[f.managing_sphere] || f.managing_sphere)}</span>
+              </div>
+              ${f.address ? `<div class="item-meta">${escapeHtml(f.address)}</div>` : ""}
+              <div class="btn-row" style="margin-top:0.45rem;">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm js-report-facility"
+                  data-territory-id="${escapeHtml(f.territory_id)}"
+                  data-facility-id="${escapeHtml(f.id)}"
+                  data-domain="${escapeHtml(f.policy_domain_code || "")}"
+                >
+                  Relatar ${escapeHtml(sigTerm.singular)} neste equipamento
+                </button>
+              </div>
+            </article>
+          `,
+          onPageChange: drawFacilitiesPage
+        });
+      };
+      drawFacilitiesPage(1);
+    }
+
+    const srcSlot = card.querySelector(".js-dossier-sources-list");
+    if (srcSlot && provenance && Array.isArray(provenance.sources) && provenance.sources.length > 0) {
+      const provStatusLabel = {
+        ingested: "Ingerido",
+        measured_zero: "Zero medido (sem penalidade)",
+        inapplicable: "Não aplicável",
+        entity_omission_verified: "Omissão verificada",
+        connector_pending: "Não auditado",
+        source_unavailable: "Fonte indisponível"
+      };
+      const provStatusClass = {
+        ingested: "badge-success",
+        measured_zero: "badge-primary",
+        inapplicable: "badge-muted",
+        entity_omission_verified: "badge-danger",
+        connector_pending: "badge-muted",
+        source_unavailable: "badge-gold"
+      };
+      const drawSourcesPage = (pageNum) => {
+        renderPaginatedList(srcSlot, provenance.sources, {
+          pageSize: 12,
+          page: pageNum,
+          ariaLabel: "Paginação de fontes oficiais registradas",
+          renderItem: (s) => `
+            <article class="item-row">
+              <div class="item-head">
+                <strong>Eixo ${escapeHtml(s.axis_code)} · ${escapeHtml(s.source_label)}</strong>
+                <span class="badge ${provStatusClass[s.status] || "badge-muted"}">
+                  ${escapeHtml(provStatusLabel[s.status] || s.status)} (${escapeHtml(s.records_count || 0)})
+                </span>
+              </div>
+              <div class="item-meta">
+                ${escapeHtml(s.detail || "")}
+                ${s.payload_sha256 ? ` · SHA-256 <span class="mono">${escapeHtml(shortHash(s.payload_sha256))}</span>` : ""}
+              </div>
+            </article>
+          `,
+          onPageChange: drawSourcesPage
+        });
+      };
+      drawSourcesPage(1);
+    }
+
     renderCityHeroStage(dossier, provenance);
     loadCityWiki(state.activeMunicipality, dossier, provenance, territoryRep);
 
@@ -690,8 +729,11 @@ export async function loadTerritoryDossier(territoryId) {
       nav.switchTab("signal");
     });
 
-    card.querySelectorAll(".js-report-facility").forEach((btn) => {
-      btn.addEventListener("click", () => {
+    if (!card.dataset.facilityDelegated) {
+      card.dataset.facilityDelegated = "true";
+      card.addEventListener("click", (ev) => {
+        const btn = ev.target?.closest?.(".js-report-facility");
+        if (!btn || !card.contains(btn)) return;
         nav.prefillSignalForm({
           territoryId: btn.dataset.territoryId,
           facilityId: btn.dataset.facilityId,
@@ -699,7 +741,7 @@ export async function loadTerritoryDossier(territoryId) {
         });
         nav.switchTab("signal");
       });
-    });
+    }
 
     card.querySelectorAll(".js-open-signal").forEach((btn) => {
       btn.addEventListener("click", () => {

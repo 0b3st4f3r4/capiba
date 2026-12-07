@@ -7,6 +7,7 @@ import {
   exportDtnBundleJson,
   getQueueStats,
   importDtnBundleJson,
+  previewDtnBundleJson,
   syncPendingSignals
 } from "../offline-queue.js";
 import {
@@ -636,6 +637,37 @@ export async function handleImportDtnBundleFile(file) {
   if (!file) return;
   try {
     const rawText = await file.text();
+    const preview = await previewDtnBundleJson(rawText);
+    if (preview.valid === 0) {
+      showToast(
+        `Prévia DTN: 0 novos itens válidos (${preview.duplicates} duplicado(s), ${preview.invalid} inválido(s)). Nada foi importado.`
+      );
+      return;
+    }
+    const sampleLines = preview.previewItems
+      .slice(0, 3)
+      .map(
+        (it) =>
+          `• [${it.territory_id}] sev ${it.severity}: ${it.summary}`
+      )
+      .join("\n");
+    const confirmMsg = [
+      `Prévia do pacote DTN (SHA-256 ${preview.bundle_sha256_verified ? "verificado" : "não informado"}):`,
+      `• Total no arquivo: ${preview.total}`,
+      `• Novos válidos para importar: ${preview.valid}`,
+      `• Duplicados ignorados: ${preview.duplicates}`,
+      `• Inválidos ignorados: ${preview.invalid}`,
+      sampleLines ? `\nAmostra:\n${sampleLines}` : "",
+      "\nConfirmar importação para a fila local DTN?"
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (typeof window !== "undefined" && typeof window.confirm === "function") {
+      if (!window.confirm(confirmMsg)) {
+        showToast("Importação do pacote DTN cancelada após prévia.");
+        return;
+      }
+    }
     const res = await importDtnBundleJson(rawText);
     await refreshOfflineQueueBar();
     showToast(

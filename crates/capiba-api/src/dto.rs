@@ -554,6 +554,20 @@ pub struct EquivocationsQuery {
 }
 
 #[derive(Deserialize)]
+pub struct StewardshipAccountingReq {
+    pub funder_hash_hex: String,
+    pub funder_label: String,
+    pub fiscal_year: i64,
+    pub contribution_cents: i64,
+    pub cumulative_funder_cents: i64,
+    pub annual_budget_cents: i64,
+    pub purpose: String,
+    pub receipt_sha256: Option<String>,
+    pub nonce: Option<String>,
+    pub signature_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct OfficialChannelReq {
     pub community_org_id: String,
     pub channel_type: String,
