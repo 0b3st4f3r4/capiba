@@ -2,7 +2,7 @@
 
 **Escopo:** Anatomia laminar de um único disparo $\sigma_t = (\mathbf{u}_t, \mathbf{w}_t, \mathbf{m}_t)$ através dos 7 sítios de guarda (`T1`–`T7`) em `/home/silvano-neto/Documents/stochology/book-src/` (`part-vi-introduction.md`, `86`–`92`, `part-vi-conclusion.md`), auditada capítulo-a-capítulo sob triangulação tri-família (**Gemini** `@stoch-reader` × **Claude** `@capiba-architect` / `@cross-verifier` × **DeepSeek** `deepseek-flash` via `deepseek_critic.py`) contra `/home/silvano-neto/Documents/capiba` (estritamente sobre módulos limpos; zero edição em arquivos *dirty* `web/` e somente leitura em `crates/capiba-etl/src/connectors/`).
 
-**Status:** `em_analise` (`Unidade VI.1 — Cap. 86` fechada com `DEC-131`–`DEC-134`).
+**Status:** `em_analise` (`Unidades VI.1–VI.3` — Caps. `86`–`88` fechadas com `DEC-131`–`DEC-140`; próxima: `Unidade VI.4 — Cap. 89`).
 
 ---
 
@@ -71,3 +71,33 @@
 ### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §2) — `DEC-137`
 - **Agnotologia & certeza obsoleta na CGU (`Fase 6A [P1]` — `cgu_sancoes.rs:487-502, 674-718, 754-806`):** `read_first_csv_from_zip` lê apenas `index(0)`; `persist_cgu_sanctions_as_of_db` carimba `"measured_zero"` se cadastros nacionais voltarem vazios (guarda deve ir no entrypoint `sync_cgu_sancoes` preservando fixture `:1093-1102`); e empresas/equipamentos mantêm `cgu_sanctioned: true` para sempre quando sanções são anuladas/removidas.
 - **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`SISAGUA` (`[P1]`)**, **`IBAMA Autos de Infração Ambiental & Áreas Embargadas PJ` (`[P1]`, descarte PF na entrada)** e **`DATASUS SIM Mortalidade Materna & Evitáveis 0–4` (`[P2]`, `CODMUNRES` + `small_live_births_lt_100`)**.
+
+---
+
+## Unidade VI.3 — Cap. `88` (`T3`: $P_1 \to P_2$, *What the Wind Leaves on Stone*)
+
+**Fonte:** [88-what-the-wind-leaves-on-stone.md](file:///home/silvano-neto/Documents/stochology/book-src/88-what-the-wind-leaves-on-stone.md)  
+**Arbitragem Tri-Familiar:** Gemini `@stoch-reader` (`#290`) × Claude `@capiba-architect` (`#291`) × DeepSeek (`parte6_cap88_deepseek.md`) × `@cross-verifier` (`#293`, `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte6_u3_cap88_cross_verifier.md`).
+
+### 1. O que aprendemos / o que ressoa no Capiba
+- **Hájek / Kish `DEFF` & controle de safras em sumários estaduais:** `comparison_repo.rs:104-125` (`summarize_state_metric_with_years`) e `capiba-stoch/src/math/epistemic.rs:153-189` já computam `kish_design_effect`, `effective_sample`, `kish_deff_ppm`, `kish_effective_n`, `min_reference_year`, `max_reference_year` e `mixed_vintages` em aritmética inteira exata (`i64`/`i128`).
+- **Recusa explícita de `Chao2` sintético e anti-silêncio:** `official_index.rs:623-661` fixa `estimator_kind = "official_vulnerability_markers_not_chao2"` e `meng_abs_bias_ppm = None` (sem imputar $\rho_{R,Y}$ sintético), preservando a distinção entre `Not observed` e `Not askable` / ausência cívica sob alta vulnerabilidade oficial.
+- **Validação bitemporal (`t_ev <= t_disp`), quarentena `FDE` e não-coerção Codd:** `iceberg.rs:292-337, 900-910` valida `recorded_at < valid_year` e prioriza `!is_provisional`; `harness.rs:348-356` e `official_index.rs:957-988` isolam conflitos em `fde_conflicts`/`both_conflicts` sem coagir `ApplicableUnknown` / `Inapplicable` a zero.
+
+### 2. O que não cabe no Capiba (`[PODA]`)
+- **ZERO `Chao2` / Lincoln–Petersen em sinais cívicos** (já vedado e documentado em `official_index.rs:636`).
+- **ZERO estimadores paramétricos/set-valued de microdados** (`Dorn–Guo` $\Lambda$, `Khan–Komarova–Nekipelov`, `Fan–Park`/`Molinari`), **otimizador contínuo de `CVaR_p`** ou **peso keynesiano numérico $V(n_{\mathrm{eff}}(\bar\rho))$** com $\bar\rho$ arbitrário (`DEC-079`). A condição livre de parâmetros de saturação MNAR ($1 - f > 1 - p$) entrega a trava necessária sem inventar parâmetros.
+
+### 3. O que podemos avançar no Capiba (aprovado para **Wave 6**, módulos limpos) — `DEC-138`
+1. **`[P1 | T3 Saturação MNAR em StateMetricSummaryOut]` `crates/capiba-store/src/comparison_repo.rs:25-146, 237-262, 521-556, 710-756` + `crates/capiba-store/src/postgres_adapter/territory.rs:2956-3015`:** adicionar campos `#[serde(default)]` `total_municipalities: Option<i64>`, `coverage_ppm: Option<i64>` e `tail_p05_p95_mnar_saturated: bool` (`p05.is_some()` e aritmética inteira exata `measured * 20 <= total * 19` para saturação inferior de `p05`/$\mathrm{CVaR}_{0.95,U}$ em $f \le 0.95$, destacando que $f < 0.95$, i.e. `measured * 20 < total * 19`, satura também o teto de `p95`), mantendo as assinaturas atuais dos testes unitários via variante `build_all_state_metric_summaries_with_years_and_totals` (`0` quebras em `:766-841`). *(Refutados `C3` e `S1` do DeepSeek: `C3` inverteu $q_L(0.05) = y_{\min} \iff 0.05 \le 1 - f \iff f \le 0.95$; `0.95 = 1 - 0.05` não possui parâmetro arbitrário.)*
+2. **`[P1 | T3 Saturação MNAR em TTR P90]` `crates/capiba-api/src/harness.rs:142-238, 783-793`:** em `evaluate_survival_clock_inputs`, adicionar `#[serde(default)] pub ttr_p90_mnar_saturated: bool` com checagem inteira exata `u128::from(contested_or_unanswered_count) * 10 > u128::from(total_responded_or_open_count)` ($1 - f > 0.10 \iff f < 0.90$), preservar `ttr_censored_underestimate_warning` intacto e emitir nota explícita em `archive_gaps` / `context_lines` (`0` quebras em `:1767-1845`). *(Refutado `S2` do DeepSeek: `censored_ratio_ppm` está em `ppm`, não segundos.)*
+3. **`[P2 | T3 Documentação `DEFF` Aditivo & `as_of_recorded_at` no Gold]` `comparison_repo.rs:104-114` & `crates/capiba-lakehouse/src/iceberg.rs:900-910`:** clarificar que `kish_deff_ppm` é o piso aditivo $\mathrm{DEFF}_{\mathrm{Kish}}$ sob $\rho_I \ge 0$ (sem $\rho_I$ sintético) e suportar filtro opcional `as_of_recorded_at: Option<&str>` ($t_{\mathrm{disp}} \le t_{\mathrm{cut}}$) em replays Gold do Lakehouse.
+
+### 4. O que questionamos (incluindo o próprio `stochology`) — `DEC-139`
+- **Oráculos em `88`:** `check_style_and_citations.py` (`PASS`, `0/0`), `check_crossrefs.py` (`PASS`, `0/0/0`), `check_notation.py` (`PASS`, `0` blocking; `1` Advisory hotspot em `rho` desambiguado em `88:78, 80`), `check_symbolic_math.py` (`M05`, `M06` `PASS`). Verificação SymPy e paridade `88:78-116` × `stoch-math` (`lib.rs:137-161, 344-500`, `epistemic.rs:216-270`, `paraconsistent.rs`) × `stoch-custody` × `StochologyInvariants.lean:84-85` `100%` alinhadas.
+- **`88-what-the-wind-leaves-on-stone.md`:** **`0 Blocking / 0 Advisory — mantido 100% intocado (`KEEP-CLEAN`)`**.
+- **Todos os 8 ataques do DeepSeek (`C1`–`C2`, `M1`–`M4`, `S3`–`S4`) refutados na arbitragem `#293`:** `C1` leu `CVaR_{0.80,L}=17.5` do `@stoch-reader` como `U` (que já reportara `100.0000`, e $\{f\}$ tem medida nula com $q_U(u)=y_{\max}$ em $(f,1]$); `C2` (`88:106` explicita $y_{\max} = +\infty$ logo após o caso limitado); `M1` (`88:98` declara literalmente *"left-continuous inverse $F_{\mathrm{obs}}^{-1}(v)$"* e `88:100` cita átomos via *Acerbi & Tasche 2002*); `M2` (`88:100` prova $q_L(u) \le \mathrm{VaR}_u(Y) \le q_U(u)\;\forall u \in (0,1)$); `M3` (`88:80` contrasta cluster fixo com $\rho_I < 0$ em paridade com `epistemic.rs:216-270`); `M4` (pesos Hájek têm $\mathbb{E}[w]>0$); `S3` (`88:86` restringe `Chao2` a $\pi_i>0$ e separa `Not askable` $\pi_i \equiv 0 \to \Theta_{\mathrm{basin}}$); `S4` (colapso contínuo em $f=1$).
+
+### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §3) — `DEC-140`
+- **Bug de truncamento & `P99` degenerado em caudas de contratos (`Fase 6A [P1/ETL-BUG]` — `crates/capiba-etl/src/connectors/contract_links.rs:496-613`, `compute_contract_tail_quantiles_tx`):** checa apenas `pncp_contracts` (ignorando `tce_*` truncados), continua gravando `contracts_value_p90_brl`, `contracts_value_p99_brl` e `contracts_max_share_pct` mesmo quando `is_truncated = 1` ($y_{\max}=+\infty \implies q_U=+\infty$), emite `P99 == max` para todo $n \in [5, 99]$, e precisa executar `DELETE FROM territory_indicators` das chaves suprimidas (com atualização sincronizada do teste em `contract_links.rs:768-832`).
+- **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`SISVAN` (`[P1]`, nutrição infantil `0–5` + cobertura $f$)**, **`SIOPS` (`[P1]`, LC 141/2012 Saúde + transmissão/homologação bitemporal)** e **`SIOPE` (`[P2]`, MDE `25%` / FUNDEB Magistério `70%` + transmissão FNDE)**.

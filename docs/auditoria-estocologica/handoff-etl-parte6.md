@@ -56,3 +56,26 @@
 | **`[P1]`** | **Ministério da Saúde — `SISAGUA` (Água para Consumo Humano: Agrotóxicos, Coliformes & Cloro Residual)** (`dados.gov.br` / OpenDataSUS CSV aberto, sem chave, `ibge7`) | Espelho brasileiro de `Cap. 87 §6.2.1` (*Schäffer et al. 2023*): distingue amostras acima do VMP vs. ausência de laudos/monitoramento obrigatório *(distinto de `ANA Qualiágua` de rio bruto)* | Zero-PII; `0` laudos de agrotóxicos = `missing_test_coverage` / `ApplicableUnknown` (jamais `"água segura"`); selo lateral fora dos eixos compostos |
 | **`[P1]`** | **IBAMA — Autos de Infração Ambiental & Áreas Embargadas** (`dadosabertos.ibama.gov.br`, CSV/JSON sem chave, `ibge7` + PJ `cnpj_root_8`) | Contrafactual regulatório federal independente (`T2`) cruzando embargos ativos PJ com `contractors` PNCP e totais municipais por `(ibge7, ano, status)` | **Estritamente Zero-PII:** descartar integralmente registros PF/CPF na entrada (`cgu_sancoes.rs:207`); selo lateral fora dos eixos compostos |
 | **`[P2]`** | **DATASUS / OpenDataSUS — `SIM` Mortalidade Materna & Causas Evitáveis (`0–4` anos, Lista Brasileira)** (CSV/DBC sem chave, `ibge7`) | Contrafactual vital de evitabilidade (`T2`), distinto da mortalidade infantil geral (`outcomes.rs`) e de causas mal definidas `R00–R99` (`parte5 §5.2`) | Zero-PII; usar estritamente **`CODMUNRES`** (nunca `CODMUNOCOR`) + guarda obrigatória `small_live_births_lt_100` (`reputation.rs:498`) / agregação plurianual; selo lateral fora dos eixos |
+
+---
+
+## §3. Cap. `88` — Guard `T3` (*What the Wind Leaves on Stone*, $P_1 \to P_2$) (`DEC-140`)
+
+### Fase 6A — Bug de Saturação MNAR & Quantil Degenerado em Conector Existente
+
+- **`[P1/ETL-BUG | T3 MNAR Tail Saturation & Degenerate P99]` `crates/capiba-etl/src/connectors/contract_links.rs:496-613` (`compute_contract_tail_quantiles_tx`):**
+  1. `:502-511` consulta `is_truncated = 1` apenas em `source_code = 'pncp_contracts'`, ignorando fontes `tce_*` truncadas no mesmo município/ano, e continua gravando `contracts_value_p90_brl`, `contracts_value_p99_brl` e `contracts_max_share_pct` apenas marcando `is_provisional = 1` (`:554`) — violando o Teorema de Saturação MNAR (`y_max = +∞ => q_U(p) = +∞` sob qualquer truncamento).
+  2. Para `n < 100` (a guarda atual é `MIN_CONTRACTS_FOR_CONCENTRATION = 5`), `p99_idx` degenera em `n - 1` (`P99 == max` em `n = 5..99` e `P99 == P90 == max` em `n = 5..10`).
+  - **Ação esperada:**
+    - Verificar `is_truncated = 1` em `pncp_contracts` **e** em fontes `tce_*` do município/ano.
+    - Suprimir `contracts_value_p90_brl` (sob truncamento ou `n < 10`), `contracts_value_p99_brl` (sob truncamento ou `n < 100`) e `contracts_max_share_pct` (sob truncamento ou `n < 5`), preservando `contracts_value_median_brl` marcada com `is_provisional = 1` quando aplicável.
+    - **Limpeza residual obrigatória:** executar `DELETE FROM territory_indicators` das chaves de cauda suprimidas naquele `(mun_tid, ref_year)` para nunca reter valores obsoletos de execuções anteriores.
+    - **Guarda de teste sincronizada:** atualizar o teste unitário `contract_links.rs:768-832` (atualmente semeia `"br-pe-olinda"` com `is_truncated = 1` e `n = 5` e asserta `tail_quantile_indicators_upserted == 9` e `Some((100_000_000, 1))` para `p90_brl`/`p99_brl`).
+
+### Fase 6B — Oportunidades Inéditas de Dados Abertos Zero-PII (`T3`)
+
+| Prioridade | Fonte & Acesso | Objeto Estocológico (`Cap. 88`) | Restrições Zero-PII / Codd / Anti-Goodhart |
+| :--- | :--- | :--- | :--- |
+| **`[P1]`** | **Ministério da Saúde — `SISVAN` (Estado Nutricional Infantil `0–5` anos + Taxa de Cobertura de Acompanhamento $f$)** (Relatórios Públicos / OpenDataSUS aberto, sem chave, `ibge7`) | Espelho cívico direto da identidade de Meng / cobertura $f$ (`88:78`): cruza desfecho nutricional infantil com a fração acompanhada $f$, impedindo interpretar baixa triagem como ausência de desnutrição | Zero-PII (agregado municipal); cobertura mínima/ausente -> `low_coverage_selection_warning` / `ApplicableUnknown` (nunca `0%`); selo lateral fora dos eixos compostos |
+| **`[P1]`** | **Ministério da Saúde — `SIOPS` (% Receita Própria em Saúde `LC 141/2012`, Gasto Próprio per Capita & Situação de Transmissão/Homologação)** (Dados abertos MS sem chave, `ibge7`, safra bimestral/anual) | Auditoria bitemporal `T3` dupla camada: distingue inadimplência de transmissão (`EntityOmissionVerified` federal independente) de subexecução do piso constitucional de `15%` | Zero-PII; registrar status de transmissão/homologação + janela bitemporal (`bimestre/ano` × `data_homologacao`); selo lateral fora dos eixos compostos |
+| **`[P2]`** | **FNDE / MEC — `SIOPE` (% MDE Constitucional `25%`, % FUNDEB Magistério `70%` & Situação de Transmissão Municipal)** (Dados Abertos FNDE sem chave, `ibge7`; distinto de `siconfi.rs:47`) | Contraparte educacional do `SIOPS`: separa omissão de prestação de contas no FNDE (`EntityOmissionVerified`) de subexecução homologada de MDE/Magistério | Zero-PII; preservar status Codd (`homologado` vs. `pendente/inadimplente`); selo lateral fora dos eixos compostos |
