@@ -32,3 +32,10 @@ tests/pwa-e2e/node_modules/
 tests/pwa-e2e/test-results/
 tests/pwa-e2e/playwright-report/
 /test-results/
+
+# Playwright
+node_modules/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
