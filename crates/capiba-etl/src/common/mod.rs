@@ -4,6 +4,7 @@
 
 pub mod neighborhood_match;
 pub mod csv;
+pub mod dbc;
 pub mod hash;
 pub mod http;
 pub mod provenance;

@@ -8,14 +8,18 @@ use capiba_etl::connectors::cnes::{sync_cnes_batch_db, sync_cnes_bulk_db};
 use capiba_etl::connectors::cultural_maps::{
     import_mapas_culturais_json_db, sync_mapas_culturais_db,
 };
+use capiba_etl::connectors::datasus_sih_od::sync_datasus_sih_od_db;
+use capiba_etl::connectors::fnde_pnae::sync_fnde_pnae_db;
 use capiba_etl::connectors::ibge_munic_sinisa_s2id::{sync_isp_rj_db, sync_salic_db};
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
 use capiba_etl::connectors::inep_education_indicators::sync_inep_indicadores_db;
 use capiba_etl::connectors::inep_teacher_management::sync_inep_teacher_management_db;
 use capiba_etl::connectors::infodengue::sync_infodengue_db;
+use capiba_etl::connectors::inss_aeat_work_accidents::sync_inss_aeat_db;
 use capiba_etl::connectors::mte_forced_labor_registry::sync_mte_lista_suja_db;
 use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
+use capiba_etl::connectors::senappen_sisdepen::sync_senappen_sisdepen_db;
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
 use capiba_etl::connectors::srag_datasus::sync_srag_datasus_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
@@ -96,6 +100,22 @@ pub async fn dispatch(db: &CivicSqlDb, opts: &CommonCliOpts, action: SocialActio
         SocialAction::SyncInepTeacherManagement => emit_json_result(
             sync_inep_teacher_management_db(db, uf, online).await,
             "Failed to sync INEP teacher/management indicators (AFD/ATU/ICG/IRD)",
+        ),
+        SocialAction::SyncFndePnae => emit_json_result(
+            sync_fnde_pnae_db(db, raw_dir, uf, &opts.years, online).await,
+            "Failed to sync FNDE PNAE family-farming indicators",
+        ),
+        SocialAction::SyncSenappenSisdepen => emit_json_result(
+            sync_senappen_sisdepen_db(db, raw_dir, uf, &opts.years, online).await,
+            "Failed to sync SENAPPEN SISDEPEN prison capacity/custody",
+        ),
+        SocialAction::SyncInssAeat => emit_json_result(
+            sync_inss_aeat_db(db, raw_dir, uf, online).await,
+            "Failed to sync INSS AEAT work accidents",
+        ),
+        SocialAction::SyncDatasusSihOd => emit_json_result(
+            sync_datasus_sih_od_db(db, raw_dir, uf, &opts.years, online).await,
+            "Failed to sync DATASUS SIH/SUS origin-destination matrix",
         ),
         SocialAction::SyncOutcomes { all } => {
             let _ = seed_verified_federal_channels_db(db);

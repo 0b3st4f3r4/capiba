@@ -487,6 +487,38 @@ pub fn read_xlsx_named_sheets_from_bytes(
     read_xlsx_named_sheets_from_reader(Cursor::new(bytes), wanted_sheets)
 }
 
+/// Reads all non-empty worksheets from an in-memory `.xlsx` byte slice in workbook order.
+pub fn read_xlsx_all_sheets_ordered_from_bytes(
+    bytes: &[u8],
+) -> StoreResult<Vec<(String, Vec<Vec<String>>)>> {
+    let mut archive = open_zip_archive(Cursor::new(bytes), "xlsx")?;
+    let mut targets = parse_workbook_sheet_targets(&mut archive);
+    if targets.is_empty() {
+        let mut sheet_paths: Vec<String> = list_zip_file_entries(&mut archive)
+            .into_iter()
+            .filter(|name| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+            .collect();
+        sheet_paths.sort();
+        targets = sheet_paths.into_iter().map(|p| (p.clone(), p)).collect();
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shared_strings = read_shared_strings_from_archive(&mut archive)?;
+    let mut out = Vec::with_capacity(targets.len());
+    for (sheet_name, zip_path) in targets {
+        if archive.by_name(&zip_path).is_err() {
+            continue;
+        }
+        let sheet_xml = read_zip_entry_to_string(&mut archive, &zip_path)?;
+        let rows = parse_worksheet_rows(&sheet_xml, &shared_strings);
+        if !rows.is_empty() {
+            out.push((sheet_name, rows));
+        }
+    }
+    Ok(out)
+}
+
 /// Streams rows in 64 KiB chunks from the first worksheet of an `.xlsx` without loading
 /// the full worksheet XML into memory.
 pub fn stream_xlsx_first_sheet_rows<R: Read + Seek, F: FnMut(&[String])>(
@@ -700,5 +732,9 @@ mod tests {
         .expect("stream");
         assert_eq!(count, mem.len());
         assert_eq!(streamed, mem);
+
+        let all_sheets = read_xlsx_all_sheets_ordered_from_bytes(&raw).expect("all_sheets");
+        assert_eq!(all_sheets.len(), 1);
+        assert_eq!(all_sheets[0].1, mem);
     }
 }
