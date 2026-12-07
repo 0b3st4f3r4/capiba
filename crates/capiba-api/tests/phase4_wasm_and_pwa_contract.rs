@@ -413,6 +413,76 @@ async fn phase4_wasm_parity_kingman_and_pwa_contract() {
             },
             "expectedTag": rust_step_regime.tag(),
         },
+        "stepPrecedenceCases": [
+            {
+                "name": "gov_corrupt_preempts_incomplete",
+                "stateRec": {
+                    "instrument": 1,
+                    "missingSlot": 4,
+                    "l": 100,
+                    "u": 400,
+                    "c": 200,
+                    "b": 10,
+                    "r": 1000,
+                    "tts": 100,
+                    "ttrEff": 50,
+                    "nEff": 1000,
+                    "defect": 0,
+                    "reversible": 1,
+                    "govCorrupt": 1,
+                    "vitalFloor": 0,
+                    "govFloor": 0,
+                    "tape": 1,
+                    "site": 0,
+                    "acceptThreshold": 100_000,
+                    "bandWidth": 50_000,
+                    "guard": [800_000, 800_000, 800_000, -1, 800_000, 800_000, 800_000],
+                    "budget": 1000,
+                    "elapsed": 10,
+                    "proposition": 0,
+                    "stepIndex": -1,
+                    "lethalOmission": 0,
+                    "reopenSealed": 0,
+                    "clocksMissing": 0,
+                },
+                "expectedTag": 4,
+                "expectedCause": 1,
+            },
+            {
+                "name": "gov_corrupt_preempts_reopen_sealed",
+                "stateRec": {
+                    "instrument": 0,
+                    "missingSlot": 0,
+                    "l": 100,
+                    "u": 400,
+                    "c": 200,
+                    "b": 10,
+                    "r": 1000,
+                    "tts": 100,
+                    "ttrEff": 50,
+                    "nEff": 1000,
+                    "defect": 0,
+                    "reversible": 1,
+                    "govCorrupt": 1,
+                    "vitalFloor": 0,
+                    "govFloor": 0,
+                    "tape": 1,
+                    "site": 0,
+                    "acceptThreshold": 100_000,
+                    "bandWidth": 50_000,
+                    "guard": [800_000, 800_000, 800_000, 800_000, 800_000, 800_000, 800_000],
+                    "budget": 1000,
+                    "elapsed": 10,
+                    "proposition": 0,
+                    "stepIndex": -1,
+                    "lethalOmission": 0,
+                    "reopenSealed": 1,
+                    "clocksMissing": 0,
+                },
+                "expectedTag": 4,
+                "expectedCause": 1,
+            },
+        ],
         "acceptCases": accept_cases,
         "diagnoseCases": [
             {
@@ -530,6 +600,14 @@ assert.equal(stepWasm.ok, true, stepWasm.error);
 assert.equal(stepWasm.verified_by, "wasm");
 assert.equal(stepWasm.tag, input.stepCase.expectedTag);
 
+for (const sc of input.stepPrecedenceCases) {
+  const res = await wasmStepRegime(normBigIntState(sc.stateRec));
+  assert.equal(res.ok, true, `${sc.name}: ${res.error}`);
+  assert.equal(res.verified_by, "wasm", `${sc.name} verified_by`);
+  assert.equal(res.tag, sc.expectedTag, `${sc.name} tag`);
+  assert.equal(res.cause, sc.expectedCause, `${sc.name} cause`);
+}
+
 for (const tc of input.acceptCases) {
   const s = normBigIntState(tc.stateRec);
   const w = await wasmAcceptVerdict(s);
@@ -609,6 +687,14 @@ const stepFb = await wasmStepRegime(normBigIntState(input.stepCase.stateRec));
 assert.equal(stepFb.ok, true);
 assert.equal(stepFb.verified_by, "js-fallback");
 assert.equal(stepFb.tag, input.stepCase.expectedTag);
+
+for (const sc of input.stepPrecedenceCases) {
+  const res = await wasmStepRegime(normBigIntState(sc.stateRec));
+  assert.equal(res.ok, true, `${sc.name} fb: ${res.error}`);
+  assert.equal(res.verified_by, "js-fallback", `${sc.name} fb verified_by`);
+  assert.equal(res.tag, sc.expectedTag, `${sc.name} fb tag`);
+  assert.equal(res.cause, sc.expectedCause, `${sc.name} fb cause`);
+}
 
 // computeConcentrationShares (C1/C3 & malformed BRL omission accounting)
 const concValid = capitalMod.computeConcentrationShares([

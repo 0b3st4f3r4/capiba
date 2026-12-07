@@ -672,14 +672,14 @@ function jsStepFallback(rec) {
       ? decodeRegime(4, 0n, 3)
       : decodeRegime(4, 0n, 0);
   }
+  if (rec.govCorrupt === 1) {
+    return decodeRegime(4, 0n, 1);
+  }
   if (rec.instrument === 1) {
     return decodeRegime(3, 0n, rec.missingSlot);
   }
   if (rec.reopenSealed === 1) {
     return decodeRegime(3, 0n, 1);
-  }
-  if (rec.govCorrupt === 1) {
-    return decodeRegime(4, 0n, 1);
   }
   if (rec.vitalFloor === 1) {
     return decodeRegime(2, 0n, 0);
