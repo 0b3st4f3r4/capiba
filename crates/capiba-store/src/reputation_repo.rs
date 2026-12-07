@@ -108,10 +108,14 @@ pub struct ReputationMetricsOut {
     #[serde(default)]
     pub open_within_sla_signals: i64,
     pub resolution_confirmed_ppm: Option<i64>,
+    #[serde(default)]
+    pub resolution_confirmed_upper_ppm: Option<i64>,
     pub sla_compliance_ppm: Option<i64>,
     pub response_integrity_ppm: Option<i64>,
     pub leontief_floor_ppm: Option<i64>,
     pub resolution_confirmed_pct: Option<f64>,
+    #[serde(default)]
+    pub resolution_confirmed_upper_pct: Option<f64>,
     pub sla_compliance_pct: Option<f64>,
     pub response_integrity_pct: Option<f64>,
     pub leontief_floor_pct: Option<f64>,
@@ -166,10 +170,12 @@ impl From<ReputationMetrics> for ReputationMetricsOut {
             overdue_or_escalated: m.overdue_or_escalated,
             open_within_sla_signals: m.open_within_sla_signals,
             resolution_confirmed_ppm: m.resolution_confirmed_ppm,
+            resolution_confirmed_upper_ppm: m.resolution_confirmed_upper_ppm,
             sla_compliance_ppm: m.sla_compliance_ppm,
             response_integrity_ppm: m.response_integrity_ppm,
             leontief_floor_ppm: m.leontief_floor_ppm,
             resolution_confirmed_pct: ppm_to_pct_opt(m.resolution_confirmed_ppm),
+            resolution_confirmed_upper_pct: ppm_to_pct_opt(m.resolution_confirmed_upper_ppm),
             sla_compliance_pct: ppm_to_pct_opt(m.sla_compliance_ppm),
             response_integrity_pct: ppm_to_pct_opt(m.response_integrity_ppm),
             leontief_floor_pct: ppm_to_pct_opt(m.leontief_floor_ppm),
@@ -1309,8 +1315,8 @@ pub fn compute_level1_cue_from_profile(
     let min_oi_pair = oi.and_then(|o| {
         [
             (BindingAxisTag::Vital, o.s_vital_ppm),
-            (BindingAxisTag::Governance, o.s_gov_ppm),
             (BindingAxisTag::Epistemic, o.s_epi_ppm),
+            (BindingAxisTag::Governance, o.s_gov_ppm),
         ]
         .into_iter()
         .filter_map(|(tag, val)| val.map(|v| (tag, v)))
@@ -1318,8 +1324,10 @@ pub fn compute_level1_cue_from_profile(
     });
     let gov_collapse =
         (reputation.eligible_signals > 0 && reputation.verdict == "collapse") || opacity_alert;
+    let oi_inconclusive = oi.is_some_and(|o| o.binding_axis_inconclusive);
 
-    let binding_axis = if let Some((min_tag, min_val)) = min_oi_pair
+    let binding_axis = if !oi_inconclusive
+        && let Some((min_tag, min_val)) = min_oi_pair
         && min_val < 500_000
     {
         min_tag
@@ -1327,6 +1335,8 @@ pub fn compute_level1_cue_from_profile(
         BindingAxisTag::Governance
     } else if vital_alert {
         BindingAxisTag::Vital
+    } else if oi_inconclusive {
+        BindingAxisTag::None
     } else if let Some((min_tag, min_val)) = min_oi_pair
         && min_val < 750_000
     {
@@ -1345,16 +1355,14 @@ pub fn compute_level1_cue_from_profile(
         BindingAxisTag::None
     };
 
-    let is_no_action = reputation.total_signals == 0 && oi.is_none();
-    let is_incomplete = (reputation.verdict == "insufficient_data" && blind_spot_warning)
+    let is_incomplete = (reputation.total_signals == 0 && oi.is_none())
+        || (reputation.verdict == "insufficient_data" && blind_spot_warning)
         || (reputation.verdict == "insufficient_data"
             && oi.is_none_or(|o| o.audited_metrics_count == 0));
     let gov_floor_breached =
         opacity_alert || reputation.verdict == "collapse" || reputation.rapid_degradation_alert;
 
-    let regime_tag = if is_no_action {
-        RegimeTag::NoAction
-    } else if is_incomplete {
+    let regime_tag = if is_incomplete {
         RegimeTag::Quarantine
     } else if vital_alert || gov_floor_breached {
         RegimeTag::InwardAction
@@ -2715,10 +2723,12 @@ mod tests {
                 overdue_or_escalated: 0,
                 open_within_sla_signals: 0,
                 resolution_confirmed_ppm: floor_ppm,
+                resolution_confirmed_upper_ppm: None,
                 sla_compliance_ppm: floor_ppm,
                 response_integrity_ppm: if responses_total > 0 { floor_ppm } else { None },
                 leontief_floor_ppm: floor_ppm,
                 resolution_confirmed_pct: ppm_to_pct_opt(floor_ppm),
+                resolution_confirmed_upper_pct: None,
                 sla_compliance_pct: ppm_to_pct_opt(floor_ppm),
                 response_integrity_pct: if responses_total > 0 {
                     ppm_to_pct_opt(floor_ppm)
@@ -2934,5 +2944,93 @@ mod tests {
             Some(3.0),
             "2 active schools + 1 ubs; excludes s3 & s4"
         );
+    }
+
+    #[test]
+    fn dec135_dec141_dec144_level1_cue_upper_bound_and_empty_quarantine() {
+        use crate::official_index::{OfficialOutcomeIndicatorsOut, OfficialOutcomeIndexOut};
+
+        let metrics = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 1,
+            eligible_signals: 1,
+            open_signals: 1,
+            confirmed_resolutions: 0,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 0,
+            min_quorum: 1,
+            deltas: TemporalDeltas::default(),
+        });
+        let out_m = ReputationMetricsOut::from(metrics);
+        assert_eq!(out_m.resolution_confirmed_ppm, Some(0));
+        assert_eq!(out_m.resolution_confirmed_upper_ppm, Some(1_000_000));
+        assert_eq!(out_m.resolution_confirmed_upper_pct, Some(100.0));
+
+        // 0 signals and no official index -> Quarantine (never NoAction, DEC-144)
+        let empty_metrics = ReputationMetricsOut::from(compute_anti_shadow_reputation(
+            ReputationInput {
+                total_signals: 0,
+                eligible_signals: 0,
+                open_signals: 0,
+                confirmed_resolutions: 0,
+                responses_total: 0,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                min_quorum: 1,
+                deltas: TemporalDeltas::default(),
+            },
+        ));
+        let empty_cue = compute_level1_cue_from_profile(&empty_metrics, None);
+        assert_eq!(empty_cue.regime, RegimeTag::Quarantine);
+        assert_eq!(empty_cue.binding_axis, BindingAxisTag::None);
+
+        // Inconclusive tie without unilateral collapse -> BindingAxisTag::None (DEC-141)
+        let mut inc_oi = OfficialOutcomeIndexOut {
+            base_outcome_ppm: Some(450_000),
+            base_outcome_pct: Some(45.0),
+            opacity_penalty_ppm: 0,
+            opacity_penalty_pct: 0.0,
+            final_score_ppm: Some(450_000),
+            final_score_pct: Some(45.0),
+            audited_metrics_count: 3,
+            ingested_sources: 3,
+            measured_zero_sources: 0,
+            inapplicable_sources: 0,
+            entity_omissions_verified: 0,
+            pending_connectors: 0,
+            unavailable_sources: 0,
+            not_audited_sources_count: 0,
+            opacity_alert: false,
+            verdict_code: String::from("critical_outcomes"),
+            verdict_label: String::from("Crítico"),
+            binding_axis: None,
+            binding_axis_inconclusive: true,
+            olc_calibrated: false,
+            tied_or_overlapping_axes: vec![String::from("epistemic"), String::from("governance")],
+            independently_breached_axes: Vec::new(),
+            threshold_penumbra_axes: Vec::new(),
+            truncated_sources: Vec::new(),
+            fiscal_solvency: None,
+            s_vital_ppm: Some(800_000),
+            s_epi_ppm: Some(450_000),
+            s_gov_ppm: Some(450_000),
+            s_vital_pct: Some(80.0),
+            s_epi_pct: Some(45.0),
+            s_gov_pct: Some(45.0),
+            vital_shortfall_ppm: Some(0),
+            epistemic_shortfall_ppm: Some(50_000),
+            governance_shortfall_ppm: Some(50_000),
+            critical_vital_alert: false,
+            epistemic_blind_spot: None,
+            zero_synthetic_policy: true,
+            indicators: OfficialOutcomeIndicatorsOut::default(),
+        };
+        let tie_cue = compute_level1_cue_from_profile(&empty_metrics, Some(&inc_oi));
+        assert_eq!(tie_cue.binding_axis, BindingAxisTag::None);
+
+        // With `binding_axis_inconclusive = false`, tie-break follows [Vital, Epistemic, Governance]
+        inc_oi.binding_axis_inconclusive = false;
+        let order_cue = compute_level1_cue_from_profile(&empty_metrics, Some(&inc_oi));
+        assert_eq!(order_cue.binding_axis, BindingAxisTag::Epistemic);
     }
 }

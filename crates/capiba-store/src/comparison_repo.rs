@@ -49,12 +49,28 @@ pub struct StateMetricSummaryOut {
     pub max_reference_year: Option<i64>,
     #[serde(default)]
     pub mixed_vintages: bool,
+    #[serde(default)]
+    pub total_municipalities: Option<i64>,
+    #[serde(default)]
+    pub coverage_ppm: Option<i64>,
+    #[serde(default)]
+    pub tail_p05_p95_mnar_saturated: bool,
 }
 
 /// Calcula mediana, min..max com extremos reais, safras e média ponderada por população (`DEC-015`).
+#[allow(dead_code)]
 pub(crate) fn summarize_state_metric_with_years(
     samples: &[(String, String, f64, Option<f64>)],
     years: Option<&[i64]>,
+) -> Option<StateMetricSummaryOut> {
+    summarize_state_metric_with_years_and_total(samples, years, None)
+}
+
+/// Variante com `total_municipalities` para computar `coverage_ppm` e saturação MNAR de `p05`/`p95` (`DEC-138`).
+pub(crate) fn summarize_state_metric_with_years_and_total(
+    samples: &[(String, String, f64, Option<f64>)],
+    years: Option<&[i64]>,
+    total_municipalities: Option<i64>,
 ) -> Option<StateMetricSummaryOut> {
     let mut valid: Vec<(&str, &str, f64, Option<f64>)> = samples
         .iter()
@@ -101,6 +117,8 @@ pub(crate) fn summarize_state_metric_with_years(
         }
     }
     let population_weighted_mean = (p_sum > 0.0).then(|| round_2dp(w_sum / p_sum));
+    // DEFF_Kish e n_eff são diagnósticos aditivos de ponderação Hájek por população (`DEC-079`, `DEC-138`):
+    // não substituem a média não ponderada nem sintetizam incerteza onde `total_municipalities` falta.
     let (kish_deff_ppm, kish_effective_n) = if !pop_weights.is_empty() {
         match kish_design_effect(&pop_weights) {
             Ok(deff) => {
@@ -123,8 +141,20 @@ pub(crate) fn summarize_state_metric_with_years(
         }
         _ => (None, None, false),
     };
+    let measured_mun = n as i64;
+    let (total_mun_out, coverage_ppm, tail_p05_p95_mnar_saturated) =
+        match total_municipalities.filter(|&t| t > 0) {
+            Some(total) => {
+                let cov = ((measured_mun.saturating_mul(1_000_000)) / total).clamp(0, 1_000_000);
+                // Com >= 5% dos municípios sem medição (`measured * 20 <= total * 19`),
+                // os quantis de cauda p05/p95 são não-identificados sob MNAR (Manski).
+                let sat = measured_mun.saturating_mul(20) <= total.saturating_mul(19);
+                (Some(total), Some(cov), sat)
+            }
+            None => (None, None, false),
+        };
     Some(StateMetricSummaryOut {
-        measured_municipalities: n as i64,
+        measured_municipalities: measured_mun,
         median: Some(median),
         p05,
         p95,
@@ -142,6 +172,9 @@ pub(crate) fn summarize_state_metric_with_years(
         min_reference_year,
         max_reference_year,
         mixed_vintages,
+        total_municipalities: total_mun_out,
+        coverage_ppm,
+        tail_p05_p95_mnar_saturated,
     })
 }
 
@@ -197,6 +230,19 @@ pub(crate) fn build_all_state_metric_summaries_with_years(
     HashMap<String, StateMetricSummaryOut>,
     HashMap<String, StateMetricSummaryOut>,
 ) {
+    let empty_totals = HashMap::new();
+    build_all_state_metric_summaries_with_years_and_totals(rows, &empty_totals)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
+    rows: &[(String, String, String, String, i64, Option<i64>)],
+    totals_by_state: &HashMap<String, i64>,
+) -> (
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+) {
     let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
     let mut ideb_iniciais_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
         HashMap::new();
@@ -247,7 +293,10 @@ pub(crate) fn build_all_state_metric_summaries_with_years(
                     })
                     .collect();
                 let yr_slice = (!yrs.is_empty()).then_some(yrs.as_slice());
-                if let Some(summary) = summarize_state_metric_with_years(&samples, yr_slice) {
+                let total_mun = totals_by_state.get(&sid).copied();
+                if let Some(summary) =
+                    summarize_state_metric_with_years_and_total(&samples, yr_slice, total_mun)
+                {
                     out.insert(sid, summary);
                 }
             }
@@ -657,8 +706,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
+    let totals_by_state: HashMap<String, i64> = states
+        .iter()
+        .map(|st| (st.id.clone(), st.total_mun))
+        .collect();
     let (ideb_summaries, ideb_finais_summaries, renda_summaries) =
-        build_all_state_metric_summaries_with_years(&indicator_rows);
+        build_all_state_metric_summaries_with_years_and_totals(&indicator_rows, &totals_by_state);
 
     // 5. Proveniência oficial agregada por UF (estado + municípios da UF) sem confundir pendente com 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
@@ -838,5 +891,18 @@ mod tests {
         assert!(full_summary.p05.unwrap() <= full_summary.median.unwrap());
         assert!(full_summary.median.unwrap() <= full_summary.p95.unwrap());
         assert!(full_summary.p95.unwrap() <= full_summary.max.unwrap());
+
+        // DEC-138: Manski MNAR tail saturation with exact `measured * 20 <= total * 19`
+        let sat_95 = summarize_state_metric_with_years_and_total(&full_uf[..95], None, Some(100))
+            .expect("95/100 summary");
+        assert_eq!(sat_95.total_municipalities, Some(100));
+        assert_eq!(sat_95.coverage_ppm, Some(950_000));
+        assert!(sat_95.tail_p05_p95_mnar_saturated);
+
+        let ok_96 = summarize_state_metric_with_years_and_total(&full_uf[..96], None, Some(100))
+            .expect("96/100 summary");
+        assert_eq!(ok_96.total_municipalities, Some(100));
+        assert_eq!(ok_96.coverage_ppm, Some(960_000));
+        assert!(!ok_96.tail_p05_p95_mnar_saturated);
     }
 }

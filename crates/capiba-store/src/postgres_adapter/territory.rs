@@ -17,8 +17,9 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, build_all_state_metric_summaries_with_years,
-    build_comparison_scale_controls, parse_uf_from_meta, state_data_status_label,
+    MunicipalityComparisonItem, StateOverviewOut,
+    build_all_state_metric_summaries_with_years_and_totals, build_comparison_scale_controls,
+    parse_uf_from_meta, state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::geo_repo::{
@@ -2953,8 +2954,12 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .into_iter()
                 .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
                 .collect();
+            let totals_by_state: HashMap<String, i64> = state_rows
+                .iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(3)))
+                .collect();
             let (ideb_summaries, ideb_finais_summaries, renda_summaries) =
-                build_all_state_metric_summaries_with_years(&ind_rows);
+                build_all_state_metric_summaries_with_years_and_totals(&ind_rows, &totals_by_state);
 
             let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
             let mut zero_by_state: HashMap<String, i64> = HashMap::new();

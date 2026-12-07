@@ -131,7 +131,7 @@ pub(crate) fn assess_signal_vital_halt(
             capiba_core::algedonia::vital_domain_severity4_tts_secs(policy_domain_code).min(86_400);
         let ttr = match remaining_secs {
             Some(secs) if secs < 0 => i64::MAX,
-            Some(secs) => secs,
+            Some(secs) => secs.max(172_800),
             None => 172_800,
         };
         (domain_tts, ttr)
@@ -2326,9 +2326,22 @@ pub fn get_signal_detail(conn: &Connection, signal_id: &str) -> StoreResult<Sign
 
 #[cfg(test)]
 mod tests {
-    use super::generate_protocol_code;
-    use chrono::Utc;
+    use super::{assess_signal_vital_halt, generate_protocol_code};
+    use chrono::{Duration, Utc};
     use std::collections::HashSet;
+
+    #[test]
+    fn dec144_assess_signal_vital_halt_floors_severity4_remaining_3h() {
+        let now = Utc::now();
+        let sla_3h = (now + Duration::hours(3)).to_rfc3339();
+        let (sla_overdue, halt_triggered) =
+            assess_signal_vital_halt("saude", 4, Some(&sla_3h), now);
+        assert!(!sla_overdue);
+        assert!(
+            halt_triggered,
+            "severity 4 vital signal with 3h remaining SLA must still trigger vital_halt"
+        );
+    }
 
     #[test]
     fn generate_protocol_code_has_at_least_48_bits_entropy_and_prefix() {

@@ -1002,7 +1002,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         .saturating_add(inputs.prov.measured_zero_sources)
         .saturating_add(inputs.prov.inapplicable_sources);
     let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
-    let prov_denom = audited_ok_total.saturating_add(inputs.prov.entity_omissions_verified);
+    let prov_denom = audited_ok.saturating_add(inputs.prov.entity_omissions_verified);
     let official_provenance_coverage_ppm = if prov_denom >= 3 {
         Some((i64::from(audited_ok).saturating_mul(SCALE)) / i64::from(prov_denom))
     } else {
@@ -1114,7 +1114,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         || inputs
             .prov_by_source
             .get("cnes_datasus")
-            .is_some_and(|p| p.is_provisional);
+            .is_some_and(|p| p.is_provisional || p.is_truncated);
     let epi_uncertain = small_pop
         || raw_is_prov("ideb_anos_iniciais")
         || raw_is_prov("ideb_anos_finais")
@@ -1122,14 +1122,14 @@ pub(crate) fn assemble_official_outcome_bundle(
         || inputs
             .prov_by_source
             .get("inep_censo_escolar")
-            .is_some_and(|p| p.is_provisional);
+            .is_some_and(|p| p.is_provisional || p.is_truncated);
     let gov_uncertain = small_pop
         || inputs.loa.is_provisional
         || inputs.loa.budget_basis.as_deref() == Some("dca_committed")
         || inputs
             .prov_by_source
             .get("pncp_contracts")
-            .is_some_and(|p| p.is_provisional);
+            .is_some_and(|p| p.is_provisional || p.is_truncated);
 
     let mut bands = Vec::with_capacity(3);
     if let Some(v) = score.s_vital_ppm {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
     ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_threshold,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -22,8 +22,9 @@ use crate::capital_repo::{
     CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef, EquivocationCertificateOut,
     FieldAuditQuorumOut, LoaExecutionOut, OversightUnitRef, ParliamentaryAmendmentOut,
     QsaRiskAlertOut, RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, SignalCapitalContext,
-    build_qsa_risk_alerts, cents_to_brl, collect_and_verify_s3star_witnesses, normalize_opt_str,
-    ppm_to_pct, reconcile_batch_s3star_witnesses, s3star_subject_key, validate_s3star_input,
+    build_qsa_risk_alerts, cents_to_brl, collect_and_verify_s3star_witnesses,
+    detect_paid_disbursement_state, normalize_opt_str, paid_disbursement_state_code, ppm_to_pct,
+    reconcile_batch_s3star_witnesses, s3star_subject_key, validate_s3star_input,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -197,7 +198,8 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         None => pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?,
     };
 
-    let res = evaluate_contract_audit_with_threshold(
+    let disbursement_state = detect_paid_disbursement_state(raw.paid_value_cents, &raw.source_name);
+    let res = evaluate_contract_audit_with_disbursement(
         ContractAuditInput {
             initial_value_cents: raw.initial_value_cents,
             amendments_value_cents: raw.amendments_value_cents,
@@ -209,6 +211,7 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
             field_audit_irregularities: audits_irreg,
         },
         silence_threshold_cents,
+        disbursement_state,
     );
 
     Ok(ContractAuditOut {
@@ -250,6 +253,9 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         applied_silence_threshold_cents: Some(silence_threshold_cents),
         threshold_basis: Some(String::from(threshold_basis)),
         budget_basis,
+        paid_disbursement_state: String::from(paid_disbursement_state_code(
+            res.paid_disbursement_state,
+        )),
     })
 }
 
@@ -1197,6 +1203,7 @@ impl CapitalStorePort for PostgresCivicStore {
                     ledger_entry: Some(entry),
                     actor_pep_declared: input.actor_pep_declared,
                     pep_witness_count: usize::from(input.actor_pep_declared),
+                    single_channel_j1_diagnostic: true,
                 });
             }
 
@@ -1260,6 +1267,7 @@ impl CapitalStorePort for PostgresCivicStore {
                     ledger_entry: Some(entry),
                     actor_pep_declared: input.actor_pep_declared,
                     pep_witness_count: usize::from(input.actor_pep_declared),
+                    single_channel_j1_diagnostic: false,
                 });
             }
 
@@ -1463,6 +1471,7 @@ impl CapitalStorePort for PostgresCivicStore {
                     ledger_entry: Some(entry),
                     actor_pep_declared: input.actor_pep_declared,
                     pep_witness_count,
+                    single_channel_j1_diagnostic: false,
                 });
             }
 
@@ -1477,6 +1486,7 @@ impl CapitalStorePort for PostgresCivicStore {
                 ledger_entry: None,
                 actor_pep_declared: input.actor_pep_declared,
                 pep_witness_count,
+                single_channel_j1_diagnostic: false,
             })
         })
     }

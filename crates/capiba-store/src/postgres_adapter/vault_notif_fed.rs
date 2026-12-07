@@ -30,7 +30,9 @@ use crate::federation_sync_repo::{
     normalize_ed25519_pubkey_hex, normalize_mtls_fingerprint, resolve_federated_response_kind,
     tier_rank, verify_federated_event_signature,
 };
-use crate::ledger_repo::{LedgerCheckpointOut, canonical_json, utc_now_iso};
+use crate::ledger_repo::{
+    LedgerCheckpointOut, canonical_json, utc_now_iso, verify_checkpoint_hybrid_sig,
+};
 use crate::notifications_repo::{
     AlgedonicNotificationOut, AlgedonicNotificationsFeedOut, NewAlgedonicNotification,
     VALID_CATEGORIES, VALID_POLARITIES,
@@ -964,19 +966,34 @@ impl VaultStorePort for PostgresCivicStore {
                 )
             };
 
-            let externally_anchored = client
-                .query_one(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM ledger_checkpoints
-                        WHERE $1 BETWEEN seq_start AND seq_end
-                          AND external_anchor_ref IS NOT NULL
-                          AND BTRIM(external_anchor_ref) <> ''
-                    )",
+            let cp_rows = client
+                .query(
+                    "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                            external_anchor_ref, signature_scheme, signature_hex, created_at
+                     FROM ledger_checkpoints
+                     WHERE $1 BETWEEN seq_start AND seq_end
+                       AND external_anchor_ref IS NOT NULL
+                       AND BTRIM(external_anchor_ref) <> ''
+                     ORDER BY id DESC",
                     &[&ledger_seq],
                 )
                 .await
-                .map(|r| r.get::<_, bool>(0))
-                .unwrap_or(false);
+                .unwrap_or_default();
+            let externally_anchored = cp_rows.into_iter().any(|r| {
+                let cp = LedgerCheckpointOut {
+                    id: r.get(0),
+                    seq_start: r.get(1),
+                    seq_end: r.get(2),
+                    entry_count: r.get(3),
+                    merkle_root: r.get(4),
+                    last_entry_hash: r.get(5),
+                    external_anchor_ref: r.get(6),
+                    signature_scheme: r.get(7),
+                    signature_hex: r.get(8),
+                    created_at: r.get(9),
+                };
+                verify_checkpoint_hybrid_sig(&cp, &kp) == Some(true)
+            });
 
             Ok(VaultVerificationOut {
                 seal_id: id,

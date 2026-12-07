@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
-    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_threshold,
+    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus, PaidDisbursementState,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -89,6 +89,26 @@ pub struct ContractAuditOut {
     pub threshold_basis: Option<String>,
     #[serde(default)]
     pub budget_basis: Option<String>,
+    #[serde(default)]
+    pub paid_disbursement_state: String,
+}
+
+pub(crate) fn detect_paid_disbursement_state(
+    paid_value_cents: i64,
+    source_name: &str,
+) -> PaidDisbursementState {
+    if paid_value_cents == 0 && source_name.to_ascii_lowercase().contains("pncp") {
+        PaidDisbursementState::UnknownSourceOmitted
+    } else {
+        PaidDisbursementState::Measured
+    }
+}
+
+pub(crate) const fn paid_disbursement_state_code(state: PaidDisbursementState) -> &'static str {
+    match state {
+        PaidDisbursementState::Measured => "measured",
+        PaidDisbursementState::UnknownSourceOmitted => "unknown_source_omitted",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,7 +314,8 @@ fn evaluate_raw_contract_with_threshold(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let res = evaluate_contract_audit_with_threshold(
+    let disbursement_state = detect_paid_disbursement_state(raw.paid_value_cents, &raw.source_name);
+    let res = evaluate_contract_audit_with_disbursement(
         ContractAuditInput {
             initial_value_cents: raw.initial_value_cents,
             amendments_value_cents: raw.amendments_value_cents,
@@ -306,6 +327,7 @@ fn evaluate_raw_contract_with_threshold(
             field_audit_irregularities: audits_irreg,
         },
         silence_threshold_cents,
+        disbursement_state,
     );
 
     Ok(ContractAuditOut {
@@ -347,6 +369,9 @@ fn evaluate_raw_contract_with_threshold(
         applied_silence_threshold_cents: Some(silence_threshold_cents),
         threshold_basis: Some(String::from(threshold_basis)),
         budget_basis,
+        paid_disbursement_state: String::from(paid_disbursement_state_code(
+            res.paid_disbursement_state,
+        )),
     })
 }
 
@@ -540,6 +565,8 @@ pub struct FieldAuditQuorumOut {
     pub actor_pep_declared: bool,
     #[serde(default)]
     pub pep_witness_count: usize,
+    #[serde(default)]
+    pub single_channel_j1_diagnostic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1196,6 +1223,7 @@ pub fn record_s3star_field_audit_or_quorum(
             ledger_entry: Some(entry),
             actor_pep_declared: input.actor_pep_declared,
             pep_witness_count: usize::from(input.actor_pep_declared),
+            single_channel_j1_diagnostic: true,
         });
     }
 
@@ -1256,6 +1284,7 @@ pub fn record_s3star_field_audit_or_quorum(
             ledger_entry: Some(entry),
             actor_pep_declared: input.actor_pep_declared,
             pep_witness_count: usize::from(input.actor_pep_declared),
+            single_channel_j1_diagnostic: false,
         });
     }
 
@@ -1442,6 +1471,7 @@ pub fn record_s3star_field_audit_or_quorum(
             ledger_entry: Some(entry),
             actor_pep_declared: input.actor_pep_declared,
             pep_witness_count,
+            single_channel_j1_diagnostic: false,
         });
     }
 
@@ -1454,6 +1484,7 @@ pub fn record_s3star_field_audit_or_quorum(
         ledger_entry: None,
         actor_pep_declared: input.actor_pep_declared,
         pep_witness_count,
+        single_channel_j1_diagnostic: false,
     })
 }
 
@@ -1891,4 +1922,50 @@ pub fn evaluate_qsa_risk_alerts(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(build_qsa_risk_alerts(&rows, &mandates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dec131_pncp_zero_paid_routes_to_unknown_source_omitted_without_zero_claim() {
+        let state = detect_paid_disbursement_state(0, "PNCP API v1");
+        assert_eq!(state, PaidDisbursementState::UnknownSourceOmitted);
+        assert_eq!(
+            paid_disbursement_state_code(state),
+            "unknown_source_omitted"
+        );
+
+        let res = evaluate_contract_audit_with_disbursement(
+            ContractAuditInput {
+                initial_value_cents: 100_000_000,
+                amendments_value_cents: 0,
+                paid_value_cents: 0,
+                total_signals: 3,
+                corroborated_signals: 2,
+                affected_facilities: 2,
+                field_audits_count: 0,
+                field_audit_irregularities: 0,
+            },
+            HIGH_VALUE_SILENCE_CENTS,
+            state,
+        );
+        assert_eq!(
+            res.paid_disbursement_state,
+            PaidDisbursementState::UnknownSourceOmitted
+        );
+        assert!(res.capital_divergence_alert);
+        assert!(
+            res.divergence_reasons
+                .iter()
+                .all(|r| !r.contains("0.0% pago")),
+            "reasons={:?}",
+            res.divergence_reasons
+        );
+        assert_eq!(
+            detect_paid_disbursement_state(0, "Portal Municipal SICONFI"),
+            PaidDisbursementState::Measured
+        );
+    }
 }

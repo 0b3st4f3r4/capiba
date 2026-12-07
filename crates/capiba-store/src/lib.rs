@@ -2508,7 +2508,10 @@ mod tests {
             .expect("oi ok")
             .expect("oi some");
         assert_eq!(oi.indicators.pncp_transparency_pct, None);
-        assert_eq!(oi.indicators.official_provenance_coverage_pct, Some(33.3));
+        // DEC-135: fontes truncadas não contam no denominador de proveniência (`prov_denom = 1 < 3`),
+        // e eixos correspondentes entram em incerteza `±50_000 ppm`.
+        assert_eq!(oi.indicators.official_provenance_coverage_pct, None);
+        assert!(oi.binding_axis_inconclusive || oi.s_vital_ppm.is_none());
         assert_eq!(
             oi.indicators.ideb_anchor_basis.as_deref(),
             Some("pne_meta_7_national")
@@ -2539,6 +2542,28 @@ mod tests {
             .expect("blind spot struct");
         assert!(!bs.warning);
         assert_eq!(bs.official_vulnerability_markers, 0);
+
+        // DEC-135: 3 fontes não-truncadas + 1 fonte truncada -> prov_denom = 3 -> cobertura 100.0%
+        // e a fonte truncada marca seu eixo como incerto (`hw = 50_000` -> overlapping axes).
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-pe-pos-trunc', NULL, 'municipality', 'Teste Truncado Positivo PE', '2699998', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-pe-pos-trunc', 'ideb_anos_iniciais', 52000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+                ('br-pe-pos-trunc', 'taxa_mortalidade_infantil', 120000, 'por_mil', 2023, 'SIM', '2026-01-01T00:00:00Z'),
+                ('br-pe-pos-trunc', 'populacao_total', 500000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, checked_at) VALUES
+                ('br-pe-pos-trunc', 'B', 'cnes_datasus', 'CNES', 'ingested', 10, 1, '2026-01-01T00:00:00Z'),
+                ('br-pe-pos-trunc', 'B', 'inep_censo_escolar', 'INEP', 'ingested', 5, 0, '2026-01-01T00:00:00Z'),
+                ('br-pe-pos-trunc', 'A', 'sim_datasus', 'SIM', 'ingested', 5, 0, '2026-01-01T00:00:00Z'),
+                ('br-pe-pos-trunc', 'C', 'siconfi_rreo', 'SICONFI', 'ingested', 5, 0, '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed br-pe-pos-trunc");
+        let pos_oi = evaluate_official_outcome_index(&conn, Some("br-pe-pos-trunc"))
+            .expect("pos oi ok")
+            .expect("pos oi some");
+        assert_eq!(pos_oi.indicators.official_provenance_coverage_pct, Some(100.0));
+        assert!(pos_oi.truncated_sources.contains(&String::from("cnes_datasus")));
 
         // Mix meta municipal válida (iniciais) + fallback PNE (finais)
         conn.execute_batch(

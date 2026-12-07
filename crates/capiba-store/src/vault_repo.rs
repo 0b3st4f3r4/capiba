@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::{append_event, canonical_json, utc_now_iso};
+use crate::ledger_repo::{
+    LedgerCheckpointOut, append_event, canonical_json, utc_now_iso, verify_checkpoint_hybrid_sig,
+};
 use crate::pqc::{
     HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, consume_capability,
     verify_ed25519_strict_hex,
@@ -390,19 +392,35 @@ pub fn verify_temporal_vault_seal(
         format!("Falha de verificação do cofre temporal: {}.", issues.join("; "))
     };
 
-    let externally_anchored: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM ledger_checkpoints
-                WHERE ?1 BETWEEN seq_start AND seq_end
-                  AND external_anchor_ref IS NOT NULL
-                  AND TRIM(external_anchor_ref) != ''
-            )",
-            [row.ledger_seq],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        != 0;
+    let externally_anchored: bool = {
+        let mut stmt = conn.prepare(
+            "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                    external_anchor_ref, signature_scheme, signature_hex, created_at
+             FROM ledger_checkpoints
+             WHERE ?1 BETWEEN seq_start AND seq_end
+               AND external_anchor_ref IS NOT NULL
+               AND TRIM(external_anchor_ref) != ''
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([row.ledger_seq], |r| {
+                Ok(LedgerCheckpointOut {
+                    id: r.get(0)?,
+                    seq_start: r.get(1)?,
+                    seq_end: r.get(2)?,
+                    entry_count: r.get(3)?,
+                    merkle_root: r.get(4)?,
+                    last_entry_hash: r.get(5)?,
+                    external_anchor_ref: r.get(6)?,
+                    signature_scheme: r.get(7)?,
+                    signature_hex: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.iter()
+            .any(|cp| verify_checkpoint_hybrid_sig(cp, kp) == Some(true))
+    };
 
     Ok(VaultVerificationOut {
         seal_id: row.id,
@@ -421,4 +439,64 @@ pub fn verify_temporal_vault_seal(
         reason,
         externally_anchored,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger_repo::create_signed_checkpoint;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn dec150_externally_anchored_requires_valid_hybrid_checkpoint_signature() {
+        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let kp = HybridKeypair::from_seed_material("test-dec150-vault-seed").expect("kp");
+        let author_sk = SigningKey::from_bytes(&[42_u8; 32]);
+        let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+
+        let make_seal = |conn: &mut Connection, tag: &str, ch: &str| {
+            let ev_sha = ch.repeat(64);
+            let msg = temporal_vault_sealing_message(&ev_sha, None, "denuncia", tag);
+            let author_sig_hex = hex::encode(author_sk.sign(msg.as_bytes()).to_bytes());
+            seal_temporal_vault_evidence(
+                conn,
+                &kp,
+                &SealVaultInput {
+                    evidence_sha256: ev_sha,
+                    territory_id: None,
+                    category: String::from("denuncia"),
+                    sealing_pubkey_hex: author_pk_hex.clone(),
+                    sealing_signature_hex: author_sig_hex,
+                    nonce: String::from(tag),
+                },
+            )
+            .expect("seal vault")
+        };
+
+        // 1. Unsigned checkpoint with external_anchor_ref must NOT count as externally_anchored
+        let r1 = make_seal(&mut conn, "nonce-dec150-1", "a");
+        let _cp1 = create_signed_checkpoint(&conn, Some("ots:anchor-1"), None, None)
+            .expect("unsigned cp");
+        let ver_unsigned =
+            verify_temporal_vault_seal(&conn, &kp, &r1.seal_id).expect("verify unsigned");
+        assert!(!ver_unsigned.externally_anchored);
+
+        // 2. Checkpoint signed by wrong/untrusted key with external_anchor_ref must NOT count either
+        let r2 = make_seal(&mut conn, "nonce-dec150-2", "b");
+        let wrong_kp = HybridKeypair::from_seed_material("wrong-dec150-key-seed").expect("wrong kp");
+        let _cp2 = create_signed_checkpoint(&conn, Some("ots:anchor-2"), Some(&wrong_kp), None)
+            .expect("wrong-signed cp");
+        let ver_tampered =
+            verify_temporal_vault_seal(&conn, &kp, &r2.seal_id).expect("verify wrong key");
+        assert!(!ver_tampered.externally_anchored);
+
+        // 3. Properly signed checkpoint with external_anchor_ref sets externally_anchored = true
+        let r3 = make_seal(&mut conn, "nonce-dec150-3", "c");
+        let _cp3 = create_signed_checkpoint(&conn, Some("ots:anchor-3"), Some(&kp), None)
+            .expect("valid signed cp");
+        let ver_valid =
+            verify_temporal_vault_seal(&conn, &kp, &r3.seal_id).expect("verify valid");
+        assert!(ver_valid.externally_anchored);
+    }
 }
