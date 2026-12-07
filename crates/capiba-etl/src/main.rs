@@ -35,9 +35,11 @@ use capiba_etl::connectors::ibge_malhas_bairros::{
 use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
     sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
+use capiba_etl::connectors::ibge_regic_risk_consortia::sync_ibge_regic_risk_consortia_db;
 use capiba_etl::connectors::ibge_sidra_7b::sync_ibge_sidra_7b_db;
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
 use capiba_etl::connectors::inep_indicadores::sync_inep_indicadores_db;
+use capiba_etl::connectors::inep_teacher_management::sync_inep_teacher_management_db;
 use capiba_etl::connectors::infodengue::sync_infodengue_db;
 use capiba_etl::connectors::ipca::sync_ipca_db;
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
@@ -528,6 +530,8 @@ async fn main() {
     let mut sync_srag = false;
     let mut sync_sadipem_pvl = false;
     let mut sync_ibge_sidra_7b = false;
+    let mut sync_inep_teacher_management = false;
+    let mut sync_ibge_regic_risk_consortia = false;
     let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
@@ -633,6 +637,8 @@ async fn main() {
             "--sync-srag" => sync_srag = true,
             "--sync-sadipem-pvl" => sync_sadipem_pvl = true,
             "--sync-ibge-sidra-7b" => sync_ibge_sidra_7b = true,
+            "--sync-inep-teacher-management" => sync_inep_teacher_management = true,
+            "--sync-ibge-regic-risk-consortia" => sync_ibge_regic_risk_consortia = true,
             "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
@@ -1556,6 +1562,32 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar IBGE SIDRA Fase 7B (9856/5457/6852): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_inep_teacher_management {
+        match sync_inep_teacher_management_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed to sync INEP teacher/management indicators (AFD/ATU/ICG/IRD): {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_ibge_regic_risk_consortia {
+        match sync_ibge_regic_risk_consortia_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed to sync IBGE MUNIC risk/consortia and REGIC 2018: {err}");
                 std::process::exit(1);
             }
         }
