@@ -85,3 +85,41 @@
 ### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §2, `DEC-159`)
 - **Fase 7A:** `infodengue.rs:130-165, 316-370` (`[P1]` persistir acumulado anual sem cauda provisória + pico anual `1..=4` + snapshot semanal separado e validar `min <= max`), `registro_civil.rs:4-9, 44-59, 336-360` (`[P1]` `parse_sidra_count_value` mapeando `"-"` -> `Some(0.0)` estritamente para contagens, mantendo `".."/"..."/"X"` -> `None`), `anatel.rs:251-265` (`[P2]` último `(yr, mes)` por município com `reference_period = "YYYY-MM"` e `is_provisional = 1`, sem limiar mágico `80%`).
 - **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **STN `SADIPEM/PVL`** (`[P1]`, selo lateral proibido de somar com SICONFI RGF DCL / `reserve_i64`), **IBGE `PAM 5457`** (`[P2]`, `area_plantada > 0`, última safra `is_provisional = 1`, fora de `s_vital_ppm`) e **BACEN `SICOR/PROAGRO`** (`[P3 — opcional]`, estritamente auditoria cruzada `T3×T6` contra `S2iD`+`PAM`, vedado em `m_vital`/solvência pública).
+
+---
+
+## Unidade VII.3 — `Cap. 95` (*Collision at Ten Bits per Second*)
+
+**Foco estocológico:** $\bigoplus_{j=1}^7 T_j$ · horizonte $t_0$ · gargalo cognitivo de $10\text{ bits/s}$, fila $GI/G/1$/$M/M/1$ e *Compliance DoS* ($B_{\mathrm{audit}}^{(\varepsilon)}$, $\rho_{\mathrm{cog}}^{(\varepsilon)}$), *fluent wrongness* vs *opaque correctness*, fronteira chanfrada $\mathrm{Vol}_{\mathrm{chamfer}}(\tau)$, frequências naturais inteiras, preempção lexicográfica (`Regime III-B`) e desgaste alostático ($W_{\mathrm{allostatic},t}$ com $\Delta W_{\mathrm{rest},t} > 0$).
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#329`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u3_cap95_stoch_reader.md`
+- Claude (`@capiba-architect`, `#330`; `@cross-verifier`, `#332`): `/home/silvano-neto/.gemini/antigravity/brain/ce56e06d-404e-429a-8829-d536ce61378c/scratch/parte7_u3_cap95_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u3_cap95_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u3_cap95_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Preempção lexicográfica `T5` e custódia de relógios (`capiba-stoch/src/core/step.rs:139-180`, `algedonia.rs:103-146`, `routes/federation.rs:1536-1565`):** relógios ausentes ou negativos caem em `Quarantine(T5)`, `TTS < TTR_eff` dispara `AlgedonicHalt` à frente de incompletude/`reopen_sealed`, e `DEC-144` bloqueia supressão de `PreLvdShutdown` via `req.tts` inflado (`95:77-79`).
+2. **Divulgação `Level1Cue` de 8 bits e frequências naturais (`disclosure.rs:146-196`, `routes/federation.rs:700-780`, `routes/reputation.rs:65-71`):** emissão lock-free abaixo de $10\text{ bits/s}$ por evento e contagens naturais inteiras alinhadas a `Gigerenzer & Hoffrage (1995)` (`95:73`).
+3. **Saturação de API e descanso alostático (`security.rs:113-136, 251-365`, `capiba-federation/src/governance.rs:610-655`):** `RateLimiter` por categoria (`assistant=12/min`, `write=60/min`), isolamento de `flagged_anomaly` fora do `LIMIT 50` (`capiba-store/src/lib.rs:2654-2666`), `AllostaticCareLedger` já equipado com `record_rest_recovery` + histerese Schmitt (`CAP-47-3`) e pré-compilação offline no lakehouse.
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero solver live $M/M/1$ / $GI/G/1$ de Kingman** (`B_audit^(eps)`, $\rho_{\mathrm{cog}}^{(\varepsilon)}$, `ln(1/eps)`, `95:35-45`) em rotas síncronas.
+2. **Zero integrador de volume chanfrado** (`Vol_chamfer(\tau)`, $\Delta_{\mathrm{cut}}$, $|\det J_\psi|$, `95:53-67`).
+3. **Zero `DPP` repulsivo online, *e*-CUSUM / mixture *e*-process em rotas HTTP (`95:73-75`), estimador Pinsker–Wald KL (`95:47`), ODE de Seneca (`Bardi`) ou ABM `ROC(t)` (`Schunck`, `95:85`).**
+
+### Lente 3 — O que avançamos no Capiba (`DEC-160` para Wave 7, módulos limpos)
+1. **`[P1]` OR monotônico no desgaste alostático em `solar_reading_handler` (`crates/capiba-api/src/routes/federation.rs:1518-1520`):**
+   - Substituir `req.vital_floor_breached.unwrap_or_else(|| rt_ref.care_ledger.vital_floor_breached(200_000))` por `req.vital_floor_breached.unwrap_or(false) || rt_ref.care_ledger.vital_floor_breached(200_000)`, impedindo que `Some(false)` mascare exaustão persistida no ledger; **ataque `B1` refutado** pelo próprio código (`capiba-federation/src/governance.rs:610-655` + `POST /api/federation/care-ledger` `recovery_units` já desarmam o latch após descanso auditado), com **teste unitário de 3 fases** (esgotar `care_ledger` -> `solar` com `Some(false)` mantém `true` -> `care-ledger` `recovery_units` desarma para `false`).
+2. **`[P2]` Teto cognitivo aditivo em `verify_llm_output` (`crates/capiba-api/src/harness.rs:70-108, 1230, 1488-1526`):**
+   - Incorporando a crítica `B2` (renomeado de `opaque_correctness_warning`), expor de forma aditiva (`#[serde(default)]`) em `HarnessReport`: `answer_word_count: usize` e `cognitive_budget_exceeded: bool` (`answer_word_count > 250 || evidential_claims.len() > 8`, ancorado no contrato `"máx. ~220 palavras"` de `:1230`), sem quebrar nenhum teste existente.
+3. **`[P2]` Limite anti-*flood* cross-domínio com guardas `B3` (`crates/capiba-store/src/algedonia_repo.rs:380-411` + `crates/capiba-store/src/postgres_adapter/signals.rs:488-525`):**
+   - Aplicar `let limit = cfg.burst_max_unverified_signals.max(1);` (evita `>= 0` degenerado) e teto cross-domínio estritamente por remetente `same_reporter_territory_cnt >= limit.saturating_mul(3)` (`= 15` sinais não-corroborados em `60 min` no mesmo território), preservando emergências multi-setoriais legítimas e mantendo intacta a regra multi-remetente `DEC-028` (`lib.rs:2097-2155`).
+4. **`[P2-DOC]` Documentação precisa de `within_10bps_ceiling` (`routes/federation.rs:769`, `routes/reputation.rs:91`):** manter booleano intacto (`true`, asserzionado por 3 testes contratuais) e documentar explicitamente que certifica tamanho de pacote síncrono (`8 bits <= 10 bits/s` a `<= 1 cue/s`), não taxa de requisições HTTP.
+
+### Lente 4 — O que questionamos e enfileiramos no `stochology` (`DEC-161`)
+1. **`book-src/95-collision-at-ten-bits-per-second.md` 100% `KEEP-CLEAN`:** oráculos CI (`PASS`, `check_symbolic_math` `13/13`), SymPy e arbitragem `#332` refutaram 100% dos ataques `A1`–`A4` do DeepSeek (`S_{\mathrm{delib}} \sim \mathrm{Exp}(\mu - \lambda) \implies \mathbb{P}(S_{\mathrm{delib}} > T_{\mathrm{rem}}^{\mathrm{delib}}) = e^{-1}` exato em $\tau_{\mathrm{delib}} = T_{\mathrm{rem}}^{\mathrm{delib}}$ para todo $\lambda > 0$; $(1-\tau)^2(1 - B_{\mathrm{gov},\min}/\kappa_{\mathrm{gov}})$ tem grau 3 nas 3 arestas; $\tau \in (0, 1)$ aberto com `iff` de inviabilidade; Lema 1 de Kaufmann et al. 2016 exato sem supor igualdade de *overshoot*).
+2. **`[P2-PARIDADE OPCIONAL]` `crates/host-workspace/stoch-host/src/governance.rs:151-195`:** espelhar `record_rest_recovery` (com histerese Schmitt de `capiba-federation/src/governance.rs:610-655`) no lote consolidado da Parte VII, fechando a lacuna `A5` / Advisory #1 sobre $\Delta W_{\mathrm{rest},t} > 0$ (`95:89`).
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §3, `DEC-162`)
+- **Fase 7A:** `eixo_f_ouvidorias.rs:1486-1600` (`[P1]` LAI e-SIC com `lai_pedidos_abertos`, `lai_taxa_censura_pct`, `lai_pedidos_acima_30d` e `lai_tempo_p90_resposta_dias` p/ `n >= 10`) e `amendments.rs:307-377` (`[P1]` `ob_complete = false` em erro HTTP/JSON e teto de páginas + paginação `offset` por bloco de 50 planos + `acc.is_complete &= ob_complete`).
+- **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **IBGE `MUNIC` `Recursos Humanos`** (`[P1]`, Adm. Direta vs Indireta separadas, `reference_year` exato), **IBGE `MUNIC` `Gestão de Riscos / COMPDEC`** (`[P1]`, flags separadas com `reference_year` exato, sem média de Stevens, rótulo de autodeclaração p/ `FdeState::Both`), e **`CNES` Bulk `SAMU 192`** (`[P2]`, `tp_unidade = 42, 76`, dedup `(co_cnes, competencia)`, rotulado estritamente como infraestrutura/frota sediada — ausência local = `Inapplicable`, jamais afirmando "cobertura municipal 192").

@@ -84,3 +84,40 @@
 3. **`[P3 — opcional]` BACEN — `SICOR / PROAGRO` (API Olinda BCB)**
    - **Acesso:** OData JSON aberto sem chave, agregado por `ibge7`, Zero-PII.
    - **Escopo estritamente restrito:** Uso exclusivo para **auditoria cruzada `T3 × T6`** de indenizações atuariais rurais contra decretos autodeclarados do `S2iD` e perdas em `IBGE PAM` — **PROIBIDO** entrar em `m_vital` ou em indicadores de solvência pública municipal (crédito rural privado tem universo e defasagem alheios ao ente público).
+
+---
+
+## §3 — Unidade VII.3 (`Cap. 95`: Gargalo Cognitivo, Filas Censuradas & Capacidade Operacional)
+
+### Fase 7A — Bugs em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P1 | Cegueira de Fila Censurada na LAI]` `crates/capiba-etl/src/connectors/eixo_f_ouvidorias.rs:1486-1600`**
+   - **Achado:** Enquanto o agregador Fala.BR Ouvidoria no mesmo arquivo (`:462-483`) já grava `falabr_manifestacoes_abertas`, `falabr_taxa_censura_pct` e `falabr_manifestacoes_atrasadas`, `upsert_lai_metrics_for_territory_db` emite apenas `lai_pedidos_total`, `lai_taxa_atendimento_pct`, `lai_negativas_sigilo_pct` e média aritmética simples `lai_tempo_medio_resposta_dias` sobre pedidos já respondidos — ocultando filas reprimidas sem resposta e cauda longa (*Kingman queue blindness*, `95:35-45`).
+   - **Correção especificada (com guardrails `C1`):**
+     - Emitir `lai_pedidos_abertos` e `lai_taxa_censura_pct` usando `respondidos + abertos` no denominador total;
+     - Emitir `lai_pedidos_acima_30d` aplicando o limiar estatutário conservador **`> 30 dias`** (`20d` ordinário + `10d` de prorrogação da Lei 12.527/2011 art. 11 §§ 1º–2º);
+     - Emitir `lai_tempo_p90_resposta_dias` estritamente quando `count_response_days >= 10` (sem *pooling* sintético).
+
+2. **`[P1 | Truncamento Silencioso de Ordens Bancárias]` `crates/capiba-etl/src/connectors/amendments.rs:307-377`**
+   - **Achado:** Em `fetch_ordem_bancaria_totals` (`:307-328`), erro HTTP intermediário (`break;` em `:315, 318, 321`) ou saturação do teto `TRANSFEREGOV_MAX_PAGES * 4` (`:309`) retorna mapa `paid_by_plano` parcial sem propagar `is_complete = false` para `BulkPageAccumulator` (`:377`), gravando `paid_cents = 0` com `is_truncated = false`. Além disso, `fetch_ordem_bancaria_for_planos` (`:338-348`) consulta lotes de 50 `plano_ids` em página única sem loop de `offset`.
+   - **Correção especificada (com guardrails `C2`):**
+     - Retornar `(HashMap<String, i64>, bool)` em ambas as funções, marcando `ob_complete = false` tanto em erro HTTP/JSON quanto ao atingir o teto de páginas (`TRANSFEREGOV_MAX_PAGES * 4`);
+     - Paginar `offset` dentro de cada lote de 50 planos até `n < page_size` e propagar `acc.is_complete &= ob_complete`;
+     - Manter segregação estrita contra dupla contagem entre Ordens Bancárias e Emendas Pix.
+
+### Fase 7B — Oportunidades de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1]` IBGE `MUNIC` — Módulo `Recursos Humanos / Pessoal Ocupado`**
+   - **Acesso:** XLSX/CSV aberto IBGE sem chave, granularidade nativa `ibge7`, Zero-PII (distinto de `MUNIC Conselhos` já registrado em `parte6`).
+   - **Valor estocológico:** Proxy empírico direto da capacidade administrativa ($C_{\mathrm{human}}$) e da rotatividade/precarização de quadro ($W_{\mathrm{allostatic},t}$, `95:27, 89`).
+   - **Guardrails obrigatórios (`C3`):** Carimbar o **`reference_year` exato** da edição do suplemento (proibido combinar módulos de anos distintos em um único escore composto) e ingerir **Administração Direta e Administração Indireta separadamente** em contagens inteiras por vínculo (`estatutários`, `CLT`, `comissionados`, `sem vínculo`), fora dos eixos.
+
+2. **`[P1]` IBGE `MUNIC` — Módulo `Gestão de Riscos e Resposta a Desastres / Defesa Civil` (`COMPDEC`)**
+   - **Acesso:** XLSX/CSV aberto IBGE sem chave, granularidade `ibge7`, Zero-PII.
+   - **Valor estocológico:** Mede prontidão institucional local de detecção/atuação (`T5` antes do colapso, `95:77-79`) em complemento à exposição física `SGB/CPRM R3/R4` e decretos *ex post* `S2iD`.
+   - **Guardrails obrigatórios (`C3`):** Armazenar cada variável binária separadamente (`compdec_exists`, `contingency_plan`, `risk_mapping`, `early_warning`) com **`reference_year` exato** do suplemento; distinguir `"Não possui"` (`0`) de `"Sem informação/Recusa"` (`ApplicableUnknown`); **proibir média percentual de Stevens** (`parte4 §9.1`); e rotular explicitamente como autodeclaração municipal para auditoria de contradição (`FdeState::Both`) frente a `SGB/CPRM` e `S2iD`.
+
+3. **`[P2]` DATASUS / `CNES` Bulk — Rede `SAMU 192` (`tp_unidade = 42` e `76`)**
+   - **Acesso:** Já presente no Bulk ZIP FTP aberto do CNES (`tbEstabelecimento`), hoje descartado em `cnes.rs:80-86`, granularidade `ibge7`, Zero-PII.
+   - **Valor estocológico:** Proxy físico de infraestrutura de atuação pré-hospitalar móvel (`42`) e centrais de regulação de urgências (`76`) ligado a $\tau_{\mathrm{actuate}}$ (`95:29, 77`).
+   - **Guardrails obrigatórios (`C4`):** Deduplicar por `(co_cnes, competencia)` exclusivamente no passe *bulk* (sem misturar com API parcial); e rotular estritamente como **infraestrutura/frota sediada no `ibge7`** (**JAMAIS** `"cobertura municipal 192"` em razão de consórcios intermunicipais; ausência de base sediada = `Inapplicable`), estritamente fora de `s_vital_ppm`.
