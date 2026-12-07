@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::http::{build_http_client, percent_encode_query};
+use crate::common::http::{apply_env_ca_roots, build_http_client, percent_encode_query};
 use crate::national::orchestrator::BRAZIL_STATES;
 
 const MAX_HERO_BYTES: usize = 2_621_440;
@@ -363,38 +363,21 @@ pub async fn sync_capitals_hero_bank(output_dir: &Path) -> Result<HeroBankSyncRe
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
 
     let api_client = build_http_client(20).map_err(|e| e.to_string())?;
-    let mut img_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("CapibaCivicTech/0.2 (https://github.com/0b3st4f3r4/capiba)")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            if is_allowed_url(attempt.url().as_str()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }));
-    for var in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        if let Some(path) = capiba_store::env_file::get_env_var(var)
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
-                for cert in certs {
-                    img_builder = img_builder.add_root_certificate(cert);
+    let img_builder = apply_env_ca_roots(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("CapibaCivicTech/0.2 (https://github.com/0b3st4f3r4/capiba)")
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    return attempt.stop();
                 }
-            } else if let Ok(cert) = reqwest::Certificate::from_pem(&bytes) {
-                img_builder = img_builder.add_root_certificate(cert);
-            }
-            break;
-        }
-    }
+                if is_allowed_url(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            })),
+    );
     let img_client = img_builder.build().map_err(|e| e.to_string())?;
 
     let mut cities_map: BTreeMap<String, ManifestEntry> = BTreeMap::new();

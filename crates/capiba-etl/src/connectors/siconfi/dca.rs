@@ -2,7 +2,6 @@
 //! municipal CNPJ catalog helpers.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
@@ -21,8 +20,6 @@ use super::{
     LOA_FUNCTION_MAPPING, SICONFI_DCA_BASE, SICONFI_ENTES_URL, is_distrito_federal_ibge,
     json_value_to_cents,
 };
-
-static SICONFI_MUNICIPAL_CNPJS: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct SiconfiLoaRow {
@@ -308,13 +305,12 @@ pub async fn sync_siconfi_batch_db(
     sync_siconfi_batch_with_options_db(db, online, uf_filter, limit, false).await
 }
 
-/// Loads (with process-wide in-memory cache) the official `ibge_7 -> cnpj_14` map for all
-/// Brazilian municipalities published by the National Treasury (`SICONFI /tt/entes`).
-pub async fn get_siconfi_municipal_cnpj_map() -> Option<HashMap<String, String>> {
-    let lock = SICONFI_MUNICIPAL_CNPJS.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
-        && let Some(ref map) = *guard
-    {
+/// Loads the official `ibge_7 -> cnpj_14` map for all Brazilian municipalities published by
+/// the National Treasury (`SICONFI /tt/entes`), populating a caller-provided cache if supplied.
+pub async fn get_siconfi_municipal_cnpj_map_with_cache(
+    cache: &mut Option<HashMap<String, String>>,
+) -> Option<HashMap<String, String>> {
+    if let Some(ref map) = *cache {
         return Some(map.clone());
     }
 
@@ -344,12 +340,17 @@ pub async fn get_siconfi_municipal_cnpj_map() -> Option<HashMap<String, String>>
         }
     }
 
-    if !map.is_empty()
-        && let Ok(mut guard) = lock.lock()
-    {
-        *guard = Some(map.clone());
+    if !map.is_empty() {
+        *cache = Some(map.clone());
     }
     (!map.is_empty()).then_some(map)
+}
+
+/// Loads the official `ibge_7 -> cnpj_14` map for all Brazilian municipalities published by
+/// the National Treasury (`SICONFI /tt/entes`).
+pub async fn get_siconfi_municipal_cnpj_map() -> Option<HashMap<String, String>> {
+    let mut cache = None;
+    get_siconfi_municipal_cnpj_map_with_cache(&mut cache).await
 }
 
 /// Loads (with process-wide in-memory cache) the official 14-digit CNPJ of a municipality

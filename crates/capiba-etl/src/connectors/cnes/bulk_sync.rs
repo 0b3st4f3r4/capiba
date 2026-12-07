@@ -364,9 +364,7 @@ fn ingest_cnes_bulk_zip_db(
     let f = File::open(zip_path).map_err(|e| {
         StoreError::BadRequest(format!("Erro ao abrir ZIP CNES {}: {e}", zip_path.display()))
     })?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| {
-        StoreError::BadRequest(format!("ZIP CNES inválido {}: {e}", zip_path.display()))
-    })?;
+    let mut archive = crate::common::zip::open_zip_archive(f, &format!("CNES {}", zip_path.display()))?;
 
     let entries = CnesBulkZipEntries::locate(&mut archive)?;
     let sus_flags = prescan_sus_links_in_zip(&mut archive, &entries)?;

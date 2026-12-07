@@ -81,18 +81,11 @@ pub fn temporal_vault_sealing_message(
 }
 
 pub(crate) fn validate_sha256_hex(raw: &str) -> StoreResult<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let decoded = hex::decode(&trimmed).map_err(|_| {
+    capiba_core::sha256::parse_sha256_hex(raw).ok_or_else(|| {
         StoreError::BadRequest(String::from(
             "evidence_sha256 inválido (esperado hexadecimal de 64 caracteres).",
         ))
-    })?;
-    let bytes: [u8; 32] = decoded.try_into().map_err(|_| {
-        StoreError::BadRequest(String::from(
-            "evidence_sha256 deve representar exatamente 32 bytes (64 hex).",
-        ))
-    })?;
-    Ok(hex::encode(bytes))
+    })
 }
 
 pub(crate) fn validate_token_field(raw: &str, label: &str, max_len: usize) -> StoreResult<String> {

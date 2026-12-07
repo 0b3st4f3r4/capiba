@@ -1,14 +1,12 @@
 //! Astronomical solar ephemeris, Brazilian timezone resolution, biome/climate/hydrography/geology
 //! scientific baselines, territory resolution, and disk cache / HTTP client helpers.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use capiba_etl::brazil::BRAZIL_STATES;
-use capiba_store::env_file::get_env_var;
+use capiba_etl::common::http::apply_ca_cert_paths;
 use capiba_store::error::StoreError;
 use chrono::{Datelike, NaiveDate, Timelike, Utc};
 use serde_json::Value;
@@ -38,24 +36,6 @@ const AM_UTC_MINUS_5_IBGE: [&str; 13] = [
     "1304062", // Tabatinga
 ];
 
-static WIKI_FETCH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
-
-pub(super) fn wiki_fetch_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let map = WIKI_FETCH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if guard.len() > 2048 {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    guard
-        .entry(key.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
 pub(super) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -76,13 +56,7 @@ pub(super) fn remote_wiki_enabled(state: &AppState) -> bool {
     if state.search.online_server_override == Some(false) {
         return false;
     }
-    if let Some(raw) = get_env_var("CAPIBA_WIKI_REMOTE_FETCH") {
-        let lower = raw.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
-            return false;
-        }
-    }
-    true
+    state.runtime_flags.wiki_remote_fetch
 }
 
 fn state_def_for_uf(uf: &str) -> Option<&'static capiba_etl::brazil::StateDef> {
@@ -1079,31 +1053,17 @@ pub(super) fn write_cached_external(cache_dir: &Path, key: &str, data: &CachedEx
     }
 }
 
-pub(super) fn build_wiki_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+pub(super) fn build_wiki_http_client(
+    timeout_secs: u64,
+    ca_paths: &[PathBuf],
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba; wiki-sovereign-proxy)");
 
-    for var in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        if let Some(path) = get_env_var(var)
-            && let Ok(bytes) = fs::read(&path)
-        {
-            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            } else if let Ok(cert) = reqwest::Certificate::from_pem(&bytes) {
-                builder = builder.add_root_certificate(cert);
-            }
-            break;
-        }
-    }
-    builder.build().map_err(|e| e.to_string())
+    apply_ca_cert_paths(builder, ca_paths)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 pub(super) async fn get_json_opt(client: &reqwest::Client, url: &str) -> Option<Value> {

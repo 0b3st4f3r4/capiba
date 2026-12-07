@@ -3,7 +3,6 @@
 //! cruzada localmente via CNPJs oficiais SICONFI `/tt/entes`.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::db::Connection;
@@ -49,7 +48,6 @@ struct BulkTransfereGovData {
 }
 
 type BulkTransfereGovCache = Option<BulkTransfereGovData>;
-static TRANSFEREGOV_BULK_CACHE: OnceLock<Mutex<BulkTransfereGovCache>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct TransfereGovEmenda {
@@ -377,11 +375,10 @@ async fn fetch_ordem_bancaria_for_planos(
     (paid_by_plano, is_complete)
 }
 
-async fn get_or_fetch_transferegov_bulk() -> Option<BulkTransfereGovData> {
-    let lock = TRANSFEREGOV_BULK_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
-        && let Some(ref cached) = *guard
-    {
+async fn get_or_fetch_transferegov_bulk(
+    cache: &mut BulkTransfereGovCache,
+) -> Option<BulkTransfereGovData> {
+    if let Some(ref cached) = *cache {
         return Some(cached.clone());
     }
     let client = build_http_client(30).ok()?;
@@ -404,9 +401,7 @@ async fn get_or_fetch_transferegov_bulk() -> Option<BulkTransfereGovData> {
     let (paid_by_plano, ob_complete) = fetch_ordem_bancaria_totals(&client).await;
     acc.is_complete &= ob_complete;
     let data = acc.finish(&paid_by_plano);
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some(data.clone());
-    }
+    *cache = Some(data.clone());
     Some(data)
 }
 
@@ -465,7 +460,8 @@ pub async fn fetch_transferegov_emendas_for_city(
         };
     }
 
-    if let Some(bulk) = get_or_fetch_transferegov_bulk().await {
+    let mut bulk_cache = None;
+    if let Some(bulk) = get_or_fetch_transferegov_bulk(&mut bulk_cache).await {
         let items: Vec<TransfereGovEmenda> = bulk
             .rows
             .iter()
@@ -788,7 +784,8 @@ pub async fn sync_transferegov_emendas_batch_db(
         });
     }
 
-    let Some(bulk) = get_or_fetch_transferegov_bulk().await else {
+    let mut bulk_cache = None;
+    let Some(bulk) = get_or_fetch_transferegov_bulk(&mut bulk_cache).await else {
         return Err(StoreError::BadRequest(String::from(
             "Falha ao obter paginação em lote da API TransfereGov/MGI.",
         )));

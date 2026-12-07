@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
@@ -24,7 +23,6 @@ pub const IBGE_9514_SENIOR_URL: &str = "https://servicodados.ibge.gov.br/api/v3/
 const IBGE_BAIRROS_ZIP_URL: &str = "https://ftp.ibge.gov.br/Censos/Censo_Demografico_2022/Agregados_por_Setores_Censitarios/Agregados_por_Bairro_csv/Agregados_por_bairros_basico_BR_20260520.zip";
 
 type Ibge9514BatchCache = Option<(HashMap<String, Censo2022Ages>, String)>;
-static IBGE_9514_ALL_CACHE: OnceLock<Mutex<Ibge9514BatchCache>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MunDivisions {
@@ -322,11 +320,10 @@ pub(crate) fn classify_ibge_9514_batch_lookup(
     }
 }
 
-async fn get_or_fetch_ibge_9514_all() -> Option<(HashMap<String, Censo2022Ages>, String)> {
-    let lock = IBGE_9514_ALL_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
-        && let Some(ref cached) = *guard
-    {
+async fn get_or_fetch_ibge_9514_all(
+    cache: &mut Ibge9514BatchCache,
+) -> Option<(HashMap<String, Censo2022Ages>, String)> {
+    if let Some(ref cached) = *cache {
         return Some(cached.clone());
     }
     let client = build_http_client(35).ok()?;
@@ -348,20 +345,15 @@ async fn get_or_fetch_ibge_9514_all() -> Option<(HashMap<String, Censo2022Ages>,
     {
         parsed.1 = sha256_hex(format!("{}:{hash2}", parsed.1).as_bytes());
     }
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some(parsed.clone());
-    }
+    *cache = Some(parsed.clone());
     Some(parsed)
 }
 
-/// Consulta faixas etárias reais do Censo 2022 (`agregados/9514`):
-/// - `populacao_0_17` = 0..4 (`93070`) + 5..9 (`93084`) + 10..14 (`93085`) + 15 (`6572`) + 16 (`6573`) + 17 (`6574`)
-/// - `populacao_0_3`  = <1 (`6557`) + 1 (`6558`) + 2 (`6559`) + 3 (`6560`)
-///
-/// Usa primeiro o lote nacional em cache (`N6[all]`) para evitar 300+ requisições individuais.
-pub async fn fetch_ibge_censo2022_ages(
+/// Consulta faixas etárias reais do Censo 2022 (`agregados/9514`) usando um cache opcional por lote.
+pub async fn fetch_ibge_censo2022_ages_with_cache(
     ibge_code: &str,
     online: bool,
+    cache: &mut Ibge9514BatchCache,
 ) -> OfficialFetchOutcome<Censo2022Ages> {
     let url = format!(
         "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos/2022/variaveis/93?localidades=N6[{ibge_code}]&classificacao=2[6794]|287[93070,93084,93085,6572,6573,6574,6557,6558,6559,6560]|286[113635]"
@@ -372,7 +364,7 @@ pub async fn fetch_ibge_censo2022_ages(
             detail: String::from("Modo offline ou código IBGE inválido."),
         };
     }
-    if let Some((batch_map, batch_hash)) = get_or_fetch_ibge_9514_all().await
+    if let Some((batch_map, batch_hash)) = get_or_fetch_ibge_9514_all(cache).await
         && let Some(outcome) = classify_ibge_9514_batch_lookup(&batch_map, &batch_hash, ibge_code)
     {
         return outcome;
@@ -397,6 +389,19 @@ pub async fn fetch_ibge_censo2022_ages(
         };
     }
     parse_ibge_censo2022_ages_payload(&raw_bytes, &url)
+}
+
+/// Consulta faixas etárias reais do Censo 2022 (`agregados/9514`):
+/// - `populacao_0_17` = 0..4 (`93070`) + 5..9 (`93084`) + 10..14 (`93085`) + 15 (`6572`) + 16 (`6573`) + 17 (`6574`)
+/// - `populacao_0_3`  = <1 (`6557`) + 1 (`6558`) + 2 (`6559`) + 3 (`6560`)
+///
+/// Usa primeiro o lote nacional em cache (`N6[all]`) para evitar 300+ requisições individuais.
+pub async fn fetch_ibge_censo2022_ages(
+    ibge_code: &str,
+    online: bool,
+) -> OfficialFetchOutcome<Censo2022Ages> {
+    let mut cache = None;
+    fetch_ibge_censo2022_ages_with_cache(ibge_code, online, &mut cache).await
 }
 
 pub(crate) fn parse_ibge_censo2022_ages_payload(
@@ -632,7 +637,8 @@ pub async fn sync_ibge_censo2022_ages_batch_db(
         });
     }
 
-    let Some((ages_map, payload_hash)) = get_or_fetch_ibge_9514_all().await else {
+    let mut batch_cache = None;
+    let Some((ages_map, payload_hash)) = get_or_fetch_ibge_9514_all(&mut batch_cache).await else {
         return Err(StoreError::BadRequest(String::from(
             "Falha ao obter lote nacional IBGE Tabela 9514 (N6[all]).",
         )));
@@ -704,8 +710,8 @@ pub async fn ingest_ibge_official_bairros_db(
         .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ZIP IBGE Bairros: {e}")))?;
     let payload_hash = sha256_hex(&zip_bytes);
 
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes.as_ref()))
-        .map_err(|e| StoreError::BadRequest(format!("ZIP IBGE Bairros inválido: {e}")))?;
+    let mut archive =
+        crate::common::zip::open_zip_archive(Cursor::new(zip_bytes.as_ref()), "IBGE Bairros")?;
     if archive.is_empty() {
         return Ok(IbgeBairrosReport {
             bairros_inserted: 0,

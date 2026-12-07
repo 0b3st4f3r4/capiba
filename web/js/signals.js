@@ -14,6 +14,7 @@ import {
   SPHERE_LABELS,
   TIER_LABELS,
   $,
+  copyTextWithFeedback,
   nav,
   showToast,
   state
@@ -270,14 +271,13 @@ export async function handleSubmitSignal(event) {
       nav.switchTab("curation");
       nav.loadSignalDetail(receipt.signal_id);
     });
-    $("#btn-copy-receipt-hash")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(`${receipt.protocol_code} | SHA-256: ${receipt.entry_hash}`);
-        showToast("Protocolo e hash copiados!");
-      } catch {
-        showToast("Copie manualmente o protocolo exibido.");
-      }
-    });
+    $("#btn-copy-receipt-hash")?.addEventListener("click", () =>
+      copyTextWithFeedback(
+        `${receipt.protocol_code} | SHA-256: ${receipt.entry_hash}`,
+        "Protocolo e hash copiados!",
+        "Copie manualmente o protocolo exibido."
+      )
+    );
 
     if (receipt.resolved_targets) {
       $("#routing-preview-content").innerHTML = renderTargetsByStage(

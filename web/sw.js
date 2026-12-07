@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v67";
+const CACHE_NAME = "capiba-shell-v68";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
@@ -24,6 +24,7 @@ const APP_SHELL_ASSETS = [
   "./css/05-a11y-utilities.css",
   "./app.js",
   "./offline-queue.js",
+  "./runtime-config.json",
   "./js/runtime-config.js",
   "./js/state.js",
   "./js/format.js",

@@ -35,17 +35,7 @@ pub const ANEEL_DECFEC_2020_2029_ZIP_URL: &str = "https://dadosabertos.aneel.gov
 pub const ANEEL_SOURCE_CODE: &str = "aneel_continuidade_decfec";
 pub const ANEEL_SOURCE_NAME: &str = "ANEEL — Indicadores Coletivos de Continuidade (DEC/FEC Oficial)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AneelDecFecSyncReport {
@@ -470,8 +460,7 @@ pub(crate) fn persist_aneel_decfec_from_files_db(
     let zf = File::open(decfec_zip_path).map_err(|e| {
         StoreError::BadRequest(format!("Falha ao abrir {}: {e}", decfec_zip_path.display()))
     })?;
-    let mut archive = zip::ZipArchive::new(zf)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP ANEEL inválido: {e}")))?;
+    let mut archive = crate::common::zip::open_zip_archive(zf, "ANEEL")?;
     let csv_name = (0..archive.len())
         .filter_map(|i| {
             archive

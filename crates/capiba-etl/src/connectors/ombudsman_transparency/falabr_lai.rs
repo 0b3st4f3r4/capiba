@@ -653,8 +653,7 @@ async fn sync_falabr_lai_with_raw_dir_db(
         let file = File::open(&zip_path).map_err(|e| {
             StoreError::BadRequest(format!("Falha ao abrir {}: {e}", zip_path.display()))
         })?;
-        let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| StoreError::BadRequest(format!("ZIP Fala.BR LAI inválido: {e}")))?;
+        let mut archive = crate::common::zip::open_zip_archive(file, "Fala.BR LAI")?;
 
         for idx in 0..archive.len() {
             let entry = archive.by_index(idx).map_err(|e| {

@@ -97,7 +97,7 @@ pub fn is_valid_zip_file(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
-    match zip::ZipArchive::new(file) {
+    match crate::common::zip::open_zip_archive(file, "validate") {
         Ok(archive) => !archive.is_empty(),
         Err(_) => false,
     }

@@ -29,17 +29,7 @@ pub const MTE_LISTA_SUJA_SOURCE_CODE: &str = "mte_lista_suja";
 pub const MTE_LISTA_SUJA_SOURCE_NAME: &str =
     "MTE — Cadastro de Empregadores (Lista Suja Oficial, Zero-PII)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = 0,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MteCleanRow {

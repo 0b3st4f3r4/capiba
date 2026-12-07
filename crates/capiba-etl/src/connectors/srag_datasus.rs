@@ -38,17 +38,7 @@ pub const SRAG_SOURCE_CODE: &str = "opendatasus_srag";
 pub const SRAG_SOURCE_NAME: &str =
     "OpenDataSUS / SIVEP-Gripe — SRAG Bitemporal por Residência (Zero-PII)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SragMunAgg {

@@ -5,7 +5,7 @@
 
 import { $, bindRovingTablist, state } from "./state.js";
 import { apiRequest, createSlotSignal } from "./api.js";
-import { escapeHtml, formatMathHtml, formatNumber } from "./format.js";
+import { escapeHtml, formatMathHtml, formatNumber, normalizeSearchText as normalizeSearch } from "./format.js";
 import { applyHeroBiomeAndSolar } from "./city-hero-bank.js";
 import { applyRegionalMicrocopy } from "./regional-voice.js";
 import {
@@ -73,14 +73,6 @@ function formatHumanCacheStatus(raw) {
   if (key.includes("offline")) return "Modo sem internet (local)";
   if (key === "miss") return "Consulta direta";
   return raw;
-}
-
-function normalizeSearch(raw) {
-  return String(raw || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
 }
 
 function provenanceBadgeClass(tier) {

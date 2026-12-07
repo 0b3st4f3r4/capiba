@@ -9,10 +9,8 @@
 //! 3. On-demand backend proxy (Wikidata P1585 -> P18 -> ptwiki pageimages -> Wikimedia Commons 960px)
 //! 4. Offline editorial vector fallback by biome/UF on the frontend (zero visual failure)
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -22,8 +20,9 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use capiba_etl::brazil::BRAZIL_STATES;
-use capiba_etl::common::http::{build_http_client, percent_encode_query};
-use capiba_store::env_file::get_env_var;
+use capiba_etl::common::http::{
+    apply_ca_cert_paths, build_http_client_with_ca_paths, percent_encode_query,
+};
 use capiba_store::error::StoreError;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -88,24 +87,6 @@ struct LocalCuratedHero {
     page_url: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
-}
-
-static CITY_FETCH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
-
-fn city_fetch_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let map = CITY_FETCH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if guard.len() > 4096 {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    guard
-        .entry(key.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
 }
 
 fn now_epoch_secs() -> u64 {
@@ -281,13 +262,7 @@ fn remote_fetch_enabled(state: &AppState) -> bool {
     if state.search.online_server_override == Some(false) {
         return false;
     }
-    if let Some(raw) = get_env_var("CAPIBA_HERO_REMOTE_FETCH") {
-        let lower = raw.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
-            return false;
-        }
-    }
-    true
+    state.runtime_flags.hero_remote_fetch
 }
 
 fn state_name_for_uf(uf: &str) -> Option<&'static str> {
@@ -559,8 +534,11 @@ fn write_cached_hit(cache_dir: &Path, key: &str, bytes: &[u8], meta: &CachedHero
     }
 }
 
-fn build_wikimedia_image_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+fn build_wikimedia_image_client(
+    timeout_secs: u64,
+    ca_paths: &[PathBuf],
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -574,27 +552,9 @@ fn build_wikimedia_image_client(timeout_secs: u64) -> Result<reqwest::Client, St
             }
         }));
 
-    for var in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        if let Some(path) = get_env_var(var)
-            && let Ok(bytes) = fs::read(&path)
-        {
-            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            } else if let Ok(cert) = reqwest::Certificate::from_pem(&bytes) {
-                builder = builder.add_root_certificate(cert);
-            }
-            break;
-        }
-    }
-
-    builder.build().map_err(|e| e.to_string())
+    apply_ca_cert_paths(builder, ca_paths)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 async fn get_json_no_throw(client: &reqwest::Client, url: &str) -> Result<Value, String> {
@@ -976,9 +936,10 @@ async fn download_allowed_image_bytes(
 
 async fn fetch_wikimedia_hero(
     info: &ResolvedHeroMunicipality,
+    ca_paths: &[PathBuf],
 ) -> Result<Option<(Vec<u8>, CachedHeroMeta)>, String> {
-    let api_client = build_http_client(8).map_err(|e| e.to_string())?;
-    let img_client = build_wikimedia_image_client(8)?;
+    let api_client = build_http_client_with_ca_paths(8, ca_paths).map_err(|e| e.to_string())?;
+    let img_client = build_wikimedia_image_client(8, ca_paths)?;
 
     let mut ptwiki_title: Option<String> = None;
     let mut commons_category: Option<String> = None;
@@ -1159,7 +1120,7 @@ async fn resolve_hero_image(
         ));
     }
 
-    let lock = city_fetch_lock(&cache_key);
+    let lock = state.hero_fetch_locks.lock_for(&cache_key);
     let _guard = lock.lock().await;
 
     // Revalidate cache after acquiring the lock (another parallel request may have populated it)
@@ -1173,7 +1134,7 @@ async fn resolve_hero_image(
         return Ok((meta, payload));
     }
 
-    match fetch_wikimedia_hero(&info).await {
+    match fetch_wikimedia_hero(&info, &state.runtime_flags.extra_ca_cert_paths).await {
         Ok(Some((bytes, cached_meta))) => {
             write_cached_hit(&cache_dir, &cache_key, &bytes, &cached_meta);
             let ct = cached_meta

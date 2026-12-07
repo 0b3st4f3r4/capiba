@@ -4,7 +4,7 @@
  * without uploading the file or logging in, generating a bitemporal receipt anchored in `audit_ledger`.
  */
 
-import { $, nav, renderErrorState, showToast } from "./state.js";
+import { $, copyTextWithFeedback, nav, renderErrorState, showToast } from "./state.js";
 import { escapeHtml, formatDateTime, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
@@ -217,14 +217,9 @@ async function handleVaultSealSubmit(ev) {
       downloadVaultReceiptJson(receipt);
       showToast("Recibo PQC (.json) baixado. Guarde-o junto com o arquivo original.");
     });
-    $("#btn-copy-vault-seal-id")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(receipt.seal_id);
-        showToast("ID do selo copiado!");
-      } catch {
-        showToast("Copie manualmente o seal_id exibido.");
-      }
-    });
+    $("#btn-copy-vault-seal-id")?.addEventListener("click", () =>
+      copyTextWithFeedback(receipt.seal_id, "ID do selo copiado!", "Copie manualmente o seal_id exibido.")
+    );
 
     const verifyInput = $("#vault-verify-id");
     if (verifyInput) verifyInput.value = receipt.seal_id;
@@ -326,12 +321,11 @@ export function bindVaultEvents() {
 
   $("#btn-vault-copy-hash")?.addEventListener("click", async () => {
     if (!selectedEvidenceHash) return;
-    try {
-      await navigator.clipboard.writeText(selectedEvidenceHash);
-      showToast("SHA-256 local copiado para a área de transferência!");
-    } catch {
-      showToast("Selecione e copie o SHA-256 exibido acima.");
-    }
+    await copyTextWithFeedback(
+      selectedEvidenceHash,
+      "SHA-256 local copiado para a área de transferência!",
+      "Selecione e copie o SHA-256 exibido acima."
+    );
   });
 
   $("#vault-seal-form")?.addEventListener("submit", handleVaultSealSubmit);

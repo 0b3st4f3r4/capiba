@@ -4,6 +4,7 @@ import {
   RACI_LABELS,
   TIER_LABELS,
   $,
+  copyTextWithFeedback,
   nav,
   showToast,
   state
@@ -160,14 +161,13 @@ export async function handleGenerateDossier(signalId) {
           : ""
       }
     `;
-    $("#btn-copy-formal-letter")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(d.formal_letter_text || "");
-        showToast("Ofício pronto copiado para a área de transferência!");
-      } catch {
-        showToast("Selecione e copie o texto do ofício acima.");
-      }
-    });
+    $("#btn-copy-formal-letter")?.addEventListener("click", () =>
+      copyTextWithFeedback(
+        d.formal_letter_text || "",
+        "Ofício pronto copiado para a área de transferência!",
+        "Selecione e copie o texto do ofício acima."
+      )
+    );
     await nav.refreshLedgerAudit();
     showToast("Dossiê verificável gerado e registrado no ledger.");
   } catch (err) {
@@ -362,12 +362,11 @@ export async function handleGenerateDispatchPack(signalId) {
 
     $("#btn-copy-dispatch-letter")?.addEventListener("click", async () => {
       const current = getActiveTab();
-      try {
-        await navigator.clipboard.writeText(current.markdown);
-        showToast(`${current.label} copiada para a área de transferência!`);
-      } catch {
-        showToast("Selecione e copie o texto da peça acima manualmente.");
-      }
+      await copyTextWithFeedback(
+        current.markdown,
+        `${current.label} copiada para a área de transferência!`,
+        "Selecione e copie o texto da peça acima manualmente."
+      );
     });
 
     $("#btn-download-dispatch-md")?.addEventListener("click", () => {

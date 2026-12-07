@@ -4,16 +4,14 @@
  */
 
 import { $ } from "./state.js";
+import { normalizeSearchText } from "./format.js";
 
 const NORTE_UFS = new Set(["AC", "AM", "AP", "PA", "RO", "RR", "TO"]);
 const NORDESTE_UFS = new Set(["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"]);
 const CENTRO_OESTE_UFS = new Set(["DF", "GO", "MT", "MS"]);
 
 function normalizeCitySlug(name) {
-  return String(name || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
+  return normalizeSearchText(name)
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
 }

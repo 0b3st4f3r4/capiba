@@ -486,8 +486,7 @@ pub(crate) fn parse_cgu_cepim_csv(raw_bytes: &[u8]) -> Vec<CguSanctionRecord> {
 fn read_all_csvs_from_zip(zip_path: &Path) -> StoreResult<Vec<Vec<u8>>> {
     let f = File::open(zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(f)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP CGU inválido ({}): {e}", zip_path.display())))?;
+    let mut archive = crate::common::zip::open_zip_archive(f, &format!("CGU {}", zip_path.display()))?;
     if archive.is_empty() {
         return Err(StoreError::BadRequest(format!("ZIP vazio: {}", zip_path.display())));
     }

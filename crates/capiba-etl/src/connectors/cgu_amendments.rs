@@ -572,8 +572,7 @@ pub async fn sync_cgu_emendas_db(
     let hash = sha256_file(&zip_path)?;
     let f = File::open(&zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP CGU Emendas: {e}")))?;
-    let mut archive = zip::ZipArchive::new(f)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP CGU Emendas inválido: {e}")))?;
+    let mut archive = crate::common::zip::open_zip_archive(f, "CGU Emendas")?;
     let mut csv_bytes = Vec::new();
     archive
         .by_index(0)

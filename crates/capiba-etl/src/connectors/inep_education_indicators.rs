@@ -38,17 +38,7 @@ pub const INEP_IND_SOURCE_CODE: &str = "inep_indicadores_educacionais";
 pub const INEP_IND_SOURCE_NAME: &str =
     "INEP / MEC — Indicadores Educacionais Municipais (TDI, Rendimento e IED)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = 0,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InepIndicatorDatasetKind {
@@ -315,8 +305,7 @@ fn process_inep_zip_file(
     let f = File::open(zip_path).map_err(|e| {
         StoreError::BadRequest(format!("Falha ao abrir {}: {e}", zip_path.display()))
     })?;
-    let mut outer = zip::ZipArchive::new(f)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP INEP inválido: {e}")))?;
+    let mut outer = crate::common::zip::open_zip_archive(f, "INEP indicadores")?;
     let xlsx_name = (0..outer.len())
         .filter_map(|i| {
             outer

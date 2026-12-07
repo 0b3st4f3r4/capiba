@@ -746,8 +746,7 @@ struct RfbSocioRow {
 fn stream_rfb_zip_rows<F: FnMut(&[String])>(zip_path: &Path, mut on_cols: F) -> StoreResult<()> {
     let f = File::open(zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP RFB {}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(f)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP RFB inválido {}: {e}", zip_path.display())))?;
+    let mut archive = crate::common::zip::open_zip_archive(f, &format!("RFB {}", zip_path.display()))?;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)

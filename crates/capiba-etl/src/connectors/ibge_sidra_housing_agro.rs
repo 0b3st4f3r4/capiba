@@ -35,17 +35,7 @@ const SRC_AGRO_CODE: &str = "ibge_censo_agro2017_agrotoxicos";
 const SRC_AGRO_NAME: &str =
     "IBGE Censo Agropecuário 2017 — Uso de Agrotóxicos e Orientação Técnica (SIDRA 6852)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SidraCell {

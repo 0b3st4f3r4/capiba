@@ -41,17 +41,7 @@ const SRC_REGIC_CODE: &str = "ibge_regic_2018";
 const SRC_REGIC_NAME: &str =
     "IBGE REGIC 2018 — Regiões de Influência das Cidades e Centralidade de Saúde";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = 0,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
 const MUNIC_2020_RISK_COLS: &[(&str, &str)] = &[
     ("MGRD212", "munic_grd_compdec_exists"),

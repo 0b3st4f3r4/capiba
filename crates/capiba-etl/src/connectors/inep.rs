@@ -736,8 +736,7 @@ pub async fn sync_inep_schools_db(
         let stream_res = if is_zip {
             let zf = File::open(data_path)
                 .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP INEP: {e}")))?;
-            let mut archive = zip::ZipArchive::new(zf)
-                .map_err(|e| StoreError::BadRequest(format!("ZIP INEP inválido: {e}")))?;
+            let mut archive = crate::common::zip::open_zip_archive(zf, "INEP")?;
             let csv_idx = (0..archive.len())
                 .filter_map(|i| {
                     let entry = archive.by_index(i).ok()?;

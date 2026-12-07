@@ -52,17 +52,7 @@ pub const QUERIDO_DIARIO_GAZETTES_URL: &str = "https://api.queridodiario.org.br/
 pub const MAX_GAZETTES_PER_MUN: usize = 5;
 pub const MAX_BYTES_PER_ITEM: usize = 65_536;
 
-pub(super) const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = EXCLUDED.is_provisional,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+pub(super) use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 /// Extracts a 4-digit year (2000..=2100) from a `dd/mm/yyyy` or `yyyy-mm-dd` string,
 /// falling back to `fallback_year` if parsing fails.

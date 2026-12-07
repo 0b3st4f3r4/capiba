@@ -42,6 +42,14 @@ export function formatIndicatorLabel(metricKey) {
   return words.join(" ");
 }
 
+export function normalizeSearchText(raw) {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
 export function escapeHtml(value) {
   if (value === null || value === undefined) return "";
   return String(value)

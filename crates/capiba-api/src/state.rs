@@ -538,6 +538,67 @@ impl FederationRuntime {
     }
 }
 
+/// Process-local keyed async lock pool scoped to an [`AppState`] instance.
+#[derive(Clone, Default)]
+pub struct KeyedAsyncLockPool {
+    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl KeyedAsyncLockPool {
+    pub fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() > 2048 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        guard
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
+/// Non-secret runtime feature flags and CA cert paths injected into [`AppState`] at startup.
+#[derive(Debug, Clone)]
+pub struct AppRuntimeFlags {
+    pub osc_vigil_tick_secs: i64,
+    pub geojson_on_demand_enrich: bool,
+    pub hero_remote_fetch: bool,
+    pub wiki_remote_fetch: bool,
+    pub extra_ca_cert_paths: Vec<PathBuf>,
+}
+
+impl Default for AppRuntimeFlags {
+    fn default() -> Self {
+        Self {
+            osc_vigil_tick_secs: 86_400,
+            geojson_on_demand_enrich: true,
+            hero_remote_fetch: true,
+            wiki_remote_fetch: true,
+            extra_ca_cert_paths: Vec::new(),
+        }
+    }
+}
+
+impl AppRuntimeFlags {
+    pub fn from_env_source(env: &EnvSource) -> Self {
+        let osc_vigil_tick_secs = env
+            .get("CAPIBA_OSC_VIGIL_TICK_SECS")
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(86_400);
+        Self {
+            osc_vigil_tick_secs,
+            geojson_on_demand_enrich: env.get_bool("CAPIBA_GEOJSON_ON_DEMAND_ENRICH", true),
+            hero_remote_fetch: env.get_bool("CAPIBA_HERO_REMOTE_FETCH", true),
+            wiki_remote_fetch: env.get_bool("CAPIBA_WIKI_REMOTE_FETCH", true),
+            extra_ca_cert_paths: capiba_etl::common::http::resolve_ca_cert_paths(env),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub role: NodeRole,
@@ -573,6 +634,10 @@ pub struct AppState {
     pub profile_update_policy: ProfileUpdatePolicy,
     pub email: EmailConfig,
     pub govbr: GovBrConfig,
+    pub runtime_flags: AppRuntimeFlags,
+    pub geojson_enrich_locks: KeyedAsyncLockPool,
+    pub hero_fetch_locks: KeyedAsyncLockPool,
+    pub wiki_fetch_locks: KeyedAsyncLockPool,
 }
 
 impl AppState {
@@ -758,6 +823,7 @@ impl AppState {
         state.profile_update_policy = ProfileUpdatePolicy::from_env_source(env);
         state.email = EmailConfig::from_env_source(env);
         state.govbr = GovBrConfig::from_env_source(env);
+        state.runtime_flags = AppRuntimeFlags::from_env_source(env);
         Ok(state)
     }
 
@@ -947,6 +1013,10 @@ impl AppState {
             profile_update_policy: ProfileUpdatePolicy::default(),
             email: EmailConfig::default(),
             govbr: GovBrConfig::default(),
+            runtime_flags: AppRuntimeFlags::default(),
+            geojson_enrich_locks: KeyedAsyncLockPool::default(),
+            hero_fetch_locks: KeyedAsyncLockPool::default(),
+            wiki_fetch_locks: KeyedAsyncLockPool::default(),
         })
     }
 

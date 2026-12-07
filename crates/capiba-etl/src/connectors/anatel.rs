@@ -467,8 +467,7 @@ pub async fn sync_anatel_db(
         used_paths.push(fixa_zip.clone());
         let f = File::open(&fixa_zip)
             .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", fixa_zip.display())))?;
-        let mut archive = zip::ZipArchive::new(f)
-            .map_err(|e| StoreError::BadRequest(format!("ZIP ANATEL inválido: {e}")))?;
+        let mut archive = crate::common::zip::open_zip_archive(f, "ANATEL fixa")?;
         if let Some(entry_name) = select_latest_anatel_zip_entry(&mut archive, "acessos_banda_larga_fixa") {
             let entry = archive
                 .by_name(&entry_name)
@@ -485,8 +484,7 @@ pub async fn sync_anatel_db(
         used_paths.push(movel_zip.clone());
         let f = File::open(&movel_zip)
             .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", movel_zip.display())))?;
-        let mut archive = zip::ZipArchive::new(f)
-            .map_err(|e| StoreError::BadRequest(format!("ZIP ANATEL móvel inválido: {e}")))?;
+        let mut archive = crate::common::zip::open_zip_archive(f, "ANATEL móvel")?;
         if let Some(entry_name) = select_latest_anatel_zip_entry(&mut archive, "acessos_telefonia_movel") {
             let entry = archive
                 .by_name(&entry_name)

@@ -35,17 +35,7 @@ const SRC_AEAT_CODE: &str = "inss_aeat_acidentes_trabalho";
 const SRC_AEAT_NAME: &str =
     "INSS / Previdência Social — AEAT 2024 (Acidentes do Trabalho por Município)";
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = EXCLUDED.metric_value_x10000,
-        unit = EXCLUDED.unit,
-        source_url = EXCLUDED.source_url,
-        is_provisional = 0,
-        reference_period = EXCLUDED.reference_period,
-        updated_at = EXCLUDED.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
 /// Official IBGE UF order used in AEAT Chapter 58 so state subtotal headers (`São Paulo`,
 /// `Rio de Janeiro`, `Goiás`, `Espírito Santo`) are unambiguously distinguished from homonymous municipalities.

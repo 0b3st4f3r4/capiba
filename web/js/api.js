@@ -4,6 +4,23 @@ import { CAPIBA_RUNTIME_CONFIG } from "./runtime-config.js";
 
 const API_BASE_STORAGE_KEY = "capiba_api_base_url";
 const slotControllers = new Map();
+let runtimeJsonConfig = null;
+
+export async function loadRuntimeConfigJson(url = "./runtime-config.json") {
+  if (typeof fetch !== "function") return null;
+  try {
+    const resp = await fetch(url, { cache: "no-cache" });
+    if (!resp || !resp.ok) return null;
+    const data = await resp.json();
+    if (!data || typeof data !== "object") return null;
+    const apiBaseUrl =
+      typeof data.apiBaseUrl === "string" ? normalizeApiBaseUrl(data.apiBaseUrl) : "";
+    runtimeJsonConfig = { apiBaseUrl };
+    return runtimeJsonConfig;
+  } catch {
+    return null;
+  }
+}
 
 export class ApiClientError extends Error {
   constructor(message, { status = 0, kind = "server_error", payload = null, retryAfter = null } = {}) {
@@ -38,6 +55,8 @@ export function getApiBaseUrl() {
   } catch {
     // Ignore localStorage access failures in restricted contexts
   }
+  const jsonBase = normalizeApiBaseUrl(runtimeJsonConfig?.apiBaseUrl);
+  if (jsonBase) return jsonBase;
   return normalizeApiBaseUrl(CAPIBA_RUNTIME_CONFIG?.apiBaseUrl);
 }
 

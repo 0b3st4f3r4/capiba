@@ -1,6 +1,6 @@
 /* Capiba PWA — Omnibox AI Assistant, DuckDuckGo Web Search, BYOK Config & Local Install Modal */
 
-import { $, nav, openModalDialog, closeModalDialog, showToast, state } from "./state.js";
+import { $, nav, openModalDialog, closeModalDialog, copyTextWithFeedback, showToast, state } from "./state.js";
 import { escapeHtml, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import { getSignalTerm } from "./uf-theme.js";
@@ -755,14 +755,9 @@ export async function runAiAssistant(rawPrompt, bridge = {}) {
       nav.prefillSignalForm({ territoryId: terrId || mun?.id || "" });
       nav.switchTab("signal");
     });
-    $("#omnibox-copy-ai")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(res.answer);
-        showToast("Resposta copiada!");
-      } catch {
-        showToast("Não foi possível copiar automaticamente.");
-      }
-    });
+    $("#omnibox-copy-ai")?.addEventListener("click", () =>
+      copyTextWithFeedback(res.answer, "Resposta copiada!", "Não foi possível copiar automaticamente.")
+    );
     $("#omnibox-ai-to-ddg")?.addEventListener("click", () => {
       bridge.setOmniboxMode?.("web");
       runWebSearch(prompt, bridge);

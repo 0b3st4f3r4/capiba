@@ -169,8 +169,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(data))
 }
 
-/// HMAC-SHA256 (RFC 2104) in pure Rust.
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+/// Multi-part RFC 2104 `HMAC-SHA256(key, parts[0] || parts[1] || ...)` in pure Rust.
+pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut block_key = [0u8; 64];
     if key.len() > 64 {
         let hashed = sha256(key);
@@ -188,13 +188,29 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
     let mut inner = Sha256::new();
     inner.update(&ipad);
-    inner.update(msg);
+    for part in parts {
+        inner.update(part);
+    }
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_hash);
     outer.finalize()
+}
+
+/// HMAC-SHA256 (RFC 2104) in pure Rust.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    hmac_sha256_parts(key, &[msg])
+}
+
+/// Validates and normalizes a 64-character SHA-256 hexadecimal digest to lowercase.
+pub fn parse_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
@@ -215,6 +231,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
@@ -230,12 +248,28 @@ mod tests {
     }
 
     #[test]
-    fn hmac_sha256_rfc4231_vector_1() {
+    fn hmac_sha256_rfc4231_vector_1_and_2() {
         let key = [0x0bu8; 20];
         let data = b"Hi There";
         assert_eq!(
             hmac_sha256_hex(&key, data),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+        let mac_parts = hmac_sha256_parts(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
+        assert_eq!(
+            hex_encode(&mac_parts),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn parse_sha256_hex_normalizes_and_rejects_invalid() {
+        let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert_eq!(
+            parse_sha256_hex(&format!("  {upper} \n")).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(parse_sha256_hex("deadbeef"), None);
+        assert_eq!(parse_sha256_hex(&format!("{}zz", &upper[..62])), None);
     }
 }

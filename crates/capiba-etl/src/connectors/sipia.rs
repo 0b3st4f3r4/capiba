@@ -419,8 +419,7 @@ pub async fn sync_sipia_cts_db(
     } else if ext == "zip" {
         let zf = File::open(data_path)
             .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir ZIP SIPIA: {e}")))?;
-        let mut archive = zip::ZipArchive::new(zf)
-            .map_err(|e| StoreError::BadRequest(format!("ZIP SIPIA inválido: {e}")))?;
+        let mut archive = crate::common::zip::open_zip_archive(zf, "SIPIA")?;
         let mut collected = Vec::new();
         for i in 0..archive.len() {
             let mut entry = archive

@@ -18,6 +18,7 @@ import { escapeHtml } from "./js/format.js";
 import {
   apiRequest,
   getApiBaseUrl,
+  loadRuntimeConfigJson,
   probeApiHealth,
   setApiBaseUrlOverride
 } from "./js/api.js";
@@ -765,6 +766,7 @@ async function init() {
     .then(() => verifyWasmAbiHandshake())
     .catch(() => {});
 
+  await loadRuntimeConfigJson();
   setupServiceWorkerUpdates();
   syncTopbarCompactTabs();
   await bootstrapBackendData();

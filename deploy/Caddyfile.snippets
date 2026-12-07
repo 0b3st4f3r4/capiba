@@ -1,0 +1,13 @@
+(www_redirect) {
+	www.{$CAPIBA_DOMAIN:capiba.org} {
+		redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
+	}
+}
+
+(capiba_proxy_base_headers) {
+	header_up -X-Capiba-Mtls-Subject
+	header_up -X-Capiba-Mtls-Fingerprint
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Forwarded-Proto {scheme}
+	flush_interval -1
+}

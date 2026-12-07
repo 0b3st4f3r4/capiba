@@ -1,7 +1,7 @@
 /* Capiba PWA — Interactive Territorial SVG Map, GeoJSON Layers, Hero Stage & Neighborhood Selector */
 
 import { $, nav, showToast, state } from "./state.js";
-import { escapeHtml, formatNumber } from "./format.js";
+import { escapeHtml, formatNumber, normalizeSearchText } from "./format.js";
 import { formatSignalCount, UF_THEMES } from "./uf-theme.js";
 import { updateCityHeroVisual } from "./city-hero-bank.js";
 import { classifyBrazilBiome } from "./solar-ephemeris.js";
@@ -115,11 +115,7 @@ function renderTerritoryQuickSummary(dossier = null, provenance = null) {
 }
 
 export function normalizeTerrName(str) {
-  return String(str || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim()
-    .toLowerCase();
+  return normalizeSearchText(str);
 }
 
 export function isRuralTerritory(terr) {

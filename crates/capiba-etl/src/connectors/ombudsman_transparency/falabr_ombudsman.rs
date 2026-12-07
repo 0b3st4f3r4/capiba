@@ -519,8 +519,7 @@ pub async fn sync_falabr_ouvidorias_db(
 
     let file = File::open(&zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Falha ao abrir {}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP Fala.BR inválido: {e}")))?;
+    let mut archive = crate::common::zip::open_zip_archive(file, "Fala.BR")?;
 
     let mut csv_files_read = 0_usize;
     let mut total_rows = 0_usize;

@@ -46,13 +46,9 @@ fn sanitize_segment(raw: &str) -> LakehouseResult<String> {
 }
 
 fn validate_sha256_hex(digest: &str) -> LakehouseResult<String> {
-    let clean = digest.trim().to_ascii_lowercase();
-    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(LakehouseError::BadRequest(format!(
-            "Digest SHA-256 Bronze inválido: {digest}"
-        )));
-    }
-    Ok(clean)
+    capiba_core::sha256::parse_sha256_hex(digest).ok_or_else(|| {
+        LakehouseError::BadRequest(format!("Digest SHA-256 Bronze inválido: {digest}"))
+    })
 }
 
 fn normalize_prefix(prefix: &str) -> String {

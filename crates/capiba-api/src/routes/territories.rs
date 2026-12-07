@@ -4,9 +4,7 @@
 //! inter-municipal comparison, territorial dossier, 6-axis provenance, GeoJSON,
 //! public facilities, authorities, official channels (.gov.br), and community organizations.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -259,24 +257,6 @@ pub async fn activate_municipality_handler(
     Ok((code, Json(report)))
 }
 
-static GEOJSON_ENRICH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
-
-fn geojson_enrich_lock(tid: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let map = GEOJSON_ENRICH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if guard.len() > 2048 {
-        guard.retain(|_, l| Arc::strong_count(l) > 1);
-    }
-    guard
-        .entry(tid.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
 pub async fn territory_geojson_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
@@ -306,10 +286,9 @@ pub async fn territory_geojson_handler(
     }
 
     // 1.5. On-demand official enrichment (districts + rural sectors from IBGE GPKG)
-    let enrich_disabled = capiba_store::env_file::get_env_var("CAPIBA_GEOJSON_ON_DEMAND_ENRICH")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
+    let enrich_disabled = !state.runtime_flags.geojson_on_demand_enrich;
     if !enrich_disabled {
-        let lock = geojson_enrich_lock(&safe_id);
+        let lock = state.geojson_enrich_locks.lock_for(&safe_id);
         let _guard = lock.lock().await;
         let online = state.search.online_server_override != Some(false);
         let raw_cache_dir = db_dir.join("raw");
@@ -897,11 +876,7 @@ pub async fn community_org_rehab_vote_handler(
     .await?;
     let cur = state.oltp.get_osc_rehab_state(&oid).await?;
     let server_vigil_ticks = if cur.phase == "pharmacovigilance" {
-        let tick_secs = std::env::var("CAPIBA_OSC_VIGIL_TICK_SECS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(86_400);
+        let tick_secs = state.runtime_flags.osc_vigil_tick_secs.max(1);
         cur.pharmacovigilance_entered_at
             .as_deref()
             .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())

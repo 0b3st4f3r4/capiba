@@ -1,0 +1,53 @@
+# ==============================================================================
+# Capiba — Configuração Estruturada Não-Secreta (config/capiba.toml)
+# ==============================================================================
+# Precedência de configuração no startup:
+#   1. Variáveis de ambiente / Secrets (ex.: CAPIBA_SALT)
+#   2. Arquivos de segredo montados (*_FILE, ex.: CAPIBA_SALT_FILE)
+#   3. Arquivo .env local (se presente)
+#   4. Este arquivo (config/capiba.toml)
+#
+# ATENÇÃO: Nunca armazene segredos, senhas, peppers ou chaves privadas neste arquivo.
+# Caminhos derivados (identity_db_path, custody_path, lakehouse.dir) permanecem
+# comentados por padrão para derivar automaticamente a partir de `db_path`.
+# ==============================================================================
+
+[server]
+bind = "127.0.0.1:8000"
+web_dir = "web"
+node_role = "primary"
+rust_log = "info"
+
+[database]
+oltp_backend = "sqlite"
+# db_path = "data/capiba_brasil.db"
+# identity_db_path = "data/capiba_identity.db"
+# custody_path = "data/capiba_custody.redb"
+
+[security]
+hsts_enabled = false
+trust_proxy = false
+allow_insecure_dev_secrets = false
+rate_limit_read_per_min = 600
+rate_limit_write_per_min = 60
+profile_updates_max = 2
+profile_updates_window_days = 30
+
+[scheduler]
+etl_cron_hours = 0
+merkle_anchor_hours = 0
+merkle_anchor_path = "data/merkle_anchors.jsonl"
+osc_vigil_tick_secs = 86400
+
+[features]
+geojson_on_demand_enrich = true
+hero_remote_fetch = true
+wiki_remote_fetch = true
+
+[etl]
+# static_data_dir = "data/static"
+# backup_dir = "data/backups"
+
+[lakehouse]
+# dir = "data/lakehouse"
+# sync_snapshot_limit = 120

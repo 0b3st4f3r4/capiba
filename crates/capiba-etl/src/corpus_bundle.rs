@@ -1692,8 +1692,7 @@ pub fn apply_corpus_bundle_db(
     let zf = File::open(&bundle_path).map_err(|e| {
         StoreError::BadRequest(format!("Erro ao abrir {}: {e}", bundle_path.display()))
     })?;
-    let mut archive = zip::ZipArchive::new(zf)
-        .map_err(|e| StoreError::BadRequest(format!("ZIP de corpus inválido: {e}")))?;
+    let mut archive = crate::common::zip::open_zip_archive(zf, "corpus")?;
 
     let pid = std::process::id();
     fs::create_dir_all(staging_dir).map_err(|e| {

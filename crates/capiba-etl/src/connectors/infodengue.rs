@@ -37,17 +37,7 @@ pub const INFODENGUE_SOURCE_CODE: &str = "infodengue_fiocruz";
 pub const INFODENGUE_PROVISIONAL_WEEKS: usize = 4;
 pub const INFODENGUE_POLITE_DELAY_MS: u64 = 150;
 
-const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
-        territory_id, metric_key, metric_value_x10000, unit, reference_year,
-        source_name, source_url, is_provisional, reference_period, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-        metric_value_x10000 = excluded.metric_value_x10000,
-        unit = excluded.unit,
-        source_url = excluded.source_url,
-        is_provisional = excluded.is_provisional,
-        reference_period = excluded.reference_period,
-        updated_at = excluded.updated_at";
+use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfodengueWeeklyPoint {

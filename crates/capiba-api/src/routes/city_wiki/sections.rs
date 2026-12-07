@@ -12,8 +12,7 @@ use crate::state::AppState;
 
 use super::wiki_helpers::{
     build_wiki_http_client, get_json_opt, is_complete_external_cache, now_epoch_secs,
-    read_cached_external, remote_wiki_enabled, round2, wiki_cache_dir, wiki_fetch_lock,
-    write_cached_external,
+    read_cached_external, remote_wiki_enabled, round2, wiki_cache_dir, write_cached_external,
 };
 use super::{
     CachedExternalWikiData, MAX_SECTION_CHARS, ResolvedWikiTerritory, SpeciesEntry,
@@ -671,13 +670,13 @@ pub(super) async fn load_or_fetch_external_wiki(
         return (CachedExternalWikiData::default(), "offline-scientific-baseline");
     }
 
-    let lock = wiki_fetch_lock(&cache_key);
+    let lock = state.wiki_fetch_locks.lock_for(&cache_key);
     let _guard = lock.lock().await;
     if let Some(cached) = read_cached_external(&cache_dir, &cache_key) {
         return (cached, "disk-cache");
     }
 
-    let Ok(client) = build_wiki_http_client(7) else {
+    let Ok(client) = build_wiki_http_client(7, &state.runtime_flags.extra_ca_cert_paths) else {
         return (CachedExternalWikiData::default(), "offline-scientific-baseline");
     };
 

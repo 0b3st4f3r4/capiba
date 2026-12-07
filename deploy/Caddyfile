@@ -1,16 +1,12 @@
-www.{$CAPIBA_DOMAIN:capiba.org} {
-	redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
-}
+import Caddyfile.snippets
+
+import www_redirect
 
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
 
 	reverse_proxy {$CAPIBA_PRIMARY_UPSTREAM:capiba-api:8000} {
-		header_up -X-Capiba-Mtls-Subject
-		header_up -X-Capiba-Mtls-Fingerprint
+		import capiba_proxy_base_headers
 		header_up Host {host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-		flush_interval -1
 	}
 }

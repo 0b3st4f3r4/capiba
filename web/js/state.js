@@ -173,15 +173,32 @@ export const OFFICIAL_DOMAIN_SUFFIXES = [
 
 export const $ = (selector) => document.querySelector(selector);
 
+let toastTimer = null;
+
 export function showToast(message) {
   const el = $("#toast");
   if (!el) return;
   el.textContent = message;
   el.hidden = false;
-  window.clearTimeout(showToast._timer);
-  showToast._timer = window.setTimeout(() => {
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
     el.hidden = true;
   }, 3600);
+}
+
+export async function copyTextWithFeedback(
+  text,
+  successMessage = "Copiado!",
+  fallbackMessage = "Não foi possível copiar automaticamente."
+) {
+  try {
+    await navigator.clipboard.writeText(String(text ?? ""));
+    showToast(successMessage);
+    return true;
+  } catch {
+    showToast(fallbackMessage);
+    return false;
+  }
 }
 
 let loadingDepth = 0;

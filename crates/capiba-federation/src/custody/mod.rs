@@ -7,7 +7,6 @@
 
 mod codec;
 mod error;
-mod hmac_sha256;
 mod tables;
 
 use std::fs::{self, File};
@@ -50,8 +49,6 @@ use self::tables::{
 #[cfg(test)]
 const DEFAULT_LOCAL_MAC_KEY: [u8; 32] = *b"stoch-custody:default-mac-key-v1";
 
-static SNAPSHOT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Encodes `(domain_hash, epoch_hash)` (e.g., `(assembly_id, ucan_cid)`) into a 64-byte key
 /// for [`CEREMONY_ATTEMPTS`].
 #[must_use]
@@ -68,6 +65,7 @@ pub struct CustodyLedger {
     db_path: PathBuf,
     mac_key: [u8; 32],
     io_gate: RwLock<()>,
+    snapshot_temp_seq: AtomicU64,
 }
 
 impl CustodyLedger {
@@ -130,6 +128,7 @@ impl CustodyLedger {
             db_path,
             mac_key,
             io_gate: RwLock::new(()),
+            snapshot_temp_seq: AtomicU64::new(0),
         })
     }
 
@@ -1001,7 +1000,7 @@ impl CustodyLedger {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(map_storage)?;
 
-        let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = self.snapshot_temp_seq.fetch_add(1, Ordering::Relaxed);
         let file_name = dest_path
             .file_name()
             .and_then(|n| n.to_str())

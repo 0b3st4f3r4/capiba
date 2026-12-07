@@ -9,16 +9,35 @@ use std::time::Duration;
 use capiba_core::sha256::{Sha256, hex_encode};
 use serde_json::Value;
 
-fn apply_env_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    for var in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        if let Some(path) = capiba_store::env_file::get_env_var(var)
-            && let Ok(bytes) = std::fs::read(&path)
-        {
+pub const CA_BUNDLE_ENV_VARS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// Resolves institutional/proxy CA certificate file paths from an [`EnvSource`].
+pub fn resolve_ca_cert_paths(env: &capiba_store::env_file::EnvSource) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for var in CA_BUNDLE_ENV_VARS {
+        if let Some(path) = env.get(var) {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                out.push(p);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Applies pre-resolved CA certificate bundles/PEMs to a `reqwest::ClientBuilder`.
+pub fn apply_ca_cert_paths(
+    mut builder: reqwest::ClientBuilder,
+    paths: &[PathBuf],
+) -> reqwest::ClientBuilder {
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
             if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
                 for cert in certs {
                     builder = builder.add_root_certificate(cert);
@@ -30,6 +49,29 @@ fn apply_env_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBui
         }
     }
     builder
+}
+
+/// Applies institutional/proxy CA roots from environment variables / `.env`.
+pub fn apply_env_ca_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let mut paths = Vec::new();
+    for var in CA_BUNDLE_ENV_VARS {
+        if let Some(path) = capiba_store::env_file::get_env_var(var) {
+            paths.push(PathBuf::from(path));
+            break;
+        }
+    }
+    apply_ca_cert_paths(builder, &paths)
+}
+
+/// Builds an HTTP client configured with pre-resolved institutional CA roots.
+pub fn build_http_client_with_ca_paths(
+    timeout_secs: u64,
+    ca_paths: &[PathBuf],
+) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)");
+    apply_ca_cert_paths(builder, ca_paths).build()
 }
 
 /// Constrói um `reqwest::Client` respeitando certificados CA institucionais/proxy padrão

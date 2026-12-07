@@ -323,11 +323,7 @@ pub(super) async fn resolve_or_download_tse_dataset(
 
 /// Opens a ZIP archive cleanly, mapping I/O and format errors to [`StoreError::BadRequest`].
 pub(super) fn open_zip_archive(path: &Path, label: &str) -> StoreResult<zip::ZipArchive<File>> {
-    let zip_file = File::open(path).map_err(|e| {
-        StoreError::BadRequest(format!("Erro ao abrir {label} {}: {e}", path.display()))
-    })?;
-    zip::ZipArchive::new(zip_file)
-        .map_err(|e| StoreError::BadRequest(format!("{label} inválido {}: {e}", path.display())))
+    crate::common::zip::open_zip_file(path, label)
 }
 
 /// Collects sorted non-macOS `.csv` entry names from a ZIP archive matching `filter`.

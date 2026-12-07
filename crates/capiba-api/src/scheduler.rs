@@ -43,6 +43,7 @@ pub struct SchedulerConfig {
     pub merkle_anchor_path: PathBuf,
     pub backup_dir: Option<PathBuf>,
     pub s2_sync_interval_secs: u64,
+    pub static_data_dir: PathBuf,
 }
 
 impl SchedulerConfig {
@@ -53,6 +54,7 @@ impl SchedulerConfig {
             merkle_anchor_path: PathBuf::from(DEFAULT_MERKLE_ANCHOR_PATH),
             backup_dir: None,
             s2_sync_interval_secs: 0,
+            static_data_dir: PathBuf::from("data/static"),
         }
     }
 }
@@ -71,6 +73,10 @@ impl SchedulerConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let s2_sync_interval_secs = env.get_u64("CAPIBA_S2_SYNC_INTERVAL_SECS", 0);
+        let static_data_dir = env
+            .get("CAPIBA_STATIC_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data/static"));
 
         Self {
             etl_cron_hours,
@@ -78,6 +84,7 @@ impl SchedulerConfig {
             merkle_anchor_path,
             backup_dir,
             s2_sync_interval_secs,
+            static_data_dir,
         }
     }
 
@@ -424,6 +431,11 @@ pub fn spawn_background_jobs_with_store(
         let db_etl = db.clone();
         let oltp_etl = Arc::clone(&oltp);
         let db_hint = db_path_hint.clone();
+        let static_dir = if cfg.static_data_dir.as_os_str().is_empty() {
+            PathBuf::from("data/static")
+        } else {
+            cfg.static_data_dir.clone()
+        };
         let hours = cfg.etl_cron_hours;
         tracing::info!(
             interval_hours = hours,
@@ -441,9 +453,6 @@ pub fn spawn_background_jobs_with_store(
                 match (qsa_res, notif_res) {
                     (Ok(alerts), Ok(notifs_cnt)) => {
                         let alerts_cnt = alerts.len();
-                        let static_dir = capiba_store::env_file::get_env_var("CAPIBA_STATIC_DATA_DIR")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| PathBuf::from("data/static"));
                         let lk_dir = default_lakehouse_dir(&db_hint);
                         match sync_lakehouse_from_db(&db_etl, &static_dir, Some(&lk_dir)).await {
                             Ok(lk) => {

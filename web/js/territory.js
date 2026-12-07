@@ -13,7 +13,7 @@ import {
   showToast,
   state
 } from "./state.js";
-import { escapeHtml, formatNumber } from "./format.js";
+import { escapeHtml, formatNumber, normalizeSearchText as normalizeFold } from "./format.js";
 import { apiRequest, createSlotSignal } from "./api.js";
 import { applyUfTheme } from "./uf-theme.js";
 import { getBiomeForUf, updateHeroCitySilhouette } from "./city-hero-bank.js";
@@ -569,14 +569,6 @@ export function openOnboardingModal() {
 }
 
 let onboardingFetchSeq = 0;
-
-function normalizeFold(s) {
-  return String(s || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-}
 
 function renderOnboardingCityOptions(citySel, confirmBtn, uf, items, isPartial = false) {
   const previousVal = citySel.value;

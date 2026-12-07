@@ -3,8 +3,14 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use capiba_core::sha256::{ct_eq, hmac_sha256_parts};
+
 use super::error::CustodyError;
-use super::hmac_sha256::{ct_eq, hmac_sha256};
+
+#[inline]
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], CustodyError> {
+    Ok(hmac_sha256_parts(key, parts))
+}
 use super::tables::{
     DOMAIN_CEREMONY_ATTEMPT, DOMAIN_DELEG_SEQ, DOMAIN_GUARDIAN_EPOCH_ENC,
     DOMAIN_GUARDIAN_EPOCH_MAC, DOMAIN_META, DOMAIN_REOPEN, DOMAIN_SNAPSHOT,

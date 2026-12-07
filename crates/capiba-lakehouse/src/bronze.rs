@@ -66,13 +66,11 @@ impl LocalFsBronzeCas {
     }
 
     fn validate_sha256_hex(raw: &str) -> LakehouseResult<String> {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(LakehouseError::BadRequest(String::from(
+        capiba_core::sha256::parse_sha256_hex(raw).ok_or_else(|| {
+            LakehouseError::BadRequest(String::from(
                 "Digest SHA-256 inválido (esperado hex de 64 caracteres).",
-            )));
-        }
-        Ok(trimmed)
+            ))
+        })
     }
 
     pub fn put_immutable_sync(

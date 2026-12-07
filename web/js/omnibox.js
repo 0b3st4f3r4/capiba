@@ -1,7 +1,7 @@
 /* Capiba PWA — Unified Omnibox (Quick Page Jump · DuckDuckGo Web · Multi-API AI) */
 
-import { DOMAIN_LABELS, $, closeModalDialog, nav, openModalDialog, showToast, state } from "./state.js";
-import { escapeHtml } from "./format.js";
+import { DOMAIN_LABELS, $, closeModalDialog, copyTextWithFeedback, nav, openModalDialog, showToast, state } from "./state.js";
+import { escapeHtml, normalizeSearchText as normalizeText } from "./format.js";
 import { getSignalTerm, toggleColorMode, UF_THEMES } from "./uf-theme.js";
 import { GLOSSARY_ENTRIES, openGlossaryPopover } from "./glossary.js";
 import {
@@ -29,14 +29,6 @@ export { closeLocalInstallModal, openLocalInstallModal };
 let currentMode = "page";
 let currentItems = [];
 let activeIndex = -1;
-
-function normalizeText(str) {
-  return String(str || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-}
 
 
 function buildPageCatalog() {
@@ -587,12 +579,7 @@ export function bindOmniboxEvents() {
       const codeEl = targetId ? document.getElementById(targetId) : null;
       const text = codeEl?.textContent?.trim() || "";
       if (!text) return;
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast("Comando copiado!");
-      } catch {
-        showToast("Não foi possível copiar automaticamente.");
-      }
+      await copyTextWithFeedback(text, "Comando copiado!", "Não foi possível copiar automaticamente.");
     });
   });
 

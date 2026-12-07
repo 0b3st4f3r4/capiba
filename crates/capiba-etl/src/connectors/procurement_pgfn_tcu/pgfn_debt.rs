@@ -396,9 +396,7 @@ pub(crate) fn stream_pgfn_zip_into_stats(
 ) -> StoreResult<PgfnStreamStats> {
     let f = File::open(zip_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao abrir {}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| {
-        StoreError::BadRequest(format!("ZIP PGFN inválido ({}): {e}", zip_path.display()))
-    })?;
+    let mut archive = crate::common::zip::open_zip_archive(f, &format!("PGFN {}", zip_path.display()))?;
 
     let known_roots: HashSet<String> = known_cnpjs.iter().filter_map(|c| cnpj_root_8(c)).collect();
     let mut stats = PgfnStreamStats::default();

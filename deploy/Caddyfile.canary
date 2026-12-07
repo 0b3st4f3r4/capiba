@@ -1,6 +1,6 @@
-www.{$CAPIBA_DOMAIN:capiba.org} {
-	redir https://{$CAPIBA_DOMAIN:capiba.org}{uri} permanent
-}
+import Caddyfile.snippets
+
+import www_redirect
 
 {$CAPIBA_DOMAIN:capiba.org} {
 	encode zstd gzip
@@ -21,24 +21,16 @@ www.{$CAPIBA_DOMAIN:capiba.org} {
 			fail_duration 30s
 			max_fails 2
 			unhealthy_status 5xx
-			header_up -X-Capiba-Mtls-Subject
-			header_up -X-Capiba-Mtls-Fingerprint
+			import capiba_proxy_base_headers
 			header_up Host {upstream_hostport}
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-			flush_interval -1
 		}
 	}
 
 	# Todas as mutações (POST/PUT/PATCH/DELETE) e /api/auth/* ficam fixas no writer primário local.
 	handle {
 		reverse_proxy capiba-api:8000 {
-			header_up -X-Capiba-Mtls-Subject
-			header_up -X-Capiba-Mtls-Fingerprint
+			import capiba_proxy_base_headers
 			header_up Host {host}
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-			flush_interval -1
 		}
 	}
 }

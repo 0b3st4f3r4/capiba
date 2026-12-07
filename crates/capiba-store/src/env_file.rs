@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Lightweight `.env` file reader (zero external dependencies, `#![forbid(unsafe_code)]`-compatible).
+//! Lightweight configuration and `.env` file reader (zero external dependencies,
+//! `#![forbid(unsafe_code)]`-compatible).
 //!
-//! Variables already set in the process environment (`std::env::var`) always take precedence
-//! over values loaded from the `.env` file.
+//! Precedence (highest to lowest):
+//! 1. Process environment (`std::env::var(key)`)
+//! 2. Secret file reference (`std::env::var(format!("{key}_FILE"))`)
+//! 3. Discovered `.env` file
+//! 4. Discovered `config/capiba.toml` file (non-secret defaults)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +19,44 @@ static DEFAULT_ENV_CACHE: OnceLock<EnvSource> = OnceLock::new();
 pub struct EnvSource {
     values: HashMap<String, String>,
     source_path: Option<PathBuf>,
+}
+
+/// Discovers the base non-secret TOML configuration file starting from `start_dir`:
+///
+/// 1. If `CAPIBA_CONFIG_FILE` is set and non-empty in the environment, returns that path;
+/// 2. Walks `start_dir` and its ancestors looking for `config/capiba.toml`, stopping at the
+///    project root (directory containing `.git` or `Cargo.lock`);
+/// 3. Checks standard container/Kubernetes mount `/etc/capiba/capiba.toml`.
+pub fn discover_config_file_from(start_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CAPIBA_CONFIG_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+
+    for dir in start_dir.ancestors() {
+        let candidate = dir.join("config").join("capiba.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.join(".git").exists() || dir.join("Cargo.lock").is_file() {
+            break;
+        }
+    }
+
+    let container_path = Path::new("/etc/capiba/capiba.toml");
+    if container_path.is_file() {
+        return Some(container_path.to_path_buf());
+    }
+
+    None
+}
+
+/// Discovers the default `config/capiba.toml` file starting from `std::env::current_dir()`.
+pub fn discover_default_config_file() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    discover_config_file_from(&cwd)
 }
 
 /// Discovers the most appropriate `.env` file starting from `start_dir`:
@@ -105,7 +147,136 @@ fn parse_env_value(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn strip_toml_inline_comment(raw: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return raw[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn parse_toml_scalar(raw: &str) -> Option<String> {
+    let stripped = strip_toml_inline_comment(raw).trim();
+    if stripped.is_empty() || stripped.starts_with('[') || stripped.starts_with('{') {
+        return None;
+    }
+    if stripped.starts_with('"') || stripped.starts_with('\'') {
+        let val = parse_env_value(stripped);
+        return (!val.is_empty()).then_some(val);
+    }
+    Some(stripped.to_owned())
+}
+
+fn map_toml_key_to_env(section: &str, key: &str) -> String {
+    if key.starts_with("CAPIBA_") || key == "RUST_LOG" {
+        return key.to_owned();
+    }
+    match (section, key) {
+        ("server", "bind") => String::from("CAPIBA_BIND"),
+        ("server", "web_dir") => String::from("CAPIBA_WEB_DIR"),
+        ("server", "node_role") => String::from("CAPIBA_NODE_ROLE"),
+        ("server", "node_id") => String::from("CAPIBA_NODE_ID"),
+        ("server", "rust_log") => String::from("RUST_LOG"),
+        ("database", "oltp_backend") => String::from("CAPIBA_OLTP_BACKEND"),
+        ("database", "db_path") => String::from("CAPIBA_DB_PATH"),
+        ("database", "identity_db_path") => String::from("CAPIBA_IDENTITY_DB_PATH"),
+        ("database", "custody_path") => String::from("CAPIBA_CUSTODY_PATH"),
+        ("security", "hsts_enabled") => String::from("CAPIBA_HSTS_ENABLED"),
+        ("security", "trust_proxy") => String::from("CAPIBA_TRUST_PROXY"),
+        ("security", "allow_insecure_dev_secrets") => {
+            String::from("CAPIBA_ALLOW_INSECURE_DEV_SECRETS")
+        }
+        ("security", "rate_limit_read_per_min") => String::from("CAPIBA_RATE_LIMIT_READ_PER_MIN"),
+        ("security", "rate_limit_write_per_min") => String::from("CAPIBA_RATE_LIMIT_WRITE_PER_MIN"),
+        ("security", "profile_updates_max") => String::from("CAPIBA_PROFILE_UPDATES_MAX"),
+        ("security", "profile_updates_window_days") => {
+            String::from("CAPIBA_PROFILE_UPDATES_WINDOW_DAYS")
+        }
+        ("security", "allowed_origins") => String::from("CAPIBA_ALLOWED_ORIGINS"),
+        ("scheduler", "etl_cron_hours") => String::from("CAPIBA_ETL_CRON_HOURS"),
+        ("scheduler", "merkle_anchor_hours") => String::from("CAPIBA_MERKLE_ANCHOR_HOURS"),
+        ("scheduler", "merkle_anchor_path") => String::from("CAPIBA_MERKLE_ANCHOR_PATH"),
+        ("scheduler", "osc_vigil_tick_secs") => String::from("CAPIBA_OSC_VIGIL_TICK_SECS"),
+        ("features", "geojson_on_demand_enrich") => {
+            String::from("CAPIBA_GEOJSON_ON_DEMAND_ENRICH")
+        }
+        ("features", "hero_remote_fetch") => String::from("CAPIBA_HERO_REMOTE_FETCH"),
+        ("features", "wiki_remote_fetch") => String::from("CAPIBA_WIKI_REMOTE_FETCH"),
+        ("etl", "static_data_dir") => String::from("CAPIBA_STATIC_DATA_DIR"),
+        ("etl", "backup_dir") => String::from("CAPIBA_BACKUP_DIR"),
+        ("lakehouse", "dir") => String::from("CAPIBA_LAKEHOUSE_DIR"),
+        ("lakehouse", "sync_snapshot_limit") => {
+            String::from("CAPIBA_LAKEHOUSE_SYNC_SNAPSHOT_LIMIT")
+        }
+        ("", other) => format!("CAPIBA_{}", other.to_ascii_uppercase()),
+        (sec, other) => format!(
+            "CAPIBA_{}_{}",
+            sec.to_ascii_uppercase(),
+            other.to_ascii_uppercase()
+        ),
+    }
+}
+
 impl EnvSource {
+    /// Parses a minimal non-secret TOML configuration file (`[section]` + `key = value`)
+    /// into canonical `CAPIBA_*` key-value pairs.
+    pub fn parse_toml(content: &str) -> HashMap<String, String> {
+        let mut values = HashMap::new();
+        let clean = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+        let mut section = String::new();
+
+        for raw_line in clean.lines() {
+            let line = strip_toml_inline_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('[')
+                && let Some(sec_end) = rest.find(']')
+            {
+                section = rest[..sec_end].trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(val) = parse_toml_scalar(raw_val) {
+                let env_key = map_toml_key_to_env(&section, key);
+                values.insert(env_key, val);
+            }
+        }
+
+        values
+    }
+
     /// Parses the contents of a `.env` file.
     pub fn parse(content: &str) -> Self {
         let mut values = HashMap::new();
@@ -150,12 +321,33 @@ impl EnvSource {
         }
     }
 
-    /// Loads the file pointed to by `CAPIBA_ENV_FILE`, `.env` at the project root (if present),
-    /// or optional container paths. Returns `EnvSource::default()` if none exist.
+    /// Loads `config/capiba.toml` (when present) overlaid by the discovered `.env` file.
+    /// Process environment variables and `*_FILE` references always take precedence at lookup.
     pub fn load_default() -> Self {
-        match discover_default_env_file() {
-            Some(path) => Self::from_file(&path),
-            None => Self::default(),
+        let cfg_path = discover_default_config_file();
+        let env_path = discover_default_env_file();
+        Self::load_from_paths(cfg_path.as_deref(), env_path.as_deref())
+    }
+
+    /// Loads an optional base TOML config overlaid by an optional `.env` file.
+    pub fn load_from_paths(config_toml_path: Option<&Path>, env_path: Option<&Path>) -> Self {
+        let mut merged = HashMap::new();
+        if let Some(cfg_path) = config_toml_path
+            && let Ok(content) = std::fs::read_to_string(cfg_path)
+        {
+            merged.extend(Self::parse_toml(&content));
+        }
+
+        let mut env_source_path = None;
+        if let Some(path) = env_path {
+            let parsed = Self::from_file(path);
+            env_source_path = parsed.source_path;
+            merged.extend(parsed.values);
+        }
+
+        Self {
+            values: merged,
+            source_path: env_source_path,
         }
     }
 
@@ -164,12 +356,25 @@ impl EnvSource {
         self.source_path.as_deref()
     }
 
-    /// Gets the non-empty value for `key`, prioritizing `std::env::var` over `.env`.
+    /// Gets the non-empty value for `key`, prioritizing `std::env::var`, then `{key}_FILE`,
+    /// then `.env` / `config/capiba.toml`.
     pub fn get(&self, key: &str) -> Option<String> {
         if let Ok(v) = std::env::var(key) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
+            }
+        }
+        let file_var = format!("{key}_FILE");
+        if let Ok(path) = std::env::var(&file_var) {
+            let trimmed_path = path.trim();
+            if !trimmed_path.is_empty()
+                && let Ok(file_val) = std::fs::read_to_string(trimmed_path)
+            {
+                let trimmed_val = file_val.trim();
+                if !trimmed_val.is_empty() {
+                    return Some(trimmed_val.to_owned());
+                }
             }
         }
         self.values
@@ -292,6 +497,48 @@ mod tests {
         let loaded = EnvSource::from_file(found.as_deref().unwrap());
         assert_eq!(loaded.source_path(), Some(root_env.as_path()));
         assert_eq!(loaded.get("CAPIBA_LOCAL_ONLY").as_deref(), Some("sim"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_toml_config_and_respects_overlay_precedence() {
+        let toml_raw = "\
+            # comment\n\
+            [server]\n\
+            bind = \"0.0.0.0:9000\" # inline\n\
+            node_role = 'idp'\n\
+            [features]\n\
+            geojson_on_demand_enrich = false\n\
+            [scheduler]\n\
+            osc_vigil_tick_secs = 3600\n";
+        let parsed = EnvSource::parse_toml(toml_raw);
+        assert_eq!(parsed.get("CAPIBA_BIND").map(String::as_str), Some("0.0.0.0:9000"));
+        assert_eq!(parsed.get("CAPIBA_NODE_ROLE").map(String::as_str), Some("idp"));
+        assert_eq!(
+            parsed.get("CAPIBA_GEOJSON_ON_DEMAND_ENRICH").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            parsed.get("CAPIBA_OSC_VIGIL_TICK_SECS").map(String::as_str),
+            Some("3600")
+        );
+
+        let base = std::env::temp_dir().join(format!("capiba_toml_disc_{}", std::process::id()));
+        let cfg_dir = base.join("config");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+        std::fs::write(base.join("Cargo.lock"), "# lock\n").expect("write lock");
+        let cfg_path = cfg_dir.join("capiba.toml");
+        std::fs::write(&cfg_path, toml_raw).expect("write capiba.toml");
+        assert_eq!(discover_config_file_from(&base).as_deref(), Some(cfg_path.as_path()));
+
+        let env_path = base.join(".env");
+        std::fs::write(&env_path, "CAPIBA_NODE_ROLE=primary\n").expect("write .env");
+        let layered = EnvSource::load_from_paths(Some(&cfg_path), Some(&env_path));
+        assert_eq!(layered.get("CAPIBA_BIND").as_deref(), Some("0.0.0.0:9000"));
+        assert_eq!(layered.get("CAPIBA_NODE_ROLE").as_deref(), Some("primary"));
+        assert!(!layered.get_bool("CAPIBA_GEOJSON_ON_DEMAND_ENRICH", true));
+        assert_eq!(layered.get_u64("CAPIBA_OSC_VIGIL_TICK_SECS", 86400), 3600);
 
         let _ = std::fs::remove_dir_all(&base);
     }

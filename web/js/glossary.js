@@ -2,7 +2,7 @@
  * Translates technical transparency, audit, and protection terms into Plain Language (Brazilian Law 15.263/2025).
  */
 
-import { escapeHtml, formatMathHtml } from "./format.js";
+import { escapeHtml, formatMathHtml, normalizeSearchText } from "./format.js";
 import { state } from "./state.js";
 
 export const GLOSSARY_ENTRIES = [
@@ -200,17 +200,10 @@ export function getGlossaryEntry(termId) {
 }
 
 export function searchGlossary(query) {
-  const norm = String(query || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
+  const norm = normalizeSearchText(query);
   if (!norm) return GLOSSARY_ENTRIES;
   return GLOSSARY_ENTRIES.filter((entry) => {
-    const hay = `${entry.term} ${entry.shortTitle} ${entry.summary} ${entry.keywords}`
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase();
+    const hay = normalizeSearchText(`${entry.term} ${entry.shortTitle} ${entry.summary} ${entry.keywords}`);
     return hay.includes(norm);
   });
 }
