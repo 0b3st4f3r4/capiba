@@ -736,6 +736,34 @@ Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -
   - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`273.751`** `vector_chunks_upserted`, **`282.490`** registros indexados em **`v15.parquet`** (`dataset_version = 15`: `vec_public_documents = 227.903`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
   - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`973568cbac19605e71b6291e24129fd27cc3c4e4a638fd727540cd4b41e88dd2`**.
 
+---
+
+### 10.13 Onda 7B-1 ETL — STN SADIPEM/PVL, IBGE SIDRA 9856/5457/6852 & IBGE MUNIC Recursos Humanos (Commits `4722062` & `c039f12`)
+
+Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -A clippy::collapsible_if -D warnings` com `0` avisos no escopo da Onda 7B-1 — tolerando apenas 4 avisos externos pré-existentes do WIP `zip 9.9.0`; `--lib`: `196 passed / 1 failed` [falha pré-existente isolada em `corpus_bundle::tests::export_corpus_bundle_excludes_runtime_signals_and_pii_tables` do commit `038728a`], `--bin capiba-etl`: `3 passed / 1 failed` [falha pré-existente isolada em `apply_corpus_bundle_cli_path_cryptographically_rejects_unsigned_bundle_when_trusted_pk_configured` em `export_corpus_bundle` do commit `038728a`]; todos os testes de `sadipem_pvl`, `ibge_sidra_7b` e `ibge_munic_sinisa_s2id` aprovados; build `release`) e ingestão estritamente serial em cgroup v2 (`DEC-007`) executada em `2026-12-07` sobre `data/capiba_brasil.db` (**`5/5` etapas concluídas com `rc = 0`**).
+
+#### Conectores Entregues & Recibos de Ingestão Serial (`5/5` `rc = 0`)
+- **STN / Tesouro Transparente — SADIPEM / PVL (`--sync-sadipem-pvl`, `sadipem_pvl.rs`, `12s`)**: paginação integral sobre `apidatalake.tesouro.gov.br/ords/sadipem/tt/pvl` (`6` páginas, `26.848` pleitos lidos, `25.513` municipais casados, `is_truncated = false`, `sha256` `05953393...`), gravando **`108.786` indicadores** em **`4.214` municípios `ingested` + `1.357` `measured_zero`** (`2002–2026`): `sadipem_pvl_deferidos_{qtd,valor_brl}` (até `13` pleitos / `R$ 5,97 bi`), `sadipem_pvl_indeferidos_arquivados_{qtd,valor_brl}` (até `5` pleitos / `R$ 2,50 bi`), `sadipem_pvl_em_analise_qtd` e `sadipem_pvl_com_garantia_uniao_qtd` (`18.131` linhas por métrica).
+- **IBGE SIDRA Fase 7B (`--sync-ibge-sidra-7b`, `ibge_sidra_7b.rs`, `105.222` indicadores totais)**:
+  - **Censo 2022 Tabela `9856` (`ibge_censo2022_domicilios_coletivos`)**: `N6[all]` (`sha256` `e3daf67c...`), **`22.280` indicadores** em **`4.956` municípios `ingested` + `614` `measured_zero`** (`5.570/5.570` municípios cobertos): `censo2022_domicilios_{coletivos,improvisados}_count` (`0..31.013` e `0..8.671`) e `censo2022_moradores_domicilios_{coletivos,improvisados}` (`0..35.222` e `0..21.620`).
+  - **PAM `2023–2025` Tabela `5457` (`ibge_pam_perda_agricola`)**: `N6[all]` (`sha256` `0e22c9ec...`), **`49.564` indicadores** em **`5.519` municípios `ingested` + `45` `inapplicable`**: `pam_area_plantada_ha`, `pam_area_colhida_ha` (`0..1.217.806 ha`) e `pam_perda_fisica_agricola_pct` (`0..100%`, `16.520` linhas).
+  - **Censo Agropecuário 2017 Tabela `6852` (`ibge_censo_agro2017_agrotoxicos`)**: coleta retomável em lotes `N6[...]` de `50` municípios (`0` falhas, `sha256` combinado `ccae09b6...`), **`33.378` indicadores** em **`5.563` municípios `ingested` + `8` `inapplicable`** (`5.571/5.571` cobertos): `censo_agro2017_estabelecimentos_{total,agrotoxicos,orientacao_tecnica}`, `censo_agro2017_agrotoxicos_com_orientacao`, `censo_agro2017_uso_agrotoxicos_pct` (`0..100%`) e `censo_agro2017_orientacao_tecnica_pct` (`0..100%`).
+- **IBGE MUNIC `2023/2024` — Módulo Recursos Humanos (`--sync-ibge-munic`, `ibge_munic_sinisa_s2id.rs`, `20s`)**: extração adicional da aba `"Recursos humanos"` em `Base_MUNIC_2023.xlsx` (`MREH0111..0116`, `MREH0311..0316`) e `Base_MUNIC_2024_20251107.xlsx` (`MREH011..016`, `MREH031..036`), gerando **`323.025` indicadores totais** em `5.570` municípios e adicionando `11` métricas `munic_rh_*` (`direta_{estatutarios,clt,comissionados,sem_vinculo,total,precarios_pct}` em `5.569–5.570` municípios / `11.107–11.121` linhas e `indireta_{estatutarios,clt,comissionados,sem_vinculo,total}` em `1.573–1.574` municípios / `2.904–2.906` linhas).
+- **Higiene (`dedupe-indicators`, `15s`) & Lakehouse (`--sync-lakehouse`, `5m56s`)**: **`0` duplicatas** e materialização completa em **`v16.parquet`**.
+
+#### Estado Auditado Pós-Onda 7B-1 (`data/capiba_brasil.db` & `data/lakehouse/`)
+- **SQLite (`data/capiba_brasil.db`, `544M` em disco, `PRAGMA integrity_check = ok`)**:
+  - `territory_indicators`: **`2.802.804`** linhas (**`365`** `metric_key`s distintos, **`0` duplicatas**).
+  - `territory_data_provenance`: **`241.707`** linhas (**`86`** `source_code`s distintos).
+  - `mandates`: **`306.463`** linhas; `mandate_territory_votes`: **`298.844`** linhas; `public_facilities`: **`658.036`** linhas.
+- **Lakehouse 5 Camadas (`data/lakehouse/`, `1,7G` em disco)**:
+  - **Bronze CAS (`bronze/`)**: **`365`** objetos totais (**`94`** escritos na sincronização).
+  - **Prata & Ouro (`warehouse/capiba/`)**: **`55.620`** `silver_rows_written`, **`2.802.804`** linhas em `silver_territory_indicators/latest.parquet`, **`23.560`** snapshots Ouro (`spot_checks_count = 2`, `splitting_clusters_count = 0`).
+  - **Geoespacial (`geo/` + `tiles/`)**: **`42.503`** features (`3.070.488 B`).
+  - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`295.974`** `vector_chunks_upserted`, **`304.713`** registros indexados em **`v16.parquet`** (`dataset_version = 16`: `vec_public_documents = 250.126`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
+  - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`ca4c6fb012eba6893d0301300bf14fe2b2bdd098abc5b62f5b8de9e4a8fcab32`**.
+
+
 
 
 
