@@ -1455,13 +1455,31 @@ pub fn verify_llm_output(
                 }
                 if has_conflict_or_false {
                     evid = String::from("contested_both");
-                } else if evid == "official_record"
-                    && !kept_refs.is_empty()
-                    && kept_refs
+                } else if evid == "official_record" && !kept_refs.is_empty() {
+                    if kept_refs
                         .iter()
                         .all(|r| canonical_evidence_ref_id(r).starts_with("SIG:"))
-                {
-                    evid = String::from("community_signal");
+                    {
+                        evid = String::from("community_signal");
+                    } else {
+                        let cited_sources: Vec<&EvidenceSourceRef> = kept_refs
+                            .iter()
+                            .filter_map(|r| {
+                                let canon = canonical_evidence_ref_id(r);
+                                bundle
+                                    .sources_consulted
+                                    .iter()
+                                    .find(|s| canonical_evidence_ref_id(&s.ref_id) == canon)
+                            })
+                            .collect();
+                        if !cited_sources.is_empty()
+                            && cited_sources
+                                .iter()
+                                .all(|s| s.fde == FdeState::Neither.as_str())
+                        {
+                            evid = String::from("archive_gap");
+                        }
+                    }
                 }
             }
             evidential_claims.push(EvidentialClaim {
@@ -2560,6 +2578,74 @@ mod tests {
         let (_, rep_long) = verify_llm_output("Resumo?", &long_json, 5, &bundle);
         assert!(rep_long.answer_word_count > 250);
         assert!(rep_long.cognitive_budget_exceeded);
+    }
+
+    #[test]
+    fn verify_llm_output_clamps_unverified_lead_from_official_record_to_archive_gap() {
+        let mut bundle = EvidenceBundle {
+            territory_id: Some(String::from("br-pe-recife")),
+            territory_label: String::from("Recife"),
+            context_lines: vec![String::from("[VEC:DOC:lead-1] Pista preliminar sem auditoria")],
+            valid_ref_ids: HashSet::from([String::from("VEC:DOC:lead-1")]),
+            sources_consulted: vec![EvidenceSourceRef {
+                ref_id: String::from("VEC:DOC:lead-1"),
+                label: String::from("pista_sem_auditoria"),
+                fde: String::from(FdeState::Neither.as_str()),
+                sha256: Some(String::from("abcd")),
+            }],
+            fde_summary: FdeSummary {
+                true_count: 0,
+                false_count: 0,
+                neither_gaps: 1,
+                both_conflicts: 0,
+            },
+            fde_conflicts: Vec::new(),
+            archive_gaps: Vec::new(),
+            site_scores: [
+                Score::Missing,
+                Score::Missing,
+                Score::Present(800_000),
+                Score::Missing,
+                Score::Present(800_000),
+                Score::Present(800_000),
+                Score::Missing,
+            ],
+            instrument: Instrument::Incomplete(GuardSite::T1Framing),
+            bounds: Bounds {
+                lower_ppm: 800_000,
+                upper_ppm: 800_000,
+                capacity_ppm: DEFAULT_ACCEPT_PPM,
+            },
+            gov_channel_ok: true,
+            tools_used: 1,
+            max_tools: DEFAULT_MAX_TOOLS,
+            evidence_hashes: Vec::new(),
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            vital_halt_triggered: false,
+            survival_clock: SurvivalClockAssessment {
+                tts_seconds: 100,
+                ttr_seconds: Some(20),
+                ..SurvivalClockAssessment::default()
+            },
+            epistemic_blind_spot: None,
+            equivocation_certificates: Vec::new(),
+            seal_error: None,
+            regime: Regime::Quarantine(GuardSite::T1Framing),
+        };
+        seal_evidence_bundle(&mut bundle, false);
+
+        let llm_json = serde_json::json!({
+            "answer": "Há pista preliminar registrada para verificação em campo.",
+            "claims": [{
+                "text": "Pista citada incorretamente como registro oficial.",
+                "evidentiality": "official_record",
+                "source_refs": ["VEC:DOC:lead-1"]
+            }]
+        })
+        .to_string();
+        let (_ans, rep) = verify_llm_output("Pergunta", &llm_json, 10, &bundle);
+        assert_eq!(rep.evidential_claims[0].evidentiality, "archive_gap");
     }
 }
 

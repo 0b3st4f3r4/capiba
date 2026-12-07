@@ -2016,229 +2016,7 @@ impl TerritoryStorePort for PostgresCivicStore {
     ) -> BoxFuture<'a, StoreResult<TerritoryDossierOut>> {
         Box::pin(async move {
             let client = self.client().await?;
-            let trow = client
-                .query_opt(
-                    "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
-                            centroid_lat, centroid_lon, metadata_json
-                     FROM territories WHERE id = $1",
-                    &[&territory_id],
-                )
-                .await
-                .map_err(|e| pg_err("dossier_terr", e))?;
-            let Some(tr) = trow else {
-                return Err(StoreError::NotFound(format!(
-                    "Território inexistente: {territory_id}"
-                )));
-            };
-            let territory = row_to_pg_territory(&tr)?;
-
-            let child_rows = client
-                .query(
-                    "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
-                            centroid_lat, centroid_lon, metadata_json
-                     FROM territories
-                     WHERE parent_id = $1
-                     ORDER BY CASE level
-                         WHEN 'rpa_or_district' THEN 1
-                         WHEN 'neighborhood' THEN 2
-                         WHEN 'census_tract' THEN 3
-                         WHEN 'custom_zone' THEN 4
-                         ELSE 5
-                     END, name ASC",
-                    &[&territory_id],
-                )
-                .await
-                .map_err(|e| pg_err("dossier_children", e))?;
-            let children: Vec<TerritoryOut> = child_rows
-                .iter()
-                .map(row_to_pg_territory)
-                .collect::<StoreResult<Vec<_>>>()?;
-
-            let ind_rows = client
-                .query(
-                    "SELECT metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
-                            COALESCE(is_provisional, 0)::BIGINT, reference_period
-                     FROM territory_indicators
-                     WHERE territory_id = $1
-                     ORDER BY metric_key ASC, reference_year DESC",
-                    &[&territory_id],
-                )
-                .await
-                .map_err(|e| pg_err("dossier_indicators", e))?;
-            let mut indicators: Vec<TerritoryIndicatorOut> = ind_rows
-                .into_iter()
-                .map(|r| {
-                    let val_x10000: i64 = r.get(1);
-                    TerritoryIndicatorOut {
-                        metric_key: r.get(0),
-                        metric_value: (val_x10000 as f64) / 10_000.0,
-                        metric_value_x10000: val_x10000,
-                        unit: r.get(2),
-                        reference_year: r.get(3),
-                        source_name: r.get(4),
-                        source_url: r.get(5),
-                        is_provisional: r.get::<_, i64>(6) != 0,
-                        reference_period: r.get(7),
-                        aggregated_subdivisions_covered: None,
-                        aggregated_subdivisions_total: None,
-                        coverage_ratio_ppm: None,
-                    }
-                })
-                .collect();
-
-            // Aggregate summable descendant indicators via maximal antichain at single target_year (`DEC-111`)
-            let direct_keys: HashSet<String> =
-                indicators.iter().map(|i| i.metric_key.clone()).collect();
-            let edge_sql = format!(
-                "SELECT id, parent_id FROM territories
-                 WHERE id IN ({PG_TERRITORY_SUBTREE_SQL}) AND id != $1"
-            );
-            let descendant_edges: Vec<(String, Option<String>)> = client
-                .query(&edge_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_desc_edges", e))?
-                .into_iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect();
-            let desc_sql = format!(
-                "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
-                        COALESCE(is_provisional, 0)::BIGINT
-                 FROM territory_indicators
-                 WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                   AND territory_id != $1
-                 ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
-            );
-            let raw_desc_rows: Vec<(String, String, i64, String, i64, String, Option<String>, bool)> =
-                client
-                    .query(&desc_sql, &[&territory_id])
-                    .await
-                    .map_err(|e| pg_err("dossier_desc_indicators", e))?
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get(0),
-                            r.get(1),
-                            r.get(2),
-                            r.get(3),
-                            r.get(4),
-                            r.get(5),
-                            r.get(6),
-                            r.get::<_, i64>(7) != 0,
-                        )
-                    })
-                    .collect();
-            crate::territory_repo::compute_antichain_aggregated_indicators(
-                &territory_id,
-                &direct_keys,
-                &descendant_edges,
-                &raw_desc_rows,
-                &mut indicators,
-            );
-
-            let fac_sql = format!(
-                "SELECT id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                        managing_authority_id, name, address, lat, lon, source_name, metadata_json
-                 FROM public_facilities
-                 WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                 ORDER BY facility_type ASC, name ASC"
-            );
-            let fac_rows = client
-                .query(&fac_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_facilities", e))?;
-            let facilities: Vec<PublicFacilityOut> = fac_rows
-                .iter()
-                .map(row_to_pg_facility)
-                .collect::<StoreResult<Vec<_>>>()?;
-
-            let mut facilities_by_type = BTreeMap::new();
-            for f in &facilities {
-                *facilities_by_type.entry(f.facility_type.clone()).or_insert(0) += 1;
-            }
-
-            let auth_sql = format!(
-                "SELECT u.id, u.parent_unit_id, u.name, u.branch, u.unit_kind,
-                        u.scope_level, u.can_receive_direct_dispatch, u.escalation_target_id,
-                        u.sla_days, u.official_channels_json, u.active
-                 FROM authority_units u
-                 WHERE u.active = 1
-                   AND EXISTS (
-                       SELECT 1
-                       FROM authority_territories at
-                       WHERE at.authority_unit_id = u.id
-                         AND at.territory_id IN ({PG_TERRITORY_ANCESTRY_SQL})
-                   )
-                 ORDER BY CASE u.scope_level
-                     WHEN 'sub_municipal' THEN 1
-                     WHEN 'municipal' THEN 2
-                     WHEN 'state' THEN 3
-                     ELSE 4
-                 END, u.name ASC"
-            );
-            let auth_rows = client
-                .query(&auth_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_authorities", e))?;
-            let authorities: Vec<AuthorityUnitOut> = auth_rows
-                .iter()
-                .map(row_to_pg_authority)
-                .collect::<StoreResult<Vec<_>>>()?;
-
-            let org_sql = format!(
-                "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at, public_key_pem
-                 FROM community_orgs
-                 WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                 ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC"
-            );
-            let org_rows = client
-                .query(&org_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_orgs", e))?;
-            let community_orgs: Vec<CommunityOrgOut> = org_rows
-                .iter()
-                .map(row_to_pg_org)
-                .collect::<StoreResult<Vec<_>>>()?;
-
-            let anomaly_sql = format!(
-                "SELECT COUNT(*)::BIGINT FROM algedonic_signals
-                 WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                   AND trust_tier = 'flagged_anomaly'"
-            );
-            let flagged_anomaly_count: i64 = client
-                .query_one(&anomaly_sql, &[&territory_id])
-                .await
-                .map_err(|e| pg_err("dossier_anomaly_cnt", e))?
-                .get(0);
-
-            let (signals, _) =
-                pg_list_signals_page_filtered(&client, Some(territory_id), None, None, None, true, 50, 0)
-                    .await?;
-
-            let is_sub_municipal = matches!(
-                territory.level.as_str(),
-                "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
-            );
-            let data_resolution_note =
-                if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
-                    Some(String::from(
-                        "Dados agregados no município (sem geocodificação de setor)",
-                    ))
-                } else {
-                    None
-                };
-
-            Ok(TerritoryDossierOut {
-                territory,
-                children,
-                indicators,
-                facilities_by_type,
-                facilities,
-                authorities,
-                community_orgs,
-                signals,
-                flagged_anomaly_count,
-                data_resolution_note,
-            })
+            pg_get_territory_dossier_with_anomalies(&client, territory_id, false).await
         })
     }
 
@@ -4385,4 +4163,241 @@ impl TerritoryStorePort for PostgresCivicStore {
             super::vault_notif_fed::pg_sync_notifications_from_data(&client, territory_id).await
         })
     }
+}
+
+pub(crate) async fn pg_get_territory_dossier_with_anomalies<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+    include_anomalies: bool,
+) -> StoreResult<TerritoryDossierOut> {
+    let trow = client
+        .query_opt(
+            "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json
+             FROM territories WHERE id = $1",
+            &[&territory_id],
+        )
+        .await
+        .map_err(|e| pg_err("dossier_terr", e))?;
+    let Some(tr) = trow else {
+        return Err(StoreError::NotFound(format!(
+            "Território inexistente: {territory_id}"
+        )));
+    };
+    let territory = row_to_pg_territory(&tr)?;
+
+    let child_rows = client
+        .query(
+            "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json
+             FROM territories
+             WHERE parent_id = $1
+             ORDER BY CASE level
+                 WHEN 'rpa_or_district' THEN 1
+                 WHEN 'neighborhood' THEN 2
+                 WHEN 'census_tract' THEN 3
+                 WHEN 'custom_zone' THEN 4
+                 ELSE 5
+             END, name ASC",
+            &[&territory_id],
+        )
+        .await
+        .map_err(|e| pg_err("dossier_children", e))?;
+    let children: Vec<TerritoryOut> = child_rows
+        .iter()
+        .map(row_to_pg_territory)
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let ind_rows = client
+        .query(
+            "SELECT metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
+                    COALESCE(is_provisional, 0)::BIGINT, reference_period
+             FROM territory_indicators
+             WHERE territory_id = $1
+             ORDER BY metric_key ASC, reference_year DESC",
+            &[&territory_id],
+        )
+        .await
+        .map_err(|e| pg_err("dossier_indicators", e))?;
+    let mut indicators: Vec<TerritoryIndicatorOut> = ind_rows
+        .into_iter()
+        .map(|r| {
+            let val_x10000: i64 = r.get(1);
+            TerritoryIndicatorOut {
+                metric_key: r.get(0),
+                metric_value: (val_x10000 as f64) / 10_000.0,
+                metric_value_x10000: val_x10000,
+                unit: r.get(2),
+                reference_year: r.get(3),
+                source_name: r.get(4),
+                source_url: r.get(5),
+                is_provisional: r.get::<_, i64>(6) != 0,
+                reference_period: r.get(7),
+                aggregated_subdivisions_covered: None,
+                aggregated_subdivisions_total: None,
+                coverage_ratio_ppm: None,
+            }
+        })
+        .collect();
+
+    // Aggregate summable descendant indicators via maximal antichain at single target_year (`DEC-111`)
+    let direct_keys: HashSet<String> = indicators.iter().map(|i| i.metric_key.clone()).collect();
+    let edge_sql = format!(
+        "SELECT id, parent_id FROM territories
+         WHERE id IN ({PG_TERRITORY_SUBTREE_SQL}) AND id != $1"
+    );
+    let descendant_edges: Vec<(String, Option<String>)> = client
+        .query(&edge_sql, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("dossier_desc_edges", e))?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let desc_sql = format!(
+        "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
+                COALESCE(is_provisional, 0)::BIGINT
+         FROM territory_indicators
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+           AND territory_id != $1
+         ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
+    );
+    let raw_desc_rows: Vec<(String, String, i64, String, i64, String, Option<String>, bool)> =
+        client
+            .query(&desc_sql, &[&territory_id])
+            .await
+            .map_err(|e| pg_err("dossier_desc_indicators", e))?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                    r.get::<_, i64>(7) != 0,
+                )
+            })
+            .collect();
+    crate::territory_repo::compute_antichain_aggregated_indicators(
+        territory_id,
+        &direct_keys,
+        &descendant_edges,
+        &raw_desc_rows,
+        &mut indicators,
+    );
+
+    let fac_sql = format!(
+        "SELECT id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                managing_authority_id, name, address, lat, lon, source_name, metadata_json
+         FROM public_facilities
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+         ORDER BY facility_type ASC, name ASC"
+    );
+    let fac_rows = client
+        .query(&fac_sql, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("dossier_facilities", e))?;
+    let facilities: Vec<PublicFacilityOut> = fac_rows
+        .iter()
+        .map(row_to_pg_facility)
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let mut facilities_by_type = BTreeMap::new();
+    for f in &facilities {
+        *facilities_by_type.entry(f.facility_type.clone()).or_insert(0) += 1;
+    }
+
+    let auth_sql = format!(
+        "SELECT u.id, u.parent_unit_id, u.name, u.branch, u.unit_kind,
+                u.scope_level, u.can_receive_direct_dispatch, u.escalation_target_id,
+                u.sla_days, u.official_channels_json, u.active
+         FROM authority_units u
+         WHERE u.active = 1
+           AND EXISTS (
+               SELECT 1
+               FROM authority_territories at
+               WHERE at.authority_unit_id = u.id
+                 AND at.territory_id IN ({PG_TERRITORY_ANCESTRY_SQL})
+           )
+         ORDER BY CASE u.scope_level
+             WHEN 'sub_municipal' THEN 1
+             WHEN 'municipal' THEN 2
+             WHEN 'state' THEN 3
+             ELSE 4
+         END, u.name ASC"
+    );
+    let auth_rows = client
+        .query(&auth_sql, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("dossier_authorities", e))?;
+    let authorities: Vec<AuthorityUnitOut> = auth_rows
+        .iter()
+        .map(row_to_pg_authority)
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let org_sql = format!(
+        "SELECT id, name, territory_id, org_type, verification_status, contact_public_json, created_at, public_key_pem
+         FROM community_orgs
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+         ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC"
+    );
+    let org_rows = client
+        .query(&org_sql, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("dossier_orgs", e))?;
+    let community_orgs: Vec<CommunityOrgOut> = org_rows
+        .iter()
+        .map(row_to_pg_org)
+        .collect::<StoreResult<Vec<_>>>()?;
+
+    let anomaly_sql = format!(
+        "SELECT COUNT(*)::BIGINT FROM algedonic_signals
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+           AND trust_tier = 'flagged_anomaly'"
+    );
+    let flagged_anomaly_count: i64 = client
+        .query_one(&anomaly_sql, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("dossier_anomaly_cnt", e))?
+        .get(0);
+
+    let (signals, _) = pg_list_signals_page_filtered(
+        client,
+        Some(territory_id),
+        None,
+        None,
+        None,
+        !include_anomalies,
+        50,
+        0,
+    )
+    .await?;
+
+    let is_sub_municipal = matches!(
+        territory.level.as_str(),
+        "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+    );
+    let data_resolution_note =
+        if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
+            Some(String::from(
+                "Dados agregados no município (sem geocodificação de setor)",
+            ))
+        } else {
+            None
+        };
+
+    Ok(TerritoryDossierOut {
+        territory,
+        children,
+        indicators,
+        facilities_by_type,
+        facilities,
+        authorities,
+        community_orgs,
+        signals,
+        flagged_anomaly_count,
+        data_resolution_note,
+    })
 }

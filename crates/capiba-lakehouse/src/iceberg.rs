@@ -892,8 +892,7 @@ impl FileIcebergCatalog {
                 }
             }
 
-            let mut fav_max = 0_i64;
-            let mut unfav_max = 0_i64;
+            let mut ev_lpa_by_year: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
             // Conservador (pior caso) por ano: min(field_delivery_ppm) evita diluição de entregas críticas falhas (`DEC-024`).
             let mut ev_by_year: BTreeMap<i32, i64> = BTreeMap::new();
             let mut max_ev_year: Option<i32> = None;
@@ -913,8 +912,9 @@ impl FileIcebergCatalog {
                     if uf_code == "BR" {
                         uf_code = uf.clone();
                     }
-                    fav_max = fav_max.max((*favorable_ppm).clamp(0, SCALE));
-                    unfav_max = unfav_max.max((*unfavorable_ppm).clamp(0, SCALE));
+                    let lpa_entry = ev_lpa_by_year.entry(*valid_year).or_insert((0, 0));
+                    lpa_entry.0 = lpa_entry.0.max((*favorable_ppm).clamp(0, SCALE));
+                    lpa_entry.1 = lpa_entry.1.max((*unfavorable_ppm).clamp(0, SCALE));
                     if let Some(fd) = field_delivery_ppm {
                         let clamped = (*fd).clamp(0, SCALE);
                         ev_by_year
@@ -926,9 +926,6 @@ impl FileIcebergCatalog {
                     input_hashes.push(source_payload_sha256.clone());
                 }
             }
-
-            let lpa = AnnotatedEvidence::new(fav_max, unfav_max)
-                .unwrap_or_else(|_| AnnotatedEvidence::new(0, 0).expect("zero LPA2v"));
 
             // Elege safra encerrada (`!is_provisional`) mais recente quando existir (`45:251`),
             // preservando alertas de ruína/colapso já presentes em safra preliminar mais nova.
@@ -945,6 +942,10 @@ impl FileIcebergCatalog {
                 .or_else(|| ctr_by_year.keys().next_back().copied())
                 .or(max_ev_year)
                 .unwrap_or(2025);
+            // Janela anual estrita (`DEC-048`): LPA2v considera apenas eventos do ano `latest_year`.
+            let (fav_max, unfav_max) = ev_lpa_by_year.get(&latest_year).copied().unwrap_or((0, 0));
+            let lpa = AnnotatedEvidence::new(fav_max, unfav_max)
+                .unwrap_or_else(|_| AnnotatedEvidence::new(0, 0).expect("zero LPA2v"));
             let ex_post_min = ev_by_year.get(&latest_year).copied();
 
             // Constrói trajetória longitudinal para `capiba_stoch::core::diagnose(&Trajectory)`
@@ -2693,6 +2694,88 @@ mod tests {
         assert_eq!(mixed_traj.points[1].theta_basin_source.as_deref(), Some("direct_environmental"));
 
         let _ = std::fs::remove_dir_all(&dir_src);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gold_lpa2v_uses_only_latest_year_window() {
+        let dir = std::env::temp_dir().join(format!("capiba_iceberg_lpa_yr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cat = FileIcebergCatalog::new(dir.clone());
+
+        cat.append_silver_rows(
+            SilverTable::OfficialIndicators,
+            "PE",
+            2025,
+            &[SilverRow::OfficialIndicator {
+                territory_id: String::from("br-pe-lpa-yr"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+                reserve_i64: 100,
+                reserve_known: true,
+                is_provisional: false,
+                reference_period: None,
+                population_n: Some(50_000),
+                n_obs: 3,
+                absorbed: false,
+                theta_basin_source: None,
+                source_payload_sha256: String::from("h-ind-2025"),
+            }],
+            "prov-lpa-1",
+        )
+        .await
+        .unwrap();
+
+        // Stale 2021 contradictory event must NOT bleed into 2025 LPA2v snapshot
+        cat.append_silver_rows(
+            SilverTable::CivicEventsPublic,
+            "PE",
+            2021,
+            &[SilverRow::CivicEventPublic {
+                event_id: String::from("ev-2021-stale"),
+                territory_id: String::from("br-pe-lpa-yr"),
+                uf: String::from("PE"),
+                valid_year: 2021,
+                recorded_at: String::from("2021-12-31T00:00:00Z"),
+                favorable_ppm: 900_000,
+                unfavorable_ppm: 900_000,
+                field_delivery_ppm: Some(200_000),
+                source_payload_sha256: String::from("h-ev-2021"),
+            }],
+            "prov-lpa-2",
+        )
+        .await
+        .unwrap();
+
+        cat.append_silver_rows(
+            SilverTable::CivicEventsPublic,
+            "PE",
+            2025,
+            &[SilverRow::CivicEventPublic {
+                event_id: String::from("ev-2025-clean"),
+                territory_id: String::from("br-pe-lpa-yr"),
+                uf: String::from("PE"),
+                valid_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                favorable_ppm: 850_000,
+                unfavorable_ppm: 50_000,
+                field_delivery_ppm: Some(900_000),
+                source_payload_sha256: String::from("h-ev-2025"),
+            }],
+            "prov-lpa-3",
+        )
+        .await
+        .unwrap();
+
+        let gold = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+        assert_eq!(gold.len(), 1);
+        assert!(!gold[0].lpa_overdetermined);
+        assert_eq!(gold[0].lpa_contradiction_ppm, -100_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

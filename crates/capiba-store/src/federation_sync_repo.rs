@@ -13,6 +13,8 @@ use capiba_core::reputation::SCALE;
 use capiba_core::sha256::{sha256, sha256_hex};
 use capiba_stoch::crdt::EquivocationCertificate;
 use ed25519_dalek::{Signer, SigningKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier as PqcVerifier};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -901,6 +903,12 @@ fn apply_federated_event_inner(
             equivocation_detected = eq;
             detail = msg;
         }
+        "fork_manifest" => {
+            detail = verify_fork_manifest_payload(&payload)?;
+        }
+        "contestation_record" => {
+            detail = verify_contestation_record_payload(&payload)?;
+        }
         other => {
             return Err(StoreError::BadRequest(format!(
                 "event_type federado não suportado: '{other}'."
@@ -939,6 +947,157 @@ pub(crate) fn decode_hex32_store(hex_str: &str, label: &str) -> StoreResult<[u8;
     bytes
         .try_into()
         .map_err(|_| StoreError::BadRequest(format!("{label} deve ter exatamente 32 bytes.")))
+}
+
+#[derive(Deserialize)]
+struct FederatedForkManifestPayload {
+    fork_id: String,
+    target_id_hex: String,
+    parent_merkle_root_hex: String,
+    parent_custody_seq: u64,
+    parent_custody_seal_hash_hex: String,
+    epoch: u64,
+    reason: String,
+    delta_status_zero: bool,
+    issuer_ed25519_public_key_hex: String,
+    signature_hex: String,
+    #[serde(default)]
+    ml_dsa_65_public_key_hex: Option<String>,
+    #[serde(default)]
+    ml_dsa_65_signature_hex: Option<String>,
+}
+
+fn verify_fork_manifest_payload(payload: &Value) -> StoreResult<String> {
+    let m: FederatedForkManifestPayload = serde_json::from_value(payload.clone())?;
+    if !m.delta_status_zero {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from("ForkManifest exige delta_status_zero=true."),
+        });
+    }
+    if m.fork_id.trim().is_empty() || m.reason.trim().is_empty() {
+        return Err(StoreError::BadRequest(String::from(
+            "ForkManifest exige fork_id e reason não vazios.",
+        )));
+    }
+    let _ = decode_hex32_store(&m.target_id_hex, "target_id_hex")?;
+    let _ = decode_hex32_store(&m.parent_merkle_root_hex, "parent_merkle_root_hex")?;
+    let _ = decode_hex32_store(
+        &m.parent_custody_seal_hash_hex,
+        "parent_custody_seal_hash_hex",
+    )?;
+
+    let signing_msg = format!(
+        "capiba:fork-manifest:v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        m.fork_id,
+        m.target_id_hex.trim(),
+        m.parent_merkle_root_hex.trim(),
+        m.parent_custody_seq,
+        m.parent_custody_seal_hash_hex.trim(),
+        m.epoch,
+        m.delta_status_zero,
+        m.reason,
+    );
+    if !verify_ed25519_strict_hex(
+        &m.issuer_ed25519_public_key_hex,
+        signing_msg.as_bytes(),
+        &m.signature_hex,
+    ) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: format!(
+                "Assinatura Ed25519 inválida no ForkManifest '{}'.",
+                m.fork_id
+            ),
+        });
+    }
+
+    match (&m.ml_dsa_65_public_key_hex, &m.ml_dsa_65_signature_hex) {
+        (Some(pk_hex), Some(sig_hex)) => {
+            let pk_vec = hex::decode(pk_hex.trim()).map_err(|_| StoreError::Auth {
+                status: 401,
+                message: String::from("ml_dsa_65_public_key_hex inválido no ForkManifest."),
+            })?;
+            let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_vec.try_into().map_err(|_| StoreError::Auth {
+                status: 401,
+                message: String::from("Tamanho inválido de ml_dsa_65_public_key_hex no ForkManifest."),
+            })?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| StoreError::Auth {
+                status: 401,
+                message: String::from("Chave ML-DSA-65 inválida no ForkManifest."),
+            })?;
+            let sig_vec = hex::decode(sig_hex.trim()).map_err(|_| StoreError::Auth {
+                status: 401,
+                message: String::from("ml_dsa_65_signature_hex inválido no ForkManifest."),
+            })?;
+            let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_vec.try_into().map_err(|_| StoreError::Auth {
+                status: 401,
+                message: String::from("Tamanho inválido de ml_dsa_65_signature_hex no ForkManifest."),
+            })?;
+            if !pk.verify(signing_msg.as_bytes(), &sig_arr, b"capiba-pqc-v1") {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: format!(
+                        "Assinatura ML-DSA-65 inválida no ForkManifest '{}'.",
+                        m.fork_id
+                    ),
+                });
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Campos parciais de ML-DSA-65 rejeitados no ForkManifest."),
+            });
+        }
+    }
+
+    Ok(format!(
+        "ForkManifest '{}' (epoch={}) verificado com delta_status_zero=true e ancorado no ledger.",
+        m.fork_id, m.epoch
+    ))
+}
+
+#[derive(Deserialize)]
+struct FederatedContestationRecordPayload {
+    issuer_pk_hex: String,
+    epoch: u64,
+    target_seal_hash_hex: String,
+    delta_status_zero: bool,
+    statement: String,
+    signature_hex: String,
+}
+
+fn verify_contestation_record_payload(payload: &Value) -> StoreResult<String> {
+    const DOMAIN_CONTESTATION: &[u8] = b"stoch-host/contestation/v1";
+    let rec: FederatedContestationRecordPayload = serde_json::from_value(payload.clone())?;
+    if !rec.delta_status_zero || rec.statement.trim().is_empty() {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "ContestationRecord exige delta_status_zero=true e statement não vazio.",
+            ),
+        });
+    }
+    let _ = decode_hex32_store(&rec.issuer_pk_hex, "issuer_pk_hex")?;
+    let target_hash = decode_hex32_store(&rec.target_seal_hash_hex, "target_seal_hash_hex")?;
+    let stmt_bytes = rec.statement.as_bytes();
+    let mut msg = Vec::with_capacity(DOMAIN_CONTESTATION.len() + 40 + stmt_bytes.len());
+    msg.extend_from_slice(DOMAIN_CONTESTATION);
+    msg.extend_from_slice(&rec.epoch.to_le_bytes());
+    msg.extend_from_slice(&target_hash);
+    msg.extend_from_slice(stmt_bytes);
+    if !verify_ed25519_strict_hex(&rec.issuer_pk_hex, &msg, &rec.signature_hex) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 inválida em ContestationRecord federado."),
+        });
+    }
+    Ok(format!(
+        "ContestationRecord (epoch={}, target={}) verificado com delta_status_zero=true e ancorado.",
+        rec.epoch, rec.target_seal_hash_hex
+    ))
 }
 
 fn apply_rehab_state_event(
@@ -2552,5 +2711,141 @@ mod tests {
             )
             .expect("eq cnt b");
         assert!(eq_cnt_b >= 1);
+    }
+
+    #[test]
+    fn apply_federated_events_verifies_fork_manifest_and_contestation_record() {
+        let node_a = setup_node_db();
+        let node_b = setup_node_db();
+        let sk_a = SigningKey::from_bytes(&[41u8; 32]);
+        let pk_a = hex::encode(sk_a.verifying_key().to_bytes());
+        let trusted = vec![TrustedPeerKey {
+            node_id: String::from("node-a"),
+            ed25519_pubkey_hex: pk_a,
+        }];
+
+        // 1. Valid ForkManifest succeeds and anchors in audit_ledger
+        let fork_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let target_hex = "11".repeat(32);
+        let root_hex = "22".repeat(32);
+        let seal_hex = "33".repeat(32);
+        let fork_msg = format!(
+            "capiba:fork-manifest:v1|fork-1|{target_hex}|{root_hex}|4|{seal_hex}|100|true|Saída pacífica"
+        );
+        let fork_sig = hex::encode(fork_sk.sign(fork_msg.as_bytes()).to_bytes());
+        let valid_fork = json!({
+            "fork_id": "fork-1",
+            "target_id_hex": target_hex,
+            "parent_merkle_root_hex": root_hex,
+            "parent_custody_seq": 4,
+            "parent_custody_seal_hash_hex": seal_hex,
+            "epoch": 100,
+            "reason": "Saída pacífica",
+            "delta_status_zero": true,
+            "issuer_ed25519_public_key_hex": hex::encode(fork_sk.verifying_key().to_bytes()),
+            "signature_hex": fork_sig,
+        });
+        let ev_fork_ok = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-fork-ok")),
+                event_type: String::from("fork_manifest"),
+                entity_id: String::from("fork-1"),
+                natural_key: String::from("fork-1"),
+                payload_json: valid_fork.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq fork ok");
+        let out_fork = apply_federated_event(&node_b, &ev_fork_ok, &trusted).expect("fork ok");
+        assert!(out_fork.applied);
+        assert!(out_fork.detail.contains("ForkManifest 'fork-1'"));
+
+        // Tampered ForkManifest (delta_status_zero=false) MUST be rejected
+        let mut bad_fork = valid_fork.clone();
+        bad_fork["delta_status_zero"] = json!(false);
+        let ev_fork_bad = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-fork-bad")),
+                event_type: String::from("fork_manifest"),
+                entity_id: String::from("fork-bad"),
+                natural_key: String::from("fork-bad"),
+                payload_json: bad_fork.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq fork bad");
+        let err_fork = apply_federated_event(&node_b, &ev_fork_bad, &trusted)
+            .expect_err("delta_status_zero=false must fail");
+        assert!(matches!(err_fork, StoreError::Auth { status: 403, .. }));
+
+        // 2. Valid ContestationRecord succeeds; tampered signature fails 401
+        let cont_sk = SigningKey::from_bytes(&[43u8; 32]);
+        let cont_target = [0x99u8; 32];
+        let cont_stmt = "Subnotificação de campo documentada.";
+        let mut cont_msg = Vec::new();
+        cont_msg.extend_from_slice(b"stoch-host/contestation/v1");
+        cont_msg.extend_from_slice(&42u64.to_le_bytes());
+        cont_msg.extend_from_slice(&cont_target);
+        cont_msg.extend_from_slice(cont_stmt.as_bytes());
+        let cont_sig = hex::encode(cont_sk.sign(&cont_msg).to_bytes());
+        let valid_cont = json!({
+            "issuer_pk_hex": hex::encode(cont_sk.verifying_key().to_bytes()),
+            "epoch": 42,
+            "target_seal_hash_hex": hex::encode(cont_target),
+            "delta_status_zero": true,
+            "statement": cont_stmt,
+            "signature_hex": cont_sig,
+        });
+        let ev_cont_ok = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-cont-ok")),
+                event_type: String::from("contestation_record"),
+                entity_id: String::from("cont-1"),
+                natural_key: String::from("cont-1"),
+                payload_json: valid_cont.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq cont ok");
+        let out_cont = apply_federated_event(&node_b, &ev_cont_ok, &trusted).expect("cont ok");
+        assert!(out_cont.applied);
+        assert!(out_cont.detail.contains("ContestationRecord"));
+
+        let mut bad_cont = valid_cont.clone();
+        bad_cont["statement"] = json!("Texto adulterado");
+        let ev_cont_bad = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-cont-bad")),
+                event_type: String::from("contestation_record"),
+                entity_id: String::from("cont-bad"),
+                natural_key: String::from("cont-bad"),
+                payload_json: bad_cont.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enq cont bad");
+        let err_cont = apply_federated_event(&node_b, &ev_cont_bad, &trusted)
+            .expect_err("tampered contestation signature must fail");
+        assert!(matches!(err_cont, StoreError::Auth { status: 401, .. }));
     }
 }

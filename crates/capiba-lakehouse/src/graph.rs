@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::sql_db::{CivicSqlDb, SqlRow};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -609,20 +609,27 @@ fn parse_sanction_date_ymd(raw: &str) -> Option<String> {
     if b.len() < 10 || !b[..10].is_ascii() {
         return None;
     }
+    let all_digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
     if b[4] == b'-' && b[7] == b'-' {
         let head = &clean[..10];
-        let y: u32 = head[0..4].parse().ok()?;
+        if !all_digits(&head[0..4]) || !all_digits(&head[5..7]) || !all_digits(&head[8..10]) {
+            return None;
+        }
+        let y: i32 = head[0..4].parse().ok()?;
         let m: u32 = head[5..7].parse().ok()?;
         let d: u32 = head[8..10].parse().ok()?;
-        if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        if (1900..=2100).contains(&y) && NaiveDate::from_ymd_opt(y, m, d).is_some() {
             return Some(head.to_owned());
         }
     }
     if b[2] == b'/' && b[5] == b'/' {
+        if !all_digits(&clean[0..2]) || !all_digits(&clean[3..5]) || !all_digits(&clean[6..10]) {
+            return None;
+        }
         let d: u32 = clean[0..2].parse().ok()?;
         let m: u32 = clean[3..5].parse().ok()?;
-        let y: u32 = clean[6..10].parse().ok()?;
-        if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        let y: i32 = clean[6..10].parse().ok()?;
+        if (1900..=2100).contains(&y) && NaiveDate::from_ymd_opt(y, m, d).is_some() {
             return Some(format!("{y:04}-{m:02}-{d:02}"));
         }
     }
@@ -676,11 +683,20 @@ pub fn extract_multi_issuer_sanctions_as_of(
     cnpj: &str,
     today_ymd: &str,
 ) -> Vec<(String, String, i64)> {
+    extract_multi_issuer_sanctions_inner(meta, Some(cnpj), today_ymd)
+}
+
+fn extract_multi_issuer_sanctions_inner(
+    meta: &Value,
+    cnpj: Option<&str>,
+    today_ymd: &str,
+) -> Vec<(String, String, i64)> {
     let mut out: Vec<(String, String, i64)> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let cnpj_tag = cnpj.unwrap_or("meta");
 
     let mut push_sanction = |issuer: String, reg: String, code: String, cat: String, fine_cents: i64| {
-        let sid = format!("{}:{reg}:{code}:{cnpj}", issuer.to_ascii_lowercase());
+        let sid = format!("{}:{reg}:{code}:{cnpj_tag}", issuer.to_ascii_lowercase());
         if seen_ids.insert(sid.clone()) {
             out.push((sid, format!("{issuer} {reg} {code} ({cat})"), fine_cents.max(0)));
         }
@@ -894,7 +910,7 @@ pub fn has_active_sanction_as_of(meta: &Value, today_ymd: &str) -> bool {
     .iter()
     .any(|k| meta.get(k).and_then(Value::as_array).is_some());
     if has_array_key || meta.get("pgfn_divida_ativa").and_then(Value::as_object).is_some() {
-        return !extract_multi_issuer_sanctions_as_of(meta, "00000000000000", today_ymd).is_empty();
+        return !extract_multi_issuer_sanctions_inner(meta, None, today_ymd).is_empty();
     }
     meta.get("cgu_sanctioned").and_then(Value::as_bool) == Some(true)
         && !is_sanction_expired_or_inactive(meta, today_ymd)
@@ -1888,6 +1904,19 @@ mod tests {
         });
         assert_eq!(parse_sanction_date_ymd("2025-02-0á"), None);
         assert_eq!(parse_sanction_date_ymd("10/02/202á"), None);
+        assert_eq!(parse_sanction_date_ymd("2025-02-29"), None);
+        assert_eq!(parse_sanction_date_ymd("2025-02-31"), None);
+        assert_eq!(parse_sanction_date_ymd("2025-04-31"), None);
+        assert_eq!(parse_sanction_date_ymd("29/02/2025"), None);
+        assert_eq!(parse_sanction_date_ymd("+202-01-01"), None);
+        assert_eq!(
+            parse_sanction_date_ymd("2024-02-29"),
+            Some(String::from("2024-02-29"))
+        );
+        assert_eq!(
+            parse_sanction_date_ymd("29/02/2024"),
+            Some(String::from("2024-02-29"))
+        );
         let as_of_jan =
             extract_multi_issuer_sanctions_as_of(&utf8_and_future, "12345678000199", "2026-01-15");
         assert_eq!(

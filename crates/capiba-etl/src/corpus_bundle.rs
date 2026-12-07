@@ -208,6 +208,7 @@ pub fn export_corpus_bundle_db(
             conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
             Ok(())
         })?;
+        sanitize_exported_corpus_sqlite(&temp_vacuum_db)?;
     }
 
     let geojson_files = collect_geojson_files(static_dir)?;
@@ -1502,6 +1503,50 @@ fn copy_corpus_tables_between_dbs(
     })
 }
 
+const CORPUS_EXPORT_TABLES: &[&str] = &[
+    "policy_domains",
+    "municipalities_catalog",
+    "territories",
+    "authority_units",
+    "authority_territories",
+    "mandates",
+    "mandate_territory_votes",
+    "competence_routing_rules",
+    "territory_indicators",
+    "public_facilities",
+    "community_orgs",
+    "contractors",
+    "contractor_partners_qsa",
+    "public_contracts",
+    "contract_facilities",
+    "budget_execution_loa",
+    "parliamentary_amendments",
+    "territory_data_provenance",
+    "territory_stoch_snapshots",
+];
+
+fn sanitize_exported_corpus_sqlite(snapshot_path: &Path) -> StoreResult<()> {
+    let conn = capiba_store::db::open_connection(snapshot_path)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for tbl in tables {
+        if !CORPUS_EXPORT_TABLES.contains(&tbl.as_str()) {
+            let escaped = tbl.replace('"', "\"\"");
+            conn.execute_batch(&format!("DELETE FROM \"{escaped}\";"))?;
+        }
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON; VACUUM;")?;
+    Ok(())
+}
+
 fn export_corpus_sqlite_snapshot_from_db(src_db: &CivicSqlDb, dst_sqlite: &Path) -> StoreResult<()> {
     let dst_db = CivicSqlDb::open_sqlite(dst_sqlite)?;
     dst_db.init_schema()?;
@@ -1845,6 +1890,67 @@ mod tests {
 
         // Suppress unused json warning if needed
         let _ = json!({});
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_corpus_bundle_excludes_runtime_signals_and_pii_tables() {
+        let root = unique_tmp_dir("sanitize");
+        let src_db = root.join("src.db");
+        let src_static = root.join("src_static");
+        let bundle_dir = root.join("bundle");
+        fs::create_dir_all(&src_static).expect("mkdir static");
+
+        {
+            let conn = open_connection(&src_db).expect("open src");
+            init_schema(&conn).expect("init src");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                    ('br', NULL, 'country', 'Brasil', '76', '{}', '2026-01-01T00:00:00+00:00'),
+                    ('br-pe', 'br', 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00+00:00');
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                    ('sec-pe', 'Secretaria PE', 'executive', 'secretariat_or_ministry', 'state', 1, 15, '{}', 1, '2026-01-01T00:00:00+00:00');
+                 INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, name, source_name, metadata_json, updated_at) VALUES
+                    ('fac-secret-1', 'br-pe', 'school', 'state', 'Escola Teste', 'INEP', '{}', '2026-01-01T00:00:00+00:00');
+                 INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, facility_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, severity, summary,
+                    reporter_pseudonym_hash, trust_tier, algedonic_score_x100, created_at, updated_at
+                 ) VALUES (
+                    'sig-pii-leak', 'CAP-2026-112233445566', 'br-pe', 'fac-secret-1', 'educacao',
+                    'service_or_infrastructure_gap', 'state', 'sec-pe', 5,
+                    'Denúncia sensível não deve vazar no corpus', 'sensitive-reporter-hash-999',
+                    'logged', 500, '2026-04-05T14:23:11+00:00', '2026-04-05T14:23:11+00:00'
+                 );
+                 INSERT INTO citizen_accounts (id, email_hash, password_hash, pseudonym_salt, display_label, created_at) VALUES
+                    ('cit-1', 'email-hash-1', 'argon2-hash-1', 'salt-1', 'Cidadão 1', '2026-04-05T14:23:11+00:00');",
+            )
+            .expect("seed src with runtime pii");
+        }
+
+        export_corpus_bundle(&src_db, &src_static, &bundle_dir, None).expect("export bundle");
+
+        let zip_file = File::open(bundle_dir.join(CORPUS_BUNDLE_FILENAME)).expect("open zip");
+        let mut archive = zip::ZipArchive::new(zip_file).expect("zip archive");
+        let mut db_entry = archive.by_name(CORPUS_DB_ARCHIVE_PATH).expect("db entry");
+        let extracted_db = root.join("extracted.db");
+        let mut out_f = File::create(&extracted_db).expect("create extracted");
+        std::io::copy(&mut db_entry, &mut out_f).expect("copy db");
+
+        let exp_conn = open_connection(&extracted_db).expect("open extracted");
+        let sig_count: i64 = exp_conn
+            .query_row("SELECT COUNT(*) FROM algedonic_signals", [], |r| r.get(0))
+            .expect("count signals");
+        let cit_count: i64 = exp_conn
+            .query_row("SELECT COUNT(*) FROM citizen_accounts", [], |r| r.get(0))
+            .expect("count citizens");
+        let fac_count: i64 = exp_conn
+            .query_row("SELECT COUNT(*) FROM public_facilities", [], |r| r.get(0))
+            .expect("count facilities");
+        assert_eq!(sig_count, 0, "runtime algedonic_signals must be stripped from corpus bundle");
+        assert_eq!(cit_count, 0, "citizen_accounts must be stripped from corpus bundle");
+        assert_eq!(fac_count, 1, "curated public_facilities must be preserved");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

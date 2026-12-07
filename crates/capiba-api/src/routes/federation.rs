@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use capiba_core::ledger::GENESIS_HASH;
 use capiba_core::sha256::{sha256, sha256_hex};
 use capiba_federation::{
-    AllostaticCareLedger, BindingAxisTag, CeremonyKey, CoddStatusTag, EmergencyLease,
-    FederatedCheckpointEnvelope, FederationError, ForkManifest, FrostRound1Request,
+    AllostaticCareLedger, BindingAxisTag, CeremonyKey, CoddStatusTag, ContestationRecord,
+    EmergencyLease, FederatedCheckpointEnvelope, FederationError, ForkManifest, FrostRound1Request,
     FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
     GuardianNodeInfo, Level1Cue, LocalEmergencyController, PeerAnnouncement, RegimeTag,
     SignedEmergencyLease, SolarReading, SolarState, SuperCheckpointEnvelope,
@@ -1875,6 +1875,54 @@ pub struct FederationEventsPushReq {
     pub events: Vec<FederationOutboxEvent>,
 }
 
+#[derive(Deserialize)]
+struct ReceivedContestationWire {
+    issuer_pk_hex: String,
+    epoch: u64,
+    target_seal_hash_hex: String,
+    delta_status_zero: bool,
+    statement: String,
+    signature_hex: String,
+}
+
+fn verify_received_federated_governance_events(events: &[FederationOutboxEvent]) -> ApiResult<()> {
+    for ev in events {
+        match ev.event_type.as_str() {
+            "fork_manifest" => {
+                let manifest: ForkManifest =
+                    serde_json::from_str(&ev.payload_json).map_err(StoreError::from)?;
+                let _ = manifest.verify().map_err(federation_err_to_store)?;
+            }
+            "contestation_record" => {
+                let wire: ReceivedContestationWire =
+                    serde_json::from_str(&ev.payload_json).map_err(StoreError::from)?;
+                let issuer_pk = decode_hex_32_store(&wire.issuer_pk_hex, "issuer_pk_hex")?;
+                let target_seal_hash =
+                    decode_hex_32_store(&wire.target_seal_hash_hex, "target_seal_hash_hex")?;
+                let sig_bytes = hex::decode(wire.signature_hex.trim()).map_err(|e| {
+                    StoreError::BadRequest(format!("signature_hex hexadecimal inválido: {e}"))
+                })?;
+                let signature: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+                    StoreError::BadRequest(String::from(
+                        "signature_hex deve ter exatamente 64 bytes (128 hex).",
+                    ))
+                })?;
+                let rec = ContestationRecord {
+                    issuer_pk,
+                    epoch: wire.epoch,
+                    target_seal_hash,
+                    delta_status_zero: wire.delta_status_zero,
+                    statement: wire.statement.into_bytes(),
+                    signature,
+                };
+                rec.verify().map_err(federation_err_to_store)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/federation/events/push` (protegida por mTLS):
 /// recebe lote de eventos S2 assinados, valida assinaturas contra `federation_peers`,
 /// aplica fusão idempotente/CRDT/paraconsistente via `CivicOltpStore` e avança cursores.
@@ -1890,6 +1938,8 @@ pub async fn federation_events_push_handler(
             message: String::from("Nó ReadReplica não aceita push de escrita S2."),
         }));
     }
+
+    verify_received_federated_governance_events(&req.events)?;
 
     let batch = state
         .oltp
@@ -2733,6 +2783,153 @@ mod tests {
         .expect("list stays available during halt");
         assert_eq!(st_list_halt, StatusCode::OK);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn federation_push_verifies_fork_manifest_and_contestation_record_signatures() {
+        use capiba_store::federation_sync_repo::{
+            FederationPeerRow, NewOutboxEvent, enqueue_outbox_event, upsert_federation_peer,
+        };
+        use ed25519_dalek::Signer;
+
+        let (mut state, tmp) = make_test_state("push_fork_contestation");
+        state.mtls.mtls_required = false;
+
+        let peer_sk = SigningKey::from_bytes(&[61u8; 32]);
+        let peer_pk_hex = hex::encode(peer_sk.verifying_key().to_bytes());
+        let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+        upsert_federation_peer(
+            &conn,
+            &FederationPeerRow {
+                node_id: String::from("peer-a"),
+                base_url: String::from("https://peer-a.example"),
+                role: String::from("witness"),
+                ed25519_pubkey_hex: peer_pk_hex,
+                mtls_fingerprint: None,
+                status: String::from("active"),
+                last_seen_at: utc_now_iso(),
+            },
+        )
+        .expect("register peer");
+
+        let fork_sk = SigningKey::from_bytes(&[62u8; 32]);
+        let target_id = sha256(b"fork-receiver-test");
+        let mut manifest = ForkManifest::sign(
+            "fork-rx-1",
+            target_id,
+            hex::encode([0x22u8; 32]),
+            1,
+            [0x33u8; 32],
+            50,
+            "Divergência verificável",
+            &fork_sk,
+            Some(&[63u8; 32]),
+        )
+        .expect("sign manifest");
+
+        let valid_fork_ev = enqueue_outbox_event(
+            &conn,
+            &NewOutboxEvent {
+                origin_node_id: String::from("peer-a"),
+                event_id: Some(String::from("rx-fork-1")),
+                event_type: String::from("fork_manifest"),
+                entity_id: String::from("fork-rx-1"),
+                natural_key: String::from("fork-rx-1"),
+                payload_json: manifest.to_json().expect("json"),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&peer_sk),
+        )
+        .expect("enq valid fork");
+
+        let Json(push_ok) = federation_events_push_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(FederationEventsPushReq {
+                events: vec![valid_fork_ev],
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("valid fork push succeeds");
+        assert_eq!(push_ok["applied_count"], 1);
+
+        // Tamper ML-DSA-65 field -> receiver MUST reject before applying
+        manifest.ml_dsa_65_signature_hex = None;
+        let bad_fork_ev = enqueue_outbox_event(
+            &conn,
+            &NewOutboxEvent {
+                origin_node_id: String::from("peer-a"),
+                event_id: Some(String::from("rx-fork-bad")),
+                event_type: String::from("fork_manifest"),
+                entity_id: String::from("fork-rx-bad"),
+                natural_key: String::from("fork-rx-bad"),
+                payload_json: serde_json::to_string(&manifest).expect("json"),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&peer_sk),
+        )
+        .expect("enq bad fork");
+        let err_bad_fork = federation_events_push_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(FederationEventsPushReq {
+                events: vec![bad_fork_ev],
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect_err("partial ML-DSA-65 ForkManifest must be rejected");
+        assert!(!err_bad_fork.to_string().is_empty());
+
+        // ContestationRecord receiver verification
+        let cont_sk = SigningKey::from_bytes(&[64u8; 32]);
+        let target_seal = [0x88u8; 32];
+        let stmt = "Omissão material no fechamento de campo";
+        let payload = ContestationRecord::signing_payload(77, &target_seal, stmt.as_bytes());
+        let sig = cont_sk.sign(&payload).to_bytes();
+        let valid_cont_ev = enqueue_outbox_event(
+            &conn,
+            &NewOutboxEvent {
+                origin_node_id: String::from("peer-a"),
+                event_id: Some(String::from("rx-cont-1")),
+                event_type: String::from("contestation_record"),
+                entity_id: String::from("cont-rx-1"),
+                natural_key: String::from("cont-rx-1"),
+                payload_json: json!({
+                    "issuer_pk_hex": hex::encode(cont_sk.verifying_key().to_bytes()),
+                    "epoch": 77,
+                    "target_seal_hash_hex": hex::encode(target_seal),
+                    "delta_status_zero": true,
+                    "statement": stmt,
+                    "signature_hex": hex::encode(sig),
+                })
+                .to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&peer_sk),
+        )
+        .expect("enq cont");
+        let Json(cont_ok) = federation_events_push_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(FederationEventsPushReq {
+                events: vec![valid_cont_ev],
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("valid contestation push succeeds");
+        assert_eq!(cont_ok["applied_count"], 1);
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

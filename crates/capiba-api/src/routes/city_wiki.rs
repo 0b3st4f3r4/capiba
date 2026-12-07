@@ -1993,6 +1993,24 @@ async fn fetch_gbif_species_near(
     Some(out)
 }
 
+fn resolve_ptwiki_title_candidate(
+    wd_ptwiki_title: Option<&str>,
+    city_name: &str,
+    state_name: &str,
+    uf: &str,
+) -> String {
+    if let Some(explicit) = wd_ptwiki_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_owned();
+    }
+    if BRAZIL_STATES.iter().any(|s| {
+        s.uf.eq_ignore_ascii_case(uf.trim()) && s.capital.eq_ignore_ascii_case(city_name.trim())
+    }) {
+        city_name.trim().to_owned()
+    } else {
+        format!("{} ({})", city_name.trim(), state_name.trim())
+    }
+}
+
 async fn load_or_fetch_external_wiki(
     state: &AppState,
     info: &ResolvedWikiTerritory,
@@ -2038,24 +2056,14 @@ async fn load_or_fetch_external_wiki(
         )
     };
 
-    let ptwiki_title = wd_res
-        .as_ref()
-        .and_then(|w| w.ptwiki_title.clone())
-        .unwrap_or_else(|| {
-            if BRAZIL_STATES
-                .iter()
-                .any(|s| s.capital.eq_ignore_ascii_case(&info.city_name))
-            {
-                info.city_name.clone()
-            } else {
-                format!("{} ({})", info.city_name, info.state_name)
-            }
-        });
+    let ptwiki_title = resolve_ptwiki_title_candidate(
+        wd_res.as_ref().and_then(|w| w.ptwiki_title.as_deref()),
+        &info.city_name,
+        &info.state_name,
+        &info.uf,
+    );
 
-    let mut wiki_res = fetch_ptwiki_sections(&client, &ptwiki_title).await;
-    if wiki_res.is_none() && ptwiki_title != info.city_name {
-        wiki_res = fetch_ptwiki_sections(&client, &info.city_name).await;
-    }
+    let wiki_res = fetch_ptwiki_sections(&client, &ptwiki_title).await;
 
     let mut data = CachedExternalWikiData {
         fetched_at: now_epoch_secs(),
@@ -3085,5 +3093,29 @@ mod tests {
         );
         assert!(!metrics.contains_key("contratos_pncp_brl"));
         assert!(!metrics.contains_key("loa_autorizado_brl"));
+    }
+
+    #[test]
+    fn ptwiki_title_candidate_never_uses_bare_city_for_non_capital_homonyms() {
+        // Homônimo de capital em outra UF (Palmas/PR vs Palmas/TO) deve qualificar com estado.
+        assert_eq!(
+            resolve_ptwiki_title_candidate(None, "Palmas", "Paraná", "PR"),
+            "Palmas (Paraná)"
+        );
+        // Capital real da própria UF resolve diretamente.
+        assert_eq!(
+            resolve_ptwiki_title_candidate(None, "Palmas", "Tocantins", "TO"),
+            "Palmas"
+        );
+        // Município comum nunca cai para nome nu sem estado.
+        assert_eq!(
+            resolve_ptwiki_title_candidate(None, "Bonito", "Pernambuco", "PE"),
+            "Bonito (Pernambuco)"
+        );
+        // Título explícito do Wikidata é preservado.
+        assert_eq!(
+            resolve_ptwiki_title_candidate(Some("Bonito (Mato Grosso do Sul)"), "Bonito", "Mato Grosso do Sul", "MS"),
+            "Bonito (Mato Grosso do Sul)"
+        );
     }
 }

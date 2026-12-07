@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use capiba_core::sha256::sha256_hex;
 use capiba_etl::brazil::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality_db,
@@ -26,6 +28,8 @@ use capiba_store::territory_repo::{
     OscRehabStateOut, PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::dto::{
@@ -429,11 +433,25 @@ pub async fn list_territories_handler(
     Ok(Json(items))
 }
 
+#[derive(Deserialize, Default)]
+pub struct TerritoryDossierQuery {
+    #[serde(default)]
+    pub include_anomalies: bool,
+}
+
 pub async fn territory_dossier_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
+    Query(q): Query<TerritoryDossierQuery>,
 ) -> ApiResult<Json<Value>> {
-    let dossier = state.oltp.get_territory_dossier(&territory_id).await?;
+    let mut dossier = state.oltp.get_territory_dossier(&territory_id).await?;
+    if q.include_anomalies && dossier.flagged_anomaly_count > 0 {
+        let (all_signals, _) = state
+            .oltp
+            .list_signals_page(Some(&territory_id), None, None, None, 50, 0)
+            .await?;
+        dossier.signals = all_signals;
+    }
     let official_outcome_index = state
         .oltp
         .evaluate_official_outcome_index(Some(&territory_id))
@@ -596,17 +614,50 @@ pub async fn community_org_rehab_handler(
     Ok(Json(rehab))
 }
 
+/// Decodifica chave pública Ed25519 em hexadecimal (64 chars) ou PEM SubjectPublicKeyInfo (RFC 8410).
+fn parse_ed25519_pubkey_material(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        let clean = trimmed.to_ascii_lowercase();
+        let bytes = hex::decode(&clean).ok()?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        VerifyingKey::from_bytes(&arr).ok()?;
+        return Some(clean);
+    }
+    if trimmed.contains("BEGIN PUBLIC KEY") {
+        let b64: String = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+            .collect();
+        let der = BASE64_STANDARD.decode(b64.as_bytes()).ok()?;
+        const ED25519_SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let raw_pk: [u8; 32] = if der.len() == 44 && der.starts_with(&ED25519_SPKI_PREFIX) {
+            der[12..44].try_into().ok()?
+        } else if der.len() == 32 {
+            der.try_into().ok()?
+        } else {
+            return None;
+        };
+        VerifyingKey::from_bytes(&raw_pk).ok()?;
+        return Some(hex::encode(raw_pk));
+    }
+    None
+}
+
 fn extract_org_pubkeys(org: &CommunityOrgOut) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut push_if_hex64 = |raw: &str| {
-        let clean = raw.trim().to_ascii_lowercase();
-        if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) && !keys.contains(&clean)
+    let mut push_key = |raw: &str| {
+        if let Some(clean) = parse_ed25519_pubkey_material(raw)
+            && !keys.contains(&clean)
         {
             keys.push(clean);
         }
     };
     if let Some(ref pem) = org.public_key_pem {
-        push_if_hex64(pem);
+        push_key(pem);
     }
     for field in [
         "public_key_hex",
@@ -615,12 +666,13 @@ fn extract_org_pubkeys(org: &CommunityOrgOut) -> Vec<String> {
         "public_key_pem",
     ] {
         if let Some(s) = org.contact_public.get(field).and_then(Value::as_str) {
-            push_if_hex64(s);
+            push_key(s);
         }
     }
     keys
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_osc_governance_vote(
     state: &AppState,
     headers: &HeaderMap,
@@ -629,6 +681,7 @@ async fn authorize_osc_governance_vote(
     nonce: Option<&str>,
     sig_hex: Option<&str>,
     action: &str,
+    payload_digest: Option<&str>,
 ) -> ApiResult<Option<String>> {
     if voter_org_id.is_empty() {
         return Err(ApiError(StoreError::BadRequest(String::from(
@@ -643,20 +696,39 @@ async fn authorize_osc_governance_vote(
     let eff_nonce = nonce
         .map(str::to_owned)
         .or_else(|| header_str(headers, "x-capiba-nonce"));
-    let msg = format!(
-        "capiba:{action}:v1|{org_id}|{voter_org_id}|{}",
-        eff_nonce.as_deref().unwrap_or("")
+    let nonce_clean = eff_nonce.as_deref().unwrap_or("");
+    let bound_msg = format!(
+        "capiba:{action}:v2|{org_id}|{voter_org_id}|{}|{nonce_clean}",
+        payload_digest.unwrap_or("")
     );
+    let legacy_msg = format!("capiba:{action}:v1|{org_id}|{voter_org_id}|{nonce_clean}");
+    let strict_v2 = header_str(headers, "x-capiba-sig-version")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("v2"));
+
     if verify_operator_headers_async(
         state,
         headers,
         eff_nonce.as_deref(),
         sig_hex,
         action,
-        msg.as_bytes(),
+        bound_msg.as_bytes(),
     )
     .await?
     .is_some()
+    {
+        return Ok(None);
+    }
+    if !strict_v2
+        && verify_operator_headers_async(
+            state,
+            headers,
+            eff_nonce.as_deref(),
+            sig_hex,
+            action,
+            legacy_msg.as_bytes(),
+        )
+        .await?
+        .is_some()
     {
         return Ok(None);
     }
@@ -664,7 +736,14 @@ async fn authorize_osc_governance_vote(
     if let Some(org_pk_raw) =
         header_str(headers, "x-capiba-org-pubkey").or_else(|| header_str(headers, "x-capiba-pubkey"))
     {
-        let pk_norm = org_pk_raw.trim().to_ascii_lowercase();
+        let pk_norm = parse_ed25519_pubkey_material(&org_pk_raw).ok_or_else(|| {
+            ApiError(StoreError::Auth {
+                status: 401,
+                message: String::from(
+                    "Chave pública Ed25519 da OSC votante inválida (esperado hex 64 chars ou PEM SPKI).",
+                ),
+            })
+        })?;
         let verified_orgs = state.oltp.list_community_orgs(None, true).await?;
         let voter_org = verified_orgs
             .iter()
@@ -678,6 +757,14 @@ async fn authorize_osc_governance_vote(
                 })
             })?;
         let registered = extract_org_pubkeys(voter_org);
+        if registered.is_empty() {
+            return Err(ApiError(StoreError::Auth {
+                status: 403,
+                message: format!(
+                    "OSC votante '{voter_org_id}' não possui chave pública Ed25519 registrada para votação de governança."
+                ),
+            }));
+        }
         if !registered.iter().any(|k| k == &pk_norm) {
             return Err(ApiError(StoreError::Auth {
                 status: 403,
@@ -712,7 +799,10 @@ async fn authorize_osc_governance_vote(
                     message: String::from("Assinatura Ed25519 da OSC votante ausente."),
                 })
             })?;
-        if !verify_ed25519_strict_hex(&pk_norm, msg.as_bytes(), sig_val) {
+        let sig_valid = verify_ed25519_strict_hex(&pk_norm, bound_msg.as_bytes(), sig_val)
+            || (!strict_v2
+                && verify_ed25519_strict_hex(&pk_norm, legacy_msg.as_bytes(), sig_val));
+        if !sig_valid {
             return Err(ApiError(StoreError::Auth {
                 status: 401,
                 message: String::from("Assinatura Ed25519 da OSC votante inválida."),
@@ -776,6 +866,7 @@ pub async fn community_org_quarantine_vote_handler(
         body.nonce.as_deref(),
         body.signature_hex.as_deref(),
         "osc-quarantine",
+        Some(&digest),
     )
     .await?;
     let rehab = state
@@ -801,6 +892,7 @@ pub async fn community_org_rehab_vote_handler(
         body.nonce.as_deref(),
         body.signature_hex.as_deref(),
         "osc-rehab",
+        None,
     )
     .await?;
     let cur = state.oltp.get_osc_rehab_state(&oid).await?;
@@ -827,4 +919,208 @@ pub async fn community_org_rehab_vote_handler(
         .vote_osc_rehab_advance(&oid, &vid, server_vigil_ticks, action_nullifier.as_deref())
         .await?;
     Ok(Json(rehab))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use std::path::PathBuf;
+
+    fn make_territories_test_state(tag: &str) -> (AppState, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_terr_route_test_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let state = AppState::new_with_paths(
+            tmp.join("pub.db"),
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            tmp.join("static"),
+            web_dir,
+            String::from("test-salt"),
+            String::from("test-pepper"),
+            "test-seed-territories-unit",
+        )
+        .expect("AppState");
+        (state, tmp)
+    }
+
+    fn encode_ed25519_spki_pem(vk_bytes: &[u8; 32]) -> String {
+        const PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let mut der = Vec::with_capacity(44);
+        der.extend_from_slice(&PREFIX);
+        der.extend_from_slice(vk_bytes);
+        let b64 = BASE64_STANDARD.encode(&der);
+        format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----")
+    }
+
+    #[test]
+    fn extract_org_pubkeys_parses_ed25519_spki_pem_and_rejects_malformed() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_bytes = sk.verifying_key().to_bytes();
+        let pem = encode_ed25519_spki_pem(&pk_bytes);
+        let org = CommunityOrgOut {
+            id: String::from("org-pem"),
+            name: String::from("OSC PEM"),
+            territory_id: String::from("recife"),
+            org_type: String::from("associacao_comunitaria"),
+            verification_status: String::from("verified"),
+            public_key_pem: Some(pem),
+            contact_public: json!({}),
+            created_at: String::from("2026-01-01T00:00:00Z"),
+        };
+        let keys = extract_org_pubkeys(&org);
+        assert_eq!(keys, vec![hex::encode(pk_bytes)]);
+
+        let bad_org = CommunityOrgOut {
+            public_key_pem: Some(String::from("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----")),
+            ..org
+        };
+        assert!(extract_org_pubkeys(&bad_org).is_empty());
+    }
+
+    #[tokio::test]
+    async fn authorize_osc_vote_enforces_pem_key_registration_and_v2_payload_binding() {
+        let (state, tmp) = make_territories_test_state("osc_pem_v2");
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let pk_bytes = sk.verifying_key().to_bytes();
+        let pk_hex = hex::encode(pk_bytes);
+        let pem = encode_ed25519_spki_pem(&pk_bytes);
+
+        {
+            let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+                 INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, public_key_pem, contact_public_json, created_at) VALUES
+                    ('org-target', 'OSC Alvo', 'recife', 'associacao_comunitaria', 'verified', NULL, '{}', '2026-01-01T00:00:00Z'),
+                    ('org-nokey', 'OSC Sem Chave', 'recife', 'associacao_comunitaria', 'verified', NULL, '{}', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed orgs");
+            conn.execute(
+                "INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, public_key_pem, contact_public_json, created_at)
+                 VALUES ('org-pem', 'OSC PEM', 'recife', 'associacao_comunitaria', 'verified', ?1, '{}', '2026-01-01T00:00:00Z')",
+                rusqlite::params![pem],
+            )
+            .expect("seed org pem");
+        }
+
+        // 1. OSC without registered key gets explicit 403 error
+        let mut h_nokey = HeaderMap::new();
+        h_nokey.insert("x-capiba-pubkey", HeaderValue::from_str(&pk_hex).unwrap());
+        h_nokey.insert("x-capiba-nonce", HeaderValue::from_static("n-1"));
+        h_nokey.insert("x-capiba-signature", HeaderValue::from_static("00"));
+        let err_nokey = authorize_osc_governance_vote(
+            &state,
+            &h_nokey,
+            "org-target",
+            "org-nokey",
+            Some("n-1"),
+            None,
+            "osc-quarantine",
+            Some(&"aa".repeat(32)),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect_err("osc without key must fail");
+        assert!(err_nokey.to_string().contains("não possui chave pública Ed25519 registrada"));
+
+        // 2. PEM-registered OSC signing v2 payload-bound digest passes for matching digest,
+        //    and rejects tampered fraud_digest_hex!
+        let digest_a = "aa".repeat(32);
+        let digest_b = "bb".repeat(32);
+        let msg_v2 = format!("capiba:osc-quarantine:v2|org-target|org-pem|{digest_a}|n-v2");
+        let sig_v2 = hex::encode(sk.sign(msg_v2.as_bytes()).to_bytes());
+        let mut h_v2 = HeaderMap::new();
+        h_v2.insert("x-capiba-pubkey", HeaderValue::from_str(&pk_hex).unwrap());
+        h_v2.insert("x-capiba-nonce", HeaderValue::from_static("n-v2"));
+        h_v2.insert("x-capiba-signature", HeaderValue::from_str(&sig_v2).unwrap());
+        h_v2.insert("x-capiba-sig-version", HeaderValue::from_static("v2"));
+
+        // Tampered digest fails 401 before consuming nonce
+        let err_tamper = authorize_osc_governance_vote(
+            &state,
+            &h_v2,
+            "org-target",
+            "org-pem",
+            Some("n-v2"),
+            None,
+            "osc-quarantine",
+            Some(&digest_b),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect_err("tampered payload digest must fail");
+        assert!(matches!(err_tamper, StoreError::Auth { status: 401, .. }));
+
+        // Exact matching digest succeeds
+        authorize_osc_governance_vote(
+            &state,
+            &h_v2,
+            "org-target",
+            "org-pem",
+            Some("n-v2"),
+            None,
+            "osc-quarantine",
+            Some(&digest_a),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("v2 payload-bound PEM vote succeeds");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn territory_dossier_handler_supports_include_anomalies_opt_in() {
+        let (state, tmp) = make_territories_test_state("dossier_anom");
+        {
+            let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                    ('sec-1', 'Secretaria', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, '{}', 1, '2026-01-01T00:00:00Z');
+                 INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                    summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at
+                 ) VALUES
+                    ('sig-ok', 'CAP-2026-OK', 'recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-1', 3, 300, 'Normal', 'r1', 'logged', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('sig-an', 'CAP-2026-AN', 'recife', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-1', 5, 9900, 'Anomalia', 'r2', 'flagged_anomaly', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed dossier");
+        }
+
+        let Json(def_val) = territory_dossier_handler(
+            State(state.clone()),
+            AxumPath(String::from("recife")),
+            Query(TerritoryDossierQuery { include_anomalies: false }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("default dossier");
+        assert_eq!(def_val["flagged_anomaly_count"], 1);
+        assert_eq!(def_val["signals"].as_array().unwrap().len(), 1);
+
+        let Json(opt_val) = territory_dossier_handler(
+            State(state),
+            AxumPath(String::from("recife")),
+            Query(TerritoryDossierQuery { include_anomalies: true }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("opt-in dossier");
+        assert_eq!(opt_val["flagged_anomaly_count"], 1);
+        assert_eq!(opt_val["signals"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

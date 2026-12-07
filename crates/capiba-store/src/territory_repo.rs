@@ -241,6 +241,14 @@ pub fn get_territory_dossier(
     conn: &Connection,
     territory_id: &str,
 ) -> StoreResult<TerritoryDossierOut> {
+    get_territory_dossier_with_anomalies(conn, territory_id, false)
+}
+
+pub fn get_territory_dossier_with_anomalies(
+    conn: &Connection,
+    territory_id: &str,
+    include_anomalies: bool,
+) -> StoreResult<TerritoryDossierOut> {
     let territory: Option<TerritoryOut> = conn
         .query_row(
             "SELECT * FROM territories WHERE id = ?1",
@@ -346,8 +354,16 @@ pub fn get_territory_dossier(
     let flagged_anomaly_count: i64 =
         conn.query_row(&anomaly_sql, [territory_id], |r| r.get(0))?;
 
-    let (signals, _): (Vec<SignalSummaryOut>, i64) =
-        list_signals_page_filtered(conn, Some(territory_id), None, None, None, true, 50, 0)?;
+    let (signals, _): (Vec<SignalSummaryOut>, i64) = list_signals_page_filtered(
+        conn,
+        Some(territory_id),
+        None,
+        None,
+        None,
+        !include_anomalies,
+        50,
+        0,
+    )?;
 
     let is_sub_municipal = matches!(
         territory.level.as_str(),
@@ -2233,5 +2249,43 @@ mod tests {
         assert_eq!(pop.aggregated_subdivisions_total, Some(3));
         assert_eq!(pop.coverage_ratio_ppm, Some(666_667));
         assert!(pop.source_name.contains("Agregado parcial de 2/3 subdivisões"));
+    }
+
+    #[test]
+    fn territory_dossier_filters_flagged_anomalies_unless_opted_in() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = "2026-12-04T00:00:00Z";
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                ('mun', NULL, 'municipality', 'Recife', '2026-12-04T00:00:00Z');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                ('sec-1', 'Secretaria Teste', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, '{}', 1, '2026-12-04T00:00:00Z');
+             INSERT INTO algedonic_signals (
+                id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at
+             ) VALUES
+                ('sig-normal', 'CAP-2026-NORM', 'mun', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-1', 3, 300, 'Sinal comum', 'rep-1', 'logged', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z'),
+                ('sig-anom', 'CAP-2026-ANOM', 'mun', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'sec-1', 5, 9900, 'Anomalia rajada', 'rep-2', 'flagged_anomaly', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
+        )
+        .expect("seed dossier signals");
+        let _ = now;
+
+        let default_dossier = get_territory_dossier(&conn, "mun").expect("default dossier");
+        assert_eq!(default_dossier.flagged_anomaly_count, 1);
+        assert_eq!(default_dossier.signals.len(), 1);
+        assert_eq!(default_dossier.signals[0].id, "sig-normal");
+
+        let opt_in_dossier =
+            get_territory_dossier_with_anomalies(&conn, "mun", true).expect("opt-in dossier");
+        assert_eq!(opt_in_dossier.flagged_anomaly_count, 1);
+        assert_eq!(opt_in_dossier.signals.len(), 2);
+        assert!(
+            opt_in_dossier
+                .signals
+                .iter()
+                .any(|s| s.id == "sig-anom" && s.trust_tier == "flagged_anomaly")
+        );
     }
 }
