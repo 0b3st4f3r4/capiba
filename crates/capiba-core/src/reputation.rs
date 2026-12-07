@@ -589,6 +589,8 @@ pub struct OfficialOutcomeScore {
     pub s_vital_ppm: Option<i64>,
     pub s_epi_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
+    /// Official source provenance coverage kept strictly decoupled from `s_epi_ppm` (`EVO-B15`).
+    pub provenance_coverage_ppm: Option<i64>,
     /// Unaggregated native shortfalls against the moderate floor (`500_000` ppm) per axis (`Ch. 41 §6`).
     pub vital_shortfall_ppm: Option<i64>,
     pub epistemic_shortfall_ppm: Option<i64>,
@@ -686,10 +688,9 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         v.clamp(0, SCHOOLS_TARGET_PER_10K_YOUTH_X100)
             .saturating_mul(SCALE / SCHOOLS_TARGET_PER_10K_YOUTH_X100)
     });
-    let provenance_cov_norm = input.official_provenance_coverage_ppm.map(|v| {
-        count = count.saturating_add(1);
-        v.clamp(0, SCALE)
-    });
+    // Provenance coverage stays in the epistemic transparency channel (`provenance_coverage_ppm`)
+    // and never alters `s_epi_ppm` educational construct validity (`EVO-B15`).
+    let provenance_coverage_ppm = input.official_provenance_coverage_ppm.map(|v| v.clamp(0, SCALE));
     // `pncp_transparency_ppm` (binary 1M/None) and `cultural_sports_per_100k_x100` (sparse
     // collaborative `mapas_culturais` registry) stay in diagnostics/provenance only so they never
     // distort `s_gov_ppm` or fabricate 100% governance when LOA is absent.
@@ -710,7 +711,6 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         ideb_late_norm,
         literacy_norm,
         schools_norm,
-        provenance_cov_norm,
     ]);
     let base_gov_ppm = loa_norm;
     let s_gov_ppm = base_gov_ppm.map(|gov| gov.saturating_sub(opacity_penalty_ppm).max(0));
@@ -790,6 +790,7 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         s_vital_ppm,
         s_epi_ppm,
         s_gov_ppm,
+        provenance_coverage_ppm,
         vital_shortfall_ppm: shortfall_ppm(s_vital_ppm),
         epistemic_shortfall_ppm: shortfall_ppm(s_epi_ppm),
         governance_shortfall_ppm: shortfall_ppm(s_gov_ppm),
@@ -1290,7 +1291,23 @@ mod tests {
         assert!(low_cnes_high_sanitation.critical_vital_alert);
         assert_eq!(low_cnes_high_sanitation.binding_axis, Some("vital"));
         assert_eq!(low_cnes_high_sanitation.verdict_code, "critical_outcomes");
-        assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 7);
+        assert_eq!(low_cnes_high_sanitation.audited_metrics_count, 6);
+        assert_eq!(low_cnes_high_sanitation.provenance_coverage_ppm, Some(900_000));
+
+        // Varying API provenance coverage must never depress or inflate educational `s_epi_ppm` (`EVO-B15`).
+        let low_prov = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(80),
+            official_provenance_coverage_ppm: Some(100_000),
+            ..OfficialOutcomeInput::default()
+        });
+        let high_prov = compute_official_outcome_index(&OfficialOutcomeInput {
+            ideb_anos_iniciais_x10: Some(80),
+            official_provenance_coverage_ppm: Some(950_000),
+            ..OfficialOutcomeInput::default()
+        });
+        assert_eq!(low_prov.s_epi_ppm, high_prov.s_epi_ppm);
+        assert_eq!(low_prov.s_epi_ppm, Some(800_000));
+        assert_eq!(low_prov.provenance_coverage_ppm, Some(100_000));
 
         // Sparse cultural registry does not drag down s_gov_ppm, and binary PNCP without LOA does not fabricate 100%.
         let low_culture_keeps_loa_gov = compute_official_outcome_index(&OfficialOutcomeInput {

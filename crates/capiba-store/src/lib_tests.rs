@@ -2310,7 +2310,8 @@ fn wave1b2b_loa_materiality_truncation_mandates_solvency_dispersion_and_dossier_
     let solv = sm_oi.fiscal_solvency.as_ref().expect("fiscal solvency");
     assert_eq!(solv.capag_grade.as_deref(), Some("B"));
     assert_eq!(solv.capag_scale_kind, "ordinal");
-    assert!(solv.soft_budget_dependency_alert);
+    assert_eq!(solv.constitutional_transfers_to_rcl_pct, Some(35.0));
+    assert!(!solv.soft_budget_dependency_alert, "pure constitutional FPM/FUNDEB must not trigger discretionary alert");
     assert!(
         sm_oi.binding_axis_inconclusive,
         "overlapping bands vital [270k,370k] vs gov [250k,350k] must mark binding_axis_inconclusive, tied={:?}",
@@ -2678,7 +2679,109 @@ fn official_index_resolves_real_connector_metric_keys_and_small_births_guard() {
     assert_eq!(solv.capag_ind1_endividamento, Some(24.0));
     assert_eq!(solv.capag_ind2_savings, Some(81.0));
     assert_eq!(solv.capag_ind3_liquidity, Some(150.0));
-    assert!(solv.soft_budget_dependency_alert, "(12M + 8M) / 50M = 40% >= 30%");
+    assert_eq!(solv.constitutional_transfers_to_rcl_pct, Some(40.0));
+    assert!(
+        !solv.soft_budget_dependency_alert,
+        "FPM+FUNDEB 40% without discretionary amendments must not trigger soft_budget_dependency_alert"
+    );
+}
+
+#[test]
+fn fiscal_federalism_separates_fpm_fundeb_from_emendas_pix_alerts() {
+    use crate::official_index::evaluate_official_outcome_index;
+    let conn = setup_mini_recife();
+    conn.execute_batch(
+        "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+            ('br-pe-fed-ok', NULL, 'municipality', 'Salgueiro', '2612208', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-fed-pix', NULL, 'municipality', 'Cabo', '2602902', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z');
+         INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+            ('br-pe-fed-ok', 'capag_rcl_brl', 1000000000000, 'BRL', 2026, 'CAPAG', '2026-01-01T00:00:00Z'),
+            ('br-pe-fed-ok', 'transferencias_correntes_brl', 450000000000, 'BRL', 2025, 'SICONFI', '2026-01-01T00:00:00Z'),
+            ('br-pe-fed-ok', 'emendas_cgu_transf_especial_empenhado_brl', 10000000000, 'BRL', 2025, 'CGU', '2026-01-01T00:00:00Z'),
+            ('br-pe-fed-pix', 'capag_rcl_brl', 1000000000000, 'BRL', 2026, 'CAPAG', '2026-01-01T00:00:00Z'),
+            ('br-pe-fed-pix', 'emendas_cgu_transf_especial_empenhado_brl', 120000000000, 'BRL', 2025, 'CGU', '2026-01-01T00:00:00Z');",
+    )
+    .expect("seed fiscal test");
+
+    let oi_ok = evaluate_official_outcome_index(&conn, Some("br-pe-fed-ok"))
+        .expect("eval ok")
+        .expect("some ok");
+    let solv_ok = oi_ok.fiscal_solvency.expect("solv ok");
+    assert_eq!(solv_ok.constitutional_transfers_to_rcl_pct, Some(45.0));
+    assert_eq!(solv_ok.emendas_pix_to_rcl_pct, Some(1.0));
+    assert!(!solv_ok.soft_budget_dependency_alert);
+
+    let oi_pix = evaluate_official_outcome_index(&conn, Some("br-pe-fed-pix"))
+        .expect("eval pix")
+        .expect("some pix");
+    let solv_pix = oi_pix.fiscal_solvency.expect("solv pix");
+    assert_eq!(solv_pix.emendas_pix_to_rcl_pct, Some(12.0));
+    assert!(solv_pix.soft_budget_dependency_alert);
+}
+
+#[test]
+fn peer_group_comparability_and_sub_municipal_fallback_shield_work() {
+    use crate::comparison_repo::{compare_municipalities, get_states_overview};
+    use crate::territory_repo::get_territory_dossier;
+
+    let conn = setup_mini_recife();
+    conn.execute_batch(
+        "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+            ('br-pe', NULL, 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-p1', 'br-pe', 'municipality', 'Exu', '2605301', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-p2', 'br-pe', 'municipality', 'Bodocó', '2602001', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-p3', 'br-pe', 'municipality', 'Moreilândia', '2609501', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-big', 'br-pe', 'municipality', 'Jaboatão', '2607901', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+            ('br-pe-p1-b1', 'br-pe-p1', 'neighborhood', 'Centro Exu', NULL, '{}', '2026-01-01T00:00:00Z');
+         INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, address, lat, lon, source_name, metadata_json, updated_at) VALUES
+            ('fac-exu-1', 'br-pe-p1-b1', 'school', 'municipal', 'educacao', NULL, 'Escola Centro Exu', NULL, NULL, NULL, 'INEP', '{}', '2026-01-01T00:00:00Z');
+         INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+            ('br-pe-p1', 'populacao_total', 120000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+            ('br-pe-p1', 'ideb_anos_iniciais', 48000, 'nota', 2021, 'INEP', '2026-01-01T00:00:00Z'),
+            ('br-pe-p1', 'saneamento_adequado_pct', 550000, '%', 2022, 'SNIS', '2026-01-01T00:00:00Z'),
+            ('br-pe-p1', 'adh_gini', 5400, 'indice', 2010, 'IPEA', '2026-01-01T00:00:00Z'),
+            ('br-pe-p2', 'populacao_total', 150000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+            ('br-pe-p2', 'ideb_anos_iniciais', 52000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+            ('br-pe-p3', 'populacao_total', 110000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+            ('br-pe-p3', 'ideb_anos_iniciais', 56000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z'),
+            ('br-pe-big', 'populacao_total', 6500000000, 'hab', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+            ('br-pe-big', 'ideb_anos_iniciais', 51000, 'nota', 2023, 'INEP', '2026-01-01T00:00:00Z');",
+    )
+    .expect("seed evo-c06");
+
+    // 1. Sub-municipal neighborhood WITH facilities still emits `data_resolution_note` and marks inherited indicators `municipal_fallback = true`.
+    let bairro_dossier = get_territory_dossier(&conn, "br-pe-p1-b1").expect("bairro dossier");
+    assert_eq!(bairro_dossier.facilities.len(), 1);
+    assert!(bairro_dossier.data_resolution_note.is_some());
+    assert!(bairro_dossier.indicators.iter().any(|i| i.municipal_fallback));
+
+    // 2. Compare <20k vs >500k returns `comparability_warnings` + `peer_group` medians.
+    let cmp = compare_municipalities(&conn, &[String::from("br-pe-p1"), String::from("br-pe-big")])
+        .expect("compare");
+    assert_eq!(cmp.len(), 2);
+    assert!(!cmp[0].comparability_warnings.is_empty());
+    assert!(
+        cmp[0]
+            .comparability_warnings
+            .iter()
+            .any(|w| w.contains("<20k") && w.contains(">500k"))
+    );
+    assert!(
+        cmp[0]
+            .comparability_warnings
+            .iter()
+            .any(|w| w.contains("ideb_anos_iniciais") && w.contains("2021") && w.contains("2023"))
+    );
+    let pg = cmp[0].peer_group.as_ref().expect("peer group for <20k");
+    assert_eq!(pg.tier, "<20k");
+    assert_eq!(pg.peer_count, 3);
+    assert_eq!(pg.ideb_early_median, Some(5.2));
+
+    // 3. `get_states_overview` exposes sanitation & Gini summaries.
+    let states = get_states_overview(&conn).expect("states overview");
+    let pe = states.iter().find(|s| s.uf == "PE").expect("PE");
+    assert!(pe.sanitation_summary.is_some());
+    assert!(pe.gini_summary.is_some());
 }
 
 #[test]

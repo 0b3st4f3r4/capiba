@@ -201,7 +201,7 @@ Todo `push` em `main` e `pull_request` executa automaticamente:
 
 ## 8. Deploy do Frontend PWA via GitHub Pages (`capiba.org`)
 
-O workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) publica o frontend PWA zero-build (`web/`) no **GitHub Pages** automaticamente em todo `push` para `main` (ou manualmente via `workflow_dispatch`), montando `_site/` com `.nojekyll` e `CNAME` (`capiba.org` por padrão, sobrescrevível pela variável `CAPIBA_PAGES_CNAME`).
+O workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) publica o frontend PWA zero-build (`web/`) no **GitHub Pages** sob demanda via `workflow_dispatch` manual (o gatilho automático de `push` está comentado por padrão no workflow), montando `_site/` com `.nojekyll` e `CNAME` (`capiba.org` por padrão, sobrescrevível pela variável `CAPIBA_PAGES_CNAME`).
 
 ### 8.1 Configuração de DNS para `capiba.org`
 
@@ -298,7 +298,7 @@ Para criar ou recriar instâncias `capiba-org-*` (ex.: `capiba-org-01`) na **Mag
    - Armazena o estado remoto (`terraform.tfstate`) em um bucket do **Magalu Cloud Object Storage** (`backend "s3"`, conforme [`backend.hcl.example`](../deploy/tofu/magalu-cloud/backend.hcl.example)).
 2. **Workflow GitHub Actions ([`.github/workflows/infra-tofu.yml`](../.github/workflows/infra-tofu.yml))**:
    - Em `pull_request`, valida `tofu fmt -check`, `tofu init -backend=false` e `tofu validate`.
-   - Em `workflow_dispatch`, executa `validate`, `plan`, `apply`, `replace-vm` ou `destroy` usando o environment `production-br`.
+   - Em `workflow_dispatch`, executa `validate`, `plan`, `apply`, `replace-vm` ou `destroy` usando o environment selecionado `${{ inputs.environment }}` (`dev`, `uat`, `pre-prod`, `prod`, `replica-ne`, `guardian`).
    - **Secrets obrigatórios**: `MGC_API_KEY`, `TOFU_STATE_BUCKET`, `TOFU_STATE_ACCESS_KEY`, `TOFU_STATE_SECRET_KEY`, `CAPIBA_SALT`, `CAPIBA_SIGNING_SEED` (além de `CAPIBA_IDENTITY_PEPPER` **apenas** quando `node_role` for `primary` ou `idp`, e `MGC_SSH_PUBLIC_KEY` caso não informe `vars.MGC_SSH_KEY_NAME`).
    - **Secrets/Variables opcionais**: `CAPIBA_TRUSTED_IDP_PUBKEYS`, `CAPIBA_MTLS_ALLOWED_FINGERPRINTS`, `CAPIBA_STATIC_GEOJSON_URL`, `CAPIBA_SMTP_*` / `CAPIBA_EMAIL_WEBHOOK_*`, `CAPIBA_GOVBR_*`, `CAPIBA_LITESTREAM_S3_*`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, `CAPIBA_DOMAIN`, `CAPIBA_IMAGE`.
 3. **Renderização local de `user-data` (sem OpenTofu)**:

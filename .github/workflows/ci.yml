@@ -50,14 +50,16 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
-      - name: Validate PWA JavaScript syntax
+      - name: Validate PWA ESM/DOM/Contracts, WASM vectors & E2E syntax
         run: |
-          for f in web/app.js web/sw.js web/offline-queue.js web/js/*.js; do
-            node --check "$f"
-          done
+          node scripts/check_pwa_and_contracts.mjs
+          node --check tests/pwa-e2e/playwright.config.mjs tests/pwa-e2e/specs/pwa-e2e.spec.mjs
+
+      - name: Check Doc x Code Drift (D1-D11)
+        run: python3 scripts/check_doc_drift.py
 
       - name: Validate deploy and k3s shell scripts
-        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh deploy/vps-br/gen-mtls-certs.sh
+        run: bash -n deploy/entrypoint.sh deploy/k3s/integration-test.sh deploy/vps-br/setup.sh deploy/vps-br/render-cloud-init.sh deploy/vps-br/swap-traffic.sh deploy/vps-br/gen-mtls-certs.sh tests/pwa-e2e/start-test-server.sh
 
       - name: Lint and template Kubernetes Umbrella Helm chart
         run: |
@@ -170,9 +172,83 @@ jobs:
           cargo test -p capiba-api --features postgres --lib sql_custody -- --test-threads=1
           cargo test -p capiba-api --features postgres --test postgres_infra_e2e -- --test-threads=1
 
+  wasm-repro:
+    name: WASM Reproducibility & Vectors Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain (stable + wasm32)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Build capiba-wasm release & run tests
+        run: |
+          cargo build -p capiba-wasm --target wasm32-unknown-unknown --release
+          cargo test -p capiba-wasm
+
+      - name: Verify shipped vs built capiba_wasm.wasm & 57 vectors
+        run: |
+          node scripts/check_pwa_and_contracts.mjs
+          BUILT_SHA="$(sha256sum target/wasm32-unknown-unknown/release/capiba_wasm.wasm | awk '{print $1}')"
+          SHIPPED_SHA="$(sha256sum web/wasm/capiba_wasm.wasm | awk '{print $1}')"
+          echo "Built SHA-256:   $BUILT_SHA"
+          echo "Shipped SHA-256: $SHIPPED_SHA"
+          if [ "$BUILT_SHA" != "$SHIPPED_SHA" ]; then
+            echo "Erro: web/wasm/capiba_wasm.wasm diverge do build --release de crates/capiba-wasm." >&2
+            exit 1
+          fi
+
+  pwa-e2e:
+    name: PWA E2E & Accessibility (Playwright + axe-core)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Build capiba-api and capiba-etl binaries
+        run: cargo build -p capiba-api -p capiba-etl
+
+      - name: Install Playwright & Chromium in isolated tests/pwa-e2e
+        run: |
+          npm --prefix tests/pwa-e2e install --no-audit --no-fund
+          npx --prefix tests/pwa-e2e playwright install chromium --with-deps
+
+      - name: Run PWA E2E & WCAG Accessibility tests
+        run: npm --prefix tests/pwa-e2e run test:ci
+
+  release-gate:
+    name: Unified Onda 1 Release Gate
+    needs: [verify, postgres-parity, wasm-repro, pwa-e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI gates passed
+        run: echo "All required gates (verify, postgres-parity, wasm-repro, pwa-e2e) passed."
+
   publish-oci:
     name: Build & Push GHCR OCI Image
-    needs: [verify, postgres-parity]
+    needs: [release-gate]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:

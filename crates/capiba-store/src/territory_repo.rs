@@ -65,6 +65,10 @@ pub struct TerritoryIndicatorOut {
     pub aggregated_subdivisions_total: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_ratio_ppm: Option<i64>,
+    #[serde(default)]
+    pub municipal_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecological_scale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,11 +304,24 @@ pub fn get_territory_dossier_with_anomalies(
                 aggregated_subdivisions_covered: None,
                 aggregated_subdivisions_total: None,
                 coverage_ratio_ppm: None,
+                municipal_fallback: false,
+                ecological_scale: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let direct_indicators_empty = indicators.is_empty();
     append_aggregated_descendant_indicators(conn, territory_id, &mut indicators)?;
+
+    let is_sub_municipal = matches!(
+        territory.level.as_str(),
+        "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+    );
+    let inherited_mun_indicators = if is_sub_municipal {
+        load_inherited_municipality_indicators(conn, territory_id)?
+    } else {
+        Vec::new()
+    };
 
     let fac_sql = format!(
         "SELECT * FROM public_facilities WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
@@ -365,17 +382,13 @@ pub fn get_territory_dossier_with_anomalies(
         0,
     )?;
 
-    let is_sub_municipal = matches!(
-        territory.level.as_str(),
-        "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+    let data_resolution_note = finalize_sub_municipal_dossier_indicators(
+        &territory.level,
+        direct_indicators_empty,
+        facilities.is_empty(),
+        &mut indicators,
+        inherited_mun_indicators,
     );
-    let data_resolution_note = if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
-        Some(String::from(
-            "Dados agregados no município (sem geocodificação de setor)",
-        ))
-    } else {
-        None
-    };
 
     Ok(TerritoryDossierOut {
         territory,
@@ -2084,8 +2097,108 @@ pub(crate) fn compute_antichain_aggregated_indicators(
             aggregated_subdivisions_covered: Some(covered),
             aggregated_subdivisions_total: Some(total),
             coverage_ratio_ppm,
+            municipal_fallback: false,
+            ecological_scale: None,
         });
     }
+}
+
+/// Tags direct/aggregated indicators with `ecological_scale`, inherits missing municipal
+/// indicators onto sub-municipal dossiers with `municipal_fallback = true`, and emits a
+/// persistent anti-ecological-fallacy resolution note regardless of facility count (`EVO-C06`).
+pub(crate) fn finalize_sub_municipal_dossier_indicators(
+    territory_level: &str,
+    direct_indicators_empty: bool,
+    facilities_empty: bool,
+    indicators: &mut Vec<TerritoryIndicatorOut>,
+    inherited_municipality_indicators: Vec<TerritoryIndicatorOut>,
+) -> Option<String> {
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(indicators.len());
+    for ind in indicators.iter_mut() {
+        ind.municipal_fallback = false;
+        if ind.ecological_scale.is_none() {
+            ind.ecological_scale = Some(String::from(territory_level));
+        }
+        seen_keys.insert(ind.metric_key.clone());
+    }
+
+    let is_sub_municipal = matches!(
+        territory_level,
+        "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
+    );
+    if !is_sub_municipal {
+        return None;
+    }
+
+    for mut ind in inherited_municipality_indicators {
+        if seen_keys.insert(ind.metric_key.clone()) {
+            ind.municipal_fallback = true;
+            ind.ecological_scale = Some(String::from("municipal"));
+            indicators.push(ind);
+        }
+    }
+
+    let has_fallback = indicators.iter().any(|i| i.municipal_fallback);
+    if direct_indicators_empty && facilities_empty {
+        Some(String::from(
+            "Dados agregados no município (sem geocodificação de setor)",
+        ))
+    } else if direct_indicators_empty || has_fallback {
+        Some(String::from(
+            "Indicadores socioeconômicos/vitais herdados da escala municipal (municipal_fallback); não atribuir médias da cidade diretamente ao recorte local.",
+        ))
+    } else {
+        None
+    }
+}
+
+fn load_inherited_municipality_indicators(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<Vec<TerritoryIndicatorOut>> {
+    let mun_sql = format!(
+        "SELECT id FROM territories
+         WHERE id IN ({TERRITORY_ANCESTRY_SQL})
+           AND level = 'municipality'
+           AND id != ?1
+         LIMIT 1"
+    );
+    let Some(mun_id) = conn
+        .query_row(&mun_sql, [territory_id], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period
+         FROM territory_indicators
+         WHERE territory_id = ?1
+         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC, id DESC",
+    )?;
+    let rows = stmt
+        .query_map([&mun_id], |r| {
+            let val_x10000: i64 = r.get(1)?;
+            Ok(TerritoryIndicatorOut {
+                metric_key: r.get(0)?,
+                metric_value: (val_x10000 as f64) / 10_000.0,
+                metric_value_x10000: val_x10000,
+                unit: r.get(2)?,
+                reference_year: r.get(3)?,
+                source_name: r.get(4)?,
+                source_url: r.get(5)?,
+                is_provisional: r.get::<_, i64>(6)? != 0,
+                reference_period: r.get(7)?,
+                aggregated_subdivisions_covered: None,
+                aggregated_subdivisions_total: None,
+                coverage_ratio_ppm: None,
+                municipal_fallback: true,
+                ecological_scale: Some(String::from("municipal")),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn append_aggregated_descendant_indicators(

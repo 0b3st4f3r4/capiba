@@ -11,7 +11,8 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 ### 1.1 Saúde, Criptografia PQC, Busca Web & Assistente IA
 | Método & Rota | Descrição |
 | :--- | :--- |
-| `GET /api/health` | Status do servidor, backend OLTP (`sqlite_wal` / `postgres`), papel do nó (`CAPIBA_NODE_ROLE`) e resumo de integridade. |
+| `GET /api/health` | Status do servidor, backend OLTP (`sqlite_wal` / `postgres`), backend de custódia, papel do nó (`CAPIBA_NODE_ROLE`) e resumo de integridade. |
+| `GET /livez` · `GET /readyz` | Sondas Kubernetes de vivacidade e prontidão (`/readyz` retorna `503` durante *drain* de shutdown ou ledger inválido). |
 | `GET /api/crypto/public-key` | Chave pública híbrida pós-quântica (`ed25519+ml-dsa-65`) e `key_fingerprint_sha256` para auditoria externa. |
 | `GET /api/domains` | Lista dos 10 macrocampos orçamentários LOA (`policy_domains`, Portaria MOG nº 42/1999). |
 | `GET /api/search/web?q=...` | Proxy seguro para busca web (DuckDuckGo Instant Answer), preservando `connect-src 'self'` na CSP. |
@@ -72,6 +73,8 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/signals/{signal_id}/contest` | Contestação comunitária com evidência (dispara escalonamento automático estágio +1). |
 | `POST /api/signals/{signal_id}/escalate` | Escalonamento explícito por SLA vencido. |
 | `POST /api/signals/{signal_id}/confirm-resolution` | Confirmação comunitária em campo encerrando como `resolved_confirmed`. |
+| `POST /api/signals/{signal_id}/reopen` | Reabertura auditada de sinal encerrado quando o problema volta a ocorrer em campo. |
+| `POST /api/signals/{signal_id}/retract` | Retratação auditada preservando histórico no ledger append-only. |
 
 ### 1.5 Diagnóstico & Reputação 4D, Capital Público & Sistema 3\*
 | Método & Rota | Descrição |
@@ -103,7 +106,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/federation/peers/announce` | Anúncio/ingresso de par na topologia `HyParView`. |
 | `POST /api/federation/frost/{ceremony,dkg/init,round1,round2,super-checkpoint}` | Orquestração local e distribuída de DKG e cerimônias de limiar `FROST t-of-n` + `ML-DSA-65`. |
 | `POST /api/federation/fork-manifest` | Registro auditável de linhagem de *fork* pacífico (`ForkLocalLineage`). |
-| `POST /api/federation/emergency-lease` · `care-ledger` · `solar/reading` · `s3star/reconcile` | Contratos operacionais de emergência, cuidado alostático, telemetria solar e reconciliação CRDT `S3*`. |
+| `POST /api/federation/emergency-lease` · `care-ledger` · `solar/reading` · `s3star/reconcile` · `GET /api/federation/reopen-log` | Contratos operacionais de emergência, cuidado alostático, telemetria solar, reconciliação CRDT `S3*` e log de reaberturas federadas. |
 | `GET /api/federation/events` · `POST /api/federation/events/push` | Replicação S2 (outbox/cursor) entre nós federados (protegido por mTLS quando habilitado). |
 | `POST /api/vault/seal` · `GET /api/vault/verify/{seal_id}` | **Cofre Temporal Anti-Retaliação**: selagem de hash SHA-256 sem login/PII e verificação PQC + `CustodyLedger`. |
 | `GET /api/notifications/algedonic` | Notificações algedônicas permanentes geradas automaticamente pelas atualizações reais dos dados. |
@@ -112,7 +115,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 
 ## 2. Referência da CLI `capiba-etl`
 
-Execute via `cargo run -p capiba-etl -- <opções>` (ou diretamente com o binário `capiba-etl` em container). Se `--db-path` não for informado e `data/capiba_brasil.db` existir, ele é selecionado automaticamente.
+Execute via `cargo run -p capiba-etl -- <opções>` (ou diretamente com o binário `capiba-etl` em container). A CLI possui **77 ações leaf** distribuídas entre `FiscalAction`, `SocialAction` e `GeoAction` em [`crates/capiba-etl/src/cli/args.rs`](../crates/capiba-etl/src/cli/args.rs). Se `--db-path` não for informado e `data/capiba_brasil.db` existir, ele é selecionado automaticamente.
 
 ### 2.1 Orquestração Nacional & Ativação de Municípios
 | Comando / Flag | O que faz |
@@ -231,7 +234,7 @@ cargo check -p capiba-wasm --target wasm32-unknown-unknown
 # 2. Linter estrito sem warnings em todo o workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. Todos os testes unitários, compile_fail, conformidade e integração (inclui 17 suítes em crates/capiba-api/tests/)
+# 3. Todos os testes unitários, compile_fail, conformidade e integração (inclui 21 suítes em crates/capiba-api/tests/: 20 módulos em integration/main.rs + postgres_infra_e2e.rs)
 cargo test --workspace
 
 # 4. Sintaxe dos módulos ES nativos do PWA
@@ -246,9 +249,10 @@ helm lint deploy/helm/capiba
 helm lint deploy/helm/capiba -f deploy/helm/capiba/values-k3s.yaml
 ```
 
-As 17 suítes de integração em `crates/capiba-api/tests/` cobrem:
+As **21 suítes** de integração em `crates/capiba-api/tests/` (`20` módulos registrados em `integration/main.rs` + `postgres_infra_e2e.rs`) cobrem:
 - `auth_and_capture_guards.rs`, `auth_email_2fa_and_govbr.rs`, `unlinkable_ephemeral_pseudonym.rs` (conta cidadã, 2FA, Gov.br PKCE, passes cegos e guardas anti-captura);
 - `codd_and_leontief_reputation.rs`, `community_quorum_delta_status_zero.rs`, `state_machine_atomicity.rs` (Piso de Leontief, Codd, Decisão 2-A, anti-maquiagem e atomicidade);
 - `territory_multilayer.rs`, `city_wiki_surfaces.rs`, `hero_image_bank.rs`, `e2e_brasil.rs` (malhas multicamada, Enciclopédia Viva 3 Superfícies, Hero Bank e E2E nacional);
 - `lakehouse_and_vector_harness.rs`, `oltp_ports_and_ledger_proof.rs`, `phase4_wasm_and_pwa_contract.rs` (Lakehouse, portas OLTP, provas Merkle e contrato PWA/WASM);
-- `federation_active_client_e2e.rs`, `federation_frost_and_fork.rs`, `cybernetics_multi_instance.rs`, `temporal_vault_and_legal_packs.rs` (FROST distribuído, HyParView, Fork Pacífico, multi-instância e Cofre Temporal).
+- `federation_active_client_e2e.rs`, `federation_frost_and_fork.rs`, `cybernetics_multi_instance.rs`, `temporal_vault_and_legal_packs.rs` (FROST distribuído, HyParView, Fork Pacífico, multi-instância e Cofre Temporal);
+- Além de suítes dedicadas de `postgres_infra_e2e.rs`, resiliência/segurança, rotas estendidas e E2E PWA (`tests/pwa-e2e/`).

@@ -263,7 +263,8 @@ fn verify_llm_output_blocks_unanchored_claims_empty_claims_and_free_text() {
     assert_eq!(rep4.unverified_citations_blocked, 0);
     assert!(rep4.evidential_claims[0].verified);
     assert_ne!(rep4.verdict, "unparsable");
-    assert_eq!(rep4.three_question_filter.falsifier, "Conferência presencial na UBS.");
+    assert_ne!(rep4.three_question_filter.falsifier, "Conferência presencial na UBS.");
+    assert!(rep4.three_question_filter.falsifier.contains("Recife"));
     assert_ne!(rep4.three_question_filter.downside_asymmetry, "Sem risco.");
     assert_ne!(rep4.three_question_filter.archive_blind_spots, "Nenhuma lacuna.");
 }
@@ -772,4 +773,133 @@ fn verify_llm_output_clamps_unverified_lead_from_official_record_to_archive_gap(
     .to_string();
     let (_ans, rep) = verify_llm_output("Pergunta", &llm_json, 10, &bundle);
     assert_eq!(rep.evidential_claims[0].evidentiality, "archive_gap");
+}
+
+#[test]
+fn select_stratified_indicators_prevents_alphabetical_truncation() {
+    use capiba_store::territory_repo::TerritoryIndicatorOut;
+    use super::filter::select_stratified_indicators;
+
+    let mk = |key: &str, val: f64| TerritoryIndicatorOut {
+        metric_key: String::from(key),
+        metric_value: val,
+        metric_value_x10000: (val * 10_000.0) as i64,
+        unit: String::from("u"),
+        reference_year: 2024,
+        source_name: String::from("IBGE"),
+        source_url: None,
+        is_provisional: false,
+        reference_period: None,
+        aggregated_subdivisions_covered: None,
+        aggregated_subdivisions_total: None,
+        coverage_ratio_ppm: None,
+        municipal_fallback: false,
+        ecological_scale: None,
+    };
+
+    let indicators = vec![
+        mk("abastecimento_agua_a", 1.0),
+        mk("abastecimento_agua_b", 2.0),
+        mk("abastecimento_esgoto_c", 3.0),
+        mk("anatel_4g_cobertura", 90.0),
+        mk("aneel_tarifa_a", 10.0),
+        mk("aneel_tarifa_b", 11.0),
+        mk("aneel_tarifa_c", 12.0),
+        mk("ideb_anos_iniciais", 5.8),
+        mk("populacao_total", 125_000.0),
+        mk("renda_domiciliar_per_capita_brl", 1_450.0),
+        mk("saneamento_adequado_pct", 78.0),
+        mk("taxa_mortalidade_infantil", 11.2),
+    ];
+
+    let picked = select_stratified_indicators(&indicators);
+    let keys: HashSet<&str> = picked.iter().map(|i| i.metric_key.as_str()).collect();
+    assert!(keys.contains("populacao_total"));
+    assert!(keys.contains("renda_domiciliar_per_capita_brl"));
+    assert!(keys.contains("taxa_mortalidade_infantil"));
+    assert!(keys.contains("ideb_anos_iniciais"));
+    assert!(keys.contains("saneamento_adequado_pct"));
+    assert!(picked.len() <= 10);
+}
+
+#[test]
+fn verify_llm_output_keeps_deterministic_falsifier_and_caveats_immutable() {
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-small")),
+        territory_label: String::from("Itacuruba"),
+        context_lines: vec![
+            String::from("[OI:br-pe-small] resultado_oficial=Some(45.0)%"),
+            String::from("[GUARDRAIL:low_stability] small_population_lt_5k"),
+            String::from("[GUARDRAIL:is_truncated] fontes=cnes_datasus"),
+        ],
+        valid_ref_ids: HashSet::from([String::from("OI:br-pe-small")]),
+        sources_consulted: vec![EvidenceSourceRef {
+            ref_id: String::from("OI:br-pe-small"),
+            label: String::from("Resultado Oficial"),
+            fde: String::from(FdeState::True.as_str()),
+            sha256: None,
+        }],
+        fde_summary: FdeSummary {
+            true_count: 1,
+            false_count: 0,
+            neither_gaps: 0,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: vec![
+            String::from("Ressalva estatística: small_population_lt_5k e municipal_fallback ativos."),
+        ],
+        site_scores: [
+            Score::Missing,
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Present(700_000),
+            Score::Missing,
+        ],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 700_000,
+            upper_ppm: 700_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    seal_evidence_bundle(&mut bundle, false);
+
+    let llm_json = serde_json::json!({
+        "answer": "Resumo sintético com lastro oficial.",
+        "claims": [{
+            "text": "Dados oficiais apontam necessidade de monitoramento.",
+            "evidentiality": "official_record",
+            "source_refs": ["OI:br-pe-small"]
+        }],
+        "three_question_filter": {
+            "falsifier": "TENTATIVA_DE_SOBRESCRITA_DO_LLM"
+        }
+    })
+    .to_string();
+
+    let (_ans, rep) = verify_llm_output("Resumo", &llm_json, 12, &bundle);
+    assert!(!rep.three_question_filter.falsifier.contains("TENTATIVA_DE_SOBRESCRITA"));
+    assert!(rep.three_question_filter.falsifier.contains("Itacuruba"));
+    assert!(rep.three_question_filter.falsifier.contains("pequeno-N populacional"));
+    assert!(rep.three_question_filter.falsifier.contains("falácia ecológica"));
+    assert!(rep.three_question_filter.falsifier.contains("truncada"));
 }

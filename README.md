@@ -71,11 +71,11 @@ Todo o workspace utiliza **Rust edition 2024** com `#![forbid(unsafe_code)]` (ex
 | **`crates/capiba-stoch`** | Núcleo matemático e estocológico puro | `#![no_std]` + `alloc`, **zero deps externas**, `#![deny(clippy::float_arithmetic)]`, ponto fixo `SCALE = 1_000_000`, `CoddValue`, `Bitemporal`, `LPA2v`, lógica paraconsistente (`FdeState`), CRDTs (`RehabLattice`, `StoreCarryQueue`) e `Level1Cue` (`<= 10 bits/s`). | `MIT OR Apache-2.0` |
 | **`crates/capiba-core`** | Base de Confiança Cívica (Pure-TCB) | `#![no_std]` + `alloc`, compilável para `wasm32-unknown-unknown`. Tipos opacos `RawCpf` e `RawDeviceCoords` (doctests `compile_fail`), geometria inteira `0°..36°`, `SanitizedSummary` (ECA/LGPD), motor 4D Anti-Sombra, Divergência Financeira × Campo (`i64` centavos), Sistema 3\*, SHA-256 e Merkle. | `MIT OR Apache-2.0` |
 | **`crates/capiba-wasm`** | Verificador Zero-Trust no navegador | Porta `#![no_std]` com 7 exports WASM (`step`, `accept`, `diagnose`, `vectors_hash`, `abi_version`, `capiba_sha256`, `capiba_verify_merkle_root`) consumidos por `web/js/wasm-verifier.js` sob CSP estrita (`'wasm-unsafe-eval'`). | `MIT OR Apache-2.0` |
-| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **38 tabelas** cívicas + **8 tabelas** isoladas de identidade + **10 triggers** imutáveis, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
+| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **40 tabelas** cívicas + **9 tabelas** isoladas de identidade + **10 triggers** imutáveis, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
 | **`crates/capiba-lakehouse`** | Lakehouse Público Estocológico (Zero-PII) | 5 camadas portáteis para *Fork Pacífico*: Bronze CAS (`LocalFs` / S3), Prata/Ouro Arrow/Parquet zero-float (`Codd` 4 estados), GeoParquet + `PMTiles v3` (`HTTP 206`), grafo societário `CSR` em RAM e busca híbrida BM25 + vetorial para LLM. | `AGPL-3.0-only` |
 | **`crates/capiba-etl`** | Pipeline Nacional (`--brasil`) & Conectores | Conectores modulares por fonte oficial (`common/`, `connectors/`, `national/`, `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs`) + `offline_fixture/` isolada exclusivamente para testes sem internet. | `AGPL-3.0-only` |
 | **`crates/capiba-federation`** | Federação, Custódia `L24` e Quórum FROST | `HyParView` 2PC, DKG e assinaturas de limiar `FROST t-of-n` + co-assinatura `ML-DSA-65`, custódia bitemporal em `redb`, `AllostaticCareLedger`, `EmergencyLease`, watchdog solar e manifesto `ForkLocalLineage`. | `AGPL-3.0-only` |
-| **`crates/capiba-api`** | Servidor HTTP Axum 0.8 & PWA Zero-Build | 14 módulos de rotas (`/api/*`), hardening (`security.rs`), mTLS (`mtls.rs`), agendador interno (`scheduler.rs`), sincronização S2/FROST (`federation_client.rs`, `sync.rs`), Assistente IA multi-provedor sob `Harness` estocológico (`llm.rs`, `harness.rs`) e serving do PWA (`web/`). | `AGPL-3.0-only` |
+| **`crates/capiba-api`** | Servidor HTTP Axum 0.8 & PWA Zero-Build | 14 módulos de rotas (`/api/*`, `/livez`, `/readyz`), hardening (`security.rs`), mTLS (`mtls.rs`), agendador interno (`scheduler.rs`), sincronização S2/FROST (`federation_client.rs`, `sync.rs`), Assistente IA multi-provedor sob `Harness` estocológico (`llm.rs`, `harness/`) e serving do PWA (`web/`). | `AGPL-3.0-only` |
 
 ---
 
@@ -111,18 +111,18 @@ capiba/
 │   ├── capiba-lakehouse/                # Bronze CAS, Iceberg/Parquet zero-float, Geo/PMTiles, Grafo CSR, Vetorial Híbrido
 │   ├── capiba-etl/                      # ETL Nacional Brasil (common/, connectors/, national/, lakehouse_sync, corpus_bundle, maintenance, offline_fixture)
 │   ├── capiba-federation/               # FROST t-of-n, HyParView 2PC, redb bitemporal, solar watchdog, ForkLocalLineage
-│   └── capiba-api/                      # Servidor Axum 0.8 (routes/*, security, mtls, scheduler, federation_client, sync, harness, llm) + 19 suítes de testes
+│   └── capiba-api/                      # Servidor Axum 0.8 (routes/*, security, mtls, scheduler, federation_client, sync, harness/, llm) + 21 suítes de testes (`20` em integration/main.rs + postgres_infra_e2e)
 ├── sql/
-│   ├── schema.sql                       # Schema cívico SQLite (38 tabelas + 10 triggers imutáveis/anti-captura)
-│   ├── identity_schema.sql              # Cofre LGPD SQLite isolado (8 tabelas)
+│   ├── schema.sql                       # Schema cívico SQLite (40 tabelas + 10 triggers imutáveis/anti-captura)
+│   ├── identity_schema.sql              # Cofre LGPD SQLite isolado (9 tabelas)
 │   ├── schema_postgres.sql              # Paridade PostgreSQL 16+ (schema cívico)
 │   └── identity_schema_postgres.sql     # Paridade PostgreSQL 16+ (cofre LGPD)
 ├── web/                                 # PWA mobile-first zero-build (ES Modules nativos + WASM + CSP estrita)
 │   ├── css/                             # 01-tokens.css .. 05-a11y-utilities.css + uf-themes.css (27 UFs)
-│   ├── js/                              # 26 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
+│   ├── js/                              # 33 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, methodology, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
 │   ├── assets/hero/                     # Banco curado WebP das capitais e paisagens exclusivas por município/bioma (manifest.json)
 │   ├── wasm/capiba_wasm.wasm            # Binário WASM compilado do verificador cliente
-│   └── index.html, app.js, offline-queue.js, sw.js (capiba-shell-v63)
+│   └── index.html, app.js, offline-queue.js, sw.js (capiba-shell-v70)
 ├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/, k3s/, tofu/magalu-cloud/, vps-br/
 ├── data/                                # Banco nacional local (capiba_brasil.db), malhas GeoJSON, merkle_anchors.jsonl (gitignored)
 └── docs/                                # Documentação canônica e capturas reais (docs/assets/)
@@ -228,4 +228,4 @@ O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Co
 | **[Referência de API REST & CLI](docs/referencia-api-e-cli.md)** | Desenvolvedores e integradores | Mapa completo de endpoints `/api/*`, flags/subcomandos do `capiba-etl` e testes. |
 | **[Operação, Hardening e Deploy](docs/operacao-e-deploy.md)** | SREs e mantenedores de nós | VPS BR + Docker + Caddy + S3, OpenTofu Magalu Cloud, Helm/k3s, Canary/mTLS e Postgres 16+. |
 | **[Constituição e Modelo de Negócio](docs/constituicao-e-modelo-de-negocio.md)** | Governança, jurídico e conselhos | 4 Cláusulas Pétreas, B2Counterpower, tripartição de poderes e licença híbrida. |
-| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular (Cobogó Solar), 27 temas UF, Voz Regional, Glossário, 26 módulos ES, `capiba_wasm.wasm`, offline DTN e `sw.js`. |
+| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular (Cobogó Solar), 27 temas UF, Voz Regional, Glossário, 33 módulos ES, `capiba_wasm.wasm`, offline DTN e `sw.js` (`capiba-shell-v70`). |

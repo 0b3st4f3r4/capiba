@@ -13,8 +13,8 @@ use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
     MunicipalityComparisonItem, StateOverviewOut, assemble_municipality_comparison_item,
-    build_all_state_metric_summaries_with_years_and_totals, parse_uf_from_meta,
-    state_data_status_label,
+    attach_peer_groups_and_warnings, build_extended_state_metric_summaries_with_totals,
+    parse_uf_from_meta, state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
@@ -236,6 +236,34 @@ pub(super) async fn pg_compare_municipalities_port(store: &PostgresCivicStore, t
             facilities_count,
         ));
     }
+
+    let peer_rows: Vec<(String, String, String, i64)> = client
+        .query(
+            "SELECT m.id, COALESCE(m.parent_id, ''), latest.metric_key, latest.metric_value_x10000
+             FROM (
+                 SELECT DISTINCT ON (territory_id, metric_key)
+                        territory_id, metric_key, metric_value_x10000
+                 FROM territory_indicators
+                 WHERE metric_key IN (
+                     'populacao_total', 'ideb_anos_iniciais', 'saneamento_adequado_pct',
+                     'taxa_mortalidade_infantil', 'renda_domiciliar_per_capita_brl'
+                 )
+                 ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
+             ) latest
+             JOIN territories m ON m.id = latest.territory_id AND m.level = 'municipality'",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("compare_muns_peers", e))?
+        .into_iter()
+        .map(|r| {
+            let pid: String = r.get(1);
+            let uf = parse_uf_from_meta(None, (!pid.is_empty()).then_some(pid.as_str()));
+            (r.get(0), uf, r.get(2), r.get(3))
+        })
+        .collect();
+    attach_peer_groups_and_warnings(&mut out, &peer_rows);
+
     Ok(out)
 }
 
@@ -326,7 +354,11 @@ pub(super) async fn pg_get_states_overview_port(store: &PostgresCivicStore) -> S
                  SELECT DISTINCT ON (territory_id, metric_key)
                         territory_id, metric_key, metric_value_x10000, reference_year
                  FROM territory_indicators
-                 WHERE metric_key IN ('ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
+                 FROM territory_indicators
+                 WHERE metric_key IN (
+                     'ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl',
+                     'populacao_total', 'adh_gini', 'saneamento_adequado_pct', 'taxa_mortalidade_infantil'
+                 )
                  ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
              ) latest
              JOIN territories m ON m.id = latest.territory_id AND m.level = 'municipality'
@@ -342,8 +374,8 @@ pub(super) async fn pg_get_states_overview_port(store: &PostgresCivicStore) -> S
         .iter()
         .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(3)))
         .collect();
-    let (ideb_early_summaries, ideb_late_summaries, income_summaries) =
-        build_all_state_metric_summaries_with_years_and_totals(&ind_rows, &totals_by_state);
+    let ext_summaries =
+        build_extended_state_metric_summaries_with_totals(&ind_rows, &totals_by_state);
 
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
     let mut zero_by_state: HashMap<String, i64> = HashMap::new();
@@ -395,9 +427,12 @@ pub(super) async fn pg_get_states_overview_port(store: &PostgresCivicStore) -> S
         let total_mun: i64 = r.get(3);
         let active_mun: i64 = r.get(4);
         let uf = parse_uf_from_meta(meta_raw.as_deref(), Some(&id));
-        let ideb_early_years_summary = ideb_early_summaries.get(&id).cloned();
-        let ideb_late_years_summary = ideb_late_summaries.get(&id).cloned();
-        let per_capita_income_summary = income_summaries.get(&id).cloned();
+        let ideb_early_years_summary = ext_summaries.ideb_early.get(&id).cloned();
+        let ideb_late_years_summary = ext_summaries.ideb_late.get(&id).cloned();
+        let per_capita_income_summary = ext_summaries.income.get(&id).cloned();
+        let gini_summary = ext_summaries.gini.get(&id).cloned();
+        let sanitation_summary = ext_summaries.sanitation.get(&id).cloned();
+        let infant_mortality_summary = ext_summaries.infant_mortality.get(&id).cloned();
         let avg_ideb_early_years = ideb_early_years_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
@@ -423,6 +458,9 @@ pub(super) async fn pg_get_states_overview_port(store: &PostgresCivicStore) -> S
             ideb_early_years_summary,
             ideb_late_years_summary,
             per_capita_income_summary,
+            gini_summary,
+            sanitation_summary,
+            infant_mortality_summary,
             ingested_sources,
             entity_omissions_verified,
             measured_zero_sources,

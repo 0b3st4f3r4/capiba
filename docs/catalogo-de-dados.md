@@ -27,7 +27,7 @@
 
 ## 1. Auditoria Completa do Schema SQL (`sql/schema.sql` e `data/capiba_brasil.db`)
 
-O banco público cívico `data/capiba_brasil.db` implementa **37 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`), organizadas abaixo por domínio funcional, com contagem exata no baseline, granularidade, chave primária e chaves de junção.
+O banco público cívico `data/capiba_brasil.db` implementa **40 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations` e `custody_ledger_kv` + `10` triggers), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
 
 ### 1.1 Núcleo Territorial, Autoridades e Matriz 3D/RACI
 
@@ -105,8 +105,8 @@ O banco público cívico `data/capiba_brasil.db` implementa **37 tabelas** em `s
 | 36 | `federation_peer_cursors` | **0** | Último `seq` aplicado por par | `peer_node_id` (`TEXT`) | — |
 | 37 | `federation_applied_events` | **0** | Log idempotente de eventos S2 já aplicados | `event_id` (`TEXT`) | — |
 
-> **Bancos Isolados Complementares (fora do Lakehouse e fora das 37 tabelas públicas):**
-> - **Cofre de Identidade LGPD (`data/capiba_identity.db`, `sql/identity_schema.sql`)**: **8 tabelas** (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`), todas com **0** registros no baseline.
+> **Bancos Isolados Complementares (fora do Lakehouse e fora das 40 tabelas públicas):**
+> - **Cofre de Identidade LGPD (`data/capiba_identity.db`, `sql/identity_schema.sql`)**: **9 tabelas** (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`), todas com **0** registros no baseline.
 > - **Custódia Bitemporal (`data/capiba_custody.redb`)**: `33 KB` (banco key-value `redb` para FROST `t-of-n` e recibos bitemporais).
 
 ---
@@ -115,7 +115,7 @@ O banco público cívico `data/capiba_brasil.db` implementa **37 tabelas** em `s
 
 ### 2.1 Módulos em `crates/capiba-etl/src/connectors/` e Orquestração Nacional
 
-O diretório `crates/capiba-etl/src/connectors/` contém **18 arquivos de conectores/utilitários** (além de `mod.rs`), apoiados por `crates/capiba-etl/src/national/orchestrator.rs` e `crates/capiba-etl/src/national/city_detail.rs`:
+O diretório `crates/capiba-etl/src/connectors/` contém os conectores modulares por fonte oficial, apoiados por `crates/capiba-etl/src/national/orchestrator/` e `crates/capiba-etl/src/national/city_detail.rs`:
 
 | # | Módulo (`crates/capiba-etl/src/connectors/`) | Eixo | `source_code` Principal | Fonte / Endpoint / Dump | Tabelas Alvo | Estado & Gargalo Identificado no Código |
 | :-: | :--- | :-: | :--- | :--- | :--- | :--- |
@@ -128,18 +128,18 @@ O diretório `crates/capiba-etl/src/connectors/` contém **18 arquivos de conect
 | 7 | `suas.rs` | **B** | `censo_suas_mds` | `aplicacoes.mds.gov.br/cadsuas/` (e cache local `data/raw/suas/`) | `public_facilities`, `territory_data_provenance` | Scrape/consulta CadSUAS; `178` municípios de PE ingeridos, `314` ativos ainda `connector_pending`. |
 | 8 | `sipia.rs` | **B** | `sipia_conselhos_tutelares` | `www.sipia.gov.br/` e API `dados.gov.br` (`SIPIA-CT`) | `authority_units`, `public_facilities`, `territory_data_provenance` | `www.sipia.gov.br` retorna `HTTP 502` e `dados.gov.br` exige `DADOS_GOV_API_KEY` (`HTTP 401`); `data/raw/sipia/` vazio. |
 | 9 | `oscs.rs` | **B** | `mapa_oscs_ipea` | `mapaosc.ipea.gov.br/download/20260806_MOSC_baseDivulgacao.csv` (local `data/raw/oscs/`) | `public_facilities`, `community_orgs`, `territory_data_provenance` | **CSV local de 329 MB já presente em `data/raw/oscs/`**; só aplicado a `178` municípios de PE, faltando `314` ativos e demais UFs. |
-| 10 | `mapas_culturais.rs` | **B** | `mapas_culturais` | `mapas.cultura.gov.br/api/space/find` ou `--import-mapas-culturais <json>` | `public_facilities`, `territory_data_provenance` | **Zero registros em `territory_data_provenance`**; nunca foi executado no banco atual. |
+| 10 | `cultural_maps.rs` | **B** | `mapas_culturais` | `mapas.cultura.gov.br/api/space/find` ou `--import-mapas-culturais <json>` | `public_facilities`, `territory_data_provenance` | **Zero registros em `territory_data_provenance`**; nunca foi executado no banco atual. |
 | 11 | `ibge.rs` | **C / E** | `ibge_censo2022_detalhado`, `ibge_malhas_bairros_setores` | IBGE Agregado `9514` (`0–17`/`0–3`), Localidades (`distritos`/`subdistritos`), `Agregados_por_bairros_basico_BR_20260520.zip` | `territory_indicators`, `territories`, `territory_data_provenance` | Agregado `9514` é consultado município a município em `city_detail.rs` (não em lote `N6[all]`), causando `275` `source_unavailable` no lote offline. |
 | 12 | `outcomes.rs` | **C** | `inep_ideb_snis_sim`, `ibge_censo2022_renda_setores`, `ibge_pib_municipal_5938` | IBGE Pesquisas `40` (IDEB), `39` (SIM), `38` (PIB pc) + Agregados `10295` (Renda) e `5938` (PIB) | `territory_indicators`, `territory_data_provenance` | Agregados `10295`/`5938` cobrem 5.570 municípios em lote, mas `sync_outcomes_batch` tem flag `active_only` e os 275 offline ficaram sem IDEB/SIM. |
-| 13 | `camara.rs` | **D** | `camara_deputados_mandatos` | `dadosabertos.camara.leg.br/api/v2/deputados?idLegislatura=57` | `mandates`, `authority_units`, `territory_data_provenance` | `648` deputados ingeridos nas `27` UFs (`reference_year = 2022`). |
-| 14 | `senado.rs` | **D** | `senado_federal_mandatos` | `legis.senado.leg.br/dadosabertos/senador/lista/atual.json` | `mandates`, `authority_units`, `territory_data_provenance` | `81` senadores ingeridos nas `27` UFs (`reference_year = 2026`). |
+| 13 | `chamber_deputies.rs` | **D** | `camara_deputados_mandatos` | `dadosabertos.camara.leg.br/api/v2/deputados?idLegislatura=57` | `mandates`, `authority_units`, `territory_data_provenance` | `648` deputados ingeridos nas `27` UFs (`reference_year = 2022`). |
+| 14 | `federal_senate.rs` | **D** | `senado_federal_mandatos` | `legis.senado.leg.br/dadosabertos/senador/lista/atual.json` | `mandates`, `authority_units`, `territory_data_provenance` | `81` senadores ingeridos nas `27` UFs (`reference_year = 2026`). |
 | 15 | `tse.rs` | **D** | `tse_eleicoes_2022_est_fed`, `tse_eleicoes_2024_municipal`, `tse_eleicoes_2026_est_fed` | `cdn.tse.jus.br/estatistica/sead/odsele/{consulta_cand,votacao_candidato_munzona}` ou ZIP/CSV local | `mandates`, `mandate_territory_votes`, `authority_units`, `territory_data_provenance` | CDN do TSE bloqueado/indisponível e `data/raw/tse/` sem ZIPs de candidatos/votos — **0** prefeitos, vereadores, governadores ou votos nominais no banco. |
-| 16 | `ibge_malhas_bairros.rs` | **E** | `ibge_malhas_bairros_setores` | `geoftp.ibge.gov.br/.../censo_2022/bairros/gpkg/BR/BR_bairros_CD2022.gpkg` e GPKGs estaduais em `data/raw/ibge/` | `territories`, `data/static/municipalities/*.geojson`, `territory_data_provenance` | `1.024` municípios com malha vetorial GPKG ingerida; distritos/setores cobertos parcialmente (`14` UFs com setores em `data/raw/ibge/`). |
+| 16 | `ibge_neighborhood_geometries/` | **E** | `ibge_malhas_bairros_setores` | `geoftp.ibge.gov.br/.../censo_2022/bairros/gpkg/BR/BR_bairros_CD2022.gpkg` e GPKGs estaduais em `data/raw/ibge/` | `territories`, `data/static/municipalities/*.geojson`, `territory_data_provenance` | `1.024` municípios com malha vetorial GPKG ingerida; distritos/setores cobertos parcialmente (`14` UFs com setores em `data/raw/ibge/`). |
 | 17 | `channels.rs` | **F** | `falabr_cgu_ouvidorias`, `canais_institucionais_verificados` | Seed federal verificada (Fala.BR, MPF, DPU, TCU, MDHC/Disque 100, OuvSUS) + validação de domínios oficiais | `authority_units.official_channels_json`, `territory_data_provenance` | `br` (`8` canais) e `27` UFs (`513` canais) ingeridos; **`318` municípios ativos permanecem `connector_pending`**. |
 | 18 | `hero_bank.rs` | *Assets* | — | Wikidata / Wikimedia Commons / pt.Wikipedia | `web/assets/hero/` e `data/hero-cache/` | Utilitário de imagens hero das capitais (não grava no SQLite nem em `territory_data_provenance`). |
 
 *Orquestradores complementares em `crates/capiba-etl/src/national/`:*
-- `orchestrator.rs`: sincroniza `municipalities_catalog` (`5.571`), garante fundação nacional/estadual (`authority_units`, `competence_routing_rules`), baixa em lote IBGE Agregados `4714` (população), `4712` (domicílios), `6805` (saneamento) e `9543` (alfabetização), além das malhas estaduais `data/static/states/br-{uf}.geojson`, e coordena ativação de municípios acima de `100.000` hab. (`--activate-above-pop`).
+- `national/orchestrator/`: sincroniza `municipalities_catalog` (`5.571`), garante fundação nacional/estadual (`authority_units`, `competence_routing_rules`), baixa em lote IBGE Agregados `4714` (população), `4712` (domicílios), `6805` (saneamento) e `9543` (alfabetização), além das malhas estaduais `data/static/states/br-{uf}.geojson`, e coordena ativação de municípios acima de `100.000` hab. (`--activate-above-pop`).
 - `city_detail.rs`: executa a coleta paralela por município (`IBGE 9514`, `CNES`, `SICONFI`, `PNCP`, `TransfereGov`, `Outcomes`), extrai GeoJSON municipal da malha estadual e registra `connector_pending` para fontes de lote pendentes (`Eixo B`, `TSE`, `Eixo F`).
 
 ### 2.2 Auditoria de `crates/capiba-etl/src/lakehouse_sync.rs`
@@ -285,7 +285,7 @@ No snapshot atual, **`data/lakehouse/` não existe em disco** (`No such file or 
 
 ## 6. Novas Fontes Oficiais Integradas & Correções da Fase 2
 
-Além das correções críticas nos conectores existentes (`ibge.rs` lote `N6[all]` na Tabela `9514`, `mapas_culturais.rs` domínio `mapa.cultura.gov.br` + Codd A-mark, `siconfi.rs` ano `2024` + `RREO`/`RGF`, `cnes.rs` `/services/` + FTP Bulk `BASE_DE_DADOS_CNES_202610.ZIP` sem teto de 60, `amendments.rs` paginação bulk `limit=1000`, `outcomes.rs` série IDEB `2017–2023`, `inep.rs` Anti-Wald preservando escolas paralisadas/extintas + infra, `qsa.rs` WebDAV RFB `2026-11/` semi-join `30` ZIPs / `7,1 GB`), foram integrados os seguintes conectores novos:
+Além das correções críticas nos conectores existentes (`ibge.rs` lote `N6[all]` na Tabela `9514`, `cultural_maps.rs` domínio `mapa.cultura.gov.br` + Codd A-mark, `siconfi.rs` ano `2024` + `RREO`/`RGF`, `cnes.rs` `/services/` + FTP Bulk `BASE_DE_DADOS_CNES_202610.ZIP` sem teto de 60, `amendments.rs` paginação bulk `limit=1000`, `outcomes.rs` série IDEB `2017–2023`, `inep.rs` Anti-Wald preservando escolas paralisadas/extintas + infra, `qsa.rs` WebDAV RFB `2026-11/` semi-join `30` ZIPs / `7,1 GB`), foram integrados os seguintes conectores novos:
 
 | Fonte / Conector | Eixo | `source_code` | Origem Oficial Verificada (`HTTP 200` / FTP) | Tabela(s) Alvo & Principais Métricas | Flag CLI | Cobertura Alcançada (Pós-Rodada Final) |
 | :--- | :-: | :--- | :--- | :--- | :--- | :--- |
@@ -300,7 +300,7 @@ Além das correções críticas nos conectores existentes (`ibge.rs` lote `N6[al
 | **ANATEL Conectividade (`anatel.rs`)** | **C** | `anatel_conectividade` | `anatel.gov.br/dadosabertos/paineis_de_dados/acessos/acessos_{banda_larga_fixa,telefonia_movel}.zip` | `territory_indicators` (banda larga fixa, móvel, 4G/5G e densidades `/100hab`, viés digital $\rho_{R,Y}$) | `--sync-anatel` | `5.571` municípios `ingested`, `27.851` indicadores (`ref 2026-10`, `is_provisional=1`). |
 | **Point-in-Polygon Equipamentos (`facility_geo.rs`)** | **E/B** | — | `data/static/municipalities/*.geojson` (`1.024`) + `data/raw/ibge/*.gpkg` (`44` GPKGs / `37.036` polígonos) | Reatribuição sub-municipal de `public_facilities.territory_id` via ray-casting puro-Rust | `--sync-facility-geo` | `366.761` equipamentos checados; `84.193` reatribuídos em `986` municípios (`52.239` bairros, `18.835` distritos/RPAs, `13.119` setores). |
 
-*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` mantendo exatamente **37 tabelas** públicas: adicionadas colunas de metadata/regras estocológicas em `contractors.metadata_json`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`.)*
+*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` totalizando **40 tabelas** públicas: além das colunas estocológicas adicionadas em `contractors.metadata_json`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`, inclui `territory_stoch_snapshots`, `schema_migrations` e `custody_ledger_kv`.)*
 
 ---
 

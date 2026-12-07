@@ -29,12 +29,12 @@ flowchart LR
 
     subgraph API["4. capiba-api (Axum 0.8)"]
         SEC["security.rs + mtls.rs + CompressionLayer<br/>Brotli/Gzip · CSP + 'wasm-unsafe-eval' · HSTS · Rate-Limit"]
-        ROUTES["14 módulos de rotas + scheduler.rs + harness.rs<br/>Wiki 3 Superfícies · Cofre Temporal · IA Estocológica"]
+        ROUTES["14 módulos de rotas + scheduler.rs + harness/<br/>Wiki 3 Superfícies · Cofre Temporal · IA Estocológica"]
         SEC --> ROUTES
     end
 
     subgraph UX["5. PWA Zero-Build + capiba-wasm (web/)"]
-        PWA["css/01..05 + uf-themes.css (27 UFs) + 26 módulos ES<br/>capiba_wasm.wasm (ABI v1) · offline-queue.js · sw.js (v63)"]
+        PWA["css/01..05 + uf-themes.css (27 UFs) + 33 módulos ES<br/>capiba_wasm.wasm (ABI v1) · offline-queue.js · sw.js (capiba-shell-v70)"]
     end
 
     CON --> STORE
@@ -49,7 +49,7 @@ flowchart LR
 ### Princípios Arquiteturais Invioláveis
 
 - **Segurança por construção**: `#![forbid(unsafe_code)]` em todo o código de aplicação e núcleo (`capiba-wasm/src/abi.rs` concentra e isola a única fronteira FFI linear para WebAssembly, verificada em runtime por `boundary_tests`); tipos opacos `RawCpf` e `RawDeviceCoords` sem `Debug`, `Display`, `Clone` ou `Serialize` (verificados por doctests `compile_fail`); `SanitizedSummary` com construtor privado impondo guardrail ECA/LGPD antes de qualquer persistência.
-- **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (8 tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`38` tabelas) nem para o Lakehouse.
+- **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (`9` tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`40` tabelas) nem para o Lakehouse.
 - **Determinismo e aritmética inteira**: zero ponto flutuante (`#![deny(clippy::float_arithmetic)]`) no núcleo TCB (`capiba-stoch` + `capiba-core`) e nas camadas Prata/Ouro do Lakehouse, usando ponto fixo `SCALE = 1_000_000` (ppm), valores monetários em centavos inteiros (`i64`) e semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`).
 - **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico normativo; compressão HTTP **Brotli/Gzip** (`tower-http::CompressionLayer`) no `capiba-api`, assets em WebP, Modo Eco (respeito a `saveData`/conexão 2G sem baixar fotos), integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream (ou PostgreSQL 16+ opcional).
 - **Zero Dado Sintético em Produção**: cada dimensão só é pontuada com base em dados oficiais primários carimbados em `territory_data_provenance` (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`). A fixture `offline_fixture/` existe apenas para testes determinísticos locais sem rede e não é executada pela CLI nem pelo `--brasil`.
@@ -83,8 +83,8 @@ Expõe exatamente **7 exports lineares** (`step`, `accept`, `diagnose`, `vectors
 ### 2.3 `crates/capiba-store` — Persistência OLTP Poliglota, Cofre LGPD & PQC
 
 Opera sobre **SQLite WAL** (`bundled`, padrão) ou **PostgreSQL 16+** (`--features postgres`), por meio dos traits `CivicOltpStore` e `IdentityVaultStore` (`ports.rs`, `sqlite_adapter.rs`, `postgres_adapter.rs`, `conformance.rs`):
-- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **38 tabelas** + **10 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`).
-- **Cofre LGPD Isolado (`sql/identity_schema.sql` / `identity_schema_postgres.sql`)**: **8 tabelas** fisicamente separadas (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`).
+- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **40 tabelas** + **10 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`, `schema_migrations`, `custody_ledger_kv`).
+- **Cofre LGPD Isolado (`sql/identity_schema.sql` / `identity_schema_postgres.sql`)**: **9 tabelas** fisicamente separadas (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`).
 - **Segurança & PQC (`pqc.rs`, `auth_repo.rs`, `vault_repo.rs`)**: senhas com **Argon2id**, CPF somente como `HMAC-SHA256`, 2FA OTP por e-mail, Gov.br OIDC PKCE, passes territoriais cegos, Cofre Temporal Anti-Retaliação (`temporal_vault_seals`) e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`).
 - **Repositórios Modulares**: `db.rs`, `error.rs`, `reputation_repo.rs` (Diagnóstico 4D Anti-Goodhart e snapshots estocológicos `territory_stoch_snapshots`), `official_index.rs`, `comparison_repo.rs`, `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs`, `ledger_repo.rs`, `notifications_repo.rs` e `federation_sync_repo.rs`.
 
@@ -97,17 +97,17 @@ Opera sobre **SQLite WAL** (`bundled`, padrão) ou **PostgreSQL 16+** (`--featur
 
 Organizado por responsabilidade técnica e por fonte oficial primária (`--brasil`, `--sync-*`, `--import-*`, `--sync-lakehouse`, `--export-corpus-bundle`, `--apply-corpus-bundle`, subcomandos `purge-synthetic`, `migrate-identity`, `sync-tse-dump`, `re-enrich-offline`, `sync-hero-bank`):
 
-- `common/`: `http.rs`, `hash.rs`, `csv.rs`, `bairro_match.rs` e `provenance.rs`.
-- `connectors/`: `ibge.rs`, `ibge_malhas_bairros.rs`, `siconfi.rs`, `pncp.rs`, `qsa.rs`, `amendments.rs`, `cnes.rs`, `suas.rs`, `oscs.rs`, `inep.rs`, `sipia.rs`, `mapas_culturais.rs`, `senado.rs`, `camara.rs`, `tse.rs`, `outcomes.rs`, `channels.rs` e `hero_bank.rs`.
-- `national/`: `orchestrator.rs` e `city_detail.rs`.
+- `common/`: `http.rs`, `hash.rs`, `csv.rs`, `neighborhood_match.rs` e `provenance.rs`.
+- `connectors/`: `ibge.rs`, `ibge_neighborhood_geometries/`, `siconfi.rs`, `pncp.rs`, `qsa.rs`, `amendments.rs`, `cnes.rs`, `suas.rs`, `oscs.rs`, `inep.rs`, `sipia.rs`, `cultural_maps.rs`, `federal_senate.rs`, `chamber_deputies.rs`, `tse.rs`, `outcomes.rs`, `channels.rs` e `hero_bank.rs` (com `54` conectores modulares ativos).
+- `national/`: `national/orchestrator/` e `city_detail.rs`.
 - `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs` e `offline_fixture/` (exclusivo para testes sem rede).
 
 ### 2.6 `crates/capiba-api` — Servidor HTTP Axum 0.8 Modular
 
 - `lib.rs`, `main.rs`, `state.rs`, `error.rs`, `dto.rs`: composição do `Router`, execução assíncrona via `CivicOltpStore`, `IdentityVaultStore` e `CivicSqlDb` (zero `run_db` nas rotas), tradução de `ApiError` (`422` ECA/LGPD, `403` elegibilidade territorial, `429` rate-limit) e shutdown gracioso com `PRAGMA wal_checkpoint(TRUNCATE)` em modo SQLite.
-- `routes/` (14 módulos): `health.rs`, `search.rs`, `auth.rs`, `territories.rs`, `city_wiki.rs` (Enciclopédia Viva nas 3 Superfícies), `hero_image.rs`, `signals.rs`, `reputation.rs`, `capital.rs`, `ledger.rs`, `lakehouse.rs`, `federation.rs`, `vault.rs` e `notifications.rs`.
+- `routes/` (14 módulos): `health.rs`, `search.rs`, `auth.rs`, `territories.rs`, `routes/city_wiki/` (Enciclopédia Viva nas 3 Superfícies), `hero_image.rs`, `routes/signals/`, `reputation.rs`, `capital.rs`, `ledger.rs`, `lakehouse.rs`, `routes/federation/`, `vault.rs` e `notifications.rs`.
 - `security.rs` & `mtls.rs`: CSP estrita com `'wasm-unsafe-eval'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, HSTS condicional, CORS explícito, rate-limiting por IP, guarda `read_replica` e validação mTLS por fingerprint SHA-256.
-- `llm.rs` & `harness.rs`: proxy multi-provedor (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio) acoplado ao Harness Estocológico `stochology-v1` com verificação de citações e `NoGroundedEvidence`.
+- `llm.rs` & `harness/`: proxy multi-provedor (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio) acoplado ao Harness Estocológico `stochology-v1` com seleção estratificada, `falsifier` imutável, verificação de citações e `NoGroundedEvidence`.
 - `scheduler.rs`, `federation_client.rs` & `sync.rs`: jobs periódicos de QSA/Lakehouse, âncoras Merkle PQC em JSONL, polling solar/alostático, replicação S2 e cerimônias FROST distribuídas.
 
 ---
@@ -258,12 +258,12 @@ Todos os valores financeiros são persistidos em **centavos inteiros (`i64`)** n
 Interface mobile-first servida diretamente pelo `capiba-api` sem bundler, transpilador ou dependência externa de runtime, usando **ES Modules nativos**, **WASM Zero-Trust** e **conformidade total com a CSP estrita**:
 
 - **Orquestrador fino & Estilos Modulares**: `web/app.js` conecta callbacks de navegação e listeners globais; estilos divididos em `web/css/01-tokens.css` .. `05-a11y-utilities.css` + `web/uf-themes.css` (27 temas estaduais × claro/escuro/contraste).
-- **26 Módulos ES em `web/js/`**:
-  - Base compartilhada: `state.js`, `format.js` (inclui notação matemática `<sub>`/`<sup>` via `formatMathHtml`), `api.js`, `runtime-config.js`, `uf-theme.js`, `regional-voice.js` (divisões territoriais reais, saudação solar e variações regionais alinhadas ao VOLP), `glossary.js` (Glossário em Linguagem Simples via HTML Popover API nativo + botões flutuantes `?` / Voltar ao topo), `logo-theme.js`, `accessibility.js` (inclui Modo Explicativo, Voz Regional e Modo Eco).
-  - Autenticação, Criptografia & Omnibox: `auth.js`, `device-crypto.js`, `pass-broker.js`, `omnibox.js`, `notifications.js`.
-  - Território & Enciclopédia Viva: `territory.js` (mapa multicamada RPA/Subprefeitura/Região Administrativa/Distrito/Bairro/Rural, Resumo em 30s, Meus Lugares em `localStorage`, proveniência dos 6 eixos), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, curadoria WebP, paisagem exclusiva + contorno geográfico IBGE por cidade, e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador).
-  - Controle Social, Capital & Auditoria: `signals.js`, `reputation.js` (Diagnóstico 4D Anti-Goodhart), `capital.js`, `curation.js`, `vault.js` (Cofre Temporal Pré-Retaliação 100% local), `federation.js` e `wasm-verifier.js` (consome `web/wasm/capiba_wasm.wasm` para verificar hash-chain, raízes de Merkle e paridade matemática).
+- **33 Módulos ES em `web/js/`**:
+  - Base compartilhada: `state.js`, `format.js` (inclui notação matemática `<sub>`/`<sup>` via `formatMathHtml`), `api.js`, `runtime-config.js`, `uf-theme.js`, `regional-voice.js` (divisões territoriais reais, saudação solar e variações regionais alinhadas ao VOLP), `glossary.js` (Glossário em Linguagem Simples via HTML Popover API nativo + botões flutuantes `?` / Voltar ao topo), `methodology.js` (fichas metodológicas e alertas de subnotificação inversa/falácia ecológica), `logo-theme.js`, `accessibility.js` (inclui Modo Explicativo, Voz Regional e Modo Eco).
+  - Autenticação, Criptografia & Omnibox: `auth.js`, `device-crypto.js`, `pass-broker.js`, `pass-broker-page.js`, `omnibox.js`, `omnibox-ai.js`, `notifications.js`.
+  - Território & Enciclopédia Viva: `territory.js`, `territory-map.js`, `territory-dossier.js` (mapa multicamada RPA/Subprefeitura/Região Administrativa/Distrito/Bairro/Rural, Resumo em 30s, Meus Lugares em `localStorage`, proveniência dos 6 eixos e selo `municipal_fallback`), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, curadoria WebP, paisagem exclusiva + contorno geográfico IBGE por cidade, e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador com grupos de pares).
+  - Controle Social, Capital & Auditoria: `signals.js`, `reputation.js` (Diagnóstico 4D Anti-Goodhart), `capital.js`, `curation.js`, `curation-dispatch.js`, `vault.js` (Cofre Temporal Pré-Retaliação 100% local), `federation.js`, `wasm-verifier.js` e `wasm-fallback.js` (consome `web/wasm/capiba_wasm.wasm` para verificar hash-chain, raízes de Merkle e paridade matemática).
 - **Offline-first sem PII (`web/offline-queue.js` + `web/sw.js`)**:
   - `offline-queue.js` persiste rascunhos pendentes em IndexedDB (fila DTN store-carry-forward com alerta de saturação tipo Kingman) sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
-  - `sw.js` (`capiba-shell-v63`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
+  - `sw.js` (`capiba-shell-v70`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
 - **Segurança no cliente**: CSP `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'`, zero `<script>` inline, zero handlers HTML `on*=`, zero `eval`/`Function` JS e uso obrigatório de `escapeHtml` em todo dado dinâmico renderizado.

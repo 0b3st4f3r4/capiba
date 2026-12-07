@@ -64,7 +64,8 @@ pub fn build_stochological_system_prompt(
          2. Nunca invente números, contratos, escolas ou estatísticas. Use SOMENTE os ref_ids listados abaixo.\n\
          3. Ausência de fonte ('neither') NÃO é zero. Conflitos ('both') devem ser expostos sem suavização por média.\n\
          4. Nunca dê ordens vinculantes nem peça PII/CPF/GPS.\n\
-         5. Responda preferencialmente em JSON válido no formato:\n\
+         5. Preserve obrigatoriamente as ressalvas metodológicas ativas no contexto (`small_population_lt_5k`, `small_live_births_lt_100`, `municipal_fallback`, `is_truncated`) e alerte para subnotificação inversa em canais de ouvidoria/algedonia.\n\
+         6. Responda preferencialmente em JSON válido no formato:\n\
          {{\"answer\":\"...\",\"claims\":[{{\"text\":\"...\",\"evidentiality\":\"official_record|community_signal|contested_both|archive_gap|deduction\",\"source_refs\":[\"REF_ID\"]}}],\"three_question_filter\":{{\"falsifier\":\"...\"}},\"reversible_options\":[\"...\"]}}\n\n\
          REGISTROS VERIFICADOS DO BANCO:\n{evidence_block}\n\n\
          LACUNAS (NEITHER): {gaps_block}\n\
@@ -88,6 +89,7 @@ struct LlmClaimIn {
     source_refs: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct LlmFilterIn {
     #[serde(default)]
@@ -140,10 +142,29 @@ fn default_three_question_filter(bundle: &EvidenceBundle) -> ThreeQuestionFilter
             DEFAULT_BAND_WIDTH_PPM
         )
     };
+    let caveat_tags: Vec<&str> = [
+        ("small_population_lt_5k", "pequeno-N populacional (<5 mil hab.)"),
+        ("small_live_births_lt_100", "pequeno-N de nascidos vivos (<100)"),
+        ("municipal_fallback", "herança de escala municipal (evitar falácia ecológica)"),
+        ("is_truncated", "amostra oficial truncada (is_truncated=1)"),
+    ]
+    .into_iter()
+    .filter_map(|(tag, label)| {
+        let mentioned = bundle.archive_gaps.iter().any(|g| g.contains(tag))
+            || bundle.context_lines.iter().any(|l| l.contains(tag));
+        mentioned.then_some(label)
+    })
+    .collect();
+    let caveat_suffix = if caveat_tags.is_empty() {
+        String::new()
+    } else {
+        format!(" Ressalvas metodológicas preservadas: {}.", caveat_tags.join("; "))
+    };
     ThreeQuestionFilter {
         falsifier: format!(
-            "Vistoria presencial comunitária ou atualização oficial primária que contradiga os registros de {}.",
-            bundle.territory_label
+            "Vistoria presencial comunitária ou atualização oficial primária que contradiga os registros de {}.{}",
+            bundle.territory_label,
+            caveat_suffix
         ),
         downside_asymmetry: asymmetry,
         archive_blind_spots: blind_spots,
@@ -166,7 +187,7 @@ pub fn verify_llm_output(
     let mut unverified_citations_blocked = 0usize;
     let mut evidential_claims = Vec::new();
     let mut reversible_options = Vec::new();
-    let mut filter = default_three_question_filter(bundle);
+    let filter = default_three_question_filter(bundle);
 
     let answer_text = if let Some(structured) = parsed_json {
         let cleaned_answer = structured.answer.trim().to_owned();
@@ -275,12 +296,9 @@ pub fn verify_llm_output(
             });
         }
 
-        if let Some(f) = structured.three_question_filter
-            && !f.falsifier.trim().is_empty()
-        {
-            filter.falsifier = f.falsifier.trim().to_owned();
-        }
-        // Keep deterministic `downside_asymmetry` and `archive_blind_spots` immutable against LLM output.
+        // Keep deterministic `falsifier`, `downside_asymmetry`, and `archive_blind_spots`
+        // immutable against LLM output (`EVO-B16`).
+        let _ignored_llm_filter = structured.three_question_filter;
         reversible_options = structured
             .reversible_options
             .into_iter()

@@ -28,6 +28,7 @@ import {
 import { apiRequest, createSlotSignal } from "./api.js";
 import { getSignalTerm } from "./uf-theme.js";
 import { loadCityWiki } from "./city-wiki.js";
+import { renderMethodologyBadgeHtml } from "./methodology.js";
 import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 import { renderCityHeroStage } from "./territory-map.js";
 
@@ -70,6 +71,10 @@ export async function loadTerritoryDossier(territoryId) {
         })()
       : null;
 
+    const digitalShadow = (dossier.indicators || []).some(
+      (i) => i.metric_key === "anatel_sombra_digital_flag" && Number(i.metric_value) > 0
+    );
+
     const indicatorsHtml =
       dossier.indicators && dossier.indicators.length > 0
         ? `<div class="metrics-grid">
@@ -83,6 +88,12 @@ export async function loadTerritoryDossier(territoryId) {
                   ${escapeHtml(ind.source_name)} (${escapeHtml(ind.reference_period || ind.reference_year)})
                   ${ind.is_provisional ? ' · <span class="badge badge-gold">Provisório</span>' : ""}
                 </span>
+                <div class="chip-list" style="margin-top:0.25rem;">
+                  ${renderMethodologyBadgeHtml(ind.metric_key, {
+                    municipalFallback: Boolean(ind.municipal_fallback),
+                    hasDigitalShadow: digitalShadow
+                  })}
+                </div>
               </div>
             `
               )
@@ -425,8 +436,13 @@ export async function loadTerritoryDossier(territoryId) {
           </div>
           <div class="axis-list">
             ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
-            ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
+            ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
             ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
+            ${
+              ind.official_provenance_coverage_pct != null
+                ? `<div class="item-meta" style="margin-top:0.25rem;">Proveniência Oficial (eixo epistêmico de cobertura — não altera nota escolar): <strong>${escapeHtml(formatNumber(ind.official_provenance_coverage_pct))}%</strong></div>`
+                : ""
+            }
           </div>
           ${
             worstLoa
@@ -444,13 +460,20 @@ export async function loadTerritoryDossier(territoryId) {
               : ""
           }
           ${
-            solvency && (solvency.capag_grade || solvency.transfers_plus_amendments_to_rcl_pct != null)
+            solvency &&
+            (solvency.capag_grade ||
+              solvency.constitutional_transfers_to_rcl_pct != null ||
+              solvency.discretionary_amendments_to_rcl_pct != null ||
+              solvency.emendas_pix_to_rcl_pct != null ||
+              solvency.transfers_plus_amendments_to_rcl_pct != null)
               ? `<div class="chip-list" style="margin-top:0.35rem;">
                   <span class="badge badge-primary">Nota CAPAG (${escapeHtml(solvency.capag_scale_kind || "ordinal")}): ${escapeHtml(solvency.capag_grade || "N/D")}</span>
                   ${solvency.capag_ind2_savings != null ? `<span class="badge badge-muted">Poupança Corrente: ${escapeHtml(formatNumber(solvency.capag_ind2_savings))}</span>` : ""}
                   ${solvency.capag_ind3_liquidity != null ? `<span class="badge badge-muted">Liquidez: ${escapeHtml(formatNumber(solvency.capag_ind3_liquidity))}</span>` : ""}
-                  ${solvency.transfers_plus_amendments_to_rcl_pct != null ? `<span class="badge badge-muted">(Emendas+Transf.)/RCL: ${escapeHtml(formatNumber(solvency.transfers_plus_amendments_to_rcl_pct))}%</span>` : ""}
-                  ${solvency.soft_budget_dependency_alert ? `<span class="badge badge-gold">Alerta: dependência orçamentária branda (DEC-040(b))</span>` : ""}
+                  ${solvency.constitutional_transfers_to_rcl_pct != null ? `<span class="badge badge-muted">Transf. Constitucionais (FPM/FUNDEB)/RCL: ${escapeHtml(formatNumber(solvency.constitutional_transfers_to_rcl_pct))}% <button type="button" class="glossary-btn" data-glossary-term="federalismo-fiscal" aria-label="Explicar transferência constitucional vs emenda">?</button></span>` : ""}
+                  ${solvency.discretionary_amendments_to_rcl_pct != null ? `<span class="badge badge-muted">Emendas Discricionárias/RCL: ${escapeHtml(formatNumber(solvency.discretionary_amendments_to_rcl_pct))}%</span>` : ""}
+                  ${solvency.emendas_pix_to_rcl_pct != null ? `<span class="badge badge-muted">Emendas Pix/RCL: ${escapeHtml(formatNumber(solvency.emendas_pix_to_rcl_pct))}%</span>` : ""}
+                  ${solvency.soft_budget_dependency_alert ? `<span class="badge badge-gold">Alerta: dependência orçamentária discricionária (DEC-040(b))</span>` : ""}
                 </div>`
               : ""
           }
@@ -557,7 +580,7 @@ export async function loadTerritoryDossier(territoryId) {
       ${
         dossier.data_resolution_note
           ? `<div class="chip-list" style="margin:0.35rem 0 0.5rem;">
-              <span class="badge badge-gold">Resolução de dados: ${escapeHtml(dossier.data_resolution_note)}</span>
+              <span class="badge badge-gold">Resolução de dados: ${escapeHtml(dossier.data_resolution_note)} <button type="button" class="glossary-btn" data-glossary-term="falacia-ecologica" aria-label="Explicar resolução territorial e falácia ecológica">?</button></span>
             </div>`
           : ""
       }
@@ -565,7 +588,10 @@ export async function loadTerritoryDossier(territoryId) {
       ${level1DossierHtml}
 
       <div class="section-block">
-        <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM${indicatorsWindowLabel ? ` · Janela real: ${escapeHtml(indicatorsWindowLabel)}` : ""})</h3>
+        <div class="item-head">
+          <h3>Indicadores Socioeconômicos &amp; Resultados (IBGE / INEP / SIM${indicatorsWindowLabel ? ` · Janela real: ${escapeHtml(indicatorsWindowLabel)}` : ""})</h3>
+          ${renderMethodologyBadgeHtml("algedonic_signals", { inverseOnly: true, hasDigitalShadow: digitalShadow })}
+        </div>
         ${indicatorsHtml}
       </div>
 

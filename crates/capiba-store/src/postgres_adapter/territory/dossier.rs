@@ -1009,9 +1009,13 @@ pub(crate) async fn pg_get_territory_dossier_with_anomalies<C: GenericClient + S
                 aggregated_subdivisions_covered: None,
                 aggregated_subdivisions_total: None,
                 coverage_ratio_ppm: None,
+                municipal_fallback: false,
+                ecological_scale: None,
             }
         })
         .collect();
+
+    let direct_indicators_empty = indicators.is_empty();
 
     // Aggregate summable descendant indicators via maximal antichain at single target_year (`DEC-111`)
     let direct_keys: HashSet<String> = indicators.iter().map(|i| i.metric_key.clone()).collect();
@@ -1153,14 +1157,64 @@ pub(crate) async fn pg_get_territory_dossier_with_anomalies<C: GenericClient + S
         territory.level.as_str(),
         "rpa_or_district" | "neighborhood" | "census_tract" | "custom_zone"
     );
-    let data_resolution_note =
-        if is_sub_municipal && facilities.is_empty() && indicators.is_empty() {
-            Some(String::from(
-                "Dados agregados no município (sem geocodificação de setor)",
-            ))
-        } else {
-            None
-        };
+    let mut inherited_mun_indicators: Vec<TerritoryIndicatorOut> = Vec::new();
+    if is_sub_municipal {
+        let mun_sql = format!(
+            "SELECT id FROM territories
+             WHERE id IN ({PG_TERRITORY_ANCESTRY_SQL})
+               AND level = 'municipality'
+               AND id != $1
+             LIMIT 1"
+        );
+        if let Some(mun_row) = client
+            .query_opt(&mun_sql, &[&territory_id])
+            .await
+            .map_err(|e| pg_err("dossier_parent_mun", e))?
+        {
+            let mun_id: String = mun_row.get(0);
+            let mun_ind_rows = client
+                .query(
+                    "SELECT metric_key, metric_value_x10000, unit, reference_year::BIGINT, source_name, source_url,
+                            COALESCE(is_provisional, 0)::BIGINT, reference_period
+                     FROM territory_indicators
+                     WHERE territory_id = $1
+                     ORDER BY metric_key ASC, reference_year DESC, updated_at DESC, id DESC",
+                    &[&mun_id],
+                )
+                .await
+                .map_err(|e| pg_err("dossier_parent_mun_indicators", e))?;
+            inherited_mun_indicators = mun_ind_rows
+                .into_iter()
+                .map(|r| {
+                    let val_x10000: i64 = r.get(1);
+                    TerritoryIndicatorOut {
+                        metric_key: r.get(0),
+                        metric_value: (val_x10000 as f64) / 10_000.0,
+                        metric_value_x10000: val_x10000,
+                        unit: r.get(2),
+                        reference_year: r.get(3),
+                        source_name: r.get(4),
+                        source_url: r.get(5),
+                        is_provisional: r.get::<_, i64>(6) != 0,
+                        reference_period: r.get(7),
+                        aggregated_subdivisions_covered: None,
+                        aggregated_subdivisions_total: None,
+                        coverage_ratio_ppm: None,
+                        municipal_fallback: true,
+                        ecological_scale: Some(String::from("municipal")),
+                    }
+                })
+                .collect();
+        }
+    }
+
+    let data_resolution_note = crate::territory_repo::finalize_sub_municipal_dossier_indicators(
+        &territory.level,
+        direct_indicators_empty,
+        facilities.is_empty(),
+        &mut indicators,
+        inherited_mun_indicators,
+    );
 
     Ok(TerritoryDossierOut {
         territory,

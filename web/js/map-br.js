@@ -4,6 +4,7 @@ import { $, nav, openModalDialog, renderErrorState, showToast, state } from "./s
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
 import { apiRequest } from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
+import { renderMethodologyBadgeHtml } from "./methodology.js";
 
 const BRAZIL_UF_TILE_GRID = [
   { uf: "RR", col: 2, row: 0 },
@@ -255,6 +256,15 @@ export function renderSelectedUfDetail(uf, info) {
     (v) => formatBrl(v),
     totalMunicipalities
   );
+  const sanitationSummaryHtml = info?.sanitation_summary
+    ? fmtSummaryLine("Saneamento adequado", info.sanitation_summary, null, (v) => formatNumber(v, "%"), totalMunicipalities)
+    : "";
+  const mortalitySummaryHtml = info?.infant_mortality_summary
+    ? fmtSummaryLine("Mortalidade infantil (‰)", info.infant_mortality_summary, null, (v) => formatNumber(v), totalMunicipalities)
+    : "";
+  const giniSummaryHtml = info?.gini_summary
+    ? fmtSummaryLine("Índice de Gini (ADH/IPEA)", info.gini_summary, null, (v) => formatNumber(v), totalMunicipalities)
+    : "";
 
   detailEl.innerHTML = `
     <div class="item-row" style="margin-top:0.4rem;">
@@ -265,6 +275,9 @@ export function renderSelectedUfDetail(uf, info) {
       ${idebSummaryHtml}
       ${idebLateYearsSummaryHtml}
       ${incomeSummaryHtml}
+      ${sanitationSummaryHtml}
+      ${mortalitySummaryHtml}
+      ${giniSummaryHtml}
       <div class="item-meta">
         Equipamentos: <strong>${escapeHtml(formatNumber(info?.facilities_count ?? 0))}</strong> ·
         Ingeridas: <strong>${escapeHtml(formatNumber(info?.ingested_sources ?? 0))}</strong> ·
@@ -427,7 +440,34 @@ export async function handleCompareMunicipalities() {
       return `${formatNumber(score)}% (${label} · ${sigLabel})`;
     };
 
+    const fmtPeerBenchmark = (r) => {
+      const pg = r.peer_group;
+      if (!pg) return "Sem grupo de pares calculado";
+      const parts = [`${pg.scope} · n=${pg.peer_count}`];
+      if (pg.ideb_early_median != null) {
+        parts.push(`Med. IDEB AI: ${formatNumber(pg.ideb_early_median)} (Q1–Q3 ${formatNumber(pg.ideb_early_p25)}..${formatNumber(pg.ideb_early_p75)})`);
+      }
+      if (pg.sanitation_median != null) parts.push(`Med. Saneam.: ${formatNumber(pg.sanitation_median, "%")}`);
+      if (pg.mortality_median != null) parts.push(`Med. Mort.: ${formatNumber(pg.mortality_median)}‰`);
+      return parts.join(" · ");
+    };
+
+    const allWarnings = [...new Set(rows.flatMap((r) => Array.isArray(r.comparability_warnings) ? r.comparability_warnings : []))];
+    const warningsBannerHtml = allWarnings.length
+      ? `<div class="eca-banner" role="note" style="margin-bottom:0.55rem;">
+          <div class="item-head">
+            <strong>Alerta metodológico de comparabilidade</strong>
+            ${renderMethodologyBadgeHtml("ideb_anos_iniciais", { glossaryId: "grupos-de-pares" })}
+          </div>
+          ${allWarnings.map((w) => `<p class="item-meta" style="margin:0.2rem 0 0;">${escapeHtml(w)}</p>`).join("")}
+        </div>`
+      : `<div class="chip-list" style="margin-bottom:0.45rem;">
+          ${renderMethodologyBadgeHtml("ideb_anos_iniciais", { glossaryId: "grupos-de-pares" })}
+          ${renderMethodologyBadgeHtml("algedonic_signals", { inverseOnly: true })}
+        </div>`;
+
     const metrics = [
+      ["Grupo de Pares (porte IBGE)", (r) => fmtPeerBenchmark(r)],
       ["Responsividade Cívica (Leontief)", (r) => fmtCivic(r)],
       ["Índice Resultado & Transparência Oficial", (r) => fmtOutcome(r)],
       [
@@ -508,6 +548,7 @@ export async function handleCompareMunicipalities() {
     ];
 
     wrap.innerHTML = `
+      ${warningsBannerHtml}
       <div class="compare-table-wrap">
         <table class="compare-table">
           <thead>

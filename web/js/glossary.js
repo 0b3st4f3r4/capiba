@@ -113,6 +113,51 @@ export const GLOSSARY_ENTRIES = [
       "Gera um recibo criptográfico de uma foto, áudio ou documento direto no seu celular, provando que aquela prova já existia naquele dia e hora, sem enviar o arquivo para ninguém.",
     example: "Ideal para proteger testemunhos e provas antes de formalizar uma denúncia.",
     keywords: "cofre temporal retaliacao sha256 prova anterioridade"
+  },
+  {
+    id: "subnotificacao-inversa",
+    term: "Subnotificação Inversa (Mais registros != Pior gestão)",
+    shortTitle: "Zero relatos não significa ausência de problema",
+    summary:
+      "Canais como Fala.BR, Conselhos Tutelares (SIPIA), acidentes formais (INSS AEAT), Lista Suja (MTE), vigilância epidemiológica e sinais do Capiba dependem de acesso digital e equipe atuante. Mais registros costumam indicar maior capacidade institucional e coragem cívica, enquanto zero registros em área de sombra digital é alerta de ponto cego.",
+    example: "Uma cidade com Conselho Tutelar estruturado registra mais casos no SIPIA do que outra sem internet.",
+    keywords: "subnotificacao inversa falabr sipia aeat mte srag sombra digital ponto cego"
+  },
+  {
+    id: "falacia-ecologica",
+    term: "Escala Municipal vs. Bairro (Falácia Ecológica)",
+    shortTitle: "Média da cidade inteira não representa cada rua ou bairro",
+    summary:
+      "Quando não existe estatística própria para um bairro ou distrito, o Capiba pode mostrar o dado herdado do município com o selo 'Escala: municipal'. Nunca conclua que todo bairro rico ou pobre tem a média exata da cidade.",
+    example: "Uma cidade com média alta de saneamento pode ter um bairro inteiro sem esgoto tratado.",
+    keywords: "falacia ecologica escala municipal bairro fallback"
+  },
+  {
+    id: "federalismo-fiscal",
+    term: "Transferências Obrigatórias vs. Emendas Discricionárias",
+    shortTitle: "FPM e FUNDEB são direitos constitucionais; Emendas Pix são discricionárias",
+    summary:
+      "Na Constituição de 1988, FPM e FUNDEB redistribuem recursos obrigatórios para cidades com menor arrecadação própria. Por isso, o Capiba exibe essas transferências à parte e restringe o alerta de dependência discricionária a Emendas Parlamentares e Emendas Pix.",
+    example: "Município pequeno com 45% da receita vinda do FPM/FUNDEB não entra em alerta se não depender de emendas discricionárias.",
+    keywords: "federalismo fiscal fpm fundeb rcl emendas pix cgu discricionario"
+  },
+  {
+    id: "grupos-de-pares",
+    term: "Grupos de Pares por Porte Populacional",
+    shortTitle: "Compare cidades de tamanho parecido",
+    summary:
+      "Comparar um município de 5 mil habitantes com uma capital de milhões distorce custos e capacidades. O comparador exibe a mediana e os quartis de cidades do mesmo porte populacional (IBGE) e alerta quando o ano-base difere.",
+    example: "Veja como uma cidade de porte '<20k' se situa diante de outras da mesma faixa na UF ou no Brasil.",
+    keywords: "grupos de pares porte ibge mediana comparador comparabilidade"
+  },
+  {
+    id: "indicadores-oficiais",
+    term: "Ficha Metodológica dos Indicadores",
+    shortTitle: "O que o dado mede e o que fica de fora",
+    summary:
+      "Todo indicador público tem denominador, periodicidade e limites de cobertura. As fichas mostram a fonte, o ano-base e evitam confundir variação estatística em cidades pequenas com mudança estrutural.",
+    example: "Mortalidade infantil em cidade com menos de 100 nascidos vivos recebe selo de baixa estabilidade.",
+    keywords: "ficha metodologica indicadores ideb mortalidade saneamento ano base"
   }
 ];
 

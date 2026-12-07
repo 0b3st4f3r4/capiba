@@ -1,6 +1,6 @@
 # Banco de Imagens Hero por Cidade
 
-Este diretório armazena a camada curada local do **Banco de Imagens Híbrido Soberano** para o painel hero das 5.570 cidades brasileiras.
+Este diretório armazena a camada curada local do **Banco de Imagens Híbrido Soberano** para o painel hero dos 5.571 municípios brasileiros.
 
 ## Resolução em 4 camadas (prioridade decrescente)
 

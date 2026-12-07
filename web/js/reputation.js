@@ -14,6 +14,7 @@ import {
 import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 import { decodeLevel1PackedByte } from "./wasm-verifier.js";
+import { renderMethodologyBadgeHtml } from "./methodology.js";
 
 function structuralFramingLabel(framing) {
   switch (framing) {
@@ -407,8 +408,16 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
       return `
         <div class="axis-list" style="margin-top:0.55rem;">
           ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
-          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização, Escolas & Proveniência)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
+          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
           ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
+        </div>
+        <div class="chip-list" style="margin-top:0.35rem;">
+          ${
+            official.indicators?.official_provenance_coverage_pct != null
+              ? `<span class="badge badge-muted">Proveniência Oficial: ${escapeHtml(formatNumber(official.indicators.official_provenance_coverage_pct))}%</span>`
+              : ""
+          }
+          ${renderMethodologyBadgeHtml("algedonic_signals", { inverseOnly: true })}
         </div>
         ${
           official.binding_axis_inconclusive || truncated.length || official.indicators?.loa_budget_basis === "dca_committed"

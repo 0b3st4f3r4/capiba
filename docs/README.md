@@ -21,7 +21,7 @@ Use o roteiro abaixo de acordo com o que você busca entender ou operar:
 
 ### 4. Para desenvolver, integrar via API ou rodar comandos do ETL
 - **[Referência de API REST, CLI do ETL e Testes](referencia-api-e-cli.md)** — Mapa completo de todos os endpoints HTTP em `/api/*`, todas as flags e subcomandos do binário `capiba-etl` e comandos da suíte de verificação.
-- **[Frontend PWA (`web/README.md`)](../web/README.md)** — Organização dos estilos CSS modulares, temas das 27 UFs, Voz Regional, Glossário em Linguagem Simples (Lei nº 15.263/2025), 26 módulos ES nativos, verificador cliente `capiba_wasm.wasm`, fila offline `IndexedDB` e `Service Worker`.
+- **[Frontend PWA (`web/README.md`)](../web/README.md)** — Organização dos estilos CSS modulares, temas das 27 UFs, Voz Regional, Glossário em Linguagem Simples (Lei nº 15.263/2025), 33 módulos ES nativos, verificador cliente `capiba_wasm.wasm`, fila offline `IndexedDB` e `Service Worker`.
 
 ### 5. Para implantar e operar em produção
 - **[Operação, Hardening e Deploy](operacao-e-deploy.md)** — Deploy 100% nacional em VPS brasileira (`Docker Compose + Caddy + Litestream S3`), automação **OpenTofu (Magalu Cloud)**, Kubernetes (**Umbrella Helm Chart + k3s**), Canary/Blue-Green, **Federação mTLS**, otimizações de RAM/disco e backend **PostgreSQL 16+**.

@@ -87,7 +87,7 @@ flowchart TB
 - As tabelas Parquet de nós/arestas permanecem abertas para consumo externo em DuckDB ou Kùzu.
 
 ### 3.4 Vetorial Híbrido + LLM Conectada (`LocalHybridVectorStore` / `ParquetVectorStore` + `EmbeddingPort`)
-Para acoplar LLMs ([llm.rs](../crates/capiba-api/src/llm.rs)) e busca semântica ao harness estocológico ([harness.rs](../crates/capiba-api/src/harness.rs)) sem comprometer a TCB:
+Para acoplar LLMs ([llm.rs](../crates/capiba-api/src/llm.rs)) e busca semântica ao harness estocológico ([harness/](../crates/capiba-api/src/harness/mod.rs)) sem comprometer a TCB:
 
 1. **Engine Atual**: `LocalHybridVectorStore` + `ParquetVectorStore` sobre Apache Arrow/Parquet (busca híbrida vetorial + lexical com filtro por `territory_id`/`valid_year`, portátil em *Fork Pacífico*; evolução futura opcional para formato `.lance` nativo).
 2. **4 Travas Estocológicas**:
@@ -224,7 +224,7 @@ pub trait IdentityVaultStore: Send + Sync {
 
 > Ambos os adaptadores (`SqliteCivicStore` e `PostgresCivicStore`, sob `features = ["sqlite"]` e `["postgres"]`) compartilham a mesma `StoreConformanceSuite` no CI garantindo triggers append-only, anti-remoção RACI, semântica Codd e paginação completa sem truncamento.
 
-### 4.2 Portas do Lakehouse & Vetorização (`crates/capiba-lakehouse/src/ports.rs`)
+### 4.2 Portas do Lakehouse & Vetorização (`crates/capiba-lakehouse/src/{bronze.rs, iceberg/mod.rs, geo.rs, graph/mod.rs, vector.rs}`)
 
 ```rust
 #![forbid(unsafe_code)]
@@ -309,5 +309,5 @@ pub trait HybridVectorLakehousePort: Send + Sync {
 | :--- | :--- | :--- |
 | **Fase 1 — Integridade Estocológica & Codd (P0)** | `Chao2`, sinal de Meng, `Level1Cue` (`<= 10 bits/s`), semântica Codd em LOA e Eixo B, `civic_stoch`, `ScaleKind::Ordinal`, **Decisão 2-A** e tabela `territory_stoch_snapshots`. | **Implementada** (`capiba-stoch`, `capiba-core`, `sql/schema.sql`, `reputation_repo.rs`). |
 | **Fase 2 — Traits OLTP & Escala SQL** | `CivicOltpStore` + `IdentityVaultStore` + `CivicSqlDb` + `SqliteCivicStore` + `PostgresCivicStore` + `StoreConformanceSuite` + paridade completa no ETL (`--postgres-url`), S2 `sync.rs`, `scheduler.rs` e `CsrCivicGraph` (zero `run_db` nas rotas). | **Implementada** (`capiba-store/src/{ports,sql_db,sqlite_adapter,postgres_adapter,conformance}.rs`, `capiba-etl`, `capiba-api`). |
-| **Fase 3 — `capiba-lakehouse` & Pipeline Real** | `BronzeCasPort` (`LocalFs` + `s3-object-store`), tabelas Prata/Ouro Arrow + Parquet zero-float (`iceberg_parquet.rs`), `PMTiles v3` (`HTTP 206`), grafo `CSR` em RAM e índice vetorial híbrido (`ParquetVectorStore`) acoplado ao `harness.rs` e ao ETL (`capiba-etl --sync-lakehouse` + `scheduler.rs`). | **Implementada** (`capiba-lakehouse`, `capiba-etl/src/lakehouse_sync.rs`, `routes/lakehouse.rs`). *Evolução futura opcional*: motor SQL DataFusion/Iceberg distribuído e formato nativo `.lance`. |
+| **Fase 3 — `capiba-lakehouse` & Pipeline Real** | `BronzeCasPort` (`LocalFs` + `s3-object-store`), tabelas Prata/Ouro Arrow + Parquet zero-float (`iceberg_parquet.rs`), `PMTiles v3` (`HTTP 206`), grafo `CSR` em RAM e índice vetorial híbrido (`ParquetVectorStore`) acoplado ao `harness/` e ao ETL (`capiba-etl --sync-lakehouse` + `scheduler.rs`). | **Implementada** (`capiba-lakehouse`, `capiba-etl/src/lakehouse_sync.rs`, `routes/lakehouse.rs`). *Evolução futura opcional*: motor SQL DataFusion/Iceberg distribuído e formato nativo `.lance`. |
 | **Fase 4 — WASM Zero-Trust, Mobile-First, Anti-Goodhart & Federação** | `capiba-wasm` (`web/wasm/capiba_wasm.wasm`, ABI v1), `/api/ledger/proof/{id}`, Tira Nível 1 (`<= 10 bits/s`), PWA mobile-first (`css/01..05`), `offline-queue.js` DTN, Diagnóstico Não-Comparativo Anti-Goodhart (`DEC-003`), Cofre Temporal Anti-Retaliação e Federação ativa `FROST`/`HyParView`/mTLS (`federation_client.rs`). | **Implementada** (`capiba-wasm`, `capiba-federation`, `capiba-api`, `web/`). |

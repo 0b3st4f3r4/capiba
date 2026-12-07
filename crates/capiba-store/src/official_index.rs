@@ -39,6 +39,7 @@ pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "cnes_equipes_esf",
     "esf_equipes",
     "equipes_esf",
+    "cnes_carga_horaria_amb_h",
     "capag_nota_score",
     "capag_rcl_brl",
     "capag_indicador_1_endividamento",
@@ -50,6 +51,8 @@ pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "transferencias_correntes_brl",
     "tesouro_fpm_transferido_brl",
     "tesouro_fundeb_transferido_brl",
+    "emendas_cgu_transf_especial_empenhado_brl",
+    "emendas_cgu_transf_especial_pago_brl",
     "rgf_despesa_pessoal_rcl_pct",
     "rgf_dcl_rcl_pct",
     "siconfi_dca_caixa_equivalentes_brl",
@@ -114,6 +117,16 @@ pub struct FiscalSolvencyOut {
     pub amendments_allocated_brl: Option<f64>,
     pub transfers_plus_amendments_to_rcl_pct: Option<f64>,
     pub soft_budget_dependency_alert: bool,
+    #[serde(default)]
+    pub constitutional_transfers_brl: Option<f64>,
+    #[serde(default)]
+    pub constitutional_transfers_to_rcl_pct: Option<f64>,
+    #[serde(default)]
+    pub discretionary_amendments_to_rcl_pct: Option<f64>,
+    #[serde(default)]
+    pub emendas_pix_brl: Option<f64>,
+    #[serde(default)]
+    pub emendas_pix_to_rcl_pct: Option<f64>,
     #[serde(default)]
     pub capag_rcl_reference_year: Option<i64>,
     #[serde(default)]
@@ -182,6 +195,8 @@ pub struct OfficialOutcomeIndicatorsOut {
     pub sus_beds_n: Option<i64>,
     #[serde(default)]
     pub esf_teams_n: Option<i64>,
+    #[serde(default)]
+    pub cnes_ambulatory_hours: Option<f64>,
     #[serde(default)]
     pub low_stability_flags: Vec<String>,
     #[serde(default)]
@@ -807,6 +822,10 @@ fn build_fiscal_solvency(
         }
     };
     let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
+    let emendas_pix_brl = raw_indicators
+        .get("emendas_cgu_transf_especial_empenhado_brl")
+        .or_else(|| raw_indicators.get("emendas_cgu_transf_especial_pago_brl"))
+        .map(|r| round_2dp(x10000_to_f64(r.value_x10000)));
     let rgf_personnel_entry = raw_indicators.get("rgf_despesa_pessoal_rcl_pct");
     let rgf_dcl_entry = raw_indicators.get("rgf_dcl_rcl_pct");
     let dca_cash_entry = raw_indicators.get("siconfi_dca_caixa_equivalentes_brl");
@@ -822,7 +841,9 @@ fn build_fiscal_solvency(
         || capag_ind1.is_some()
         || capag_ind2.is_some()
         || capag_ind3.is_some()
+        || transfers_brl.is_some()
         || amendments_allocated_brl.is_some()
+        || emendas_pix_brl.is_some()
         || rgf_personnel_expense_rcl_pct.is_some()
         || rgf_dcl_rcl_pct.is_some()
         || siconfi_dca_cash_equivalents_brl.is_some()
@@ -856,6 +877,18 @@ fn build_fiscal_solvency(
         .first()
         .is_some_and(|first| fiscal_years.iter().any(|y| y != first));
 
+    let constitutional_transfers_to_rcl_pct = match (capag_rcl_brl, transfers_brl) {
+        (Some(rcl), Some(tr)) if rcl > 0.0 => Some(round_2dp((tr / rcl) * 100.0)),
+        _ => None,
+    };
+    let discretionary_amendments_to_rcl_pct = match (capag_rcl_brl, amendments_allocated_brl) {
+        (Some(rcl), Some(am)) if rcl > 0.0 => Some(round_2dp((am / rcl) * 100.0)),
+        _ => None,
+    };
+    let emendas_pix_to_rcl_pct = match (capag_rcl_brl, emendas_pix_brl) {
+        (Some(rcl), Some(pix)) if rcl > 0.0 => Some(round_2dp((pix / rcl) * 100.0)),
+        _ => None,
+    };
     let transfers_plus_amendments_to_rcl_pct = match capag_rcl_brl {
         Some(rcl) if rcl > 0.0 && (amendments_allocated_brl.is_some() || transfers_brl.is_some()) => {
             let num = amendments_allocated_brl.unwrap_or(0.0) + transfers_brl.unwrap_or(0.0);
@@ -863,8 +896,11 @@ fn build_fiscal_solvency(
         }
         _ => None,
     };
+    // CF/88 (arts. 159 e 212-A): FPM/FUNDEB mandatory transfers are descriptive; soft-budget
+    // dependency alerts reflect discretionary parliamentary amendments / Emendas Pix only (`EVO-B15`).
     let soft_budget_dependency_alert =
-        transfers_plus_amendments_to_rcl_pct.is_some_and(|pct| pct >= 30.0);
+        discretionary_amendments_to_rcl_pct.is_some_and(|pct| pct >= 15.0)
+            || emendas_pix_to_rcl_pct.is_some_and(|pct| pct >= 10.0);
 
     Some(FiscalSolvencyOut {
         capag_grade,
@@ -877,6 +913,11 @@ fn build_fiscal_solvency(
         amendments_allocated_brl,
         transfers_plus_amendments_to_rcl_pct,
         soft_budget_dependency_alert,
+        constitutional_transfers_brl: transfers_brl,
+        constitutional_transfers_to_rcl_pct,
+        discretionary_amendments_to_rcl_pct,
+        emendas_pix_brl,
+        emendas_pix_to_rcl_pct,
         capag_rcl_reference_year,
         transfers_reference_year,
         mixed_fiscal_vintages,
@@ -1280,6 +1321,7 @@ pub(crate) fn assemble_official_outcome_bundle(
             enrolled_students_basic_n,
             sus_beds_n,
             esf_teams_n,
+            cnes_ambulatory_hours: x10000_to_f64(raw_val("cnes_carga_horaria_amb_h")),
             low_stability_flags,
             indicator_vintages,
         },
@@ -1522,6 +1564,7 @@ mod tests {
             s_vital_ppm: idx.s_vital_ppm,
             s_epi_ppm: idx.s_epi_ppm,
             s_gov_ppm: idx.s_gov_ppm,
+            provenance_coverage_ppm: Some(900_000),
             vital_shortfall_ppm: idx.vital_shortfall_ppm,
             epistemic_shortfall_ppm: idx.epistemic_shortfall_ppm,
             governance_shortfall_ppm: idx.governance_shortfall_ppm,

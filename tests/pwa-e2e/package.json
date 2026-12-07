@@ -1,0 +1,14 @@
+{
+  "name": "capiba-pwa-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Playwright & axe-core WCAG E2E verification suite for the Capiba zero-build PWA",
+  "scripts": {
+    "test": "playwright test",
+    "test:ci": "playwright test --reporter=list"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
+    "@playwright/test": "^1.52.0"
+  }
+}

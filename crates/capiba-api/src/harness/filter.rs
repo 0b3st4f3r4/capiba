@@ -1,7 +1,7 @@
 //! Evidence bundle construction (Filter I paraconsistent `FdeState` + survival clocks +
 //! vector/Gold/perimeter enrichment) over read-only `CivicOltpStore` queries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use capiba_core::algedonia::{
     evaluate_vital_halt, is_vital_domain, vital_domain_severity4_tts_secs,
@@ -15,6 +15,7 @@ use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::EpistemicBlindSpotOut;
 use capiba_store::ports::{CivicOltpStore, SurvivalClockInputs};
+use capiba_store::territory_repo::TerritoryIndicatorOut;
 use chrono::{DateTime, Utc};
 
 use super::verification::canonical_evidence_ref_id;
@@ -22,6 +23,84 @@ use super::{
     DEFAULT_ACCEPT_PPM, DEFAULT_BAND_WIDTH_PPM, DEFAULT_MAX_TOOLS, EvidenceBundle,
     EvidenceSourceRef, FdeSummary, SurvivalClockAssessment,
 };
+
+const MAX_STRATIFIED_INDICATORS: usize = 10;
+
+/// Selects up to 10 indicators using stratified socioeconomic/epistemic priority (`O(N)`) so
+/// alphabetically early keys (e.g., `abastecimento_*`, `anatel_*`) never crowd out population,
+/// income, mortality, IDEB, or sanitation in the LLM evidence bundle (`EVO-B16`).
+pub(super) fn select_stratified_indicators(
+    indicators: &[TerritoryIndicatorOut],
+) -> Vec<&TerritoryIndicatorOut> {
+    const STRATA: &[&[&str]] = &[
+        &["populacao_total", "populacao_0_17"],
+        &["renda_domiciliar_per_capita_brl", "adh_gini", "pib_per_capita_brl", "adh_idhm"],
+        &["taxa_mortalidade_infantil", "cnes_equipes_esf", "cnes_leitos_sus", "cnes_carga_horaria_amb_h"],
+        &["ideb_anos_iniciais", "ideb_anos_finais", "taxa_alfabetizacao_pct", "inep_matriculas_basica"],
+        &["saneamento_adequado_pct"],
+        &[
+            "anatel_sombra_digital_flag",
+            "emendas_cgu_transf_especial_empenhado_brl",
+            "capag_rcl_brl",
+            "populacao_quilombola",
+            "populacao_indigena",
+            "favelas_comunidades_urbanas_qtd",
+        ],
+    ];
+
+    let mut latest_by_key: HashMap<&str, &TerritoryIndicatorOut> = HashMap::with_capacity(indicators.len());
+    for ind in indicators {
+        latest_by_key
+            .entry(ind.metric_key.as_str())
+            .and_modify(|cur| {
+                if ind.reference_year > cur.reference_year {
+                    *cur = ind;
+                }
+            })
+            .or_insert(ind);
+    }
+
+    let mut selected: Vec<&TerritoryIndicatorOut> = Vec::with_capacity(MAX_STRATIFIED_INDICATORS);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(MAX_STRATIFIED_INDICATORS);
+
+    // Pass 1: guarantee primary representative per stratum
+    for keys in STRATA {
+        for &k in *keys {
+            if let Some(ind) = latest_by_key.get(k)
+                && seen.insert(k)
+            {
+                selected.push(*ind);
+                break;
+            }
+        }
+    }
+
+    // Pass 2: add secondary priority metrics within core strata until cap
+    for keys in STRATA {
+        for &k in *keys {
+            if selected.len() >= MAX_STRATIFIED_INDICATORS {
+                return selected;
+            }
+            if let Some(ind) = latest_by_key.get(k)
+                && seen.insert(k)
+            {
+                selected.push(*ind);
+            }
+        }
+    }
+
+    // Pass 3: fill remaining slots with other indicators deterministically
+    for ind in indicators {
+        if selected.len() >= MAX_STRATIFIED_INDICATORS {
+            break;
+        }
+        if seen.insert(ind.metric_key.as_str()) {
+            selected.push(ind);
+        }
+    }
+
+    selected
+}
 
 fn map_domain_for_vital_clock(domain_code: &str) -> &str {
     match domain_code.trim() {
@@ -269,19 +348,24 @@ pub async fn build_territory_evidence_bundle(
             fde_summary.true_count += 1;
 
             let total_indicators = dossier.indicators.len();
-            let ind_summary: Vec<String> = dossier
-                .indicators
-                .iter()
-                .take(6)
+            let chosen = select_stratified_indicators(&dossier.indicators);
+            let has_fallback_indicator = chosen.iter().any(|i| i.municipal_fallback);
+            let ind_summary: Vec<String> = chosen
+                .into_iter()
                 .map(|ind| {
+                    let scale_tag = if ind.municipal_fallback {
+                        " [escala=municipal/municipal_fallback]"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "{}={} {} ({} {})",
+                        "{}={} {} ({} {}){scale_tag}",
                         ind.metric_key, ind.metric_value, ind.unit, ind.source_name, ind.reference_year
                     )
                 })
                 .collect();
             context_lines.push(format!(
-                "[{ref_id}] Território={} (nível={}, IBGE={}): equipamentos={}, autoridades={}, sinais={}, indicadores(exibindo {} de {})=[{}]",
+                "[{ref_id}] Território={} (nível={}, IBGE={}): equipamentos={}, autoridades={}, sinais={}, indicadores(seleção estratificada {} de {})=[{}]",
                 dossier.territory.name,
                 dossier.territory.level,
                 dossier.territory.ibge_code.as_deref().unwrap_or("—"),
@@ -292,6 +376,19 @@ pub async fn build_territory_evidence_bundle(
                 total_indicators,
                 ind_summary.join("; ")
             ));
+            if dossier.data_resolution_note.is_some() || has_fallback_indicator {
+                let note = dossier.data_resolution_note.as_deref().unwrap_or(
+                    "Indicadores herdados da escala municipal (não atribuir diretamente ao bairro).",
+                );
+                archive_gaps.push(format!(
+                    "Ressalva municipal_fallback / escala ecológica ({}): {note}",
+                    dossier.territory.level
+                ));
+                context_lines.push(format!(
+                    "[GUARDRAIL:municipal_fallback] Escala de dados ({}): {note}",
+                    dossier.territory.level
+                ));
+            }
 
             if !dossier.signals.is_empty() {
                 for sig in dossier.signals.iter().take(5) {
@@ -605,6 +702,20 @@ pub async fn build_territory_evidence_bundle(
                     oi.binding_axis_inconclusive,
                     oi.threshold_penumbra_axes,
                 ));
+            }
+            if !oi.indicators.low_stability_flags.is_empty() {
+                let flags = oi.indicators.low_stability_flags.join(", ");
+                archive_gaps.push(format!(
+                    "Ressalva estatística de pequeno-N ({flags}): taxas brutas possuem alta variância amostral."
+                ));
+                context_lines.push(format!("[GUARDRAIL:low_stability] {flags}"));
+            }
+            if !oi.truncated_sources.is_empty() {
+                let trunc = oi.truncated_sources.join(", ");
+                archive_gaps.push(format!(
+                    "Amostra parcial oficial (is_truncated = 1) nas fontes: {trunc}."
+                ));
+                context_lines.push(format!("[GUARDRAIL:is_truncated] fontes={trunc}"));
             }
             if let Some(bs) = oi.epistemic_blind_spot {
                 if bs.warning {

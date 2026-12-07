@@ -30,6 +30,7 @@ import {
 } from "./device-crypto.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 import { getCorroborationLabel } from "./regional-voice.js";
+import { renderMethodologyBadgeHtml } from "./methodology.js";
 
 export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
   const select = $("#signal-facility");
@@ -397,7 +398,10 @@ export async function loadSimilarSignals() {
     const confirmLabel = getCorroborationLabel(state.activeMunicipality?.uf);
     box.hidden = false;
     box.innerHTML = `
-      <h3>Já existem chamados abertos parecidos aqui — some força coletiva!</h3>
+      <div class="item-head">
+        <h3>Já existem chamados abertos parecidos aqui — some força coletiva!</h3>
+        ${renderMethodologyBadgeHtml("algedonic_signals", { inverseOnly: true })}
+      </div>
       <p class="item-meta" style="margin:0 0 0.5rem;">
         Antes de abrir um relato duplicado, clique em <strong>"${escapeHtml(confirmLabel)}"</strong> para somar força e acelerar o atendimento dos órgãos responsáveis:
       </p>

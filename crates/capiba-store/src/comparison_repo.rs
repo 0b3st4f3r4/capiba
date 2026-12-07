@@ -235,54 +235,58 @@ pub(crate) fn build_all_state_metric_summaries_with_years(
     build_all_state_metric_summaries_with_years_and_totals(rows, &empty_totals)
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
-    rows: &[(String, String, String, String, i64, Option<i64>)],
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtendedStateMetricSummaries {
+    pub ideb_early: HashMap<String, StateMetricSummaryOut>,
+    pub ideb_late: HashMap<String, StateMetricSummaryOut>,
+    pub income: HashMap<String, StateMetricSummaryOut>,
+    pub gini: HashMap<String, StateMetricSummaryOut>,
+    pub sanitation: HashMap<String, StateMetricSummaryOut>,
+    pub infant_mortality: HashMap<String, StateMetricSummaryOut>,
+}
+
+pub(crate) type StateMetricInputRow = (String, String, String, String, i64, Option<i64>);
+type RawStateSample = (String, String, f64, Option<i64>);
+type RawStateBuckets = HashMap<String, Vec<RawStateSample>>;
+
+/// Builds per-state (UF) summaries including inequality (Gini), sanitation, and infant mortality (`EVO-C06`).
+pub(crate) fn build_extended_state_metric_summaries_with_totals(
+    rows: &[StateMetricInputRow],
     totals_by_state: &HashMap<String, i64>,
-) -> (
-    HashMap<String, StateMetricSummaryOut>,
-    HashMap<String, StateMetricSummaryOut>,
-    HashMap<String, StateMetricSummaryOut>,
-) {
+) -> ExtendedStateMetricSummaries {
     let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
-    let mut ideb_early_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
-        HashMap::new();
-    let mut ideb_late_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
-        HashMap::new();
-    let mut income_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
+    let mut ideb_early_raw: RawStateBuckets = HashMap::new();
+    let mut ideb_late_raw: RawStateBuckets = HashMap::new();
+    let mut income_raw: RawStateBuckets = HashMap::new();
+    let mut gini_raw: RawStateBuckets = HashMap::new();
+    let mut sanitation_raw: RawStateBuckets = HashMap::new();
+    let mut mortality_raw: RawStateBuckets = HashMap::new();
 
     for (state_id, mun_id, mun_name, key, val_x10000, ref_yr) in rows {
         let val = (*val_x10000 as f64) / 10_000.0;
-        match key.as_str() {
+        let bucket = match key.as_str() {
             "populacao_total" => {
                 if val > 0.0 {
                     pop_by_mun.insert(mun_id.clone(), val);
                 }
+                continue;
             }
-            "ideb_anos_iniciais" => {
-                ideb_early_raw
-                    .entry(state_id.clone())
-                    .or_default()
-                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
-            }
-            "ideb_anos_finais" => {
-                ideb_late_raw
-                    .entry(state_id.clone())
-                    .or_default()
-                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
-            }
-            "renda_domiciliar_per_capita_brl" => {
-                income_raw
-                    .entry(state_id.clone())
-                    .or_default()
-                    .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
-            }
-            _ => {}
-        }
+            "ideb_anos_iniciais" => &mut ideb_early_raw,
+            "ideb_anos_finais" => &mut ideb_late_raw,
+            "renda_domiciliar_per_capita_brl" => &mut income_raw,
+            "adh_gini" => &mut gini_raw,
+            "saneamento_adequado_pct" => &mut sanitation_raw,
+            "taxa_mortalidade_infantil" => &mut mortality_raw,
+            _ => continue,
+        };
+        bucket
+            .entry(state_id.clone())
+            .or_default()
+            .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
     }
 
     let enrich_and_summarize =
-        |raw_map: HashMap<String, Vec<(String, String, f64, Option<i64>)>>| -> HashMap<String, StateMetricSummaryOut> {
+        |raw_map: RawStateBuckets| -> HashMap<String, StateMetricSummaryOut> {
             let mut out = HashMap::new();
             for (sid, vec) in raw_map {
                 let yrs: Vec<i64> = vec.iter().filter_map(|(_, _, _, y)| *y).collect();
@@ -304,11 +308,27 @@ pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
             out
         };
 
-    (
-        enrich_and_summarize(ideb_early_raw),
-        enrich_and_summarize(ideb_late_raw),
-        enrich_and_summarize(income_raw),
-    )
+    ExtendedStateMetricSummaries {
+        ideb_early: enrich_and_summarize(ideb_early_raw),
+        ideb_late: enrich_and_summarize(ideb_late_raw),
+        income: enrich_and_summarize(income_raw),
+        gini: enrich_and_summarize(gini_raw),
+        sanitation: enrich_and_summarize(sanitation_raw),
+        infant_mortality: enrich_and_summarize(mortality_raw),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
+    rows: &[(String, String, String, String, i64, Option<i64>)],
+    totals_by_state: &HashMap<String, i64>,
+) -> (
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+    HashMap<String, StateMetricSummaryOut>,
+) {
+    let ext = build_extended_state_metric_summaries_with_totals(rows, totals_by_state);
+    (ext.ideb_early, ext.ideb_late, ext.income)
 }
 
 /// Builds per-state (UF) summaries (`ideb_anos_iniciais`, `renda_domiciliar_per_capita_brl`).
@@ -340,6 +360,19 @@ pub(crate) fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&st
         }
     }
     String::from("BR")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerGroupBenchmarkOut {
+    pub tier: String,
+    pub scope: String,
+    pub peer_count: i64,
+    pub ideb_early_median: Option<f64>,
+    pub ideb_early_p25: Option<f64>,
+    pub ideb_early_p75: Option<f64>,
+    pub sanitation_median: Option<f64>,
+    pub mortality_median: Option<f64>,
+    pub income_median: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +419,10 @@ pub struct MunicipalityComparisonItem {
     pub loa_paid_per_capita_brl: Option<f64>,
     #[serde(default)]
     pub indicator_vintages: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub peer_group: Option<PeerGroupBenchmarkOut>,
+    #[serde(default)]
+    pub comparability_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +443,12 @@ pub struct StateOverviewOut {
     pub ideb_late_years_summary: Option<StateMetricSummaryOut>,
     #[serde(default)]
     pub per_capita_income_summary: Option<StateMetricSummaryOut>,
+    #[serde(default)]
+    pub gini_summary: Option<StateMetricSummaryOut>,
+    #[serde(default)]
+    pub sanitation_summary: Option<StateMetricSummaryOut>,
+    #[serde(default)]
+    pub infant_mortality_summary: Option<StateMetricSummaryOut>,
     pub ingested_sources: i64,
     pub entity_omissions_verified: i64,
     #[serde(default)]
@@ -476,6 +519,182 @@ pub(crate) fn assemble_municipality_comparison_item(
         population_size_tier,
         loa_paid_per_capita_brl,
         indicator_vintages,
+        peer_group: None,
+        comparability_warnings: Vec::new(),
+    }
+}
+
+fn median_and_quartiles(vals: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let mut clean: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if clean.is_empty() {
+        return (None, None, None);
+    }
+    clean.sort_by(f64::total_cmp);
+    let n = clean.len();
+    let median = if n % 2 == 1 {
+        round_2dp(clean[n / 2])
+    } else {
+        round_2dp((clean[n / 2 - 1] + clean[n / 2]) / 2.0)
+    };
+    let p25 = round_2dp(clean[((n * 25).div_ceil(100)).saturating_sub(1).min(n - 1)]);
+    let p75 = round_2dp(clean[((n * 75).div_ceil(100)).saturating_sub(1).min(n - 1)]);
+    (Some(median), Some(p25), Some(p75))
+}
+
+fn tier_ordinal(tier: &str) -> Option<u8> {
+    match tier {
+        "<20k" => Some(0),
+        "20k-100k" => Some(1),
+        "100k-500k" => Some(2),
+        ">500k" => Some(3),
+        _ => None,
+    }
+}
+
+/// Computes IBGE population-size peer-group benchmarks (UF-scoped when >= 3 peers, else
+/// national) and attaches asymmetry/vintage warnings across compared municipalities (`EVO-C06`).
+pub(crate) fn attach_peer_groups_and_warnings(
+    items: &mut [MunicipalityComparisonItem],
+    mun_metric_rows: &[(String, String, String, i64)],
+) {
+    #[derive(Default)]
+    struct MunPeerSample {
+        uf: String,
+        pop: Option<i64>,
+        ideb_early: Option<f64>,
+        sanitation: Option<f64>,
+        mortality: Option<f64>,
+        income: Option<f64>,
+    }
+
+    let mut by_mun: HashMap<String, MunPeerSample> = HashMap::new();
+    for (mun_id, uf, key, val_x10000) in mun_metric_rows {
+        let entry = by_mun.entry(mun_id.clone()).or_insert_with(|| MunPeerSample {
+            uf: uf.clone(),
+            ..MunPeerSample::default()
+        });
+        if entry.uf == "BR" && uf != "BR" {
+            entry.uf = uf.clone();
+        }
+        let val = (*val_x10000 as f64) / 10_000.0;
+        match key.as_str() {
+            "populacao_total" if *val_x10000 > 0 => entry.pop = Some((val_x10000 + 5_000) / 10_000),
+            "ideb_anos_iniciais" => entry.ideb_early = Some(val),
+            "saneamento_adequado_pct" => entry.sanitation = Some(val),
+            "taxa_mortalidade_infantil" => entry.mortality = Some(val),
+            "renda_domiciliar_per_capita_brl" => entry.income = Some(val),
+            _ => {}
+        }
+    }
+
+    let mut by_uf_tier: HashMap<(String, &'static str), Vec<&MunPeerSample>> = HashMap::new();
+    let mut by_nat_tier: HashMap<&'static str, Vec<&MunPeerSample>> = HashMap::new();
+    for sample in by_mun.values() {
+        if let Some(pop) = sample.pop.filter(|&p| p >= 100) {
+            let tier = classify_population_size_tier(pop);
+            by_uf_tier
+                .entry((sample.uf.clone(), tier))
+                .or_default()
+                .push(sample);
+            by_nat_tier.entry(tier).or_default().push(sample);
+        }
+    }
+
+    for item in items.iter_mut() {
+        let Some(ref tier_str) = item.population_size_tier else {
+            continue;
+        };
+        let uf_key = (item.uf.clone(), tier_str.as_str());
+        let (scope, peers_opt): (String, Option<&Vec<&MunPeerSample>>) =
+            if let Some(uf_peers) = by_uf_tier.get(&uf_key)
+                && uf_peers.len() >= 3
+            {
+                (format!("UF {} ({})", item.uf, tier_str), Some(uf_peers))
+            } else {
+                (
+                    format!("Brasil ({tier_str})"),
+                    by_nat_tier.get(tier_str.as_str()),
+                )
+            };
+        if let Some(peers) = peers_opt
+            && !peers.is_empty()
+        {
+            let idebs: Vec<f64> = peers.iter().filter_map(|p| p.ideb_early).collect();
+            let sans: Vec<f64> = peers.iter().filter_map(|p| p.sanitation).collect();
+            let morts: Vec<f64> = peers.iter().filter_map(|p| p.mortality).collect();
+            let incs: Vec<f64> = peers.iter().filter_map(|p| p.income).collect();
+            let (ideb_med, ideb_p25, ideb_p75) = median_and_quartiles(&idebs);
+            let (san_med, _, _) = median_and_quartiles(&sans);
+            let (mort_med, _, _) = median_and_quartiles(&morts);
+            let (inc_med, _, _) = median_and_quartiles(&incs);
+            item.peer_group = Some(PeerGroupBenchmarkOut {
+                tier: tier_str.clone(),
+                scope,
+                peer_count: peers.len() as i64,
+                ideb_early_median: ideb_med,
+                ideb_early_p25: ideb_p25,
+                ideb_early_p75: ideb_p75,
+                sanitation_median: san_med,
+                mortality_median: mort_med,
+                income_median: inc_med,
+            });
+        }
+    }
+
+    if items.len() < 2 {
+        return;
+    }
+
+    let mut shared_warnings: Vec<String> = Vec::new();
+    let tiered: Vec<(&str, u8)> = items
+        .iter()
+        .filter_map(|i| {
+            i.population_size_tier
+                .as_deref()
+                .and_then(|t| tier_ordinal(t).map(|ord| (t, ord)))
+        })
+        .collect();
+    if let (Some((min_t, min_ord)), Some((max_t, max_ord))) = (
+        tiered.iter().min_by_key(|t| t.1),
+        tiered.iter().max_by_key(|t| t.1),
+    ) && max_ord.saturating_sub(*min_ord) >= 2
+    {
+        shared_warnings.push(format!(
+            "Assimetria severa de porte populacional ({min_t} vs {max_t}, >= 2 faixas IBGE): comparar preferencialmente com as medianas do grupo de pares."
+        ));
+    }
+
+    let mut vintage_keys: BTreeMap<&str, BTreeMap<i64, Vec<&str>>> = BTreeMap::new();
+    for item in items.iter() {
+        for (k, yr) in &item.indicator_vintages {
+            vintage_keys
+                .entry(k.as_str())
+                .or_default()
+                .entry(*yr)
+                .or_default()
+                .push(item.name.as_str());
+        }
+    }
+    let mut mismatched_vintages = Vec::new();
+    for (k, yr_map) in vintage_keys {
+        if yr_map.len() > 1
+            && let (Some((min_y, _)), Some((max_y, _))) =
+                (yr_map.iter().next(), yr_map.iter().next_back())
+        {
+            mismatched_vintages.push(format!("{k} ({min_y} vs {max_y})"));
+        }
+    }
+    if !mismatched_vintages.is_empty() {
+        shared_warnings.push(format!(
+            "Defasagem de ano-base entre municípios comparados em: {}.",
+            mismatched_vintages.join(", ")
+        ));
+    }
+
+    if !shared_warnings.is_empty() {
+        for item in items.iter_mut() {
+            item.comparability_warnings = shared_warnings.clone();
+        }
     }
 }
 
@@ -590,6 +809,32 @@ pub fn compare_municipalities(
             facilities_count,
         ));
     }
+
+    let mut peer_stmt = conn.prepare(
+        "SELECT m.id, COALESCE(m.parent_id, ''), ranked.metric_key, ranked.metric_value_x10000
+         FROM (
+             SELECT territory_id, metric_key, metric_value_x10000,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY territory_id, metric_key
+                        ORDER BY reference_year DESC, updated_at DESC, id DESC
+                    ) AS rn
+             FROM territory_indicators
+             WHERE metric_key IN (
+                 'populacao_total', 'ideb_anos_iniciais', 'saneamento_adequado_pct',
+                 'taxa_mortalidade_infantil', 'renda_domiciliar_per_capita_brl'
+             )
+         ) ranked
+         JOIN territories m ON m.id = ranked.territory_id AND m.level = 'municipality'
+         WHERE ranked.rn = 1",
+    )?;
+    let peer_rows: Vec<(String, String, String, i64)> = peer_stmt
+        .query_map([], |r| {
+            let pid: String = r.get(1)?;
+            let uf = parse_uf_from_meta(None, (!pid.is_empty()).then_some(pid.as_str()));
+            Ok((r.get(0)?, uf, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    attach_peer_groups_and_warnings(&mut out, &peer_rows);
 
     Ok(out)
 }
@@ -715,7 +960,10 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
                             ORDER BY reference_year DESC, updated_at DESC, id DESC
                         ) AS rn
                  FROM territory_indicators
-                 WHERE metric_key IN ('ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl', 'populacao_total')
+                 WHERE metric_key IN (
+                     'ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl',
+                     'populacao_total', 'adh_gini', 'saneamento_adequado_pct', 'taxa_mortalidade_infantil'
+                 )
              ) ranked
              JOIN territories m ON m.id = ranked.territory_id AND m.level = 'municipality'
              WHERE ranked.rn = 1 AND m.parent_id IS NOT NULL",
@@ -738,8 +986,8 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         .iter()
         .map(|st| (st.id.clone(), st.total_mun))
         .collect();
-    let (ideb_early_summaries, ideb_late_summaries, income_summaries) =
-        build_all_state_metric_summaries_with_years_and_totals(&indicator_rows, &totals_by_state);
+    let ext_summaries =
+        build_extended_state_metric_summaries_with_totals(&indicator_rows, &totals_by_state);
 
     // 5. Official provenance aggregated per state (state + its municipalities) without confusing pending with 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
@@ -792,9 +1040,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     for st in states {
         let uf = parse_uf_from_meta(st.meta_raw.as_deref(), Some(&st.id));
         let facilities_count = fac_by_state.get(&st.id).copied().unwrap_or(0);
-        let ideb_early_years_summary = ideb_early_summaries.get(&st.id).cloned();
-        let ideb_late_years_summary = ideb_late_summaries.get(&st.id).cloned();
-        let per_capita_income_summary = income_summaries.get(&st.id).cloned();
+        let ideb_early_years_summary = ext_summaries.ideb_early.get(&st.id).cloned();
+        let ideb_late_years_summary = ext_summaries.ideb_late.get(&st.id).cloned();
+        let per_capita_income_summary = ext_summaries.income.get(&st.id).cloned();
+        let gini_summary = ext_summaries.gini.get(&st.id).cloned();
+        let sanitation_summary = ext_summaries.sanitation.get(&st.id).cloned();
+        let infant_mortality_summary = ext_summaries.infant_mortality.get(&st.id).cloned();
         let avg_ideb_early_years = ideb_early_years_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
@@ -826,6 +1077,9 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             ideb_early_years_summary,
             ideb_late_years_summary,
             per_capita_income_summary,
+            gini_summary,
+            sanitation_summary,
+            infant_mortality_summary,
             ingested_sources,
             entity_omissions_verified,
             measured_zero_sources,
