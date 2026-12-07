@@ -703,5 +703,39 @@ Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -
   - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`273.740`** `vector_chunks_upserted`, **`282.479`** registros indexados em **`v14.parquet`** (`dataset_version = 14`: `vec_public_documents = 227.892`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
   - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`4cf6b77d8a287398e1f70fe272e1c18112483e6b241120883e7c5181b408f76e`**.
 
+---
+
+### 10.12 Onda 7A ETL — 13 Correções Fase 7A + CNES SAMU 192 (Commit `42ee226`)
+
+Verificação escopada (`cargo clippy -p capiba-etl --all-targets --no-deps -- -D warnings` com `0` avisos, `--lib`: `193 passed / 0 failed`, `--bin capiba-etl`: `4 passed / 0 failed`, build `release`) e re-ingestão alvo estritamente serial em cgroup v2 (`DEC-007`) executada em `2026-12-07` sobre `data/capiba_brasil.db` (**`12/12` etapas concluídas com `rc = 0`**).
+
+#### Correções & Recibos de Re-Ingestão Serial (`12/12` `rc = 0`)
+- **IBGE Censo 2022 Tabela 9514 — Longevidade & Razão de Dependência (`--sync-ibge-9514`, `ibge.rs`)**: 2ª chamada nacional `N6[all]` (`IBGE_9514_SENIOR_URL`, categorias `100362, 93096..93098, 49108..49109, 60040..60041, 6653`), gravando **`22.280` indicadores** em **`5.570` municípios `ingested`** (`populacao_65_mais`: `5.570` linhas `113..1.416.641 hab`; `razao_dependencia_demografica_pct`: `5.570` linhas `14,46..108,03%` com guarda `pop_15_64 > 0`).
+- **IBGE Registro Civil (`--sync-registro-civil`, `registro_civil.rs`)**: separação entre zero estrutural `"-"` (`Some(0.0)`) em colunas de contagem SIDRA (`2609`/`2684`) e sigilo/indisponibilidade (`".."`, `"..."`, `"X"`), gravando **`139.587` indicadores** em **`5.570` municípios**.
+- **MDR Atlas S2iD (`--sync-atlas-s2id`, `ibge_munic_sinisa_s2id.rs`)**: whitelist estrita de reconhecimento oficial (`reconhec` / `homolog`), excluindo `"Registro"` de `s2id_desastres_reconhecidos` e segregando `s2id_decretos_nao_reconhecidos` (`57.195` linhas) e `s2id_decretos_em_analise` (`57.195` linhas), totalizando **`563.306` indicadores** em **`5.256` municípios** (`185.468` linhas lidas).
+- **CGU / Fala.BR LAI (`--sync-falabr-lai`, `eixo_f_ouvidorias.rs`)**: **`16` indicadores** (`2025–2026`, `160.868` linhas federais em `br`), adicionando `lai_pedidos_abertos`, `lai_taxa_censura_pct`, `lai_pedidos_acima_30d` (`7.249` e `7.407` pedidos) e `lai_tempo_p90_resposta_dias` (`30,0` dias, quórum estrito `n >= 10`).
+- **CGU Sanções (`--sync-cgu-sancoes`, `cgu_sancoes.rs`)**: preservação da chave exata de 14 dígitos em `cgu_sanctioned`, adição/reconciliação segregada de exposição econômica de grupo (`cgu_group_root8_exposure`, sem poluir `cgu_sanctioned`) e preservação imutável de `public_facilities.updated_at` (`382` territórios sinalizados, `14.632` CEIS + `1.836` CNEP + `3.499` CEPIM + `3.990` CEAF).
+- **INPE BDQueimadas (`--sync-inpe`, `ipea_inpe.rs`)**: séries monotônicas anuais (`MAX`) `queimadas_risco_fogo_pico_anual` (`570` linhas) e `queimadas_risco_fogo_multisat_pico_anual` (`1.824` linhas) com trava `[0.0, 1.0]` (`58.487` linhas, `26.203` indicadores em `5.571` territórios).
+- **ANATEL Conectividade (`--sync-anatel`, `anatel.rs`)**: retenção por município do último mês observado `(yr, mes)` no formato longo sem descarte de retardatários (`33.421` indicadores em `5.571` municípios, `2026-10`).
+- **InfoDengue Fiocruz (`--sync-infodengue --limit 60`, `infodengue.rs`)**: quarentena de intervalos invertidos (`casos_est_min > casos_est_max`) e adição de `infodengue_casos_observados_anual` (`120` linhas) e `infodengue_nivel_alerta_pico_anual` (`120` linhas `1..4`), totalizando **`840` indicadores** (`60/60` municípios, `0` falhas).
+- **CNES / DataSUS Bulk + SAMU 192 (`--sync-cnes-bulk`, `cnes.rs`, `BASE_DE_DADOS_CNES_202610.ZIP`)**: pré-varredura segregada (leitos/equipamentos SUS vs carga horária SUS), resgate restrito de **`23.253`** estabelecimentos privados conveniados ao SUS (`CONCLA 2xxx`, excluindo `249.101` sem vínculo SUS, `tp_unidade == 22` e `ubs`; gravados sob `managing_sphere = 'community_nonprofit'` conforme `CHECK` de `sql/schema.sql` com marcador `"cnes_sphere_detail": "private_sus_contracted"` e `"private_sus_contracted": true` em `metadata_json`), salting efêmero SHA-256 `u128` anti-sentinela (`0000...`, `9999...`, `NAO INFORMADO`), `cnes_carga_horaria_outros_h` (`5.571`), `cnes_carga_horaria_sus_total_h` (`5.571`), `cnes_horas_sus_por_profissional_local` (`5.570`, quórum `prof >= 10`) e unidades SAMU 192 (`cnes_samu_unidades_sediadas` `tp=42`, `cnes_samu_centrais_regulacao` `tp=76`), totalizando **`133.887` estabelecimentos** e **`116.990` indicadores** em `5.571` territórios (`362.769` leitos SUS, `44.149` UTI SUS / `69.555` UTI total).
+- **Compras.gov.br Lei 14.133 & PNCP (`--sync-compras-gov --limit 15 --years 2025`, `compras_pgfn_tcu.rs`, `pncp.rs`)**: chave determinística fallback `(orgao_cnpj, ano, seq)` quando `numeroControlePNCP` ausente, valores `i128` para `compras_gov_14133_dispensas_valor_brl` (`11` linhas), `compras_gov_14133_inexigibilidades_qtd` (`11`) e `compras_gov_14133_inexigibilidades_valor_brl` (`11`), extração de `amparoLegal` + flag `art_75_viii_emergencial` em `pncp.rs` (e poda `§4.2 [C4]` mantida em `compras_pgfn_tcu.rs`; `77` indicadores em `15` muns).
+- **Ajustes estruturais adicionais no código (sem necessidade de re-ingestão imediata nesta janela)**: `facility_geo.rs` (`facilities_missing_coords`, `facilities_invalid_coords` e remoção de sobrescrita de `public_facilities.updated_at`), `suas.rs` (fim da coerção para `"CRAS"` -> `"PENDING_CLASSIFICATION"`/`"other"`) e `amendments.rs` (propagação de `is_complete &= ob_complete` nas ordens bancárias TransfereGov).
+- **Higiene (`dedupe-indicators`) & Lakehouse (`--sync-lakehouse`)**: **`0` duplicatas** e materialização completa em **`v15.parquet`**.
+
+#### Estado Auditado Pós-Onda 7A (`data/capiba_brasil.db` & `data/lakehouse/`)
+- **SQLite (`data/capiba_brasil.db`, `514M` em disco, `PRAGMA integrity_check = ok`)**:
+  - `territory_indicators`: **`2.507.582`** linhas (**`335`** `metric_key`s distintos, **`0` duplicatas**).
+  - `territory_data_provenance`: **`219.431`** linhas (**`82`** `source_code`s distintos).
+  - `mandates`: **`306.463`** linhas; `mandate_territory_votes`: **`298.844`** linhas.
+  - `public_facilities`: **`658.036`** linhas (**`23.253`** com `metadata_json."private_sus_contracted" = true`).
+- **Lakehouse 5 Camadas (`data/lakehouse/`, `1,5G` em disco)**:
+  - **Bronze CAS (`bronze/`)**: **`359`** objetos totais (**`90`** escritos na sincronização).
+  - **Prata & Ouro (`warehouse/capiba/`)**: **`55.620`** `silver_rows_written`, `4` Parquet principais, **`23.560`** snapshots Ouro (`spot_checks_count = 2`, `splitting_clusters_count = 0`).
+  - **Geoespacial (`geo/` + `tiles/`)**: **`42.503`** features (`2.902.062 B`).
+  - **Vetorial + BM25 (`vector/` + `vector_parquet/`)**: **`273.751`** `vector_chunks_upserted`, **`282.490`** registros indexados em **`v15.parquet`** (`dataset_version = 15`: `vec_public_documents = 227.903`, `vec_legal_loa_corpus = 54.540`, `vec_pncp_contracts = 47`).
+  - **Grafo CSR & Manifesto (`graph.rs`)**: **`359.464`** nós; **`manifest_sha256_hex`**: **`973568cbac19605e71b6291e24129fd27cc3c4e4a638fd727540cd4b41e88dd2`**.
+
+
 
 
