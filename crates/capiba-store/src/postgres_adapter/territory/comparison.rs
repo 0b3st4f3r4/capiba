@@ -354,7 +354,6 @@ pub(super) async fn pg_get_states_overview_port(store: &PostgresCivicStore) -> S
                  SELECT DISTINCT ON (territory_id, metric_key)
                         territory_id, metric_key, metric_value_x10000, reference_year
                  FROM territory_indicators
-                 FROM territory_indicators
                  WHERE metric_key IN (
                      'ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl',
                      'populacao_total', 'adh_gini', 'saneamento_adequado_pct', 'taxa_mortalidade_infantil'
