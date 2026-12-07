@@ -48,7 +48,7 @@ formal primitives from the Stochology project:
   8. `stoch-vectors` (`crates/stoch-core/vectors.kv` and `crates/stoch-vectors/src/schema.rs` normative 57-record fixture specification)
      -> internalized into `crates/capiba-stoch/vectors.kv` and `crates/capiba-stoch/src/core/mod.rs` (`vectors_hash`, verified in `crates/capiba-stoch/tests/{conformance,integrity}.rs` and across the WASM boundary by `crates/capiba-wasm`)
   9. Conceptual and invariant reference from `stoch-proptest` and `formal/lean/StochologyInvariants.lean`
-     -> stage ordering of `accept`, `contingency_invariance`, and `min3` Leontief floor reflected in `crates/capiba-stoch/tests/{arithmetic,conformance,operators,separation}.rs` and `crates/capiba-wasm/tests/{module,overlap,port}.rs`
+     -> stage ordering of `accept`, `contingency_invariance`, and `min3` Leontief floor reflected in `crates/capiba-stoch/tests/{arithmetic,conformance,operators,purity,separation}.rs` and `crates/capiba-wasm/tests/{module,overlap,port}.rs`
 
 ----------------------------------------------------------------------
 3. MIT License Text (Applies to Stochology Modules & MIT-Option Crates)

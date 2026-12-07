@@ -1,4 +1,4 @@
-//! The acceptance predicate, Appendix B.1 lines 157-167.
+//! The acceptance predicate, Appendix B.1 lines 166-176.
 //!
 //! Five stages, in this order and no other. The order is the object under test: a
 //! lower stage pre-empts every higher one, so a transcript that is ill-formed *and*
@@ -6,17 +6,17 @@
 //!
 //! 1. **syntactic skeleton** — the tape is attested, the extent is not inverted, the
 //!    capacity is positive, the reserve is not negative, and the budget was not
-//!    exceeded (B.1, line 159);
-//! 2. **axial coverage** — every axis carries at least one reading (line 160);
+//!    exceeded (B.1, line 166);
+//! 2. **axial coverage** — every axis carries at least one reading (line 167);
 //! 3. **finiteness** — the weakest reading of every axis is present, because a
-//!    non-finite margin is quarantined rather than compared (line 161);
+//!    non-finite margin is quarantined rather than compared (line 168);
 //! 4. **Leontief fold** — `min(S_epi, S_vital, S_gov)` against the declared
-//!    threshold (line 162). A collapse names its proposition, its site and its step,
+//!    threshold (line 169). A collapse names its proposition, its site and its step,
 //!    and names them truly: the site's own axis has to carry the fold. Equality
 //!    attains it, so any site of a tied axis is coherent; a site on a healthy axis is
 //!    an ill-formed sentence and answers `Unparsable`, exactly as in stage 5;
 //! 5. **frontier band** — the band above the threshold names its site with its margin
-//!    (line 163), and the margin it names is the fold: a declared site is coherent
+//!    (line 170), and the margin it names is the fold: a declared site is coherent
 //!    only when its own axis attains the fold. Equality attains it, so every site of a
 //!    tied axis is coherent; a strict excess is not a boundary but an ill-formed
 //!    declaration, and stage 5 answers it [`Verdict::Unparsable`].
@@ -28,7 +28,7 @@
 //!
 //! # Non-commutation
 //!
-//! The predicate never reads the contingency record it carries. B.1 lines 165-167
+//! The predicate never reads the contingency record it carries. B.1 lines 174-176
 //! state the property, and the test suite substitutes the record and observes that
 //! the verdict does not move: the fold is over one step and over sealed margins, and
 //! the contingency of that step cannot reach it.
@@ -40,7 +40,7 @@ use crate::core::{
 
 /// The two thresholds an assessment declares, `01` §10.
 ///
-/// The core embeds no threshold: B.1 line 155 is literal that no threshold lives in
+/// The core embeds no threshold: B.1 line 162 is literal that no threshold lives in
 /// the grammar, and a published acceptance threshold is exactly the degeneration the
 /// fourth reflexive brake prohibits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

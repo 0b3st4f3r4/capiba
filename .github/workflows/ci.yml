@@ -41,8 +41,8 @@ jobs:
         with:
           version: "v3.16.4"
 
-      - name: Check capiba-core for wasm32-unknown-unknown (#![no_std])
-        run: cargo check -p capiba-core --target wasm32-unknown-unknown
+      - name: Check capiba-stoch, capiba-core & capiba-wasm for wasm32-unknown-unknown (#![no_std])
+        run: cargo check -p capiba-stoch -p capiba-core -p capiba-wasm --target wasm32-unknown-unknown
 
       - name: Run Clippy across workspace (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

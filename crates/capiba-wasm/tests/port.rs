@@ -209,7 +209,7 @@ fn an_impossible_capacity_takes_no_action() {
 fn the_port_and_the_core_agree_on_every_record_of_a_cross_product() {
     use capiba_stoch::core::{
         step as core_step, Bounds, Capacity, ControlTape, Guards, Instrument, MissingSlot, Params,
-        SevenReadings, State, Thresholds,
+        Regime, SevenReadings, State, Thresholds,
     };
 
     let geometries = [
@@ -221,47 +221,75 @@ fn the_port_and_the_core_agree_on_every_record_of_a_cross_product() {
         (400, 800, 200),
     ];
     for (l, u, c) in geometries {
-        for bits in 0u8..16 {
-            for instrument in 0u8..2 {
-                let mut rec = buffered_record();
-                rec.l = l;
-                rec.u = u;
-                rec.c = c;
-                rec.reversible = i32::from(bits & 1 != 0);
-                rec.vital_floor = i32::from(bits & 2 != 0);
-                rec.gov_floor = i32::from(bits & 4 != 0);
-                rec.gov_corrupt = i32::from(bits & 8 != 0);
-                rec.tts = 100;
-                rec.ttr_eff = 200;
-                rec.instrument = i32::from(instrument);
-                rec.missing_slot = if instrument == 0 { 0 } else { 4 };
+        for (tts, ttr_eff) in [(100i64, 200i64), (200i64, 100i64)] {
+            for bits in 0u8..16 {
+                for instrument in 0u8..2 {
+                    for reopen_sealed in 0u8..2 {
+                        let mut rec = buffered_record();
+                        rec.l = l;
+                        rec.u = u;
+                        rec.c = c;
+                        rec.reversible = i32::from(bits & 1 != 0);
+                        rec.vital_floor = i32::from(bits & 2 != 0);
+                        rec.gov_floor = i32::from(bits & 4 != 0);
+                        rec.gov_corrupt = i32::from(bits & 8 != 0);
+                        rec.tts = tts;
+                        rec.ttr_eff = ttr_eff;
+                        rec.instrument = i32::from(instrument);
+                        rec.missing_slot = if instrument == 0 { 0 } else { 4 };
+                        rec.reopen_sealed = i32::from(reopen_sealed);
 
-                let (tag, _) = run_step(&rec);
+                        let (tag, out) = run_step(&rec);
 
-                let core_instrument = if instrument == 0 {
-                    Instrument::Sealed(SevenReadings::new(rec.guard))
-                } else {
-                    Instrument::Incomplete(MissingSlot::new(4).unwrap())
-                };
-                let expected = State::seal(
-                    ControlTape::Attested,
-                    Bounds::new(l, u, 1000, 0),
-                    Capacity::new(c, 0, 1000),
-                    Guards::new(core_instrument),
-                    Params::new(
-                        100,
-                        200,
-                        bits & 1 != 0,
-                        bits & 2 != 0,
-                        bits & 4 != 0,
-                        bits & 8 != 0,
-                        Thresholds::new(100_000, 50_000),
-                    ),
-                )
-                .map(|state| i32::from(core_step(&state).unwrap().tag()))
-                .unwrap_or_else(|error| error.code());
+                        let core_instrument = if instrument == 0 {
+                            Instrument::Sealed(SevenReadings::new(rec.guard))
+                        } else {
+                            Instrument::Incomplete(MissingSlot::new(4).unwrap())
+                        };
+                        let params = Params::new(
+                            tts,
+                            ttr_eff,
+                            bits & 1 != 0,
+                            bits & 2 != 0,
+                            bits & 4 != 0,
+                            bits & 8 != 0,
+                            Thresholds::new(100_000, 50_000),
+                        )
+                        .with_reopen_sealed(reopen_sealed != 0);
 
-                assert_eq!(tag, expected, "l={l} u={u} c={c} bits={bits} inst={instrument}");
+                        let (expected_tag, expected_payload_1) = State::seal(
+                            ControlTape::Attested,
+                            Bounds::new(l, u, 1000, 0),
+                            Capacity::new(c, 0, 1000),
+                            Guards::new(core_instrument),
+                            params,
+                        )
+                        .and_then(|state| core_step(&state))
+                        .map(|regime| {
+                            let p1 = match regime {
+                                Regime::ReversibleFractionalProbe { .. }
+                                | Regime::BufferedAction
+                                | Regime::NoAction => 0,
+                                Regime::InwardAction { breached } => i32::from(breached.code()),
+                                Regime::Quarantine { missing } => i32::from(missing.get()),
+                                Regime::AlgedonicHalt { cause } => i32::from(cause.code()),
+                            };
+                            (i32::from(regime.tag()), Some(p1))
+                        })
+                        .unwrap_or_else(|error| (error.code(), None));
+
+                        assert_eq!(
+                            tag, expected_tag,
+                            "l={l} u={u} c={c} tts={tts} ttr={ttr_eff} bits={bits} inst={instrument} reopen={reopen_sealed}"
+                        );
+                        if let Some(ep1) = expected_payload_1 {
+                            assert_eq!(
+                                out.payload_1, ep1,
+                                "payload_1 mismatch: l={l} u={u} c={c} tts={tts} ttr={ttr_eff} bits={bits} inst={instrument} reopen={reopen_sealed}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

@@ -18,7 +18,7 @@ flowchart LR
 
     subgraph CORE["2. capiba-stoch + capiba-core (#![no_std]) + capiba-store"]
         TCB["TCB Puro (zero deps · zero float)<br/>CoddValue · Bitemporal · LPA2v · RawCpf · RawDeviceCoords<br/>SanitizedSummary · Leontief 4D · Divergência × Campo"]
-        STORE["CivicOltpStore: SQLite WAL (37 tabelas · 10 triggers) ou Postgres 16+<br/>IdentityVaultStore isolado (8 tabelas · Argon2id · HMAC · 2FA/Gov.br)<br/>Ed25519 + ML-DSA-65 (FIPS 204)"]
+        STORE["CivicOltpStore: SQLite WAL (38 tabelas · 10 triggers) ou Postgres 16+<br/>IdentityVaultStore isolado (8 tabelas · Argon2id · HMAC · 2FA/Gov.br)<br/>Ed25519 + ML-DSA-65 (FIPS 204)"]
         TCB --> STORE
     end
 
@@ -49,7 +49,7 @@ flowchart LR
 ### Princípios Arquiteturais Invioláveis
 
 - **Segurança por construção**: `#![forbid(unsafe_code)]` em todo o código de aplicação e núcleo (`capiba-wasm/src/abi.rs` concentra e isola a única fronteira FFI linear para WebAssembly, verificada em runtime por `boundary_tests`); tipos opacos `RawCpf` e `RawDeviceCoords` sem `Debug`, `Display`, `Clone` ou `Serialize` (verificados por doctests `compile_fail`); `SanitizedSummary` com construtor privado impondo guardrail ECA/LGPD antes de qualquer persistência.
-- **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (8 tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`37` tabelas) nem para o Lakehouse.
+- **Segregação física de identidade (LGPD)**: dados pessoais mínimos (`capiba_identity.db` ou banco Postgres dedicado `capiba_identity`) vivem isolados atrás do trait `IdentityVaultStore` (8 tabelas), sem *foreign keys*, *joins* ou replicação para o banco cívico público (`38` tabelas) nem para o Lakehouse.
 - **Determinismo e aritmética inteira**: zero ponto flutuante (`#![deny(clippy::float_arithmetic)]`) no núcleo TCB (`capiba-stoch` + `capiba-core`) e nas camadas Prata/Ouro do Lakehouse, usando ponto fixo `SCALE = 1_000_000` (ppm), valores monetários em centavos inteiros (`i64`) e semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`).
 - **Eficiência energética e custo mínimo**: zero blockchain de consenso pesado e zero LLM no caminho crítico normativo; compressão HTTP **Brotli/Gzip** (`tower-http::CompressionLayer`) no `capiba-api`, assets em WebP, Modo Eco (respeito a `saveData`/conexão 2G sem baixar fotos), integridade garantida por hash-chain SHA-256 append-only, raízes de Merkle periódicas assinadas com esquema híbrido pós-quântico `ed25519+ml-dsa-65` e persistência local em SQLite WAL replicável via Litestream (ou PostgreSQL 16+ opcional).
 - **Zero Dado Sintético em Produção**: cada dimensão só é pontuada com base em dados oficiais primários carimbados em `territory_data_provenance` (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`). A fixture `offline_fixture/` existe apenas para testes determinísticos locais sem rede e não é executada pela CLI nem pelo `--brasil`.
@@ -62,7 +62,7 @@ flowchart LR
 
 Ambos são compiláveis para `wasm32-unknown-unknown`, com **zero dependências externas de terceiros**, `#![forbid(unsafe_code)]` e `#![deny(clippy::float_arithmetic)]`:
 
-- **`capiba-stoch`** (núcleo formal estocológico internalizado): `core/` (`step`, `accept`, `diagnose`, `Thresholds`, `ControlTape`, `sha256`), `math/` (`epistemic.rs` com `CoddValue`, `governance.rs` com `Bitemporal`, `vital.rs`, `paraconsistent.rs` com `FdeState` e `ScaleKind::Ordinal`, `LPA2v`), `crdt/` (`RehabLattice`, `StoreCarryQueue`, `LeontiefEpochState`) e `disclosure.rs` (`Level1Cue` de 8 bits `<= 10 bits/s` e `Level2AuditDrilldown`).
+- **`capiba-stoch`** (núcleo formal estocológico internalizado): `core/` (`step`, `accept`, `diagnose`, `Thresholds`, `ControlTape`, `sha256`), `math/` (`mod.rs` com `CoddValue` e `ScaleKind::Ordinal`, `epistemic.rs`, `governance.rs` com `Bitemporal`, `vital.rs`, `paraconsistent.rs` com `FdeState` e `LPA2v`), `crdt/` (`RehabLattice`, `StoreCarryQueue`, `LeontiefEpochState`) e `disclosure.rs` (`Level1Cue` de 8 bits `<= 10 bits/s` e `Level2AuditDrilldown`).
 - **`capiba-core`** (Base de Confiança Cívica):
 
 | Módulo | Responsabilidade |
@@ -83,7 +83,7 @@ Expõe exatamente **7 exports lineares** (`step`, `accept`, `diagnose`, `vectors
 ### 2.3 `crates/capiba-store` — Persistência OLTP Poliglota, Cofre LGPD & PQC
 
 Opera sobre **SQLite WAL** (`bundled`, padrão) ou **PostgreSQL 16+** (`--features postgres`), por meio dos traits `CivicOltpStore` e `IdentityVaultStore` (`ports.rs`, `sqlite_adapter.rs`, `postgres_adapter.rs`, `conformance.rs`):
-- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **37 tabelas** + **10 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`).
+- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **38 tabelas** + **10 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`).
 - **Cofre LGPD Isolado (`sql/identity_schema.sql` / `identity_schema_postgres.sql`)**: **8 tabelas** fisicamente separadas (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`).
 - **Segurança & PQC (`pqc.rs`, `auth_repo.rs`, `vault_repo.rs`)**: senhas com **Argon2id**, CPF somente como `HMAC-SHA256`, 2FA OTP por e-mail, Gov.br OIDC PKCE, passes territoriais cegos, Cofre Temporal Anti-Retaliação (`temporal_vault_seals`) e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`).
 - **Repositórios Modulares**: `db.rs`, `error.rs`, `reputation_repo.rs` (Diagnóstico 4D Anti-Goodhart e snapshots estocológicos `territory_stoch_snapshots`), `official_index.rs`, `comparison_repo.rs`, `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs`, `ledger_repo.rs`, `notifications_repo.rs` e `federation_sync_repo.rs`.
@@ -264,6 +264,6 @@ Interface mobile-first servida diretamente pelo `capiba-api` sem bundler, transp
   - Território & Enciclopédia Viva: `territory.js` (mapa multicamada RPA/Subprefeitura/Região Administrativa/Distrito/Bairro/Rural, Resumo em 30s, Meus Lugares em `localStorage`, proveniência dos 6 eixos), `city-wiki.js` (3 Superfícies), `city-hero-bank.js` + `solar-ephemeris.js` (biomas, curadoria WebP, paisagem exclusiva + contorno geográfico IBGE por cidade, e ciclo solar NOAA/Meeus), `map-br.js` (27 UFs SVG + comparador).
   - Controle Social, Capital & Auditoria: `signals.js`, `reputation.js` (Diagnóstico 4D Anti-Goodhart), `capital.js`, `curation.js`, `vault.js` (Cofre Temporal Pré-Retaliação 100% local), `federation.js` e `wasm-verifier.js` (consome `web/wasm/capiba_wasm.wasm` para verificar hash-chain, raízes de Merkle e paridade matemática).
 - **Offline-first sem PII (`web/offline-queue.js` + `web/sw.js`)**:
-  - `offline-queue.js` persiste rascunhos pendentes em IndexedDB (fila DTN Kingman) sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
+  - `offline-queue.js` persiste rascunhos pendentes em IndexedDB (fila DTN store-carry-forward com alerta de saturação tipo Kingman) sem armazenar CPF nem GPS, sincronizando automaticamente ao reconectar.
   - `sw.js` (`capiba-shell-v63`) faz pré-cache do app shell completo (HTML, CSS modular, `uf-themes.css`, `app.js`, `offline-queue.js`, `capiba_wasm.wasm`, `assets/hero/manifest.json` e todos os módulos `web/js/*.js`) além de leitura offline do catálogo DTN.
 - **Segurança no cliente**: CSP `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'`, zero `<script>` inline, zero handlers HTML `on*=`, zero `eval`/`Function` JS e uso obrigatório de `escapeHtml` em todo dado dinâmico renderizado.
