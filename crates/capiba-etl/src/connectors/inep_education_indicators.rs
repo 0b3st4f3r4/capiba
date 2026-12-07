@@ -414,8 +414,8 @@ pub(crate) fn persist_inep_indicators_map_db(
                     "ingested",
                     Some(latest_yr),
                     items.len() as i64,
-                    Some(payload_sha256),
                     Some(INEP_TDI_2024_URL),
+                    Some(payload_sha256),
                     "INEP TDI 2024 + tx_rend 2023/2024 + IED 2024 (selo diagnóstico lateral anti-Campbell fora de s_epi_ppm; TDI pós-2020 reflete CNE/CEB 2/2018; Abandono autodeclarado).",
                     &now,
                     &meta,
@@ -431,8 +431,8 @@ pub(crate) fn persist_inep_indicators_map_db(
                     "source_unavailable",
                     None,
                     0,
-                    Some(payload_sha256),
                     Some(INEP_TDI_2024_URL),
+                    Some(payload_sha256),
                     "Município sem série educacional INEP TDI/tx_rend/IED no corte carregado.",
                     &now,
                     &ProvenanceMeta::default(),
@@ -688,5 +688,15 @@ mod tests {
         assert_eq!(rep.municipalities_ingested, 1);
         assert!(!rep.is_truncated);
         assert_eq!(rep.indicators_upserted, 6);
+
+        let prov = db
+            .query_opt(
+                "SELECT source_url, payload_sha256 FROM territory_data_provenance WHERE territory_id='br-pe-recife' AND source_code=?",
+                &[capiba_store::sql_db::SqlParam::from(INEP_IND_SOURCE_CODE)],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prov.get_opt_string(0).unwrap().as_deref(), Some(INEP_TDI_2024_URL));
+        assert_eq!(prov.get_opt_string(1).unwrap().as_deref(), Some("sha"));
     }
 }

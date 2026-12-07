@@ -313,6 +313,25 @@ fn load_mun_map(db: &CivicSqlDb, uf_filter: Option<&str>) -> StoreResult<HashMap
         .collect())
 }
 
+/// Atomically writes `bytes` to `dest_path` via a sibling `.part` temporary file and rename.
+fn write_bytes_atomic(dest_path: &Path, bytes: &[u8]) -> StoreResult<()> {
+    let tmp_name = format!(
+        "{}.part.{}",
+        dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cache"),
+        std::process::id()
+    );
+    let tmp_path = dest_path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao gravar {}: {e}", tmp_path.display())))?;
+    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        StoreError::BadRequest(format!("Erro ao salvar {}: {e}", dest_path.display()))
+    })
+}
+
 async fn resolve_json_cached(
     cache_path: &Path,
     url: &str,
@@ -335,8 +354,7 @@ async fn resolve_json_cached(
     if !(200..300).contains(&status) || bytes.is_empty() {
         return Ok(None);
     }
-    std::fs::write(cache_path, &bytes)
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao salvar {}: {e}", cache_path.display())))?;
+    write_bytes_atomic(cache_path, &bytes)?;
     let sha = sha256_file(cache_path).unwrap_or_default();
     Ok(Some((bytes, sha)))
 }
@@ -854,12 +872,7 @@ pub(crate) async fn sync_ibge_sidra_7b_with_raw_dir_db(
                         && serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_array()) =>
                 {
                     if let Ok(parsed) = parse_sidra_6852_payload(&bytes) {
-                        std::fs::write(&chunk_path, &bytes).map_err(|e| {
-                            StoreError::BadRequest(format!(
-                                "Erro ao salvar {}: {e}",
-                                chunk_path.display()
-                            ))
-                        })?;
+                        write_bytes_atomic(&chunk_path, &bytes)?;
                         merge_sidra_6852_into(&mut merged_6852, parsed);
                         chunk_paths.push(chunk_path);
                     } else {
@@ -1004,5 +1017,25 @@ mod tests {
         assert_eq!(acc["2611606"].estab_total, Some(100.0));
         assert_eq!(acc["2611606"].estab_agrotoxicos, Some(30.0));
         assert!(acc["2609600"].saw_inapplicable);
+    }
+
+    #[test]
+    fn writes_cache_files_atomically_without_leaving_part_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_sidra_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("batch_000.json");
+        write_bytes_atomic(&target, b"[{\"id\":\"183\"}]").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"[{\"id\":\"183\"}]");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![String::from("batch_000.json")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
