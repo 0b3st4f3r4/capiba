@@ -157,3 +157,37 @@
 
 4. **`[PODA EXPLÍCITA — NÃO COLETAR (`C7`)]` ANA `CNARH` (Cadastro Nacional de Usuários de Recursos Hídricos)**
    - **Motivo:** Registra majoritariamente outorgas de rios de domínio da União, sub-representando outorgas estaduais (`DAEE-SP`, `IGAM-MG`, `INEA-RJ`, etc.) e enviesando a comparação por `ibge7`; a cobertura nacional homogênea dos 5.570 municípios já está endereçada por `ANA Atlas Águas` e `ANA Atlas Esgotos` em `handoff-etl-parte6.md §4`.
+
+---
+
+## §5 — Unidade VII.5 (`Cap. 97`: Exceção Auto-Fabricada, Dispensas Emergenciais & Piso de Cuidado)
+
+### Fase 7A — Bugs em Conectores Existentes (100% inéditos, deduplicados)
+
+1. **`[P1 | Whitelist de Reconhecimento Federal no S2iD]` `crates/capiba-etl/src/connectors/ibge_munic_sinisa_s2id.rs:1179-1188, 1285-1289`**
+   - **Achado:** O conector já aplica `normalize_pt_ascii` (`:1180`), porém `:1183` aceita qualquer `Status` contendo `"decreto"` sem `"nao reconhec"`, somando decretos municipais indeferidos, arquivados ou ainda em análise em `s2id_desastres_reconhecidos`, e omite a separação de recusas e de `SE` vs `ECP` (`97` Braço 2).
+   - **Correção especificada:**
+     - Substituir a heurística permissiva por **whitelist estrita** de reconhecimento/homologação federal (`"reconhecid"` / `"portaria"` homologada com exclusão explícita de recusa);
+     - Contabilizar apenas recusas explícitas (`"nao reconhec"`, `"indefer"`, `"arquiv"`, `"exclus"`) em `s2id_decretos_nao_reconhecidos`, separando registros `"em analise"` / `"aguardando"` em contagem própria;
+     - Extrair **Situação de Emergência (`SE`)** vs **Estado de Calamidade Pública (`ECP`)** exclusivamente da coluna explícita de tipificação de decreto.
+
+2. **`[P2 | Amparo Legal Emergencial & Valor/Inexigibilidade 14.133]` `crates/capiba-etl/src/connectors/pncp.rs:550-615` + `compras_pgfn_tcu.rs:480-510`**
+   - **Achado:** `pncp.rs` descarta `amparoLegal`, impedindo distinguir dispensa emergencial (`Lei 14.133 art. 75, VIII`) de dispensa ordinária por valor (`art. 75, I/II`), enquanto `compras_pgfn_tcu.rs:480-495` já consulta `mod_code = 8, 9` mas persiste apenas a contagem `dispensas_qtd`, omitindo valores e inexigibilidades.
+   - **Correção especificada:**
+     - Extrair `amparoLegal` (`codigo`/`nome`, flag `art_75_viii_emergencial`) para `public_contracts.metadata_json` em `pncp.rs`;
+     - Em `compras_pgfn_tcu.rs`, deduplicar `mun_items` por `numero_controle_pncp` antes de agregar e emitir `compras_gov_14133_dispensas_valor_brl`, `compras_gov_14133_inexigibilidades_qtd` e `compras_gov_14133_inexigibilidades_valor_brl` (escopo estrito de nível de compra: **PROIBIDO** somar com totais de `pncp.rs` para evitar dupla contagem).
+
+### Fase 7B — Oportunidades de Novos Dados Abertos (`Zero-PII`, `ibge7`, fora dos eixos)
+
+1. **`[P1]` MDS / SAGI — `BPC` (Benefício de Prestação Continuada: Idosos e PCD)**
+   - **Acesso:** CSV / Vis Data aberto sem chave (Dados Abertos MDS/SAGI), `ibge7`, Zero-PII.
+   - **Valor estocológico:** Mede o piso público federal de proteção e reprodução social (*"Care expenditure cliffs"*, `97:115-117`) por município, fora de `s_vital_ppm`.
+   - **Guardrails obrigatórios:** Separar estritamente `BPC Idoso` vs `BPC PCD`; normalizar `BPC Idoso` pela população `65+` do Censo IBGE 2022 com guarda amostral **`pop_65_plus >= 100`** (mantendo valores crus em municípios menores sem suprimir dado, mas bloqueando taxas per-capita instáveis).
+
+2. **`[P2]` FNDE — `PNAE` (Programa Nacional de Alimentação Escolar: Repasses e `%` Agricultura Familiar)**
+   - **Acesso:** Dados Abertos FNDE sem chave, `ibge7`, Zero-PII.
+   - **Valor estocológico:** Piso estatutário de reprodução social escolar (`seguranca_alimentar`, meta de `30%` Lei 11.947/2009, `97:115-117`), fora dos eixos oficiais.
+   - **Guardrails obrigatórios:** Filtrar estritamente **`Esfera = Municipal`** (evitando dupla contagem com repasses estaduais no mesmo `ibge7`) e mapear `% Agricultura Familiar` não prestado/ausente no SIGPC como **`NULL` (`ApplicableUnknown` Codd)** — nunca como `0`.
+
+3. **`[PODA EXPLÍCITA — NÃO COLETAR]` TSE `Eleições Suplementares Municipais`**
+   - **Motivo:** Mistura falecimento e renúncia de prefeitos com cassação judicial/inelegibilidade sem coluna uniforme Zero-PII de causa no corte municipal-anual.

@@ -161,3 +161,38 @@
 ### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §4, `DEC-165`)
 - **Fase 7A:** `cgu_sancoes.rs:613-718` (`[P1]` objeto idempotente `cgu_group_root8_exposure` com `"match_scope": "cnpj_root_8"` sem booleano de culpa herdada e limpeza pós-expiração + remover sobrescrita `updated_at = ?2` em `:708` sobre `public_facilities`); **podado (`C4`)** `tcu_group_root8_exposure` (`compras_pgfn_tcu.rs:1892-1915`).
 - **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **IBGE `MUNIC` `Consórcios Públicos`** (`[P1]`, binárias por área, `reference_year` exato, proibido somar municípios membros em contagem na UF `C5`), **MPT-OIT / INSS `SmartLab / AEAT`** (`[P1]`, `CAT` separada de **novas concessões** `B91` com caveat formal/estabelecimento `C6`), **IBGE `Censo Agro 2017` SIDRA `6898`** (`[P2]`, safra estática `2017`, proibida tendência vs 2006 `C8`); **podado (`C7`)** `ANA CNARH` (viés federal).
+
+---
+
+## Unidade VII.5 — `Cap. 97` (*The Hijacked Kairós and Exception*)
+
+**Foco estocológico:** $T_5 \oplus T_1 \oplus T_6 \oplus T_7$ · horizonte $t_0^+$ · sabotagem algédonica perecível (Braço 1: dreno silencioso $\tau_{\mathrm{ruin}} = \lceil R_0/(hB) \rceil$, saturação de alarmes, bifurcação sentinela $m=1$ vs discricionários $\delta_{\mathrm{status}}=0$), captura schmittiana da exceção (Braço 2: $\rho_{\mathrm{buf}} > \rho_{\mathrm{buf,crit}}$, *care expenditure cliffs*, *moral injury* vs *burnout*), pré-compromisso constitucional (`Elster 1979`, Freio Reflexivo 3, 4 Invariantes) e co-reporte de violação de sobrevivência + corrupção de governança no dossiê $T_7$.
+
+**Fontes de auditoria:**
+- Gemini (`@stoch-reader`, `#339`): `/home/silvano-neto/.gemini/antigravity/brain/aa047109-78bb-49da-9a94-3a7df3ac49a7/scratch/parte7_u5_cap97_stoch_reader.md`
+- Claude (`@capiba-architect`, `#340`; `@cross-verifier`, `#342`): `/home/silvano-neto/.gemini/antigravity/brain/ce56e06d-404e-429a-8829-d536ce61378c/scratch/parte7_u5_cap97_capiba_architect.md` e `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte7_u5_cap97_cross_verifier.md`
+- DeepSeek (`deepseek-flash`): `/home/silvano-neto/.gemini/antigravity/brain/e5a36407-c7ea-4cee-8039-543182db7c6b/scratch/parte7_u5_cap97_deepseek_out.txt`
+
+### Lente 1 — O que aprendemos / o que ressoa
+1. **Co-reporte `SurvivalAndGovernance` no núcleo (`capiba-stoch/src/core/step.rs:153-161`, `capiba-core/src/civic_stoch.rs:340, 600, 1182`):** `tts < ttr_eff && gov_corrupt` emite `HaltCause::SurvivalAndGovernance`, preemptando quarentena de incompletude e `reopen_sealed` (`97:137`).
+2. **Bifurcação do Braço 1 sem quebrar anti-Sybil (`algedonia_repo.rs:122-142, 2148`, `harness.rs:426-455`):** denunciante grave isolado ($m = 1$, `severity = 4/5`) permanece visível como `"logged"` (`FdeState::Neither`) e dispara `vital_halt_triggered = true`, preservando quórum `>= 3` cidadãos ou `>= 1` OSC para promoção a `"alert_ready"` e reputação (`97:93-95`).
+3. **Invariantes base do `EmergencyLease` (`governance.rs:35-276`, `routes/federation.rs:1227-1360`, `:1476`):** chaves separadas (`custodian_pk != external_forum_pk`), teto de 30d, *cooldown* 1h, renovação restrita a lease ativo (`renew_at`), bloqueio sob `local_halt_active || PreLvdShutdown`, e `require_mtls_for_p3` protegendo `solar_reading_handler` (`97:127-135`).
+
+### Lente 2 — O que não cabe no Capiba (`PODA` implacável)
+1. **Zero monitor diferencial contínuo de balanço de massa** ($D_{\mathrm{draw}}(t)$, $d_{\sup}(t)$, $\dot{b}_{\mathrm{cap}}$, $\mathrm{TTS}_{\mathrm{survival}}^{\mathrm{adj}}(t)$, `97:129`).
+2. **Zero motor financeiro de *clawback escrow* / administração judicial** ($W_{\mathrm{claw}}, W_{\mathrm{escrow}}, m_{\mathrm{conc}}, \gamma_{\mathrm{select}}^{\mathrm{exc}}$, `97:135`).
+3. **Zero controlador online *e*-CUSUM / mixture *e*-process e zero índice clínico de *moral injury*/TEPT (`97:95, 119-121`).**
+4. **Podas cirúrgicas da arbitragem (`#342`):** podada a trava `SolarState::Nominal` em `!existing_leases.is_empty()` (`routes/federation.rs:1334-1345`, pois travaria leases legítimos futuros do fórum externo sob `Conserve`/`Caution`), podada a inserção de `m = 1` `'logged'` no feed `S3*` de `notifications_repo.rs:576-625` (vetor de flood Sybil expulsando alertas corroborados do `LIMIT 80`), e podada `TSE Eleições Suplementares` na Fase 7B.
+
+### Lente 3 — O que avançamos no Capiba (`DEC-166` para Wave 7, módulos limpos)
+1. **`[P1 — redirecionado para CONTROL_TAPE em borda de subida]` Co-reporte `T7` em `solar_reading_handler` (`crates/capiba-api/src/routes/federation.rs:1456-1601`):**
+   - Evitada armadilha crítica em `CONTINGENCY_TAPE` (`solar.rs:160-176` exige estritamente payload de 16 bytes `(ema, soc)` em `heads.contingency_active_seq` para reidratar `PreLvdShutdown` no boot!): adicionar `#[serde(default)] pub gov_corrupt: Option<bool>` em `SolarReadingApiReq` (rota já protegida por `require_mtls_for_p3` em `:1476`), repassar a `Params::new`, expor `"halt_cause"` e `"gov_corrupt"` no JSON `local_emergency`, e gravar dossiê `T7` (`capiba:halt-docket:v1|...`) em **`CONTROL_TAPE`** **somente na borda de subida** (`!was_halt && is_halt` ou primeira transição `SurvivalAndGovernance`), mantendo `CONTINGENCY_TAPE` intacta (`97:137`).
+2. **`[P1]` Travamento de exceção sobre equipe esgotada em `emergency_lease_handler` (`crates/capiba-api/src/routes/federation.rs:1285-1345`):**
+   - Recusar `"issue"` e `"renew"` com `409 Conflict` quando `rt.care_ledger.vital_floor_breached(200_000)` (recuperável sem deadlock via `POST /api/federation/care-ledger` `recovery_units`, compatível com `routes/federation.rs:2207-2367` e `tests/cybernetics_multi_instance.rs:1280-1380`; `97:133`).
+
+### Lente 4 — O que questionamos no `stochology` (`DEC-167`)
+- **`book-src/97-the-hijacked-kairos-and-exception.md`, `crates/stoch-core/src/step.rs:139-161, 877-892` e `stoch-host` 100% `KEEP-CLEAN`:** oráculos CI (`PASS`), SymPy, dados `D:329–D:330` (`Kakouris`/`Williamson`/`Bornemann-Cimenti`) e texto literal refutaram integralmente os ataques do DeepSeek (`Inv 1` já declara `"the cap is <= 0"` e distingue $D_{\mathrm{draw}}(t)$ de $\dot{b}_{\mathrm{cap}}$; `Inv 4` imprime $W_{\max}<\infty$, $p_{\mathrm{audit}} \in [p_{\min},1]$ e `W_escrow - W_claw >= W_{reopen,min}`; `step.rs:139-148` preserva design intencional sem inventar `tts < ttr_eff` sob `clocks_missing`).
+
+### Lente 5 — O que verificamos sobre dados & pontos cegos (`handoff-etl-parte7.md` §5, `DEC-168`)
+- **Fase 7A:** `ibge_munic_sinisa_s2id.rs:1179-1188, 1285-1289` (`[P1]` *whitelist* estrita de reconhecimento federal + recusas explícitas `s2id_decretos_nao_reconhecidos` separadas de `"em analise"/"aguardando"` + `SE`/`ECP` só de coluna explícita) e `pncp.rs:550-615` + `compras_pgfn_tcu.rs:480-510` (`[P2]` `amparoLegal` `art_75_viii` + dedup `numero_controle_pncp` com `dispensas_valor_brl`/`inexigibilidades` sem somar com `pncp.rs`).
+- **Fase 7B (`Zero-PII`, `ibge7`, fora dos eixos):** **MDS/SAGI `BPC`** (`[P1]`, Idosos normalizados por `pop_65_plus >= 100` Censo 2022 vs PCD, fora de `s_vital`), **FNDE `PNAE`** (`[P2]`, `Esfera = Municipal` estrita, `% AF` ausente = `NULL` Codd); **podado** `TSE Eleições Suplementares`.
