@@ -5,6 +5,8 @@
 //! despacho oficial (Eixo F / Fala.BR) e fluxo anti-maquiagem (resposta/contestação/escalonamento/confirmação).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -12,8 +14,8 @@ use axum::http::{HeaderMap, StatusCode};
 use capiba_core::cpf::pseudonymize_actor;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::algedonia_repo::{
-    CommunityAttestationInput, SignalDetailOut, SignalReceiptOut, SignalSummaryOut,
-    SubmitSignalInput,
+    CommunityAttestationInput, MediatedEntityProfileOut, MediatedSignalInput, ReopenSignalInput,
+    RetractSignalInput, SignalDetailOut, SignalReceiptOut, SignalSummaryOut, SubmitSignalInput,
 };
 use capiba_store::auth_repo::{
     TerritorialEligibilityPass, current_epoch_day,
@@ -33,9 +35,9 @@ use uuid::Uuid;
 use crate::dto::{
     AddAuthorityReq, AuthorityResponseReq, ConfirmResolutionReq, ContestResponseReq,
     CorroborateReq, EscalateReq, LedgerEventApiOut, ListSignalsQuery, MeTooReq, PreviewRoutingReq,
-    PreviewRoutingResp, SimilarQuery, SubmitSignalReq,
+    PreviewRoutingResp, ReopenSignalReq, RetractSignalReq, SimilarQuery, SubmitSignalReq,
 };
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
     require_scoped_pass_nullifier, verify_and_consume_ephemeral_pass_async,
@@ -68,6 +70,125 @@ pub async fn preview_routing_handler(
     }))
 }
 
+fn unix_now_secs_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct MediatedAuthChallenge<'a> {
+    entity_id: &'a str,
+    body_pk: Option<&'a str>,
+    nonce: Option<&'a str>,
+    sig_hex: Option<&'a str>,
+    cap_prefix: &'a str,
+    canonical_msg: &'a [u8],
+}
+
+async fn verify_mediated_entity_ed25519(
+    state: &AppState,
+    headers: &HeaderMap,
+    challenge: MediatedAuthChallenge<'_>,
+) -> ApiResult<(MediatedEntityProfileOut, String)> {
+    let clean_id = challenge.entity_id.trim();
+    if clean_id.is_empty() {
+        return Err(StoreError::BadRequest(String::from(
+            "mediated_entity_id é obrigatório.",
+        ))
+        .into());
+    }
+    let profile = state
+        .oltp
+        .get_mediated_entity_profile(clean_id)
+        .await?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "Entidade mediadora inexistente ou não elegível: {clean_id}"
+            ))
+        })?;
+    if !profile.verified_active {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: format!("Entidade mediadora '{clean_id}' não está ativa/verificada."),
+        }
+        .into());
+    }
+    if profile.pubkeys_hex.is_empty() {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Entidade mediadora '{clean_id}' sem chave Ed25519 registrada."
+            ),
+        }
+        .into());
+    }
+    let pk_raw = challenge
+        .body_pk
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-org-pubkey"))
+        .or_else(|| header_str(headers, "x-capiba-pubkey"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Chave pública Ed25519 da entidade mediadora ausente."),
+        })?;
+    let pk_norm = pk_raw.trim().to_ascii_lowercase();
+    if !profile.pubkeys_hex.iter().any(|k| k == &pk_norm) {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Chave pública informada não corresponde à chave Ed25519 registrada de '{clean_id}'."
+            ),
+        }
+        .into());
+    }
+    let nonce_val = challenge
+        .nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório (x-capiba-nonce) para ação mediada."),
+        })?;
+    let eff_sig = challenge
+        .sig_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-org-signature"))
+        .or_else(|| header_str(headers, "x-capiba-signature"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da entidade mediadora ausente."),
+        })?;
+    if !verify_ed25519_strict_hex(&pk_norm, challenge.canonical_msg, &eff_sig) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da entidade mediadora inválida."),
+        }
+        .into());
+    }
+    let cap_id = sha256_hex(
+        format!("{}|{clean_id}|{pk_norm}|{nonce_val}", challenge.cap_prefix).as_bytes(),
+    );
+    let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+    let outbox_ctx = state.outbox_ctx();
+    if !state
+        .oltp
+        .consume_capability(&cap_id, &expires_at, Some(&outbox_ctx))
+        .await?
+    {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce de ação mediada já utilizado (replay bloqueado)."),
+        }
+        .into());
+    }
+    Ok((profile, pk_norm))
+}
+
 pub async fn create_signal_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -91,6 +212,105 @@ pub async fn create_signal_handler(
         .oltp
         .verify_device_in_territory(&body.territory_id, coords, body.facility_id.as_deref())
         .await?;
+
+    if let Some(ref raw_med_id) = body.mediated_entity_id
+        && !raw_med_id.trim().is_empty()
+    {
+        let med_id = raw_med_id.trim().to_owned();
+        let nonce_str = nonce.as_deref().unwrap_or("");
+        let msg = format!(
+            "capiba:mediated-signal:v1|{}|{}|{}|{}",
+            body.territory_id,
+            med_id,
+            nonce_str,
+            sha256_hex(body.summary.as_bytes())
+        );
+        let (profile, pk_norm) = verify_mediated_entity_ed25519(
+            &state,
+            &headers,
+            MediatedAuthChallenge {
+                entity_id: &med_id,
+                body_pk: body.actor_pubkey_hex.as_deref(),
+                nonce: nonce.as_deref(),
+                sig_hex: sig_hex.as_deref(),
+                cap_prefix: "mediated-sig",
+                canonical_msg: msg.as_bytes(),
+            },
+        )
+        .await?;
+
+        if let Some(claimed_kind) = body
+            .mediated_entity_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm_claimed = claimed_kind.to_ascii_lowercase().replace('-', "_");
+            if norm_claimed != profile.entity_kind {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: format!(
+                        "mediated_entity_kind '{norm_claimed}' não corresponde ao tipo registrado '{}'.",
+                        profile.entity_kind
+                    ),
+                }
+                .into());
+            }
+        }
+
+        let signal_id = Uuid::new_v4().to_string();
+        let pseudonym = sha256_hex(format!("mediated:{}:{}", profile.entity_id, body.territory_id).as_bytes());
+        let outbox_ctx = state.outbox_ctx();
+        let receipt = state
+            .oltp
+            .submit_mediated_signal(
+                &MediatedSignalInput {
+                    submit: SubmitSignalInput {
+                        territory_id: body.territory_id.clone(),
+                        summary: body.summary.clone(),
+                        severity: body.severity,
+                        reporter_pseudonym_hash: pseudonym,
+                        reporter_pep_declared: false,
+                        policy_domain_code: body.policy_domain_code,
+                        demand_nature: body.demand_nature,
+                        federative_sphere: body.federative_sphere,
+                        facility_id: body.facility_id,
+                        external_protocol_channel: body.external_protocol_channel,
+                        external_protocol_code: body.external_protocol_code,
+                        location_verification_status: String::from(loc_ver.status.as_code()),
+                        preassigned_signal_id: Some(signal_id),
+                        author_corroborate_nullifier: None,
+                        author_attest_nullifier: None,
+                    },
+                    mediated_entity_id: profile.entity_id.clone(),
+                    mediated_entity_kind: profile.entity_kind.clone(),
+                    mediated_municipality_id: profile.municipality_id.clone(),
+                    actor_pubkey_hex: pk_norm,
+                    is_community_org: profile.is_community_org,
+                },
+                Some(&outbox_ctx),
+            )
+            .await?;
+
+        let now_ts = unix_now_secs_u64();
+        let custody_payload = format!(
+            "capiba:mediated-signal-custody:v1|signal_id={}|entity_id={}|kind={}|ledger_seq={}",
+            receipt.signal_id, profile.entity_id, profile.entity_kind, receipt.ledger_seq
+        );
+        let custody = Arc::clone(&state.custody_ledger);
+        tokio::task::spawn_blocking(move || {
+            custody.append_control(now_ts, now_ts, custody_payload.as_bytes())
+        })
+        .await
+        .map_err(|e| ApiError(StoreError::Crypto(format!("Falha de tarefa Custódia: {e}"))))?
+        .map_err(|e| {
+            ApiError(StoreError::Crypto(format!(
+                "Falha ao registrar custódia imutável de relato mediado: {e}"
+            )))
+        })?;
+
+        return Ok((StatusCode::CREATED, Json(receipt)));
+    }
 
     let (pseudonym, author_account_id, reporter_pep_declared) = if let Some(ref pass) = body.eligibility_pass {
         let nonce_str = nonce.as_deref().unwrap_or("");
@@ -390,79 +610,129 @@ pub async fn corroborate_handler(
     let sig_territory = sig_ctx.territory_id;
     let reporter_hash = sig_ctx.reporter_pseudonym_hash;
 
-    let (actor_hash, action_nullifier, actor_pep_declared) = if body.corroborator_type == "citizen" {
-        let _ = state
-            .oltp
-            .verify_device_in_territory(&sig_territory, coords, None)
-            .await?;
-        resolve_citizen_corroborate_actor(
-            &state,
-            body.eligibility_pass.as_ref(),
-            token.as_deref(),
-            nonce.as_deref(),
-            sig_hex.as_deref(),
-            &signal_id,
-            &sig_territory,
-            &reporter_hash,
-        )
-        .await?
-    } else {
-        let org_id = body
-            .community_org_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let op_msg = format!(
-            "capiba:corroborate-org:v1|{}|{}|{}",
-            signal_id,
-            org_id,
-            nonce.as_deref().unwrap_or("")
-        );
-        if state.identity_store.is_some() {
-            authorize_operator_or_citizen_async(
+    let (actor_hash, action_nullifier, actor_pep_declared, eff_corr_type, eff_org_id) =
+        if body.corroborator_type == "citizen" {
+            let _ = state
+                .oltp
+                .verify_device_in_territory(&sig_territory, coords, None)
+                .await?;
+            let (ah, nul, pep) = resolve_citizen_corroborate_actor(
                 &state,
-                &headers,
-                !state.operator_public_keys_hex.is_empty(),
+                body.eligibility_pass.as_ref(),
+                token.as_deref(),
                 nonce.as_deref(),
                 sig_hex.as_deref(),
-                "corroborate-org",
-                op_msg.as_bytes(),
+                &signal_id,
+                &sig_territory,
+                &reporter_hash,
             )
             .await?;
-        } else if !has_operator_headers(&headers)
-            || verify_operator_headers_async(
-                &state,
-                &headers,
-                nonce.as_deref(),
-                sig_hex.as_deref(),
-                "corroborate-org",
-                op_msg.as_bytes(),
-            )
-            .await?
-            .is_none()
+            (ah, nul, pep, String::from("citizen"), None)
+        } else if body.corroborator_type == "mediated_institutional"
+            || body
+                .mediated_entity_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
         {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+            let entity_id = body
+                .mediated_entity_id
+                .as_deref()
+                .or(body.community_org_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    StoreError::BadRequest(String::from(
+                        "mediated_entity_id (ou community_org_id) obrigatório para corroboração institucional mediada.",
+                    ))
+                })?
+                .to_owned();
+            let nonce_str = nonce.as_deref().unwrap_or("");
+            let msg = format!(
+                "capiba:corroborate-mediated:v1|{}|{}|{}",
+                signal_id, entity_id, nonce_str
+            );
+            let (profile, _pk_norm) = verify_mediated_entity_ed25519(
+                &state,
+                &headers,
+                MediatedAuthChallenge {
+                    entity_id: &entity_id,
+                    body_pk: body.actor_pubkey_hex.as_deref(),
+                    nonce: nonce.as_deref(),
+                    sig_hex: sig_hex.as_deref(),
+                    cap_prefix: "mediated-corr",
+                    canonical_msg: msg.as_bytes(),
+                },
+            )
+            .await?;
+            let ah = sha256_hex(
+                format!("mediated:{}:{}", profile.entity_id, sig_territory).as_bytes(),
+            );
+            (
+                ah,
+                None,
+                false,
+                String::from("mediated_institutional"),
+                Some(profile.entity_id),
+            )
+        } else {
+            let org_id = body
+                .community_org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let op_msg = format!(
+                "capiba:corroborate-org:v1|{}|{}|{}",
+                signal_id,
+                org_id,
+                nonce.as_deref().unwrap_or("")
+            );
+            if state.identity_store.is_some() {
+                authorize_operator_or_citizen_async(
+                    &state,
+                    &headers,
+                    !state.operator_public_keys_hex.is_empty(),
+                    nonce.as_deref(),
+                    sig_hex.as_deref(),
+                    "corroborate-org",
+                    op_msg.as_bytes(),
+                )
+                .await?;
+            } else if !has_operator_headers(&headers)
+                || verify_operator_headers_async(
+                    &state,
+                    &headers,
+                    nonce.as_deref(),
+                    sig_hex.as_deref(),
+                    "corroborate-org",
+                    op_msg.as_bytes(),
+                )
+                .await?
+                .is_none()
+            {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from("Assinatura de operador obrigatória neste papel de nó."),
+                }
+                .into());
             }
-            .into());
-        }
-        (
-            pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt),
-            None,
-            false,
-        )
-    };
+            (
+                pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt),
+                None,
+                false,
+                body.corroborator_type.clone(),
+                body.community_org_id.clone(),
+            )
+        };
 
     let outbox_ctx = state.outbox_ctx();
     let receipt = state
         .oltp
         .corroborate_signal(
             &signal_id,
-            &body.corroborator_type,
+            &eff_corr_type,
             &actor_hash,
-            body.community_org_id.as_deref(),
+            eff_org_id.as_deref(),
             body.note.as_deref(),
             action_nullifier.as_deref(),
             actor_pep_declared,
@@ -1563,4 +1833,430 @@ pub async fn confirm_resolution_handler(
     )
     .await?;
     Ok(Json(out))
+}
+
+/// `POST /api/signals/{signal_id}/reopen` (`DEC-025` + `DEC-096`):
+/// Reabertura atestada `resolved_confirmed -> reopened` com cooldown, nova evidência + rationale,
+/// quórum/assinatura e espelhamento obrigatório na fita imutável `CustodyLedger::REOPEN_LOG`.
+pub async fn reopen_signal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(signal_id): AxumPath<String>,
+    Json(body): Json<ReopenSignalReq>,
+) -> ApiResult<Json<Value>> {
+    let nonce = body
+        .nonce
+        .clone()
+        .or_else(|| header_str(&headers, "x-capiba-nonce"));
+    let outbox_ctx = state.outbox_ctx();
+    let org_opt = body
+        .community_org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let input = if let Some(ref oid) = org_opt {
+        let op_msg = format!(
+            "capiba:osc-reopen:v1|{}|{}|{}",
+            signal_id,
+            oid,
+            nonce.as_deref().unwrap_or("")
+        );
+        if verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce.as_deref(),
+            body.actor_signature_hex.as_deref(),
+            "osc-reopen",
+            op_msg.as_bytes(),
+        )
+        .await?
+        .is_none()
+        {
+            let _ = verify_mediated_entity_ed25519(
+                &state,
+                &headers,
+                MediatedAuthChallenge {
+                    entity_id: oid,
+                    body_pk: body.actor_pubkey_hex.as_deref(),
+                    nonce: nonce.as_deref(),
+                    sig_hex: body.actor_signature_hex.as_deref(),
+                    cap_prefix: "osc-reopen",
+                    canonical_msg: op_msg.as_bytes(),
+                },
+            )
+            .await?;
+        }
+        ReopenSignalInput {
+            signal_id: signal_id.clone(),
+            summary: body.summary.clone(),
+            evidence_hash: body.evidence_hash.clone(),
+            community_org_id: Some(oid.clone()),
+            actor_pubkey_hex: None,
+            actor_signature_hex: None,
+            action_nullifier: None,
+            actor_pep_declared: false,
+            cooldown_secs: None,
+        }
+    } else {
+        let sig_ctx = state.oltp.get_signal_routing_context(&signal_id).await?;
+        let sig_territory = sig_ctx.territory_id;
+        let reporter_hash = sig_ctx.reporter_pseudonym_hash;
+        let attest_scope = format!("attest:{signal_id}");
+        let pk_opt = body
+            .actor_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let sig_opt = body
+            .actor_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (resolved_pk, action_nullifier, actor_pep_declared) =
+            if let Some(ref pass) = body.eligibility_pass {
+                let local_pk = state.keypair.public_key_info();
+                if !verify_territorial_eligibility_pass_against_trusted(
+                    &local_pk,
+                    &state.trusted_idp_pubkeys,
+                    pass,
+                ) {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Passe territorial efêmero inválido."),
+                    }
+                    .into());
+                }
+                if (pass.epoch_day - current_epoch_day()).abs() > 1 {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from("Passe territorial efêmero expirado."),
+                    }
+                    .into());
+                }
+                if pass.territory_id != sig_territory {
+                    return Err(StoreError::TerritoryNotEligible {
+                        detail: format!(
+                            "Passe territorial emitido para '{}' não autoriza '{}'.",
+                            pass.territory_id, sig_territory
+                        ),
+                        home_territory_id: pass.territory_id.clone(),
+                        home_rpa_id: None,
+                        target_territory_id: sig_territory.clone(),
+                    }
+                    .into());
+                }
+                let ephem = pass.ephemeral_pubkey_hex.trim().to_ascii_lowercase();
+                if let Some(ref provided_pk) = pk_opt
+                    && provided_pk != &ephem
+                {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from(
+                            "actor_pubkey_hex não corresponde à chave do passe territorial.",
+                        ),
+                    }
+                    .into());
+                }
+                let ephem_territory_hash =
+                    sha256_hex(format!("{ephem}:{sig_territory}").as_bytes());
+                if ephem_territory_hash == reporter_hash {
+                    return Err(StoreError::Conflict(String::from(
+                        "Auto-testemunho do autor original é proibido na reabertura.",
+                    ))
+                    .into());
+                }
+                let nullifier = require_scoped_pass_nullifier(pass, &attest_scope)?;
+                let nonce_val = nonce
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| StoreError::Auth {
+                        status: 401,
+                        message: String::from(
+                            "Nonce obrigatório para atestação de reabertura com passe efêmero.",
+                        ),
+                    })?;
+                let cap_id = sha256_hex(
+                    format!("attestation:reopen|{signal_id}|{ephem}|{nonce_val}").as_bytes(),
+                );
+                let exp_ts = (pass.epoch_day.saturating_add(2)).saturating_mul(86_400);
+                let expires_at = DateTime::from_timestamp(exp_ts, 0)
+                    .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(48))
+                    .to_rfc3339();
+                if !state
+                    .oltp
+                    .consume_capability(&cap_id, &expires_at, Some(&outbox_ctx))
+                    .await?
+                {
+                    return Err(StoreError::Auth {
+                        status: 401,
+                        message: String::from(
+                            "Nonce de atestação de reabertura já utilizado (replay bloqueado).",
+                        ),
+                    }
+                    .into());
+                }
+                (ephem, Some(nullifier), pass.actor_pep_declared)
+            } else {
+                let token = extract_session_token(&headers);
+                let citizen = require_citizen_async(&state, token.as_deref()).await?;
+                let pep_declared = citizen.is_publicly_exposed();
+                let id_store = state.require_identity_store()?;
+                let elig = id_store
+                    .check_territory_eligibility(&citizen, &sig_territory)
+                    .await?;
+                if !elig.allowed {
+                    return Err(StoreError::TerritoryNotEligible {
+                        detail: elig.reason,
+                        home_territory_id: citizen.home_territory_id,
+                        home_rpa_id: citizen.home_rpa_id,
+                        target_territory_id: sig_territory.clone(),
+                    }
+                    .into());
+                }
+                let session_author_hash =
+                    pseudonymize_actor(&format!("acct:{}", citizen.id), &sig_territory, &state.salt);
+                if session_author_hash == reporter_hash {
+                    return Err(StoreError::Conflict(String::from(
+                        "Auto-testemunho do autor original é proibido na reabertura.",
+                    ))
+                    .into());
+                }
+                let nullifier = state.keypair.derive_action_nullifier_with_pepper(
+                    state.nullifier_pepper(),
+                    &citizen.id,
+                    &attest_scope,
+                );
+                let pk = pk_opt.ok_or_else(|| {
+                    StoreError::BadRequest(String::from(
+                        "Informe actor_pubkey_hex e actor_signature_hex (ou community_org_id).",
+                    ))
+                })?;
+                (pk, Some(nullifier), pep_declared)
+            };
+
+        let actor_sig = sig_opt.ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da testemunha de reabertura obrigatória."),
+        })?;
+        ReopenSignalInput {
+            signal_id: signal_id.clone(),
+            summary: body.summary.clone(),
+            evidence_hash: body.evidence_hash.clone(),
+            community_org_id: None,
+            actor_pubkey_hex: Some(resolved_pk),
+            actor_signature_hex: Some(actor_sig),
+            action_nullifier,
+            actor_pep_declared,
+            cooldown_secs: None,
+        }
+    };
+
+    let precheck = state.oltp.precheck_reopen_signal(&input).await?;
+    if !precheck.can_transition_now {
+        let receipt = state.oltp.record_reopen_attestation_only(&input).await?;
+        return Ok(Json(serde_json::to_value(receipt).map_err(StoreError::from)?));
+    }
+
+    if state.metrics.local_halt_active.load(Ordering::Acquire) {
+        return Err(ApiError(StoreError::Conflict(String::from(
+            "Reabertura em REOPEN_LOG bloqueada durante local_halt_active.",
+        ))));
+    }
+
+    let now_ts = unix_now_secs_u64();
+    let resolved_ts = DateTime::parse_from_rfc3339(&precheck.resolved_at)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp().max(0)).ok())
+        .unwrap_or(now_ts)
+        .min(now_ts);
+    let protocol_code = precheck.protocol_code.clone();
+    let sid_owned = signal_id.clone();
+    let rationale_str = format!(
+        "signal={}|evidence_hash={}|rationale={}",
+        signal_id,
+        body.evidence_hash.trim().to_ascii_lowercase(),
+        body.summary.trim()
+    );
+    let explicit_escrow = body.escrow_deposit;
+    let custody = Arc::clone(&state.custody_ledger);
+    let reopen_rec = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let map_custody_err = |e: capiba_federation::CustodyError| -> ApiError {
+            use capiba_federation::CustodyError;
+            match e {
+                CustodyError::ZeroEscrow
+                | CustodyError::EmptyRationale
+                | CustodyError::ReopenPrecedesPriorSeal { .. }
+                | CustodyError::InsufficientReopenEscrow { .. }
+                | CustodyError::InvalidBitemporalOrder { .. }
+                | CustodyError::MissingRecord(_) => {
+                    ApiError(StoreError::BadRequest(e.to_string()))
+                }
+                other => ApiError(StoreError::Crypto(format!(
+                    "Falha de custódia REOPEN_LOG: {other}"
+                ))),
+            }
+        };
+        let mut heads = custody.heads().map_err(map_custody_err)?;
+        if heads.control_active_seq == 0 {
+            let anchor_payload = format!(
+                "capiba:signal-resolved-anchor:v1|signal_id={sid_owned}|protocol={protocol_code}"
+            );
+            custody
+                .append_control(resolved_ts, now_ts, anchor_payload.as_bytes())
+                .map_err(map_custody_err)?;
+            heads = custody.heads().map_err(map_custody_err)?;
+        }
+        let prior_control_seq = heads.control_active_seq;
+        let required_escrow = custody
+            .next_min_escrow_for_control_seq(prior_control_seq)
+            .map_err(map_custody_err)?;
+        let escrow_deposit = explicit_escrow.unwrap_or(required_escrow);
+        custody
+            .append_counter_inductive_reopen(
+                now_ts,
+                now_ts,
+                escrow_deposit,
+                prior_control_seq,
+                rationale_str.as_bytes(),
+            )
+            .map_err(map_custody_err)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Falha de tarefa Custódia: {e}"))))??;
+
+    let seal_hex = hex::encode(reopen_rec.seal_hash);
+    let receipt = state
+        .oltp
+        .commit_reopen_resolved_signal(
+            &input,
+            reopen_rec.seq,
+            &seal_hex,
+            reopen_rec.prior_control_seq,
+            reopen_rec.escrow_deposit,
+            Some(&outbox_ctx),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(receipt).map_err(StoreError::from)?))
+}
+
+/// `POST /api/signals/{signal_id}/retract` (`DEC-048`):
+/// Registra evento append-only de retratação pelo autor original ou OSC verificada,
+/// mantendo sinais já corroborados pela comunidade vivos e arquivando sinais sem corroboração.
+pub async fn retract_signal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(signal_id): AxumPath<String>,
+    Json(body): Json<RetractSignalReq>,
+) -> ApiResult<Json<Value>> {
+    let nonce = body
+        .nonce
+        .clone()
+        .or_else(|| header_str(&headers, "x-capiba-nonce"));
+    let outbox_ctx = state.outbox_ctx();
+    let sig_ctx = state.oltp.get_signal_routing_context(&signal_id).await?;
+
+    let input = if let Some(ref oid) = body
+        .community_org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let op_msg = format!(
+            "capiba:osc-retract:v1|{}|{}|{}",
+            signal_id,
+            oid,
+            nonce.as_deref().unwrap_or("")
+        );
+        let (actor_kind, ref_hash) = if verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce.as_deref(),
+            body.actor_signature_hex.as_deref(),
+            "osc-retract",
+            op_msg.as_bytes(),
+        )
+        .await?
+        .is_some()
+        {
+            (String::from("operator"), None)
+        } else {
+            let (profile, pk_norm) = verify_mediated_entity_ed25519(
+                &state,
+                &headers,
+                MediatedAuthChallenge {
+                    entity_id: oid,
+                    body_pk: body.actor_pubkey_hex.as_deref(),
+                    nonce: nonce.as_deref(),
+                    sig_hex: body.actor_signature_hex.as_deref(),
+                    cap_prefix: "osc-retract",
+                    canonical_msg: op_msg.as_bytes(),
+                },
+            )
+            .await?;
+            let _ = profile;
+            (String::from("osc"), Some(pk_norm))
+        };
+        RetractSignalInput {
+            signal_id: signal_id.clone(),
+            summary: body.summary,
+            actor_kind,
+            community_org_id: Some((*oid).to_owned()),
+            actor_ref_hash: ref_hash,
+            actor_nullifier: None,
+        }
+    } else {
+        let actor_hash = if let Some(ref pass) = body.eligibility_pass {
+            let nonce_str = nonce.as_deref().unwrap_or("");
+            let msg = format!("capiba:retract:v1|{}|{}", signal_id, nonce_str);
+            let ephem_pk = verify_and_consume_ephemeral_pass_async(
+                &state,
+                pass,
+                &sig_ctx.territory_id,
+                nonce.as_deref(),
+                body.actor_signature_hex.as_deref(),
+                "retract",
+                msg.as_bytes(),
+            )
+            .await?;
+            sha256_hex(format!("{}:{}", ephem_pk, sig_ctx.territory_id).as_bytes())
+        } else {
+            let token = extract_session_token(&headers);
+            let citizen = require_citizen_async(&state, token.as_deref()).await?;
+            pseudonymize_actor(
+                &format!("acct:{}", citizen.id),
+                &sig_ctx.territory_id,
+                &state.salt,
+            )
+        };
+
+        if actor_hash != sig_ctx.reporter_pseudonym_hash {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Apenas o autor original ou OSC/entidade verificada pode registrar retratação.",
+                ),
+            }
+            .into());
+        }
+        RetractSignalInput {
+            signal_id: signal_id.clone(),
+            summary: body.summary,
+            actor_kind: String::from("author"),
+            community_org_id: None,
+            actor_ref_hash: Some(actor_hash),
+            actor_nullifier: None,
+        }
+    };
+
+    let receipt = state
+        .oltp
+        .retract_signal(&input, Some(&outbox_ctx))
+        .await?;
+    Ok(Json(serde_json::to_value(receipt).map_err(StoreError::from)?))
 }

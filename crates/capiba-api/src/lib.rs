@@ -208,6 +208,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/signals/{signal_id}/confirm-resolution",
             post(signals::confirm_resolution_handler),
         )
+        .route(
+            "/api/signals/{signal_id}/reopen",
+            post(signals::reopen_signal_handler),
+        )
+        .route(
+            "/api/signals/{signal_id}/retract",
+            post(signals::retract_signal_handler),
+        )
         // Reputação 4D Anti-Sombra (5 perfis: authority, facility, territory, mandate, contractor)
         .route(
             "/api/reputation/rankings",

@@ -331,6 +331,12 @@ pub struct SubmitSignalReq {
     pub eligibility_pass: Option<TerritorialEligibilityPass>,
     pub nonce: Option<String>,
     pub signature_hex: Option<String>,
+    #[serde(default)]
+    pub mediated_entity_id: Option<String>,
+    #[serde(default)]
+    pub mediated_entity_kind: Option<String>,
+    #[serde(default)]
+    pub actor_pubkey_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -365,6 +371,10 @@ pub struct CorroborateReq {
     pub eligibility_pass: Option<TerritorialEligibilityPass>,
     pub nonce: Option<String>,
     pub signature_hex: Option<String>,
+    #[serde(default)]
+    pub mediated_entity_id: Option<String>,
+    #[serde(default)]
+    pub actor_pubkey_hex: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -429,6 +439,32 @@ pub struct ConfirmResolutionReq {
     pub community_org_id: Option<String>,
     pub summary: String,
     pub evidence_hash: Option<String>,
+    #[serde(alias = "ephemeral_pubkey_hex")]
+    pub actor_pubkey_hex: Option<String>,
+    #[serde(alias = "signature_hex")]
+    pub actor_signature_hex: Option<String>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ReopenSignalReq {
+    pub community_org_id: Option<String>,
+    pub summary: String,
+    pub evidence_hash: String,
+    pub escrow_deposit: Option<u64>,
+    #[serde(alias = "ephemeral_pubkey_hex")]
+    pub actor_pubkey_hex: Option<String>,
+    #[serde(alias = "signature_hex")]
+    pub actor_signature_hex: Option<String>,
+    pub eligibility_pass: Option<TerritorialEligibilityPass>,
+    pub nonce: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RetractSignalReq {
+    pub community_org_id: Option<String>,
+    pub summary: String,
     #[serde(alias = "ephemeral_pubkey_hex")]
     pub actor_pubkey_hex: Option<String>,
     #[serde(alias = "signature_hex")]

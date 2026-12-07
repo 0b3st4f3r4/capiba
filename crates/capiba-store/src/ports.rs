@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::algedonia_repo::{
-    CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
-    SignalSummaryOut, SubmitSignalInput,
+    CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
+    MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
+    ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
+    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput,
 };
 use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
@@ -483,6 +485,51 @@ pub trait SignalStorePort: Send + Sync {
         &'a self,
         territory_id: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<SurvivalClockInputs>>;
+
+    fn get_mediated_entity_profile<'a>(
+        &'a self,
+        entity_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<MediatedEntityProfileOut>>>;
+
+    fn submit_mediated_signal<'a>(
+        &'a self,
+        input: &'a MediatedSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>>;
+
+    fn precheck_reopen_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenPrecheckOut>>;
+
+    fn record_reopen_attestation_only<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_reopen_resolved_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+        reopen_log_seq: u64,
+        reopen_seal_hash: &'a str,
+        prior_control_seq: u64,
+        escrow_deposit: u64,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>>;
+
+    fn retract_signal<'a>(
+        &'a self,
+        input: &'a RetractSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<RetractSignalReceipt>>;
+
+    fn sweep_overdue_response_reviews<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        limit: usize,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<OverdueReviewSweepOut>>;
 }
 
 pub trait LedgerStorePort: Send + Sync {

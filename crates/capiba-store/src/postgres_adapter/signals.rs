@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use capiba_core::algedonia::{
-    AlgedoniaConfig, compute_algedonic_score_x100, evaluate_next_trust_tier,
+    AlgedoniaConfig, DEFAULT_REOPEN_COOLDOWN_SECS, InstitutionalSourceClaim,
+    MEDIATED_RATE_LIMIT_MAX_SIGNALS, MEDIATED_RATE_LIMIT_WINDOW_MINUTES, MediatedEntityKind,
+    RESPONSE_REVIEW_SLA_DAYS, classify_institutional_kind, compute_algedonic_score_x100,
+    evaluate_mediated_halt_eligibility, evaluate_next_trust_tier,
 };
 use capiba_core::civic_stoch::{
     ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -23,10 +26,13 @@ use uuid::Uuid;
 
 use crate::algedonia_repo::{
     AuthorityEventOut, COMMUNITY_QUORUM_THRESHOLD, CommunityAttestationInput,
-    CommunityAttestationReceipt, CorroborationCountsOut, SignalDetailOut, SignalReceiptOut,
-    SignalSummaryOut, SignalTargetOut, SignalTransitionAction, SubmitSignalInput,
+    CommunityAttestationReceipt, CorroborationCountsOut, MediatedEntityProfileOut,
+    MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
+    ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
+    SignalReceiptOut, SignalSummaryOut, SignalTargetOut, SignalTransitionAction, SubmitSignalInput,
     assess_signal_vital_halt, community_attestation_message, ensure_valid_transition,
-    generate_protocol_code, select_primary_authority, witness_issuer_bytes,
+    extract_entity_pubkeys_hex, generate_protocol_code, select_primary_authority,
+    validate_substantive_evidence_hash, witness_issuer_bytes,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -1028,6 +1034,504 @@ fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
         .is_some_and(|d| *d.code() == SqlState::UNIQUE_VIOLATION)
 }
 
+async fn pg_resolve_municipality_id<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+) -> StoreResult<String> {
+    let row = client
+        .query_opt(
+            "WITH RECURSIVE ancestry(id, parent_id, level, depth) AS (
+                SELECT id, parent_id, level, 0 FROM territories WHERE id = $1
+                UNION ALL
+                SELECT t.id, t.parent_id, t.level, a.depth + 1
+                FROM territories t JOIN ancestry a ON t.id = a.parent_id
+             )
+             SELECT id FROM ancestry WHERE level = 'municipality' ORDER BY depth ASC LIMIT 1",
+            &[&territory_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_resolve_municipality", e))?;
+    Ok(row
+        .map(|r| r.get::<_, String>(0))
+        .unwrap_or_else(|| String::from(territory_id)))
+}
+
+async fn pg_get_mediated_entity_profile<C: GenericClient + Sync>(
+    client: &C,
+    entity_id: &str,
+) -> StoreResult<Option<MediatedEntityProfileOut>> {
+    let clean_id = entity_id.trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    if let Some(row) = client
+        .query_opt(
+            "SELECT id, name, territory_id, org_type, verification_status, public_key_pem, contact_public_json
+             FROM community_orgs WHERE id = $1",
+            &[&clean_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_mediated_org", e))?
+    {
+        let id: String = row.get(0);
+        let name: String = row.get(1);
+        let tid: String = row.get(2);
+        let org_type: String = row.get(3);
+        let ver_status: String = row.get(4);
+        let pem_opt: Option<String> = row.get(5);
+        let contact_raw: String = row.get(6);
+        let rehab_phase: Option<String> = client
+            .query_opt(
+                "SELECT phase FROM community_org_rehab_states WHERE org_id = $1",
+                &[&id],
+            )
+            .await
+            .map_err(|e| pg_err("pg_mediated_rehab", e))?
+            .map(|r| r.get(0));
+        let verified_active =
+            ver_status == "verified" && rehab_phase.as_deref() != Some("quarantined");
+        let contact_json: Value = serde_json::from_str(&contact_raw).unwrap_or_else(|_| json!({}));
+        let pubkeys_hex = extract_entity_pubkeys_hex(pem_opt.as_deref(), &contact_json);
+        let kind = classify_institutional_kind(Some(&org_type), &id, &name);
+        let municipality_id = pg_resolve_municipality_id(client, &tid).await?;
+        return Ok(Some(MediatedEntityProfileOut {
+            entity_id: id,
+            name,
+            territory_id: tid,
+            municipality_id,
+            entity_kind: String::from(kind.as_str()),
+            is_community_org: true,
+            verified_active,
+            pubkeys_hex,
+        }));
+    }
+
+    if let Some(row) = client
+        .query_opt(
+            "SELECT id, name, unit_kind, active, official_channels_json
+             FROM authority_units WHERE id = $1",
+            &[&clean_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_mediated_auth", e))?
+    {
+        let id: String = row.get(0);
+        let name: String = row.get(1);
+        let unit_kind: String = row.get(2);
+        let active_i: i32 = row.get(3);
+        let channels_raw: String = row.get(4);
+        let kind = classify_institutional_kind(Some(&unit_kind), &id, &name);
+        if !matches!(
+            kind,
+            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar
+        ) {
+            return Ok(None);
+        }
+        let territory_id: String = client
+            .query_opt(
+                "SELECT territory_id FROM authority_territories WHERE authority_unit_id = $1 LIMIT 1",
+                &[&id],
+            )
+            .await
+            .map_err(|e| pg_err("pg_mediated_auth_tid", e))?
+            .map(|r| r.get(0))
+            .unwrap_or_default();
+        let municipality_id = if territory_id.is_empty() {
+            String::new()
+        } else {
+            pg_resolve_municipality_id(client, &territory_id).await?
+        };
+        let channels_json: Value = serde_json::from_str(&channels_raw).unwrap_or_else(|_| json!({}));
+        let pubkeys_hex = extract_entity_pubkeys_hex(None, &channels_json);
+        return Ok(Some(MediatedEntityProfileOut {
+            entity_id: id,
+            name,
+            territory_id,
+            municipality_id,
+            entity_kind: String::from(kind.as_str()),
+            is_community_org: false,
+            verified_active: active_i != 0,
+            pubkeys_hex,
+        }));
+    }
+    Ok(None)
+}
+
+async fn pg_entity_covers_signal_territory<C: GenericClient + Sync>(
+    client: &C,
+    profile: &MediatedEntityProfileOut,
+    signal_territory_id: &str,
+) -> StoreResult<bool> {
+    if profile.territory_id == signal_territory_id {
+        return Ok(true);
+    }
+    let sig_mun = pg_resolve_municipality_id(client, signal_territory_id).await?;
+    if !profile.municipality_id.is_empty() && profile.municipality_id == sig_mun {
+        return Ok(true);
+    }
+    let ancestry = super::territory::pg_get_territory_ancestry(client, signal_territory_id).await?;
+    Ok(ancestry.iter().any(|a| a == &profile.territory_id))
+}
+
+async fn pg_load_signal_institutional_claims<C: GenericClient + Sync>(
+    client: &C,
+    signal_id: &str,
+) -> StoreResult<Vec<InstitutionalSourceClaim>> {
+    let rows = client
+        .query(
+            "SELECT event_type, payload_json
+             FROM audit_ledger
+             WHERE entity_id = $1
+               AND event_type IN ('mediated_signal_created', 'signal_corroborated')
+             ORDER BY seq ASC",
+            &[&signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_load_inst_claims", e))?;
+    let mut claims = Vec::new();
+    for r in rows {
+        let raw_json: String = r.get(1);
+        let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+            continue;
+        };
+        if let Some(eid) = val.get("mediated_entity_id").and_then(Value::as_str)
+            && !eid.trim().is_empty()
+        {
+            let kind = val
+                .get("mediated_entity_kind")
+                .and_then(Value::as_str)
+                .and_then(MediatedEntityKind::parse)
+                .unwrap_or(MediatedEntityKind::Osc);
+            let mun = val
+                .get("mediated_municipality_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            claims.push(InstitutionalSourceClaim {
+                entity_id: eid.to_owned(),
+                kind,
+                municipality_id: mun,
+            });
+        } else if let Some(oid) = val.get("community_org_id").and_then(Value::as_str)
+            && !oid.trim().is_empty()
+            && let Some(prof) = pg_get_mediated_entity_profile(client, oid).await?
+        {
+            let kind = MediatedEntityKind::parse(&prof.entity_kind)
+                .unwrap_or(MediatedEntityKind::Osc);
+            claims.push(InstitutionalSourceClaim {
+                entity_id: prof.entity_id,
+                kind,
+                municipality_id: prof.municipality_id,
+            });
+        }
+    }
+    Ok(claims)
+}
+
+async fn pg_validate_reopen_preconditions<C: GenericClient + Sync>(
+    client: &C,
+    input: &ReopenSignalInput,
+    now: DateTime<Utc>,
+) -> StoreResult<(String, String, i64, String, String, String, Option<String>, Option<String>)> {
+    let clean_summary = sanitize_signal_text(&input.summary)?;
+    let norm_ev = validate_substantive_evidence_hash(
+        Some(&input.evidence_hash),
+        clean_summary.as_str(),
+    )?
+    .ok_or_else(|| {
+        StoreError::BadRequest(String::from(
+            "evidence_hash SHA-256 (64 hex) é obrigatório para reabrir sinal confirmado.",
+        ))
+    })?;
+
+    let sig = client
+        .query_opt(
+            "SELECT protocol_code, territory_id, current_escalation_stage::BIGINT, trust_tier,
+                    updated_at, reporter_pseudonym_hash, author_attest_nullifier
+             FROM algedonic_signals WHERE id = $1",
+            &[&input.signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_reopen_sig", e))?;
+    let Some(sr) = sig else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {}",
+            input.signal_id
+        )));
+    };
+    let protocol_code: String = sr.get(0);
+    let territory_id: String = sr.get(1);
+    let current_stage: i64 = sr.get(2);
+    let current_tier: String = sr.get(3);
+    let sig_updated_at: String = sr.get(4);
+    let reporter_hash: String = sr.get(5);
+    let author_attest_nullifier: Option<String> = sr.get(6);
+
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::ReopenResolved,
+        false,
+        false,
+    )?;
+
+    let latest_confirm = client
+        .query_opt(
+            "SELECT created_at, evidence_hash
+             FROM authority_events
+             WHERE signal_id = $1 AND event_kind = 'community_resolution_confirmed'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[&input.signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("pg_reopen_confirm_ts", e))?;
+    let (resolved_at_str, prev_confirm_ev) = match latest_confirm {
+        Some(r) => (r.get::<_, String>(0), r.get::<_, Option<String>>(1)),
+        None => (sig_updated_at, None),
+    };
+
+    if let Some(ref prev_ev) = prev_confirm_ev
+        && prev_ev.eq_ignore_ascii_case(&norm_ev)
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "Reabertura exige nova evidência (evidence_hash não pode repetir o hash da confirmação anterior).",
+        )));
+    }
+
+    let cooldown = input
+        .cooldown_secs
+        .unwrap_or(DEFAULT_REOPEN_COOLDOWN_SECS)
+        .max(0);
+    if cooldown > 0 {
+        let resolved_dt = DateTime::parse_from_rfc3339(&resolved_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                StoreError::Conflict(String::from(
+                    "Timestamp de resolução inválido para cálculo de cooldown.",
+                ))
+            })?;
+        let elapsed = (now - resolved_dt).num_seconds();
+        if elapsed < cooldown {
+            return Err(StoreError::Conflict(format!(
+                "Cooldown de reabertura ainda vigente: decorridos {elapsed}s de {cooldown}s obrigatórios."
+            )));
+        }
+    }
+
+    let mut verified_citizen_pk_sig: Option<(String, String)> = None;
+    if let Some(oid) = input.community_org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pg_ensure_verified_active_osc(client, oid).await?;
+    } else if let (Some(pk_raw), Some(sig_raw)) = (
+        input.actor_pubkey_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        input.actor_signature_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let norm_pk = pk_raw.to_ascii_lowercase();
+        let norm_sig = sig_raw.to_ascii_lowercase();
+        let summary_sha = sha256_hex(clean_summary.as_str().as_bytes());
+        let msg = community_attestation_message(
+            &input.signal_id,
+            "reopen",
+            None,
+            &summary_sha,
+            Some(&norm_ev),
+        );
+        if !verify_ed25519_strict_hex(&norm_pk, msg.as_bytes(), &norm_sig) {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from("Assinatura Ed25519 da testemunha de reabertura inválida."),
+            });
+        }
+        let norm_nullif = input.action_nullifier.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if norm_pk == reporter_hash
+            || sha256_hex(norm_pk.as_bytes()) == reporter_hash
+            || (norm_nullif.is_some() && norm_nullif == author_attest_nullifier.as_deref())
+        {
+            return Err(StoreError::Conflict(String::from(
+                "Auto-testemunho do autor original é proibido na reabertura.",
+            )));
+        }
+        verified_citizen_pk_sig = Some((norm_pk, norm_sig));
+    }
+
+    Ok((
+        protocol_code,
+        territory_id,
+        current_stage,
+        resolved_at_str,
+        clean_summary.as_str().to_owned(),
+        norm_ev,
+        verified_citizen_pk_sig.as_ref().map(|x| x.0.clone()),
+        verified_citizen_pk_sig.map(|x| x.1),
+    ))
+}
+
+async fn pg_escalate_overdue_signal_tx<C: GenericClient + Sync>(
+    tx: &C,
+    signal_id: &str,
+    summary: &str,
+) -> StoreResult<LedgerEntryOut> {
+    let clean_summary = sanitize_signal_text(summary)?;
+    let sig = tx
+        .query_opt(
+            "SELECT current_escalation_stage::BIGINT, primary_authority_unit_id, trust_tier,
+                    policy_domain_code, severity::BIGINT, sla_due_at
+             FROM algedonic_signals WHERE id = $1",
+            &[&signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("escalate_sig", e))?;
+    let Some(sr) = sig else {
+        return Err(StoreError::NotFound(format!(
+            "Sinal inexistente: {signal_id}"
+        )));
+    };
+    let current_stage: i64 = sr.get(0);
+    let primary_auth_id: String = sr.get(1);
+    let current_tier: String = sr.get(2);
+    let domain_code: String = sr.get(3);
+    let severity: i64 = sr.get(4);
+    let sla_due_at: Option<String> = sr.get(5);
+
+    let now = Utc::now();
+    let (sla_overdue, mut vital_halt) =
+        assess_signal_vital_halt(&domain_code, severity, sla_due_at.as_deref(), now);
+
+    let inst_claims = pg_load_signal_institutional_claims(tx, signal_id).await?;
+    let is_mediated_origin: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM audit_ledger
+                WHERE entity_id = $1 AND event_type = 'mediated_signal_created'
+             )",
+            &[&signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("escalate_med_origin", e))?
+        .get(0);
+    if is_mediated_origin || current_tier == "mediated_institutional" || inst_claims.len() >= 2 {
+        let cit_cnt: i64 = tx
+            .query_one(
+                "SELECT COUNT(*)::BIGINT FROM signal_corroborations
+                 WHERE signal_id = $1 AND corroborator_type = 'citizen'",
+                &[&signal_id],
+            )
+            .await
+            .map_err(|e| pg_err("escalate_cit_cnt", e))?
+            .get(0);
+        let elig =
+            evaluate_mediated_halt_eligibility(&inst_claims, cit_cnt, AlgedoniaConfig::default());
+        let needs_collusion_block = current_tier == "mediated_institutional"
+            || (is_mediated_origin && !elig.has_citizen_or_external_corroboration)
+            || (elig.suas_ct_same_municipality_collusion_blocked
+                && !elig.has_citizen_or_external_corroboration);
+        if needs_collusion_block {
+            vital_halt = false;
+            if elig.suas_ct_same_municipality_collusion_blocked && !sla_overdue {
+                return Err(StoreError::Conflict(String::from(
+                    "Guarda anti-colusão (DEC-033): SUAS e Conselho Tutelar do mesmo município não contam como fontes independentes para Parada Algedônica sem corroboração cidadã ou externa.",
+                )));
+            }
+        }
+    }
+
+    ensure_valid_transition(
+        &current_tier,
+        SignalTransitionAction::EscalateOverdue,
+        sla_overdue,
+        vital_halt,
+    )?;
+
+    let next_stage = (current_stage + 1).min(4);
+    let cur_stage_i32 = i32::try_from(current_stage).unwrap_or(1);
+    let next_stage_i32 = i32::try_from(next_stage).unwrap_or(4);
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let event_id = Uuid::new_v4().to_string();
+    let sum_ref = clean_summary.as_str();
+
+    tx.execute(
+        "UPDATE signal_authority_targets SET status = 'overdue', updated_at = $1
+         WHERE signal_id = $2 AND activation_stage = $3 AND status IN ('active', 'notified')",
+        &[&now_str, &signal_id, &cur_stage_i32],
+    )
+    .await
+    .map_err(|e| pg_err("escalate_targets", e))?;
+
+    let activated_units =
+        pg_activate_escalation_stage(tx, signal_id, next_stage, &now_str).await?;
+
+    tx.execute(
+        "INSERT INTO authority_events (
+            id, signal_id, authority_unit_id, community_org_id,
+            event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+        ) VALUES ($1, $2, $3, NULL, 'escalated', $4, $5, NULL, 0, $6)",
+        &[
+            &event_id,
+            &signal_id,
+            &primary_auth_id,
+            &next_stage_i32,
+            &sum_ref,
+            &now_str,
+        ],
+    )
+    .await
+    .map_err(|e| pg_err("escalate_event", e))?;
+
+    tx.execute(
+        "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = $1, updated_at = $2 WHERE id = $3",
+        &[&next_stage_i32, &now_str, &signal_id],
+    )
+    .await
+    .map_err(|e| pg_err("escalate_sig_upd", e))?;
+
+    if let Some(r) = tx
+        .query_opt(
+            "SELECT territory_id, protocol_code FROM algedonic_signals WHERE id = $1",
+            &[&signal_id],
+        )
+        .await
+        .map_err(|e| pg_err("escalate_notif_lookup", e))?
+    {
+        let tid: String = r.get(0);
+        let pcode: String = r.get(1);
+        let dedup_seed = format!("sig|{signal_id}|escalated|stage{next_stage}");
+        let title = format!("Sinal escalonado por prazo/SLA · {pcode} (Estágio {next_stage})");
+        let _ = pg_record_algedonic_notification(
+            tx,
+            &NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&tid),
+                category: "signal_lifecycle",
+                polarity: "pain",
+                severity: severity.max(4),
+                title: &title,
+                summary: sum_ref,
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(signal_id),
+                payload_sha256: None,
+                metadata_json: "{}",
+                created_at: &now_str,
+            },
+        )
+        .await;
+    }
+
+    pg_append_ledger_event(
+        tx,
+        "signal_escalated",
+        signal_id,
+        &json!({
+            "authority_event_id": event_id,
+            "previous_stage": current_stage,
+            "new_stage": next_stage,
+            "activated_authority_units": activated_units,
+            "sla_overdue": sla_overdue,
+            "vital_halt": vital_halt,
+        }),
+        Some(&now_str),
+    )
+    .await
+}
+
 impl SignalStorePort for PostgresCivicStore {
     fn preview_routing<'a>(
         &'a self,
@@ -1544,9 +2048,12 @@ impl SignalStorePort for PostgresCivicStore {
         Box::pin(async move {
             self.ensure_writable()?;
             let cfg = AlgedoniaConfig::default();
-            if !matches!(corroborator_type, "citizen" | "community_org") {
+            if !matches!(
+                corroborator_type,
+                "citizen" | "community_org" | "mediated_institutional"
+            ) {
                 return Err(StoreError::BadRequest(String::from(
-                    "corroborator_type deve ser 'citizen' ou 'community_org'.",
+                    "corroborator_type deve ser 'citizen', 'community_org' ou 'mediated_institutional'.",
                 )));
             }
             let clean_note = if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
@@ -1587,6 +2094,12 @@ impl SignalStorePort for PostgresCivicStore {
             let author_corroborate_nullifier: Option<String> = sr.get(8);
             let reporter_pep_declared = sr.get::<_, i32>(9) != 0;
 
+            if current_tier == "retracted" {
+                return Err(StoreError::Conflict(String::from(
+                    "Não é possível corroborar sinal retratado.",
+                )));
+            }
+
             let norm_nullifier = action_nullifier
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -1598,18 +2111,67 @@ impl SignalStorePort for PostgresCivicStore {
                     "Auto-corroboração do autor original não é permitida.",
                 )));
             }
-            if corroborator_type == "community_org" {
-                let Some(oid) = community_org_id.filter(|s| !s.trim().is_empty()) else {
+
+            let mut existing_claims = pg_load_signal_institutional_claims(&tx, signal_id).await?;
+            let mut fk_community_org_id: Option<String> = None;
+            let mut inst_meta: Option<(String, String, String)> = None;
+
+            if matches!(
+                corroborator_type,
+                "community_org" | "mediated_institutional"
+            ) {
+                let Some(oid) = community_org_id.map(str::trim).filter(|s| !s.is_empty()) else {
                     return Err(StoreError::BadRequest(String::from(
-                        "community_org_id é obrigatório para corroborator_type='community_org'.",
+                        "community_org_id (ou mediated_entity_id) é obrigatório para corroboração institucional.",
                     )));
                 };
-                pg_ensure_verified_active_osc(&tx, oid).await?;
+                if existing_claims.iter().any(|c| c.entity_id == oid) {
+                    return Err(StoreError::Conflict(String::from(
+                        "Esta instituição já originou ou corroborou este sinal.",
+                    )));
+                }
+                let prof = pg_get_mediated_entity_profile(&tx, oid)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!(
+                            "Instituição mediadora/OSC inexistente: {oid}"
+                        ))
+                    })?;
+                if prof.is_community_org {
+                    pg_ensure_verified_active_osc(&tx, oid).await?;
+                    fk_community_org_id = Some(String::from(oid));
+                } else if !prof.verified_active {
+                    return Err(StoreError::Auth {
+                        status: 403,
+                        message: format!("Entidade institucional '{oid}' está inativa."),
+                    });
+                }
+                if !pg_entity_covers_signal_territory(&tx, &prof, &signal_territory_id).await? {
+                    return Err(StoreError::Auth {
+                        status: 403,
+                        message: format!(
+                            "Entidade institucional '{oid}' não cobre o território '{signal_territory_id}'."
+                        ),
+                    });
+                }
+                let kind = MediatedEntityKind::parse(&prof.entity_kind)
+                    .unwrap_or(MediatedEntityKind::Osc);
+                existing_claims.push(InstitutionalSourceClaim {
+                    entity_id: prof.entity_id.clone(),
+                    kind,
+                    municipality_id: prof.municipality_id.clone(),
+                });
+                inst_meta = Some((
+                    prof.entity_id,
+                    prof.entity_kind,
+                    prof.municipality_id,
+                ));
             }
 
             let eff_pep = corroborator_type == "citizen" && actor_pep_declared;
             let eff_pep_i32 = i32::from(eff_pep);
             let now_str = utc_now_iso();
+            let fk_org_ref = fk_community_org_id.as_deref();
             tx.execute(
                 "INSERT INTO signal_corroborations (
                     signal_id, corroborator_type, corroborator_ref_hash,
@@ -1619,7 +2181,7 @@ impl SignalStorePort for PostgresCivicStore {
                     &signal_id,
                     &corroborator_type,
                     &corroborator_ref_hash,
-                    &community_org_id,
+                    &fk_org_ref,
                     &clean_note,
                     &eff_pep_i32,
                     &norm_nullifier,
@@ -1641,7 +2203,7 @@ impl SignalStorePort for PostgresCivicStore {
                 .query_one(
                     "SELECT
                         COALESCE(SUM(CASE WHEN corroborator_type = 'citizen' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN corroborator_type = 'community_org' THEN 1 ELSE 0 END), 0)::BIGINT
+                        COALESCE(SUM(CASE WHEN corroborator_type IN ('community_org', 'mediated_institutional') THEN 1 ELSE 0 END), 0)::BIGINT
                      FROM signal_corroborations
                      WHERE signal_id = $1",
                     &[&signal_id],
@@ -1649,13 +2211,33 @@ impl SignalStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("corroborate_counts", e))?;
             let cit_cnt: i64 = cnt_row.get(0);
-            let org_cnt: i64 = cnt_row.get(1);
+            let raw_org_cnt: i64 = cnt_row.get(1);
 
-            let new_score_x100 =
-                compute_algedonic_score_x100(severity, cit_cnt, org_cnt, 0, cfg.citizen_score_cap);
+            let elig = evaluate_mediated_halt_eligibility(&existing_claims, cit_cnt, cfg);
+            let independent_inst_cnt = elig.independent_institutional_sources as i64;
+            let eval_org_cnt = if current_tier == "mediated_institutional" {
+                elig.independent_institutional_sources.saturating_sub(1) as i64
+            } else if !existing_claims.is_empty() {
+                independent_inst_cnt
+            } else {
+                raw_org_cnt
+            };
+
+            let new_score_x100 = compute_algedonic_score_x100(
+                severity,
+                cit_cnt,
+                independent_inst_cnt.max(if existing_claims.is_empty() { raw_org_cnt } else { 0 }),
+                0,
+                cfg.citizen_score_cap,
+            );
             let new_score = (new_score_x100 as f64) / 100.0;
-            let new_tier =
-                evaluate_next_trust_tier(&current_tier, cit_cnt, org_cnt, new_score_x100, cfg);
+            let new_tier = evaluate_next_trust_tier(
+                &current_tier,
+                cit_cnt,
+                eval_org_cnt,
+                new_score_x100,
+                cfg,
+            );
 
             tx.execute(
                 "UPDATE algedonic_signals SET trust_tier = $1, algedonic_score_x100 = $2, updated_at = $3 WHERE id = $4",
@@ -1670,10 +2252,15 @@ impl SignalStorePort for PostgresCivicStore {
                 signal_id,
                 &json!({
                     "corroborator_type": corroborator_type,
-                    "community_org_id": community_org_id,
+                    "community_org_id": fk_community_org_id,
+                    "mediated_entity_id": inst_meta.as_ref().map(|m| m.0.as_str()),
+                    "mediated_entity_kind": inst_meta.as_ref().map(|m| m.1.as_str()),
+                    "mediated_municipality_id": inst_meta.as_ref().map(|m| m.2.as_str()),
                     "actor_pep_declared": eff_pep,
                     "citizen_corroborations": cit_cnt,
-                    "org_corroborations": org_cnt,
+                    "org_corroborations": raw_org_cnt,
+                    "independent_institutional_sources": elig.independent_institutional_sources,
+                    "suas_ct_same_municipality_collusion_blocked": elig.suas_ct_same_municipality_collusion_blocked,
                     "previous_tier": current_tier,
                     "trust_tier": new_tier,
                     "algedonic_score": new_score,
@@ -2240,7 +2827,8 @@ impl SignalStorePort for PostgresCivicStore {
 
             let sig = tx
                 .query_opt(
-                    "SELECT current_escalation_stage::BIGINT, trust_tier FROM algedonic_signals WHERE id = $1",
+                    "SELECT current_escalation_stage::BIGINT, trust_tier, primary_authority_unit_id
+                     FROM algedonic_signals WHERE id = $1",
                     &[&signal_id],
                 )
                 .await
@@ -2252,6 +2840,46 @@ impl SignalStorePort for PostgresCivicStore {
             };
             let stage: i64 = sr.get(0);
             let current_tier: String = sr.get(1);
+            let primary_auth_id: String = sr.get(2);
+
+            let auth_row = tx
+                .query_opt(
+                    "SELECT active FROM authority_units WHERE id = $1",
+                    &[&authority_unit_id],
+                )
+                .await
+                .map_err(|e| pg_err("auth_resp_unit", e))?;
+            let Some(ar) = auth_row else {
+                return Err(StoreError::NotFound(format!(
+                    "Autoridade inexistente: {authority_unit_id}"
+                )));
+            };
+            if ar.get::<_, i32>(0) == 0 {
+                return Err(StoreError::BadRequest(format!(
+                    "Autoridade '{authority_unit_id}' está inativa."
+                )));
+            }
+            if verified_by_authority && authority_unit_id != primary_auth_id {
+                let is_target: bool = tx
+                    .query_one(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM signal_authority_targets
+                            WHERE signal_id = $1 AND authority_unit_id = $2
+                         )",
+                        &[&signal_id, &authority_unit_id],
+                    )
+                    .await
+                    .map_err(|e| pg_err("auth_resp_target_chk", e))?
+                    .get(0);
+                if !is_target {
+                    return Err(StoreError::Auth {
+                        status: 403,
+                        message: format!(
+                            "Autoridade '{authority_unit_id}' não está vinculada ao sinal '{signal_id}' para registrar verified_by_authority=true."
+                        ),
+                    });
+                }
+            }
 
             ensure_valid_transition(
                 &current_tier,
@@ -2265,7 +2893,11 @@ impl SignalStorePort for PostgresCivicStore {
             } else {
                 "protocol_only"
             };
-            let now_str = utc_now_iso();
+            let now = Utc::now();
+            let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let review_sla_due = (now + Duration::days(RESPONSE_REVIEW_SLA_DAYS))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
             let event_id = Uuid::new_v4().to_string();
             let stage_i32 = i32::try_from(stage).unwrap_or(1);
             let verified_i32 = i32::from(verified_by_authority);
@@ -2302,8 +2934,10 @@ impl SignalStorePort for PostgresCivicStore {
                 .map_err(|e| pg_err("auth_resp_target", e))?;
 
                 tx.execute(
-                    "UPDATE algedonic_signals SET trust_tier = 'response_under_review', updated_at = $1 WHERE id = $2",
-                    &[&now_str, &signal_id],
+                    "UPDATE algedonic_signals
+                     SET trust_tier = 'response_under_review', sla_due_at = $1, updated_at = $2
+                     WHERE id = $3",
+                    &[&review_sla_due, &now_str, &signal_id],
                 )
                 .await
                 .map_err(|e| pg_err("auth_resp_sig_upd", e))?;
@@ -2438,135 +3072,13 @@ impl SignalStorePort for PostgresCivicStore {
     ) -> BoxFuture<'a, StoreResult<LedgerEntryOut>> {
         Box::pin(async move {
             self.ensure_writable()?;
-            let clean_summary = sanitize_signal_text(summary)?;
             let mut client = self.client().await?;
             let tx = client
                 .transaction()
                 .await
                 .map_err(|e| pg_err("escalate_tx", e))?;
 
-            let sig = tx
-                .query_opt(
-                    "SELECT current_escalation_stage::BIGINT, primary_authority_unit_id, trust_tier,
-                            policy_domain_code, severity::BIGINT, sla_due_at
-                     FROM algedonic_signals WHERE id = $1",
-                    &[&signal_id],
-                )
-                .await
-                .map_err(|e| pg_err("escalate_sig", e))?;
-            let Some(sr) = sig else {
-                return Err(StoreError::NotFound(format!(
-                    "Sinal inexistente: {signal_id}"
-                )));
-            };
-            let current_stage: i64 = sr.get(0);
-            let primary_auth_id: String = sr.get(1);
-            let current_tier: String = sr.get(2);
-            let domain_code: String = sr.get(3);
-            let severity: i64 = sr.get(4);
-            let sla_due_at: Option<String> = sr.get(5);
-
-            let now = Utc::now();
-            let (sla_overdue, vital_halt) =
-                assess_signal_vital_halt(&domain_code, severity, sla_due_at.as_deref(), now);
-            ensure_valid_transition(
-                &current_tier,
-                SignalTransitionAction::EscalateOverdue,
-                sla_overdue,
-                vital_halt,
-            )?;
-
-            let next_stage = (current_stage + 1).min(4);
-            let cur_stage_i32 = i32::try_from(current_stage).unwrap_or(1);
-            let next_stage_i32 = i32::try_from(next_stage).unwrap_or(4);
-            let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-            let event_id = Uuid::new_v4().to_string();
-            let sum_ref = clean_summary.as_str();
-
-            tx.execute(
-                "UPDATE signal_authority_targets SET status = 'overdue', updated_at = $1
-                 WHERE signal_id = $2 AND activation_stage = $3 AND status IN ('active', 'notified')",
-                &[&now_str, &signal_id, &cur_stage_i32],
-            )
-            .await
-            .map_err(|e| pg_err("escalate_targets", e))?;
-
-            let activated_units =
-                pg_activate_escalation_stage(&tx, signal_id, next_stage, &now_str).await?;
-
-            tx.execute(
-                "INSERT INTO authority_events (
-                    id, signal_id, authority_unit_id, community_org_id,
-                    event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
-                ) VALUES ($1, $2, $3, NULL, 'escalated', $4, $5, NULL, 0, $6)",
-                &[
-                    &event_id,
-                    &signal_id,
-                    &primary_auth_id,
-                    &next_stage_i32,
-                    &sum_ref,
-                    &now_str,
-                ],
-            )
-            .await
-            .map_err(|e| pg_err("escalate_event", e))?;
-
-            tx.execute(
-                "UPDATE algedonic_signals SET trust_tier = 'escalated', current_escalation_stage = $1, updated_at = $2 WHERE id = $3",
-                &[&next_stage_i32, &now_str, &signal_id],
-            )
-            .await
-            .map_err(|e| pg_err("escalate_sig_upd", e))?;
-
-            if let Some(r) = tx
-                .query_opt(
-                    "SELECT territory_id, protocol_code FROM algedonic_signals WHERE id = $1",
-                    &[&signal_id],
-                )
-                .await
-                .map_err(|e| pg_err("escalate_notif_lookup", e))?
-            {
-                let tid: String = r.get(0);
-                let pcode: String = r.get(1);
-                let dedup_seed = format!("sig|{signal_id}|escalated|stage{next_stage}");
-                let title =
-                    format!("Sinal escalonado por prazo/SLA · {pcode} (Estágio {next_stage})");
-                let _ = pg_record_algedonic_notification(
-                    &tx,
-                    &NewAlgedonicNotification {
-                        dedup_seed: &dedup_seed,
-                        territory_id: Some(&tid),
-                        category: "signal_lifecycle",
-                        polarity: "pain",
-                        severity: severity.max(4),
-                        title: &title,
-                        summary: sum_ref,
-                        source_code: Some("algedonia_signals"),
-                        entity_type: Some("signal"),
-                        entity_id: Some(signal_id),
-                        payload_sha256: None,
-                        metadata_json: "{}",
-                        created_at: &now_str,
-                    },
-                )
-                .await;
-            }
-
-            let entry = pg_append_ledger_event(
-                &tx,
-                "signal_escalated",
-                signal_id,
-                &json!({
-                    "authority_event_id": event_id,
-                    "previous_stage": current_stage,
-                    "new_stage": next_stage,
-                    "activated_authority_units": activated_units,
-                    "sla_overdue": sla_overdue,
-                    "vital_halt": vital_halt,
-                }),
-                Some(&now_str),
-            )
-            .await?;
+            let entry = pg_escalate_overdue_signal_tx(&tx, signal_id, summary).await?;
 
             tx.commit()
                 .await
@@ -2990,7 +3502,9 @@ impl SignalStorePort for PostgresCivicStore {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(|e| pg_err("pg_pool", e))?;
             let scope_tid = scope.as_deref();
-            let cutoff_iso = (Utc::now() - chrono::Duration::days(365))
+            let now_utc = Utc::now();
+            let now_iso = now_utc.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let cutoff_iso = (now_utc - chrono::Duration::days(365))
                 .format("%Y-%m-%dT%H:%M:%S+00:00")
                 .to_string();
 
@@ -3073,10 +3587,13 @@ impl SignalStorePort for PostgresCivicStore {
                     "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')"
+                       AND (
+                           trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review', 'mediated_institutional', 'retracted')
+                           OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < $2)
+                       )"
                 );
                 client
-                    .query(&sql, &[&tid])
+                    .query(&sql, &[&tid, &now_iso])
                     .await
                     .map_err(|e| pg_err("survival_open_scoped", e))?
                     .into_iter()
@@ -3087,8 +3604,9 @@ impl SignalStorePort for PostgresCivicStore {
                     .query(
                         "SELECT severity::BIGINT, policy_domain_code, sla_due_at
                          FROM algedonic_signals
-                         WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')",
-                        &[],
+                         WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review', 'mediated_institutional', 'retracted')
+                            OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < $1)",
+                        &[&now_iso],
                     )
                     .await
                     .map_err(|e| pg_err("survival_open_all", e))?
@@ -3102,7 +3620,7 @@ impl SignalStorePort for PostgresCivicStore {
                     let sql = format!(
                         "SELECT
                             COALESCE(SUM(CASE
-                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'retracted')
                                   AND (
                                       s.trust_tier = 'escalated'
                                       OR EXISTS (
@@ -3121,7 +3639,7 @@ impl SignalStorePort for PostgresCivicStore {
                             COUNT(*)::BIGINT
                          FROM algedonic_signals s
                          WHERE s.territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                           AND s.trust_tier != 'flagged_anomaly'
+                           AND s.trust_tier NOT IN ('flagged_anomaly', 'retracted')
                            AND s.created_at >= $2"
                     );
                     let row = client
@@ -3134,7 +3652,7 @@ impl SignalStorePort for PostgresCivicStore {
                         .query_one(
                             "SELECT
                                 COALESCE(SUM(CASE
-                                    WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                    WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'retracted')
                                       AND (
                                           s.trust_tier = 'escalated'
                                           OR EXISTS (
@@ -3152,7 +3670,7 @@ impl SignalStorePort for PostgresCivicStore {
                                     THEN 1 ELSE 0 END), 0)::BIGINT,
                                 COUNT(*)::BIGINT
                              FROM algedonic_signals s
-                             WHERE s.trust_tier != 'flagged_anomaly'
+                             WHERE s.trust_tier NOT IN ('flagged_anomaly', 'retracted')
                                AND s.created_at >= $1",
                             &[&cutoff_iso],
                         )
@@ -3166,11 +3684,14 @@ impl SignalStorePort for PostgresCivicStore {
                     "SELECT created_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
-                       AND trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                       AND (
+                           trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated', 'reopened')
+                           OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < $2)
+                       )
                      ORDER BY created_at ASC LIMIT 2000"
                 );
                 client
-                    .query(&sql, &[&tid])
+                    .query(&sql, &[&tid, &now_iso])
                     .await
                     .map_err(|e| pg_err("survival_backlog_scoped", e))?
                     .into_iter()
@@ -3181,9 +3702,10 @@ impl SignalStorePort for PostgresCivicStore {
                     .query(
                         "SELECT created_at
                          FROM algedonic_signals
-                         WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                         WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated', 'reopened')
+                            OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < $1)
                          ORDER BY created_at ASC LIMIT 2000",
-                        &[],
+                        &[&now_iso],
                     )
                     .await
                     .map_err(|e| pg_err("survival_backlog_all", e))?
@@ -3201,6 +3723,969 @@ impl SignalStorePort for PostgresCivicStore {
                 total_responded_or_open_count: u64::try_from(total_responded_or_open_raw.max(0))
                     .unwrap_or(0),
                 corroborated_open_created_at,
+            })
+        })
+    }
+
+    fn get_mediated_entity_profile<'a>(
+        &'a self,
+        entity_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<MediatedEntityProfileOut>>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            pg_get_mediated_entity_profile(&client, entity_id).await
+        })
+    }
+
+    fn submit_mediated_signal<'a>(
+        &'a self,
+        input: &'a MediatedSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let cfg = AlgedoniaConfig::default();
+            let clean_summary = sanitize_signal_text(&input.submit.summary)?;
+            if !(1..=5).contains(&input.submit.severity) {
+                return Err(StoreError::BadRequest(String::from(
+                    "severity deve estar entre 1 e 5.",
+                )));
+            }
+            if !matches!(
+                input.submit.location_verification_status.as_str(),
+                "not_provided" | "gps_matched" | "gps_outside_target"
+            ) {
+                return Err(StoreError::BadRequest(String::from(
+                    "location_verification_status inválido.",
+                )));
+            }
+            let Some(entity_kind) = MediatedEntityKind::parse(&input.mediated_entity_kind) else {
+                return Err(StoreError::BadRequest(String::from(
+                    "mediated_entity_kind inválido: esperado 'osc', 'suas' ou 'conselho_tutelar'.",
+                )));
+            };
+
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("pg_med_sig_tx", e))?;
+
+            let Some(profile) =
+                pg_get_mediated_entity_profile(&tx, &input.mediated_entity_id).await?
+            else {
+                return Err(StoreError::NotFound(format!(
+                    "Entidade mediadora inexistente ou não elegível: {}",
+                    input.mediated_entity_id
+                )));
+            };
+            if !profile.verified_active {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: format!(
+                        "Entidade mediadora '{}' não está ativa/verificada.",
+                        input.mediated_entity_id
+                    ),
+                });
+            }
+            if !pg_entity_covers_signal_territory(&tx, &profile, &input.submit.territory_id).await?
+            {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: format!(
+                        "Entidade mediadora '{}' não cobre o território '{}'.",
+                        input.mediated_entity_id, input.submit.territory_id
+                    ),
+                });
+            }
+
+            let now = Utc::now();
+            let window_start = (now - Duration::minutes(MEDIATED_RATE_LIMIT_WINDOW_MINUTES))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
+            let recent_count: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM audit_ledger
+                     WHERE event_type = 'mediated_signal_created'
+                       AND created_at >= $1
+                       AND payload_json::jsonb ->> 'mediated_entity_id' = $2",
+                    &[&window_start, &profile.entity_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_med_rate_limit", e))?
+                .get(0);
+            if recent_count >= MEDIATED_RATE_LIMIT_MAX_SIGNALS {
+                return Err(StoreError::Auth {
+                    status: 429,
+                    message: format!(
+                        "Rate-limit excedido para entidade mediadora '{}': máximo de {} relatos em {} minutos.",
+                        profile.entity_id,
+                        MEDIATED_RATE_LIMIT_MAX_SIGNALS,
+                        MEDIATED_RATE_LIMIT_WINDOW_MINUTES
+                    ),
+                });
+            }
+
+            let (domain_code, sphere, managing_auth_id) = pg_infer_dimensions_from_facility(
+                &tx,
+                input.submit.facility_id.as_deref(),
+                input.submit.policy_domain_code.as_deref(),
+                input.submit.federative_sphere.as_deref(),
+            )
+            .await?;
+            let targets = pg_resolve_matrix_targets(
+                &tx,
+                &input.submit.territory_id,
+                &domain_code,
+                &input.submit.demand_nature,
+                &sphere,
+                managing_auth_id.as_deref(),
+            )
+            .await?;
+            let primary_auth_id = select_primary_authority(&targets);
+
+            let sla_days: i64 = tx
+                .query_opt(
+                    "SELECT sla_days::BIGINT FROM authority_units WHERE id = $1",
+                    &[&primary_auth_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_med_sla", e))?
+                .map(|r| r.get(0))
+                .unwrap_or(15);
+
+            let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let sla_due = (now + Duration::days(sla_days))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
+            let trust_tier = "mediated_institutional";
+            let score_x100 =
+                compute_algedonic_score_x100(input.submit.severity, 0, 1, 0, cfg.citizen_score_cap);
+            let score = (score_x100 as f64) / 100.0;
+
+            let signal_id = input
+                .submit
+                .preassigned_signal_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let protocol_code = generate_protocol_code(now);
+            let ext_code = input
+                .submit
+                .external_protocol_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let mut ext_channel = input
+                .submit
+                .external_protocol_channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if ext_code.is_some() && ext_channel.is_none() {
+                ext_channel = Some(String::from("outro"));
+            }
+
+            let reporter_hash = if input.submit.reporter_pseudonym_hash.trim().is_empty() {
+                sha256_hex(
+                    format!("mediated:{}:{}", profile.entity_id, input.submit.territory_id)
+                        .as_bytes(),
+                )
+            } else {
+                input.submit.reporter_pseudonym_hash.clone()
+            };
+
+            let sev_i32 = i32::try_from(input.submit.severity).unwrap_or(3);
+            let summary_ref = clean_summary.as_str();
+            let null_opt: Option<&str> = None;
+            tx.execute(
+                "INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, facility_id,
+                    policy_domain_code, demand_nature, federative_sphere,
+                    primary_authority_unit_id, current_escalation_stage,
+                    severity, summary, external_protocol_channel, external_protocol_code,
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                    author_corroborate_nullifier, author_attest_nullifier, trust_tier,
+                    algedonic_score_x100, created_at, updated_at, sla_due_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19, $20, $21)",
+                &[
+                    &signal_id,
+                    &protocol_code,
+                    &input.submit.territory_id,
+                    &input.submit.facility_id,
+                    &domain_code,
+                    &input.submit.demand_nature,
+                    &sphere,
+                    &primary_auth_id,
+                    &sev_i32,
+                    &summary_ref,
+                    &ext_channel,
+                    &ext_code,
+                    &input.submit.location_verification_status,
+                    &reporter_hash,
+                    &null_opt,
+                    &null_opt,
+                    &trust_tier,
+                    &score_x100,
+                    &now_str,
+                    &now_str,
+                    &sla_due,
+                ],
+            )
+            .await
+            .map_err(|e| pg_err("pg_med_insert", e))?;
+
+            for t in &targets {
+                let st = initial_target_status(
+                    &t.raci_role,
+                    t.can_receive_direct_dispatch,
+                    t.activation_stage,
+                    1,
+                );
+                let tid_row = Uuid::new_v4().to_string();
+                let act_i32 = i32::try_from(t.activation_stage).unwrap_or(1);
+                tx.execute(
+                    "INSERT INTO signal_authority_targets (
+                        id, signal_id, authority_unit_id, mandate_id, raci_role,
+                        activation_stage, assignment_origin, added_by_org_id,
+                        justification, status, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, $11)",
+                    &[
+                        &tid_row,
+                        &signal_id,
+                        &t.authority_unit_id,
+                        &t.mandate_id,
+                        &t.raci_role,
+                        &act_i32,
+                        &t.assignment_origin,
+                        &t.justification,
+                        &st,
+                        &now_str,
+                        &now_str,
+                    ],
+                )
+                .await
+                .map_err(|e| pg_err("pg_med_target", e))?;
+            }
+
+            let intake_auth_unit_id = if profile.is_community_org {
+                primary_auth_id.clone()
+            } else {
+                profile.entity_id.clone()
+            };
+            let intake_org_id = profile.is_community_org.then_some(profile.entity_id.as_str());
+            let intake_summary = format!(
+                "Relato mediado ({}) por '{}' ({})",
+                entity_kind.as_str(),
+                profile.name,
+                profile.entity_id
+            );
+            let summary_sha = sha256_hex(summary_ref.as_bytes());
+            let ev_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO authority_events (
+                    id, signal_id, authority_unit_id, community_org_id,
+                    event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+                ) VALUES ($1, $2, $3, $4, 'mediated_intake', 1, $5, $6, 0, $7)",
+                &[
+                    &ev_id,
+                    &signal_id,
+                    &intake_auth_unit_id,
+                    &intake_org_id,
+                    &intake_summary,
+                    &summary_sha,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(|e| pg_err("pg_med_auth_ev", e))?;
+
+            let eff_mun = if !input.mediated_municipality_id.trim().is_empty() {
+                input.mediated_municipality_id.clone()
+            } else {
+                profile.municipality_id.clone()
+            };
+            let entry = pg_append_ledger_event(
+                &tx,
+                "mediated_signal_created",
+                &signal_id,
+                &json!({
+                    "protocol_code": protocol_code,
+                    "territory_id": input.submit.territory_id,
+                    "policy_domain_code": domain_code,
+                    "demand_nature": input.submit.demand_nature,
+                    "federative_sphere": sphere,
+                    "primary_authority_unit_id": primary_auth_id,
+                    "severity": input.submit.severity,
+                    "summary_hash": summary_sha,
+                    "trust_tier": trust_tier,
+                    "mediated_entity_id": profile.entity_id,
+                    "mediated_entity_kind": entity_kind.as_str(),
+                    "mediated_municipality_id": eff_mun,
+                    "actor_pubkey_hex": input.actor_pubkey_hex,
+                    "algedonic_score": score,
+                    "algedonic_score_x100": score_x100,
+                }),
+                Some(&now_str),
+            )
+            .await?;
+
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("pg_med_commit", e))?;
+
+            if let Some(ctx) = outbox_ctx {
+                let _ = pg_emit_signal_outbox_event(&client, ctx, &signal_id, false).await;
+            }
+
+            Ok(SignalReceiptOut {
+                signal_id,
+                protocol_code,
+                trust_tier: String::from(trust_tier),
+                algedonic_score: score,
+                algedonic_score_x100: score_x100,
+                primary_authority_unit_id: primary_auth_id,
+                current_escalation_stage: 1,
+                resolved_targets: targets,
+                ledger_seq: entry.seq,
+                entry_hash: entry.entry_hash,
+                created_at: entry.created_at,
+                reporter_pep_declared: false,
+            })
+        })
+    }
+
+    fn precheck_reopen_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenPrecheckOut>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let now = Utc::now();
+            let (
+                protocol_code,
+                territory_id,
+                current_stage,
+                resolved_at,
+                _clean_sum,
+                _norm_ev,
+                cit_pk,
+                _cit_sig,
+            ) = pg_validate_reopen_preconditions(&client, input, now).await?;
+
+            let existing_reopen_attestations: i64 = client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM signal_community_attestations
+                     WHERE signal_id = $1 AND action_kind = 'reopen'",
+                    &[&input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_reopen_cnt", e))?
+                .get(0);
+
+            let can_transition_now = if input
+                .community_org_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || cit_pk.is_none()
+            {
+                true
+            } else {
+                let norm_pk = cit_pk.as_deref().unwrap_or("");
+                let already_exists: bool = client
+                    .query_one(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM signal_community_attestations
+                            WHERE signal_id = $1 AND action_kind = 'reopen' AND actor_pubkey_hex = $2
+                         )",
+                        &[&input.signal_id, &norm_pk],
+                    )
+                    .await
+                    .map_err(|e| pg_err("pg_reopen_dup", e))?
+                    .get(0);
+                if already_exists {
+                    return Err(StoreError::Conflict(String::from(
+                        "Este cidadão ou chave já atestou a reabertura deste sinal.",
+                    )));
+                }
+                (existing_reopen_attestations as usize) + 1 >= COMMUNITY_QUORUM_THRESHOLD
+            };
+
+            Ok(ReopenPrecheckOut {
+                signal_id: input.signal_id.clone(),
+                protocol_code,
+                territory_id,
+                current_escalation_stage: current_stage,
+                resolved_at,
+                existing_reopen_attestations: existing_reopen_attestations as usize,
+                can_transition_now,
+            })
+        })
+    }
+
+    fn record_reopen_attestation_only<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let now = Utc::now();
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("pg_reopen_att_tx", e))?;
+            let (
+                _protocol_code,
+                _territory_id,
+                _current_stage,
+                _resolved_at,
+                clean_summary,
+                norm_ev,
+                cit_pk,
+                cit_sig,
+            ) = pg_validate_reopen_preconditions(&tx, input, now).await?;
+            let (Some(norm_pk), Some(norm_sig)) = (cit_pk, cit_sig) else {
+                return Err(StoreError::BadRequest(String::from(
+                    "Testemunho cidadão de reabertura exige actor_pubkey_hex e actor_signature_hex.",
+                )));
+            };
+            let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let norm_nullif = input
+                .action_nullifier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let att_id = Uuid::new_v4().to_string();
+            let pep_i32 = i32::from(input.actor_pep_declared);
+            let sum_ref = clean_summary.as_str();
+            let ev_ref = norm_ev.as_str();
+            let null_auth: Option<&str> = None;
+
+            tx.execute(
+                "INSERT INTO signal_community_attestations (
+                    id, signal_id, action_kind, contested_authority_id,
+                    actor_pubkey_hex, actor_signature_hex, summary, evidence_hash,
+                    actor_pep_declared, action_nullifier, created_at
+                 ) VALUES ($1, $2, 'reopen', $3, $4, $5, $6, $7, $8, $9, $10)",
+                &[
+                    &att_id,
+                    &input.signal_id,
+                    &null_auth,
+                    &norm_pk,
+                    &norm_sig,
+                    &sum_ref,
+                    &ev_ref,
+                    &pep_i32,
+                    &norm_nullif,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    StoreError::Conflict(String::from(
+                        "Este cidadão ou chave já atestou a reabertura deste sinal.",
+                    ))
+                } else {
+                    pg_err("pg_reopen_att_insert", e)
+                }
+            })?;
+
+            let quorum_count: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM signal_community_attestations
+                     WHERE signal_id = $1 AND action_kind = 'reopen'",
+                    &[&input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_reopen_att_cnt", e))?
+                .get(0);
+
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("pg_reopen_att_commit", e))?;
+            Ok(ReopenSignalReceipt {
+                signal_id: input.signal_id.clone(),
+                action_kind: String::from("reopen"),
+                quorum_count: quorum_count as usize,
+                quorum_required: COMMUNITY_QUORUM_THRESHOLD,
+                transitioned: false,
+                new_trust_tier: String::from("resolved_confirmed"),
+                reopen_log_seq: None,
+                reopen_seal_hash: None,
+                prior_control_seq: None,
+                escrow_deposit: None,
+                ledger_entry: None,
+            })
+        })
+    }
+
+    fn commit_reopen_resolved_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+        reopen_log_seq: u64,
+        reopen_seal_hash: &'a str,
+        prior_control_seq: u64,
+        escrow_deposit: u64,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let now = Utc::now();
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("pg_reopen_commit_tx", e))?;
+            let (
+                protocol_code,
+                territory_id,
+                current_stage,
+                _resolved_at,
+                clean_summary,
+                norm_ev,
+                cit_pk,
+                cit_sig,
+            ) = pg_validate_reopen_preconditions(&tx, input, now).await?;
+
+            let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let new_sla_due = (now + Duration::days(RESPONSE_REVIEW_SLA_DAYS))
+                .format("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
+
+            let (quorum_kind, quorum_count) = if input
+                .community_org_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                ("verified_real_osc", 1usize)
+            } else if let (Some(norm_pk), Some(norm_sig)) = (cit_pk, cit_sig) {
+                let norm_nullif = input
+                    .action_nullifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let att_id = Uuid::new_v4().to_string();
+                let pep_i32 = i32::from(input.actor_pep_declared);
+                let sum_ref = clean_summary.as_str();
+                let ev_ref = norm_ev.as_str();
+                let null_auth: Option<&str> = None;
+                tx.execute(
+                    "INSERT INTO signal_community_attestations (
+                        id, signal_id, action_kind, contested_authority_id,
+                        actor_pubkey_hex, actor_signature_hex, summary, evidence_hash,
+                        actor_pep_declared, action_nullifier, created_at
+                     ) VALUES ($1, $2, 'reopen', $3, $4, $5, $6, $7, $8, $9, $10)",
+                    &[
+                        &att_id,
+                        &input.signal_id,
+                        &null_auth,
+                        &norm_pk,
+                        &norm_sig,
+                        &sum_ref,
+                        &ev_ref,
+                        &pep_i32,
+                        &norm_nullif,
+                        &now_str,
+                    ],
+                )
+                .await
+                .map_err(|e| {
+                    if is_unique_violation(&e) {
+                        StoreError::Conflict(String::from(
+                            "Este cidadão ou chave já atestou a reabertura deste sinal.",
+                        ))
+                    } else {
+                        pg_err("pg_reopen_commit_att", e)
+                    }
+                })?;
+                let cnt: i64 = tx
+                    .query_one(
+                        "SELECT COUNT(*)::BIGINT FROM signal_community_attestations
+                         WHERE signal_id = $1 AND action_kind = 'reopen'",
+                        &[&input.signal_id],
+                    )
+                    .await
+                    .map_err(|e| pg_err("pg_reopen_commit_cnt", e))?
+                    .get(0);
+                if (cnt as usize) < COMMUNITY_QUORUM_THRESHOLD {
+                    return Err(StoreError::Conflict(format!(
+                        "Quórum insuficiente para reabertura ({cnt}/{}).",
+                        COMMUNITY_QUORUM_THRESHOLD
+                    )));
+                }
+                ("citizen_witness_quorum", cnt as usize)
+            } else {
+                ("operator_attested", 1usize)
+            };
+
+            let primary_auth_id: String = tx
+                .query_one(
+                    "SELECT primary_authority_unit_id FROM algedonic_signals WHERE id = $1",
+                    &[&input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_reopen_auth", e))?
+                .get(0);
+
+            let updated_rows = tx
+                .execute(
+                    "UPDATE algedonic_signals
+                     SET trust_tier = 'reopened', sla_due_at = $1, updated_at = $2
+                     WHERE id = $3 AND trust_tier = 'resolved_confirmed'",
+                    &[&new_sla_due, &now_str, &input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_reopen_upd", e))?;
+            if updated_rows == 0 {
+                return Err(StoreError::Conflict(String::from(
+                    "Sinal não está mais em resolved_confirmed para reabertura.",
+                )));
+            }
+
+            let cur_stage_i32 = i32::try_from(current_stage).unwrap_or(1);
+            tx.execute(
+                "UPDATE signal_authority_targets
+                 SET status = 'active', updated_at = $1
+                 WHERE signal_id = $2 AND activation_stage <= $3 AND status = 'responded'",
+                &[&now_str, &input.signal_id, &cur_stage_i32],
+            )
+            .await
+            .map_err(|e| pg_err("pg_reopen_targets", e))?;
+
+            let event_id = Uuid::new_v4().to_string();
+            let org_opt = input
+                .community_org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sum_ref = clean_summary.as_str();
+            let ev_ref = norm_ev.as_str();
+            tx.execute(
+                "INSERT INTO authority_events (
+                    id, signal_id, authority_unit_id, community_org_id,
+                    event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+                ) VALUES ($1, $2, $3, $4, 'signal_reopened', $5, $6, $7, 0, $8)",
+                &[
+                    &event_id,
+                    &input.signal_id,
+                    &primary_auth_id,
+                    &org_opt,
+                    &cur_stage_i32,
+                    &sum_ref,
+                    &ev_ref,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(|e| pg_err("pg_reopen_ev", e))?;
+
+            let dedup_seed = format!(
+                "sig|{}|reopened|log{reopen_log_seq}",
+                input.signal_id
+            );
+            let title = format!("Sinal reaberto com nova evidência · {protocol_code}");
+            let _ = pg_record_algedonic_notification(
+                &tx,
+                &NewAlgedonicNotification {
+                    dedup_seed: &dedup_seed,
+                    territory_id: Some(&territory_id),
+                    category: "signal_lifecycle",
+                    polarity: "pain",
+                    severity: 4,
+                    title: &title,
+                    summary: sum_ref,
+                    source_code: Some("algedonia_signals"),
+                    entity_type: Some("signal"),
+                    entity_id: Some(&input.signal_id),
+                    payload_sha256: Some(ev_ref),
+                    metadata_json: "{}",
+                    created_at: &now_str,
+                },
+            )
+            .await;
+
+            let entry = pg_append_ledger_event(
+                &tx,
+                "signal_reopened",
+                &input.signal_id,
+                &json!({
+                    "authority_event_id": event_id,
+                    "community_org_id": org_opt,
+                    "stage": current_stage,
+                    "previous_tier": "resolved_confirmed",
+                    "trust_tier": "reopened",
+                    "evidence_hash": norm_ev,
+                    "quorum_kind": quorum_kind,
+                    "quorum_count": quorum_count,
+                    "reopen_log_seq": reopen_log_seq,
+                    "reopen_seal_hash": reopen_seal_hash,
+                    "prior_control_seq": prior_control_seq,
+                    "escrow_deposit": escrow_deposit,
+                }),
+                Some(&now_str),
+            )
+            .await?;
+
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("pg_reopen_commit", e))?;
+
+            if let Some(ctx) = outbox_ctx {
+                let _ = pg_emit_signal_outbox_event(&client, ctx, &input.signal_id, true).await;
+            }
+
+            Ok(ReopenSignalReceipt {
+                signal_id: input.signal_id.clone(),
+                action_kind: String::from("reopen"),
+                quorum_count,
+                quorum_required: if quorum_kind == "citizen_witness_quorum" {
+                    COMMUNITY_QUORUM_THRESHOLD
+                } else {
+                    1
+                },
+                transitioned: true,
+                new_trust_tier: String::from("reopened"),
+                reopen_log_seq: Some(reopen_log_seq),
+                reopen_seal_hash: Some(String::from(reopen_seal_hash)),
+                prior_control_seq: Some(prior_control_seq),
+                escrow_deposit: Some(escrow_deposit),
+                ledger_entry: Some(entry),
+            })
+        })
+    }
+
+    fn retract_signal<'a>(
+        &'a self,
+        input: &'a RetractSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<RetractSignalReceipt>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let clean_summary = sanitize_signal_text(&input.summary)?;
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("pg_retract_tx", e))?;
+
+            let sig = tx
+                .query_opt(
+                    "SELECT current_escalation_stage::BIGINT, primary_authority_unit_id, trust_tier
+                     FROM algedonic_signals WHERE id = $1",
+                    &[&input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_retract_sig", e))?;
+            let Some(sr) = sig else {
+                return Err(StoreError::NotFound(format!(
+                    "Sinal inexistente: {}",
+                    input.signal_id
+                )));
+            };
+            let stage: i64 = sr.get(0);
+            let primary_auth_id: String = sr.get(1);
+            let previous_tier: String = sr.get(2);
+            if matches!(previous_tier.as_str(), "resolved_confirmed" | "retracted") {
+                return Err(StoreError::Conflict(format!(
+                    "Retratação recusada no estado '{previous_tier}'."
+                )));
+            }
+
+            let org_opt = input
+                .community_org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut is_org = false;
+            if let Some(oid) = org_opt {
+                let prof = pg_get_mediated_entity_profile(&tx, oid)
+                    .await?
+                    .ok_or_else(|| StoreError::NotFound(format!("Entidade inexistente: {oid}")))?;
+                is_org = prof.is_community_org;
+                if is_org {
+                    pg_ensure_verified_active_osc(&tx, oid).await?;
+                }
+            }
+
+            let remaining_corroborations: i64 = if let Some(oid) = org_opt {
+                tx.query_one(
+                    "SELECT COUNT(*)::BIGINT FROM signal_corroborations
+                     WHERE signal_id = $1 AND COALESCE(community_org_id, '') <> $2",
+                    &[&input.signal_id, &oid],
+                )
+                .await
+                .map_err(|e| pg_err("pg_retract_cnt_org", e))?
+                .get(0)
+            } else {
+                tx.query_one(
+                    "SELECT COUNT(*)::BIGINT FROM signal_corroborations WHERE signal_id = $1",
+                    &[&input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_retract_cnt", e))?
+                .get(0)
+            };
+
+            let retracted_to_terminal = remaining_corroborations == 0;
+            let new_trust_tier = if retracted_to_terminal {
+                String::from("retracted")
+            } else {
+                previous_tier.clone()
+            };
+
+            let now_str = utc_now_iso();
+            let event_id = Uuid::new_v4().to_string();
+            let fk_org = if is_org { org_opt } else { None };
+            let stage_i32 = i32::try_from(stage).unwrap_or(1);
+            let sum_ref = clean_summary.as_str();
+
+            tx.execute(
+                "INSERT INTO authority_events (
+                    id, signal_id, authority_unit_id, community_org_id,
+                    event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+                ) VALUES ($1, $2, $3, $4, 'author_retracted', $5, $6, NULL, 0, $7)",
+                &[
+                    &event_id,
+                    &input.signal_id,
+                    &primary_auth_id,
+                    &fk_org,
+                    &stage_i32,
+                    &sum_ref,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(|e| pg_err("pg_retract_ev", e))?;
+
+            if retracted_to_terminal {
+                tx.execute(
+                    "UPDATE algedonic_signals SET trust_tier = 'retracted', updated_at = $1 WHERE id = $2",
+                    &[&now_str, &input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_retract_upd", e))?;
+            } else {
+                tx.execute(
+                    "UPDATE algedonic_signals SET updated_at = $1 WHERE id = $2",
+                    &[&now_str, &input.signal_id],
+                )
+                .await
+                .map_err(|e| pg_err("pg_retract_touch", e))?;
+            }
+
+            let entry = pg_append_ledger_event(
+                &tx,
+                "signal_retracted",
+                &input.signal_id,
+                &json!({
+                    "authority_event_id": event_id,
+                    "actor_kind": input.actor_kind,
+                    "community_org_id": org_opt,
+                    "actor_ref_hash": input.actor_ref_hash,
+                    "previous_tier": previous_tier,
+                    "trust_tier": new_trust_tier,
+                    "retracted_to_terminal": retracted_to_terminal,
+                    "remaining_corroborations": remaining_corroborations,
+                }),
+                Some(&now_str),
+            )
+            .await?;
+
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("pg_retract_commit", e))?;
+
+            if let Some(ctx) = outbox_ctx {
+                let _ = pg_emit_signal_outbox_event(&client, ctx, &input.signal_id, false).await;
+            }
+
+            Ok(RetractSignalReceipt {
+                signal_id: input.signal_id.clone(),
+                previous_tier,
+                new_trust_tier,
+                retracted_to_terminal,
+                remaining_corroborations,
+                ledger_entry: entry,
+            })
+        })
+    }
+
+    fn sweep_overdue_response_reviews<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        limit: usize,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<OverdueReviewSweepOut>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let mut client = self.client().await?;
+            let now_str = utc_now_iso();
+            let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+            let scope = territory_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let rows = if let Some(ref tid) = scope {
+                let sql = format!(
+                    "SELECT id FROM algedonic_signals
+                     WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+                       AND trust_tier = 'response_under_review'
+                       AND sla_due_at IS NOT NULL
+                       AND sla_due_at < $2
+                     ORDER BY sla_due_at ASC LIMIT $3"
+                );
+                client
+                    .query(&sql, &[tid, &now_str, &lim])
+                    .await
+                    .map_err(|e| pg_err("pg_sweep_review_scoped", e))?
+            } else {
+                client
+                    .query(
+                        "SELECT id FROM algedonic_signals
+                         WHERE trust_tier = 'response_under_review'
+                           AND sla_due_at IS NOT NULL
+                           AND sla_due_at < $1
+                         ORDER BY sla_due_at ASC LIMIT $2",
+                        &[&now_str, &lim],
+                    )
+                    .await
+                    .map_err(|e| pg_err("pg_sweep_review_all", e))?
+            };
+
+            let mut escalated_signal_ids = Vec::with_capacity(rows.len());
+            for r in rows {
+                let sid: String = r.get(0);
+                let tx = client
+                    .transaction()
+                    .await
+                    .map_err(|e| pg_err("pg_sweep_tx", e))?;
+                if pg_escalate_overdue_signal_tx(
+                    &tx,
+                    &sid,
+                    "Prazo de revisão comunitária expirado sem confirmação ou contestação em response_under_review.",
+                )
+                .await
+                .is_ok()
+                {
+                    tx.commit()
+                        .await
+                        .map_err(|e| pg_err("pg_sweep_commit", e))?;
+                    if let Some(ctx) = outbox_ctx {
+                        let _ = pg_emit_signal_outbox_event(&client, ctx, &sid, true).await;
+                    }
+                    escalated_signal_ids.push(sid);
+                }
+            }
+            Ok(OverdueReviewSweepOut {
+                swept_count: escalated_signal_ids.len(),
+                escalated_signal_ids,
             })
         })
     }

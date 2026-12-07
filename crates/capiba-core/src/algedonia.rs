@@ -1,11 +1,23 @@
 //! Regras determinísticas de pontuação algedônica e camadas de confiança (sem float).
 
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
 use capiba_stoch::core::{Constraint, HaltCause, MissingSlot, Regime};
 use capiba_stoch::math::vital::{SurvivalOutcome, survival_outcome};
 
 const ALGEDONIC_SEVERITY_BAND_STRIDE: i64 = 100_000;
 const ALGEDONIC_CORR_POINTS_CAP: i64 = 9_000;
 const ALGEDONIC_SLA_CAP: i64 = 499;
+
+/// Cooldown mínimo obrigatório (7 dias) antes de reabrir sinal em `resolved_confirmed` (`DEC-025`).
+pub const DEFAULT_REOPEN_COOLDOWN_SECS: i64 = 7 * 86_400;
+/// Janela padrão (em minutos) para rate-limit por entidade mediadora (`DEC-033`).
+pub const MEDIATED_RATE_LIMIT_WINDOW_MINUTES: i64 = 60;
+/// Teto máximo de relatos mediados por entidade dentro da janela (`DEC-033`).
+pub const MEDIATED_RATE_LIMIT_MAX_SIGNALS: i64 = 5;
+/// Prazo padrão (em dias) da janela de revisão comunitária para `response_under_review` (`DEC-048`).
+pub const RESPONSE_REVIEW_SLA_DAYS: i64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
@@ -207,7 +219,144 @@ pub fn compute_algedonic_score_x100(
         .saturating_add(sla_band)
 }
 
-/// Avalia a próxima camada de confiança protegendo contra enxames de bots (`flagged_anomaly`).
+/// Classificação institucional para trilha mediada (`DEC-033` + `DEC-096`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MediatedEntityKind {
+    Osc,
+    Suas,
+    ConselhoTutelar,
+}
+
+impl MediatedEntityKind {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "osc"
+            | "associacao_comunitaria"
+            | "forum_comunitario"
+            | "coletivo_infancia"
+            | "coletivo_local"
+            | "community_org" => Some(Self::Osc),
+            "suas" | "cras" | "creas" | "centro_pop" | "assistencia_social_unidade" => {
+                Some(Self::Suas)
+            }
+            "conselho_tutelar" | "tutelary_council" | "ct" => Some(Self::ConselhoTutelar),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Osc => "osc",
+            Self::Suas => "suas",
+            Self::ConselhoTutelar => "conselho_tutelar",
+        }
+    }
+}
+
+/// Classifica o tipo institucional a partir de `kind_hint`, `entity_id` e `entity_name`.
+#[must_use]
+pub fn classify_institutional_kind(
+    kind_hint: Option<&str>,
+    entity_id: &str,
+    entity_name: &str,
+) -> MediatedEntityKind {
+    if let Some(kind) = kind_hint.and_then(MediatedEntityKind::parse) {
+        return kind;
+    }
+    let id_l = entity_id.to_ascii_lowercase();
+    let name_l = entity_name.to_ascii_lowercase();
+    if id_l.contains("conselho_tutelar")
+        || id_l.contains("conselho-tutelar")
+        || name_l.contains("conselho tutelar")
+    {
+        return MediatedEntityKind::ConselhoTutelar;
+    }
+    if id_l.contains("suas")
+        || id_l.contains("cras")
+        || id_l.contains("creas")
+        || id_l.contains("sdsdh")
+        || name_l.contains("suas")
+        || name_l.contains("cras")
+        || name_l.contains("creas")
+        || name_l.contains("desenvolvimento social")
+        || name_l.contains("assistencia social")
+    {
+        return MediatedEntityKind::Suas;
+    }
+    MediatedEntityKind::Osc
+}
+
+/// Alegação institucional vinculada a um sinal, com município de origem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstitutionalSourceClaim {
+    pub entity_id: String,
+    pub kind: MediatedEntityKind,
+    pub municipality_id: String,
+}
+
+/// Resultado da verificação anti-colusão para relatos mediados e `AlgedonicHalt` (`DEC-033` + `DEC-096`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediatedHaltEligibility {
+    pub independent_institutional_sources: usize,
+    pub suas_ct_same_municipality_collusion_blocked: bool,
+    pub has_citizen_or_external_corroboration: bool,
+    pub halt_eligible: bool,
+}
+
+/// Conta fontes institucionais verdadeiramente independentes:
+/// SUAS e Conselho Tutelar do **mesmo município** colapsam para uma única fonte dependente (`DEC-033`/`DEC-096`).
+#[must_use]
+pub fn count_independent_institutional_sources(claims: &[InstitutionalSourceClaim]) -> usize {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for claim in claims {
+        let eid = claim.entity_id.trim();
+        let mun = claim.municipality_id.trim();
+        if eid.is_empty() {
+            continue;
+        }
+        let key = match claim.kind {
+            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar if !mun.is_empty() => {
+                format!("municipal_suas_ct:{mun}")
+            }
+            other => format!("{}:{eid}", other.as_str()),
+        };
+        keys.insert(key);
+    }
+    keys.len()
+}
+
+/// Avalia se fontes institucionais mediadas podem sustentar `AlgedonicHalt` sem colusão municipal.
+#[must_use]
+pub fn evaluate_mediated_halt_eligibility(
+    claims: &[InstitutionalSourceClaim],
+    citizen_corroborations: i64,
+    _cfg: AlgedoniaConfig,
+) -> MediatedHaltEligibility {
+    let mut distinct_entities: BTreeSet<&str> = BTreeSet::new();
+    for claim in claims {
+        let eid = claim.entity_id.trim();
+        if !eid.is_empty() {
+            distinct_entities.insert(eid);
+        }
+    }
+    let independent_institutional_sources = count_independent_institutional_sources(claims);
+    let suas_ct_same_municipality_collusion_blocked =
+        distinct_entities.len() > independent_institutional_sources;
+    let has_citizen_or_external_corroboration =
+        citizen_corroborations >= 1 || independent_institutional_sources >= 2;
+    MediatedHaltEligibility {
+        independent_institutional_sources,
+        suas_ct_same_municipality_collusion_blocked,
+        has_citizen_or_external_corroboration,
+        halt_eligible: has_citizen_or_external_corroboration,
+    }
+}
+
+/// Avalia a próxima camada de confiança protegendo contra enxames de bots (`flagged_anomaly`)
+/// e exigindo corroboração cidadã/externa para promover `mediated_institutional` (`DEC-033`).
 pub fn evaluate_next_trust_tier(
     current_tier: &str,
     citizen_corroborations: i64,
@@ -225,6 +374,13 @@ pub fn evaluate_next_trust_tier(
                 "flagged_anomaly"
             }
         }
+        "mediated_institutional" => {
+            if org_corroborations >= 1 || citizen_corroborations >= 1 {
+                "corroborated"
+            } else {
+                "mediated_institutional"
+            }
+        }
         "logged" => {
             if org_corroborations >= 1
                 || citizen_corroborations >= cfg.citizen_corroboration_threshold
@@ -240,6 +396,8 @@ pub fn evaluate_next_trust_tier(
         "response_under_review" => return "response_under_review",
         "escalated" => return "escalated",
         "resolved_confirmed" => return "resolved_confirmed",
+        "reopened" => return "reopened",
+        "retracted" => return "retracted",
         _ => "logged",
     };
 
@@ -399,5 +557,59 @@ mod tests {
         assert_eq!(evaluate_next_trust_tier("logged", 0, 1, sev2_org, cfg), "corroborated");
         assert_eq!(evaluate_next_trust_tier("logged", 0, 1, 301_499, cfg), "corroborated");
         assert_eq!(evaluate_next_trust_tier("logged", 0, 1, 301_500, cfg), "alert_ready");
+    }
+
+    #[test]
+    fn dec033_suas_and_conselho_tutelar_same_municipality_collapse_to_one_source() {
+        let cfg = AlgedoniaConfig::default();
+        let same_mun = [
+            InstitutionalSourceClaim {
+                entity_id: String::from("suas-recife-1"),
+                kind: MediatedEntityKind::Suas,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("ct-recife-1"),
+                kind: MediatedEntityKind::ConselhoTutelar,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let elig = evaluate_mediated_halt_eligibility(&same_mun, 0, cfg);
+        assert_eq!(elig.independent_institutional_sources, 1);
+        assert!(elig.suas_ct_same_municipality_collusion_blocked);
+        assert!(!elig.halt_eligible);
+
+        // Sem corroboração cidadã nem fonte externa independente, tier permanece mediated_institutional
+        assert_eq!(
+            evaluate_next_trust_tier("mediated_institutional", 0, 0, 400_000, cfg),
+            "mediated_institutional"
+        );
+        // Com 1 cidadão ou 1 OSC externa independente, promove e libera elegibilidade
+        let with_cit = evaluate_mediated_halt_eligibility(&same_mun, 1, cfg);
+        assert!(with_cit.halt_eligible);
+        assert_eq!(
+            evaluate_next_trust_tier("mediated_institutional", 1, 0, 400_500, cfg),
+            "alert_ready"
+        );
+
+        let with_external_osc = [
+            same_mun[0].clone(),
+            same_mun[1].clone(),
+            InstitutionalSourceClaim {
+                entity_id: String::from("org-rpa6-ibura-em-rede"),
+                kind: MediatedEntityKind::Osc,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let elig_ext = evaluate_mediated_halt_eligibility(&with_external_osc, 0, cfg);
+        assert_eq!(elig_ext.independent_institutional_sources, 2);
+        assert!(elig_ext.halt_eligible);
+    }
+
+    #[test]
+    fn reopened_and_retracted_tiers_are_preserved() {
+        let cfg = AlgedoniaConfig::default();
+        assert_eq!(evaluate_next_trust_tier("reopened", 3, 1, 405_000, cfg), "reopened");
+        assert_eq!(evaluate_next_trust_tier("retracted", 3, 1, 405_000, cfg), "retracted");
     }
 }

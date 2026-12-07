@@ -300,11 +300,14 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         trust_tier IN (
             'logged',
             'flagged_anomaly',
+            'mediated_institutional',
             'corroborated',
             'alert_ready',
             'dispatched',
             'response_under_review',
             'resolved_confirmed',
+            'reopened',
+            'retracted',
             'escalated'
         )
     ),
@@ -389,7 +392,7 @@ END;
 CREATE TABLE IF NOT EXISTS signal_corroborations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
-    corroborator_type TEXT NOT NULL CHECK (corroborator_type IN ('citizen', 'community_org')),
+    corroborator_type TEXT NOT NULL CHECK (corroborator_type IN ('citizen', 'community_org', 'mediated_institutional')),
     corroborator_ref_hash TEXT NOT NULL,
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     note TEXT,
@@ -412,11 +415,14 @@ CREATE TABLE IF NOT EXISTS authority_events (
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     event_kind TEXT NOT NULL CHECK (
         event_kind IN (
+            'mediated_intake',
             'dossier_generated',
             'dispatched_external',
             'authority_response',
             'response_contested_by_community',
             'community_resolution_confirmed',
+            'signal_reopened',
+            'author_retracted',
             'escalated'
         )
     ),
@@ -503,7 +509,7 @@ CREATE TABLE IF NOT EXISTS consumed_capabilities (
 CREATE TABLE IF NOT EXISTS signal_community_attestations (
     id TEXT PRIMARY KEY,
     signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
-    action_kind TEXT NOT NULL CHECK (action_kind IN ('contest', 'confirm_resolution')),
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('contest', 'confirm_resolution', 'reopen')),
     contested_authority_id TEXT,
     actor_pubkey_hex TEXT NOT NULL,
     actor_signature_hex TEXT NOT NULL,

@@ -11,19 +11,36 @@ use crate::cpf::normalize_pt_ascii;
 
 pub const OFFICIAL_REDIRECT_MESSAGE: &str = "O Capiba não armazena denúncias individuais envolvendo crianças ou adolescentes para garantir sigilo absoluto (ECA/LGPD). Em caso de violação ou risco imediato, acione o Disque 100 (Direitos Humanos), a Polícia Militar (190) ou o atendimento sigiloso do Conselho Tutelar do seu município.";
 
+/// Política explícita de retenção mínima / expiração de capacidades anti-replay e rate-limit (`DEC-048`).
+pub const CAPABILITY_RETENTION_HOURS: u64 = 24;
+pub const MEDIATED_RATE_LIMIT_WINDOW_HOURS: u64 = 1;
+pub const AUDIT_RETENTION_POLICY_LABEL: &str = "zero_pii_immutable_custody_v1";
+
 const INDIVIDUAL_VIOLATION_TERMS: &[&str] = &[
     "abuso sexual",
+    "abuso infantil",
     "estupro",
     "espancamento",
+    "espancando crianca",
+    "espancando menor",
+    "agredindo crianca",
+    "agredindo menor",
     "maus-tratos",
     "maus tratos",
     "agressao fisica",
     "violencia domestica",
+    "violencia sexual",
     "crianca abandonada",
+    "abandono de menor",
+    "abandono de incapaz",
     "menor agredido",
     "filho apanhando",
     "filha apanhando",
     "exploracao sexual",
+    "trabalho infantil",
+    "pornografia infantil",
+    "pedofilia",
+    "ato infracional",
     "carcere privado",
 ];
 
@@ -144,15 +161,104 @@ fn contains_phone_pattern(text: &str) -> bool {
     false
 }
 
-fn contains_labeled_doc(normalized: &str) -> bool {
+fn is_doc_label(label: &str) -> bool {
+    matches!(
+        label,
+        "rg" | "nis"
+            | "cns"
+            | "cpf"
+            | "pis"
+            | "pasep"
+            | "cnh"
+            | "certidao"
+            | "prontuario"
+            | "boletim"
+    )
+}
+
+fn contains_labeled_doc(raw_lower: &str, normalized: &str) -> bool {
+    for word in raw_lower.split_whitespace() {
+        for sep in [':', '=', '#'] {
+            if let Some((raw_lbl, val)) = word.split_once(sep) {
+                let lbl = raw_lbl.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if is_doc_label(lbl) && val.bytes().filter(|b| b.is_ascii_digit()).count() >= 5 {
+                    return true;
+                }
+            }
+        }
+    }
     let words: Vec<&str> = normalized.split_whitespace().collect();
     for win in words.windows(2) {
-        let label = win[0].trim_end_matches([':', '#', '-']);
-        if matches!(label, "rg" | "nis" | "cns" | "cpf" | "certidao") {
+        let label = win[0].trim_end_matches([':', '#', '-', '=']);
+        if is_doc_label(label) {
             let digits = win[1].bytes().filter(|b| b.is_ascii_digit()).count();
             if digits >= 5 {
                 return true;
             }
+        }
+    }
+    for win in words.windows(4) {
+        if win[0] == "titulo"
+            && win[1] == "de"
+            && win[2] == "eleitor"
+            && win[3].bytes().filter(|b| b.is_ascii_digit()).count() >= 5
+        {
+            return true;
+        }
+        if win[0] == "certidao"
+            && win[1] == "de"
+            && win[2] == "nascimento"
+            && win[3].bytes().filter(|b| b.is_ascii_digit()).count() >= 5
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_birth_date_context(raw_lower: &str, normalized: &str) -> bool {
+    let has_birth_kw = normalized.contains("data de nascimento")
+        || normalized.contains("nascido em")
+        || normalized.contains("nascida em");
+    if !has_birth_kw {
+        return false;
+    }
+    for token in raw_lower.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/' && c != '-');
+        let sep = if clean.contains('/') {
+            '/'
+        } else if clean.contains('-') {
+            '-'
+        } else {
+            continue;
+        };
+        let parts: Vec<&str> = clean.split(sep).collect();
+        if parts.len() == 3
+            && (1..=2).contains(&parts[0].len())
+            && (1..=2).contains(&parts[1].len())
+            && parts[2].len() == 4
+            && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_pix_or_bank_pattern(raw_lower: &str, normalized: &str) -> bool {
+    if normalized.contains("chave pix") || raw_lower.contains("pix:") {
+        let after_pix = raw_lower.split("pix").nth(1).unwrap_or("");
+        if after_pix.contains('@') || after_pix.bytes().filter(|b| b.is_ascii_digit()).count() >= 8 {
+            return true;
+        }
+    }
+    if normalized.contains("agencia") && normalized.contains("conta") {
+        let digit_groups = normalized
+            .split_whitespace()
+            .filter(|w| w.bytes().filter(|b| b.is_ascii_digit()).count() >= 4)
+            .count();
+        if digit_groups >= 2 {
+            return true;
         }
     }
     false
@@ -184,10 +290,21 @@ pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
         ));
     }
 
+    let raw_lower = cleaned.to_ascii_lowercase();
     let normalized = normalize_pt_ascii(cleaned);
-    if contains_labeled_doc(&normalized) {
+    if contains_labeled_doc(&raw_lower, &normalized) {
         reasons.push(String::from(
-            "Detectada referência a documento pessoal (RG/NIS/CNS/CPF).",
+            "Detectada referência a documento pessoal (RG/NIS/CNS/CPF/PIS/CNH).",
+        ));
+    }
+    if contains_birth_date_context(&raw_lower, &normalized) {
+        reasons.push(String::from(
+            "Detectada data de nascimento pessoal: remova dados identificáveis antes de consultar a IA.",
+        ));
+    }
+    if contains_pix_or_bank_pattern(&raw_lower, &normalized) {
+        reasons.push(String::from(
+            "Detectado dado bancário ou chave PIX pessoal: remova dados financeiros individuais.",
         ));
     }
 
@@ -243,10 +360,21 @@ pub fn sanitize_signal_text(raw: &str) -> Result<SanitizedSummary, PrivacyViolat
         ));
     }
 
+    let raw_lower = cleaned.to_ascii_lowercase();
     let normalized = normalize_pt_ascii(cleaned);
-    if contains_labeled_doc(&normalized) {
+    if contains_labeled_doc(&raw_lower, &normalized) {
         reasons.push(String::from(
-            "Detectada referência a documento pessoal (RG/NIS/CNS/CPF).",
+            "Detectada referência a documento pessoal (RG/NIS/CNS/CPF/PIS/CNH).",
+        ));
+    }
+    if contains_birth_date_context(&raw_lower, &normalized) {
+        reasons.push(String::from(
+            "Detectada data de nascimento pessoal: remova dados identificáveis.",
+        ));
+    }
+    if contains_pix_or_bank_pattern(&raw_lower, &normalized) {
+        reasons.push(String::from(
+            "Detectado dado bancário ou chave PIX pessoal: remova dados financeiros individuais.",
         ));
     }
 
@@ -309,5 +437,23 @@ mod tests {
             sanitize_prompt_text("Suspeita de maus-tratos contra criança na rua").unwrap_err();
         assert!(eca_err.requires_official_redirect);
         assert!(eca_err.guidance.expect("guidance").contains("Disque 100"));
+    }
+
+    #[test]
+    fn dec048_extra_privacy_patterns_block_pii_and_eca_without_blocking_collective_reports() {
+        assert!(sanitize_signal_text("Meu documento cpf:12345678900 está no cadastro.").is_err());
+        assert!(sanitize_signal_text("Enviei nis=12345678901 para a secretaria.").is_err());
+        assert!(sanitize_signal_text("Usuário com data de nascimento 14/05/2014 sem vaga.").is_err());
+        assert!(sanitize_signal_text("Transferir para chave pix 12345678901 urgente.").is_err());
+        let eca2 = sanitize_signal_text("Denúncia de trabalho infantil e abuso infantil na feira.")
+            .expect_err("ECA terms must redirect");
+        assert!(eca2.requires_official_redirect);
+
+        assert!(
+            sanitize_signal_text(
+                "Conselho Tutelar e CRAS do Ibura operam sem veículo e sem equipe suficiente."
+            )
+            .is_ok()
+        );
     }
 }

@@ -298,11 +298,14 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         trust_tier IN (
             'logged',
             'flagged_anomaly',
+            'mediated_institutional',
             'corroborated',
             'alert_ready',
             'dispatched',
             'response_under_review',
             'resolved_confirmed',
+            'reopened',
+            'retracted',
             'escalated'
         )
     ),
@@ -323,6 +326,28 @@ ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS author_attest_nullifier TEXT;
 ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1));
+DO $$
+BEGIN
+    ALTER TABLE algedonic_signals
+        DROP CONSTRAINT IF EXISTS algedonic_signals_trust_tier_check;
+    ALTER TABLE algedonic_signals
+        ADD CONSTRAINT algedonic_signals_trust_tier_check
+        CHECK (trust_tier IN (
+            'logged',
+            'flagged_anomaly',
+            'mediated_institutional',
+            'corroborated',
+            'alert_ready',
+            'dispatched',
+            'response_under_review',
+            'resolved_confirmed',
+            'reopened',
+            'retracted',
+            'escalated'
+        ));
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 -- 12. Destinatários RACI Cívicos por Sinal e Estágio (com trava anti-captura)
 CREATE TABLE IF NOT EXISTS signal_authority_targets (
@@ -406,7 +431,7 @@ FOR EACH ROW EXECUTE FUNCTION capiba_no_update_legal_authority_target();
 CREATE TABLE IF NOT EXISTS signal_corroborations (
     id BIGSERIAL PRIMARY KEY,
     signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
-    corroborator_type TEXT NOT NULL CHECK (corroborator_type IN ('citizen', 'community_org')),
+    corroborator_type TEXT NOT NULL CHECK (corroborator_type IN ('citizen', 'community_org', 'mediated_institutional')),
     corroborator_ref_hash TEXT NOT NULL,
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     note TEXT,
@@ -418,6 +443,16 @@ CREATE TABLE IF NOT EXISTS signal_corroborations (
 
 ALTER TABLE signal_corroborations ADD COLUMN IF NOT EXISTS action_nullifier TEXT;
 ALTER TABLE signal_corroborations ADD COLUMN IF NOT EXISTS actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1));
+DO $$
+BEGIN
+    ALTER TABLE signal_corroborations
+        DROP CONSTRAINT IF EXISTS signal_corroborations_corroborator_type_check;
+    ALTER TABLE signal_corroborations
+        ADD CONSTRAINT signal_corroborations_corroborator_type_check
+        CHECK (corroborator_type IN ('citizen', 'community_org', 'mediated_institutional'));
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_corroborations_signal ON signal_corroborations(signal_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_corroborations_signal_nullifier
@@ -432,11 +467,14 @@ CREATE TABLE IF NOT EXISTS authority_events (
     community_org_id TEXT REFERENCES community_orgs(id) ON DELETE RESTRICT,
     event_kind TEXT NOT NULL CHECK (
         event_kind IN (
+            'mediated_intake',
             'dossier_generated',
             'dispatched_external',
             'authority_response',
             'response_contested_by_community',
             'community_resolution_confirmed',
+            'signal_reopened',
+            'author_retracted',
             'escalated'
         )
     ),
@@ -457,6 +495,26 @@ BEGIN
     ALTER TABLE authority_events
         ADD CONSTRAINT authority_events_response_kind_check
         CHECK (response_kind IN ('protocol_only', 'substantive_response'));
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    ALTER TABLE authority_events
+        DROP CONSTRAINT IF EXISTS authority_events_event_kind_check;
+    ALTER TABLE authority_events
+        ADD CONSTRAINT authority_events_event_kind_check
+        CHECK (event_kind IN (
+            'mediated_intake',
+            'dossier_generated',
+            'dispatched_external',
+            'authority_response',
+            'response_contested_by_community',
+            'community_resolution_confirmed',
+            'signal_reopened',
+            'author_retracted',
+            'escalated'
+        ));
 EXCEPTION
     WHEN duplicate_object THEN NULL;
 END $$;
@@ -540,7 +598,7 @@ CREATE TABLE IF NOT EXISTS consumed_capabilities (
 CREATE TABLE IF NOT EXISTS signal_community_attestations (
     id TEXT PRIMARY KEY,
     signal_id TEXT NOT NULL REFERENCES algedonic_signals(id) ON DELETE CASCADE,
-    action_kind TEXT NOT NULL CHECK (action_kind IN ('contest', 'confirm_resolution')),
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('contest', 'confirm_resolution', 'reopen')),
     contested_authority_id TEXT,
     actor_pubkey_hex TEXT NOT NULL,
     actor_signature_hex TEXT NOT NULL,
@@ -554,6 +612,16 @@ CREATE TABLE IF NOT EXISTS signal_community_attestations (
 
 ALTER TABLE signal_community_attestations ADD COLUMN IF NOT EXISTS action_nullifier TEXT;
 ALTER TABLE signal_community_attestations ADD COLUMN IF NOT EXISTS actor_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (actor_pep_declared IN (0, 1));
+DO $$
+BEGIN
+    ALTER TABLE signal_community_attestations
+        DROP CONSTRAINT IF EXISTS signal_community_attestations_action_kind_check;
+    ALTER TABLE signal_community_attestations
+        ADD CONSTRAINT signal_community_attestations_action_kind_check
+        CHECK (action_kind IN ('contest', 'confirm_resolution', 'reopen'));
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_signal_attestations_signal
     ON signal_community_attestations(signal_id, action_kind);

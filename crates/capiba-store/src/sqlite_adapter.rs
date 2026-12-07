@@ -13,11 +13,16 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::algedonia_repo::{
-    CommunityAttestationInput, CommunityAttestationReceipt, SignalDetailOut, SignalReceiptOut,
-    SignalSummaryOut, SubmitSignalInput, confirm_community_resolution, contest_authority_response,
-    corroborate_signal_full, escalate_overdue_signal, generate_verifiable_dossier,
-    get_signal_detail, list_signals, list_signals_page, record_authority_response, submit_community_attestation,
-    submit_signal,
+    CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
+    MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
+    ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
+    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput, commit_reopen_resolved_signal,
+    confirm_community_resolution, contest_authority_response, corroborate_signal_full,
+    escalate_overdue_signal, generate_verifiable_dossier, get_mediated_entity_profile,
+    get_signal_detail, list_signals, list_signals_page, precheck_reopen_signal,
+    record_authority_response, record_reopen_attestation_only, retract_signal,
+    submit_community_attestation, submit_mediated_signal, submit_signal,
+    sweep_overdue_response_reviews,
 };
 use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
@@ -1308,7 +1313,9 @@ impl SignalStorePort for SqliteCivicStore {
             .map(str::to_owned);
         Box::pin(self.run_read(move |conn| {
             let scope_tid = scope.as_deref();
-            let cutoff_iso = (chrono::Utc::now() - chrono::Duration::days(365))
+            let now_utc = chrono::Utc::now();
+            let now_iso = now_utc.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+            let cutoff_iso = (now_utc - chrono::Duration::days(365))
                 .format("%Y-%m-%dT%H:%M:%S+00:00")
                 .to_string();
             let response_latencies: Vec<(String, String)> = if let Some(tid) = scope_tid {
@@ -1375,18 +1382,24 @@ impl SignalStorePort for SqliteCivicStore {
                     "SELECT severity, policy_domain_code, sla_due_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
-                       AND trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')"
+                       AND (
+                           trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review', 'mediated_institutional', 'retracted')
+                           OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < ?2)
+                       )"
                 );
                 conn.prepare(&sql)?
-                    .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .query_map(rusqlite::params![tid, now_iso.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 conn.prepare(
                     "SELECT severity, policy_domain_code, sla_due_at
                      FROM algedonic_signals
-                     WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review')",
+                     WHERE trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'response_under_review', 'mediated_institutional', 'retracted')
+                        OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < ?1)",
                 )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([now_iso.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?
             };
 
@@ -1395,7 +1408,7 @@ impl SignalStorePort for SqliteCivicStore {
                     let sql = format!(
                         "SELECT
                             COALESCE(SUM(CASE
-                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'retracted')
                                   AND (
                                       s.trust_tier = 'escalated'
                                       OR EXISTS (
@@ -1414,7 +1427,7 @@ impl SignalStorePort for SqliteCivicStore {
                             COUNT(*)
                          FROM algedonic_signals s
                          WHERE s.territory_id IN ({TERRITORY_SUBTREE_SQL})
-                           AND s.trust_tier != 'flagged_anomaly'
+                           AND s.trust_tier NOT IN ('flagged_anomaly', 'retracted')
                            AND s.created_at >= ?2"
                     );
                     conn.prepare(&sql)?.query_row(
@@ -1425,7 +1438,7 @@ impl SignalStorePort for SqliteCivicStore {
                     conn.prepare(
                         "SELECT
                             COALESCE(SUM(CASE
-                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly')
+                                WHEN s.trust_tier NOT IN ('resolved_confirmed', 'flagged_anomaly', 'retracted')
                                   AND (
                                       s.trust_tier = 'escalated'
                                       OR EXISTS (
@@ -1443,7 +1456,7 @@ impl SignalStorePort for SqliteCivicStore {
                                 THEN 1 ELSE 0 END), 0),
                             COUNT(*)
                          FROM algedonic_signals s
-                         WHERE s.trust_tier != 'flagged_anomaly'
+                         WHERE s.trust_tier NOT IN ('flagged_anomaly', 'retracted')
                            AND s.created_at >= ?1",
                     )?
                     .query_row([cutoff_iso.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1454,20 +1467,24 @@ impl SignalStorePort for SqliteCivicStore {
                     "SELECT created_at
                      FROM algedonic_signals
                      WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
-                       AND trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                       AND (
+                           trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated', 'reopened')
+                           OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < ?2)
+                       )
                      ORDER BY created_at ASC LIMIT 2000"
                 );
                 conn.prepare(&sql)?
-                    .query_map([tid], |r| r.get(0))?
+                    .query_map(rusqlite::params![tid, now_iso.as_str()], |r| r.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 conn.prepare(
                     "SELECT created_at
                      FROM algedonic_signals
-                     WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated')
+                     WHERE trust_tier IN ('corroborated', 'alert_ready', 'dispatched', 'escalated', 'reopened')
+                        OR (trust_tier = 'response_under_review' AND sla_due_at IS NOT NULL AND sla_due_at < ?1)
                      ORDER BY created_at ASC LIMIT 2000",
                 )?
-                .query_map([], |r| r.get(0))?
+                .query_map([now_iso.as_str()], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?
             };
 
@@ -1481,6 +1498,109 @@ impl SignalStorePort for SqliteCivicStore {
                     .unwrap_or(0),
                 corroborated_open_created_at,
             })
+        }))
+    }
+
+    fn get_mediated_entity_profile<'a>(
+        &'a self,
+        entity_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<MediatedEntityProfileOut>>> {
+        let eid = entity_id.to_owned();
+        Box::pin(self.run_read(move |conn| get_mediated_entity_profile(conn, &eid)))
+    }
+
+    fn submit_mediated_signal<'a>(
+        &'a self,
+        input: &'a MediatedSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let receipt = submit_mediated_signal(conn, &inp, None)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &receipt.signal_id, false)?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn precheck_reopen_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenPrecheckOut>> {
+        let inp = input.clone();
+        Box::pin(self.run_read(move |conn| precheck_reopen_signal(conn, &inp)))
+    }
+
+    fn record_reopen_attestation_only<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>> {
+        let inp = input.clone();
+        Box::pin(self.run_write(move |conn| record_reopen_attestation_only(conn, &inp)))
+    }
+
+    fn commit_reopen_resolved_signal<'a>(
+        &'a self,
+        input: &'a ReopenSignalInput,
+        reopen_log_seq: u64,
+        reopen_seal_hash: &'a str,
+        prior_control_seq: u64,
+        escrow_deposit: u64,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<ReopenSignalReceipt>> {
+        let inp = input.clone();
+        let seal = reopen_seal_hash.to_owned();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let receipt = commit_reopen_resolved_signal(
+                conn,
+                &inp,
+                reopen_log_seq,
+                &seal,
+                prior_control_seq,
+                escrow_deposit,
+            )?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &inp.signal_id, true)?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn retract_signal<'a>(
+        &'a self,
+        input: &'a RetractSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<RetractSignalReceipt>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let receipt = retract_signal(conn, &inp)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &inp.signal_id, false)?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn sweep_overdue_response_reviews<'a>(
+        &'a self,
+        territory_id: Option<&'a str>,
+        limit: usize,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<OverdueReviewSweepOut>> {
+        let scope = territory_id.map(str::to_owned);
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let out = sweep_overdue_response_reviews(conn, scope.as_deref(), limit)?;
+            if let Some(ref ctx) = ctx_opt {
+                for sid in &out.escalated_signal_ids {
+                    emit_signal_outbox_with_ctx(conn, ctx, sid, true)?;
+                }
+            }
+            Ok(out)
         }))
     }
 }
