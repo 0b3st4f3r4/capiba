@@ -9,13 +9,7 @@ use std::time::Duration;
 use capiba_core::sha256::{Sha256, hex_encode};
 use serde_json::Value;
 
-/// Constrói um `reqwest::Client` respeitando certificados CA institucionais/proxy padrão
-/// (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) sem nunca
-/// desabilitar validação TLS.
-pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)");
+fn apply_env_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     for var in [
         "SSL_CERT_FILE",
         "CURL_CA_BUNDLE",
@@ -33,6 +27,40 @@ pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::
                 builder = builder.add_root_certificate(cert);
             }
             break;
+        }
+    }
+    builder
+}
+
+/// Constrói um `reqwest::Client` respeitando certificados CA institucionais/proxy padrão
+/// (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) sem nunca
+/// desabilitar validação TLS.
+pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)");
+    apply_env_ca_roots(builder).build()
+}
+
+/// Variante de [`build_http_client`] com adição explícita de certificados intermediários DER
+/// confiáveis (ex.: RNP ICPEdu / GlobalSign para servidores com cadeia incompleta) e opção HTTP/1.1,
+/// mantendo verificação TLS estrita sempre ativa.
+pub fn build_http_client_with_extra_der(
+    timeout_secs: u64,
+    extra_der_certs: &[&[u8]],
+    http1_only: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = apply_env_ca_roots(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)"),
+    );
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    for der in extra_der_certs {
+        if let Ok(cert) = reqwest::Certificate::from_der(der) {
+            builder = builder.add_root_certificate(cert);
         }
     }
     builder.build()

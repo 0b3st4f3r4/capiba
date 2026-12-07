@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use capiba_etl::connectors::amendments::sync_transferegov_emendas_batch_db;
 use capiba_etl::connectors::ana_snisb::sync_ana_snisb_db;
 use capiba_etl::connectors::anatel::sync_anatel_db;
+use capiba_etl::connectors::aneel_decfec::sync_aneel_decfec_db;
 use capiba_etl::connectors::capag::sync_capag_db;
 use capiba_etl::connectors::cauc::sync_cauc_db;
 use capiba_etl::connectors::cgu_emendas::sync_cgu_emendas_db;
@@ -35,12 +36,14 @@ use capiba_etl::connectors::ibge_munic_sinisa_s2id::{
     sync_atlas_s2id_db, sync_ibge_munic_db, sync_isp_rj_db, sync_salic_db, sync_sinisa_2023_db,
 };
 use capiba_etl::connectors::inep::{import_inep_schools_csv_db, sync_inep_schools_db};
+use capiba_etl::connectors::inep_indicadores::sync_inep_indicadores_db;
 use capiba_etl::connectors::infodengue::sync_infodengue_db;
 use capiba_etl::connectors::ipca::sync_ipca_db;
 use capiba_etl::connectors::ipea_inpe::sync_ipea_inpe_db;
 use capiba_etl::connectors::mapas_culturais::{
     import_mapas_culturais_json_db, sync_mapas_culturais_db,
 };
+use capiba_etl::connectors::mte_lista_suja::sync_mte_lista_suja_db;
 use capiba_etl::connectors::oscs::sync_oscs_ipea_db;
 use capiba_etl::connectors::outcomes::sync_outcomes_batch_db;
 use capiba_etl::connectors::pncp::sync_pncp_and_qsa_with_limit_db;
@@ -52,6 +55,7 @@ use capiba_etl::connectors::siconfi::{
     sync_tesouro_transferencias_db,
 };
 use capiba_etl::connectors::sipia::sync_sipia_cts_db;
+use capiba_etl::connectors::srag_datasus::sync_srag_datasus_db;
 use capiba_etl::connectors::suas::sync_suas_mds_db;
 use capiba_etl::connectors::tce_captura::{
     sync_tce_ce_db, sync_tce_pe_db, sync_tce_rs_db, sync_tce_sp_db, sync_tcm_ba_db,
@@ -516,6 +520,10 @@ async fn main() {
     let mut sync_infodengue = false;
     let mut sync_cauc = false;
     let mut sync_snisb = false;
+    let mut sync_aneel_decfec = false;
+    let mut sync_mte_lista_suja = false;
+    let mut sync_inep_indicadores = false;
+    let mut sync_srag = false;
     let mut link_contract_facilities = false;
     let mut tse_years: Vec<i64> = Vec::new();
     let mut import_tse_cand: Option<PathBuf> = None;
@@ -615,6 +623,10 @@ async fn main() {
             "--sync-infodengue" => sync_infodengue = true,
             "--sync-cauc" => sync_cauc = true,
             "--sync-snisb" => sync_snisb = true,
+            "--sync-aneel-decfec" => sync_aneel_decfec = true,
+            "--sync-mte-lista-suja" => sync_mte_lista_suja = true,
+            "--sync-inep-indicadores" => sync_inep_indicadores = true,
+            "--sync-srag" => sync_srag = true,
             "--link-contract-facilities" => link_contract_facilities = true,
             "--sync-lakehouse" => sync_lakehouse_flag = true,
             "--lakehouse-dir" => lakehouse_dir_arg = args.next().map(PathBuf::from),
@@ -1460,6 +1472,58 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("Erro ao sincronizar ANA SNISB: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_aneel_decfec {
+        match sync_aneel_decfec_db(&db, city_uf.as_deref(), &tse_years, opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar ANEEL DEC/FEC: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_mte_lista_suja {
+        match sync_mte_lista_suja_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar MTE Lista Suja: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_inep_indicadores {
+        match sync_inep_indicadores_db(&db, city_uf.as_deref(), opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar INEP Indicadores Educacionais: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if sync_srag {
+        match sync_srag_datasus_db(&db, city_uf.as_deref(), &tse_years, opts.online).await {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                return;
+            }
+            Err(err) => {
+                eprintln!("Erro ao sincronizar OpenDataSUS SRAG: {err}");
                 std::process::exit(1);
             }
         }

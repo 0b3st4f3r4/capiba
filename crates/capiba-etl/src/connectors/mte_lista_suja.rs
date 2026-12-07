@@ -1,0 +1,644 @@
+#![forbid(unsafe_code)]
+
+//! Conector Oficial MTE — Cadastro de Empregadores ("Lista Suja" do Trabalho Análogo
+//! à Escravidão, Onda 5B-2 / 6B-2, Zero-PII).
+//!
+//! Política estrita **Zero-PII**:
+//! - A coluna `Empregador` e CPFs (11 dígitos) **nunca** são armazenados no banco ou em `metadata_json`;
+//! - Apenas CNPJs completos de 14 dígitos (Pessoa Jurídica) cruzam com `contractors.cnpj`;
+//! - O município é extraído de `Estabelecimento` (`..., CIDADE/UF`) e agregado em contadores
+//!   municipais (`mte_lista_suja_empregadores_total`, `mte_lista_suja_empregadores_pj`,
+//!   `mte_lista_suja_trabalhadores_resgatados`), emitindo `measured_zero` somente quando
+//!   a taxa de não-pareamento é <= 10%.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use capiba_core::cpf::normalize_pt_ascii;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
+use chrono::{Datelike, Utc};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::common::csv::{decode_cp1252_line, detect_csv_delimiter, normalize_header_key, parse_delimited_line};
+use crate::common::hash::{sha256_file, sha256_hex};
+use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
+use crate::common::{checked_scale_metric_x10000, merge_json_objects, normalize_iso_date};
+
+pub const MTE_LISTA_SUJA_CSV_URL: &str =
+    "https://www.gov.br/trabalho-e-emprego/pt-br/assuntos/inspecao-do-trabalho/areas-de-atuacao/cadastro_de_empregadores.csv";
+pub const MTE_LISTA_SUJA_SOURCE_CODE: &str = "mte_lista_suja";
+pub const MTE_LISTA_SUJA_SOURCE_NAME: &str =
+    "MTE — Cadastro de Empregadores (Lista Suja Oficial, Zero-PII)";
+
+const INDICATOR_UPSERT_SQL: &str = "INSERT INTO territory_indicators (
+        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+        source_name, source_url, is_provisional, reference_period, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+        metric_value_x10000 = EXCLUDED.metric_value_x10000,
+        unit = EXCLUDED.unit,
+        source_url = EXCLUDED.source_url,
+        is_provisional = 0,
+        reference_period = EXCLUDED.reference_period,
+        updated_at = EXCLUDED.updated_at";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MteCleanRow {
+    pub uf: String,
+    pub cnpj_14: Option<String>,
+    pub municipio_candidates: Vec<String>,
+    pub workers_rescued: i64,
+    pub fiscal_action_year: Option<i64>,
+    pub inclusion_iso: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MteListaSujaSyncReport {
+    pub status: String,
+    pub source_url: String,
+    pub payload_sha256: String,
+    pub rows_parsed: usize,
+    pub pj_rows: usize,
+    pub pf_redacted_rows: usize,
+    pub unmatched_municipalities: usize,
+    pub municipalities_ingested: usize,
+    pub municipalities_measured_zero: usize,
+    pub municipalities_unavailable: usize,
+    pub contractors_crossed: usize,
+    pub indicators_upserted: usize,
+    pub detail: String,
+}
+
+/// Extrai candidatos ordenados de nome de município a partir do endereço `Estabelecimento`
+/// (ex.: `"AV. X, APTO 14, NOSSA SENHORA DO Ó, IPOJUCA/ PE"` -> `["ipojuca"]`).
+pub(crate) fn extract_mun_candidates(estabelecimento: &str, uf: &str) -> Vec<String> {
+    let trimmed = estabelecimento.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let uf_up = uf.trim().to_ascii_uppercase();
+    // Localiza a última barra `/` seguida pela sigla da UF (tolerando espaços como `"IPOJUCA/ PE"`).
+    let before_uf = if let Some(slash) = trimmed.rfind('/') {
+        let after = trimmed[slash + 1..].trim().to_ascii_uppercase();
+        if after.starts_with(&uf_up) || after.is_empty() {
+            trimmed[..slash].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let clean = before_uf.trim_end_matches(['.', ',', '-', ' ']);
+    let mut cands = Vec::new();
+    if let Some(comma_tail) = clean.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+        cands.push(normalize_pt_ascii(comma_tail));
+        if let Some(dash_tail) = comma_tail.rsplit(" - ").next().map(str::trim).filter(|s| !s.is_empty()) {
+            let n = normalize_pt_ascii(dash_tail);
+            if !cands.contains(&n) {
+                cands.push(n);
+            }
+        }
+    }
+    let full_norm = normalize_pt_ascii(clean);
+    if !full_norm.is_empty() && !cands.contains(&full_norm) {
+        cands.push(full_norm);
+    }
+    cands
+}
+
+pub(crate) fn parse_mte_lista_suja_csv(bytes: &[u8]) -> StoreResult<Vec<MteCleanRow>> {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    let Some(hdr_raw) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    let hdr_line = decode_cp1252_line(hdr_raw);
+    let delim = detect_csv_delimiter(&hdr_line);
+    let headers: Vec<String> = parse_delimited_line(&hdr_line, delim)
+        .into_iter()
+        .map(|h| normalize_header_key(&h))
+        .collect();
+
+    let i_uf = headers
+        .iter()
+        .position(|h| h == "uf")
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna UF ausente no CSV MTE Lista Suja.")))?;
+    let i_doc = headers
+        .iter()
+        .position(|h| h == "cnpj/cpf" || h == "cnpj_cpf" || h == "cnpjcpf" || (h.contains("cnpj") && h.contains("cpf")))
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna CNPJ/CPF ausente no CSV MTE Lista Suja.")))?;
+    let i_est = headers
+        .iter()
+        .position(|h| h == "estabelecimento")
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna Estabelecimento ausente no CSV MTE Lista Suja.")))?;
+    let i_trab = headers
+        .iter()
+        .position(|h| h.starts_with("trabalhadores"))
+        .ok_or_else(|| StoreError::BadRequest(String::from("Coluna Trabalhadores envolvidos ausente no CSV MTE Lista Suja.")))?;
+    let i_ano = headers
+        .iter()
+        .position(|h| h.starts_with("ano_da_acao"));
+    let i_inc = headers
+        .iter()
+        .position(|h| h.starts_with("inclusao"));
+
+    let mut out = Vec::new();
+    for raw in lines {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = decode_cp1252_line(raw);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(&line, delim);
+        let uf = cols
+            .get(i_uf)
+            .map(|s| s.trim().trim_matches('"').to_ascii_uppercase())
+            .unwrap_or_default();
+        if uf.len() != 2 {
+            continue;
+        }
+        let doc_digits: String = cols
+            .get(i_doc)
+            .map(|s| s.chars().filter(char::is_ascii_digit).collect())
+            .unwrap_or_default();
+        // Zero-PII: preserva estritamente CNPJs PJ (14 dígitos); CPFs nunca são guardados.
+        let cnpj_14 = (doc_digits.len() == 14).then_some(doc_digits);
+
+        let est = cols.get(i_est).map(|s| s.trim().trim_matches('"')).unwrap_or("");
+        let workers = cols
+            .get(i_trab)
+            .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let ano = i_ano
+            .and_then(|idx| cols.get(idx))
+            .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok());
+        let inclusion_iso = i_inc
+            .and_then(|idx| cols.get(idx))
+            .and_then(|s| normalize_iso_date(s.trim().trim_matches('"')));
+
+        out.push(MteCleanRow {
+            uf: uf.clone(),
+            cnpj_14,
+            municipio_candidates: extract_mun_candidates(est, &uf),
+            workers_rescued: workers,
+            fiscal_action_year: ano,
+            inclusion_iso,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default)]
+struct MteMunAgg {
+    empregadores_total: i64,
+    empregadores_pj: i64,
+    workers_rescued: i64,
+}
+
+#[derive(Debug, Clone)]
+struct MteContractorHit<'a> {
+    cnpj: &'a str,
+    ano_acao_fiscal: Option<i64>,
+    workers_rescued: i64,
+    data_inclusao: Option<&'a str>,
+}
+
+pub(crate) fn persist_mte_lista_suja_rows_db(
+    db: &CivicSqlDb,
+    rows: &[MteCleanRow],
+    uf_filter: Option<&str>,
+    payload_sha256: &str,
+) -> StoreResult<MteListaSujaSyncReport> {
+    let norm_uf = uf_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let terr_rows = db.query_rows(
+        "SELECT id, name, COALESCE(parent_id, '')
+         FROM territories
+         WHERE level = 'municipality'",
+        &[],
+    )?;
+    let mut lookup: HashMap<(String, String), String> = HashMap::with_capacity(terr_rows.len() * 2);
+    let mut scoped_tids = Vec::new();
+    for r in terr_rows {
+        let tid = r.get_string(0)?;
+        let name = r.get_string(1)?;
+        let parent_id = r.get_string(2)?;
+        let uf = parent_id
+            .strip_prefix("br-")
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if uf.len() != 2 {
+            continue;
+        }
+        if let Some(ref req) = norm_uf
+            && &uf != req
+        {
+            continue;
+        }
+        scoped_tids.push(tid.clone());
+        let n1 = normalize_pt_ascii(&name);
+        lookup.insert((uf.clone(), n1.clone()), tid.clone());
+        lookup.entry((uf, n1.replace('-', " "))).or_insert(tid);
+    }
+    scoped_tids.sort();
+    scoped_tids.dedup();
+
+    let latest_inclusion = rows
+        .iter()
+        .filter_map(|r| r.inclusion_iso.as_deref())
+        .max()
+        .map(str::to_owned);
+    let current_year = i64::from(Utc::now().year());
+    let ref_year = latest_inclusion
+        .as_deref()
+        .and_then(|d| d.get(..4))
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(current_year);
+    let ref_period = latest_inclusion.unwrap_or_else(|| ref_year.to_string());
+
+    let mut by_tid: BTreeMap<String, MteMunAgg> = BTreeMap::new();
+    let mut pj_hits: HashMap<String, MteContractorHit<'_>> = HashMap::new();
+    let mut scoped_rows = 0_usize;
+    let mut pj_rows = 0_usize;
+    let mut pf_rows = 0_usize;
+    let mut unmatched_muns = 0_usize;
+
+    for row in rows {
+        if let Some(ref req) = norm_uf
+            && &row.uf != req
+        {
+            continue;
+        }
+        scoped_rows += 1;
+        if let Some(ref cnpj) = row.cnpj_14 {
+            pj_rows += 1;
+            pj_hits.insert(
+                cnpj.clone(),
+                MteContractorHit {
+                    cnpj: cnpj.as_str(),
+                    ano_acao_fiscal: row.fiscal_action_year,
+                    workers_rescued: row.workers_rescued,
+                    data_inclusao: row.inclusion_iso.as_deref(),
+                },
+            );
+        } else {
+            pf_rows += 1;
+        }
+
+        let tid_opt = row.municipio_candidates.iter().find_map(|cand| {
+            lookup
+                .get(&(row.uf.clone(), cand.clone()))
+                .or_else(|| lookup.get(&(row.uf.clone(), cand.replace('-', " "))))
+        });
+        let Some(tid) = tid_opt else {
+            unmatched_muns += 1;
+            continue;
+        };
+        let e = by_tid.entry(tid.clone()).or_default();
+        e.empregadores_total += 1;
+        if row.cnpj_14.is_some() {
+            e.empregadores_pj += 1;
+        }
+        e.workers_rescued += row.workers_rescued;
+    }
+
+    let allow_measured_zero = scoped_rows > 0 && unmatched_muns * 10 <= scoped_rows;
+    let now = utc_now_iso();
+    let mut muns_ingested = 0_usize;
+    let mut muns_zero = 0_usize;
+    let mut muns_unavail = 0_usize;
+    let mut contractors_crossed = 0_usize;
+    let mut indicators_upserted = 0_usize;
+
+    // Carrega contratadas PJ que coincidem com a Lista Suja.
+    let mut contractor_rows: Vec<(String, String, String)> = Vec::new();
+    if !pj_hits.is_empty() {
+        let rows_c = db.query_rows(
+            "SELECT id, cnpj, COALESCE(metadata_json, '{}') FROM contractors WHERE cnpj IS NOT NULL",
+            &[],
+        )?;
+        for r in rows_c {
+            let cid = r.get_string(0)?;
+            let cnpj_raw = r.get_string(1)?;
+            let meta = r.get_string(2)?;
+            let digits: String = cnpj_raw.chars().filter(char::is_ascii_digit).collect();
+            if pj_hits.contains_key(&digits) {
+                contractor_rows.push((cid, digits, meta));
+            }
+        }
+    }
+
+    db.in_transaction(|tx| {
+        for (cid, digits, existing_meta) in &contractor_rows {
+            if let Some(hit) = pj_hits.get(digits) {
+                let overlay = json!({
+                    "mte_lista_suja": {
+                        "ativo": true,
+                        "cnpj": hit.cnpj,
+                        "ano_acao_fiscal": hit.ano_acao_fiscal,
+                        "trabalhadores_envolvidos": hit.workers_rescued,
+                        "data_inclusao": hit.data_inclusao,
+                        "payload_sha256": payload_sha256,
+                        "checked_at": now,
+                    }
+                })
+                .to_string();
+                let merged = merge_json_objects(existing_meta, &overlay);
+                tx.execute(
+                    "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
+                    &[SqlParam::from(merged), SqlParam::from(cid)],
+                )?;
+                contractors_crossed += 1;
+            }
+        }
+
+        for tid in &scoped_tids {
+            if let Some(agg) = by_tid.get(tid) {
+                muns_ingested += 1;
+                for (key, val, unit) in [
+                    ("mte_lista_suja_empregadores_total", agg.empregadores_total, "empregadores"),
+                    ("mte_lista_suja_empregadores_pj", agg.empregadores_pj, "empregadores"),
+                    ("mte_lista_suja_trabalhadores_resgatados", agg.workers_rescued, "trabalhadores"),
+                ] {
+                    if let Some(scaled) = checked_scale_metric_x10000(val as f64) {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(key),
+                                SqlParam::Int(scaled),
+                                SqlParam::from(unit),
+                                SqlParam::Int(ref_year),
+                                SqlParam::from(MTE_LISTA_SUJA_SOURCE_NAME),
+                                SqlParam::from(MTE_LISTA_SUJA_CSV_URL),
+                                SqlParam::from(&ref_period),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
+                }
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(rows.len() as i64),
+                    is_truncated: false,
+                    reference_period: Some(&ref_period),
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    MTE_LISTA_SUJA_SOURCE_CODE,
+                    MTE_LISTA_SUJA_SOURCE_NAME,
+                    "ingested",
+                    Some(ref_year),
+                    agg.empregadores_total,
+                    Some(payload_sha256),
+                    Some(MTE_LISTA_SUJA_CSV_URL),
+                    "Empregadores ativos na Lista Suja MTE agregados por município (Zero-PII).",
+                    &now,
+                    &meta,
+                )?;
+            } else if allow_measured_zero {
+                muns_zero += 1;
+                for (key, unit) in [
+                    ("mte_lista_suja_empregadores_total", "empregadores"),
+                    ("mte_lista_suja_trabalhadores_resgatados", "trabalhadores"),
+                ] {
+                    tx.execute(
+                        INDICATOR_UPSERT_SQL,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from(key),
+                            SqlParam::Int(0),
+                            SqlParam::from(unit),
+                            SqlParam::Int(ref_year),
+                            SqlParam::from(MTE_LISTA_SUJA_SOURCE_NAME),
+                            SqlParam::from(MTE_LISTA_SUJA_CSV_URL),
+                            SqlParam::from(&ref_period),
+                            SqlParam::from(&now),
+                        ],
+                    )?;
+                    indicators_upserted += 1;
+                }
+                let meta = ProvenanceMeta {
+                    source_total_records: Some(rows.len() as i64),
+                    is_truncated: false,
+                    reference_period: Some(&ref_period),
+                    is_provisional: false,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    MTE_LISTA_SUJA_SOURCE_CODE,
+                    MTE_LISTA_SUJA_SOURCE_NAME,
+                    "measured_zero",
+                    Some(ref_year),
+                    0,
+                    Some(payload_sha256),
+                    Some(MTE_LISTA_SUJA_CSV_URL),
+                    "Zero empregadores na Lista Suja MTE para o município (arquivo oficial completo).",
+                    &now,
+                    &meta,
+                )?;
+            } else {
+                muns_unavail += 1;
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    MTE_LISTA_SUJA_SOURCE_CODE,
+                    MTE_LISTA_SUJA_SOURCE_NAME,
+                    "source_unavailable",
+                    Some(ref_year),
+                    0,
+                    Some(payload_sha256),
+                    Some(MTE_LISTA_SUJA_CSV_URL),
+                    "Taxa de não-pareamento > 10% no cadastro MTE; bloqueio de zero medido falso.",
+                    &now,
+                    &ProvenanceMeta::default(),
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok(MteListaSujaSyncReport {
+        status: String::from("ingested"),
+        source_url: String::from(MTE_LISTA_SUJA_CSV_URL),
+        payload_sha256: payload_sha256.to_owned(),
+        rows_parsed: scoped_rows,
+        pj_rows,
+        pf_redacted_rows: pf_rows,
+        unmatched_municipalities: unmatched_muns,
+        municipalities_ingested: muns_ingested,
+        municipalities_measured_zero: muns_zero,
+        municipalities_unavailable: muns_unavail,
+        contractors_crossed,
+        indicators_upserted,
+        detail: format!(
+            "MTE Lista Suja ({}): {} linhas ({} PJ / {} PF anonimizadas, unmatched={}): {} muns com registros, {} zero medido, {} contratadas PJ cruzadas.",
+            ref_period,
+            scoped_rows,
+            pj_rows,
+            pf_rows,
+            unmatched_muns,
+            muns_ingested,
+            muns_zero,
+            contractors_crossed
+        ),
+    })
+}
+
+pub async fn sync_mte_lista_suja_db(
+    db: &CivicSqlDb,
+    uf_filter: Option<&str>,
+    online: bool,
+) -> StoreResult<MteListaSujaSyncReport> {
+    let cache_dir = source_cache_dir(Path::new("data/raw"), "mte");
+    let csv_path = cache_dir.join("cadastro_de_empregadores.csv");
+
+    if online {
+        let client = build_http_client(60)
+            .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP MTE: {e}")))?;
+        stream_download_to_cache(&client, &[MTE_LISTA_SUJA_CSV_URL], &csv_path)
+            .await
+            .map_err(StoreError::BadRequest)?;
+    } else if !csv_path.exists() {
+        return Ok(MteListaSujaSyncReport {
+            status: String::from("source_unavailable"),
+            source_url: String::from(MTE_LISTA_SUJA_CSV_URL),
+            payload_sha256: String::new(),
+            rows_parsed: 0,
+            pj_rows: 0,
+            pf_redacted_rows: 0,
+            unmatched_municipalities: 0,
+            municipalities_ingested: 0,
+            municipalities_measured_zero: 0,
+            municipalities_unavailable: 0,
+            contractors_crossed: 0,
+            indicators_upserted: 0,
+            detail: String::from("Cache local da Lista Suja MTE ausente no modo offline."),
+        });
+    }
+
+    let bytes = std::fs::read(&csv_path)
+        .map_err(|e| StoreError::BadRequest(format!("Falha ao ler {}: {e}", csv_path.display())))?;
+    let sha = sha256_file(&csv_path).unwrap_or_else(|_| sha256_hex(&bytes));
+    let rows = parse_mte_lista_suja_csv(&bytes)?;
+    persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_zero_pii_and_parses_spaced_uf_addresses() {
+        let cands = extract_mun_candidates(
+            "AV. MANOEL GOMES DA SILVA, 282, APTO 14, NOSSA SENHORA DO Ó, IPOJUCA/ PE",
+            "PE",
+        );
+        assert_eq!(cands.first().map(String::as_str), Some("ipojuca"));
+        let csv = "ID;Ano da ação fiscal;UF;Empregador;CNPJ/CPF;Estabelecimento;Trabalhadores envolvidos;CNAE;Decisão administrativa de procedência;Inclusão no Cadastro de Empregadores\r\n\
+            1;2024;PE;FULANO PF SECRETO;123.456.789-01;SITIO X, ZONA RURAL, IPOJUCA/ PE;4;0111-3/01;15/05/2025;06/10/2025\r\n\
+            2;2024;PE;EMPRESA ALFA LTDA;10.835.932/0001-08;RUA Y, CENTRO, RECIFE/PE;7;4120-4/00;10/01/2025;06/10/2025\r\n";
+        let rows = parse_mte_lista_suja_csv(csv.as_bytes()).expect("parse mte");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].cnpj_14.is_none());
+        assert_eq!(rows[1].cnpj_14.as_deref(), Some("10835932000108"));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-ipojuca', 'br-pe', 'municipality', 'Ipojuca', '2607208', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at)
+                 VALUES ('c1', '10835932000108', 'EMPRESA ALFA LTDA', 'PNCP', '{}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_mte_lista_suja_rows_db(&db, &rows, Some("PE"), "cafebabe").expect("persist");
+        assert_eq!(rep.municipalities_ingested, 2);
+        assert_eq!(rep.municipalities_measured_zero, 1);
+        assert_eq!(rep.contractors_crossed, 1);
+
+        let ipo_emp = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-ipojuca' AND metric_key='mte_lista_suja_empregadores_total'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(ipo_emp, 10_000);
+
+        let olinda_st = db
+            .query_opt(
+                "SELECT status FROM territory_data_provenance WHERE territory_id='br-pe-olinda' AND source_code='mte_lista_suja'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(olinda_st, "measured_zero");
+
+        // Garante Zero-PII: nome PF "FULANO PF SECRETO" jamais aparece no banco.
+        let c_meta = db
+            .query_opt("SELECT metadata_json FROM contractors WHERE id='c1'", &[])
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert!(c_meta.contains("mte_lista_suja"));
+        assert!(!c_meta.contains("FULANO"));
+    }
+
+    #[test]
+    fn blocks_measured_zero_when_unmatched_exceeds_ten_percent() {
+        let csv = "ID;UF;Estabelecimento;CNPJ/CPF;Trabalhadores envolvidos\n\
+            1;PE;RUA X, CIDADE DESCONHECIDA/PE;;3\n";
+        let rows = parse_mte_lista_suja_csv(csv.as_bytes()).expect("parse");
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rep = persist_mte_lista_suja_rows_db(&db, &rows, Some("PE"), "hash").expect("persist");
+        assert_eq!(rep.municipalities_measured_zero, 0);
+        assert_eq!(rep.municipalities_unavailable, 1);
+    }
+}
