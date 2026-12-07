@@ -58,6 +58,18 @@ pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "rgf_dcl_rcl_pct",
     "siconfi_dca_caixa_equivalentes_brl",
     "siconfi_dca_passivo_circulante_brl",
+    "adh_gini",
+    "adh_idhm",
+    "populacao_quilombola",
+    "populacao_quilombola_pct",
+    "populacao_indigena",
+    "populacao_indigena_pct",
+    "favelas_comunidades_urbanas_qtd",
+    "mte_lista_suja_empregadores_total",
+    "mte_lista_suja_trabalhadores_resgatados",
+    "tse_eleitos_mulheres_pct",
+    "tse_eleitos_negros_indigenas_pct",
+    "tse_doadores_pj_hhi",
 ];
 
 pub(crate) fn cents_to_brl(cents: i64) -> f64 {
@@ -214,6 +226,24 @@ pub struct OfficialOutcomeIndicatorsOut {
     pub indicator_vintages: BTreeMap<String, IndicatorVintageOut>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerritorialEquityContextOut {
+    pub adh_gini: Option<f64>,
+    pub adh_idhm: Option<f64>,
+    pub quilombola_population_n: Option<i64>,
+    pub quilombola_population_pct: Option<f64>,
+    pub indigenous_population_n: Option<i64>,
+    pub indigenous_population_pct: Option<f64>,
+    pub favelas_urban_communities_n: Option<i64>,
+    pub mte_dirty_list_employers_n: Option<i64>,
+    pub mte_rescued_workers_n: Option<i64>,
+    pub elected_women_pct: Option<f64>,
+    pub elected_black_indigenous_pct: Option<f64>,
+    pub pj_donors_hhi_10000: Option<i64>,
+    #[serde(default)]
+    pub equity_attention_markers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpistemicBlindSpotOut {
     pub warning: bool,
@@ -283,6 +313,8 @@ pub struct OfficialOutcomeIndexOut {
     pub governance_shortfall_ppm: Option<i64>,
     pub critical_vital_alert: bool,
     pub epistemic_blind_spot: Option<EpistemicBlindSpotOut>,
+    #[serde(default)]
+    pub territorial_equity: Option<TerritorialEquityContextOut>,
     pub zero_synthetic_policy: bool,
     pub indicators: OfficialOutcomeIndicatorsOut,
 }
@@ -1313,14 +1345,18 @@ pub(crate) fn assemble_official_outcome_bundle(
     };
 
     let score = compute_official_outcome_index(&core_input);
-    let epistemic_blind_spot = build_epistemic_blind_spot_from_counts(
-        inputs.blind_spot_signals_count,
-        inputs.blind_spot_facilities_count,
-        inputs.blind_spot_pop_total_x10000,
-        inputs.blind_spot_axis_b_ingested,
-        inputs.blind_spot_axis_b_truncated,
-        &score,
-        &inputs.prov,
+    let territorial_equity = build_territorial_equity_context(raw);
+    let epistemic_blind_spot = enrich_blind_spot_with_equity(
+        build_epistemic_blind_spot_from_counts(
+            inputs.blind_spot_signals_count,
+            inputs.blind_spot_facilities_count,
+            inputs.blind_spot_pop_total_x10000,
+            inputs.blind_spot_axis_b_ingested,
+            inputs.blind_spot_axis_b_truncated,
+            &score,
+            &inputs.prov,
+        ),
+        territorial_equity.as_ref(),
     );
 
     let mut low_stability_flags = Vec::new();
@@ -1529,6 +1565,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         governance_shortfall_ppm: score.governance_shortfall_ppm,
         critical_vital_alert: score.critical_vital_alert,
         epistemic_blind_spot,
+        territorial_equity,
         zero_synthetic_policy: true,
         indicators: OfficialOutcomeIndicatorsOut {
             ideb_early_years: x10000_to_f64(ideb_early_x10000),
@@ -1767,6 +1804,112 @@ pub fn evaluate_official_outcome_index(
         return Ok(None);
     }
     Ok(Some(compute_official_outcome_bundle(conn, tid)?.index))
+}
+
+fn build_territorial_equity_context(
+    raw: &BTreeMap<String, RawIndicatorValue>,
+) -> Option<TerritorialEquityContextOut> {
+    let val = |k: &str| raw.get(k).map(|r| r.value_x10000);
+    let to_ratio_opt = |k: &str| val(k).map(|v| round_2dp((v as f64) / 10_000.0));
+    let to_count_opt = |k: &str| val(k).map(|v| (v + 5_000) / 10_000);
+    let adh_gini = val("adh_gini").map(|v| ((v as f64) / 10_000.0 * 1000.0).round() / 1000.0);
+    let adh_idhm = val("adh_idhm").map(|v| ((v as f64) / 10_000.0 * 1000.0).round() / 1000.0);
+    let quilombola_population_n = to_count_opt("populacao_quilombola");
+    let quilombola_population_pct = to_ratio_opt("populacao_quilombola_pct");
+    let indigenous_population_n = to_count_opt("populacao_indigena");
+    let indigenous_population_pct = to_ratio_opt("populacao_indigena_pct");
+    let favelas_urban_communities_n = to_count_opt("favelas_comunidades_urbanas_qtd");
+    let mte_dirty_list_employers_n = to_count_opt("mte_lista_suja_empregadores_total");
+    let mte_rescued_workers_n = to_count_opt("mte_lista_suja_trabalhadores_resgatados");
+    let elected_women_pct = to_ratio_opt("tse_eleitos_mulheres_pct");
+    let elected_black_indigenous_pct = to_ratio_opt("tse_eleitos_negros_indigenas_pct");
+    let pj_donors_hhi_10000 = to_count_opt("tse_doadores_pj_hhi").map(|h| h.clamp(0, 10_000));
+
+    let any_present = adh_gini.is_some()
+        || adh_idhm.is_some()
+        || quilombola_population_n.is_some()
+        || quilombola_population_pct.is_some()
+        || indigenous_population_n.is_some()
+        || indigenous_population_pct.is_some()
+        || favelas_urban_communities_n.is_some()
+        || mte_dirty_list_employers_n.is_some()
+        || mte_rescued_workers_n.is_some()
+        || elected_women_pct.is_some()
+        || elected_black_indigenous_pct.is_some()
+        || pj_donors_hhi_10000.is_some();
+    if !any_present {
+        return None;
+    }
+
+    let mut markers = Vec::new();
+    if quilombola_population_n.is_some_and(|n| n > 0) {
+        markers.push(String::from("populacao_quilombola_presente"));
+    }
+    if indigenous_population_n.is_some_and(|n| n > 0) {
+        markers.push(String::from("populacao_indigena_presente"));
+    }
+    if favelas_urban_communities_n.is_some_and(|n| n > 0) {
+        markers.push(String::from("favelas_comunidades_urbanas_presentes"));
+    }
+    if adh_gini.is_some_and(|g| g >= 0.55) {
+        markers.push(String::from("alta_desigualdade_gini_ge_0_55"));
+    }
+    if adh_idhm.is_some_and(|i| i < 0.60) {
+        markers.push(String::from("idhm_baixo_lt_0_60"));
+    }
+    if mte_dirty_list_employers_n.is_some_and(|e| e > 0)
+        || mte_rescued_workers_n.is_some_and(|w| w > 0)
+    {
+        markers.push(String::from("mte_lista_suja_autuacoes"));
+    }
+
+    Some(TerritorialEquityContextOut {
+        adh_gini,
+        adh_idhm,
+        quilombola_population_n,
+        quilombola_population_pct,
+        indigenous_population_n,
+        indigenous_population_pct,
+        favelas_urban_communities_n,
+        mte_dirty_list_employers_n,
+        mte_rescued_workers_n,
+        elected_women_pct,
+        elected_black_indigenous_pct,
+        pj_donors_hhi_10000,
+        equity_attention_markers: markers,
+    })
+}
+
+fn enrich_blind_spot_with_equity(
+    blind_spot: Option<EpistemicBlindSpotOut>,
+    equity: Option<&TerritorialEquityContextOut>,
+) -> Option<EpistemicBlindSpotOut> {
+    let mut bs = blind_spot?;
+    let Some(eq) = equity else {
+        return Some(bs);
+    };
+    if eq.equity_attention_markers.is_empty() {
+        return Some(bs);
+    }
+    let extra = eq.equity_attention_markers.len() as u64;
+    bs.official_vulnerability_markers = bs.official_vulnerability_markers.saturating_add(extra);
+    let vuln_i64 = i64::try_from(bs.official_vulnerability_markers).unwrap_or(i64::MAX);
+    bs.structural_vulnerability_lower_bound = vuln_i64;
+    bs.chao2_total_lower_bound = vuln_i64;
+    if bs.signals_count == 0 {
+        bs.warning = true;
+        if bs.reason_code == "none" {
+            bs.reason_code = String::from("equity_vulnerability_zero_signals_blind_spot");
+            bs.label = String::from("Alerta de Ponto Cego Socioespacial (Zero Sinais Cívicos)");
+        }
+        bs.unobserved_lower_bound = vuln_i64.max(1);
+        let markers_str = eq.equity_attention_markers.join(", ");
+        bs.detail = format!(
+            "{} Marcadores de equidade/vulnerabilidade territorial ({extra}): {markers_str}.",
+            bs.detail
+        );
+    }
+    Some(bs)
 }
 
 #[cfg(test)]
@@ -2090,5 +2233,107 @@ mod tests {
         assert_eq!(fs.constitutional_transfers_to_rcl_pct, Some(45.0));
         assert_eq!(fs.emendas_pix_to_rcl_pct, Some(1.0));
         assert!(!fs.soft_budget_dependency_alert);
+    }
+
+    #[test]
+    fn territorial_equity_triggers_blind_spot_attention_without_mutating_triad() {
+        let mut base = BTreeMap::new();
+        base.insert(
+            String::from("populacao_total"),
+            RawIndicatorValue {
+                value_x10000: 250_000_000,
+                reference_year: 2022,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        base.insert(
+            String::from("taxa_mortalidade_infantil"),
+            RawIndicatorValue {
+                value_x10000: 120_000,
+                reference_year: 2024,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        base.insert(
+            String::from("ideb_anos_iniciais"),
+            RawIndicatorValue {
+                value_x10000: 62_000,
+                reference_year: 2023,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+
+        let mut with_equity = base.clone();
+        with_equity.insert(
+            String::from("populacao_quilombola"),
+            RawIndicatorValue {
+                value_x10000: 12_500_000, // 1250 pessoas
+                reference_year: 2022,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        with_equity.insert(
+            String::from("adh_idhm"),
+            RawIndicatorValue {
+                value_x10000: 5_400, // 0.54
+                reference_year: 2010,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        with_equity.insert(
+            String::from("tse_eleitos_mulheres_pct"),
+            RawIndicatorValue {
+                value_x10000: 333_333, // 33.33%
+                reference_year: 2024,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+
+        let mk_inputs = |raw| OfficialBundleInputs {
+            raw_indicators: raw,
+            cnes_count: 10,
+            school_count: 12,
+            cultural_count: 4,
+            blind_spot_signals_count: 0,
+            blind_spot_facilities_count: 20,
+            blind_spot_pop_total_x10000: Some(250_000_000),
+            blind_spot_axis_b_ingested: 1,
+            blind_spot_axis_b_truncated: 0,
+            ..Default::default()
+        };
+
+        let baseline = assemble_official_outcome_bundle(mk_inputs(base));
+        let enriched = assemble_official_outcome_bundle(mk_inputs(with_equity));
+
+        assert_eq!(baseline.index.s_vital_ppm, enriched.index.s_vital_ppm);
+        assert_eq!(baseline.index.s_epi_ppm, enriched.index.s_epi_ppm);
+        assert_eq!(baseline.index.s_gov_ppm, enriched.index.s_gov_ppm);
+        assert_eq!(baseline.index.final_score_ppm, enriched.index.final_score_ppm);
+
+        let eq = enriched
+            .index
+            .territorial_equity
+            .as_ref()
+            .expect("territorial_equity populated");
+        assert_eq!(eq.quilombola_population_n, Some(1250));
+        assert_eq!(eq.adh_idhm, Some(0.54));
+        assert_eq!(eq.elected_women_pct, Some(33.33));
+        assert!(eq.equity_attention_markers.contains(&String::from("populacao_quilombola_presente")));
+        assert!(eq.equity_attention_markers.contains(&String::from("idhm_baixo_lt_0_60")));
+
+        let bs = enriched
+            .index
+            .epistemic_blind_spot
+            .as_ref()
+            .expect("blind spot present");
+        assert!(bs.warning);
+        assert!(bs.official_vulnerability_markers >= 2);
+        assert_eq!(bs.reason_code, "equity_vulnerability_zero_signals_blind_spot");
     }
 }

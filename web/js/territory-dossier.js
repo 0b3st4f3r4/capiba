@@ -441,6 +441,25 @@ export async function loadTerritoryDossier(territoryId) {
               : ""
           }
           ${repLoad?.explanation ? `<p class="item-meta" style="margin-top:0.4rem;">${escapeHtml(repLoad.explanation)}</p>` : ""}
+          ${
+            repOi.territorial_equity
+              ? (() => {
+                  const eq = repOi.territorial_equity;
+                  return `<div class="chip-list" style="margin-top:0.45rem;" aria-label="Equidade territorial e representatividade (descritivo — fora de ranking)">
+                    <span class="badge badge-primary">Equidade &amp; Representatividade (descritivo — fora de ranking)</span>
+                    ${eq.adh_idhm != null ? `<span class="badge badge-muted">IDHM: ${escapeHtml(formatNumber(eq.adh_idhm))}</span>` : ""}
+                    ${eq.adh_gini != null ? `<span class="badge ${Number(eq.adh_gini) >= 0.55 ? "badge-gold" : "badge-muted"}">Gini: ${escapeHtml(formatNumber(eq.adh_gini))}</span>` : ""}
+                    ${eq.quilombola_population_n != null ? `<span class="badge badge-muted">Pop. Quilombola: ${escapeHtml(formatNumber(eq.quilombola_population_n))}</span>` : ""}
+                    ${eq.indigenous_population_n != null ? `<span class="badge badge-muted">Pop. Indígena: ${escapeHtml(formatNumber(eq.indigenous_population_n))}</span>` : ""}
+                    ${eq.favelas_urban_communities_n != null ? `<span class="badge badge-muted">Favelas/Comunidades: ${escapeHtml(formatNumber(eq.favelas_urban_communities_n))}</span>` : ""}
+                    ${eq.mte_dirty_list_employers_n != null || eq.mte_rescued_workers_n != null ? `<span class="badge ${Number(eq.mte_dirty_list_employers_n || 0) > 0 ? "badge-danger" : "badge-muted"}">Lista Suja MTE: ${escapeHtml(formatNumber(eq.mte_dirty_list_employers_n ?? 0))} emp. / ${escapeHtml(formatNumber(eq.mte_rescued_workers_n ?? 0))} resg.</span>` : ""}
+                    ${eq.elected_women_pct != null ? `<span class="badge badge-muted">Eleitas TSE: ${escapeHtml(formatNumber(eq.elected_women_pct))}%</span>` : ""}
+                    ${eq.elected_black_indigenous_pct != null ? `<span class="badge badge-muted">Eleitos Negros/Indígenas: ${escapeHtml(formatNumber(eq.elected_black_indigenous_pct))}%</span>` : ""}
+                    ${eq.pj_donors_hhi_10000 != null ? `<span class="badge ${Number(eq.pj_donors_hhi_10000) >= 2500 ? "badge-gold" : "badge-muted"}">HHI Doadores PJ: ${escapeHtml(formatNumber(eq.pj_donors_hhi_10000))}</span>` : ""}
+                  </div>`;
+                })()
+              : ""
+          }
         </div>
       `;
         })()

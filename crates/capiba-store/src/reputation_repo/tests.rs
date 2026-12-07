@@ -324,6 +324,7 @@
             governance_shortfall_ppm: Some(50_000),
             critical_vital_alert: false,
             epistemic_blind_spot: None,
+            territorial_equity: None,
             zero_synthetic_policy: true,
             indicators: OfficialOutcomeIndicatorsOut::default(),
         };
@@ -371,3 +372,51 @@
         assert!(sl.indicators.get("loa_authorized_real_per_capita_brl").is_some_and(|&v| v < 400.0));
         assert!(sl.v_struct_ppm.is_some_and(|vs| vs > 200_000));
     }
+
+#[test]
+fn mandate_profile_pairs_electoral_votes_amendments_and_idhm_rcl_without_pii() {
+    let tmp = std::env::temp_dir().join(format!("capiba_mandate_geo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("pub.db");
+    let conn = crate::db::open_connection(&db_path).expect("open db");
+    crate::db::init_schema(&conn).expect("init schema");
+    conn.execute_batch(
+        "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+            ('br-pe', NULL, 'state', 'Pernambuco', '2026-01-01T00:00:00Z'),
+            ('br-pe-mun1', 'br-pe', 'municipality', 'Recife', '2026-01-01T00:00:00Z'),
+            ('br-pe-mun2', 'br-pe', 'municipality', 'Caruaru', '2026-01-01T00:00:00Z');
+         INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at) VALUES
+            ('gab-dep-1', 'Gabinete Dep. Teste', 'legislative', 'parliamentary_office', 'federal', 1, 15, 1, '2026-01-01T00:00:00Z');
+         INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, party_acronym, term_start, status, election_year, term_status, created_at) VALUES
+            ('mand-dep-1', 'gab-dep-1', 'Deputada Teste Equity', 'Deputada Federal', 'PSB', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z');
+         INSERT INTO mandate_territory_votes (mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name) VALUES
+            ('mand-dep-1', 'br-pe-mun1', 2022, 40000, 120000, 'TSE'),
+            ('mand-dep-1', 'br-pe-mun2', 2022, 10000, 50000, 'TSE');
+         INSERT INTO parliamentary_amendments (id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at) VALUES
+            ('am-1', 'mand-dep-1', 'br-pe-mun1', 'saude', 2024, 150000000, 100000000, 'UBS Equipamentos', 'CGU', '2026-01-01T00:00:00Z');
+         INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+            ('br-pe-mun1', 'adh_idhm', 7720, 'indice', 2010, 'IPEA', '2026-01-01T00:00:00Z'),
+            ('br-pe-mun1', 'capag_rcl_brl', 4000000000000, 'BRL', 2024, 'STN', '2026-01-01T00:00:00Z');",
+    )
+    .expect("seed mandate geo");
+
+    let profile =
+        crate::reputation_repo::get_entity_reputation_profile(&conn, "mandate", "mand-dep-1", Some(1))
+            .expect("profile");
+    assert_eq!(profile.related["votes_concentration_hhi"], serde_json::json!(6800));
+    let geo = profile.related["electoral_amendments_geography"]
+        .as_array()
+        .expect("geo array");
+    assert_eq!(geo.len(), 2);
+    assert_eq!(geo[0]["territory_id"], "br-pe-mun1");
+    assert_eq!(geo[0]["nominal_votes"], 40000);
+    assert_eq!(geo[0]["amendments_count"], 1);
+    assert_eq!(geo[0]["amendments_allocated_brl"], 1500000.0);
+    assert_eq!(geo[0]["adh_idhm"], 0.772);
+    assert_eq!(geo[0]["rcl_brl"], 400000000.0);
+    assert_eq!(geo[1]["territory_id"], "br-pe-mun2");
+    assert_eq!(geo[1]["amendments_count"], 0);
+    assert!(geo[1]["adh_idhm"].is_null());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

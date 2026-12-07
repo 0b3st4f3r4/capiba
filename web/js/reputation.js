@@ -622,6 +622,41 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
               Nota de cobertura (DEC-033): relatos digitais representam apenas quem tem acesso ao canal; ausência de relato &ne; ausência de carência.
             </p>
           </div>
+          ${
+            Array.isArray(p.related?.electoral_amendments_geography) &&
+            p.related.electoral_amendments_geography.length
+              ? `<div class="section-block">
+                  <h3>Geografia Eleitoral &times; Emendas &times; IDHM/RCL (descritivo)</h3>
+                  ${
+                    p.related?.votes_concentration_hhi != null
+                      ? `<div class="chip-list" style="margin-top:0;margin-bottom:0.45rem;">
+                          <span class="badge ${Number(p.related.votes_concentration_hhi) >= 2500 ? "badge-gold" : "badge-muted"}">
+                            Concentração HHI de votos (TSE): ${escapeHtml(formatNumber(p.related.votes_concentration_hhi))}/10.000
+                          </span>
+                        </div>`
+                      : ""
+                  }
+                  <ul class="item-list">
+                    ${p.related.electoral_amendments_geography
+                      .map(
+                        (row) => `
+                      <li class="item-row">
+                        <div class="item-head">
+                          <strong>${escapeHtml(row.territory_name || row.territory_id)} (${escapeHtml(row.election_year)})</strong>
+                          <span class="badge badge-primary">${escapeHtml(formatNumber(row.nominal_votes))} votos</span>
+                        </div>
+                        <div class="item-meta">
+                          Emendas (${escapeHtml(row.amendments_count ?? 0)}): <strong>R$ ${escapeHtml(formatNumber(row.amendments_allocated_brl ?? 0))}</strong> alocados ·
+                          IDHM: <strong>${row.adh_idhm != null ? escapeHtml(formatNumber(row.adh_idhm)) : "—"}</strong> ·
+                          RCL: <strong>${row.rcl_brl != null ? `R$ ${escapeHtml(formatNumber(row.rcl_brl))}` : "—"}</strong>
+                        </div>
+                      </li>`
+                      )
+                      .join("")}
+                  </ul>
+                </div>`
+              : ""
+          }
 
           ${
             Array.isArray(p.related?.contracts) && p.related.contracts.length

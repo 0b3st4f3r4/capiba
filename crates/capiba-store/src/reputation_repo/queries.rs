@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 use super::{
     MetricTimeWindow, OPEN_TIERS, OfficialOutcomeIndexOut, ReputationMetricsOut,
     ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
-    cached_official_outcome, cached_structural_load, compute_level1_cue_from_profile,
-    compute_metrics_for_signals, compute_metrics_for_signals_windowed, compute_subunit_dispersion,
-    diagnostic_priority_key, evaluate_official_outcome_index, evaluate_structural_load,
-    external_channel_label, format_brl_value, raci_label_pt,
-    resolve_mandate_signals_and_attribution, signal_ids_for_entity, validate_mandate_status_filter,
+    cached_official_outcome, cached_structural_load, compute_hhi_10000_i64,
+    compute_level1_cue_from_profile, compute_metrics_for_signals,
+    compute_metrics_for_signals_windowed, compute_subunit_dispersion, diagnostic_priority_key,
+    evaluate_official_outcome_index, evaluate_structural_load, external_channel_label,
+    format_brl_value, raci_label_pt, resolve_mandate_signals_and_attribution,
+    signal_ids_for_entity, validate_mandate_status_filter,
 };
 use crate::capital_repo::list_contracts_with_audit;
 use crate::error::{StoreError, StoreResult};
@@ -705,6 +706,7 @@ pub fn get_entity_reputation_profile(
                         "Mandato inexistente: {entity_id}"
                     )));
                 };
+                let holder_name_match = holder.clone();
                 let display = match party {
                     Some(p) if !p.is_empty() => format!("{holder} ({p})"),
                     _ => holder,
@@ -730,6 +732,60 @@ pub fn get_entity_reputation_profile(
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let vote_counts: Vec<i64> = votes
+                    .iter()
+                    .filter_map(|v| v.get("nominal_votes").and_then(Value::as_i64))
+                    .collect();
+                let votes_concentration_hhi = compute_hhi_10000_i64(&vote_counts);
+                let mut paired_geo = Vec::with_capacity(votes.len());
+                for v in &votes {
+                    let v_tid = v.get("territory_id").and_then(Value::as_str).unwrap_or("");
+                    let v_tname = v.get("territory_name").and_then(Value::as_str).unwrap_or("");
+                    let v_yr = v.get("election_year").and_then(Value::as_i64).unwrap_or(0);
+                    let v_votes = v.get("nominal_votes").and_then(Value::as_i64).unwrap_or(0);
+                    let v_share_ppm = v.get("vote_share_ppm").and_then(Value::as_i64).unwrap_or(0);
+                    let (am_cnt, am_alloc_c, am_paid_c): (i64, i64, i64) = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(pa.allocated_cents), 0), COALESCE(SUM(pa.paid_cents), 0)
+                             FROM parliamentary_amendments pa
+                             JOIN mandates m2 ON m2.id = pa.mandate_id
+                             WHERE pa.territory_id = ?1
+                               AND (pa.mandate_id = ?2 OR LOWER(TRIM(m2.holder_name)) = LOWER(TRIM(?3)))",
+                            rusqlite::params![v_tid, entity_id, &holder_name_match],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .unwrap_or((0, 0, 0));
+                    let idhm_x10000: Option<i64> = conn
+                        .query_row(
+                            "SELECT metric_value_x10000 FROM territory_indicators
+                             WHERE territory_id = ?1 AND metric_key = 'adh_idhm'
+                             ORDER BY reference_year DESC, updated_at DESC, id DESC LIMIT 1",
+                            [v_tid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let rcl_x10000: Option<i64> = conn
+                        .query_row(
+                            "SELECT metric_value_x10000 FROM territory_indicators
+                             WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
+                             ORDER BY reference_year DESC, updated_at DESC, id DESC LIMIT 1",
+                            [v_tid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    paired_geo.push(json!({
+                        "territory_id": v_tid,
+                        "territory_name": v_tname,
+                        "election_year": v_yr,
+                        "nominal_votes": v_votes,
+                        "vote_share_ppm": v_share_ppm,
+                        "amendments_count": am_cnt,
+                        "amendments_allocated_brl": ((am_alloc_c as f64) / 100.0 * 100.0).round() / 100.0,
+                        "amendments_paid_brl": ((am_paid_c as f64) / 100.0 * 100.0).round() / 100.0,
+                        "adh_idhm": idhm_x10000.map(|x| ((x as f64) / 10_000.0 * 1000.0).round() / 1000.0),
+                        "rcl_brl": rcl_x10000.map(|x| ((x as f64) / 10_000.0 * 100.0).round() / 100.0),
+                    }));
+                }
                 let tid = votes
                     .first()
                     .and_then(|v| v.get("territory_id"))
@@ -740,6 +796,8 @@ pub fn get_entity_reputation_profile(
                     "authority_unit_id": auid,
                     "office_name": office,
                     "tse_votes_by_territory": votes,
+                    "votes_concentration_hhi": votes_concentration_hhi,
+                    "electoral_amendments_geography": paired_geo,
                     "mandate_status": attr.as_ref().map(|a| a.status.clone()),
                     "term_start": attr.as_ref().map(|a| a.term_start.clone()),
                     "term_end": attr.as_ref().and_then(|a| a.term_end.clone()),

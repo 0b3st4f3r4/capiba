@@ -44,6 +44,25 @@ pub(crate) fn ppm_to_pct_opt(ppm: Option<i64>) -> Option<f64> {
     ppm.map(|v| ((v as f64) / 10_000.0 * 10.0).round() / 10.0)
 }
 
+/// Computes pure-integer HHI (`0..=10_000`) over positive counts/votes (`i128` overflow-safe).
+pub(crate) fn compute_hhi_10000_i64(values: &[i64]) -> Option<i64> {
+    let mut sum: i128 = 0;
+    let mut sum_sq: i128 = 0;
+    for &v in values {
+        if v > 0 {
+            let vi = i128::from(v);
+            sum = sum.checked_add(vi)?;
+            sum_sq = sum_sq.checked_add(vi.checked_mul(vi)?)?;
+        }
+    }
+    if sum <= 0 {
+        return None;
+    }
+    let denom = sum.checked_mul(sum)?;
+    let num = sum_sq.checked_mul(10_000)?;
+    Some(i64::try_from((num + denom / 2) / denom).unwrap_or(10_000).clamp(0, 10_000))
+}
+
 pub(crate) fn format_brl_value(brl: f64) -> String {
     let neg = brl < 0.0;
     let abs = brl.abs();

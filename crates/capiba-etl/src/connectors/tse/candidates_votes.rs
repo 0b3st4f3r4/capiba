@@ -272,6 +272,8 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
     let i_nome_civil = headers.get("NM_CANDIDATO").copied();
     let i_partido = col("SG_PARTIDO")?;
     let i_sit = col("DS_SIT_TOT_TURNO")?;
+    let i_genero = headers.get("DS_GENERO").copied();
+    let i_raca = headers.get("DS_COR_RACA").copied();
 
     if i_urna.is_none() && i_nome_civil.is_none() {
         return Err(StoreError::BadRequest(String::from(
@@ -281,6 +283,8 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
 
     let uf_filter_up = uf_filter.map(|s| s.trim().to_ascii_uppercase());
     let mut stats = CandidatesStreamStats::default();
+    // `(territory_id, year)` -> `(total_elected, women_elected, black_or_indigenous_elected)`
+    let mut repr_counts: HashMap<(String, i64), (i64, i64, i64)> = HashMap::new();
 
     let channels_merge_sql =
         merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
@@ -645,7 +649,76 @@ pub fn ingest_tse_candidates_stream_db<R: BufRead>(
         )?;
 
         stats.mandates_upserted += 1;
+        if !is_suplente {
+            let entry = repr_counts.entry((terr_id.clone(), year)).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if let Some(ig) = i_genero {
+                let gen_up = normalize_pt_ascii(clean_tse_field(fields.get(ig))).to_ascii_uppercase();
+                if gen_up.contains("FEMININ") {
+                    entry.1 += 1;
+                }
+            }
+            if let Some(ir) = i_raca {
+                let raca_up = normalize_pt_ascii(clean_tse_field(fields.get(ir))).to_ascii_uppercase();
+                if raca_up.contains("PRETA")
+                    || raca_up.contains("PARDA")
+                    || raca_up.contains("INDIGENA")
+                {
+                    entry.2 += 1;
+                }
+            }
+        }
         *stats.territory_counts.entry(terr_id).or_insert(0) += 1;
+    }
+
+    let ind_sql = crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
+    let has_gender = i_genero.is_some();
+    let has_race = i_raca.is_some();
+    if has_gender || has_race {
+        for ((tid, yr), (total, women, bi)) in repr_counts {
+            if total <= 0 {
+                continue;
+            }
+            let yr_str = yr.to_string();
+            let is_prov = i64::from(yr >= 2026);
+            let (_, src_label) = provenance_meta_for_year(yr);
+            if has_gender {
+                let pct_x10000 = (women.saturating_mul(1_000_000) + total / 2) / total;
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("tse_eleitos_mulheres_pct"),
+                        SqlParam::Int(pct_x10000),
+                        SqlParam::from("pct"),
+                        SqlParam::Int(yr),
+                        SqlParam::from(src_label),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now_iso),
+                    ],
+                )?;
+            }
+            if has_race {
+                let pct_x10000 = (bi.saturating_mul(1_000_000) + total / 2) / total;
+                tx.execute(
+                    ind_sql,
+                    &[
+                        SqlParam::from(&tid),
+                        SqlParam::from("tse_eleitos_negros_indigenas_pct"),
+                        SqlParam::Int(pct_x10000),
+                        SqlParam::from("pct"),
+                        SqlParam::Int(yr),
+                        SqlParam::from(src_label),
+                        SqlParam::from(source_url),
+                        SqlParam::Int(is_prov),
+                        SqlParam::from(&yr_str),
+                        SqlParam::from(now_iso),
+                    ],
+                )?;
+            }
+        }
     }
 
     Ok(stats)

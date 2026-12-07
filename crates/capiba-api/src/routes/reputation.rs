@@ -248,6 +248,7 @@ mod tests {
                 governance_shortfall_ppm: Some(0),
                 critical_vital_alert: critical_vital,
                 epistemic_blind_spot: None,
+                territorial_equity: None,
                 zero_synthetic_policy: true,
                 indicators: OfficialOutcomeIndicatorsOut::default(),
             }),

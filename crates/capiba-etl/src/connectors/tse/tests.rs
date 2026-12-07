@@ -717,7 +717,8 @@ fn tse_2020_ended_suplentes_and_prestacao_contas_zero_pii_crossref() {
             |r| r.get(0),
         )
         .expect("prov recs");
-    assert!(prov_total_recs < acc_total_national_lower_check(prov_total_recs, 5));
+    assert_eq!(prov_total_recs, 5);
+    assert!(prov_total_recs < acc_total_national_lower_check(prov_total_recs, 6));
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -725,4 +726,79 @@ fn tse_2020_ended_suplentes_and_prestacao_contas_zero_pii_crossref() {
 fn acc_total_national_lower_check(prov_recs: i64, max_expected: i64) -> i64 {
     let _ = prov_recs;
     max_expected
+}
+
+#[test]
+fn tse_extracts_gender_race_aggregates_and_pj_donor_hhi_without_pii() {
+    use super::accounts::compute_hhi_10000;
+
+    // Equal 2 donors -> 50%^2 + 50%^2 = 5_000 HHI; single donor -> 10_000
+    assert_eq!(compute_hhi_10000(&[500, 500]), Some(5_000));
+    assert_eq!(compute_hhi_10000(&[1_000]), Some(10_000));
+    assert_eq!(compute_hhi_10000(&[]), None);
+
+    let tmp = std::env::temp_dir().join(format!("capiba-tse-equity-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("test.db");
+    let stat_dir = tmp.join("static");
+    crate::run_offline_fixture(&db_path, &stat_dir).expect("seed fixture");
+
+    let csv_path = tmp.join("consulta_cand_2024_PE.csv");
+    fs::write(
+        &csv_path,
+        "ANO_ELEICAO;SG_UF;NM_UE;DS_CARGO;SQ_CANDIDATO;NM_URNA_CANDIDATO;SG_PARTIDO;DS_SIT_TOT_TURNO;DS_GENERO;DS_COR_RACA\n\
+         2024;PE;RECIFE;VEREADOR;170001888001;VEREADORA A;PSB;ELEITO POR QP;FEMININO;PRETA\n\
+         2024;PE;RECIFE;VEREADOR;170001888002;VEREADORA B;PT;ELEITO POR MEDIA;FEMININO;INDÍGENA\n\
+         2024;PE;RECIFE;VEREADOR;170001888003;VEREADOR C;PL;ELEITO;MASCULINO;BRANCA\n\
+         2024;PE;RECIFE;VEREADOR;170001888004;VEREADOR D;MDB;ELEITO;MASCULINO;PARDA\n",
+    )
+    .expect("write tse");
+    let rep = import_tse_candidates_csv(&db_path, &csv_path).expect("import cand");
+    assert_eq!(rep.rows_imported, 4);
+
+    let conn = open_connection(&db_path).expect("open");
+    let women_x10000: i64 = conn
+        .query_row(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id='br-pe-recife' AND metric_key='tse_eleitos_mulheres_pct' AND reference_year=2024",
+            [],
+            |r| r.get(0),
+        )
+        .expect("women pct");
+    let bi_x10000: i64 = conn
+        .query_row(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id='br-pe-recife' AND metric_key='tse_eleitos_negros_indigenas_pct' AND reference_year=2024",
+            [],
+            |r| r.get(0),
+        )
+        .expect("black/ind pct");
+    assert_eq!(women_x10000, 500_000); // 2/4 = 50.0%
+    assert_eq!(bi_x10000, 750_000); // 3/4 = 75.0% (PRETA + INDÍGENA + PARDA)
+
+    // Test PJ donor HHI persistence through prestacao_de_contas CSV
+    let acc_csv = tmp.join("receitas_candidatos_2024_PE.csv");
+    fs::write(
+        &acc_csv,
+        "ANO_ELEICAO;SG_UF;NM_UE;DS_CARGO;SQ_CANDIDATO;NR_CPF_CNPJ_DOADOR;NM_DOADOR;VR_RECEITA\n\
+         2024;PE;RECIFE;VEREADOR;170001888001;12345678000195;EMPRESA ALFA;8000,00\n\
+         2024;PE;RECIFE;VEREADOR;170001888002;98765432000188;EMPRESA BETA;2000,00\n",
+    )
+    .expect("write acc");
+    let sql_db = CivicSqlDb::open_sqlite(&db_path).expect("open sql db");
+    import_tse_accounts_db(&sql_db, &acc_csv, Some(2024), Some("PE")).expect("import acc");
+
+    let hhi_x10000: i64 = conn
+        .query_row(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id='br-pe-recife' AND metric_key='tse_doadores_pj_hhi' AND reference_year=2024",
+            [],
+            |r| r.get(0),
+        )
+        .expect("hhi");
+    // 80%^2 + 20%^2 = 6400 + 400 = 6800 -> scaled x10000
+    assert_eq!(hhi_x10000, 68_000_000);
+
+    let _ = fs::remove_dir_all(&tmp);
 }

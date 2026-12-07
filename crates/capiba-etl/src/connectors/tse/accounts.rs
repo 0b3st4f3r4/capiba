@@ -49,6 +49,29 @@ pub struct TseAccountsAccumulator {
     by_pj_cnpj: HashMap<String, PjCampaignAgg>,
     /// `(territory_id, year)` -> `(pj_donors_cents, pj_suppliers_cents, pf_masked_count)`
     by_terr_year: HashMap<(String, i64), (i64, i64, usize)>,
+    /// `(territory_id, year)` -> `{ cnpj -> donor_cents }` for zero-PII integer HHI
+    pj_donor_cents_by_terr_year: HashMap<(String, i64), HashMap<String, i64>>,
+}
+
+/// Computes integer Herfindahl–Hirschman Index (`0..=10_000`) in pure fixed-point `i128` arithmetic.
+#[must_use]
+pub(crate) fn compute_hhi_10000(values: &[i64]) -> Option<i64> {
+    let mut sum: i128 = 0;
+    let mut sum_sq: i128 = 0;
+    for &v in values {
+        if v > 0 {
+            let vi = i128::from(v);
+            sum = sum.checked_add(vi)?;
+            sum_sq = sum_sq.checked_add(vi.checked_mul(vi)?)?;
+        }
+    }
+    if sum <= 0 {
+        return None;
+    }
+    let denom = sum.checked_mul(sum)?;
+    let num = sum_sq.checked_mul(10_000)?;
+    let hhi = (num + denom / 2) / denom;
+    Some(i64::try_from(hhi).unwrap_or(10_000).clamp(0, 10_000))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -304,6 +327,11 @@ pub(super) fn ingest_tse_accounts_stream_into_acc<R: BufRead>(
                     let e = acc.by_terr_year.entry((tid.clone(), year)).or_insert((0, 0, 0));
                     if role_kind == "donor" {
                         e.0 += cents;
+                        *acc.pj_donor_cents_by_terr_year
+                            .entry((tid.clone(), year))
+                            .or_default()
+                            .entry(cnpj.clone())
+                            .or_insert(0) += cents;
                     } else {
                         e.1 += cents;
                     }
@@ -528,6 +556,26 @@ pub fn persist_tse_accounts_crossref_db(
                 upserts += 1;
             } else {
                 eprintln!("WARN tse_doadores_pj_total_brl overflow em {tid} ({yr}): skipped");
+            }
+            if let Some(donor_map) = acc.pj_donor_cents_by_terr_year.get(&(tid.clone(), *yr)) {
+                let vals: Vec<i64> = donor_map.values().copied().collect();
+                if let Some(hhi) = compute_hhi_10000(&vals) {
+                    tx.execute(
+                        ind_sql,
+                        &[
+                            SqlParam::from(tid),
+                            SqlParam::from("tse_doadores_pj_hhi"),
+                            SqlParam::Int(hhi.saturating_mul(10_000)),
+                            SqlParam::from("hhi_0_10000"),
+                            SqlParam::Int(*yr),
+                            SqlParam::from(source_url),
+                            SqlParam::Int(is_prov),
+                            SqlParam::from(&yr_str),
+                            SqlParam::from(now),
+                        ],
+                    )?;
+                    upserts += 1;
+                }
             }
         }
         if sup_cents > 0 {
