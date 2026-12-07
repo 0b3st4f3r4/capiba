@@ -2,7 +2,7 @@
 
 **Escopo:** Anatomia laminar de um único disparo $\sigma_t = (\mathbf{u}_t, \mathbf{w}_t, \mathbf{m}_t)$ através dos 7 sítios de guarda (`T1`–`T7`) em `/home/silvano-neto/Documents/stochology/book-src/` (`part-vi-introduction.md`, `86`–`92`, `part-vi-conclusion.md`), auditada capítulo-a-capítulo sob triangulação tri-família (**Gemini** `@stoch-reader` × **Claude** `@capiba-architect` / `@cross-verifier` × **DeepSeek** `deepseek-flash` via `deepseek_critic.py`) contra `/home/silvano-neto/Documents/capiba` (estritamente sobre módulos limpos; zero edição em arquivos *dirty* `web/` e somente leitura em `crates/capiba-etl/src/connectors/`).
 
-**Status:** `em_analise` (`Unidades VI.1–VI.4` — Caps. `86`–`89` fechadas com `DEC-131`–`DEC-143`; próxima: `Unidade VI.5 — Cap. 90`).
+**Status:** `em_analise` (`Unidades VI.1–VI.5` — Caps. `86`–`90` fechadas com `DEC-131`–`DEC-146`; próxima: `Unidade VI.6 — Cap. 91`).
 
 ---
 
@@ -135,3 +135,37 @@
 ### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §4) — `DEC-143`
 - **Truncamento silencioso ($X \wedge K$) & falha parcial virando `"measured_zero"` (`Fase 6A [P1/ETL-BUG]` — `crates/capiba-etl/src/connectors/compras_pgfn_tcu.rs:54-56, 256-263, 319-334, 409-535`):** falha parcial em modalidade (ex.: Pregão `6`) + outra vazia grava `is_truncated = false` / `"measured_zero"`; teto `50 × 20 = 1.000` (refutado `M6`) grava totais anuais amputados com `is_provisional = 0` em anos fechados + soma `f64` + `unwrap_or(i64::MAX)` em `:262`; e `infer_domain_brief` (`:319-334`) repete `.contains("obra")`/`"suas"`/`"veicul"` sem fronteira de palavra.
 - **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`ANA Atlas Esgotos` (`[P1]`, `kg DBO/dia` remanescente $\to \Theta_{\mathrm{basin}}$)**, **`SGB/CPRM Setorização Risco Geológico R3/R4` (`[P1]`, não-setorizado = `ApplicableUnknown`)** e **`ANA Atlas Águas` (`[P2]`, segurança hídrica `ScaleKind::Ordinal`)**.
+
+---
+
+## Unidade VI.5 — Cap. `90` (`T5`: $P_1 \to P_3$, *The Crosswind Clock and Vessel*)
+
+**Fonte:** [90-crosswind-clock-and-vessel.md](file:///home/silvano-neto/Documents/stochology/book-src/90-crosswind-clock-and-vessel.md)  
+**Arbitragem Tri-Familiar:** Gemini `@stoch-reader` (`#302`) × Claude `@capiba-architect` (`#303`) × DeepSeek (`parte6_cap90_deepseek.md`) × `@cross-verifier` (`#305`, `/home/silvano-neto/.gemini/antigravity/brain/8874d535-8ae4-4bf0-8c4a-77b1bba06bdc/scratch/parte6_u5_cap90_cross_verifier.md`).
+
+### 1. O que aprendemos / o que ressoa no Capiba
+- **Preempção de sobrevivência (`TTS < TTR`) & `Safe Abstention` no kernel:** `capiba-stoch/src/core/step.rs:136-161, 195-219` aplica `MissingSlot::T5` em relógios ausentes/negativos, dispara `AlgedonicHalt` quando `tts < ttr_eff` à frente de `Incomplete`/`reopen_sealed`, e separa `BufferedAction` / `ReversibleFractionalProbe` / `IrreversibleProbeRefused` / `LethalOmissionImpasse` / `NoAction` (`U <= C`, validado por `separation.rs` e `conformance.rs`).
+- **Watchdog solar, histerese & autonomia lock-free:** `capiba-federation/src/solar.rs:153-290` (`CoddValue::ApplicableUnknown`, `min(voltage, soc)`, debounce `2` leituras `PreLvdShutdown`, checkpoint 2PC + `new_hydrated_from_custody`), `emergency.rs:15-38` (`LocalEmergencyController` lock-free frente a brownouts correlacionados) e `governance.rs:473-555` (`AllostaticCareLedger` monotônico com trava HMAC).
+- **Relógios empíricos & liquidez ex post:** `harness.rs:166-298` (`DEC-019`, sem fallback 15d, `p90` com `n >= 5`, separação backlog vs `TTS = 0`) e `iceberg.rs:1011-1044` (`fiscal_liquidity_deficit` e `liquidity_tail_ruin_risk` via `ReserveDynamics`/`ruined_by_tail`, estritamente ex post).
+
+### 2. O que não cabe no Capiba (`[PODA]`)
+- **ZERO otimizador Itô–Kelly ($f^\ast$, $f^\ast_{\mathrm{epistemic}}$)** nem cálculo contínuo paramétrico de **Cramér–Lundberg ($R_{\mathrm{CL}}$, $\bar R_{\mathrm{CL}}(-\bar\rho)$)** (caudas de desastres/contratos violam MGF finita).
+- **ZERO curva logística $D(H) = K\sqrt{1 - 4H/(rK)}$ ou autocorrelação alostática $\rho_1$** sobre séries anuais curtas (`Boettiger & Hastings 2012`); `AllostaticCareLedger` e `liquidity_tail_ruin_risk` já entregam proteção determinística sem falácia do promotor.
+- **ZERO fórmula paramétrica de Kingman ($c_a^2 + c_s^2$), liquidação forçada $\mathrm{TTR}(A)$ ou teto rígido live $R^\ast$ (`Brake 2`)** sobre liquidez municipal.
+
+### 3. O que podemos avançar no Capiba (aprovado para **Wave 6**, módulos limpos) — `DEC-144`
+1. **`[P1 | T5 Precedência Sincronizada gov_corrupt]` `crates/capiba-stoch/src/core/step.rs:163-181` (em lockstep com `stoch-core/src/step.rs:163-181` de `DEC-145`):** mover `if s.params.gov_corrupt` **antes** de `Instrument::Incomplete` (`:165`) e `reopen_sealed` (`:170`) para alinhar a `41:275, 292` e `90:123`, impedindo que `!gov_channel_ok` (`harness.rs:457`) seja rebaixado a `Quarantine` (`0` linhas de `vectors.kv`, `0` em Lean, `0` em `harness.rs`; atualizar exatamente `3` testes unitários em `step.rs:328-350, 562, 866-882`).
+2. **`[P1 | T5 Countdown Invertido do SLA em algedonia_repo]` `crates/capiba-store/src/algedonia_repo.rs:111-143` (SQLite `:1629` + Postgres `postgres_adapter/signals.rs:2467`):** em `domain_is_vital && severity == 4`, `Some(secs) => secs` usa o countdown restante do SLA como `TTR`, desligando `halt_triggered` e recusando `escalate_overdue_signal` justamente nas últimas `<= 6h/12h/24h` antes do vencimento! **Fix:** aplicar piso `Some(secs) => secs.max(172_800)` (preservando `secs < 0 => i64::MAX`) e adicionar teste unitário para `remaining_secs = 3h`.
+3. **`[P1 | T5 PreLvdShutdown Desarmável & care_breached Invisível]` `crates/capiba-api/src/routes/federation.rs:1477-1546` + `emergency.rs:35`:** (a) forçar `(0, req.ttr_eff.unwrap_or(1).max(1), false)` em `SolarState::PreLvdShutdown` para impedir que `req.tts` otimista desarme `local_halt_active`; e (b) expor `"care_vital_floor_breached": care_breached` dentro de `"local_emergency"` (eclipsado atrás de `Incomplete(T1)`, sem forjar `Instrument::Sealed`); `0` quebras em `:1900-2031` + adicionar teste de regressão.
+4. **`[P1 | T5 Safe Abstention vs Vacuo Epistêmico]` `crates/capiba-store/src/reputation_repo.rs:1348-1372` + `crates/capiba-api/src/routes/reputation.rs:43-46`:** rotear `total_signals == 0 && oi.is_none()` de `RegimeTag::NoAction` (*Safe Abstention*, `90:133`) para `RegimeTag::Quarantine`, mantendo o braço `NoAction` em `routes/reputation.rs:45` por exaustividade do enum e adicionando teste unitário explícito validando `"regime" == "quarantine"` + `ApplicableUnknown` em perfil vazio (`C4`/`S7`).
+
+### 4. O que questionamos (incluindo o próprio `stochology`) — `DEC-145`
+- **Oráculos em `90`:** `check_style_and_citations.py` (`PASS`, `0/0`), `check_crossrefs.py` (`PASS`), `check_notation.py` (`PASS`, `0` blocking; hotspots `R/\rho/W/M` desambiguados inline), `check_symbolic_math.py` (`PASS` `13/13`, incl. `M03` e `M11`), SymPy exato, `42/42` referências em `appendix-c` e 100% dos números de `90:97-103` em `appendix-d:327-333`.
+- **Enfileirado no lote consolidado de fim da Parte VI no `stochology` (`ZERO git push`):**
+  1. **`[P1 | M4]` `crates/stoch-core/src/step.rs:163-181` (+ 3 testes `:328-350, 562, 866-882`):** subir `if s.params.gov_corrupt` antes de `Incomplete`/`reopen_sealed` em sincronia com `capiba-stoch`, fechando o drift com `41:275, 292` e `90:123` (`0` impacto em `vectors.kv` e `StochologyInvariants.lean`).
+  2. **`[P2-EDITORIAL | C5]` `90-crosswind-clock-and-vessel.md:73`:** inserir 1 palavra — `"while finite-variance power-law (or Pareto-type) jump or discrete returns obey tail index \alpha > 2"` — evitando falsa equivalência com saltos subexponenciais sem expoente $\alpha$ (ex.: lognormal).
+- **Ataques refutados (`#305`):** `C1` (`0/0` DOIs = citações autor-ano na prosa, 42/42 verificados em `appendix-c`), `C2` (colisão `f` desambiguada em `:61` e `:109`), `C3` ($\rho^\star_{R,Y}$ em `88:78` + monotonicidade via convexidade de $e^{rx}$), `M5`/`M6` (equilíbrios $N_\pm(H)$ da bifurcação sela-nó existem iff $0 \le H \le rK/4$ e $D(H)=N_+-N_-$), e os 3 Advisories não-bloqueantes do `@stoch-reader`.
+
+### 5. O que esquecemos ou ocultamos de verificar (`handoff-etl-parte6.md` §5) — `DEC-146`
+- **Quebra silenciosa de `DCL/RCL` no SICONFI RGF (`Fase 6A [P1/ETL-BUG]` — `crates/capiba-etl/src/connectors/siconfi.rs:589-864` & `cpf.rs:123-140`):** `cpf::normalize_pt_ascii` descarta `'º'` (`U+00BA`), fazendo `"Até o 3º Quadrimestre"` / `"Até o 2º Semestre"` nunca casarem `"{periodo}o quadrimestre"` (`:818-826`) e apagando silenciosamente `rgf_dcl_rcl_pct`; além disso `:806` (`DespesaComPessoalTotal`) não filtra `periodo` e `:626, 721, 799` exigem `Value::as_f64` rígido. Fix via helper local `normalize_siconfi_header` + strings numéricas + filtro de período + teste com `U+00BA`.
+- **Novas fontes abertas Zero-PII (`Fase 6B`, fora dos eixos compostos):** **`ANATEL Interrupções Telecom` (`[P1]`, $c_{\mathrm{imp}}$ + `TTR` horas)**, **`INEP Indicador de Esforço Docente IED` (`[P1]`, estritamente `%` faixas `5+6` `ScaleKind::Ordinal`)** e **`DATASUS SIVEP-Gripe SRAG` (`[P2]`, `CO_MUN_RES`, tripla bitemporalidade `DT_SIN_PRI <= DT_DIGITA <= t_cut`, `is_provisional` 8 semanas + guarda MNAR em `p90`)**.

@@ -102,3 +102,25 @@
 | **`[P1]`** | **ANA / SNIRH — `Atlas Esgotos: Despoluição de Bacias Hidrográficas`** (Dados Abertos ANA/SNIRH CSV/GeoJSON sem chave, `ibge7`: carga orgânica gerada vs. remanescente lançada `kg DBO/dia` + corpo receptor) | Espelho físico exato de $(X - K)_+ \to \Theta_{\mathrm{basin}}$ (`89:113`): mede a externalização real despejada a jusante pelo município *(distinto de `ANA Qualiágua` IQA e `SINISA`)* | Zero-PII; preservar safra/cenário do Atlas; selo lateral de $\Theta_{\mathrm{basin}}$ fora de `s_epi`/`s_vital`/`s_gov` |
 | **`[P1]`** | **SGB / CPRM — Setorização de Áreas de Alto e Muito Alto Risco Geológico (`R3`/`R4`: deslizamento, inundação, enxurrada)** (GeoSGB Dados Abertos sem chave, agregado `ibge7`: setores, moradias e população exposta) | Espelho de `Cap. 89 Prop. 2` (*"smallest physical exposure to ruin"*, `89:99`): estoque estrutural exposto antes do desastre *(distinto de `S2iD` e `CEMADEN`)* | Zero-PII (agregado municipal); município não setorizado pelo SGB = `ApplicableUnknown` (nunca `0`); selo lateral fora dos eixos compostos |
 | **`[P2]`** | **ANA — `Atlas Águas` (Segurança Hídrica do Abastecimento Urbano nos `5.570` municípios)** (Dados Abertos ANA sem chave, `ibge7`: balanço oferta/demanda de manancial e vulnerabilidade hídrica da sede) | Margem física não-substitutível de $S_{\mathrm{vital}}$ (`Cap. 89`) indicando déficit estrutural de manancial antes da ruptura *(distinto de `Hidroweb`, `Qualiágua` e `SNISB`)* | Zero-PII; índice qualitativo tratado estritamente como `ScaleKind::Ordinal` (`89:63`, sem média aritmética); selo lateral fora dos eixos compostos |
+
+---
+
+## §5. Cap. `90` — Guard `T5` (*The Crosswind Clock and Vessel*, $P_1 \to P_3$) (`DEC-146`)
+
+### Fase 6A — Bug de Parser SICONFI RGF (`º` `U+00BA` Descartado -> `rgf_dcl_rcl_pct` Apagado)
+
+- **`[P1/ETL-BUG | T5 Fiscal Ruin Solvency Parser Failure]` `crates/capiba-etl/src/connectors/siconfi.rs:589-864, 2837-2850` & `crates/capiba-core/src/cpf.rs:123-140`:**
+  1. `cpf::normalize_pt_ascii` (`cpf.rs:139`) descarta `'º'` (`U+00BA`) e `'ª'` (`U+00AA`) (`_ => None`), convertendo os cabeçalhos reais da STN `"Até o 3º Quadrimestre"` / `"Até o 2º Semestre"` em `"ate o 3 quadrimestre"` / `"ate o 2 semestre"`. Assim, `siconfi.rs:818-819` e `:825-826` (`format!("{periodo}o quadrimestre")` / `"{periodo}o semestre"`) **nunca casam** na API SICONFI real, apagando silenciosamente `dcl_val` / `rcl_divida_adj` (`rgf_dcl_rcl_pct`) quando ausente a linha simplificada!
+  2. `:806` (`DespesaComPessoalTotal`) aceita qualquer coluna contendo `"quadrimestre"`/`"semestre"` sem validar `periodo`.
+  3. Todos os três parsers (`:626` RREO-02, `:721` RREO-01 e `:799` RGF) usam `Value::as_f64` rígido (rejeitando `valor` stringificado); e `:852-855` deve revisar `is_provisional` para competências correntes ainda abertas.
+  - **Ação esperada:**
+    - Criar helper local `normalize_siconfi_header(s: &str)` em `siconfi.rs` mapeando `'º' | '°' -> 'o'` e `'ª' -> 'a'` antes de chamar `normalize_pt_ascii` (**sem** alterar a assinatura/comportamento público de `cpf::normalize_pt_ascii`), aceitando tanto `"{periodo}o ..."` quanto `"{periodo} ..."`.
+    - Filtrar `periodo` também em `DespesaComPessoalTotal` (`:806`), aceitar string numérica em `:626, 721, 799`, e adicionar teste unitário com cabeçalho real `"Até o 3º Quadrimestre"` (`U+00BA`) em `siconfi.rs:2843`.
+
+### Fase 6B — Oportunidades Inéditas de Dados Abertos Zero-PII (`T5`)
+
+| Prioridade | Fonte & Acesso | Objeto Estocológico (`Cap. 90`) | Restrições Zero-PII / Codd / Anti-Goodhart |
+| :--- | :--- | :--- | :--- |
+| **`[P1]`** | **ANATEL — Registro de Interrupções de Serviços de Telecomunicações** (Dados Abertos ANATEL / `dados.gov.br` CSV sem chave, `ibge7`: eventos, usuários afetados e `TTR` em horas) | Choque de modo comum ($c_{\mathrm{imp}}$, `90:137`) e `TTR_eff` de blackout de conectividade DTN/cívica *(distinto de acessos em `anatel.rs` e `ANEEL DEC/FEC`)* | Zero-PII; usar mediana/`p90` de duração; `MeasuredZero` apenas sob cobertura auditada da competência/operadora; selo lateral fora dos eixos |
+| **`[P1]`** | **INEP / MEC — Indicador de Esforço Docente (`IED`)** (Dados Abertos INEP XLSX/CSV sem chave, `ibge7`: `%` de docentes nas faixas `5+6` — `> 300` alunos / `3` turnos / `>= 3` escolas) | Desgaste alostático e reserva humana de linha de frente (`Cap. 90 §2.3`) *(distinto de `inep.rs` e `IDEB`)* | Zero-PII; **faixas `1..6` são `ScaleKind::Ordinal`** — ingerir estritamente `%` nas faixas críticas `5+6` (jamais média das faixas); selo lateral fora dos eixos |
+| **`[P2]`** | **DATASUS / OpenDataSUS — `SIVEP-Gripe` (`SRAG`)** (CSV aberto sem chave, `CO_MUN_RES` `ibge7`: UTI, ventilação invasiva e mediana/`p90` de `DT_SIN_PRI -> DT_INTERNA`) | Saturação de fila vital (`Kingman` $\rho_{\mathrm{queue}} \to 1^-$) e latência hospitalar `TTR_eff` (`90 §2.2/§3`) *(distinto de `SINAN` arboviroses e `SIH/SUS`)* | Zero-PII; estritamente **`CO_MUN_RES`** (nunca `CO_MUN_NOT`); tripla bitemporalidade `DT_SIN_PRI <= DT_DIGITA <= t_cut` com `is_provisional = true` nas últimas 8 semanas + guarda MNAR em `p90`; selo lateral fora dos eixos |
