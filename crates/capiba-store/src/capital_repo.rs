@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
     ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus, PaidDisbursementState,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_reopen,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -14,13 +14,14 @@ use capiba_core::reputation::SCALE;
 use capiba_core::sha256::{sha256, sha256_hex};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_iso};
 use crate::pqc::verify_ed25519_strict_hex;
-use crate::territory_repo::ensure_verified_active_osc;
+use crate::routing_repo::TERRITORY_SUBTREE_SQL;
+use crate::territory_repo::{TerritoryIndicatorOut, ensure_verified_active_osc};
 
 pub(crate) const CORROBORATED_TIERS: &[&str] = &[
     "corroborated",
@@ -46,6 +47,28 @@ pub struct ContractFacilityRef {
     pub territory_id: String,
 }
 
+pub const CONTRACT_TAIL_QUANTILE_KEYS: &[&str] = &[
+    "contracts_value_median_brl",
+    "contracts_value_p90_brl",
+    "contracts_value_p99_brl",
+    "contracts_max_share_pct",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContractTailQuantilesOut {
+    pub territory_id: String,
+    pub reference_year: i64,
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub reference_period: Option<String>,
+    pub source_name: String,
+    pub contracts_count: i64,
+    pub contracts_value_median_brl: Option<f64>,
+    pub contracts_value_p90_brl: Option<f64>,
+    pub contracts_value_p99_brl: Option<f64>,
+    pub contracts_max_share_pct: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractAuditOut {
     pub id: String,
@@ -69,6 +92,8 @@ pub struct ContractAuditOut {
     pub amendment_ratio_ppm: i64,
     pub amendment_pct: f64,
     pub facilities: Vec<ContractFacilityRef>,
+    #[serde(default)]
+    pub facility_linkage_status: String,
     pub total_signals: i64,
     pub corroborated_signals: i64,
     pub affected_facilities: i64,
@@ -91,6 +116,281 @@ pub struct ContractAuditOut {
     pub budget_basis: Option<String>,
     #[serde(default)]
     pub paid_disbursement_state: String,
+    #[serde(default)]
+    pub s3star_reopened: bool,
+    #[serde(default)]
+    pub s3star_reopen_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_quantiles: Option<ContractTailQuantilesOut>,
+}
+
+#[must_use]
+pub(crate) const fn facility_linkage_status_code(facilities: &[ContractFacilityRef]) -> &'static str {
+    if facilities.is_empty() {
+        "unlinked_no_match"
+    } else {
+        "linked"
+    }
+}
+
+pub fn extract_contract_year(start_date: &str) -> Option<i64> {
+    let trimmed = start_date.trim();
+    if let Some(yr) = trimmed
+        .get(0..4)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|y| (2000..=2100).contains(y))
+    {
+        return Some(yr);
+    }
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[2] == b'/'
+        && trimmed.as_bytes()[5] == b'/'
+        && let Some(yr) = trimmed
+            .get(6..10)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|y| (2000..=2100).contains(y))
+    {
+        return Some(yr);
+    }
+    None
+}
+
+pub(crate) type TailQuantileIndicatorRow = (String, i64, i64, bool, Option<String>, String);
+
+pub(crate) fn build_contract_tail_quantiles_from_rows(
+    territory_id: &str,
+    rows: &[TailQuantileIndicatorRow],
+    counts_by_year: &BTreeMap<i64, i64>,
+    fallback_total_count: i64,
+) -> Vec<ContractTailQuantilesOut> {
+    let mut by_year: BTreeMap<i64, ContractTailQuantilesOut> = BTreeMap::new();
+    let mut seen_keys: BTreeSet<(i64, String)> = BTreeSet::new();
+
+    for (metric_key, val_x10000, ref_year, is_prov, ref_period, source_name) in rows {
+        if !CONTRACT_TAIL_QUANTILE_KEYS.contains(&metric_key.as_str()) {
+            continue;
+        }
+        if !seen_keys.insert((*ref_year, metric_key.clone())) {
+            continue;
+        }
+        let entry = by_year.entry(*ref_year).or_insert_with(|| ContractTailQuantilesOut {
+            territory_id: String::from(territory_id),
+            reference_year: *ref_year,
+            is_provisional: *is_prov,
+            reference_period: ref_period.clone(),
+            source_name: source_name.clone(),
+            contracts_count: counts_by_year
+                .get(ref_year)
+                .copied()
+                .unwrap_or(fallback_total_count),
+            contracts_value_median_brl: None,
+            contracts_value_p90_brl: None,
+            contracts_value_p99_brl: None,
+            contracts_max_share_pct: None,
+        });
+        entry.is_provisional |= *is_prov;
+        if entry.reference_period.is_none() && ref_period.is_some() {
+            entry.reference_period = ref_period.clone();
+        }
+        let val = (*val_x10000 as f64) / 10_000.0;
+        match metric_key.as_str() {
+            "contracts_value_median_brl" => entry.contracts_value_median_brl = Some(val),
+            "contracts_value_p90_brl" => entry.contracts_value_p90_brl = Some(val),
+            "contracts_value_p99_brl" => entry.contracts_value_p99_brl = Some(val),
+            "contracts_max_share_pct" => entry.contracts_max_share_pct = Some(val),
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<ContractTailQuantilesOut> = by_year.into_values().collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.reference_year));
+    out
+}
+
+#[must_use]
+pub fn build_contract_tail_quantiles_from_indicators(
+    territory_id: &str,
+    indicators: &[TerritoryIndicatorOut],
+    counts_by_year: &BTreeMap<i64, i64>,
+    fallback_total_count: i64,
+) -> Vec<ContractTailQuantilesOut> {
+    let mut rows: Vec<TailQuantileIndicatorRow> = indicators
+        .iter()
+        .filter(|ind| CONTRACT_TAIL_QUANTILE_KEYS.contains(&ind.metric_key.as_str()))
+        .map(|ind| {
+            (
+                ind.metric_key.clone(),
+                ind.metric_value_x10000,
+                ind.reference_year,
+                ind.is_provisional,
+                ind.reference_period.clone(),
+                ind.source_name.clone(),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| b.2.cmp(&a.2)));
+    build_contract_tail_quantiles_from_rows(
+        territory_id,
+        &rows,
+        counts_by_year,
+        fallback_total_count,
+    )
+}
+
+#[must_use]
+pub fn select_primary_tail_quantiles(
+    by_year: &[ContractTailQuantilesOut],
+) -> Option<ContractTailQuantilesOut> {
+    by_year
+        .iter()
+        .max_by(|a, b| {
+            (!a.is_provisional)
+                .cmp(&(!b.is_provisional))
+                .then_with(|| a.reference_year.cmp(&b.reference_year))
+        })
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_s3star_reopen_reasons(
+    audits_total: i64,
+    audits_irreg: i64,
+    latest_finding_status: Option<&str>,
+    latest_audit_created_at: Option<&str>,
+    baseline_amendments_cents: Option<i64>,
+    baseline_paid_cents: Option<i64>,
+    current_amendments_cents: i64,
+    current_paid_cents: i64,
+    contract_updated_at: &str,
+) -> Vec<String> {
+    if audits_total <= 0 || audits_irreg > 0 || latest_finding_status != Some("regular_verified") {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    if baseline_amendments_cents.is_some() || baseline_paid_cents.is_some() {
+        if let Some(base_amend) = baseline_amendments_cents
+            && current_amendments_cents > base_amend
+        {
+            reasons.push(format!(
+                "Novo aditivo contratual registrado após última vistoria S3* regular (R$ {:.2} -> R$ {:.2}).",
+                cents_to_brl(base_amend),
+                cents_to_brl(current_amendments_cents)
+            ));
+        }
+        if let Some(base_paid) = baseline_paid_cents
+            && current_paid_cents > base_paid
+        {
+            reasons.push(format!(
+                "Novo desembolso/pagamento registrado após última vistoria S3* regular (R$ {:.2} -> R$ {:.2}).",
+                cents_to_brl(base_paid),
+                cents_to_brl(current_paid_cents)
+            ));
+        }
+    } else if let Some(audit_ts) = latest_audit_created_at
+        && contract_updated_at > audit_ts
+    {
+        if current_amendments_cents > 0 {
+            reasons.push(format!(
+                "Aditivo contratual ativo em contrato atualizado após última vistoria S3* regular (R$ {:.2}).",
+                cents_to_brl(current_amendments_cents)
+            ));
+        }
+        if current_paid_cents > 0 {
+            reasons.push(format!(
+                "Desembolso registrado em contrato atualizado após última vistoria S3* regular (R$ {:.2}).",
+                cents_to_brl(current_paid_cents)
+            ));
+        }
+    }
+    reasons
+}
+
+pub(crate) struct AuditLedgerBaseline {
+    pub(crate) finding_status: Option<String>,
+    pub(crate) created_at: Option<String>,
+    pub(crate) baseline_amendments_cents: Option<i64>,
+    pub(crate) baseline_paid_cents: Option<i64>,
+    pub(crate) consumed_attestations: BTreeSet<(String, String)>,
+}
+
+struct FirstLedgerAudit {
+    finding_status: Option<String>,
+    baseline_amendments_cents: Option<i64>,
+    baseline_paid_cents: Option<i64>,
+}
+
+pub(crate) fn extract_audit_baseline_and_consumed_from_ledger(
+    payloads: &[String],
+    sql_latest: Option<(&str, &str, &str)>,
+) -> AuditLedgerBaseline {
+    let mut ledger_audit_ids = BTreeSet::new();
+    let mut first_ledger: Option<FirstLedgerAudit> = None;
+    let mut consumed = BTreeSet::new();
+
+    for raw_json in payloads {
+        let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+            continue;
+        };
+        if let Some(aid) = val.get("audit_id").and_then(Value::as_str) {
+            ledger_audit_ids.insert(String::from(aid));
+            if first_ledger.is_none() {
+                first_ledger = Some(FirstLedgerAudit {
+                    finding_status: val
+                        .get("finding_status")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    baseline_amendments_cents: val
+                        .get("contract_amendments_value_cents_at_audit")
+                        .and_then(Value::as_i64),
+                    baseline_paid_cents: val
+                        .get("contract_paid_value_cents_at_audit")
+                        .and_then(Value::as_i64),
+                });
+            }
+        }
+        if let Some(arr) = val.get("consumed_attestations").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(id), Some(ts)) = (
+                    item.get("id").and_then(Value::as_str),
+                    item.get("created_at").and_then(Value::as_str),
+                ) {
+                    consumed.insert((String::from(id), String::from(ts)));
+                }
+            }
+        }
+    }
+
+    if let Some((sql_id, sql_status, sql_ts)) = sql_latest
+        && !ledger_audit_ids.contains(sql_id)
+    {
+        return AuditLedgerBaseline {
+            finding_status: Some(String::from(sql_status)),
+            created_at: Some(String::from(sql_ts)),
+            baseline_amendments_cents: None,
+            baseline_paid_cents: None,
+            consumed_attestations: consumed,
+        };
+    }
+
+    if let Some(ledger) = first_ledger {
+        return AuditLedgerBaseline {
+            finding_status: ledger.finding_status,
+            created_at: sql_latest.map(|(_, _, t)| String::from(t)),
+            baseline_amendments_cents: ledger.baseline_amendments_cents,
+            baseline_paid_cents: ledger.baseline_paid_cents,
+            consumed_attestations: consumed,
+        };
+    }
+
+    AuditLedgerBaseline {
+        finding_status: sql_latest.map(|(_, s, _)| String::from(s)),
+        created_at: sql_latest.map(|(_, _, t)| String::from(t)),
+        baseline_amendments_cents: None,
+        baseline_paid_cents: None,
+        consumed_attestations: consumed,
+    }
 }
 
 pub(crate) fn detect_paid_disbursement_state(
@@ -175,6 +475,7 @@ struct RawContractRow {
     status: String,
     source_name: String,
     source_url: Option<String>,
+    updated_at: String,
 }
 
 fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
@@ -197,6 +498,7 @@ fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
         status: r.get("status")?,
         source_name: r.get("source_name")?,
         source_url: r.get("source_url")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -204,41 +506,60 @@ fn resolve_territory_silence_threshold(
     conn: &Connection,
     territory_id: &str,
 ) -> StoreResult<(i64, &'static str, Option<String>)> {
-    let loa_row: Option<(i64, String)> = conn
-        .query_row(
+    let mun_tid = resolve_municipality_territory_id(conn, territory_id)?;
+    let query_loa = |tid: &str| -> StoreResult<Option<(i64, String)>> {
+        conn.query_row(
             "SELECT COALESCE(SUM(authorized_cents), 0),
                     CASE
                         WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
                          AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
                         THEN 'loa_authorized'
-                        ELSE 'dca_committed'
+                        WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'dca_committed'
+                         AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'dca_committed'
+                        THEN 'dca_committed'
+                        ELSE 'mixed_basis'
                     END
              FROM budget_execution_loa
              WHERE territory_id = ?1
              GROUP BY fiscal_year
              HAVING SUM(authorized_cents) > 0
-             ORDER BY fiscal_year DESC
+             ORDER BY MAX(COALESCE(is_provisional, 0)) ASC, fiscal_year DESC
              LIMIT 1",
-            [territory_id],
+            [tid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
+        .optional()
+        .map_err(StoreError::from)
+    };
+    let loa_row = match query_loa(territory_id)? {
+        Some(r) => Some(r),
+        None if mun_tid != territory_id => query_loa(&mun_tid)?,
+        None => None,
+    };
     let (loa_authorized_cents, budget_basis) = match loa_row {
         Some((cents, basis)) => (Some(cents), Some(basis)),
         None => (None, None),
     };
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
-        conn.query_row(
-            "SELECT metric_value_x10000
-             FROM territory_indicators
-             WHERE territory_id = ?1 AND metric_key = 'populacao_total'
-             ORDER BY reference_year DESC, updated_at DESC, id DESC
-             LIMIT 1",
-            [territory_id],
-            |r| r.get(0),
-        )
-        .optional()?
+        let query_pop = |tid: &str| -> StoreResult<Option<i64>> {
+            conn.query_row(
+                "SELECT metric_value_x10000
+                 FROM territory_indicators
+                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+                 ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC, updated_at DESC, id DESC
+                 LIMIT 1",
+                [tid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+        };
+        match query_pop(territory_id)? {
+            Some(v) => Some(v),
+            None if mun_tid != territory_id => query_pop(&mun_tid)?,
+            None => None,
+        }
     } else {
         None
     };
@@ -249,12 +570,100 @@ fn resolve_territory_silence_threshold(
     Ok((threshold, basis, budget_basis))
 }
 
+fn resolve_municipality_territory_id(conn: &Connection, territory_id: &str) -> StoreResult<String> {
+    let mut cur = String::from(territory_id);
+    for _ in 0..5 {
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT level, parent_id FROM territories WHERE id = ?1",
+                [&cur],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((level, parent_opt)) = row else {
+            break;
+        };
+        if level == "municipality" {
+            return Ok(cur);
+        }
+        let Some(parent) = parent_opt else {
+            break;
+        };
+        cur = parent;
+    }
+    Ok(String::from(territory_id))
+}
+
+pub(crate) fn load_contract_tail_quantiles_sqlite(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<Option<ContractTailQuantilesOut>> {
+    let mun_tid = resolve_municipality_territory_id(conn, territory_id)?;
+    let ph = vec!["?"; CONTRACT_TAIL_QUANTILE_KEYS.len()].join(",");
+    let sql = format!(
+        "SELECT metric_key, metric_value_x10000, reference_year,
+                COALESCE(is_provisional, 0), reference_period, source_name
+         FROM territory_indicators
+         WHERE territory_id = ?
+           AND metric_key IN ({ph})
+         ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC, updated_at DESC, id DESC"
+    );
+    let mut bind: Vec<String> = Vec::with_capacity(1 + CONTRACT_TAIL_QUANTILE_KEYS.len());
+    bind.push(mun_tid.clone());
+    for &k in CONTRACT_TAIL_QUANTILE_KEYS {
+        bind.push(String::from(k));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<TailQuantileIndicatorRow> = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let count_sql = format!(
+        "SELECT start_date
+         FROM public_contracts
+         WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+           AND (initial_value_cents + amendments_value_cents) > 0"
+    );
+    let mut cstmt = conn.prepare(&count_sql)?;
+    let dates: Vec<String> = cstmt
+        .query_map([&mun_tid], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let total_count = dates.len() as i64;
+    let mut counts_by_year: BTreeMap<i64, i64> = BTreeMap::new();
+    for sd in dates {
+        if let Some(yr) = extract_contract_year(&sd) {
+            *counts_by_year.entry(yr).or_insert(0) += 1;
+        }
+    }
+
+    let by_year = build_contract_tail_quantiles_from_rows(
+        &mun_tid,
+        &rows,
+        &counts_by_year,
+        total_count,
+    );
+    Ok(select_primary_tail_quantiles(&by_year))
+}
+
 fn evaluate_raw_contract_with_threshold(
     conn: &Connection,
     raw: RawContractRow,
     silence_threshold_cents: i64,
     threshold_basis: &'static str,
     budget_basis: Option<String>,
+    tail_quantiles: Option<ContractTailQuantilesOut>,
 ) -> StoreResult<ContractAuditOut> {
     let mut fac_stmt = conn.prepare(
         "SELECT f.id, f.name, f.facility_type, f.territory_id
@@ -272,6 +681,7 @@ fn evaluate_raw_contract_with_threshold(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let facility_linkage_status = String::from(facility_linkage_status_code(&facilities));
 
     let mut total_signals = 0_i64;
     let mut corroborated_signals = 0_i64;
@@ -314,8 +724,54 @@ fn evaluate_raw_contract_with_threshold(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    let s3star_reopen_reasons = if audits_total > 0 && audits_irreg == 0 {
+        let latest_audit: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT id, finding_status, created_at
+                 FROM field_audits_s3star
+                 WHERE contract_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                [&raw.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((latest_id, latest_status, latest_ts)) = latest_audit {
+            let mut lstmt = conn.prepare(
+                "SELECT payload_json
+                 FROM audit_ledger
+                 WHERE event_type = 's3star_field_audit_recorded'
+                   AND entity_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 20",
+            )?;
+            let payloads: Vec<String> = lstmt
+                .query_map([&raw.id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let ledger_state = extract_audit_baseline_and_consumed_from_ledger(
+                &payloads,
+                Some((&latest_id, &latest_status, &latest_ts)),
+            );
+            detect_s3star_reopen_reasons(
+                audits_total,
+                audits_irreg,
+                ledger_state.finding_status.as_deref(),
+                ledger_state.created_at.as_deref(),
+                ledger_state.baseline_amendments_cents,
+                ledger_state.baseline_paid_cents,
+                raw.amendments_value_cents,
+                raw.paid_value_cents,
+                &raw.updated_at,
+            )
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let disbursement_state = detect_paid_disbursement_state(raw.paid_value_cents, &raw.source_name);
-    let res = evaluate_contract_audit_with_disbursement(
+    let res = evaluate_contract_audit_with_reopen(
         ContractAuditInput {
             initial_value_cents: raw.initial_value_cents,
             amendments_value_cents: raw.amendments_value_cents,
@@ -328,6 +784,7 @@ fn evaluate_raw_contract_with_threshold(
         },
         silence_threshold_cents,
         disbursement_state,
+        !s3star_reopen_reasons.is_empty(),
     );
 
     Ok(ContractAuditOut {
@@ -352,6 +809,7 @@ fn evaluate_raw_contract_with_threshold(
         amendment_ratio_ppm: res.amendment_ratio_ppm,
         amendment_pct: ppm_to_pct(res.amendment_ratio_ppm),
         facilities,
+        facility_linkage_status,
         total_signals,
         corroborated_signals,
         affected_facilities,
@@ -372,12 +830,23 @@ fn evaluate_raw_contract_with_threshold(
         paid_disbursement_state: String::from(paid_disbursement_state_code(
             res.paid_disbursement_state,
         )),
+        s3star_reopened: res.s3star_reopened,
+        s3star_reopen_reasons,
+        tail_quantiles,
     })
 }
 
 fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
     let (threshold, basis, budget_basis) = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
-    evaluate_raw_contract_with_threshold(conn, raw, threshold, basis, budget_basis)
+    let tail_quantiles = load_contract_tail_quantiles_sqlite(conn, &raw.territory_id)?;
+    evaluate_raw_contract_with_threshold(
+        conn,
+        raw,
+        threshold,
+        basis,
+        budget_basis,
+        tail_quantiles,
+    )
 }
 
 pub fn list_contracts_with_audit(
@@ -445,6 +914,7 @@ pub fn list_contracts_with_audit_scoped(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut threshold_cache: BTreeMap<String, (i64, &'static str, Option<String>)> = BTreeMap::new();
+    let mut quantiles_cache: BTreeMap<String, Option<ContractTailQuantilesOut>> = BTreeMap::new();
     let mut out = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
         let (threshold, basis, budget_basis) = if let Some(cached) = threshold_cache.get(&raw.territory_id) {
@@ -454,7 +924,21 @@ pub fn list_contracts_with_audit_scoped(
             threshold_cache.insert(raw.territory_id.clone(), resolved.clone());
             resolved
         };
-        let ev = evaluate_raw_contract_with_threshold(conn, raw, threshold, basis, budget_basis)?;
+        let tail_quantiles = if let Some(cached_q) = quantiles_cache.get(&raw.territory_id) {
+            cached_q.clone()
+        } else {
+            let resolved_q = load_contract_tail_quantiles_sqlite(conn, &raw.territory_id)?;
+            quantiles_cache.insert(raw.territory_id.clone(), resolved_q.clone());
+            resolved_q
+        };
+        let ev = evaluate_raw_contract_with_threshold(
+            conn,
+            raw,
+            threshold,
+            basis,
+            budget_basis,
+            tail_quantiles,
+        )?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -480,7 +964,10 @@ pub fn get_silent_high_value_audit_queue_scoped(
         list_contracts_with_audit_scoped(conn, None, None, None, territory_id, false)?
             .into_iter()
             .filter_map(|mut c| {
-                if c.capital_divergence_alert || c.total_signals != 0 || c.field_audits_count != 0 {
+                if c.capital_divergence_alert
+                    || c.total_signals != 0
+                    || (c.field_audits_count != 0 && !c.s3star_reopened)
+                {
                     return None;
                 }
                 let effective_threshold = if let Some(explicit) = min_value_cents {
@@ -911,6 +1398,39 @@ fn seal_s3star_field_audit_tx(
     if delta_status_zero {
         payload["delta_status_zero"] = json!(true);
     }
+    if let Some(cid) = contract_id
+        && let Some((amend_c, paid_c, ctr_updated_at)) = tx
+            .query_row(
+                "SELECT amendments_value_cents, paid_value_cents, updated_at
+                 FROM public_contracts WHERE id = ?1",
+                [cid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?
+    {
+        payload["contract_amendments_value_cents_at_audit"] = json!(amend_c);
+        payload["contract_paid_value_cents_at_audit"] = json!(paid_c);
+        payload["contract_updated_at_at_audit"] = json!(ctr_updated_at);
+    }
+    if contract_id.is_some() || facility_id.is_some() {
+        let subject_key = s3star_subject_key(contract_id, facility_id);
+        let mut att_stmt = tx.prepare(
+            "SELECT id, created_at
+             FROM s3star_witness_attestations
+             WHERE subject_key = ?1 AND finding_status = ?2",
+        )?;
+        let consumed: Vec<Value> = att_stmt
+            .query_map(params![subject_key, finding_status], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "created_at": r.get::<_, String>(1)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !consumed.is_empty() {
+            payload["consumed_attestations"] = Value::Array(consumed);
+        }
+    }
 
     let entry = append_event(
         tx,
@@ -1067,6 +1587,24 @@ fn seal_s3star_field_audit_tx(
     Ok((audit_id, entry))
 }
 
+pub(crate) fn validate_evidence_hash_anti_slapp(evidence_hash: Option<&str>) -> StoreResult<()> {
+    if let Some(ev) = normalize_opt_str(evidence_hash) {
+        let lower = ev.to_ascii_lowercase();
+        if ev.contains("://")
+            || ev.contains('/')
+            || ev.contains('\\')
+            || ev.contains('?')
+            || lower.contains(".gov.br")
+            || ev.chars().any(char::is_whitespace)
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Trava anti-SLAPP S3*: evidence_hash deve ser um resumo criptográfico local (SHA-256), nunca URL, caminho ou anexo .gov.br bruto.",
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_s3star_input(
     input: &RecordFieldAuditInput,
 ) -> StoreResult<(Option<&str>, Option<&str>, String, String)> {
@@ -1083,6 +1621,7 @@ pub(crate) fn validate_s3star_input(
             "Informe ao menos contract_id ou facility_id para a vistoria Sistema 3*.",
         )));
     }
+    validate_evidence_hash_anti_slapp(input.evidence_hash.as_deref())?;
     let clean_summary = sanitize_signal_text(&input.summary)?;
     let summary_sha = sha256_hex(clean_summary.as_str().as_bytes());
     Ok((
@@ -1349,13 +1888,30 @@ pub fn record_s3star_field_audit_or_quorum(
         })?;
     }
 
+    let consumed_attestations = if let Some(eid) = contract_id.or(facility_id) {
+        let mut lstmt = tx.prepare(
+            "SELECT payload_json
+             FROM audit_ledger
+             WHERE event_type = 's3star_field_audit_recorded'
+               AND entity_id = ?1
+             ORDER BY seq DESC
+             LIMIT 50",
+        )?;
+        let payloads: Vec<String> = lstmt
+            .query_map([eid], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        extract_audit_baseline_and_consumed_from_ledger(&payloads, None).consumed_attestations
+    } else {
+        BTreeSet::new()
+    };
+
     let mut stmt = tx.prepare(
-        "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared
+        "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared, created_at
          FROM s3star_witness_attestations
          WHERE subject_key = ?1
          ORDER BY created_at ASC, id ASC",
     )?;
-    type S3StarAttestRow = (String, String, String, String, String, Option<String>, bool);
+    type S3StarAttestRow = (String, String, String, String, String, Option<String>, bool, String);
     let rows: Vec<S3StarAttestRow> = stmt
         .query_map([&subject_key], |r| {
             Ok((
@@ -1366,14 +1922,20 @@ pub fn record_s3star_field_audit_or_quorum(
                 r.get(4)?,
                 r.get(5)?,
                 r.get::<_, i64>(6)? != 0,
+                r.get(7)?,
             ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<S3StarAttestRow>, _>>()?
+        .into_iter()
+        .filter(|(id, _, _, _, _, _, _, created_at)| {
+            !consumed_attestations.contains(&(id.clone(), created_at.clone()))
+        })
+        .collect();
     drop(stmt);
 
     let subject = sha256(subject_key.as_bytes());
     let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
-    for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif, _) in &rows {
+    for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif, _, _) in &rows {
         let Some(issuer_bytes) =
             crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         else {
@@ -1420,16 +1982,16 @@ pub fn record_s3star_field_audit_or_quorum(
 
     let valid_for_status: BTreeSet<[u8; 32]> = rows
         .iter()
-        .filter(|(_, row_status, _, _, _, _, _)| row_status == &input.finding_status)
-        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+        .filter(|(_, row_status, _, _, _, _, _, _)| row_status == &input.finding_status)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _, _)| {
             crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
         .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect();
     let pep_issuers: BTreeSet<[u8; 32]> = rows
         .iter()
-        .filter(|(_, row_status, _, _, _, _, is_pep)| row_status == &input.finding_status && *is_pep)
-        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+        .filter(|(_, row_status, _, _, _, _, is_pep, _)| row_status == &input.finding_status && *is_pep)
+        .filter_map(|(_, _, pk_hex, _, _, row_nullif, _, _)| {
             crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
         })
         .filter(|issuer| !equivocating_issuers.contains(issuer))
@@ -1927,6 +2489,7 @@ pub fn evaluate_qsa_risk_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capiba_core::capital::evaluate_contract_audit_with_disbursement;
 
     #[test]
     fn dec131_pncp_zero_paid_routes_to_unknown_source_omitted_without_zero_claim() {
@@ -1967,5 +2530,268 @@ mod tests {
             detect_paid_disbursement_state(0, "Portal Municipal SICONFI"),
             PaidDisbursementState::Measured
         );
+    }
+
+    fn setup_capital_test_db() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("mem");
+        crate::db::init_schema(&mut conn).expect("schema");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                    ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                    ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                    ('br-pe-olinda-b1', 'br-pe-olinda', 'neighborhood', 'Rio Doce', NULL, '2026-01-01T00:00:00Z');
+             INSERT INTO policy_domains (code, popular_label, loa_function_code, pilot_priority)
+             VALUES ('saude', 'Saúde', '10', 1), ('educacao', 'Educação', '12', 1)
+             ON CONFLICT DO NOTHING;
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+             VALUES ('pref-olinda', 'Prefeitura de Olinda', 'executive', 'executive_head', 'municipal', '2026-01-01T00:00:00Z');
+             INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+             VALUES ('ctr-1', '10.404.184/0001-09', 'Construtora X LTDA', 'PNCP', '2026-01-01T00:00:00Z');
+             INSERT INTO public_facilities (id, territory_id, facility_type, name, source_name, updated_at)
+             VALUES ('fac-1', 'br-pe-olinda-b1', 'ubs', 'UBS Rio Doce', 'CNES', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed base");
+        conn
+    }
+
+    #[test]
+    fn cap44_3_resolve_silence_threshold_prefers_non_provisional_and_marks_mixed_basis() {
+        let conn = setup_capital_test_db();
+        // 2026 provisório (is_provisional=1) vs 2025 fechado (is_provisional=0) com mistura de bases
+        conn.execute_batch(
+            "INSERT INTO budget_execution_loa (
+                territory_id, policy_domain_code, fiscal_year, loa_function_code,
+                authorized_cents, paid_cents, source_name, is_provisional, budget_basis, updated_at
+             ) VALUES
+                ('br-pe-olinda', 'saude', 2026, '10', 10_000_000_000, 1_000_000_000, 'RREO-B1', 1, 'loa_authorized', '2026-03-01T00:00:00Z'),
+                ('br-pe-olinda', 'saude', 2025, '10', 2_000_000_000, 1_500_000_000, 'RREO-2025', 0, 'loa_authorized', '2026-01-15T00:00:00Z'),
+                ('br-pe-olinda', 'educacao', 2025, '12', 2_000_000_000, 1_500_000_000, 'DCA-2025', 0, 'dca_committed', '2026-01-15T00:00:00Z');",
+        )
+        .expect("seed loa");
+
+        let (threshold, basis, budget_basis) =
+            resolve_territory_silence_threshold(&conn, "br-pe-olinda").expect("threshold");
+        // Deve eleger 2025 (não-provisório): soma = 4_000_000_000 -> 0,5% = 20_000_000, e marcar 'mixed_basis'
+        assert_eq!(threshold, 20_000_000);
+        assert_eq!(basis, "loa_0_5pct_clamped");
+        assert_eq!(budget_basis.as_deref(), Some("mixed_basis"));
+    }
+
+    #[test]
+    fn cap44_5_facility_linkage_and_cap46_2_quantiles_work_without_official_index() {
+        let conn = setup_capital_test_db();
+        conn.execute_batch(
+            "INSERT INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, amendments_value_cents, paid_value_cents,
+                start_date, status, source_name, updated_at
+             ) VALUES
+                ('ct-linked', '01/2024', 'ctr-1', 'pref-olinda', 'br-pe-olinda-b1', 'saude', 'Reforma UBS', 60_000_000, 0, 0, '2024-02-01', 'active', 'PNCP', '2026-01-01T00:00:00Z'),
+                ('ct-unlinked', '02/2024', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude', 'Aquisição genérica', 80_000_000, 0, 0, '2024-03-01', 'active', 'SICONFI', '2026-01-01T00:00:00Z');
+             INSERT INTO contract_facilities (contract_id, facility_id) VALUES ('ct-linked', 'fac-1');
+             INSERT INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, is_provisional, reference_period, updated_at
+             ) VALUES
+                ('br-pe-olinda', 'contracts_value_median_brl', 7_000_000_000, 'BRL', 2024, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 0, '2024', '2026-02-01T00:00:00Z'),
+                ('br-pe-olinda', 'contracts_value_p90_brl', 12_000_000_000, 'BRL', 2024, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 0, '2024', '2026-02-01T00:00:00Z'),
+                ('br-pe-olinda', 'contracts_max_share_pct', 571_428, 'pct', 2024, 'Capiba — Auditoria de Cauda Pesada de Contratos (PNCP/TCE)', 0, '2024', '2026-02-01T00:00:00Z');",
+        )
+        .expect("seed contracts & quantiles");
+
+        let list = list_contracts_with_audit_scoped(&conn, None, None, None, Some("br-pe-olinda"), false)
+            .expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "ct-unlinked");
+        assert_eq!(list[0].facility_linkage_status, "unlinked_no_match");
+        assert_eq!(list[0].paid_disbursement_state, "measured");
+
+        let linked_list =
+            list_contracts_with_audit_scoped(&conn, None, None, None, Some("br-pe-olinda-b1"), false)
+                .expect("linked");
+        let linked = linked_list.iter().find(|c| c.id == "ct-linked").expect("ct-linked");
+        assert_eq!(linked.facility_linkage_status, "linked");
+        assert_eq!(linked.paid_disbursement_state, "unknown_source_omitted");
+        let tq = linked.tail_quantiles.as_ref().expect("tail_quantiles from municipality");
+        assert_eq!(tq.territory_id, "br-pe-olinda");
+        assert_eq!(tq.reference_year, 2024);
+        assert!(!tq.is_provisional);
+        assert_eq!(tq.contracts_count, 2);
+        assert_eq!(tq.contracts_value_median_brl, Some(700_000.0));
+        assert_eq!(tq.contracts_value_p90_brl, Some(1_200_000.0));
+        assert_eq!(tq.contracts_value_p99_brl, None);
+        assert_eq!(tq.contracts_max_share_pct, Some(57.1428));
+    }
+
+    #[test]
+    fn dec048_s3star_reopens_on_amendment_and_disbursement_and_guards_stale_attestations() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let mut conn = setup_capital_test_db();
+        conn.execute_batch(
+            "INSERT INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, amendments_value_cents, paid_value_cents,
+                start_date, status, source_name, updated_at
+             ) VALUES (
+                'ct-reopen', '99/2025', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude',
+                'Reforma completa da rede de UBS', 60_000_000, 0, 10_000_000,
+                '2025-01-10', 'active', 'SICONFI', '2025-01-10T00:00:00Z'
+             );",
+        )
+        .expect("seed contract");
+
+        // Anti-SLAPP: rejeita URL .gov.br bruta como evidence_hash
+        let anti_slapp_err = validate_s3star_input(&RecordFieldAuditInput {
+            territory_id: String::from("br-pe-olinda"),
+            finding_status: String::from("irregularity_found"),
+            summary: String::from("Relato técnico válido sem dados pessoais."),
+            contract_id: Some(String::from("ct-reopen")),
+            evidence_hash: Some(String::from("https://portal.empresa.gov.br/processo.pdf")),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(format!("{anti_slapp_err}").contains("anti-SLAPP"));
+
+        let sign_witness = |sk: &SigningKey, ev_hash: &str, summary: &str| -> (String, String) {
+            let msg = s3star_audit_message(
+                "br-pe-olinda",
+                Some("ct-reopen"),
+                None,
+                "regular_verified",
+                ev_hash,
+                &sha256_hex(summary.as_bytes()),
+            );
+            (
+                hex::encode(sk.verifying_key().to_bytes()),
+                hex::encode(sk.sign(msg.as_bytes()).to_bytes()),
+            )
+        };
+
+        // 1. Quórum cidadão (2 testemunhas) sela regular_verified -> sai da fila S3*
+        let sum1 = "Obra inicial conferida regularmente no local.";
+        let ev1 = sha256_hex(b"vistoria-1");
+        let w1 = SigningKey::from_bytes(&[11u8; 32]);
+        let w2 = SigningKey::from_bytes(&[12u8; 32]);
+        let (pk1, sig1) = sign_witness(&w1, &ev1, sum1);
+        let (pk2, sig2) = sign_witness(&w2, &ev1, sum1);
+
+        let r1 = record_s3star_field_audit_or_quorum(
+            &mut conn,
+            &RecordFieldAuditInput {
+                territory_id: String::from("br-pe-olinda"),
+                finding_status: String::from("regular_verified"),
+                summary: String::from(sum1),
+                contract_id: Some(String::from("ct-reopen")),
+                evidence_hash: Some(ev1.clone()),
+                actor_pubkey_hex: Some(pk1),
+                actor_signature_hex: Some(sig1),
+                action_nullifier: Some(String::from("nullif-w1")),
+                ..Default::default()
+            },
+        )
+        .expect("w1");
+        assert!(!r1.sealed);
+        let r2 = record_s3star_field_audit_or_quorum(
+            &mut conn,
+            &RecordFieldAuditInput {
+                territory_id: String::from("br-pe-olinda"),
+                finding_status: String::from("regular_verified"),
+                summary: String::from(sum1),
+                contract_id: Some(String::from("ct-reopen")),
+                evidence_hash: Some(ev1),
+                actor_pubkey_hex: Some(pk2),
+                actor_signature_hex: Some(sig2),
+                action_nullifier: Some(String::from("nullif-w2")),
+                ..Default::default()
+            },
+        )
+        .expect("w2");
+        assert!(r2.sealed);
+
+        let q_after_seal =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue");
+        assert!(q_after_seal.is_empty());
+
+        // 2. Novo aditivo contratual reabre S3* e devolve o contrato para a fila!
+        conn.execute(
+            "UPDATE public_contracts SET amendments_value_cents = 5_000_000 WHERE id = 'ct-reopen'",
+            [],
+        )
+        .expect("add amendment");
+
+        let q_reopened =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue reopened");
+        assert_eq!(q_reopened.len(), 1);
+        assert!(q_reopened[0].s3star_reopened);
+        assert_eq!(
+            q_reopened[0].observability_status,
+            "unverified_high_value_silence"
+        );
+        assert!(q_reopened[0].s3star_reopen_reasons[0].contains("aditivo"));
+
+        // 3. Apenas 1 nova testemunha pós-reabertura NÃO pode auto-selar aproveitando w1/w2 antigos!
+        let sum2 = "Nova vistoria pós-aditivo realizada em campo.";
+        let ev2 = sha256_hex(b"vistoria-2");
+        let w3 = SigningKey::from_bytes(&[13u8; 32]);
+        let w4 = SigningKey::from_bytes(&[14u8; 32]);
+        let (pk3, sig3) = sign_witness(&w3, &ev2, sum2);
+        let (pk4, sig4) = sign_witness(&w4, &ev2, sum2);
+
+        let r3 = record_s3star_field_audit_or_quorum(
+            &mut conn,
+            &RecordFieldAuditInput {
+                territory_id: String::from("br-pe-olinda"),
+                finding_status: String::from("regular_verified"),
+                summary: String::from(sum2),
+                contract_id: Some(String::from("ct-reopen")),
+                evidence_hash: Some(ev2.clone()),
+                actor_pubkey_hex: Some(pk3),
+                actor_signature_hex: Some(sig3),
+                action_nullifier: Some(String::from("nullif-w3")),
+                ..Default::default()
+            },
+        )
+        .expect("w3");
+        assert!(!r3.sealed, "1 nova testemunha não pode reaproveitar quórum pré-reabertura");
+        assert_eq!(r3.quorum_count, 1);
+
+        // 4. 2ª nova testemunha sela novamente e fecha a reabertura
+        let r4 = record_s3star_field_audit_or_quorum(
+            &mut conn,
+            &RecordFieldAuditInput {
+                territory_id: String::from("br-pe-olinda"),
+                finding_status: String::from("regular_verified"),
+                summary: String::from(sum2),
+                contract_id: Some(String::from("ct-reopen")),
+                evidence_hash: Some(ev2),
+                actor_pubkey_hex: Some(pk4),
+                actor_signature_hex: Some(sig4),
+                action_nullifier: Some(String::from("nullif-w4")),
+                ..Default::default()
+            },
+        )
+        .expect("w4");
+        assert!(r4.sealed);
+
+        let q_reclosed =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue reclosed");
+        assert!(q_reclosed.is_empty());
+
+        // 5. Novo desembolso/pagamento posterior também reabre S3*
+        conn.execute(
+            "UPDATE public_contracts SET paid_value_cents = 35_000_000 WHERE id = 'ct-reopen'",
+            [],
+        )
+        .expect("add disbursement");
+        let q_disb =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue disb");
+        assert_eq!(q_disb.len(), 1);
+        assert!(q_disb[0].s3star_reopened);
+        assert!(q_disb[0].s3star_reopen_reasons[0].contains("desembolso"));
     }
 }

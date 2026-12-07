@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
     ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
+    effective_high_value_silence_cents, evaluate_contract_audit_with_reopen,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -12,19 +12,23 @@ use capiba_core::civic_stoch::{
 use capiba_core::reputation::SCALE;
 use capiba_core::sha256::{sha256, sha256_hex};
 use deadpool_postgres::GenericClient;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::capital_repo::{
-    CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef, EquivocationCertificateOut,
-    FieldAuditQuorumOut, LoaExecutionOut, OversightUnitRef, ParliamentaryAmendmentOut,
-    QsaRiskAlertOut, RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, SignalCapitalContext,
-    build_qsa_risk_alerts, cents_to_brl, collect_and_verify_s3star_witnesses,
-    detect_paid_disbursement_state, normalize_opt_str, paid_disbursement_state_code, ppm_to_pct,
-    reconcile_batch_s3star_witnesses, s3star_subject_key, validate_s3star_input,
+    CONTRACT_TAIL_QUANTILE_KEYS, CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef,
+    ContractTailQuantilesOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
+    OversightUnitRef, ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
+    S3STAR_CITIZEN_QUORUM, SignalCapitalContext, TailQuantileIndicatorRow,
+    build_contract_tail_quantiles_from_rows, build_qsa_risk_alerts, cents_to_brl,
+    collect_and_verify_s3star_witnesses, detect_paid_disbursement_state,
+    detect_s3star_reopen_reasons, extract_audit_baseline_and_consumed_from_ledger,
+    extract_contract_year, facility_linkage_status_code, normalize_opt_str,
+    paid_disbursement_state_code, ppm_to_pct, reconcile_batch_s3star_witnesses,
+    s3star_subject_key, select_primary_tail_quantiles, validate_s3star_input,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -32,7 +36,7 @@ use crate::notifications_repo::NewAlgedonicNotification;
 use crate::ports::{BoxFuture, CapitalStorePort, TerritoryFiscalSummaryOut};
 
 use super::ledger::pg_append_ledger_event;
-use super::territory::pg_ensure_verified_active_osc;
+use super::territory::{PG_TERRITORY_SUBTREE_SQL, pg_ensure_verified_active_osc};
 use super::vault_notif_fed::pg_record_algedonic_notification;
 use super::{PostgresCivicStore, pg_err};
 
@@ -55,6 +59,7 @@ struct PgRawContractRow {
     status: String,
     source_name: String,
     source_url: Option<String>,
+    updated_at: String,
 }
 
 fn parse_pg_raw_contract_row(r: &Row) -> PgRawContractRow {
@@ -77,50 +82,78 @@ fn parse_pg_raw_contract_row(r: &Row) -> PgRawContractRow {
         contractor_name: r.get(15),
         contractor_cnpj: r.get(16),
         authority_name: r.get(17),
+        updated_at: r.get(18),
     }
 }
 
-async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
+async fn pg_query_loa_threshold_row<C: GenericClient + Sync>(
     client: &C,
-    territory_id: &str,
-) -> StoreResult<(i64, &'static str, Option<String>)> {
-    let loa_row = client
+    tid: &str,
+) -> StoreResult<Option<(i64, String)>> {
+    let row = client
         .query_opt(
             "SELECT COALESCE(SUM(authorized_cents), 0)::BIGINT,
                     CASE
                         WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
                          AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'loa_authorized'
                         THEN 'loa_authorized'
-                        ELSE 'dca_committed'
+                        WHEN MIN(COALESCE(budget_basis, 'dca_committed')) = 'dca_committed'
+                         AND MAX(COALESCE(budget_basis, 'dca_committed')) = 'dca_committed'
+                        THEN 'dca_committed'
+                        ELSE 'mixed_basis'
                     END
              FROM budget_execution_loa
              WHERE territory_id = $1
              GROUP BY fiscal_year
              HAVING SUM(authorized_cents) > 0
-             ORDER BY fiscal_year DESC
+             ORDER BY MAX(COALESCE(is_provisional, 0)) ASC, fiscal_year DESC
              LIMIT 1",
-            &[&territory_id],
+            &[&tid],
         )
         .await
         .map_err(|e| pg_err("silence_threshold_loa", e))?;
+    Ok(row.map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1))))
+}
+
+async fn pg_query_pop_x10000<C: GenericClient + Sync>(
+    client: &C,
+    tid: &str,
+) -> StoreResult<Option<i64>> {
+    let row = client
+        .query_opt(
+            "SELECT metric_value_x10000
+             FROM territory_indicators
+             WHERE territory_id = $1 AND metric_key = 'populacao_total'
+             ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC, updated_at DESC, id DESC
+             LIMIT 1",
+            &[&tid],
+        )
+        .await
+        .map_err(|e| pg_err("silence_threshold_pop", e))?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+) -> StoreResult<(i64, &'static str, Option<String>)> {
+    let mun_tid = pg_resolve_municipality_territory_id(client, territory_id).await?;
+    let loa_row = match pg_query_loa_threshold_row(client, territory_id).await? {
+        Some(r) => Some(r),
+        None if mun_tid != territory_id => pg_query_loa_threshold_row(client, &mun_tid).await?,
+        None => None,
+    };
     let (loa_authorized_cents, budget_basis) = match loa_row {
-        Some(r) => (Some(r.get::<_, i64>(0)), Some(r.get::<_, String>(1))),
+        Some((cents, basis)) => (Some(cents), Some(basis)),
         None => (None, None),
     };
 
     let pop_x10000: Option<i64> = if loa_authorized_cents.is_none() {
-        client
-            .query_opt(
-                "SELECT metric_value_x10000
-                 FROM territory_indicators
-                 WHERE territory_id = $1 AND metric_key = 'populacao_total'
-                 ORDER BY reference_year DESC, updated_at DESC, id DESC
-                 LIMIT 1",
-                &[&territory_id],
-            )
-            .await
-            .map_err(|e| pg_err("silence_threshold_pop", e))?
-            .map(|r| r.get(0))
+        match pg_query_pop_x10000(client, territory_id).await? {
+            Some(v) => Some(v),
+            None if mun_tid != territory_id => pg_query_pop_x10000(client, &mun_tid).await?,
+            None => None,
+        }
     } else {
         None
     };
@@ -131,10 +164,106 @@ async fn pg_resolve_territory_silence_threshold<C: GenericClient + Sync>(
     Ok((threshold, basis, budget_basis))
 }
 
+async fn pg_resolve_municipality_territory_id<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+) -> StoreResult<String> {
+    let mut cur = String::from(territory_id);
+    for _ in 0..5 {
+        let row = client
+            .query_opt(
+                "SELECT level, parent_id FROM territories WHERE id = $1",
+                &[&cur],
+            )
+            .await
+            .map_err(|e| pg_err("resolve_mun_tid", e))?;
+        let Some(r) = row else {
+            break;
+        };
+        let level: String = r.get(0);
+        let parent_opt: Option<String> = r.get(1);
+        if level == "municipality" {
+            return Ok(cur);
+        }
+        let Some(parent) = parent_opt else {
+            break;
+        };
+        cur = parent;
+    }
+    Ok(String::from(territory_id))
+}
+
+pub(crate) async fn pg_load_contract_tail_quantiles<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+) -> StoreResult<Option<ContractTailQuantilesOut>> {
+    let mun_tid = pg_resolve_municipality_territory_id(client, territory_id).await?;
+    let keys_owned: Vec<String> = CONTRACT_TAIL_QUANTILE_KEYS
+        .iter()
+        .map(|&s| String::from(s))
+        .collect();
+    let ind_rows = client
+        .query(
+            "SELECT metric_key, metric_value_x10000, reference_year::BIGINT,
+                    COALESCE(is_provisional, 0)::BIGINT, reference_period, source_name
+             FROM territory_indicators
+             WHERE territory_id = $1
+               AND metric_key = ANY($2)
+             ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC, updated_at DESC, id DESC",
+            &[&mun_tid, &keys_owned],
+        )
+        .await
+        .map_err(|e| pg_err("tail_quantiles_ind", e))?;
+    if ind_rows.is_empty() {
+        return Ok(None);
+    }
+    let rows: Vec<TailQuantileIndicatorRow> = ind_rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get::<_, i64>(3) != 0,
+                r.get(4),
+                r.get(5),
+            )
+        })
+        .collect();
+
+    let count_sql = format!(
+        "SELECT start_date
+         FROM public_contracts
+         WHERE territory_id IN ({PG_TERRITORY_SUBTREE_SQL})
+           AND (initial_value_cents + amendments_value_cents) > 0"
+    );
+    let date_rows = client
+        .query(&count_sql, &[&mun_tid])
+        .await
+        .map_err(|e| pg_err("tail_quantiles_counts", e))?;
+    let total_count = date_rows.len() as i64;
+    let mut counts_by_year: BTreeMap<i64, i64> = BTreeMap::new();
+    for r in date_rows {
+        let sd: String = r.get(0);
+        if let Some(yr) = extract_contract_year(&sd) {
+            *counts_by_year.entry(yr).or_insert(0) += 1;
+        }
+    }
+
+    let by_year = build_contract_tail_quantiles_from_rows(
+        &mun_tid,
+        &rows,
+        &counts_by_year,
+        total_count,
+    );
+    Ok(select_primary_tail_quantiles(&by_year))
+}
+
 async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     client: &C,
     raw: PgRawContractRow,
     threshold_override: Option<(i64, &'static str, Option<String>)>,
+    tail_quantiles_override: Option<Option<ContractTailQuantilesOut>>,
 ) -> StoreResult<ContractAuditOut> {
     let fac_rows = client
         .query(
@@ -155,6 +284,7 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
             territory_id: r.get(3),
         })
         .collect();
+    let facility_linkage_status = String::from(facility_linkage_status_code(&facilities));
 
     let mut total_signals = 0_i64;
     let mut corroborated_signals = 0_i64;
@@ -193,13 +323,68 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     let audits_total: i64 = audit_stats.get(0);
     let audits_irreg: i64 = audit_stats.get(1);
 
+    let s3star_reopen_reasons = if audits_total > 0 && audits_irreg == 0 {
+        let latest_audit = client
+            .query_opt(
+                "SELECT id, finding_status, created_at
+                 FROM field_audits_s3star
+                 WHERE contract_id = $1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                &[&raw.id],
+            )
+            .await
+            .map_err(|e| pg_err("eval_contract_latest_audit", e))?;
+        if let Some(ar) = latest_audit {
+            let latest_id: String = ar.get(0);
+            let latest_status: String = ar.get(1);
+            let latest_ts: String = ar.get(2);
+            let ledger_rows = client
+                .query(
+                    "SELECT payload_json
+                     FROM audit_ledger
+                     WHERE event_type = 's3star_field_audit_recorded'
+                       AND entity_id = $1
+                     ORDER BY seq DESC
+                     LIMIT 20",
+                    &[&raw.id],
+                )
+                .await
+                .map_err(|e| pg_err("eval_contract_audit_ledger", e))?;
+            let payloads: Vec<String> = ledger_rows.into_iter().map(|r| r.get(0)).collect();
+            let ledger_state = extract_audit_baseline_and_consumed_from_ledger(
+                &payloads,
+                Some((&latest_id, &latest_status, &latest_ts)),
+            );
+            detect_s3star_reopen_reasons(
+                audits_total,
+                audits_irreg,
+                ledger_state.finding_status.as_deref(),
+                ledger_state.created_at.as_deref(),
+                ledger_state.baseline_amendments_cents,
+                ledger_state.baseline_paid_cents,
+                raw.amendments_value_cents,
+                raw.paid_value_cents,
+                &raw.updated_at,
+            )
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let (silence_threshold_cents, threshold_basis, budget_basis) = match threshold_override {
         Some(triple) => triple,
         None => pg_resolve_territory_silence_threshold(client, &raw.territory_id).await?,
     };
+    let tail_quantiles = match tail_quantiles_override {
+        Some(cached) => cached,
+        None => pg_load_contract_tail_quantiles(client, &raw.territory_id).await?,
+    };
 
     let disbursement_state = detect_paid_disbursement_state(raw.paid_value_cents, &raw.source_name);
-    let res = evaluate_contract_audit_with_disbursement(
+    let res = evaluate_contract_audit_with_reopen(
         ContractAuditInput {
             initial_value_cents: raw.initial_value_cents,
             amendments_value_cents: raw.amendments_value_cents,
@@ -212,6 +397,7 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         },
         silence_threshold_cents,
         disbursement_state,
+        !s3star_reopen_reasons.is_empty(),
     );
 
     Ok(ContractAuditOut {
@@ -236,6 +422,7 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         amendment_ratio_ppm: res.amendment_ratio_ppm,
         amendment_pct: ppm_to_pct(res.amendment_ratio_ppm),
         facilities,
+        facility_linkage_status,
         total_signals,
         corroborated_signals,
         affected_facilities,
@@ -256,6 +443,9 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         paid_disbursement_state: String::from(paid_disbursement_state_code(
             res.paid_disbursement_state,
         )),
+        s3star_reopened: res.s3star_reopened,
+        s3star_reopen_reasons,
+        tail_quantiles,
     })
 }
 
@@ -294,7 +484,8 @@ pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>
                 pc.territory_id, pc.policy_domain_code, pc.object_summary,
                 pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents,
                 pc.start_date, pc.end_date, pc.status, pc.source_name, pc.source_url,
-                c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name
+                c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name,
+                pc.updated_at
          FROM public_contracts pc
          JOIN contractors c ON c.id = pc.contractor_id
          JOIN authority_units au ON au.id = pc.authority_unit_id",
@@ -312,6 +503,7 @@ pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>
         .map_err(|e| pg_err("list_contracts", e))?;
 
     let mut threshold_cache: BTreeMap<String, (i64, &'static str, Option<String>)> = BTreeMap::new();
+    let mut quantiles_cache: BTreeMap<String, Option<ContractTailQuantilesOut>> = BTreeMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let raw = parse_pg_raw_contract_row(&r);
@@ -322,7 +514,14 @@ pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>
             threshold_cache.insert(raw.territory_id.clone(), resolved.clone());
             resolved
         };
-        let ev = pg_evaluate_raw_contract(client, raw, Some(triple)).await?;
+        let tq = if let Some(cached_q) = quantiles_cache.get(&raw.territory_id) {
+            cached_q.clone()
+        } else {
+            let resolved_q = pg_load_contract_tail_quantiles(client, &raw.territory_id).await?;
+            quantiles_cache.insert(raw.territory_id.clone(), resolved_q.clone());
+            resolved_q
+        };
+        let ev = pg_evaluate_raw_contract(client, raw, Some(triple), Some(tq)).await?;
         if !divergence_only || ev.capital_divergence_alert {
             out.push(ev);
         }
@@ -554,26 +753,27 @@ pub(crate) async fn pg_get_signal_capital_context<C: GenericClient + Sync>(
 
     let mut linked_contracts = Vec::new();
     if let Some(fid) = facility_id {
-        let rows = client
-            .query(
-                "SELECT pc.id, pc.contract_number, pc.contractor_id, pc.authority_unit_id,
-                        pc.territory_id, pc.policy_domain_code, pc.object_summary,
-                        pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents,
-                        pc.start_date, pc.end_date, pc.status, pc.source_name, pc.source_url,
-                        c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name
-                 FROM contract_facilities cf
-                 JOIN public_contracts pc ON pc.id = cf.contract_id
-                 JOIN contractors c ON c.id = pc.contractor_id
-                 JOIN authority_units au ON au.id = pc.authority_unit_id
-                 WHERE cf.facility_id = $1",
-                &[&fid],
-            )
-            .await
-            .map_err(|e| pg_err("signal_capital_ctx_contracts", e))?;
-        for r in rows {
-            let raw = parse_pg_raw_contract_row(&r);
-            linked_contracts.push(pg_evaluate_raw_contract(client, raw, None).await?);
-        }
+            let rows = client
+                .query(
+                    "SELECT pc.id, pc.contract_number, pc.contractor_id, pc.authority_unit_id,
+                            pc.territory_id, pc.policy_domain_code, pc.object_summary,
+                            pc.initial_value_cents, pc.amendments_value_cents, pc.paid_value_cents,
+                            pc.start_date, pc.end_date, pc.status, pc.source_name, pc.source_url,
+                            c.legal_name AS contractor_name, c.cnpj AS contractor_cnpj, au.name AS authority_name,
+                            pc.updated_at
+                     FROM contract_facilities cf
+                     JOIN public_contracts pc ON pc.id = cf.contract_id
+                     JOIN contractors c ON c.id = pc.contractor_id
+                     JOIN authority_units au ON au.id = pc.authority_unit_id
+                     WHERE cf.facility_id = $1",
+                    &[&fid],
+                )
+                .await
+                .map_err(|e| pg_err("signal_capital_ctx_contracts", e))?;
+            for r in rows {
+                let raw = parse_pg_raw_contract_row(&r);
+                linked_contracts.push(pg_evaluate_raw_contract(client, raw, None, None).await?);
+            }
     }
 
     let mut loa_execution =
@@ -736,6 +936,47 @@ async fn pg_seal_s3star_field_audit_tx<C: GenericClient + Sync>(
     });
     if delta_status_zero {
         payload["delta_status_zero"] = json!(true);
+    }
+    if let Some(cid) = contract_id
+        && let Some(cr) = client
+            .query_opt(
+                "SELECT amendments_value_cents, paid_value_cents, updated_at
+                 FROM public_contracts WHERE id = $1",
+                &[&cid],
+            )
+            .await
+            .map_err(|e| pg_err("seal_s3star_baseline", e))?
+    {
+        let amend_c: i64 = cr.get(0);
+        let paid_c: i64 = cr.get(1);
+        let ctr_updated_at: String = cr.get(2);
+        payload["contract_amendments_value_cents_at_audit"] = json!(amend_c);
+        payload["contract_paid_value_cents_at_audit"] = json!(paid_c);
+        payload["contract_updated_at_at_audit"] = json!(ctr_updated_at);
+    }
+    if contract_id.is_some() || facility_id.is_some() {
+        let subject_key = s3star_subject_key(contract_id, facility_id);
+        let att_rows = client
+            .query(
+                "SELECT id, created_at
+                 FROM s3star_witness_attestations
+                 WHERE subject_key = $1 AND finding_status = $2",
+                &[&subject_key, &finding_status],
+            )
+            .await
+            .map_err(|e| pg_err("seal_s3star_consumed_atts", e))?;
+        let consumed: Vec<Value> = att_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.get::<_, String>(0),
+                    "created_at": r.get::<_, String>(1),
+                })
+            })
+            .collect();
+        if !consumed.is_empty() {
+            payload["consumed_attestations"] = Value::Array(consumed);
+        }
     }
 
     let entry = pg_append_ledger_event(
@@ -1008,7 +1249,10 @@ impl CapitalStorePort for PostgresCivicStore {
             .await?
             .into_iter()
             .filter_map(|mut c| {
-                if c.capital_divergence_alert || c.total_signals != 0 || c.field_audits_count != 0 {
+                if c.capital_divergence_alert
+                    || c.total_signals != 0
+                    || (c.field_audits_count != 0 && !c.s3star_reopened)
+                {
                     return None;
                 }
                 let effective_threshold = if let Some(explicit) = min_value_cents {
@@ -1337,9 +1581,29 @@ impl CapitalStorePort for PostgresCivicStore {
                 })?;
             }
 
+            let consumed_attestations = if let Some(eid) = contract_id.or(facility_id) {
+                let ledger_rows = tx
+                    .query(
+                        "SELECT payload_json
+                         FROM audit_ledger
+                         WHERE event_type = 's3star_field_audit_recorded'
+                           AND entity_id = $1
+                         ORDER BY seq DESC
+                         LIMIT 50",
+                        &[&eid],
+                    )
+                    .await
+                    .map_err(|e| pg_err("record_s3star_consumed_load", e))?;
+                let payloads: Vec<String> = ledger_rows.into_iter().map(|r| r.get(0)).collect();
+                extract_audit_baseline_and_consumed_from_ledger(&payloads, None)
+                    .consumed_attestations
+            } else {
+                BTreeSet::new()
+            };
+
             let att_rows = tx
                 .query(
-                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared
+                    "SELECT id, finding_status, actor_pubkey_hex, summary, evidence_hash, action_nullifier, actor_pep_declared, created_at
                      FROM s3star_witness_attestations
                      WHERE subject_key = $1
                      ORDER BY created_at ASC, id ASC",
@@ -1348,10 +1612,10 @@ impl CapitalStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("record_s3star_att_load", e))?;
 
-            type S3StarAttestRow = (String, String, String, String, String, Option<String>, bool);
+            type S3StarAttestRow = (String, String, String, String, String, Option<String>, bool, String);
             let rows: Vec<S3StarAttestRow> = att_rows
                 .into_iter()
-                .map(|r| {
+                .map(|r| -> S3StarAttestRow {
                     (
                         r.get(0),
                         r.get(1),
@@ -1360,13 +1624,17 @@ impl CapitalStorePort for PostgresCivicStore {
                         r.get(4),
                         r.get(5),
                         r.get::<_, i32>(6) != 0,
+                        r.get(7),
                     )
+                })
+                .filter(|(id, _, _, _, _, _, _, created_at)| {
+                    !consumed_attestations.contains(&(id.clone(), created_at.clone()))
                 })
                 .collect();
 
             let subject = sha256(subject_key.as_bytes());
             let mut witnesses: Vec<SignedWitness> = Vec::with_capacity(rows.len());
-            for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif, _) in &rows {
+            for (_id, row_status, pk_hex, row_sum, row_ev, row_nullif, _, _) in &rows {
                 let Some(issuer_bytes) =
                     crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 else {
@@ -1415,18 +1683,18 @@ impl CapitalStorePort for PostgresCivicStore {
 
             let valid_for_status: BTreeSet<[u8; 32]> = rows
                 .iter()
-                .filter(|(_, row_status, _, _, _, _, _)| row_status == &input.finding_status)
-                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+                .filter(|(_, row_status, _, _, _, _, _, _)| row_status == &input.finding_status)
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _, _)| {
                     crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 })
                 .filter(|issuer| !equivocating_issuers.contains(issuer))
                 .collect();
             let pep_issuers: BTreeSet<[u8; 32]> = rows
                 .iter()
-                .filter(|(_, row_status, _, _, _, _, is_pep)| {
+                .filter(|(_, row_status, _, _, _, _, is_pep, _)| {
                     row_status == &input.finding_status && *is_pep
                 })
-                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _)| {
+                .filter_map(|(_, _, pk_hex, _, _, row_nullif, _, _)| {
                     crate::algedonia_repo::witness_issuer_bytes(row_nullif.as_deref(), pk_hex)
                 })
                 .filter(|issuer| !equivocating_issuers.contains(issuer))

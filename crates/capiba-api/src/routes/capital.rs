@@ -3,6 +3,8 @@
 //! Rotas de Rastreabilidade do Capital (contratos PNCP, LOA, emendas parlamentares, alertas QSA)
 //! e Sistema 3* (fila de silêncio de alto valor e vistorias presenciais).
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -11,15 +13,18 @@ use capiba_store::auth_repo::{
     current_epoch_day, verify_territorial_eligibility_pass_against_trusted,
 };
 use capiba_store::capital_repo::{
-    ContractAuditOut, EquivocationCertificateOut, LoaExecutionOut, ParliamentaryAmendmentOut,
-    QsaRiskAlertOut, RecordFieldAuditInput, s3star_action_scope,
+    ContractAuditOut, ContractTailQuantilesOut, EquivocationCertificateOut, LoaExecutionOut,
+    ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
+    build_contract_tail_quantiles_from_indicators, extract_contract_year, s3star_action_scope,
+    select_primary_tail_quantiles,
 };
 use capiba_store::error::StoreError;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::Deserialize;
 
 use crate::dto::{
-    AmendmentsQuery, AuditQueueQuery, ContractsQuery, EquivocationsQuery, FieldAuditReq,
-    LedgerEventApiOut, LoaQuery, QsaAlertsQuery,
+    AmendmentsQuery, AuditQueueQuery, EquivocationsQuery, FieldAuditReq, LedgerEventApiOut,
+    LoaQuery, QsaAlertsQuery,
 };
 use crate::error::ApiResult;
 use crate::security::{
@@ -28,10 +33,22 @@ use crate::security::{
 };
 use crate::state::{AppState, extract_session_token, require_citizen_async};
 
+#[derive(Deserialize)]
+pub struct CapitalContractsQuery {
+    pub contractor_id: Option<String>,
+    pub authority_unit_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub territory_id: Option<String>,
+    #[serde(default)]
+    pub divergence_only: bool,
+    #[serde(default)]
+    pub include_quantiles: bool,
+}
+
 pub async fn capital_contracts_handler(
     State(state): State<AppState>,
-    Query(q): Query<ContractsQuery>,
-) -> ApiResult<Json<Vec<ContractAuditOut>>> {
+    Query(q): Query<CapitalContractsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
     let mut results = state
         .oltp
         .list_contracts_with_audit_scoped(
@@ -42,11 +59,18 @@ pub async fn capital_contracts_handler(
             q.divergence_only,
         )
         .await?;
+    let mut resolved_mun_tid = q
+        .territory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if results.is_empty()
         && let Some(ref tid) = q.territory_id
         && let Some(info) = state.oltp.resolve_municipality_info(tid).await?
         && info.municipality_id != *tid
     {
+        resolved_mun_tid = Some(info.municipality_id.clone());
         results = state
             .oltp
             .list_contracts_with_audit_scoped(
@@ -58,7 +82,57 @@ pub async fn capital_contracts_handler(
             )
             .await?;
     }
-    Ok(Json(results))
+
+    if !q.include_quantiles {
+        let val = serde_json::to_value(results).map_err(StoreError::Serialization)?;
+        return Ok(Json(val));
+    }
+
+    let mut tail_quantiles: Option<ContractTailQuantilesOut> = None;
+    let mut tail_quantiles_by_year: Vec<ContractTailQuantilesOut> = Vec::new();
+    if let Some(ref tid) = resolved_mun_tid {
+        let mun_tid = match state.oltp.resolve_municipality_info(tid).await? {
+            Some(info) => info.municipality_id,
+            None => tid.clone(),
+        };
+        if let Ok(dossier) = state.oltp.get_territory_dossier(&mun_tid).await {
+            let has_filters = q.divergence_only
+                || q.contractor_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || q.authority_unit_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || q.policy_domain_code.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let all_contracts = if has_filters {
+                state
+                    .oltp
+                    .list_contracts_with_audit_scoped(None, None, None, Some(&mun_tid), false)
+                    .await?
+            } else {
+                results.clone()
+            };
+            let mut counts_by_year: BTreeMap<i64, i64> = BTreeMap::new();
+            let mut total_pos = 0_i64;
+            for c in &all_contracts {
+                if c.total_value_cents > 0 {
+                    total_pos += 1;
+                    if let Some(yr) = extract_contract_year(&c.start_date) {
+                        *counts_by_year.entry(yr).or_insert(0) += 1;
+                    }
+                }
+            }
+            tail_quantiles_by_year = build_contract_tail_quantiles_from_indicators(
+                &mun_tid,
+                &dossier.indicators,
+                &counts_by_year,
+                total_pos,
+            );
+            tail_quantiles = select_primary_tail_quantiles(&tail_quantiles_by_year);
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "contracts": results,
+        "tail_quantiles": tail_quantiles,
+        "tail_quantiles_by_year": tail_quantiles_by_year,
+    })))
 }
 
 pub async fn capital_loa_handler(

@@ -154,6 +154,7 @@ pub struct ContractAuditResult {
     pub divergence_reasons: Vec<String>,
     pub observability_status: ObservabilityStatus,
     pub paid_disbursement_state: PaidDisbursementState,
+    pub s3star_reopened: bool,
 }
 
 fn format_tenths_pct(ppm: i64) -> String {
@@ -180,6 +181,17 @@ pub fn evaluate_contract_audit_with_disbursement(
     input: ContractAuditInput,
     silence_threshold_cents: i64,
     disbursement: PaidDisbursementState,
+) -> ContractAuditResult {
+    evaluate_contract_audit_with_reopen(input, silence_threshold_cents, disbursement, false)
+}
+
+/// Avalia auditoria contratual considerando estado de desembolso e eventual reabertura Sistema 3*
+/// após novo aditivo ou pagamento posterior à última vistoria regular (`DEC-048`).
+pub fn evaluate_contract_audit_with_reopen(
+    input: ContractAuditInput,
+    silence_threshold_cents: i64,
+    disbursement: PaidDisbursementState,
+    s3star_reopened: bool,
 ) -> ContractAuditResult {
     let total_cents = input
         .initial_value_cents
@@ -242,17 +254,19 @@ pub fn evaluate_contract_audit_with_disbursement(
         }
     }
 
+    let effective_reopened = s3star_reopened && input.field_audits_count > 0 && input.field_audit_irregularities == 0;
     let divergence_alert = !reasons.is_empty();
     let observability_status = if divergence_alert {
         ObservabilityStatus::DivergenceAlert
     } else if input.total_signals == 0
-        && input.field_audits_count == 0
+        && (input.field_audits_count == 0 || effective_reopened)
         && total_cents >= silence_threshold_cents
     {
         ObservabilityStatus::UnverifiedHighValueSilence
     } else if input.field_audits_count > 0
         && input.field_audit_irregularities == 0
         && input.corroborated_signals == 0
+        && !effective_reopened
     {
         ObservabilityStatus::VerifiedRegularS3Star
     } else {
@@ -267,6 +281,7 @@ pub fn evaluate_contract_audit_with_disbursement(
         divergence_reasons: reasons,
         observability_status,
         paid_disbursement_state: disbursement,
+        s3star_reopened: effective_reopened,
     }
 }
 
@@ -457,5 +472,55 @@ mod tests {
         assert!(s3_unknown.capital_divergence_alert);
         assert!(!s3_unknown.divergence_reasons[0].contains("0.0% já pago"));
         assert!(s3_unknown.divergence_reasons[0].contains("não informado pela fonte"));
+    }
+
+    #[test]
+    fn dec048_s3star_reopen_downgrades_regular_status_back_to_silence_or_monitored() {
+        let base_input = ContractAuditInput {
+            initial_value_cents: 60_000_000,
+            amendments_value_cents: 10_000_000,
+            paid_value_cents: 30_000_000,
+            total_signals: 0,
+            corroborated_signals: 0,
+            affected_facilities: 0,
+            field_audits_count: 1,
+            field_audit_irregularities: 0,
+        };
+        let regular = evaluate_contract_audit_with_reopen(
+            base_input,
+            HIGH_VALUE_SILENCE_CENTS,
+            PaidDisbursementState::Measured,
+            false,
+        );
+        assert_eq!(regular.observability_status, ObservabilityStatus::VerifiedRegularS3Star);
+        assert!(!regular.s3star_reopened);
+
+        let reopened_silent = evaluate_contract_audit_with_reopen(
+            base_input,
+            HIGH_VALUE_SILENCE_CENTS,
+            PaidDisbursementState::Measured,
+            true,
+        );
+        assert_eq!(
+            reopened_silent.observability_status,
+            ObservabilityStatus::UnverifiedHighValueSilence
+        );
+        assert!(reopened_silent.s3star_reopened);
+
+        let reopened_below_threshold = evaluate_contract_audit_with_reopen(
+            ContractAuditInput {
+                initial_value_cents: 10_000_000,
+                amendments_value_cents: 2_000_000,
+                ..base_input
+            },
+            HIGH_VALUE_SILENCE_CENTS,
+            PaidDisbursementState::Measured,
+            true,
+        );
+        assert_eq!(
+            reopened_below_threshold.observability_status,
+            ObservabilityStatus::ActiveMonitored
+        );
+        assert!(reopened_below_threshold.s3star_reopened);
     }
 }

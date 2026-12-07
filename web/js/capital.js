@@ -164,6 +164,50 @@ export function switchCapitalSubtab(tabName) {
   });
 }
 
+function formatTailQuantileValue(val, fmtFn, suppressedText, isProvisional) {
+  if (val === null || val === undefined) {
+    return `<span class="badge badge-muted">${escapeHtml(suppressedText)}</span>`;
+  }
+  const provNote = isProvisional ? " (provisório)" : "";
+  return `<strong>${escapeHtml(fmtFn(val))}</strong>${escapeHtml(provNote)}`;
+}
+
+function renderTailQuantilesHtml(tq, byYear = []) {
+  if (!tq) return "";
+  const isProv = Boolean(tq.is_provisional);
+  const nVal = Number(tq.contracts_count ?? 0);
+  const provBadge = isProv
+    ? `<span class="badge badge-danger">Amostra provisória / truncada (${escapeHtml(tq.reference_year)} · n=${escapeHtml(nVal)}) — caudas sujeitas a viés MNAR</span>`
+    : `<span class="badge badge-primary">Safra fechada ${escapeHtml(tq.reference_year)} · n=${escapeHtml(nVal)} contrato(s)</span>`;
+  const otherYears = Array.isArray(byYear)
+    ? byYear.filter((y) => y && y.reference_year !== tq.reference_year)
+    : [];
+  const otherYearsNote = otherYears.length
+    ? `<div class="item-meta">Outros exercícios no indicador: ${otherYears
+        .map(
+          (y) =>
+            `${escapeHtml(y.reference_year)} (${y.is_provisional ? "provisório/truncado" : "fechado"}, n=${escapeHtml(y.contracts_count ?? 0)}, mediana ${y.contracts_value_median_brl != null ? escapeHtml(formatBrl(y.contracts_value_median_brl)) : "N/A"})`
+        )
+        .join(" · ")}</div>`
+    : "";
+
+  return `
+    <div class="item-row" style="margin-bottom:0.6rem;border-left:3px solid var(--primary);">
+      <div class="item-head">
+        <strong>Distribuição e Cauda de Contratos (fora do índice composto)</strong>
+        ${provBadge}
+      </div>
+      <div class="item-meta">
+        Mediana: ${formatTailQuantileValue(tq.contracts_value_median_brl, formatBrl, "Indisponível", isProv)} ·
+        P90: ${formatTailQuantileValue(tq.contracts_value_p90_brl, formatBrl, "Suprimido (n < 10 ou truncado)", isProv)} ·
+        P99: ${formatTailQuantileValue(tq.contracts_value_p99_brl, formatBrl, "Suprimido (n < 100 ou truncado)", isProv)} ·
+        Maior fatia: ${formatTailQuantileValue(tq.contracts_max_share_pct, (v) => `${Number(v).toFixed(1)}%`, "Suprimido (n < 5 ou truncado)", isProv)}
+      </div>
+      ${otherYearsNote}
+    </div>
+  `;
+}
+
 export async function loadCapitalTraceability() {
   const contractsEl = $("#capital-panel-contracts");
   const qsaEl = $("#capital-panel-qsa");
@@ -172,19 +216,23 @@ export async function loadCapitalTraceability() {
 
   const munId = state.activeMunicipality?.id || "";
   const qs = munId ? `?territory_id=${encodeURIComponent(munId)}` : "";
+  const contractsQs = qs ? `${qs}&include_quantiles=true` : "?include_quantiles=true";
 
   renderSkeletonRows(contractsEl, 3);
   renderSkeletonRows(qsaEl, 2);
   renderSkeletonRows(amendEl, 2);
 
   const [contractsRes, qsaRes, amendRes, provRes] = await Promise.allSettled([
-    apiRequest(`/api/capital/contracts${qs}`),
+    apiRequest(`/api/capital/contracts${contractsQs}`),
     apiRequest(`/api/capital/qsa-alerts${qs}`),
     apiRequest(`/api/capital/amendments${qs}`),
     munId ? apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`) : Promise.resolve(null)
   ]);
 
-  const contractsOk = contractsRes.status === "fulfilled" && Array.isArray(contractsRes.value);
+  const contractsPayload = contractsRes.status === "fulfilled" ? contractsRes.value : null;
+  const contractsOk =
+    contractsRes.status === "fulfilled" &&
+    (Array.isArray(contractsPayload) || Array.isArray(contractsPayload?.contracts));
   const qsaOk = qsaRes.status === "fulfilled" && Array.isArray(qsaRes.value);
   const amendOk = amendRes.status === "fulfilled" && Array.isArray(amendRes.value);
   const prov = provRes.status === "fulfilled" ? provRes.value : null;
@@ -197,7 +245,19 @@ export async function loadCapitalTraceability() {
       )
     : null;
 
-  const contracts = contractsOk ? contractsRes.value : [];
+  const contracts = contractsOk
+    ? Array.isArray(contractsPayload)
+      ? contractsPayload
+      : contractsPayload.contracts
+    : [];
+  const tailQuantiles =
+    (!Array.isArray(contractsPayload) && contractsPayload?.tail_quantiles) ||
+    contracts.find((c) => c?.tail_quantiles)?.tail_quantiles ||
+    null;
+  const tailQuantilesByYear =
+    !Array.isArray(contractsPayload) && Array.isArray(contractsPayload?.tail_quantiles_by_year)
+      ? contractsPayload.tail_quantiles_by_year
+      : [];
   const qsaAlerts = qsaOk ? qsaRes.value : [];
   const amendments = amendOk ? amendRes.value : [];
 
@@ -225,6 +285,7 @@ export async function loadCapitalTraceability() {
             : ""
         }`
       : "";
+    const tailQuantilesHtml = renderTailQuantilesHtml(tailQuantiles, tailQuantilesByYear);
     const concentrationHtml = contracts.length
       ? `<div class="chip-list" style="margin-bottom:0.55rem;">
           ${
@@ -241,7 +302,7 @@ export async function loadCapitalTraceability() {
         ? `<div class="chip-list" style="margin-bottom:0.55rem;">${provBadges}</div>`
         : "";
     contractsEl.innerHTML = contracts.length
-      ? `${concentrationHtml}<ul class="item-list">
+      ? `${tailQuantilesHtml}${concentrationHtml}<ul class="item-list">
         ${contracts
           .slice(0, 20)
           .map(
@@ -249,20 +310,35 @@ export async function loadCapitalTraceability() {
           <li class="item-row">
             <div class="item-head">
               <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
-              <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-primary"}">${escapeHtml(c.observability_label || c.status)}</span>
+              <span>
+                ${
+                  c.s3star_reopened
+                    ? `<span class="badge badge-danger">S3* reaberta</span>`
+                    : ""
+                }
+                <span class="badge ${c.facility_linkage_status === "linked" ? "badge-primary" : "badge-muted"}">
+                  ${c.facility_linkage_status === "linked" ? "Equipamento vinculado" : "Sem equipamento vinculado"}
+                </span>
+                <span class="badge ${c.capital_divergence_alert ? "badge-danger" : "badge-primary"}">${escapeHtml(c.observability_label || c.status)}</span>
+              </span>
             </div>
             <div class="item-meta">${escapeHtml(c.object_summary)}</div>
             <div class="item-meta">
               CNPJ: <span class="mono">${escapeHtml(c.contractor_cnpj)}</span> · Órgão: ${escapeHtml(c.authority_name)} ·
               Total: <strong>${escapeHtml(formatBrl(c.total_value_brl))}</strong> · ${formatPaidDisbursementHtml(c, false)}
             </div>
+            ${
+              c.s3star_reopened && Array.isArray(c.s3star_reopen_reasons) && c.s3star_reopen_reasons.length
+                ? `<div class="item-meta">${escapeHtml(c.s3star_reopen_reasons.join(" "))}</div>`
+                : ""
+            }
             <div class="item-meta">Fonte: ${escapeHtml(c.source_name)} · Vigência: ${escapeHtml(c.start_date)}${c.end_date ? ` até ${escapeHtml(c.end_date)}` : ""}</div>
           </li>
         `
           )
           .join("")}
       </ul>`
-      : `<p class="empty-state empty-state--epistemic">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
+      : `${tailQuantilesHtml}<p class="empty-state empty-state--epistemic">Nenhum contrato PNCP real ingerido para esta cidade ainda (política Zero Dado Sintético).</p>`;
   }
 
   if (!qsaOk) {
@@ -458,13 +534,21 @@ export async function loadSilentHighValueAuditQueue() {
         <li class="item-row" data-s3-card="${escapeHtml(c.id)}">
           <div class="item-head">
             <strong>${escapeHtml(c.contract_number)} · ${escapeHtml(c.contractor_name)}</strong>
-            <span class="badge badge-gold">${escapeHtml(c.observability_label)}</span>
+            <span>
+              ${c.s3star_reopened ? `<span class="badge badge-danger">Reaberta S3*</span>` : ""}
+              <span class="badge badge-gold">${escapeHtml(c.observability_label)}</span>
+            </span>
           </div>
           <div class="item-meta">
             CNPJ ${escapeHtml(c.contractor_cnpj)} · Órgão: ${escapeHtml(c.authority_name)} ·
             ${formatPaidDisbursementHtml(c, true)} ·
-            ${formatMathHtml("Limiar S3*:")} <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · 0 relatos / 0 vistorias
+            ${formatMathHtml("Limiar S3*:")} <strong>${escapeHtml(thresholdBrl)}</strong> (${escapeHtml(basisLabel)}) · ${escapeHtml(c.field_audits_count ?? 0)} vistoria(s)
           </div>
+          ${
+            c.s3star_reopened && Array.isArray(c.s3star_reopen_reasons) && c.s3star_reopen_reasons.length
+              ? `<div class="item-meta">${escapeHtml(c.s3star_reopen_reasons.join(" "))}</div>`
+              : ""
+          }
           <details class="dossier-accordion" style="margin-top:0.5rem;">
             <summary class="dossier-accordion-summary">
               <span>${formatMathHtml("Assinar Vistoria Cidadã Sistema 3* (Quórum 2 testemunhas independentes (1º relato já registra em apuração) · Zero PII)")}</span>
