@@ -1,4 +1,4 @@
-//! Tipos de erro unificados da camada de persistência e domínio (`capiba-store`).
+//! Unified error types for the persistence and domain layer (`capiba-store`).
 
 use capiba_core::cpf::IdentityError;
 use capiba_core::geo::GeoError;

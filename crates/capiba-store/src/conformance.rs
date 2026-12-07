@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Suíte de conformidade agnóstica de backend para validar paridade SQLite ↔ PostgreSQL
-//! sobre o contrato [`CivicOltpStore`].
+//! Backend-agnostic conformance suite to validate SQLite <-> PostgreSQL parity
+//! over the [`CivicOltpStore`] contract.
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ pub struct ConformanceFixtureIds {
     pub voter_org_id: String,
 }
 
-/// Executa bateria de invariantes obrigatórios em qualquer implementação de [`CivicOltpStore`].
+/// Runs the mandatory invariant suite against any [`CivicOltpStore`] implementation.
 pub async fn run_oltp_conformance_suite(
     store: &dyn CivicOltpStore,
     fixture: &ConformanceFixtureIds,
@@ -142,7 +142,7 @@ pub async fn run_oltp_conformance_suite(
         return Err(String::from("voto de quarentena deveria registrar digest"));
     }
 
-    // ── Territórios, Domínios, Proveniência, Autoridades, Capital & Notificações ──
+    // ── Territories, Domains, Provenance, Authorities, Capital & Notifications ──
     let domains = store
         .list_policy_domains()
         .await
@@ -449,7 +449,7 @@ pub async fn run_oltp_conformance_suite(
     Ok(())
 }
 
-/// Executa bateria de invariantes obrigatórios em qualquer implementação de [`IdentityVaultStore`].
+/// Runs the mandatory invariant suite against any [`IdentityVaultStore`] implementation.
 pub async fn run_identity_conformance_suite(
     store: &dyn IdentityVaultStore,
     home_territory_id: &str,
@@ -525,7 +525,7 @@ pub async fn run_identity_conformance_suite(
         return Err(String::from("sessão revogada não pode autenticar"));
     }
 
-    // ── Fluxo 2FA, credenciais, perfil, passe efêmero, estadia temporária e Gov.br OIDC ──
+    // ── 2FA flow, credentials, profile, ephemeral pass, temporary stay, and Gov.br OIDC ──
     use crate::auth_repo::{
         CompleteGovBrRegistrationInput, GovBrClaimsInput, GovBrLoginOutcome,
         UpdateCitizenProfileInput, current_epoch_day,

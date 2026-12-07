@@ -1,7 +1,8 @@
-//! Índice de Resultado & Transparência Oficial (indicadores IBGE/INEP/SIM, LOA, CAPAG e proveniência).
+//! Official Outcomes & Transparency Index (IBGE/INEP/SIM indicators, LOA budget execution, CAPAG, and provenance).
 
 use std::collections::BTreeMap;
 
+#[allow(deprecated)]
 use capiba_core::reputation::{
     AxisBand, LoaFunctionExecution, MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput,
     OfficialOutcomeScore, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
@@ -15,7 +16,7 @@ use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
 use crate::routing_repo::get_territory_ancestry;
 
-/// Chaves de indicadores oficiais lidas para compor o 2º Índice Transparente e o co-indicador fiscal.
+/// Official indicator keys queried to compose the 2nd Transparent Index and fiscal co-indicator.
 pub(crate) const OFFICIAL_INDICATOR_KEYS: &[&str] = &[
     "ideb_anos_iniciais",
     "ideb_anos_finais",
@@ -63,7 +64,7 @@ fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Verifica se o código de função orçamentária da Portaria MOG 42/1999 corresponde a área vital (`DEC-014`).
+/// Checks whether a Portaria MOG 42/1999 budget function code corresponds to a vital area (`DEC-014`).
 pub fn is_vital_loa_function(code: &str) -> bool {
     let prefix = code
         .trim()
@@ -107,8 +108,8 @@ pub struct FiscalSolvencyOut {
     pub capag_scale_kind: String,
     pub capag_rcl_brl: Option<f64>,
     pub capag_ind1_endividamento: Option<f64>,
-    pub capag_ind2_poupanca: Option<f64>,
-    pub capag_ind3_liquidez: Option<f64>,
+    pub capag_ind2_savings: Option<f64>,
+    pub capag_ind3_liquidity: Option<f64>,
     pub amendments_latest_fy: Option<i64>,
     pub amendments_allocated_brl: Option<f64>,
     pub transfers_plus_amendments_to_rcl_pct: Option<f64>,
@@ -120,23 +121,23 @@ pub struct FiscalSolvencyOut {
     #[serde(default)]
     pub mixed_fiscal_vintages: bool,
     #[serde(default)]
-    pub rgf_despesa_pessoal_rcl_pct: Option<f64>,
+    pub rgf_personnel_expense_rcl_pct: Option<f64>,
     #[serde(default)]
     pub rgf_dcl_rcl_pct: Option<f64>,
     #[serde(default)]
-    pub siconfi_dca_caixa_equivalentes_brl: Option<f64>,
+    pub siconfi_dca_cash_equivalents_brl: Option<f64>,
     #[serde(default)]
-    pub siconfi_dca_passivo_circulante_brl: Option<f64>,
+    pub siconfi_dca_current_liabilities_brl: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OfficialOutcomeIndicatorsOut {
-    pub ideb_anos_iniciais: Option<f64>,
-    pub ideb_anos_finais: Option<f64>,
-    pub taxa_mortalidade_infantil: Option<f64>,
-    pub saneamento_adequado_pct: Option<f64>,
-    pub taxa_alfabetizacao_pct: Option<f64>,
-    pub renda_domiciliar_per_capita_brl: Option<f64>,
+    pub ideb_early_years: Option<f64>,
+    pub ideb_late_years: Option<f64>,
+    pub infant_mortality_rate: Option<f64>,
+    pub adequate_sanitation_pct: Option<f64>,
+    pub literacy_rate_pct: Option<f64>,
+    pub household_per_capita_income_brl: Option<f64>,
     pub pib_per_capita_brl: Option<f64>,
     pub loa_execution_ppm: Option<i64>,
     pub loa_execution_pct: Option<f64>,
@@ -156,9 +157,9 @@ pub struct OfficialOutcomeIndicatorsOut {
     #[serde(default)]
     pub loa_material_vital_alert: bool,
     #[serde(default)]
-    pub ideb_anos_iniciais_target: Option<f64>,
+    pub ideb_early_years_target: Option<f64>,
     #[serde(default)]
-    pub ideb_anos_finais_target: Option<f64>,
+    pub ideb_late_years_target: Option<f64>,
     #[serde(default)]
     pub ideb_anchor_basis: Option<String>,
     #[serde(default)]
@@ -233,10 +234,9 @@ pub struct OfficialOutcomeIndexOut {
     pub tied_or_overlapping_axes: Vec<String>,
     #[serde(default)]
     pub independently_breached_axes: Vec<String>,
-    /// Banda diagnóstica puramente informativa (`±50_000 ppm`) ao redor dos cortes
-    /// administrativos `MODERATE_OUTCOMES_THRESHOLD_PPM` (`500_000`) e
-    /// `STRONG_OUTCOMES_THRESHOLD_PPM` (`750_000`). Nunca sobrescreve veredictos nem
-    /// dispara paradas automáticas (`CAP-46-3`).
+    /// Purely informational diagnostic band (`±50_000 ppm`) around administrative cutoffs
+    /// `MODERATE_OUTCOMES_THRESHOLD_PPM` (`500_000`) and `STRONG_OUTCOMES_THRESHOLD_PPM` (`750_000`).
+    /// Never overrides verdicts nor triggers automatic halts (`CAP-46-3`).
     #[serde(default)]
     pub threshold_penumbra_axes: Vec<String>,
     #[serde(default)]
@@ -321,8 +321,8 @@ pub(crate) struct OfficialBundleInputs {
     pub(crate) blind_spot_axis_b_truncated: i64,
 }
 
-/// Descobre a cadeia de herança de indicadores limitada ao nível municipal e o território de
-/// referência para execução LOA e proveniência de fontes oficiais.
+/// Resolves the indicator inheritance chain capped at the municipality level, plus the
+/// reference territory for LOA budget execution and official source provenance.
 fn resolve_territory_indicator_chain(
     conn: &Connection,
     territory_id: &str,
@@ -394,8 +394,8 @@ fn load_territory_official_indicators(
     Ok(raw_indicators)
 }
 
-/// Ordenação determinística compartilhada (SQLite/PostgreSQL) para eleger o exercício LOA
-/// mais recente encerrado e com execução efetiva medida antes de recorrer a bimestres provisórios.
+/// Deterministic ordering shared (SQLite/PostgreSQL) to select the latest closed LOA fiscal year
+/// with measured execution before falling back to provisional bimesters.
 pub fn effective_loa_row_execution(
     basis: &str,
     paid_c: i64,
@@ -424,14 +424,14 @@ pub(crate) fn summarize_loa_execution_rows(
     let mut any_loa_liquidated_fallback = false;
     let mut all_dca_committed = !rows.is_empty();
     let mut any_provisional = false;
-    // Soma por `loa_function_code` após resolver cada linha individualmente, evitando
-    // que linhas mistas (`dca_committed` + `loa_authorized`) dentro da mesma função se distorçam.
+    // Sum by `loa_function_code` after resolving each row individually, avoiding
+    // distortion when mixed bases (`dca_committed` + `loa_authorized`) coexist within the same function.
     let mut by_code: BTreeMap<String, (i64, i64, &'static str)> = BTreeMap::new();
 
     for (code, auth_c, paid_c, liq_c, basis, is_prov) in rows {
         any_provisional |= is_prov;
-        // RREO Anexo 02 (`loa_authorized`) sem pago nem liquidado (`paid == 0 && liq == 0`) é A-mark
-        // (ausência de medição), nunca 0% de execução nem veneno no piso material misto.
+        // RREO Annex 02 (`loa_authorized`) without paid or liquidated (`paid == 0 && liq == 0`) is A-mark
+        // (unmeasured), never 0% execution nor a poison pill on the mixed material floor.
         if basis == "loa_authorized" && paid_c <= 0 && liq_c <= 0 {
             all_dca_committed = false;
             any_loa_authorized = true;
@@ -475,8 +475,8 @@ pub(crate) fn summarize_loa_execution_rows(
         "loa_authorized"
     };
 
-    // Bimestres provisórios (`B1..B5`) ou RREO sem pago nem liquidado (`Codd A-mark`)
-    // não podem esmagar o piso normativo anual `S_gov` com execução parcial/0%.
+    // Provisional bimesters (`B1..B5`) or RREO with neither paid nor liquidated (`Codd A-mark`)
+    // must not crush the annual normative floor `S_gov` with partial/0% execution.
     let exec_ppm = if any_provisional
         || total_auth <= 0
         || (any_loa_authorized && total_paid <= 0)
@@ -641,7 +641,7 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
         });
     }
 
-    // `structural_vulnerability_lower_bound` mede estritamente marcadores oficiais (sem misturar escala com `signals_count`, `DEC-079`).
+    // `structural_vulnerability_lower_bound` strictly measures official markers (never mixing scales with `signals_count`, `DEC-079`).
     let vuln_i64 = i64::try_from(vuln_markers).unwrap_or(i64::MAX);
     Some(EpistemicBlindSpotOut {
         warning: false,
@@ -696,8 +696,8 @@ pub(crate) fn sqlite_public_facilities_has_metadata(conn: &Connection) -> StoreR
     Ok(cols.iter().any(|c| c == "metadata_json"))
 }
 
-/// Cláusula SQLite para filtrar apenas equipamentos ativos (excluindo escolas/creches INEP
-/// `paralisada`/`extinta`, mantendo UBS/caps/cultura e esquemas legados sem `metadata_json`).
+/// SQLite predicate to keep only active facilities (excluding INEP schools/daycares marked
+/// `paralisada`/`extinta`, while keeping UBS/CAPS/cultural spaces and legacy schemas without `metadata_json`).
 pub(crate) fn sqlite_active_facilities_filter(
     conn: &Connection,
     table_alias: Option<&str>,
@@ -758,8 +758,8 @@ fn build_fiscal_solvency(
 ) -> Option<FiscalSolvencyOut> {
     let x10000_to_f64 = |v: i64| (v as f64) / 10_000.0;
 
-    // DEC-040(b): escala CAPAG estritamente ordinal — apenas graus discretos exatos (40000/30000/20000/10000),
-    // nunca arredondamento cardinal nem média numérica.
+    // DEC-040(b): strictly ordinal CAPAG scale — exact discrete grades only (40000/30000/20000/10000),
+    // never cardinal rounding or numeric averaging.
     let capag_grade = raw_indicators.get("capag_nota_score").and_then(|r| {
         match r.value_x10000 {
             40_000 => Some(String::from("A")),
@@ -807,14 +807,15 @@ fn build_fiscal_solvency(
         }
     };
     let amendments_allocated_brl = amendments_allocated_cents.map(cents_to_brl);
-    let rgf_pessoal_entry = raw_indicators.get("rgf_despesa_pessoal_rcl_pct");
+    let rgf_personnel_entry = raw_indicators.get("rgf_despesa_pessoal_rcl_pct");
     let rgf_dcl_entry = raw_indicators.get("rgf_dcl_rcl_pct");
-    let dca_caixa_entry = raw_indicators.get("siconfi_dca_caixa_equivalentes_brl");
-    let dca_passivo_entry = raw_indicators.get("siconfi_dca_passivo_circulante_brl");
-    let rgf_despesa_pessoal_rcl_pct = rgf_pessoal_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let dca_cash_entry = raw_indicators.get("siconfi_dca_caixa_equivalentes_brl");
+    let dca_liabilities_entry = raw_indicators.get("siconfi_dca_passivo_circulante_brl");
+    let rgf_personnel_expense_rcl_pct = rgf_personnel_entry.map(|r| x10000_to_f64(r.value_x10000));
     let rgf_dcl_rcl_pct = rgf_dcl_entry.map(|r| x10000_to_f64(r.value_x10000));
-    let siconfi_dca_caixa_equivalentes_brl = dca_caixa_entry.map(|r| x10000_to_f64(r.value_x10000));
-    let siconfi_dca_passivo_circulante_brl = dca_passivo_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let siconfi_dca_cash_equivalents_brl = dca_cash_entry.map(|r| x10000_to_f64(r.value_x10000));
+    let siconfi_dca_current_liabilities_brl =
+        dca_liabilities_entry.map(|r| x10000_to_f64(r.value_x10000));
 
     let has_any = capag_grade.is_some()
         || capag_rcl_brl.is_some()
@@ -822,10 +823,10 @@ fn build_fiscal_solvency(
         || capag_ind2.is_some()
         || capag_ind3.is_some()
         || amendments_allocated_brl.is_some()
-        || rgf_despesa_pessoal_rcl_pct.is_some()
+        || rgf_personnel_expense_rcl_pct.is_some()
         || rgf_dcl_rcl_pct.is_some()
-        || siconfi_dca_caixa_equivalentes_brl.is_some()
-        || siconfi_dca_passivo_circulante_brl.is_some();
+        || siconfi_dca_cash_equivalents_brl.is_some()
+        || siconfi_dca_current_liabilities_brl.is_some();
     if !has_any {
         return None;
     }
@@ -840,9 +841,14 @@ fn build_fiscal_solvency(
     if let Some(y) = capag_rcl_reference_year {
         fiscal_years.push(y);
     }
-    for entry in [rgf_pessoal_entry, rgf_dcl_entry, dca_caixa_entry, dca_passivo_entry]
-        .into_iter()
-        .flatten()
+    for entry in [
+        rgf_personnel_entry,
+        rgf_dcl_entry,
+        dca_cash_entry,
+        dca_liabilities_entry,
+    ]
+    .into_iter()
+    .flatten()
     {
         fiscal_years.push(entry.reference_year);
     }
@@ -865,8 +871,8 @@ fn build_fiscal_solvency(
         capag_scale_kind: String::from("ordinal"),
         capag_rcl_brl,
         capag_ind1_endividamento: capag_ind1,
-        capag_ind2_poupanca: capag_ind2,
-        capag_ind3_liquidez: capag_ind3,
+        capag_ind2_savings: capag_ind2,
+        capag_ind3_liquidity: capag_ind3,
         amendments_latest_fy,
         amendments_allocated_brl,
         transfers_plus_amendments_to_rcl_pct,
@@ -874,10 +880,10 @@ fn build_fiscal_solvency(
         capag_rcl_reference_year,
         transfers_reference_year,
         mixed_fiscal_vintages,
-        rgf_despesa_pessoal_rcl_pct,
+        rgf_personnel_expense_rcl_pct,
         rgf_dcl_rcl_pct,
-        siconfi_dca_caixa_equivalentes_brl,
-        siconfi_dca_passivo_circulante_brl,
+        siconfi_dca_cash_equivalents_brl,
+        siconfi_dca_current_liabilities_brl,
     })
 }
 
@@ -889,31 +895,33 @@ pub(crate) fn assemble_official_outcome_bundle(
     let raw_is_prov = |k: &str| raw.get(k).is_some_and(|r| r.is_provisional);
     let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
 
-    let ideb_ai_x10000 = raw_val("ideb_anos_iniciais").filter(|&v| v >= 0);
-    let ideb_af_x10000 = raw_val("ideb_anos_finais").filter(|&v| v >= 0);
-    let mort_inf_x10000 = raw_val("taxa_mortalidade_infantil").filter(|&v| v >= 0);
-    let san_pct_x10000 = raw_val("saneamento_adequado_pct").filter(|&v| v >= 0);
-    let lit_pct_x10000 = raw_val("taxa_alfabetizacao_pct").filter(|&v| v >= 0);
-    let renda_pc_x10000 = raw_val("renda_domiciliar_per_capita_brl");
+    let ideb_early_x10000 = raw_val("ideb_anos_iniciais").filter(|&v| v >= 0);
+    let ideb_late_x10000 = raw_val("ideb_anos_finais").filter(|&v| v >= 0);
+    let infant_mort_x10000 = raw_val("taxa_mortalidade_infantil").filter(|&v| v >= 0);
+    let sanitation_pct_x10000 = raw_val("saneamento_adequado_pct").filter(|&v| v >= 0);
+    let literacy_pct_x10000 = raw_val("taxa_alfabetizacao_pct").filter(|&v| v >= 0);
+    let income_pc_x10000 = raw_val("renda_domiciliar_per_capita_brl");
     let pib_pc_x10000 = raw_val("pib_per_capita_brl");
 
-    // Rejeita metas corrompidas (< 1.0 = 10_000) recorrendo ao padrão PNE Meta 7 (`DEC-041`).
-    let meta_ai_x10000 = raw_val("meta_ideb_anos_iniciais").filter(|&v| v >= 10_000);
-    let meta_af_x10000 = raw_val("meta_ideb_anos_finais").filter(|&v| v >= 10_000);
-    let ideb_ai_target_x10 = meta_ai_x10000
+    // Reject corrupted targets (< 1.0 = 10_000) falling back to PNE Goal 7 (`DEC-041`).
+    let target_early_x10000 = raw_val("meta_ideb_anos_iniciais").filter(|&v| v >= 10_000);
+    let target_late_x10000 = raw_val("meta_ideb_anos_finais").filter(|&v| v >= 10_000);
+    #[allow(deprecated)]
+    let ideb_early_target_x10 = target_early_x10000
         .map(|v| div_round(v, 1_000).max(10))
         .unwrap_or(PNE_IDEB_ANOS_INICIAIS_TARGET_X10);
-    let ideb_af_target_x10 = meta_af_x10000
+    #[allow(deprecated)]
+    let ideb_late_target_x10 = target_late_x10000
         .map(|v| div_round(v, 1_000).max(10))
         .unwrap_or(PNE_IDEB_ANOS_FINAIS_TARGET_X10);
-    let ai_present = ideb_ai_x10000.is_some();
-    let af_present = ideb_af_x10000.is_some();
-    let ai_custom = ai_present && meta_ai_x10000.is_some();
-    let af_custom = af_present && meta_af_x10000.is_some();
+    let early_present = ideb_early_x10000.is_some();
+    let late_present = ideb_late_x10000.is_some();
+    let early_custom = early_present && target_early_x10000.is_some();
+    let late_custom = late_present && target_late_x10000.is_some();
     let ideb_anchor_basis = match (
-        ai_present || af_present,
-        ai_custom || af_custom,
-        (!ai_present || ai_custom) && (!af_present || af_custom),
+        early_present || late_present,
+        early_custom || late_custom,
+        (!early_present || early_custom) && (!late_present || late_custom),
     ) {
         (false, _, _) => None,
         (true, false, _) => Some(String::from("pne_meta_7_national")),
@@ -1009,8 +1017,8 @@ pub(crate) fn assemble_official_outcome_bundle(
         None
     };
 
-    // Avalia LOA por função (`DEC-014`): função residual (< 5%) vai para `worst_loa_function`,
-    // enquanto apenas funções vitais materiais (>= 5%) aplicam piso material em `s_gov_ppm`.
+    // Evaluate LOA by function (`DEC-014`): residual functions (< 5%) go to `worst_loa_function`,
+    // while only material vital functions (>= 5%) enforce the material floor in `s_gov_ppm`.
     let loa_basis_by_code: BTreeMap<String, String> = inputs
         .loa
         .functions
@@ -1061,14 +1069,14 @@ pub(crate) fn assemble_official_outcome_bundle(
     };
 
     let core_input = OfficialOutcomeInput {
-        ideb_anos_iniciais_x10: ideb_ai_x10000.map(|v| div_round(v, 1_000)),
-        ideb_anos_finais_x10: ideb_af_x10000.map(|v| div_round(v, 1_000)),
-        ideb_anos_iniciais_target_x10: Some(ideb_ai_target_x10),
-        ideb_anos_finais_target_x10: Some(ideb_af_target_x10),
-        infant_mortality_x100: mort_inf_x10000.map(|v| div_round(v, 100)),
+        ideb_anos_iniciais_x10: ideb_early_x10000.map(|v| div_round(v, 1_000)),
+        ideb_anos_finais_x10: ideb_late_x10000.map(|v| div_round(v, 1_000)),
+        ideb_anos_iniciais_target_x10: Some(ideb_early_target_x10),
+        ideb_anos_finais_target_x10: Some(ideb_late_target_x10),
+        infant_mortality_x100: infant_mort_x10000.map(|v| div_round(v, 100)),
         small_live_births_lt_100: live_births_n.is_some_and(|b| b < 100),
-        sanitation_pct_x10: san_pct_x10000.map(|v| div_round(v, 1_000)),
-        literacy_pct_x10: lit_pct_x10000.map(|v| div_round(v, 1_000)),
+        sanitation_pct_x10: sanitation_pct_x10000.map(|v| div_round(v, 1_000)),
+        literacy_pct_x10: literacy_pct_x10000.map(|v| div_round(v, 1_000)),
         loa_execution_ppm: effective_loa_ppm,
         cnes_per_100k_x100,
         schools_per_10k_youth_x100,
@@ -1238,12 +1246,12 @@ pub(crate) fn assemble_official_outcome_bundle(
         epistemic_blind_spot,
         zero_synthetic_policy: true,
         indicators: OfficialOutcomeIndicatorsOut {
-            ideb_anos_iniciais: x10000_to_f64(ideb_ai_x10000),
-            ideb_anos_finais: x10000_to_f64(ideb_af_x10000),
-            taxa_mortalidade_infantil: x10000_to_f64(mort_inf_x10000),
-            saneamento_adequado_pct: x10000_to_f64(san_pct_x10000),
-            taxa_alfabetizacao_pct: x10000_to_f64(lit_pct_x10000),
-            renda_domiciliar_per_capita_brl: x10000_to_f64(renda_pc_x10000),
+            ideb_early_years: x10000_to_f64(ideb_early_x10000),
+            ideb_late_years: x10000_to_f64(ideb_late_x10000),
+            infant_mortality_rate: x10000_to_f64(infant_mort_x10000),
+            adequate_sanitation_pct: x10000_to_f64(sanitation_pct_x10000),
+            literacy_rate_pct: x10000_to_f64(literacy_pct_x10000),
+            household_per_capita_income_brl: x10000_to_f64(income_pc_x10000),
             pib_per_capita_brl: x10000_to_f64(pib_pc_x10000),
             loa_execution_ppm: effective_loa_ppm,
             loa_execution_pct: ppm_to_pct_opt(effective_loa_ppm),
@@ -1257,9 +1265,10 @@ pub(crate) fn assemble_official_outcome_bundle(
             worst_loa_function,
             loa_material_vital_floor_ppm: loa_report.material_vital_floor_ppm,
             loa_material_vital_alert: loa_report.material_vital_alert,
-            ideb_anos_iniciais_target: ideb_ai_x10000
-                .map(|_| (ideb_ai_target_x10 as f64) / 10.0),
-            ideb_anos_finais_target: ideb_af_x10000.map(|_| (ideb_af_target_x10 as f64) / 10.0),
+            ideb_early_years_target: ideb_early_x10000
+                .map(|_| (ideb_early_target_x10 as f64) / 10.0),
+            ideb_late_years_target: ideb_late_x10000
+                .map(|_| (ideb_late_target_x10 as f64) / 10.0),
             ideb_anchor_basis,
             population_total: pop_total,
             population_0_17: pop_youth,
@@ -1290,8 +1299,8 @@ pub(crate) fn assemble_official_outcome_bundle(
     }
 }
 
-/// Diagnóstico puramente informativo da proximidade (`±50_000 ppm`) aos cortes administrativos
-/// `500_000` e `750_000` (`CAP-46-3`); nunca altera `verdict_code` nem dispara `AlgedonicHalt`.
+/// Purely informational diagnostic of proximity (`±50_000 ppm`) to administrative cutoffs
+/// `500_000` and `750_000` (`CAP-46-3`); never alters `verdict_code` or triggers `AlgedonicHalt`.
 fn collect_threshold_penumbra_axes(
     s_vital_ppm: Option<i64>,
     s_epi_ppm: Option<i64>,
@@ -1326,7 +1335,7 @@ pub(crate) fn compute_official_outcome_bundle(
 
     let raw_indicators = load_territory_official_indicators(conn, &indicator_chain)?;
 
-    // Execução LOA do exercício mais recente disponível no município
+    // LOA execution for the latest available fiscal year in the municipality
     let loa = load_latest_loa_execution(conn, &prov_and_loa_tid)?;
 
     let amendments_row: Option<(i64, i64)> = conn
@@ -1346,7 +1355,7 @@ pub(crate) fn compute_official_outcome_bundle(
         None => (None, None),
     };
 
-    // Contadores e detalhe por fonte de proveniência oficial (Política Zero Dado Sintético)
+    // Official source provenance counts and per-source details (Zero Synthetic Data Policy)
     let prov = load_territory_provenance_counts(conn, &prov_and_loa_tid)?;
     let prov_by_source = load_territory_provenance_by_source(conn, &prov_and_loa_tid)?;
     let (cnes_count, school_count, cultural_count) =
@@ -1449,7 +1458,7 @@ mod tests {
         let idx = evaluate_official_outcome_index(&conn, Some("br-pe-mun"))
             .expect("eval ok")
             .expect("eval some");
-        // Prefere 2025 encerrado (com liquidated fallback 85%) em vez do 2026-B1 provisório!
+        // Prefers closed 2025 (with 85% liquidated fallback) over provisional 2026-B1!
         assert_eq!(idx.indicators.loa_fiscal_year, Some(2025));
         assert_eq!(idx.indicators.loa_budget_basis.as_deref(), Some("loa_authorized_liquidated"));
         assert_eq!(idx.indicators.loa_execution_ppm, Some(850_000));
@@ -1460,7 +1469,7 @@ mod tests {
         assert_eq!(fs.capag_rcl_reference_year, Some(2023));
         assert_eq!(fs.transfers_reference_year, Some(2025));
 
-        // Se só existir B1 provisório, não colapsa s_gov_ppm para 0% / critical_outcomes
+        // If only provisional B1 exists, do not collapse s_gov_ppm to 0% / critical_outcomes
         conn.execute("DELETE FROM budget_execution_loa WHERE fiscal_year = 2025", [])
             .unwrap();
         let idx_prov = evaluate_official_outcome_index(&conn, Some("br-pe-mun"))
@@ -1469,7 +1478,7 @@ mod tests {
         assert_eq!(idx_prov.indicators.loa_fiscal_year, Some(2026));
         assert_eq!(idx_prov.s_gov_ppm, None);
 
-        // Escala bilionária (> R$ 100 bi = 10^13 centavos) sem overflow + linha A-mark RREO sem execução ignorada
+        // Billion-scale (> R$ 100 bi = 10^13 cents) without overflow + unexecuted RREO A-mark row ignored
         let sp_scale = summarize_loa_execution_rows(
             2025,
             vec![
@@ -1483,7 +1492,7 @@ mod tests {
         assert_eq!(sp_scale.functions[0].3, "loa_authorized_liquidated");
         assert_eq!(sp_scale.functions[1].3, "dca_committed");
 
-        // Linhas mistas na mesma função (`loa_authorized` + `dca_committed`) marcam `"mixed_basis"`
+        // Mixed rows in the same function (`loa_authorized` + `dca_committed`) are flagged `"mixed_basis"`
         let mixed_fn = summarize_loa_execution_rows(
             2025,
             vec![
@@ -1494,7 +1503,7 @@ mod tests {
         assert_eq!(mixed_fn.total_execution_ppm, Some(850_000));
         assert_eq!(mixed_fn.functions[0].3, "mixed_basis");
 
-        // `build_epistemic_blind_spot_from_counts` não mistura `signals_count` na escala de marcadores (`DEC-079`).
+        // `build_epistemic_blind_spot_from_counts` must not mix `signals_count` into marker scaling (`DEC-079`).
         let prov_ok = ProvenanceCounts {
             entity_omissions_verified: 1,
             ..Default::default()
@@ -1533,7 +1542,7 @@ mod tests {
         assert_eq!(bs.structural_vulnerability_lower_bound, 3);
         assert_eq!(bs.chao2_total_lower_bound, 3);
 
-        // `CAP-46-3`: penumbra diagnóstica ±50_000 ppm em volta de 500k e 750k (sem alterar veredicto)
+        // `CAP-46-3`: diagnostic penumbra ±50_000 ppm around 500k and 750k (without altering verdict)
         let penumbra = collect_threshold_penumbra_axes(Some(490_000), Some(900_000), Some(760_000));
         assert_eq!(
             penumbra,
@@ -1591,8 +1600,8 @@ mod tests {
         );
         let solv = build_fiscal_solvency(&raw, None, None).expect("rgf/dca without capag");
         assert_eq!(solv.capag_grade, None);
-        assert_eq!(solv.rgf_despesa_pessoal_rcl_pct, Some(48.25));
-        assert_eq!(solv.siconfi_dca_caixa_equivalentes_brl, Some(1_500_000.0));
+        assert_eq!(solv.rgf_personnel_expense_rcl_pct, Some(48.25));
+        assert_eq!(solv.siconfi_dca_cash_equivalents_brl, Some(1_500_000.0));
         assert!(solv.mixed_fiscal_vintages);
     }
 }

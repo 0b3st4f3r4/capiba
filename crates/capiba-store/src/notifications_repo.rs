@@ -1,9 +1,9 @@
-//! Repositório de Notificações Algedônicas Permanentes (append-only).
+//! Permanent Algedonic Notifications Repository (append-only).
 //!
-//! As notificações são geradas automaticamente a partir de atualizações reais dos dados
-//! oficiais e eventos críticos de auditoria (proveniência, omissões verificadas,
-//! divergência financeira PNCP, alertas QSA, fila Sistema 3*, certificados de equivocação
-//! e marcos de sinais algedônicos), sendo protegidas por triggers SQLite contra UPDATE/DELETE.
+//! Notifications are automatically generated from real updates to official data
+//! and critical audit events (provenance, verified omissions, PNCP financial divergence,
+//! QSA alerts, System 3* queue, equivocation certificates, and algedonic signal milestones),
+//! and are protected against UPDATE/DELETE by SQLite triggers.
 
 use capiba_core::sha256::sha256_hex;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
@@ -283,7 +283,7 @@ pub fn record_provenance_update_notification(
     )
 }
 
-/// Versão dual-SQL de [`sync_notifications_from_data`] operando sobre SQLite ou PostgreSQL.
+/// Dual-SQL version of [`sync_notifications_from_data`] operating on SQLite or PostgreSQL.
 pub fn sync_notifications_from_data_db(
     db: &CivicSqlDb,
     territory_id: Option<&str>,
@@ -309,9 +309,9 @@ pub fn sync_notifications_from_data_db(
     db.with_sqlite_conn(|conn| sync_notifications_from_data(conn, territory_id))
 }
 
-/// Reconcilia notificações algedônicas permanentes a partir dos dados reais atualmente
-/// presentes no SQLite (proveniência, divergência PNCP, QSA, fila 3*, equivocações e sinais).
-/// Totalmente idempotente por `dedup_key`.
+/// Reconciles permanent algedonic notifications from the real data currently stored
+/// in SQLite (provenance, PNCP divergence, QSA, 3* queue, equivocations, and signals).
+/// Fully idempotent by `dedup_key`.
 pub fn sync_notifications_from_data(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -321,7 +321,7 @@ pub fn sync_notifications_from_data(
 
     let scope_tid: Option<&str> = territory_id.map(str::trim).filter(|s| !s.is_empty());
 
-    // 1. Proveniência oficial (omissões verificadas e ingestões reais)
+    // 1. Official provenance (verified omissions and real ingestions)
     struct ProvRow {
         territory_id: String,
         axis_code: String,
@@ -405,7 +405,7 @@ pub fn sync_notifications_from_data(
         }
     }
 
-    // 2. Divergência Financeira × Campo em contratos PNCP, QSA e Fila S3* (inclui descendentes)
+    // 2. Financial vs Field Divergence across PNCP contracts, QSA, and S3* queue (including descendants)
     let tid_arg = territory_id.map(str::trim).filter(|s| !s.is_empty());
     let contract_scope_tids: Vec<Option<String>> = if let Some(tid) = scope_tid {
         let sql = format!(
@@ -462,7 +462,7 @@ pub fn sync_notifications_from_data(
             }
         }
 
-        // 3. Alertas societários QSA × TSE
+        // 3. Corporate alerts QSA x TSE
         if let Ok(qsa_alerts) = evaluate_qsa_risk_alerts(conn, ct_arg) {
             for alert in qsa_alerts.into_iter().take(40) {
                 let dedup_seed = format!(
@@ -501,7 +501,7 @@ pub fn sync_notifications_from_data(
             }
         }
 
-        // 4. Fila Proativa Sistema 3* (contratos de alto valor em silêncio comunitário)
+        // 4. Proactive System 3* queue (high-value contracts under community silence)
         if let Ok(silent) = get_silent_high_value_audit_queue_scoped(conn, None, ct_arg, 25) {
             for c in silent {
                 let dedup_seed = format!("s3silent|{}|{}", c.id, c.total_value_cents);
@@ -534,7 +534,7 @@ pub fn sync_notifications_from_data(
         }
     }
 
-    // 5. Certificados criptográficos de equivocação
+    // 5. Cryptographic equivocation certificates
     if let Ok(certs) = list_equivocation_certificates(conn, None, None, None) {
         for cert in certs
             .into_iter()
@@ -573,7 +573,7 @@ pub fn sync_notifications_from_data(
         }
     }
 
-    // 6. Marcos de sinais algedônicos (`alert_ready`, `escalated`, `resolved_confirmed`)
+    // 6. Algedonic signal milestones (`alert_ready`, `escalated`, `resolved_confirmed`)
     struct SigMilestone {
         id: String,
         protocol_code: String,

@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
-    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_reopen,
+    HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus, effective_high_value_silence_cents,
 };
 use capiba_core::civic_stoch::{
     EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -21,14 +20,13 @@ use uuid::Uuid;
 use crate::capital_repo::{
     CONTRACT_TAIL_QUANTILE_KEYS, CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef,
     ContractTailQuantilesOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
-    OversightUnitRef, ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
-    S3STAR_CITIZEN_QUORUM, SignalCapitalContext, TailQuantileIndicatorRow,
-    build_contract_tail_quantiles_from_rows, build_qsa_risk_alerts, cents_to_brl,
-    collect_and_verify_s3star_witnesses, detect_paid_disbursement_state,
-    detect_s3star_reopen_reasons, extract_audit_baseline_and_consumed_from_ledger,
-    extract_contract_year, facility_linkage_status_code, normalize_opt_str,
-    paid_disbursement_state_code, ppm_to_pct, reconcile_batch_s3star_witnesses,
-    s3star_subject_key, select_primary_tail_quantiles, validate_s3star_input,
+    OversightUnitRef, ParliamentaryAmendmentOut, QsaRiskAlertOut, RawContractRow,
+    RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, SignalCapitalContext, TailQuantileIndicatorRow,
+    assemble_contract_audit_out, build_contract_tail_quantiles_from_rows, build_qsa_risk_alerts,
+    cents_to_brl, collect_and_verify_s3star_witnesses, detect_s3star_reopen_reasons,
+    extract_audit_baseline_and_consumed_from_ledger, extract_contract_year, normalize_opt_str,
+    ppm_to_pct, reconcile_batch_s3star_witnesses, s3star_subject_key,
+    select_primary_tail_quantiles, validate_s3star_input,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -40,30 +38,8 @@ use super::territory::{PG_TERRITORY_SUBTREE_SQL, pg_ensure_verified_active_osc};
 use super::vault_notif_fed::pg_record_algedonic_notification;
 use super::{PostgresCivicStore, pg_err};
 
-struct PgRawContractRow {
-    id: String,
-    contract_number: String,
-    contractor_id: String,
-    contractor_name: String,
-    contractor_cnpj: String,
-    authority_unit_id: String,
-    authority_name: String,
-    territory_id: String,
-    policy_domain_code: String,
-    object_summary: String,
-    initial_value_cents: i64,
-    amendments_value_cents: i64,
-    paid_value_cents: i64,
-    start_date: String,
-    end_date: Option<String>,
-    status: String,
-    source_name: String,
-    source_url: Option<String>,
-    updated_at: String,
-}
-
-fn parse_pg_raw_contract_row(r: &Row) -> PgRawContractRow {
-    PgRawContractRow {
+fn parse_pg_raw_contract_row(r: &Row) -> RawContractRow {
+    RawContractRow {
         id: r.get(0),
         contract_number: r.get(1),
         contractor_id: r.get(2),
@@ -261,7 +237,7 @@ pub(crate) async fn pg_load_contract_tail_quantiles<C: GenericClient + Sync>(
 
 async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
     client: &C,
-    raw: PgRawContractRow,
+    raw: RawContractRow,
     threshold_override: Option<(i64, &'static str, Option<String>)>,
     tail_quantiles_override: Option<Option<ContractTailQuantilesOut>>,
 ) -> StoreResult<ContractAuditOut> {
@@ -284,8 +260,6 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
             territory_id: r.get(3),
         })
         .collect();
-    let facility_linkage_status = String::from(facility_linkage_status_code(&facilities));
-
     let mut total_signals = 0_i64;
     let mut corroborated_signals = 0_i64;
     let mut affected_facilities = 0_i64;
@@ -383,70 +357,20 @@ async fn pg_evaluate_raw_contract<C: GenericClient + Sync>(
         None => pg_load_contract_tail_quantiles(client, &raw.territory_id).await?,
     };
 
-    let disbursement_state = detect_paid_disbursement_state(raw.paid_value_cents, &raw.source_name);
-    let res = evaluate_contract_audit_with_reopen(
-        ContractAuditInput {
-            initial_value_cents: raw.initial_value_cents,
-            amendments_value_cents: raw.amendments_value_cents,
-            paid_value_cents: raw.paid_value_cents,
-            total_signals,
-            corroborated_signals,
-            affected_facilities,
-            field_audits_count: audits_total,
-            field_audit_irregularities: audits_irreg,
-        },
-        silence_threshold_cents,
-        disbursement_state,
-        !s3star_reopen_reasons.is_empty(),
-    );
-
-    Ok(ContractAuditOut {
-        id: raw.id,
-        contract_number: raw.contract_number,
-        contractor_id: raw.contractor_id,
-        contractor_name: raw.contractor_name,
-        contractor_cnpj: raw.contractor_cnpj,
-        authority_unit_id: raw.authority_unit_id,
-        authority_name: raw.authority_name,
-        territory_id: raw.territory_id,
-        policy_domain_code: raw.policy_domain_code,
-        object_summary: raw.object_summary,
-        initial_value_cents: raw.initial_value_cents,
-        amendments_value_cents: raw.amendments_value_cents,
-        total_value_cents: res.total_value_cents,
-        paid_value_cents: raw.paid_value_cents,
-        total_value_brl: cents_to_brl(res.total_value_cents),
-        paid_value_brl: cents_to_brl(raw.paid_value_cents),
-        paid_ratio_ppm: res.paid_ratio_ppm,
-        paid_pct: ppm_to_pct(res.paid_ratio_ppm),
-        amendment_ratio_ppm: res.amendment_ratio_ppm,
-        amendment_pct: ppm_to_pct(res.amendment_ratio_ppm),
+    Ok(assemble_contract_audit_out(
+        raw,
         facilities,
-        facility_linkage_status,
         total_signals,
         corroborated_signals,
         affected_facilities,
-        field_audits_count: audits_total,
-        field_audit_irregularities: audits_irreg,
-        capital_divergence_alert: res.capital_divergence_alert,
-        divergence_reasons: res.divergence_reasons,
-        observability_status: String::from(res.observability_status.as_code()),
-        observability_label: String::from(res.observability_status.label_pt()),
-        start_date: raw.start_date,
-        end_date: raw.end_date,
-        status: raw.status,
-        source_name: raw.source_name,
-        source_url: raw.source_url,
-        applied_silence_threshold_cents: Some(silence_threshold_cents),
-        threshold_basis: Some(String::from(threshold_basis)),
-        budget_basis,
-        paid_disbursement_state: String::from(paid_disbursement_state_code(
-            res.paid_disbursement_state,
-        )),
-        s3star_reopened: res.s3star_reopened,
+        audits_total,
+        audits_irreg,
         s3star_reopen_reasons,
+        silence_threshold_cents,
+        threshold_basis,
+        budget_basis,
         tail_quantiles,
-    })
+    ))
 }
 
 pub(crate) async fn pg_list_contracts_with_audit_scoped<C: GenericClient + Sync>(

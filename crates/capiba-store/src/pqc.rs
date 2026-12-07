@@ -1,11 +1,11 @@
-//! Criptografia de borda cripto-ágil: Argon2id + Assinatura Híbrida Pós-Quântica (`ed25519+ml-dsa-65`).
+//! Crypto-agile edge cryptography: Argon2id + Post-Quantum Hybrid Signature (`ed25519+ml-dsa-65`).
 //!
-//! A assinatura híbrida combina:
-//! - Clássico: **Ed25519** (`ed25519-dalek`)
-//! - Pós-quântico NIST **FIPS 204 ML-DSA-65** (`fips204`)
+//! The hybrid signature combines:
+//! - Classical: **Ed25519** (`ed25519-dalek`)
+//! - Post-quantum NIST **FIPS 204 ML-DSA-65** (`fips204`)
 //!
-//! A verificação exige que **ambas** as assinaturas sejam válidas, protegendo tanto contra
-//! computadores quânticos (algoritmo de Shor) quanto contra eventual quebra futura de reticulados.
+//! Verification requires **both** signatures to be valid, protecting against both
+//! quantum computers (Shor's algorithm) and any potential future lattice break.
 
 use argon2::password_hash::rand_core::{OsRng as ArgonOsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -44,7 +44,7 @@ pub struct HybridSignatureEnvelope {
     pub combined_signature_hex: String,
 }
 
-/// Par de chaves híbrido (`Ed25519` + `ML-DSA-65` FIPS 204) mantido apenas em memória no servidor.
+/// Hybrid keypair (`Ed25519` + `ML-DSA-65` FIPS 204) held exclusively in server memory.
 pub struct HybridKeypair {
     ed_sk: EdSigningKey,
     pqc_pk: ml_dsa_65::PublicKey,
@@ -52,8 +52,8 @@ pub struct HybridKeypair {
 }
 
 impl HybridKeypair {
-    /// Deriva deterministicamente o par híbrido a partir de uma seed secreta (ex.: `CAPIBA_SIGNING_SEED`),
-    /// garantindo chaves estáveis entre reinicializações quando configurada.
+    /// Deterministically derives the hybrid keypair from a secret seed (e.g., `CAPIBA_SIGNING_SEED`),
+    /// ensuring stable keys across restarts when configured.
     pub fn from_seed_material(seed_material: &str) -> StoreResult<Self> {
         let ed_seed = hmac_sha256(seed_material.as_bytes(), b"capiba:ed25519:v1");
         let pqc_xi = hmac_sha256(seed_material.as_bytes(), b"capiba:ml-dsa-65:v1");
@@ -81,7 +81,7 @@ impl HybridKeypair {
         }
     }
 
-    /// Assina `message` com Ed25519 **e** ML-DSA-65 (FIPS 204).
+    /// Signs `message` with Ed25519 **and** ML-DSA-65 (FIPS 204).
     pub fn sign(&self, message: &[u8]) -> StoreResult<HybridSignatureEnvelope> {
         let ed_sig = self.ed_sk.sign(message);
         let ed_bytes = ed_sig.to_bytes();
@@ -102,13 +102,13 @@ impl HybridKeypair {
         })
     }
 
-    /// Verifica ambas as assinaturas (Ed25519 + ML-DSA-65) de um envelope híbrido.
+    /// Verifies both signatures (Ed25519 + ML-DSA-65) of a hybrid envelope.
     pub fn verify(&self, message: &[u8], envelope: &HybridSignatureEnvelope) -> bool {
         verify_with_public_key(&self.public_key_info(), message, envelope)
     }
 
-    /// Deriva um nulificador criptográfico determinístico e sem PII escopado a `(account_id, action_scope)`,
-    /// impedindo múltiplos votos/corroborações/atestações S3* por um mesmo CPF via passes efêmeros distintos.
+    /// Derives a deterministic, zero-PII cryptographic nullifier scoped to `(account_id, action_scope)`,
+    /// preventing multiple votes/corroborations/S3* attestations by the same CPF via distinct ephemeral passes.
     pub fn derive_action_nullifier(&self, account_id: &str, action_scope: &str) -> String {
         derive_action_nullifier_with_secret(&self.ed_sk.to_bytes(), account_id, action_scope)
     }
@@ -254,7 +254,7 @@ pub fn unseal_account_handle_with_secret(
     String::from_utf8(pt).ok()
 }
 
-/// Verificação pública independente (pode ser usada por qualquer auditor externo com a chave pública).
+/// Independent public verification (usable by any external auditor with the public key).
 pub fn verify_with_public_key(
     pub_info: &HybridPublicKeyInfo,
     message: &[u8],
@@ -307,7 +307,7 @@ pub fn verify_with_public_key(
     pqc_pk.verify(message, &pqc_sig_arr, HYBRID_CONTEXT)
 }
 
-/// Verifica estritamente uma assinatura Ed25519 codificada em hex (rejeita assinaturas maleáveis).
+/// Strictly verifies a hex-encoded Ed25519 signature (rejects malleable signatures).
 pub fn verify_ed25519_strict_hex(pubkey_hex: &str, message: &[u8], sig_hex: &str) -> bool {
     let Ok(pk_vec) = hex::decode(pubkey_hex.trim()) else {
         return false;
@@ -329,8 +329,8 @@ pub fn verify_ed25519_strict_hex(pubkey_hex: &str, message: &[u8], sig_hex: &str
     vk.verify_strict(message, &sig).is_ok()
 }
 
-/// Deriva hash de busca determinístico do CPF com Argon2id (OWASP m=19456, t=2, p=1)
-/// chaveado com `pepper`.
+/// Derives a deterministic CPF lookup hash with Argon2id (OWASP m=19456, t=2, p=1)
+/// keyed with `pepper`.
 pub fn derive_cpf_lookup_argon2id(raw_cpf: &RawCpf, pepper: &str) -> StoreResult<String> {
     let pre_hmac = raw_cpf.to_hmac_hash(pepper);
     let salt_bytes = hmac_sha256(pepper.as_bytes(), b"capiba:cpf-argon2id-salt:v1");
@@ -351,10 +351,10 @@ pub fn derive_cpf_lookup_argon2id(raw_cpf: &RawCpf, pepper: &str) -> StoreResult
     Ok(hex::encode(out))
 }
 
-/// Consome uma capacidade linear de uso único (`G-Set CRDT`) persistida em `consumed_capabilities`.
+/// Consumes a single-use linear capability (`G-Set CRDT`) persisted in `consumed_capabilities`.
 ///
-/// Retorna `Ok(true)` quando consumida pela primeira vez e `Ok(false)` em replay.
-/// Rejeita `capability_id_hex` inválido (não-32 bytes) ou `expires_at` inválido/expirado.
+/// Returns `Ok(true)` when consumed for the first time and `Ok(false)` on replay.
+/// Rejects invalid `capability_id_hex` (non-32 bytes) or invalid/expired `expires_at`.
 pub fn consume_capability(
     conn: &Connection,
     capability_id_hex: &str,
@@ -388,11 +388,11 @@ pub fn consume_capability(
     Ok(rows > 0)
 }
 
-/// Hash Argon2id fictício (OWASP m=19456, t=2, p=1) para mitigação de timing oracle no login.
+/// Dummy Argon2id hash (OWASP m=19456, t=2, p=1) for login timing-oracle mitigation.
 pub const DUMMY_ARGON2ID_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$Y2FwaWJhZHVtbXlzYWx0$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-/// Deriva hash de senha usando **Argon2id** (padrão OWASP memória-duro, resistente a GPU/quânticos).
+/// Derives a password hash using **Argon2id** (OWASP memory-hard standard, GPU/quantum-resistant).
 pub fn hash_password_argon2id(password: &str) -> StoreResult<String> {
     if password.len() < 6 {
         return Err(StoreError::Auth {

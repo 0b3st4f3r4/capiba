@@ -1,4 +1,4 @@
-//! Persistência do `audit_ledger` append-only e checkpoints Merkle com assinatura híbrida PQC.
+//! Persistence for append-only `audit_ledger` and Merkle checkpoints with hybrid PQC signatures.
 
 use std::collections::BTreeMap;
 
@@ -68,7 +68,7 @@ pub fn utc_now_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
-/// Serializa qualquer JSON com chaves ordenadas recursivamente e sem espaços supérfluos.
+/// Serializes any JSON value with recursively sorted keys and no superfluous whitespace.
 pub fn canonical_json(value: &Value) -> String {
     fn sort_value(v: &Value) -> Value {
         match v {
@@ -359,8 +359,8 @@ pub fn latest_checkpoint(conn: &Connection) -> StoreResult<Option<LedgerCheckpoi
     Ok(row)
 }
 
-/// Verifica apenas o delta do `audit_ledger` desde o último checkpoint assinado,
-/// evitando varredura O(N) síncrona em healthchecks e mutações.
+/// Verifies only the delta of `audit_ledger` since the last signed checkpoint,
+/// avoiding synchronous O(N) scans on healthchecks and mutations.
 pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLedgerVerification> {
     let Some(cp) = latest_checkpoint(conn)? else {
         let ver = verify_chain(conn)?;
@@ -460,8 +460,8 @@ pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLed
     })
 }
 
-/// Verifica a assinatura híbrida pós-quântica (`ed25519+ml-dsa-65`) do último checkpoint Merkle
-/// usando a chave ativa em memória (`None` quando o checkpoint não tem assinatura interna ou usa esquema externo).
+/// Verifies the post-quantum hybrid signature (`ed25519+ml-dsa-65`) of the latest Merkle checkpoint
+/// using the active in-memory keypair (`None` when unsigned internally or using an external scheme).
 #[must_use]
 pub fn verify_checkpoint_hybrid_sig(
     cp: &LedgerCheckpointOut,
@@ -495,8 +495,8 @@ pub fn verify_checkpoint_hybrid_sig(
     Some(keypair.verify(msg.as_bytes(), &envelope))
 }
 
-/// Retorna o pacote completo de prova Merkle + entradas do intervalo de um checkpoint
-/// para verificação client-side zero-trust em `capiba_wasm.wasm`.
+/// Returns the full Merkle proof bundle + range entries for a checkpoint
+/// for zero-trust client-side verification in `capiba_wasm.wasm`.
 pub fn get_checkpoint_proof(
     conn: &Connection,
     checkpoint_id: i64,
@@ -589,7 +589,7 @@ pub fn get_checkpoint_proof(
     })
 }
 
-/// Exporta lote append-only de eventos públicos sanitizados (zero PII) para a Prata Iceberg.
+/// Exports an append-only batch of sanitized public events (zero PII) for the Iceberg Silver layer.
 pub fn export_public_cdc_since(
     conn: &Connection,
     last_exported_seq: i64,

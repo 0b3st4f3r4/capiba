@@ -1,0 +1,337 @@
+    use super::*;
+
+    fn dummy_item(
+        id: &str,
+        name: &str,
+        verdict: &str,
+        floor_ppm: Option<i64>,
+        total_signals: i64,
+        eligible_signals: i64,
+        responses_total: i64,
+    ) -> ReputationRankingItemOut {
+        ReputationRankingItemOut {
+            entity_type: String::from("authority"),
+            entity_id: String::from(id),
+            name: String::from(name),
+            subtitle: String::from("sub"),
+            territory_id: Some(String::from("br-pe-recife")),
+            reputation: ReputationMetricsOut {
+                total_signals,
+                eligible_signals,
+                open_signals: 0,
+                confirmed_resolutions: 0,
+                responses_total,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                open_within_sla_signals: 0,
+                resolution_confirmed_ppm: floor_ppm,
+                resolution_confirmed_upper_ppm: None,
+                sla_compliance_ppm: floor_ppm,
+                response_integrity_ppm: if responses_total > 0 { floor_ppm } else { None },
+                leontief_floor_ppm: floor_ppm,
+                resolution_confirmed_pct: ppm_to_pct_opt(floor_ppm),
+                resolution_confirmed_upper_pct: None,
+                sla_compliance_pct: ppm_to_pct_opt(floor_ppm),
+                response_integrity_pct: if responses_total > 0 {
+                    ppm_to_pct_opt(floor_ppm)
+                } else {
+                    None
+                },
+                leontief_floor_pct: ppm_to_pct_opt(floor_ppm),
+                binding_axis: None,
+                binding_axis_label: None,
+                verdict: String::from(verdict),
+                verdict_label: String::from(verdict),
+                min_quorum: 3,
+                axis_verdicts: BTreeMap::new(),
+                spread_ppm: None,
+                spread_pct: None,
+                degraded_non_binding_axes: Vec::new(),
+                shadow_masking_risk: false,
+                recent_delta_ppm: BTreeMap::new(),
+                rapid_degradation_alert: false,
+            },
+            structural_load: StructuralLoadOut {
+                level: String::from("normal"),
+                label: String::from("Normal"),
+                explanation: String::new(),
+                framing: String::from("balanced"),
+                v_struct_ppm: Some(200_000),
+                v_op_ppm: Some(200_000),
+                indicators: BTreeMap::new(),
+            },
+            official_outcome_index: None,
+            disclosure_level1_packed_byte: 0,
+        }
+    }
+
+    #[test]
+    fn diagnostic_sort_does_not_rank_by_score_and_prioritizes_alerts_and_alphabetical() {
+        let mut items = [
+            // Same interior regime, Z has higher score (95%) than A (78%), must sort alphabetically (A before Z)
+            dummy_item("auth-z", "Zelo Público", "interior", Some(950_000), 5, 5, 5),
+            dummy_item("auth-a", "Assistência Social", "interior", Some(780_000), 5, 5, 5),
+            // Dormant 0-signal entity goes after active quorum-forming and interior
+            dummy_item("auth-0", "Abastecimento Zero", "insufficient_data", None, 0, 0, 0),
+            // Quorum forming (total_signals > 0) precedes interior
+            dummy_item("auth-q", "Quórum em Formação", "insufficient_data", None, 2, 2, 1),
+            // Boundary A-mark precedes quorum forming
+            dummy_item("auth-b", "Bairro Boundary", "boundary", Some(800_000), 4, 4, 0),
+            // Collapse precedes boundary
+            dummy_item("auth-c", "Colapso Local", "collapse", Some(200_000), 4, 4, 4),
+        ];
+
+        items.sort_by_cached_key(diagnostic_priority_key);
+        let ids: Vec<&str> = items.iter().map(|i| i.entity_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["auth-c", "auth-b", "auth-q", "auth-a", "auth-z", "auth-0"]
+        );
+    }
+
+    #[test]
+    fn recent_signals_within_sla_do_not_trigger_right_censored_rapid_degradation() {
+        let rows = vec![
+            (String::from("s1"), Some(String::from("2026-01-15T00:00:00Z")), String::from("2026-01-01T00:00:00Z")),
+            (String::from("s2"), Some(String::from("2026-02-15T00:00:00Z")), String::from("2026-02-01T00:00:00Z")),
+            (String::from("s3"), Some(String::from("2026-03-15T00:00:00Z")), String::from("2026-03-01T00:00:00Z")),
+            (String::from("s4"), Some(String::from("2026-04-15T00:00:00Z")), String::from("2026-04-01T00:00:00Z")),
+            (String::from("s5"), Some(String::from("2026-12-20T00:00:00Z")), String::from("2026-12-01T00:00:00Z")),
+            (String::from("s6"), Some(String::from("2026-12-22T00:00:00Z")), String::from("2026-12-02T00:00:00Z")),
+        ];
+        // Only 4 matured signals (< 6 required for 3+3 quorum): right-censoring suppressed!
+        assert!(partition_matured_delta_ids(&rows, "2026-12-06T00:00:00Z", None).is_none());
+
+        // On 2027-01-01 all 6 signals have matured -> partitions 3 vs 3
+        let (early, late) = partition_matured_delta_ids(&rows, "2027-01-01T00:00:00Z", None)
+            .expect("all 6 matured");
+        assert_eq!(early.len(), 3);
+        assert_eq!(late.len(), 3);
+    }
+
+    #[test]
+    fn inherited_pre_term_signal_receives_transition_grace_on_day_one() {
+        let rows = vec![
+            (
+                String::from("sig-old-escalated"),
+                String::from("escalated"),
+                2_i64,
+                Some(String::from("2024-06-01T00:00:00Z")),
+                String::from("2024-06-02T00:00:00Z"),
+                String::from("2024-05-01T00:00:00Z"),
+            ),
+            (
+                String::from("sig-late-dec-open"),
+                String::from("alert_ready"),
+                1_i64,
+                Some(String::from("2025-01-02T00:00:00Z")),
+                String::from("2024-12-18T00:00:00Z"),
+                String::from("2024-12-18T00:00:00Z"),
+            ),
+        ];
+        let win_day5 = Some(MetricTimeWindow {
+            start_iso: "2025-01-01",
+            end_iso: "2025-01-05",
+        });
+        let (day5, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &[],
+            "2025-01-05T12:00:00Z",
+            win_day5,
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(day5.overdue_or_escalated, 0);
+
+        let delta_rows = vec![
+            (String::from("s1"), Some(String::from("2024-06-01T00:00:00Z")), String::from("2024-05-01T00:00:00Z")),
+            (String::from("s2"), Some(String::from("2024-07-01T00:00:00Z")), String::from("2024-06-01T00:00:00Z")),
+            (String::from("s3"), Some(String::from("2024-08-01T00:00:00Z")), String::from("2024-07-01T00:00:00Z")),
+            (String::from("s4"), Some(String::from("2024-09-01T00:00:00Z")), String::from("2024-08-01T00:00:00Z")),
+            (String::from("s5"), Some(String::from("2024-10-01T00:00:00Z")), String::from("2024-09-01T00:00:00Z")),
+            (String::from("s6"), Some(String::from("2025-01-02T00:00:00Z")), String::from("2024-12-18T00:00:00Z")),
+        ];
+        assert!(partition_matured_delta_ids(&delta_rows, "2025-01-05T12:00:00Z", win_day5).is_none());
+
+        let (after_grace, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &[],
+            "2025-02-01T12:00:00Z",
+            Some(MetricTimeWindow {
+                start_iso: "2025-01-01",
+                end_iso: "2028-12-31",
+            }),
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(after_grace.overdue_or_escalated, 2);
+
+        // CAP-48-2: multiple substantive responses on the same signal_id count at most once,
+        // without inflating `responses_total` via orphan contestation in a split window (preserves Codd `ApplicableUnknown`).
+        let spam_events = vec![
+            (
+                String::from("sig-late-dec-open"),
+                String::from("authority_response"),
+                String::from("substantive_response"),
+                String::from("2025-01-03T10:00:00Z"),
+            ),
+            (
+                String::from("sig-late-dec-open"),
+                String::from("authority_response"),
+                String::from("substantive_response"),
+                String::from("2025-01-03T11:00:00Z"),
+            ),
+            (
+                String::from("sig-grace-old"),
+                String::from("response_contested_by_community"),
+                String::new(),
+                String::from("2025-01-04T09:00:00Z"),
+            ),
+        ];
+        let (dedup_rep, _) = aggregate_reputation_inputs_with_created(
+            &rows,
+            &spam_events,
+            "2025-01-05T12:00:00Z",
+            win_day5,
+            1,
+            TemporalDeltas::default(),
+        );
+        assert_eq!(dedup_rep.responses_total, 1);
+        assert_eq!(dedup_rep.contested_responses, 1);
+
+        // `build_subunit_dispersion_json` exposes quorum vs signals and Manski coverage (`DEC-075`)
+        let mut floors = vec![
+            (800_000, String::from("s1"), String::from("Sub 1")),
+            (400_000, String::from("s2"), String::from("Sub 2")),
+        ];
+        let disp = build_subunit_dispersion_json(5, 3, 1, &mut floors);
+        assert_eq!(disp["subunits_total"], 5);
+        assert_eq!(disp["subunits_with_signals"], 3);
+        assert_eq!(disp["subunits_meeting_quorum"], 2);
+        assert_eq!(disp["observed_coverage_ppm"], 400_000);
+        assert_eq!(disp["unobserved_subunits_warning"], true);
+        assert_eq!(disp["dispersion_pct"], 40.0);
+    }
+
+    #[test]
+    fn evaluate_structural_load_filters_inactive_inep_schools_matching_official_index() {
+        let conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-12-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES ('t1', NULL, 'municipality', 'Recife', ?1)",
+            [now],
+        )
+        .expect("territory");
+        conn.execute(
+            "INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, name, source_name, metadata_json, updated_at) VALUES
+             ('s1', 't1', 'school', 'municipal', 'Esc Ativa', 'INEP', '{\"operational_status\":\"ativa\"}', ?1),
+             ('s2', 't1', 'daycare', 'municipal', 'Creche Legada', 'INEP', '{}', ?1),
+             ('s3', 't1', 'school', 'municipal', 'Esc Paralisada', 'INEP', '{\"operational_status\":\"paralisada\"}', ?1),
+             ('s4', 't1', 'daycare', 'municipal', 'Creche Extinta', 'INEP', '{\"operational_status\":\"extinta\"}', ?1),
+             ('u1', 't1', 'ubs', 'municipal', 'UBS Central', 'CNES', '{\"operational_status\":\"extinta\"}', ?1)",
+            [now],
+        )
+        .expect("facilities");
+        conn.execute(
+            "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, checked_at)
+             VALUES ('t1', 'B', 'inep', 'INEP', 'ingested', 3, ?1)",
+            [now],
+        )
+        .expect("prov");
+
+        let out = evaluate_structural_load(&conn, Some("t1")).expect("structural load");
+        assert_eq!(
+            out.indicators.get("public_facilities_count").copied(),
+            Some(3.0),
+            "2 active schools + 1 ubs; excludes s3 & s4"
+        );
+    }
+
+    #[test]
+    fn dec135_dec141_dec144_level1_cue_upper_bound_and_empty_quarantine() {
+        use crate::official_index::{OfficialOutcomeIndicatorsOut, OfficialOutcomeIndexOut};
+
+        let metrics = compute_anti_shadow_reputation(ReputationInput {
+            total_signals: 1,
+            eligible_signals: 1,
+            open_signals: 1,
+            confirmed_resolutions: 0,
+            responses_total: 0,
+            contested_responses: 0,
+            overdue_or_escalated: 0,
+            min_quorum: 1,
+            deltas: TemporalDeltas::default(),
+        });
+        let out_m = ReputationMetricsOut::from(metrics);
+        assert_eq!(out_m.resolution_confirmed_ppm, Some(0));
+        assert_eq!(out_m.resolution_confirmed_upper_ppm, Some(1_000_000));
+        assert_eq!(out_m.resolution_confirmed_upper_pct, Some(100.0));
+
+        // 0 signals and no official index -> Quarantine (never NoAction, DEC-144)
+        let empty_metrics = ReputationMetricsOut::from(compute_anti_shadow_reputation(
+            ReputationInput {
+                total_signals: 0,
+                eligible_signals: 0,
+                open_signals: 0,
+                confirmed_resolutions: 0,
+                responses_total: 0,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                min_quorum: 1,
+                deltas: TemporalDeltas::default(),
+            },
+        ));
+        let empty_cue = compute_level1_cue_from_profile(&empty_metrics, None);
+        assert_eq!(empty_cue.regime, RegimeTag::Quarantine);
+        assert_eq!(empty_cue.binding_axis, BindingAxisTag::None);
+
+        // Inconclusive tie without unilateral collapse -> BindingAxisTag::None (DEC-141)
+        let mut inc_oi = OfficialOutcomeIndexOut {
+            base_outcome_ppm: Some(450_000),
+            base_outcome_pct: Some(45.0),
+            opacity_penalty_ppm: 0,
+            opacity_penalty_pct: 0.0,
+            final_score_ppm: Some(450_000),
+            final_score_pct: Some(45.0),
+            audited_metrics_count: 3,
+            ingested_sources: 3,
+            measured_zero_sources: 0,
+            inapplicable_sources: 0,
+            entity_omissions_verified: 0,
+            pending_connectors: 0,
+            unavailable_sources: 0,
+            not_audited_sources_count: 0,
+            opacity_alert: false,
+            verdict_code: String::from("critical_outcomes"),
+            verdict_label: String::from("Crítico"),
+            binding_axis: None,
+            binding_axis_inconclusive: true,
+            olc_calibrated: false,
+            tied_or_overlapping_axes: vec![String::from("epistemic"), String::from("governance")],
+            independently_breached_axes: Vec::new(),
+            threshold_penumbra_axes: Vec::new(),
+            truncated_sources: Vec::new(),
+            fiscal_solvency: None,
+            s_vital_ppm: Some(800_000),
+            s_epi_ppm: Some(450_000),
+            s_gov_ppm: Some(450_000),
+            s_vital_pct: Some(80.0),
+            s_epi_pct: Some(45.0),
+            s_gov_pct: Some(45.0),
+            vital_shortfall_ppm: Some(0),
+            epistemic_shortfall_ppm: Some(50_000),
+            governance_shortfall_ppm: Some(50_000),
+            critical_vital_alert: false,
+            epistemic_blind_spot: None,
+            zero_synthetic_policy: true,
+            indicators: OfficialOutcomeIndicatorsOut::default(),
+        };
+        let tie_cue = compute_level1_cue_from_profile(&empty_metrics, Some(&inc_oi));
+        assert_eq!(tie_cue.binding_axis, BindingAxisTag::None);
+
+        // With `binding_axis_inconclusive = false`, tie-break follows [Vital, Epistemic, Governance]
+        inc_oi.binding_axis_inconclusive = false;
+        let order_cue = compute_level1_cue_from_profile(&empty_metrics, Some(&inc_oi));
+        assert_eq!(order_cue.binding_axis, BindingAxisTag::Epistemic);
+    }

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Portas hexagonais de armazenamento do Capiba (`CivicOltpStore` e `IdentityVaultStore`).
+//! Hexagonal storage ports for Capiba (`CivicOltpStore` and `IdentityVaultStore`).
 //!
-//! Mantém segregação física absoluta entre dados cívicos públicos (`CivicOltpStore`) e dados de
-//! identidade cidadã LGPD (`IdentityVaultStore`), permitindo alternar backends (`sqlite` vs
-//! `postgres`) sem alterar handlers HTTP nem regras estocológicas.
+//! Enforces strict physical segregation between public civic data (`CivicOltpStore`) and LGPD
+//! citizen identity data (`IdentityVaultStore`), allowing backends (`sqlite` vs `postgres`)
+//! to be swapped without changing HTTP handlers or stochological rules.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -740,7 +740,7 @@ pub trait CivicOltpStore:
     ) -> BoxFuture<'a, StoreResult<PublicCdcBatch>>;
 }
 
-/// Cofre isolado de identidade LGPD: nunca implementa `export_public_cdc_since` nem expõe PII ao Lakehouse.
+/// Isolated LGPD identity vault: never implements `export_public_cdc_since` or exposes PII to the Lakehouse.
 pub trait IdentityVaultStore: Send + Sync {
     fn authenticate_token<'a>(
         &'a self,

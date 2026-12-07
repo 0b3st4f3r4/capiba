@@ -1,4 +1,4 @@
-//! Inteligência comparativa nacional entre municípios e visão agregada das 27 UFs.
+//! National comparative intelligence across municipalities and aggregated overview of the 27 Brazilian states (UFs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -12,7 +12,8 @@ use crate::capital_repo::evaluate_qsa_risk_alerts;
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
 use crate::official_index::{
-    EpistemicBlindSpotOut, OfficialOutcomeIndexOut, compute_official_outcome_bundle,
+    EpistemicBlindSpotOut, OfficialOutcomeBundle, OfficialOutcomeIndexOut,
+    compute_official_outcome_bundle,
 };
 use crate::reputation_repo::{
     ReputationMetricsOut, compute_metrics_for_signals, signal_ids_for_entity,
@@ -57,7 +58,7 @@ pub struct StateMetricSummaryOut {
     pub tail_p05_p95_mnar_saturated: bool,
 }
 
-/// Calcula mediana, min..max com extremos reais, safras e média ponderada por população (`DEC-015`).
+/// Computes median, real min..max extremes, vintages, and population-weighted mean (`DEC-015`).
 #[allow(dead_code)]
 pub(crate) fn summarize_state_metric_with_years(
     samples: &[(String, String, f64, Option<f64>)],
@@ -66,7 +67,7 @@ pub(crate) fn summarize_state_metric_with_years(
     summarize_state_metric_with_years_and_total(samples, years, None)
 }
 
-/// Variante com `total_municipalities` para computar `coverage_ppm` e saturação MNAR de `p05`/`p95` (`DEC-138`).
+/// Variant with `total_municipalities` to compute `coverage_ppm` and MNAR saturation of `p05`/`p95` (`DEC-138`).
 pub(crate) fn summarize_state_metric_with_years_and_total(
     samples: &[(String, String, f64, Option<f64>)],
     years: Option<&[i64]>,
@@ -117,8 +118,8 @@ pub(crate) fn summarize_state_metric_with_years_and_total(
         }
     }
     let population_weighted_mean = (p_sum > 0.0).then(|| round_2dp(w_sum / p_sum));
-    // DEFF_Kish e n_eff são diagnósticos aditivos de ponderação Hájek por população (`DEC-079`, `DEC-138`):
-    // não substituem a média não ponderada nem sintetizam incerteza onde `total_municipalities` falta.
+    // DEFF_Kish and n_eff are additive Hajek population-weighting diagnostics (`DEC-079`, `DEC-138`):
+    // they do not replace the unweighted mean nor synthesize uncertainty where `total_municipalities` is missing.
     let (kish_deff_ppm, kish_effective_n) = if !pop_weights.is_empty() {
         match kish_design_effect(&pop_weights) {
             Ok(deff) => {
@@ -146,8 +147,8 @@ pub(crate) fn summarize_state_metric_with_years_and_total(
         match total_municipalities.filter(|&t| t > 0) {
             Some(total) => {
                 let cov = ((measured_mun.saturating_mul(1_000_000)) / total).clamp(0, 1_000_000);
-                // Com >= 5% dos municípios sem medição (`measured * 20 <= total * 19`),
-                // os quantis de cauda p05/p95 são não-identificados sob MNAR (Manski).
+                // With >= 5% of municipalities unmeasured (`measured * 20 <= total * 19`),
+                // tail quantiles p05/p95 are non-identified under MNAR (Manski).
                 let sat = measured_mun.saturating_mul(20) <= total.saturating_mul(19);
                 (Some(total), Some(cov), sat)
             }
@@ -178,7 +179,7 @@ pub(crate) fn summarize_state_metric_with_years_and_total(
     })
 }
 
-/// Classificação padronizada de porte populacional IBGE e normalização per capita (`Cap. 39`).
+/// Standardized IBGE population-size tier classification and per-capita normalization (`Cap. 39`).
 pub(crate) fn classify_population_size_tier(pop: i64) -> &'static str {
     if pop < 20_000 {
         "<20k"
@@ -220,8 +221,8 @@ pub(crate) fn state_data_status_label(ingested: i64, measured_zero: i64) -> Stri
     }
 }
 
-/// Constrói sumários por UF (`ideb_anos_iniciais`, `ideb_anos_finais`, `renda_domiciliar_per_capita_brl`)
-/// a partir das linhas `(state_id, mun_id, mun_name, metric_key, value_x10000, reference_year)`.
+/// Builds per-state (UF) summaries (`ideb_anos_iniciais`, `ideb_anos_finais`, `renda_domiciliar_per_capita_brl`)
+/// from `(state_id, mun_id, mun_name, metric_key, value_x10000, reference_year)` rows.
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_all_state_metric_summaries_with_years(
     rows: &[(String, String, String, String, i64, Option<i64>)],
@@ -244,11 +245,11 @@ pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
     HashMap<String, StateMetricSummaryOut>,
 ) {
     let mut pop_by_mun: HashMap<String, f64> = HashMap::new();
-    let mut ideb_iniciais_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
+    let mut ideb_early_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
         HashMap::new();
-    let mut ideb_finais_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
+    let mut ideb_late_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> =
         HashMap::new();
-    let mut renda_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
+    let mut income_raw: HashMap<String, Vec<(String, String, f64, Option<i64>)>> = HashMap::new();
 
     for (state_id, mun_id, mun_name, key, val_x10000, ref_yr) in rows {
         let val = (*val_x10000 as f64) / 10_000.0;
@@ -259,19 +260,19 @@ pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
                 }
             }
             "ideb_anos_iniciais" => {
-                ideb_iniciais_raw
+                ideb_early_raw
                     .entry(state_id.clone())
                     .or_default()
                     .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
             }
             "ideb_anos_finais" => {
-                ideb_finais_raw
+                ideb_late_raw
                     .entry(state_id.clone())
                     .or_default()
                     .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
             }
             "renda_domiciliar_per_capita_brl" => {
-                renda_raw
+                income_raw
                     .entry(state_id.clone())
                     .or_default()
                     .push((mun_id.clone(), mun_name.clone(), val, *ref_yr));
@@ -304,13 +305,13 @@ pub(crate) fn build_all_state_metric_summaries_with_years_and_totals(
         };
 
     (
-        enrich_and_summarize(ideb_iniciais_raw),
-        enrich_and_summarize(ideb_finais_raw),
-        enrich_and_summarize(renda_raw),
+        enrich_and_summarize(ideb_early_raw),
+        enrich_and_summarize(ideb_late_raw),
+        enrich_and_summarize(income_raw),
     )
 }
 
-/// Constrói sumários por UF (`ideb_anos_iniciais`, `renda_domiciliar_per_capita_brl`).
+/// Builds per-state (UF) summaries (`ideb_anos_iniciais`, `renda_domiciliar_per_capita_brl`).
 #[allow(clippy::type_complexity, dead_code)]
 pub(crate) fn build_state_metric_summaries_with_years(
     rows: &[(String, String, String, String, i64, Option<i64>)],
@@ -318,8 +319,8 @@ pub(crate) fn build_state_metric_summaries_with_years(
     HashMap<String, StateMetricSummaryOut>,
     HashMap<String, StateMetricSummaryOut>,
 ) {
-    let (iniciais, _finais, renda) = build_all_state_metric_summaries_with_years(rows);
-    (iniciais, renda)
+    let (early, _late, income) = build_all_state_metric_summaries_with_years(rows);
+    (early, income)
 }
 
 pub(crate) fn parse_uf_from_meta(meta_raw: Option<&str>, fallback_id: Option<&str>) -> String {
@@ -352,12 +353,12 @@ pub struct MunicipalityComparisonItem {
     pub civic_responsiveness_verdict_label: String,
     pub signals_count: i64,
     pub official_outcome_index: OfficialOutcomeIndexOut,
-    pub ideb_anos_iniciais: Option<f64>,
-    pub ideb_anos_finais: Option<f64>,
-    pub taxa_mortalidade_infantil: Option<f64>,
-    pub saneamento_adequado_pct: Option<f64>,
-    pub taxa_alfabetizacao_pct: Option<f64>,
-    pub renda_domiciliar_per_capita_brl: Option<f64>,
+    pub ideb_early_years: Option<f64>,
+    pub ideb_late_years: Option<f64>,
+    pub infant_mortality_rate: Option<f64>,
+    pub adequate_sanitation_pct: Option<f64>,
+    pub literacy_rate_pct: Option<f64>,
+    pub household_per_capita_income_brl: Option<f64>,
     pub pib_per_capita_brl: Option<f64>,
     pub loa_authorized_brl: Option<f64>,
     pub loa_paid_brl: Option<f64>,
@@ -395,16 +396,16 @@ pub struct StateOverviewOut {
     pub total_municipalities: i64,
     pub active_municipalities: i64,
     pub facilities_count: i64,
-    pub avg_ideb_iniciais: Option<f64>,
+    pub avg_ideb_early_years: Option<f64>,
     #[serde(default)]
-    pub avg_ideb_finais: Option<f64>,
-    pub avg_renda_per_capita_brl: Option<f64>,
+    pub avg_ideb_late_years: Option<f64>,
+    pub avg_per_capita_income_brl: Option<f64>,
     #[serde(default)]
-    pub ideb_iniciais_summary: Option<StateMetricSummaryOut>,
+    pub ideb_early_years_summary: Option<StateMetricSummaryOut>,
     #[serde(default)]
-    pub ideb_finais_summary: Option<StateMetricSummaryOut>,
+    pub ideb_late_years_summary: Option<StateMetricSummaryOut>,
     #[serde(default)]
-    pub renda_per_capita_summary: Option<StateMetricSummaryOut>,
+    pub per_capita_income_summary: Option<StateMetricSummaryOut>,
     pub ingested_sources: i64,
     pub entity_omissions_verified: i64,
     #[serde(default)]
@@ -419,8 +420,67 @@ pub struct StateOverviewOut {
     pub data_status_label: String,
 }
 
-/// Compara 1..N municípios lado a lado com ambos os índices transparentes, indicadores oficiais,
-/// execução LOA, contratos PNCP, emendas, alertas QSA, equipamentos e proveniência.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_municipality_comparison_item(
+    id: String,
+    name: String,
+    uf: String,
+    ibge_code: Option<String>,
+    rep_metrics: ReputationMetricsOut,
+    bundle: OfficialOutcomeBundle,
+    pncp_contracts_count: i64,
+    amendments_count: i64,
+    qsa_alerts_count: i64,
+    facilities_count: i64,
+) -> MunicipalityComparisonItem {
+    let data_status_label = state_data_status_label(
+        i64::from(bundle.index.ingested_sources),
+        i64::from(bundle.index.measured_zero_sources),
+    );
+    let (population_total, population_size_tier, loa_paid_per_capita_brl, indicator_vintages) =
+        build_comparison_scale_controls(&bundle.index, bundle.loa_paid_brl);
+    let ind = &bundle.index.indicators;
+    MunicipalityComparisonItem {
+        id,
+        name,
+        uf,
+        ibge_code,
+        civic_responsiveness_score: rep_metrics.leontief_floor_pct,
+        civic_responsiveness_verdict: rep_metrics.verdict,
+        civic_responsiveness_verdict_label: rep_metrics.verdict_label,
+        signals_count: rep_metrics.total_signals,
+        ideb_early_years: ind.ideb_early_years,
+        ideb_late_years: ind.ideb_late_years,
+        infant_mortality_rate: ind.infant_mortality_rate,
+        adequate_sanitation_pct: ind.adequate_sanitation_pct,
+        literacy_rate_pct: ind.literacy_rate_pct,
+        household_per_capita_income_brl: ind.household_per_capita_income_brl,
+        pib_per_capita_brl: ind.pib_per_capita_brl,
+        loa_authorized_brl: bundle.loa_authorized_brl,
+        loa_paid_brl: bundle.loa_paid_brl,
+        pncp_contracts_count,
+        amendments_count,
+        qsa_alerts_count,
+        facilities_count,
+        ingested_sources: bundle.index.ingested_sources,
+        measured_zero_sources: bundle.index.measured_zero_sources,
+        inapplicable_sources: bundle.index.inapplicable_sources,
+        entity_omissions_verified: bundle.index.entity_omissions_verified,
+        pending_connectors: bundle.index.pending_connectors,
+        unavailable_sources: bundle.index.unavailable_sources,
+        data_status_label,
+        source_statuses: bundle.source_statuses,
+        epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
+        official_outcome_index: bundle.index,
+        population_total,
+        population_size_tier,
+        loa_paid_per_capita_brl,
+        indicator_vintages,
+    }
+}
+
+/// Compares 1..N municipalities side-by-side with both transparent indices, official indicators,
+/// LOA execution, PNCP contracts, amendments, QSA alerts, facilities, and provenance.
 pub fn compare_municipalities(
     conn: &Connection,
     territory_ids: &[String],
@@ -440,7 +500,7 @@ pub fn compare_municipalities(
     let now_str = utc_now_iso();
     let mut out = Vec::with_capacity(unique_ids.len());
 
-    struct MunRow {
+    struct MunicipalityRow {
         id: String,
         parent_id: Option<String>,
         name: String,
@@ -449,14 +509,14 @@ pub fn compare_municipalities(
     }
 
     for tid in unique_ids {
-        let row: Option<MunRow> = conn
+        let row: Option<MunicipalityRow> = conn
             .query_row(
                 "SELECT id, parent_id, name, ibge_code, metadata_json
                  FROM territories
                  WHERE id = ?1",
                 [&tid],
                 |r| {
-                    Ok(MunRow {
+                    Ok(MunicipalityRow {
                         id: r.get(0)?,
                         parent_id: r.get(1)?,
                         name: r.get(2)?,
@@ -466,7 +526,7 @@ pub fn compare_municipalities(
                 },
             )
             .optional()?;
-        let Some(MunRow {
+        let Some(MunicipalityRow {
             id,
             parent_id,
             name,
@@ -517,58 +577,26 @@ pub fn compare_municipalities(
 
         let qsa_alerts_count = evaluate_qsa_risk_alerts(conn, Some(&id))?.len() as i64;
 
-        let ind = &bundle.index.indicators;
-        let data_status_label = state_data_status_label(
-            i64::from(bundle.index.ingested_sources),
-            i64::from(bundle.index.measured_zero_sources),
-        );
-        let (population_total, population_size_tier, loa_paid_per_capita_brl, indicator_vintages) =
-            build_comparison_scale_controls(&bundle.index, bundle.loa_paid_brl);
-        out.push(MunicipalityComparisonItem {
+        out.push(assemble_municipality_comparison_item(
             id,
             name,
             uf,
             ibge_code,
-            civic_responsiveness_score: rep_metrics.leontief_floor_pct,
-            civic_responsiveness_verdict: rep_metrics.verdict,
-            civic_responsiveness_verdict_label: rep_metrics.verdict_label,
-            signals_count: rep_metrics.total_signals,
-            ideb_anos_iniciais: ind.ideb_anos_iniciais,
-            ideb_anos_finais: ind.ideb_anos_finais,
-            taxa_mortalidade_infantil: ind.taxa_mortalidade_infantil,
-            saneamento_adequado_pct: ind.saneamento_adequado_pct,
-            taxa_alfabetizacao_pct: ind.taxa_alfabetizacao_pct,
-            renda_domiciliar_per_capita_brl: ind.renda_domiciliar_per_capita_brl,
-            pib_per_capita_brl: ind.pib_per_capita_brl,
-            loa_authorized_brl: bundle.loa_authorized_brl,
-            loa_paid_brl: bundle.loa_paid_brl,
+            rep_metrics,
+            bundle,
             pncp_contracts_count,
             amendments_count,
             qsa_alerts_count,
             facilities_count,
-            ingested_sources: bundle.index.ingested_sources,
-            measured_zero_sources: bundle.index.measured_zero_sources,
-            inapplicable_sources: bundle.index.inapplicable_sources,
-            entity_omissions_verified: bundle.index.entity_omissions_verified,
-            pending_connectors: bundle.index.pending_connectors,
-            unavailable_sources: bundle.index.unavailable_sources,
-            data_status_label,
-            source_statuses: bundle.source_statuses,
-            epistemic_blind_spot: bundle.index.epistemic_blind_spot.clone(),
-            official_outcome_index: bundle.index,
-            population_total,
-            population_size_tier,
-            loa_paid_per_capita_brl,
-            indicator_vintages,
-        });
+        ));
     }
 
     Ok(out)
 }
 
-/// Visão agregada rápida (GROUP BY) das 27 UFs para o Mapa Interativo do Brasil.
+/// Fast aggregated overview (GROUP BY) of the 27 Brazilian states (UFs) for the interactive map.
 pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOut>> {
-    // 1. Estados + contagem de municípios totais e ativos
+    // 1. States + total and active municipality counts
     let mut state_stmt = conn.prepare(
         "SELECT s.id, s.name, s.metadata_json,
                 COUNT(m.id) AS total_mun,
@@ -607,7 +635,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         return Ok(Vec::new());
     }
 
-    // 2. Mapas auxiliares em memória para subir subregiões/bairros -> município -> UF
+    // 2. In-memory lookup maps to climb subregions/neighborhoods -> municipality -> state (UF)
     let mut mun_to_state: HashMap<String, String> = HashMap::new();
     {
         let mut s = conn.prepare(
@@ -634,7 +662,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         }
     }
 
-    // 3. Equipamentos públicos agregados por UF (cobrindo vínculos municipais e submunicipais; filtra INEP ativas)
+    // 3. Public facilities aggregated per state (covering municipal and submunicipal links; filters active INEP schools)
     let mut fac_by_state: HashMap<String, i64> = HashMap::new();
     {
         let active_fac_f =
@@ -676,7 +704,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         }
     }
 
-    // 4. Médias, medianas, extremos min..max, safras e média ponderada por população por UF (`DEC-015`, `Cap. 39`)
+    // 4. Means, medians, min..max extremes, vintages, and population-weighted mean per state (`DEC-015`, `Cap. 39`)
     let indicator_rows: Vec<(String, String, String, String, i64, Option<i64>)> = {
         let mut s = conn.prepare(
             "SELECT m.parent_id, m.id, m.name, ranked.metric_key, ranked.metric_value_x10000, ranked.reference_year
@@ -710,10 +738,10 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
         .iter()
         .map(|st| (st.id.clone(), st.total_mun))
         .collect();
-    let (ideb_summaries, ideb_finais_summaries, renda_summaries) =
+    let (ideb_early_summaries, ideb_late_summaries, income_summaries) =
         build_all_state_metric_summaries_with_years_and_totals(&indicator_rows, &totals_by_state);
 
-    // 5. Proveniência oficial agregada por UF (estado + municípios da UF) sem confundir pendente com 0 (`DEC-031`)
+    // 5. Official provenance aggregated per state (state + its municipalities) without confusing pending with 0 (`DEC-031`)
     let mut ingested_by_state: HashMap<String, i64> = HashMap::new();
     let mut zero_by_state: HashMap<String, i64> = HashMap::new();
     let mut inapp_by_state: HashMap<String, i64> = HashMap::new();
@@ -764,16 +792,16 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     for st in states {
         let uf = parse_uf_from_meta(st.meta_raw.as_deref(), Some(&st.id));
         let facilities_count = fac_by_state.get(&st.id).copied().unwrap_or(0);
-        let ideb_iniciais_summary = ideb_summaries.get(&st.id).cloned();
-        let ideb_finais_summary = ideb_finais_summaries.get(&st.id).cloned();
-        let renda_per_capita_summary = renda_summaries.get(&st.id).cloned();
-        let avg_ideb_iniciais = ideb_iniciais_summary
+        let ideb_early_years_summary = ideb_early_summaries.get(&st.id).cloned();
+        let ideb_late_years_summary = ideb_late_summaries.get(&st.id).cloned();
+        let per_capita_income_summary = income_summaries.get(&st.id).cloned();
+        let avg_ideb_early_years = ideb_early_years_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
-        let avg_ideb_finais = ideb_finais_summary
+        let avg_ideb_late_years = ideb_late_years_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
-        let avg_renda_per_capita_brl = renda_per_capita_summary
+        let avg_per_capita_income_brl = per_capita_income_summary
             .as_ref()
             .and_then(|s| s.unweighted_mean);
         let ingested_sources = ingested_by_state.get(&st.id).copied().unwrap_or(0);
@@ -792,12 +820,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
             total_municipalities: st.total_mun,
             active_municipalities: st.active_mun,
             facilities_count,
-            avg_ideb_iniciais,
-            avg_ideb_finais,
-            avg_renda_per_capita_brl,
-            ideb_iniciais_summary,
-            ideb_finais_summary,
-            renda_per_capita_summary,
+            avg_ideb_early_years,
+            avg_ideb_late_years,
+            avg_per_capita_income_brl,
+            ideb_early_years_summary,
+            ideb_late_years_summary,
+            per_capita_income_summary,
             ingested_sources,
             entity_omissions_verified,
             measured_zero_sources,
@@ -855,7 +883,7 @@ mod tests {
         assert_eq!(pe.max_reference_year, Some(2023));
         assert!(pe.mixed_vintages);
 
-        // Hájek com heterogeneidade extrema (ex.: capital x município pequeno) expõe DEFF_Kish > 1 e n_eff << n (`DEC-079`)
+        // Hajek with extreme heterogeneity (e.g. metropolis x small municipality) exposes DEFF_Kish > 1 and n_eff << n (`DEC-079`)
         let skewed = vec![
             (String::from("m1"), String::from("Metrópole"), 60.0, Some(10_000_000.0)),
             (String::from("m2"), String::from("Pequeno A"), 40.0, Some(1_000.0)),
@@ -869,7 +897,7 @@ mod tests {
         assert_eq!(summary.p05, None);
         assert_eq!(summary.p95, None);
 
-        // P05/P95 ficam suprimidos para n < 20 (ex.: RR=15, AP=16) e expostos para n >= 20 (`CAP-46-1`)
+        // P05/P95 remain suppressed for n < 20 (e.g. RR=15, AP=16) and exposed for n >= 20 (`CAP-46-1`)
         let small_uf: Vec<(String, String, f64, Option<f64>)> = (1..=19)
             .map(|i| (format!("m{i}"), format!("Mun {i}"), i as f64, Some(10_000.0)))
             .collect();

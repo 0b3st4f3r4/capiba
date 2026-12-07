@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Camada unificada dual-SQL (`CivicSqlDb`) sobre SQLite (`rusqlite`) e PostgreSQL
+//! Unified dual-SQL layer (`CivicSqlDb`) over SQLite (`rusqlite`) and PostgreSQL
 //! (`deadpool-postgres` / `tokio-postgres`).
 //!
-//! Fornece parâmetros portáveis ([`SqlParam`]), linhas materializadas portáveis ([`SqlRow`]),
-//! transações ([`SqlTx`]) e tradutor determinístico de placeholders `?1, ?2, ...` para
-//! `$1, $2, ...` preservando literais de string `'...'`, identificadores `"..."` e comentários SQL.
+//! Provides portable parameters ([`SqlParam`]), portable materialized rows ([`SqlRow`]),
+//! transactions ([`SqlTx`]), and a deterministic translator from `?1, ?2, ...` placeholders to
+//! `$1, $2, ...` preserving string literals `'...'`, identifiers `"..."`, and SQL comments.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ where
     }
 }
 
-/// Parâmetro SQL portável entre SQLite e PostgreSQL.
+/// Portable SQL parameter between SQLite and PostgreSQL.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlParam {
     Null,
@@ -233,7 +233,7 @@ impl tokio_postgres::types::ToSql for SqlParam {
     tokio_postgres::types::to_sql_checked!();
 }
 
-/// Valor materializado de coluna SQLite ou PostgreSQL.
+/// Materialized column value from SQLite or PostgreSQL.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlValue {
     Null,
@@ -244,7 +244,7 @@ pub enum SqlValue {
     Bytes(Vec<u8>),
 }
 
-/// Trait auxiliar para leitura tipada via [`SqlRow::get`].
+/// Helper trait for typed reading via [`SqlRow::get`].
 pub trait FromSqlValue: Sized {
     fn from_sql_value(val: &SqlValue, col: &str) -> StoreResult<Self>;
 }
@@ -393,7 +393,7 @@ impl<'a> tokio_postgres::types::FromSql<'a> for RawPgJson {
     }
 }
 
-/// Linha SQL materializada com getters portáveis entre SQLite e PostgreSQL.
+/// Materialized SQL row with portable getters across SQLite and PostgreSQL.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SqlRow {
     columns: Vec<(String, SqlValue)>,
@@ -606,12 +606,12 @@ impl SqlRow {
     }
 }
 
-/// Traduz placeholders estilo SQLite (`?1`, `?2`, ..., `?10`, `?11`, ou `?` posicional)
-/// para placeholders PostgreSQL (`$1`, `$2`, ..., `$10`, `$11`), preservando:
-/// - literais de string `'...'` (incluindo escapes `''`);
-/// - identificadores delimitados `"..."` (incluindo escapes `""`);
-/// - comentários `-- ...` e `/* ... */`;
-/// - literais dollar-quoted `$tag$...$tag$`.
+/// Translates SQLite-style placeholders (`?1`, `?2`, ..., `?10`, `?11`, or positional `?`)
+/// to PostgreSQL placeholders (`$1`, `$2`, ..., `$10`, `$11`), preserving:
+/// - string literals `'...'` (including `''` escapes);
+/// - delimited identifiers `"..."` (including `""` escapes);
+/// - comments `-- ...` and `/* ... */`;
+/// - dollar-quoted literals `$tag$...$tag$`.
 #[must_use]
 pub fn translate_sqlite_placeholders_to_pg(sql: &str) -> String {
     let bytes = sql.as_bytes();
@@ -788,7 +788,7 @@ fn sqlite_query_conn(
     Ok(rows)
 }
 
-/// Handle de transação ativa em [`CivicSqlDb::in_transaction`].
+/// Active transaction handle in [`CivicSqlDb::in_transaction`].
 pub enum SqlTx<'a> {
     Sqlite {
         tx: &'a rusqlite::Transaction<'a>,
@@ -877,7 +877,7 @@ pub fn single_opt_row(rows: Vec<SqlRow>) -> StoreResult<Option<SqlRow>> {
     Ok(rows.into_iter().next())
 }
 
-/// Interface comum de execução SQL síncrona para [`CivicSqlDb`], [`SqlTx`] e [`SqliteConnRef`].
+/// Common synchronous SQL execution interface for [`CivicSqlDb`], [`SqlTx`], and [`SqliteConnRef`].
 pub trait SqlExec {
     fn is_postgres(&self) -> bool;
     fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64>;
@@ -888,7 +888,7 @@ pub trait SqlExec {
     }
 }
 
-/// Adaptador leve sobre `&rusqlite::Connection` para delegação de wrappers legados.
+/// Lightweight adapter over `&rusqlite::Connection` for delegating legacy wrappers.
 pub struct SqliteConnRef<'a>(pub &'a Connection);
 
 impl SqlExec for SqliteConnRef<'_> {
@@ -941,7 +941,7 @@ impl SqlExec for CivicSqlDb {
     }
 }
 
-/// Conexão/pool SQL portável entre SQLite (`rusqlite`) e PostgreSQL (`deadpool-postgres`).
+/// Portable SQL connection/pool across SQLite (`rusqlite`) and PostgreSQL (`deadpool-postgres`).
 #[derive(Clone)]
 pub enum CivicSqlDb {
     Sqlite {
@@ -1032,7 +1032,7 @@ impl CivicSqlDb {
         }
     }
 
-    /// Executa consulta diretamente sobre `&rusqlite::Connection` sem exigir ownership.
+    /// Executes a query directly on `&rusqlite::Connection` without requiring ownership.
     pub fn query_rows_on_sqlite(
         conn: &Connection,
         sql: &str,
@@ -1279,8 +1279,8 @@ impl CivicSqlDb {
         }
     }
 
-    /// Executa `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` apenas em SQLite gravável;
-    /// é um no-op seguro em PostgreSQL ou réplicas somente-leitura.
+    /// Runs `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` only on writable SQLite;
+    /// safe no-op on PostgreSQL or read-only replicas.
     pub fn checkpoint_wal(&self) -> StoreResult<()> {
         if self.is_postgres() || self.is_read_only() {
             return Ok(());
@@ -1298,7 +1298,7 @@ impl CivicSqlDb {
         }
     }
 
-    /// Executa uma closure sobre `&mut Connection` quando em modo SQLite (erro em PostgreSQL).
+    /// Runs a closure over `&mut Connection` when in SQLite mode (returns error in PostgreSQL).
     pub fn with_sqlite_conn<T, F>(&self, f: F) -> StoreResult<T>
     where
         F: FnOnce(&mut Connection) -> StoreResult<T>,
@@ -1464,7 +1464,7 @@ mod tests {
         assert!(db.is_postgres());
         db.init_schema_async().await.expect("init pg schema");
 
-        // Valida getters portáveis INT4/INT8, FLOAT4/FLOAT8, BOOL/INT, TEXT, NULL
+        // Validate portable getters INT4/INT8, FLOAT4/FLOAT8, BOOL/INT, TEXT, NULL
         let row = db
             .query_opt_async(
                 "SELECT ?1::INT4 AS i4, 9876543210::INT8 AS i8,
@@ -1495,7 +1495,7 @@ mod tests {
         assert_eq!(row.get_opt_i64(7).expect("NULL opt i64"), None);
         assert_eq!(row.get_string(8).expect("literal"), "?1 literal ?10");
 
-        // Valida sync execution + in_transaction + rollback dentro de tokio::test (CurrentThread)
+        // Validate sync execution + in_transaction + rollback inside tokio::test (CurrentThread)
         let res = db.in_transaction(|tx| {
             tx.execute(
                 "INSERT INTO territories (id, parent_id, level, name, created_at)
@@ -1552,7 +1552,7 @@ mod tests {
         .await
         .expect("cleanup");
 
-        // WAL checkpoint em Postgres é no-op seguro
+        // WAL checkpoint on Postgres is a safe no-op
         db.checkpoint_wal().expect("pg checkpoint_wal noop");
     }
 }

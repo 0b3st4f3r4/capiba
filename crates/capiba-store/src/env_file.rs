@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Leitor leve de arquivos `.env` (sem dependências externas e compatível com `#![forbid(unsafe_code)]`).
+//! Lightweight `.env` file reader (zero external dependencies, `#![forbid(unsafe_code)]`-compatible).
 //!
-//! Variáveis já definidas no ambiente do processo (`std::env::var`) sempre têm precedência
-//! sobre os valores lidos do arquivo `.env`.
+//! Variables already set in the process environment (`std::env::var`) always take precedence
+//! over values loaded from the `.env` file.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,12 +17,12 @@ pub struct EnvSource {
     source_path: Option<PathBuf>,
 }
 
-/// Descobre o arquivo `.env` mais apropriado a partir de `start_dir`:
+/// Discovers the most appropriate `.env` file starting from `start_dir`:
 ///
-/// 1. Se `CAPIBA_ENV_FILE` estiver definida e não vazia no ambiente, retorna esse caminho;
-/// 2. Percorre `start_dir` e seus ancestrais procurando `.env`, parando após a raiz do
-///    projeto (diretório contendo `.git` ou `Cargo.lock`) para não vazar fora do repositório;
-/// 3. Por fim verifica caminhos padrão de container/Kubernetes (`/etc/capiba-env/.env` e `/app/data/.env`).
+/// 1. If `CAPIBA_ENV_FILE` is set and non-empty in the environment, returns that path;
+/// 2. Walks `start_dir` and its ancestors looking for `.env`, stopping after the project
+///    root (directory containing `.git` or `Cargo.lock`) so it does not leak outside the repo;
+/// 3. Finally checks standard container/Kubernetes paths (`/etc/capiba-env/.env` and `/app/data/.env`).
 pub fn discover_env_file_from(start_dir: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CAPIBA_ENV_FILE") {
         let trimmed = explicit.trim();
@@ -51,7 +51,7 @@ pub fn discover_env_file_from(start_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Descobre o arquivo `.env` padrão a partir do diretório de trabalho atual (`std::env::current_dir()`).
+/// Discovers the default `.env` file starting from the current working directory (`std::env::current_dir()`).
 pub fn discover_default_env_file() -> Option<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     discover_env_file_from(&cwd)
@@ -94,7 +94,7 @@ fn parse_env_value(raw: &str) -> String {
         return after_open.to_owned();
     }
 
-    // Valor sem aspas: remove comentário inline `# ...` apenas quando precedido por espaço em branco.
+    // Unquoted value: strip inline `# ...` comment only when preceded by whitespace.
     let mut prev_ws = false;
     for (idx, ch) in trimmed.char_indices() {
         if ch == '#' && prev_ws {
@@ -106,7 +106,7 @@ fn parse_env_value(raw: &str) -> String {
 }
 
 impl EnvSource {
-    /// Analisa o conteúdo de um arquivo `.env`.
+    /// Parses the contents of a `.env` file.
     pub fn parse(content: &str) -> Self {
         let mut values = HashMap::new();
         let clean = content.strip_prefix('\u{FEFF}').unwrap_or(content);
@@ -138,7 +138,7 @@ impl EnvSource {
         }
     }
 
-    /// Carrega um arquivo `.env` a partir de `path`, retornando vazio se ausente ou ilegível.
+    /// Loads a `.env` file from `path`, returning empty if missing or unreadable.
     pub fn from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(content) => {
@@ -150,8 +150,8 @@ impl EnvSource {
         }
     }
 
-    /// Carrega o arquivo indicado por `CAPIBA_ENV_FILE`, `.env` na raiz do projeto (se existir)
-    /// ou caminhos opcionais de container. Se nenhum existir, retorna `EnvSource::default()`.
+    /// Loads the file pointed to by `CAPIBA_ENV_FILE`, `.env` at the project root (if present),
+    /// or optional container paths. Returns `EnvSource::default()` if none exist.
     pub fn load_default() -> Self {
         match discover_default_env_file() {
             Some(path) => Self::from_file(&path),
@@ -159,12 +159,12 @@ impl EnvSource {
         }
     }
 
-    /// Caminho do arquivo `.env` carregado, quando existente.
+    /// Path of the loaded `.env` file, when present.
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
 
-    /// Obtém o valor não vazio de `key`, priorizando `std::env::var` sobre o `.env`.
+    /// Gets the non-empty value for `key`, prioritizing `std::env::var` over `.env`.
     pub fn get(&self, key: &str) -> Option<String> {
         if let Ok(v) = std::env::var(key) {
             let trimmed = v.trim();
@@ -178,7 +178,7 @@ impl EnvSource {
             .filter(|v| !v.is_empty())
     }
 
-    /// Lê um booleano (`1|true|yes|on` ou `0|false|no|off`), retornando `default` se ausente.
+    /// Reads a boolean (`1|true|yes|on` or `0|false|no|off`), returning `default` if absent.
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
         match self.get(key) {
             Some(v) => match v.to_ascii_lowercase().as_str() {
@@ -190,14 +190,14 @@ impl EnvSource {
         }
     }
 
-    /// Lê um `u32`, retornando `default` se ausente ou inválido.
+    /// Reads a `u32`, returning `default` if absent or invalid.
     pub fn get_u32(&self, key: &str, default: u32) -> u32 {
         self.get(key)
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(default)
     }
 
-    /// Lê um `u64`, retornando `default` se ausente ou inválido.
+    /// Reads a `u64`, returning `default` if absent or invalid.
     pub fn get_u64(&self, key: &str, default: u64) -> u64 {
         self.get(key)
             .and_then(|v| v.parse::<u64>().ok())
@@ -205,7 +205,7 @@ impl EnvSource {
     }
 }
 
-/// Consulta `std::env::var` primeiro e, em seguida, o arquivo `.env` padrão em cache (`OnceLock`).
+/// Checks `std::env::var` first and then the cached default `.env` file (`OnceLock`).
 pub fn get_env_var(key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         let trimmed = v.trim();
@@ -276,14 +276,14 @@ mod tests {
         let nested = root.join("crates").join("capiba-api").join("src");
         std::fs::create_dir_all(&nested).expect("create nested dirs");
 
-        // `.env` acima da raiz do projeto NÃO deve ser lido quando há fronteira (Cargo.lock / .git).
+        // `.env` above project root must NOT be read across a project boundary (Cargo.lock / .git).
         std::fs::write(outer.join(".env"), "OUTER_LEAK=1\n").expect("write outer .env");
         std::fs::write(root.join("Cargo.lock"), "# lock\n").expect("write Cargo.lock");
 
-        // 1. Sem `.env` na raiz do projeto: retorna None (não sobe para `outer`).
+        // 1. Without `.env` at project root: returns None (does not walk up to `outer`).
         assert_eq!(discover_env_file_from(&nested), None);
 
-        // 2. Com `.env` na raiz do projeto: descobre a partir de qualquer subdiretório.
+        // 2. With `.env` at project root: discovers it from any subdirectory.
         let root_env = root.join(".env");
         std::fs::write(&root_env, "CAPIBA_LOCAL_ONLY=sim\n").expect("write root .env");
         let found = discover_env_file_from(&nested);

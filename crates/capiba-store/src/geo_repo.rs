@@ -1,4 +1,4 @@
-//! Resolução e verificação de localização do dispositivo em memória (zero gravação de GPS).
+//! In-memory device location resolution and verification (zero GPS persistence).
 
 use capiba_core::geo::{
     LocationVerificationStatus, MAX_ACCEPTABLE_ACCURACY_M, MUNICIPALITY_MAX_RADIUS_M,
@@ -38,7 +38,7 @@ pub struct LocationVerification {
     pub detail: String,
 }
 
-/// Converte coordenadas decimais da borda HTTP para o tipo opaco `RawDeviceCoords` (micrograus).
+/// Converts decimal coordinates from the HTTP boundary into the opaque `RawDeviceCoords` type (microdegrees).
 pub fn parse_device_coords(
     lat: f64,
     lon: f64,
@@ -282,7 +282,7 @@ pub fn verify_device_in_territory(
         }
     }
 
-    // 2. Território alvo e ancestralidade
+    // 2. Target territory and ancestry
     let terr: Option<(String, String, Option<f64>, Option<f64>)> = conn
         .query_row(
             "SELECT level, name, centroid_lat, centroid_lon FROM territories WHERE id = ?1",
@@ -366,8 +366,8 @@ pub struct CatalogCityMatch {
     pub distance_km: f64,
 }
 
-/// Encontra o município mais próximo no catálogo IBGE (`municipalities_catalog`) usando
-/// exclusivamente o tipo opaco `RawDeviceCoords` em memória (jamais grava lat/lon).
+/// Finds the closest municipality in the IBGE catalog (`municipalities_catalog`) using
+/// exclusively the opaque `RawDeviceCoords` type in memory (never persists lat/lon).
 pub fn find_nearest_catalog_municipality(
     conn: &Connection,
     coords: &RawDeviceCoords,

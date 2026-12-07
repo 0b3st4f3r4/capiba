@@ -1,5 +1,5 @@
-//! Repositório de sincronização federada S2: registro de pares, outbox de eventos assinados,
-//! cursores por par e merge event-sourced paraconsistente (sem LWW destrutivo).
+//! S2 federated sync repository: peer registry, signed event outbox,
+//! per-peer cursors, and paraconsistent event-sourced merge (no destructive LWW).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -292,7 +292,7 @@ pub(crate) fn normalize_mtls_fingerprint(raw: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Faz merge de união de chaves JSON preservando todas as chaves existentes no objeto alvo.
+/// Performs a key-union JSON merge, preserving all existing keys in the target object.
 pub fn merge_json_key_union(existing_json: &str, incoming_json: &str) -> String {
     let mut merged: BTreeMap<String, Value> = match serde_json::from_str::<Value>(existing_json) {
         Ok(Value::Object(map)) => map.into_iter().collect(),
@@ -307,7 +307,7 @@ pub fn merge_json_key_union(existing_json: &str, incoming_json: &str) -> String 
     Value::Object(out).to_string()
 }
 
-/// Constrói a mensagem canônica assinada pelo nó originador de um evento S2.
+/// Builds the canonical message signed by the originating node of an S2 event.
 #[allow(clippy::too_many_arguments)]
 pub fn federation_event_signing_message(
     origin_node_id: &str,
@@ -641,7 +641,7 @@ pub(crate) fn verify_federated_event_signature(
     Ok(())
 }
 
-/// Constrói o payload completo event-sourced de um sinal algedônico para replicação S2.
+/// Builds the full event-sourced payload of an algedonic signal for S2 replication.
 pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreResult<Value> {
     let signal: Option<FederatedSignalRecord> = conn
         .query_row(
@@ -794,7 +794,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
     serde_json::to_value(payload).map_err(StoreError::Serialization)
 }
 
-/// Aplica um evento federado S2 de forma atômica, idempotente (`event_id`) e paraconsistente.
+/// Applies a federated S2 event atomically, idempotently (`event_id`), and paraconsistently.
 pub fn apply_federated_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -1711,7 +1711,7 @@ fn apply_algedonic_signal_event(
         )?;
     }
 
-    // Estágio máximo observado (não-regressivo)
+    // Maximum observed stage (non-regressive)
     let max_ev_stage: i64 = conn.query_row(
         "SELECT COALESCE(MAX(stage), 1) FROM authority_events WHERE signal_id = ?1",
         [&signal_id],
@@ -1726,7 +1726,7 @@ fn apply_algedonic_signal_event(
 
     let _ = activate_escalation_stage(conn, &signal_id, max_stage, now_str)?;
 
-    // Carrega todas as atestações cidadãs para detectar equivocação por emissor (ou action_nullifier)
+    // Load all citizen attestations to detect equivocation per issuer (or action_nullifier)
     type FedAttestRow = (String, String, String, Option<String>, Option<String>);
     let mut att_stmt = conn.prepare(
         "SELECT action_kind, actor_pubkey_hex, summary, evidence_hash, action_nullifier
@@ -1811,7 +1811,7 @@ fn apply_algedonic_signal_event(
         .len()
         >= COMMUNITY_QUORUM_THRESHOLD;
 
-    // Examina authority_events para detectar contestação vs confirmação concorrentes
+    // Inspect authority_events to detect concurrent contestation vs confirmation
     let mut ev_stmt = conn.prepare(
         "SELECT event_kind, stage, response_kind, created_at
          FROM authority_events
@@ -1882,8 +1882,8 @@ fn apply_algedonic_signal_event(
     let merged_score_x100 = computed_score.max(local_score_x100).max(incoming_score);
 
     let next_tier = if has_contest_at_max && has_confirm_concurrent {
-        // Conflito paraconsistente concorrente: contestação vs confirmação no mesmo ciclo.
-        // Preserva o sinal aberto/escalonado e registra EquivocationCertificate verificável.
+        // Concurrent paraconsistent conflict: contestation vs confirmation in the same cycle.
+        // Keep the signal open/escalated and record a verifiable EquivocationCertificate.
         equivocation_detected = true;
         let issuer = sha256(format!("fed-conflict:{}", event.origin_node_id).as_bytes());
         let cert = EquivocationCertificate::from_claims(
@@ -2072,7 +2072,7 @@ mod tests {
             ed25519_pubkey_hex: hex::encode(sk_a.verifying_key().to_bytes()),
         }];
 
-        // 1. consumed_capabilities (G-Set) + idempotência + rejeição de assinatura inválida
+        // 1. consumed_capabilities (G-Set) + idempotency + invalid signature rejection
         let cap_ev = enqueue_outbox_event(
             &node_a,
             &NewOutboxEvent {

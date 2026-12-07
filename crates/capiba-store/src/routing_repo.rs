@@ -1,4 +1,4 @@
-//! Motor de Roteamento Matriz 3D + Seleção Top-K TSE + Inércia Judicial + Trava Anti-Captura.
+//! 3D Matrix Routing Engine + Top-K TSE Selection + Judicial Inertia + Anti-Capture Guardrail.
 
 use std::collections::HashSet;
 
@@ -55,8 +55,8 @@ pub const TERRITORY_ANCESTRY_SQL: &str = "WITH RECURSIVE territory_ancestry(id, 
 
 pub const JSON_ARRAY_SUBQUERY_SQL: &str = "SELECT value FROM json_each(?)";
 
-/// Serializa uma lista de IDs como array JSON para uso com `JSON_ARRAY_SUBQUERY_SQL` (`json_each(?)`),
-/// evitando estourar `SQLITE_MAX_VARIABLE_NUMBER` em cláusulas `IN (...)`.
+/// Serializes a list of IDs as a JSON array for use with `JSON_ARRAY_SUBQUERY_SQL` (`json_each(?)`),
+/// avoiding `SQLITE_MAX_VARIABLE_NUMBER` overflow in `IN (...)` clauses.
 pub fn encode_sql_id_list(ids: &[String]) -> StoreResult<String> {
     Ok(serde_json::to_string(ids)?)
 }
@@ -277,7 +277,7 @@ fn find_matching_units_in_ancestry(
         if rows.is_empty() {
             continue;
         }
-        // 1. Prefere unidades especializadas no macrocampo LOA do sinal
+        // 1. Prefer units specialized in the signal's LOA macro-domain
         let specialized: Vec<UnitRow> = rows
             .iter()
             .filter(|u| unit_matches_domain(u.policy_domain_code.as_deref(), policy_domain_code))
@@ -286,7 +286,7 @@ fn find_matching_units_in_ancestry(
         if !specialized.is_empty() {
             return Ok(specialized);
         }
-        // 2. Fallback para unidades transversais (sem especialização exclusiva)
+        // 2. Fallback to transversal units (without exclusive specialization)
         let general: Vec<UnitRow> = rows
             .iter()
             .filter(|u| {

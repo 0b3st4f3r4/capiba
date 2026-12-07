@@ -1,6 +1,6 @@
-//! Cofre Temporal Anti-Retaliação (`temporal_vault_seals`):
-//! registro criptográfico bitemporal (SHA-256 da evidência + assinatura Ed25519 do autor +
-//! recibo PQC híbrido Ed25519+ML-DSA-65 + âncora no `audit_ledger`), com ZERO PII e ZERO conteúdo de arquivo.
+//! Anti-Retaliation Temporal Vault (`temporal_vault_seals`):
+//! bitemporal cryptographic record (evidence SHA-256 + author Ed25519 signature +
+//! hybrid PQC receipt Ed25519+ML-DSA-65 + `audit_ledger` anchor), with ZERO PII and ZERO file contents.
 
 use capiba_core::sha256::sha256_hex;
 use chrono::{Duration, Utc};
@@ -114,8 +114,8 @@ pub(crate) fn vault_receipt_signing_message(seal_id: &str, receipt_sha256: &str)
     format!("capiba:vault-receipt:v1|{seal_id}|{receipt_sha256}")
 }
 
-/// Sela criptograficamente um hash SHA-256 de evidência no Cofre Temporal Anti-Retaliação,
-/// consumindo o `nonce` anti-replay, registrando no `audit_ledger` e emitindo recibo bitemporal PQC.
+/// Cryptographically seals an evidence SHA-256 hash in the Anti-Retaliation Temporal Vault,
+/// consuming the anti-replay `nonce`, recording in `audit_ledger`, and issuing a bitemporal PQC receipt.
 pub fn seal_temporal_vault_evidence(
     conn: &mut Connection,
     kp: &HybridKeypair,
@@ -268,9 +268,9 @@ struct StoredVaultSealRow {
     created_at: String,
 }
 
-/// Verifica a integridade de um selo do Cofre Temporal:
-/// recalcula o hash SHA-256 do recibo, verifica a assinatura PQC híbrida (`ed25519+ml-dsa-65`),
-/// confere consistência com as colunas persistidas e confirma presença no `audit_ledger`.
+/// Verifies the integrity of a Temporal Vault seal:
+/// recomputes the receipt SHA-256 hash, verifies the hybrid PQC signature (`ed25519+ml-dsa-65`),
+/// checks consistency against persisted columns, and confirms presence in `audit_ledger`.
 pub fn verify_temporal_vault_seal(
     conn: &Connection,
     kp: &HybridKeypair,

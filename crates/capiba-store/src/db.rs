@@ -1,4 +1,4 @@
-//! Inicialização do SQLite (`bundled`, modo WAL) sobre `sql/schema.sql` e catálogo LOA.
+//! SQLite initialization (`bundled`, WAL mode) over `sql/schema.sql` and LOA catalog.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use crate::error::{StoreError, StoreResult};
 pub const SCHEMA_SQL: &str = include_str!("../../../sql/schema.sql");
 pub const IDENTITY_SCHEMA_SQL: &str = include_str!("../../../sql/identity_schema.sql");
 
-/// 10 Macrocampos alinhados às Funções Orçamentárias oficiais (Portaria MOG nº 42/1999).
+/// 10 Macro-domains aligned with official Brazilian budget functions (Portaria MOG nº 42/1999).
 pub const DEFAULT_POLICY_DOMAINS: &[(&str, &str, &str, &str, i64, &str)] = &[
     (
         "infancia_juventude",
@@ -139,8 +139,8 @@ pub fn open_connection(path: &Path) -> StoreResult<Connection> {
     Ok(conn)
 }
 
-/// Abre conexão SQLite estritamente somente-leitura (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
-/// com `query_only = ON`, `mmap_size = 0`, `busy_timeout = 5000` e `cache_size` limitado.
+/// Opens a strictly read-only SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
+/// with `query_only = ON`, `mmap_size = 0`, `busy_timeout = 5000`, and bounded `cache_size`.
 pub fn open_readonly_connection(path: &Path) -> StoreResult<Connection> {
     if path.to_str() == Some(":memory:") {
         return Err(StoreError::BadRequest(String::from(
@@ -1102,14 +1102,14 @@ mod tests {
         )
         .expect("seed trigger fixtures");
 
-        // 1. signal_authority_targets: UPDATE de status e added_by_org_id = NULL permanece permitido
+        // 1. signal_authority_targets: UPDATE of status and added_by_org_id = NULL remains allowed
         conn.execute(
             "UPDATE signal_authority_targets SET added_by_org_id = NULL, status = 'active' WHERE id = 'sat-matrix'",
             [],
         )
         .expect("operational status + added_by_org_id = NULL must succeed");
 
-        // 2. signal_authority_targets: UPDATE dos campos protegidos falha para matrix_rule e tse_territorial_rule
+        // 2. signal_authority_targets: UPDATE of protected fields fails for matrix_rule and tse_territorial_rule
         for (target_id, sql) in [
             ("sat-matrix", "UPDATE signal_authority_targets SET signal_id = 'sig-2' WHERE id = 'sat-matrix'"),
             ("sat-matrix", "UPDATE signal_authority_targets SET authority_unit_id = 'au-2' WHERE id = 'sat-matrix'"),
@@ -1126,14 +1126,14 @@ mod tests {
             );
         }
 
-        // community_org_addition pode ser atualizado livremente
+        // community_org_addition can be updated freely
         conn.execute(
             "UPDATE signal_authority_targets SET activation_stage = 2 WHERE id = 'sat-org'",
             [],
         )
         .expect("community_org_addition update allowed");
 
-        // 3. ledger_checkpoints: append-only (UPDATE e DELETE proibidos)
+        // 3. ledger_checkpoints: append-only (UPDATE and DELETE forbidden)
         assert!(
             conn.execute(
                 "UPDATE ledger_checkpoints SET merkle_root = 'forged' WHERE id = 1",

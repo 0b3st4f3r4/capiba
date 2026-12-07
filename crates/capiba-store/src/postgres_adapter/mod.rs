@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Implementação PostgreSQL MVCC (via `deadpool-postgres` / `tokio-postgres`) das portas
-//! hexagonais [`CivicOltpStore`] e [`IdentityVaultStore`].
+//! PostgreSQL MVCC implementation (via `deadpool-postgres` / `tokio-postgres`) of the
+//! [`CivicOltpStore`] and [`IdentityVaultStore`] hexagonal ports.
 //!
-//! Mantém paridade matemática e estocológica 1:1 com [`crate::sqlite_adapter::SqliteCivicStore`]
-//! e passa pela mesma bateria [`crate::conformance`].
+//! Maintains 1:1 mathematical and stochological parity with [`crate::sqlite_adapter::SqliteCivicStore`]
+//! and passes the same [`crate::conformance`] suite.
 
 mod capital;
 mod identity;
@@ -774,7 +774,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|b| b.official_vulnerability_markers == 1)
         );
-        // Município isolado apenas com população >= 5k e CNES truncado (0 equipamentos): não dispara falso positivo
+        // Isolated municipality with population >= 5k and truncated CNES (0 facilities): must not trigger false positive
         let client_tr = store.client().await.expect("pg client trunc");
         client_tr
             .batch_execute(
@@ -812,12 +812,12 @@ mod tests {
         let states = store.get_states_overview().await.expect("pg states");
         let ba = states.iter().find(|s| s.uf == "BA").expect("pg BA");
         assert_eq!(ba.data_status_label, "Auditado");
-        let ba_sum = ba.ideb_iniciais_summary.as_ref().expect("pg BA ideb summary");
+        let ba_sum = ba.ideb_early_years_summary.as_ref().expect("pg BA ideb summary");
         assert_eq!(ba_sum.min, Some(4.2));
         assert_eq!(ba_sum.max, Some(5.6));
         assert_eq!(ba_sum.worst_municipality_id.as_deref(), Some("br-ba-small"));
 
-        // Paridade de janela temporal do mandato no Postgres (resolução pós-termo não conta para mandato encerrado)
+        // Mandate time-window parity on Postgres (post-term resolution does not count toward ended mandate)
         let client = store.client().await.expect("pg client mandate window");
         client
             .batch_execute(

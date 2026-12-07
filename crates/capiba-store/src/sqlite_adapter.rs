@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Implementação SQLite WAL das portas hexagonais [`CivicOltpStore`] e [`IdentityVaultStore`].
+//! SQLite WAL implementation of the hexagonal ports [`CivicOltpStore`] and [`IdentityVaultStore`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! Consultas de territórios, dossiê territorial, domínios LOA, equipamentos, autoridades e OSCs.
+//! Territory queries, territorial dossier, LOA domains, public facilities, authorities, and CSOs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -535,7 +535,7 @@ pub struct CatalogMunicipalityOut {
 pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<MunicipalitySummaryOut>> {
     use std::collections::HashMap;
 
-    // 1. Apenas municípios com rede institucional municipal provisionada (~4ms)
+    // 1. Only municipalities with a provisioned municipal institutional network (~4ms)
     let mut stmt = conn.prepare(
         "SELECT DISTINCT
             m.id, m.parent_id, m.name, m.ibge_code, m.centroid_lat, m.centroid_lon, m.metadata_json
@@ -544,7 +544,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
          WHERE m.level = 'municipality'
          ORDER BY m.name ASC",
     )?;
-    struct MunBaseRow {
+    struct MunicipalityBaseRow {
         id: String,
         parent_id: Option<String>,
         name: String,
@@ -553,9 +553,9 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         clon: Option<f64>,
         meta_raw: Option<String>,
     }
-    let base: Vec<MunBaseRow> = stmt
+    let base: Vec<MunicipalityBaseRow> = stmt
         .query_map([], |r| {
-            Ok(MunBaseRow {
+            Ok(MunicipalityBaseRow {
                 id: r.get(0)?,
                 parent_id: r.get(1)?,
                 name: r.get(2)?,
@@ -571,7 +571,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         return Ok(Vec::new());
     }
 
-    // 2. Mapa subregião (`rpa_or_district`) -> município (~0.3ms)
+    // 2. Subregion (`rpa_or_district`) -> municipality map (~0.3ms)
     let mut sub_to_mun: HashMap<String, String> = HashMap::new();
     let mut sub_cnt_by_mun: HashMap<String, i64> = HashMap::new();
     {
@@ -587,7 +587,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         }
     }
 
-    // 3. Contagem de bairros agrupados por parent_id, somando para o município (~11ms)
+    // 3. Neighborhood counts grouped by parent_id, rolled up to municipality (~11ms)
     let mut nb_cnt_by_mun: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
@@ -602,7 +602,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         }
     }
 
-    // 4. Equipamentos públicos agrupados por (territory_id, parent_id) -> município (~10ms; filtra INEP ativas)
+    // 4. Public facilities grouped by (territory_id, parent_id) -> municipality (~10ms; filters active INEP schools)
     let mut fac_cnt_by_mun: HashMap<String, i64> = HashMap::new();
     {
         let active_fac_f =
@@ -637,7 +637,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         }
     }
 
-    // 5. Sinais algedônicos agrupados por território -> município (~0.1ms)
+    // 5. Algedonic signals grouped by territory -> municipality (~0.1ms)
     let mut sig_cnt_by_mun: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
@@ -668,7 +668,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
         }
     }
 
-    // 6. População total oficial (IBGE Censo 2022) por município para ordenação decrescente (~5ms)
+    // 6. Official total population (IBGE Census 2022) per municipality for descending sort (~5ms)
     let mut pop_by_mun: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
@@ -687,7 +687,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
     }
 
     let mut out = Vec::with_capacity(base.len());
-    for MunBaseRow {
+    for MunicipalityBaseRow {
         id,
         parent_id,
         name,
@@ -1763,9 +1763,9 @@ pub struct TopMandateOut {
     pub source_name: String,
 }
 
-/// Lista os Top-K mandatos mais votados em um território (subindo a ancestralidade
-/// até o nível municipal se necessário, ordenados por `nominal_votes DESC`).
-/// Retorna `Vec::new()` caso dados de votação do TSE ainda não tenham sido ingeridos.
+/// Lists Top-K most-voted mandates in a territory (climbing ancestry
+/// up to municipality level if needed, ordered by `nominal_votes DESC`).
+/// Returns `Vec::new()` when TSE voting data has not been ingested yet.
 pub fn list_top_territory_mandates(
     conn: &Connection,
     territory_id: &str,
@@ -1774,7 +1774,7 @@ pub fn list_top_territory_mandates(
     list_top_territory_mandates_with_status(conn, territory_id, Some("active"), limit)
 }
 
-/// Lista os Top-K mandatos mais votados filtrando opcionalmente por `m.status` (`active|ended|all`, `DEC-023`).
+/// Lists Top-K most-voted mandates, optionally filtering by `m.status` (`active|ended|all`, `DEC-023`).
 pub fn list_top_territory_mandates_with_status(
     conn: &Connection,
     territory_id: &str,
@@ -2114,7 +2114,8 @@ fn append_aggregated_descendant_indicators(
          ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, String, i64, String, i64, String, Option<String>, bool)> = stmt
+    type DescendantIndicatorRow = (String, String, i64, String, i64, String, Option<String>, bool);
+    let rows: Vec<DescendantIndicatorRow> = stmt
         .query_map([territory_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
