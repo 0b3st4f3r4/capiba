@@ -4,10 +4,10 @@
 //! (`feature = "iceberg-arrow"`, strict zero-float policy) and the columnar Vector layer
 //! (`ParquetVectorStore`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::builder::{
     BooleanBuilder, FixedSizeListBuilder, Float32Builder, Int32Builder, Int64Builder,
@@ -30,8 +30,8 @@ use crate::error::{LakehouseError, LakehouseResult};
 use crate::iceberg::{CoddMetricCell, GoldTerritorySnapshot, SilverRow};
 use crate::vector::{
     EmbeddingSpec, EvidenceProvenanceClass, HybridRetrievalOutcome, HybridSearchItem,
-    HybridVectorLakehousePort, SanitizedVectorChunk, VectorCollection, VectorScopeFilter,
-    l2_normalize, score_hybrid_hits,
+    HybridVectorLakehousePort, InvertedBm25Index, SanitizedVectorChunk, VectorCollection,
+    VectorScopeFilter, l2_normalize, score_hybrid_hits_indexed,
 };
 
 fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
@@ -791,6 +791,13 @@ struct ParquetVectorEntry {
     vector: Vec<f32>,
 }
 
+#[derive(Clone, Debug)]
+struct CachedParquetCollection {
+    dataset_version: u64,
+    entries: Vec<ParquetVectorEntry>,
+    bm25_index: InvertedBm25Index,
+}
+
 /// Native columnar Arrow/Parquet vector store (`feature = "iceberg-arrow"`),
 /// preserving the 4 stochological locks of [`HybridVectorLakehousePort`].
 #[derive(Clone, Debug)]
@@ -798,6 +805,7 @@ pub struct ParquetVectorStore {
     root_dir: PathBuf,
     min_cosine_threshold: f32,
     write_lock: Arc<Mutex<()>>,
+    cache: Arc<RwLock<HashMap<VectorCollection, Arc<CachedParquetCollection>>>>,
 }
 
 impl ParquetVectorStore {
@@ -807,6 +815,7 @@ impl ParquetVectorStore {
             root_dir,
             min_cosine_threshold: 0.30,
             write_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -982,6 +991,39 @@ impl ParquetVectorStore {
         Ok(out)
     }
 
+    fn load_or_build_cached(
+        &self,
+        collection: VectorCollection,
+        manifest: &ParquetVectorManifest,
+    ) -> LakehouseResult<Arc<CachedParquetCollection>> {
+        {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get(&collection)
+                && entry.dataset_version == manifest.dataset_version
+            {
+                return Ok(Arc::clone(entry));
+            }
+        }
+
+        let entries = self.load_entries(collection, manifest)?;
+        let bm25_index = InvertedBm25Index::build(entries.iter().map(|e| &e.chunk));
+        let built = Arc::new(CachedParquetCollection {
+            dataset_version: manifest.dataset_version,
+            entries,
+            bm25_index,
+        });
+
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(collection, Arc::clone(&built));
+        Ok(built)
+    }
+
     pub fn upsert_chunks_sync(
         &self,
         collection: VectorCollection,
@@ -1062,6 +1104,18 @@ impl ParquetVectorStore {
             dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest)?,
         )?;
+
+        let bm25_index = InvertedBm25Index::build(final_entries.iter().map(|e| &e.chunk));
+        let cached = Arc::new(CachedParquetCollection {
+            dataset_version: next_ver,
+            entries: final_entries,
+            bm25_index,
+        });
+        let mut cache_guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache_guard.insert(collection, cached);
         Ok(next_ver)
     }
 
@@ -1101,48 +1155,23 @@ impl ParquetVectorStore {
             l2_normalize(&mut qv);
         }
 
-        let entries = self.load_entries(collection, &manifest)?;
-        let filtered: Vec<&ParquetVectorEntry> = entries
+        let cached = self.load_or_build_cached(collection, &manifest)?;
+        let filtered_indices: Vec<usize> = cached
+            .entries
             .iter()
-            .filter(|rec| {
-                let c = &rec.chunk;
-                if let Some(ref tid) = filter.territory_id
-                    && c.territory_id.as_deref() != Some(tid.as_str())
-                {
-                    return false;
-                }
-                if let Some(ref uf) = filter.uf
-                    && !c.uf.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uf))
-                {
-                    return false;
-                }
-                if let Some(ref dom) = filter.policy_domain_code
-                    && c.policy_domain_code.as_deref() != Some(dom.as_str())
-                {
-                    return false;
-                }
-                if let Some(yr) = filter.valid_year
-                    && c.valid_year != Some(yr)
-                {
-                    return false;
-                }
-                if let Some(min_p) = filter.min_provenance
-                    && c.provenance.trust_rank() < min_p.trust_rank()
-                {
-                    return false;
-                }
-                true
-            })
+            .enumerate()
+            .filter_map(|(idx, rec)| filter.matches(&rec.chunk).then_some(idx))
             .collect();
 
-        let all_items: Vec<HybridSearchItem<'_>> = entries
-            .iter()
-            .map(|r| HybridSearchItem {
-                chunk: &r.chunk,
-                vector: &r.vector,
-            })
-            .collect();
-        let filtered_items: Vec<HybridSearchItem<'_>> = filtered
+        if filtered_indices.is_empty() {
+            return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version: manifest.dataset_version,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            });
+        }
+
+        let all_items: Vec<HybridSearchItem<'_>> = cached
+            .entries
             .iter()
             .map(|r| HybridSearchItem {
                 chunk: &r.chunk,
@@ -1150,9 +1179,10 @@ impl ParquetVectorStore {
             })
             .collect();
 
-        Ok(score_hybrid_hits(
+        Ok(score_hybrid_hits_indexed(
             &all_items,
-            &filtered_items,
+            &filtered_indices,
+            &cached.bm25_index,
             query_text,
             &qv,
             self.min_cosine_threshold,

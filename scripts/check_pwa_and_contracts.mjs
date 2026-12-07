@@ -23,15 +23,23 @@ function listFiles(dir, ext) {
 }
 
 // 1. `node --check` on every JS script + verify sw.js is classic JS
-const jsFiles = [
+const swPath = path.join(WEB_DIR, "sw.js");
+const esmCheckFiles = [
   path.join(WEB_DIR, "app.js"),
-  path.join(WEB_DIR, "sw.js"),
   path.join(WEB_DIR, "offline-queue.js"),
   ...listFiles(JS_DIR, ".js"),
 ];
+const jsFiles = [esmCheckFiles[0], swPath, ...esmCheckFiles.slice(1)];
 
-for (const absPath of jsFiles) {
-  execFileSync(process.execPath, ["--check", absPath], { stdio: "inherit" });
+execFileSync(process.execPath, ["--input-type=commonjs", "--check"], {
+  input: fs.readFileSync(swPath),
+  stdio: ["pipe", "inherit", "inherit"],
+});
+for (const absPath of esmCheckFiles) {
+  execFileSync(process.execPath, ["--input-type=module", "--check"], {
+    input: fs.readFileSync(absPath),
+    stdio: ["pipe", "inherit", "inherit"],
+  });
 }
 const swContent = readUtf8("web/sw.js");
 assert.equal(

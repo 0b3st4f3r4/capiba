@@ -170,6 +170,85 @@ impl SubMunicipalPolygon {
     }
 }
 
+/// Pure-Rust uniform spatial grid over priority-ordered polygons in one municipality.
+struct SpatialPolygonGrid<'a> {
+    polys: &'a [SubMunicipalPolygon],
+    bbox: GeoBbox,
+    cols: usize,
+    rows: usize,
+    cell_w: f64,
+    cell_h: f64,
+    cells: Vec<Vec<usize>>,
+}
+
+impl<'a> SpatialPolygonGrid<'a> {
+    fn build(polys: &'a [SubMunicipalPolygon]) -> Option<Self> {
+        let first = polys.first()?;
+        let mut bbox = first.bbox;
+        for p in &polys[1..] {
+            bbox = bbox.merge(p.bbox);
+        }
+        let dim = ((polys.len() as f64).sqrt().ceil() as usize).clamp(4, 64);
+        let cols = dim;
+        let rows = dim;
+        let cell_w = (bbox.max_lon - bbox.min_lon).max(1e-9) / cols as f64;
+        let cell_h = (bbox.max_lat - bbox.min_lat).max(1e-9) / rows as f64;
+        let mut grid = Self {
+            polys,
+            bbox,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            cells: vec![Vec::new(); cols * rows],
+        };
+        for (idx, p) in polys.iter().enumerate() {
+            let cx0 = grid.col_of(p.bbox.min_lon);
+            let cx1 = grid.col_of(p.bbox.max_lon);
+            let cy0 = grid.row_of(p.bbox.min_lat);
+            let cy1 = grid.row_of(p.bbox.max_lat);
+            for cy in cy0..=cy1 {
+                let row_off = cy * cols;
+                for cx in cx0..=cx1 {
+                    grid.cells[row_off + cx].push(idx);
+                }
+            }
+        }
+        Some(grid)
+    }
+
+    #[inline]
+    fn col_of(&self, lon: f64) -> usize {
+        let raw = ((lon - self.bbox.min_lon) / self.cell_w).floor();
+        if !raw.is_finite() || raw <= 0.0 {
+            0
+        } else {
+            (raw as usize).min(self.cols - 1)
+        }
+    }
+
+    #[inline]
+    fn row_of(&self, lat: f64) -> usize {
+        let raw = ((lat - self.bbox.min_lat) / self.cell_h).floor();
+        if !raw.is_finite() || raw <= 0.0 {
+            0
+        } else {
+            (raw as usize).min(self.rows - 1)
+        }
+    }
+
+    fn query(&self, lon: f64, lat: f64) -> Option<&'a SubMunicipalPolygon> {
+        if !self.bbox.contains(lon, lat) {
+            return None;
+        }
+        let cx = self.col_of(lon);
+        let cy = self.row_of(lat);
+        let cell = &self.cells[cy * self.cols + cx];
+        cell.iter()
+            .find_map(|&idx| self.polys[idx].contains(lon, lat).then_some(&self.polys[idx]))
+    }
+}
+
 fn level_priority(level: &str) -> u8 {
     match level {
         "neighborhood" => 3,
@@ -542,6 +621,10 @@ pub async fn sync_facility_geo_db(
     for polys in by_mun.values_mut() {
         polys.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.territory_id.cmp(&b.territory_id)));
     }
+    let grid_by_mun: HashMap<&String, SpatialPolygonGrid<'_>> = by_mun
+        .iter()
+        .filter_map(|(mun, polys)| SpatialPolygonGrid::build(polys).map(|g| (mun, g)))
+        .collect();
 
     let uf_parent = uf_filter
         .map(str::trim)
@@ -615,10 +698,10 @@ pub async fn sync_facility_geo_db(
             facilities_invalid_coords += 1;
             continue;
         }
-        let Some(polys) = by_mun.get(mun_tid) else {
+        let Some(grid) = grid_by_mun.get(mun_tid) else {
             continue;
         };
-        if let Some(hit) = polys.iter().find(|p| p.contains(*lon, *lat)) {
+        if let Some(hit) = grid.query(*lon, *lat) {
             updates.push((
                 fid.clone(),
                 hit.territory_id.clone(),
@@ -819,5 +902,87 @@ mod tests {
         assert_eq!(new_tid2, "br-pe-recife");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spatial_polygon_grid_matches_linear_scan_with_priorities_and_holes() {
+        let district = SubMunicipalPolygon::from_decoded(
+            String::from("br-pe-recife-rpa1"),
+            String::from("br-pe-recife"),
+            String::from("rpa_or_district"),
+            DecodedGeometry::Polygon(vec![vec![
+                [-35.0, -8.2],
+                [-34.7, -8.2],
+                [-34.7, -7.9],
+                [-35.0, -7.9],
+                [-35.0, -8.2],
+            ]]),
+        )
+        .expect("district");
+
+        let neighborhood_with_hole = SubMunicipalPolygon::from_decoded(
+            String::from("br-pe-recife-boa-vista"),
+            String::from("br-pe-recife"),
+            String::from("neighborhood"),
+            DecodedGeometry::Polygon(vec![
+                vec![
+                    [-34.92, -8.10],
+                    [-34.84, -8.10],
+                    [-34.84, -8.02],
+                    [-34.92, -8.02],
+                    [-34.92, -8.10],
+                ],
+                vec![
+                    [-34.89, -8.07],
+                    [-34.87, -8.07],
+                    [-34.87, -8.05],
+                    [-34.89, -8.05],
+                    [-34.89, -8.07],
+                ],
+            ]),
+        )
+        .expect("neighborhood");
+
+        let census_tract = SubMunicipalPolygon::from_decoded(
+            String::from("br-pe-recife-sc1"),
+            String::from("br-pe-recife"),
+            String::from("census_tract"),
+            DecodedGeometry::Polygon(vec![vec![
+                [-34.80, -8.00],
+                [-34.74, -8.00],
+                [-34.74, -7.94],
+                [-34.80, -7.94],
+                [-34.80, -8.00],
+            ]]),
+        )
+        .expect("census");
+
+        let mut polys = vec![census_tract, district, neighborhood_with_hole];
+        polys.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.territory_id.cmp(&b.territory_id))
+        });
+
+        let grid = SpatialPolygonGrid::build(&polys).expect("grid");
+        let probe_points = [
+            (-34.85, -8.03),  // inside neighborhood & district -> neighborhood wins
+            (-34.88, -8.06),  // inside hole of neighborhood, inside district -> district wins
+            (-34.76, -7.96),  // inside census_tract & district -> district wins (`priority` 2 > 1)
+            (-34.999, -8.199),// near outer corner
+            (-35.20, -8.50),  // outside overall bbox
+            (-34.70, -7.90),  // upper-right bbox edge
+        ];
+
+        for (lon, lat) in probe_points {
+            let linear = polys
+                .iter()
+                .find(|p| p.contains(lon, lat))
+                .map(|p| p.territory_id.as_str());
+            let indexed = grid
+                .query(lon, lat)
+                .map(|p| p.territory_id.as_str());
+            assert_eq!(indexed, linear, "mismatch at ({lon}, {lat})");
+        }
     }
 }

@@ -475,3 +475,74 @@ pub async fn sync_capitals_hero_bank(output_dir: &Path) -> Result<HeroBankSyncRe
         failed,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsuitable_filenames_and_allows_clean_photos() {
+        for bad in [
+            "",
+            "   ",
+            "Recife.svg",
+            "Foto.GIF",
+            "Brasao_Recife.jpg",
+            "Bandeira_SP.png",
+            "Mapa_PE_2024.jpg",
+            "Location_map_Brasil.png",
+            "no_image_placeholder.webp",
+        ] {
+            assert!(is_unsuitable_filename(bad), "should reject {bad}");
+        }
+
+        for good in [
+            "Recife_skyline_2024.jpg",
+            "Marco_Zero_Pernambuco.png",
+            "Olinda_Centro_Historico.webp",
+        ] {
+            assert!(!is_unsuitable_filename(good), "should accept {good}");
+        }
+    }
+
+    #[test]
+    fn host_whitelist_requires_https_wikimedia_hosts() {
+        assert!(is_allowed_url(
+            "https://upload.wikimedia.org/wikipedia/commons/a/a1/Recife.jpg"
+        ));
+        assert!(is_allowed_url(
+            "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a1/Recife.jpg/960px-Recife.jpg"
+        ));
+        assert!(!is_allowed_url(
+            "http://upload.wikimedia.org/wikipedia/commons/a/a1/Recife.jpg"
+        ));
+        assert!(!is_allowed_url("https://evil.example/Recife.jpg"));
+        assert!(!is_allowed_url("not a valid url"));
+    }
+
+    #[test]
+    fn detect_hero_ext_checks_magic_bytes_strictly() {
+        assert_eq!(detect_hero_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(
+            detect_hero_ext(b"\x89PNG\r\n\x1A\n\x00\x00"),
+            Some("png")
+        );
+        assert_eq!(detect_hero_ext(b"RIFF\x12\x34\x56\x78WEBPdata"), Some("webp"));
+        assert_eq!(detect_hero_ext(b"<svg></svg>"), None);
+        assert_eq!(detect_hero_ext(b"\xFF\xD8"), None);
+    }
+
+    #[test]
+    fn strip_html_for_credit_decodes_entities_collapses_spaces_and_truncates() {
+        assert_eq!(strip_html_for_credit("  <b></b>  "), None);
+        assert_eq!(
+            strip_html_for_credit("<a href=\"#\">João &amp; Maria&#39;s&nbsp;Photo</a>"),
+            Some(String::from("João & Maria's Photo"))
+        );
+
+        let long = format!("<p>{}</p>", "a".repeat(MAX_CREDIT_CHARS + 15));
+        let truncated = strip_html_for_credit(&long).expect("non-empty");
+        assert_eq!(truncated.chars().count(), MAX_CREDIT_CHARS);
+        assert!(truncated.ends_with('…'));
+    }
+}

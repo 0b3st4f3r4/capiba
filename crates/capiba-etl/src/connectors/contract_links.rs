@@ -3,6 +3,7 @@
 //! Conector Onda 2A — Vinculação determinística `contract_facilities` (CNES/INEP/nome único)
 //! e enriquecimento de `cnpj_root_8` em `contractors.metadata_json` (Zero Dado Sintético / Zero-PII).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use capiba_core::capital::MIN_CONTRACTS_FOR_CONCENTRATION;
@@ -49,6 +50,136 @@ struct FacilityIndexEntry {
     norm_name: String,
     ext_digits: String,
     stripped_proper_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct MunicipalityFacilityIndex {
+    entries: Vec<FacilityIndexEntry>,
+    cnes_by_code: HashMap<String, Vec<usize>>,
+    inep_by_code: HashMap<String, Vec<usize>>,
+    exact_name_by_anchor: HashMap<String, Vec<usize>>,
+    proper_name_by_anchor: HashMap<String, Vec<usize>>,
+}
+
+fn select_rarest_anchor(phrase: &str, token_freq: &HashMap<&str, usize>) -> Option<String> {
+    phrase
+        .split_whitespace()
+        .min_by_key(|&tok| (token_freq.get(tok).copied().unwrap_or(0), Reverse(tok.len()), tok))
+        .map(str::to_owned)
+}
+
+impl MunicipalityFacilityIndex {
+    fn from_entries(entries: Vec<FacilityIndexEntry>) -> Self {
+        let mut token_freq: HashMap<&str, usize> = HashMap::new();
+        for e in &entries {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for tok in e.norm_name.split_whitespace() {
+                if seen.insert(tok) {
+                    *token_freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+            if let Some(ref proper) = e.stripped_proper_name {
+                for tok in proper.split_whitespace() {
+                    if seen.insert(tok) {
+                        *token_freq.entry(tok).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut cnes_by_code: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut inep_by_code: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut exact_name_by_anchor: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut proper_name_by_anchor: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, e) in entries.iter().enumerate() {
+            if !e.ext_digits.is_empty() {
+                match e.facility_type.as_str() {
+                    "ubs" | "caps" | "hospital_or_upa" => {
+                        cnes_by_code.entry(e.ext_digits.clone()).or_default().push(idx);
+                    }
+                    "school" | "daycare" => {
+                        inep_by_code.entry(e.ext_digits.clone()).or_default().push(idx);
+                    }
+                    _ => {}
+                }
+            }
+
+            if e.norm_name.len() >= 10
+                && e.norm_name.split_whitespace().count() >= 2
+                && let Some(anchor) = select_rarest_anchor(&e.norm_name, &token_freq)
+            {
+                exact_name_by_anchor.entry(anchor).or_default().push(idx);
+            }
+
+            if let Some(ref proper) = e.stripped_proper_name
+                && let Some(anchor) = select_rarest_anchor(proper, &token_freq)
+            {
+                proper_name_by_anchor.entry(anchor).or_default().push(idx);
+            }
+        }
+
+        Self {
+            entries,
+            cnes_by_code,
+            inep_by_code,
+            exact_name_by_anchor,
+            proper_name_by_anchor,
+        }
+    }
+
+    fn find_cnes(&self, code: &str) -> &[usize] {
+        self.cnes_by_code.get(code).map_or(&[], Vec::as_slice)
+    }
+
+    fn find_inep(&self, code: &str) -> &[usize] {
+        self.inep_by_code.get(code).map_or(&[], Vec::as_slice)
+    }
+
+    fn find_exact_name_hits<'a>(&'a self, norm_obj: &str, obj_tokens: &[&str]) -> Vec<&'a FacilityIndexEntry> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut hits = Vec::new();
+        for &tok in obj_tokens {
+            let Some(cands) = self.exact_name_by_anchor.get(tok) else {
+                continue;
+            };
+            for &idx in cands {
+                if seen.insert(idx) {
+                    let f = &self.entries[idx];
+                    if contains_phrase(norm_obj, &f.norm_name) {
+                        hits.push(f);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn find_proper_name_hits<'a>(&'a self, norm_obj: &str, obj_tokens: &[&str]) -> Vec<&'a FacilityIndexEntry> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut type_hint_cache: HashMap<&'a str, bool> = HashMap::new();
+        let mut hits = Vec::new();
+        for &tok in obj_tokens {
+            let Some(cands) = self.proper_name_by_anchor.get(tok) else {
+                continue;
+            };
+            for &idx in cands {
+                if seen.insert(idx) {
+                    let f = &self.entries[idx];
+                    let Some(ref proper) = f.stripped_proper_name else {
+                        continue;
+                    };
+                    let mentions_type = *type_hint_cache
+                        .entry(f.facility_type.as_str())
+                        .or_insert_with(|| object_mentions_type_hint(norm_obj, &f.facility_type));
+                    if mentions_type && contains_phrase(norm_obj, proper) {
+                        hits.push(f);
+                    }
+                }
+            }
+        }
+        hits
+    }
 }
 
 const FACILITY_PREFIXES: &[&str] = &[
@@ -104,9 +235,24 @@ fn contains_phrase(haystack_words: &str, needle_words: &str) -> bool {
     if needle_words.is_empty() || haystack_words.len() < needle_words.len() {
         return false;
     }
-    let h = format!(" {haystack_words} ");
-    let n = format!(" {needle_words} ");
-    h.contains(&n)
+    let hbytes = haystack_words.as_bytes();
+    let nlen = needle_words.len();
+    let mut pos = 0_usize;
+    while let Some(rel) = haystack_words[pos..].find(needle_words) {
+        let start = pos + rel;
+        let end = start + nlen;
+        let left_ok = start == 0 || hbytes[start - 1] == b' ';
+        let right_ok = end == hbytes.len() || hbytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        // Advance past the current word boundary so overlapping matches stay visible.
+        match haystack_words[start..].find(' ') {
+            Some(sp) => pos = start + sp + 1,
+            None => break,
+        }
+    }
+    false
 }
 
 /// Extrai códigos explícitos após `cnes` (7 dígitos) ou `inep` (8 dígitos) do objeto contratual.
@@ -203,7 +349,7 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
         &[],
     )?;
 
-    let mut facilities_by_mun: HashMap<String, Vec<FacilityIndexEntry>> = HashMap::new();
+    let mut raw_facilities_by_mun: HashMap<String, Vec<FacilityIndexEntry>> = HashMap::new();
     let mut facilities_indexed = 0_usize;
     for r in fac_rows {
         let id = r.get_string(0)?;
@@ -217,7 +363,7 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
         }
         let mun_tid = resolve_municipality_ancestor(&tid, &terr_map);
         let stripped_proper_name = strip_facility_prefix(&norm_name);
-        facilities_by_mun
+        raw_facilities_by_mun
             .entry(mun_tid)
             .or_default()
             .push(FacilityIndexEntry {
@@ -229,6 +375,10 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
             });
         facilities_indexed += 1;
     }
+    let facilities_by_mun: HashMap<String, MunicipalityFacilityIndex> = raw_facilities_by_mun
+        .into_iter()
+        .map(|(mun, entries)| (mun, MunicipalityFacilityIndex::from_entries(entries)))
+        .collect();
 
     let contracts: Vec<(String, String, String)> = db
         .query_rows(
@@ -273,14 +423,8 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
             // 1. Código explícito CNES (7 dígitos) ou INEP (8 dígitos) no objeto contratual
             let (cnes_codes, inep_codes) = extract_explicit_facility_codes(obj);
             for code in cnes_codes {
-                let hits: Vec<&FacilityIndexEntry> = facs
-                    .iter()
-                    .filter(|f| {
-                        f.ext_digits == code
-                            && matches!(f.facility_type.as_str(), "ubs" | "caps" | "hospital_or_upa")
-                    })
-                    .collect();
-                if hits.len() == 1 && matched_ids.insert(hits[0].id.clone()) {
+                let hits = facs.find_cnes(&code);
+                if hits.len() == 1 && matched_ids.insert(facs.entries[hits[0]].id.clone()) {
                     code_matches += 1;
                     mun_stats.code_matches += 1;
                 } else if hits.len() > 1 {
@@ -289,14 +433,8 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
                 }
             }
             for code in inep_codes {
-                let hits: Vec<&FacilityIndexEntry> = facs
-                    .iter()
-                    .filter(|f| {
-                        f.ext_digits == code
-                            && matches!(f.facility_type.as_str(), "school" | "daycare")
-                    })
-                    .collect();
-                if hits.len() == 1 && matched_ids.insert(hits[0].id.clone()) {
+                let hits = facs.find_inep(&code);
+                if hits.len() == 1 && matched_ids.insert(facs.entries[hits[0]].id.clone()) {
                     code_matches += 1;
                     mun_stats.code_matches += 1;
                 } else if hits.len() > 1 {
@@ -309,26 +447,15 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
             if matched_ids.is_empty() {
                 let norm_obj = normalize_spaces(obj);
                 if norm_obj.len() >= 10 {
-                    let mut exact_hits: Vec<&FacilityIndexEntry> = facs
-                        .iter()
-                        .filter(|f| {
-                            f.norm_name.len() >= 10
-                                && f.norm_name.split_whitespace().count() >= 2
-                                && contains_phrase(&norm_obj, &f.norm_name)
-                        })
+                    let mut seen_tok: HashSet<&str> = HashSet::new();
+                    let obj_tokens: Vec<&str> = norm_obj
+                        .split_whitespace()
+                        .filter(|tok| seen_tok.insert(*tok))
                         .collect();
+                    let mut exact_hits = facs.find_exact_name_hits(&norm_obj, &obj_tokens);
 
                     if exact_hits.is_empty() {
-                        exact_hits = facs
-                            .iter()
-                            .filter(|f| {
-                                let Some(ref proper) = f.stripped_proper_name else {
-                                    return false;
-                                };
-                                object_mentions_type_hint(&norm_obj, &f.facility_type)
-                                    && contains_phrase(&norm_obj, proper)
-                            })
-                            .collect();
+                        exact_hits = facs.find_proper_name_hits(&norm_obj, &obj_tokens);
                     }
 
                     if exact_hits.len() == 1 {
@@ -904,5 +1031,62 @@ mod tests {
         assert_eq!(get_row("br-pe-recife", "contracts_value_p90_brl", 2025), None);
         assert_eq!(get_row("br-pe-recife", "contracts_max_share_pct", 2025), None);
         assert_eq!(get_row("br-pe-recife", "contracts_value_median_brl", 2025).map(|r| r.1), Some(1));
+    }
+
+    #[test]
+    fn municipality_facility_index_preserves_cnes_inep_exact_and_ambiguous_parity() {
+        let entries = vec![
+            FacilityIndexEntry {
+                id: String::from("f-usf-1"),
+                facility_type: String::from("ubs"),
+                norm_name: normalize_spaces("UBS Alto da Bondade"),
+                ext_digits: String::from("2345678"),
+                stripped_proper_name: strip_facility_prefix(&normalize_spaces("UBS Alto da Bondade")),
+            },
+            FacilityIndexEntry {
+                id: String::from("f-esc-1"),
+                facility_type: String::from("school"),
+                norm_name: normalize_spaces("Escola Municipal Sol Nascente"),
+                ext_digits: String::from("26123456"),
+                stripped_proper_name: strip_facility_prefix(&normalize_spaces("Escola Municipal Sol Nascente")),
+            },
+            FacilityIndexEntry {
+                id: String::from("f-sj-1"),
+                facility_type: String::from("ubs"),
+                norm_name: normalize_spaces("UBS Sao Jose Norte"),
+                ext_digits: String::from("9999999"),
+                stripped_proper_name: strip_facility_prefix(&normalize_spaces("UBS Sao Jose Norte")),
+            },
+            FacilityIndexEntry {
+                id: String::from("f-sj-2"),
+                facility_type: String::from("ubs"),
+                norm_name: normalize_spaces("UBS Sao Jose Norte II"),
+                ext_digits: String::from("9999999"),
+                stripped_proper_name: strip_facility_prefix(&normalize_spaces("UBS Sao Jose Norte II")),
+            },
+        ];
+
+        let idx = MunicipalityFacilityIndex::from_entries(entries);
+        assert_eq!(idx.find_cnes("2345678"), &[0]);
+        assert_eq!(idx.find_cnes("9999999").len(), 2); // ambiguous CNES preserved
+        assert_eq!(idx.find_inep("26123456"), &[1]);
+
+        let obj_proper = normalize_spaces("Reforma geral da USF Alto da Bondade");
+        let toks_proper: Vec<&str> = obj_proper.split_whitespace().collect();
+        assert!(idx.find_exact_name_hits(&obj_proper, &toks_proper).is_empty());
+        let proper_hits = idx.find_proper_name_hits(&obj_proper, &toks_proper);
+        assert_eq!(proper_hits.len(), 1);
+        assert_eq!(proper_hits[0].id, "f-usf-1");
+
+        // Exact multi-match (if contract literally mentions both Sao Jose names, or prefix overlaps)
+        let obj_exact = normalize_spaces("Reforma da Escola Municipal Sol Nascente no bairro");
+        let toks_exact: Vec<&str> = obj_exact.split_whitespace().collect();
+        let exact_hits = idx.find_exact_name_hits(&obj_exact, &toks_exact);
+        assert_eq!(exact_hits.len(), 1);
+        assert_eq!(exact_hits[0].id, "f-esc-1");
+
+        // Zero-alloc word-boundary phrase check handles repeated self-overlapping patterns
+        assert!(contains_phrase("xaa bb aa bb aa", "aa bb aa"));
+        assert!(!contains_phrase("xaa bb aax", "aa bb aa"));
     }
 }

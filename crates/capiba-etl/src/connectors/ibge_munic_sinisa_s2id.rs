@@ -40,3 +40,27 @@ pub(crate) use crate::connectors::salic_culture::{
 pub(crate) use crate::connectors::sinisa_sanitation::{
     SinisaPoint, parse_sinisa_gestao_sheet, parse_sinisa_numeric_sheet, persist_sinisa_points_db,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_facade_reexports_valid_urls_and_salic_truncation_helper() {
+        for url in [
+            IBGE_MUNIC_2023_URL,
+            IBGE_MUNIC_2024_URL,
+            SINISA_GESTAO_XLSX_URL,
+            SINISA_RESULTADOS_ZIP_URL,
+            S2ID_ATLAS_CSV_URL,
+            SALIC_PROJETOS_URL,
+            ISP_RJ_CSV_URL,
+        ] {
+            assert!(url.starts_with("https://"), "expected https URL, got {url}");
+        }
+
+        assert!(compute_salic_is_truncated(10, 100, Some(25), false));
+        assert!(!compute_salic_is_truncated(25, 100, Some(25), false));
+        assert!(compute_salic_is_truncated(10, 100, Some(10), true));
+    }
+}

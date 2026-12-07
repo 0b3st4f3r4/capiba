@@ -29,6 +29,49 @@ export { closeLocalInstallModal, openLocalInstallModal };
 let currentMode = "page";
 let currentItems = [];
 let activeIndex = -1;
+let cachedPageCatalog = [];
+let cachedCatalogSnap = null;
+
+function getCachedPageCatalog() {
+  const snap = {
+    munId: state.activeMunicipality?.id || "",
+    uf: state.activeMunicipality?.uf || "",
+    rpas: state.rpas,
+    rpasLen: state.rpas?.length || 0,
+    nbs: state.neighborhoods,
+    nbsLen: state.neighborhoods?.length || 0,
+    muns: state.municipalities,
+    munsLen: state.municipalities?.length || 0,
+    doms: state.domains,
+    domsLen: state.domains?.length || 0
+  };
+  if (
+    cachedCatalogSnap &&
+    cachedCatalogSnap.munId === snap.munId &&
+    cachedCatalogSnap.uf === snap.uf &&
+    cachedCatalogSnap.rpas === snap.rpas &&
+    cachedCatalogSnap.rpasLen === snap.rpasLen &&
+    cachedCatalogSnap.nbs === snap.nbs &&
+    cachedCatalogSnap.nbsLen === snap.nbsLen &&
+    cachedCatalogSnap.muns === snap.muns &&
+    cachedCatalogSnap.munsLen === snap.munsLen &&
+    cachedCatalogSnap.doms === snap.doms &&
+    cachedCatalogSnap.domsLen === snap.domsLen
+  ) {
+    return cachedPageCatalog;
+  }
+  const built = buildPageCatalog();
+  for (let i = 0; i < built.length; i += 1) {
+    const item = built[i];
+    item.titleNorm = normalizeText(item.title);
+    item.subNorm = normalizeText(item.subtitle);
+    item.keyNorm = normalizeText(item.keywords);
+    item.hay = `${item.titleNorm} ${item.keyNorm} ${item.subNorm}`;
+  }
+  cachedCatalogSnap = snap;
+  cachedPageCatalog = built;
+  return cachedPageCatalog;
+}
 
 
 function buildPageCatalog() {
@@ -307,20 +350,16 @@ function buildPageCatalog() {
   return items;
 }
 
-function scoreMatch(item, qNorm) {
+function scoreMatch(item, qNorm, qTokens) {
   if (!qNorm) return 1;
-  const titleNorm = normalizeText(item.title);
-  const subNorm = normalizeText(item.subtitle);
-  const keyNorm = normalizeText(item.keywords);
+  const { titleNorm, subNorm, keyNorm, hay } = item;
   if (titleNorm.startsWith(qNorm)) return 100;
   if (titleNorm.includes(` ${qNorm}`)) return 80;
   if (titleNorm.includes(qNorm)) return 65;
   if (keyNorm.includes(qNorm)) return 45;
   if (subNorm.includes(qNorm)) return 30;
-  const tokens = qNorm.split(/\s+/).filter(Boolean);
-  if (tokens.length > 1) {
-    const hay = `${titleNorm} ${keyNorm} ${subNorm}`;
-    if (tokens.every((tok) => hay.includes(tok))) return 25;
+  if (qTokens.length > 1) {
+    if (qTokens.every((tok) => hay.includes(tok))) return 25;
   }
   return 0;
 }
@@ -341,11 +380,12 @@ function renderPageResults(query) {
 
   const qRaw = String(query || "").trim();
   const qNorm = normalizeText(qRaw);
-  const catalog = buildPageCatalog();
+  const qTokens = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
+  const catalog = getCachedPageCatalog();
 
   const matches = qNorm
     ? catalog
-        .map((item) => ({ item, score: scoreMatch(item, qNorm) }))
+        .map((item) => ({ item, score: scoreMatch(item, qNorm, qTokens) }))
         .filter((entry) => entry.score > 0)
         .sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, "pt-BR"))
         .slice(0, 9)

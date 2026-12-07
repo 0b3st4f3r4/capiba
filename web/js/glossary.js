@@ -161,6 +161,12 @@ export const GLOSSARY_ENTRIES = [
   }
 ];
 
+const GLOSSARY_BY_ID = new Map(GLOSSARY_ENTRIES.map((entry) => [entry.id, entry]));
+const GLOSSARY_SEARCH_INDEX = GLOSSARY_ENTRIES.map((entry) => ({
+  entry,
+  hay: normalizeSearchText(`${entry.term} ${entry.shortTitle} ${entry.summary} ${entry.keywords}`)
+}));
+
 let popoverBound = false;
 let lastScreenGuideTab = null;
 
@@ -241,16 +247,19 @@ function ensurePopoverEl() {
 }
 
 export function getGlossaryEntry(termId) {
-  return GLOSSARY_ENTRIES.find((entry) => entry.id === termId) || null;
+  return GLOSSARY_BY_ID.get(termId) || null;
 }
 
 export function searchGlossary(query) {
   const norm = normalizeSearchText(query);
   if (!norm) return GLOSSARY_ENTRIES;
-  return GLOSSARY_ENTRIES.filter((entry) => {
-    const hay = normalizeSearchText(`${entry.term} ${entry.shortTitle} ${entry.summary} ${entry.keywords}`);
-    return hay.includes(norm);
-  });
+  const matches = [];
+  for (let i = 0; i < GLOSSARY_SEARCH_INDEX.length; i += 1) {
+    if (GLOSSARY_SEARCH_INDEX[i].hay.includes(norm)) {
+      matches.push(GLOSSARY_SEARCH_INDEX[i].entry);
+    }
+  }
+  return matches;
 }
 
 export function closeGlossaryPopover() {

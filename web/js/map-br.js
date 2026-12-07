@@ -76,6 +76,27 @@ export async function loadStatesOverview() {
   }
 }
 
+let latestUfByCode = new Map();
+
+function updateBrazilUfMapSelection(mapEl, selectedUf) {
+  mapEl.querySelectorAll("[data-uf-group]").forEach((groupEl) => {
+    const isSel = groupEl.getAttribute("data-uf-group") === selectedUf;
+    const rect = groupEl.querySelector(".uf-tile");
+    const lbl = groupEl.querySelector(".uf-label");
+    const sub = groupEl.querySelector(".uf-sub");
+    if (rect) rect.classList.toggle("selected", isSel);
+    if (lbl) lbl.classList.toggle("selected", isSel);
+    if (sub) sub.classList.toggle("selected", isSel);
+  });
+}
+
+function selectOverviewUf(mapEl, uf) {
+  if (!uf) return;
+  state.selectedOverviewUf = uf;
+  updateBrazilUfMapSelection(mapEl, uf);
+  renderSelectedUfDetail(uf, latestUfByCode.get(uf));
+}
+
 export function renderBrazilUfMap() {
   const mapEl = $("#brazil-uf-map");
   if (!mapEl) return;
@@ -83,6 +104,7 @@ export function renderBrazilUfMap() {
   (state.statesOverview || []).forEach((s) => {
     if (s && s.uf) byUf.set(String(s.uf).toUpperCase(), s);
   });
+  latestUfByCode = byUf;
 
   const tileSize = 54;
   const gap = 6;
@@ -109,7 +131,7 @@ export function renderBrazilUfMap() {
     const labelText = info ? `${uf} — ${info.name}: ${activeCount} cidade(s) ativa(s)` : uf;
 
     return `
-      <g>
+      <g data-uf-group="${escapeHtml(uf)}">
         <rect
           class="${cls}"
           x="${x}"
@@ -149,22 +171,21 @@ export function renderBrazilUfMap() {
     </svg>
   `;
 
-  mapEl.querySelectorAll(".uf-tile").forEach((tile) => {
-    const onSelectUf = () => {
-      const uf = tile.dataset.uf;
-      if (!uf) return;
-      state.selectedOverviewUf = uf;
-      renderBrazilUfMap();
-      renderSelectedUfDetail(uf, byUf.get(uf));
-    };
-    tile.addEventListener("click", onSelectUf);
-    tile.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        onSelectUf();
-      }
+  if (!mapEl.dataset.ufDelegated) {
+    mapEl.dataset.ufDelegated = "1";
+    mapEl.addEventListener("click", (ev) => {
+      const tile = ev.target?.closest?.(".uf-tile");
+      if (!tile || !mapEl.contains(tile)) return;
+      selectOverviewUf(mapEl, tile.dataset.uf);
     });
-  });
+    mapEl.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const tile = ev.target?.closest?.(".uf-tile");
+      if (!tile || !mapEl.contains(tile)) return;
+      ev.preventDefault();
+      selectOverviewUf(mapEl, tile.dataset.uf);
+    });
+  }
 }
 
 export function renderSelectedUfDetail(uf, info) {

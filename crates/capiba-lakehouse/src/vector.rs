@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::privacy::{SanitizedSummary, sanitize_signal_text};
@@ -178,6 +178,37 @@ pub struct VectorScopeFilter {
     pub policy_domain_code: Option<String>,
     pub valid_year: Option<i32>,
     pub min_provenance: Option<EvidenceProvenanceClass>,
+}
+
+impl VectorScopeFilter {
+    pub(crate) fn matches(&self, chunk: &SanitizedVectorChunk) -> bool {
+        if let Some(ref tid) = self.territory_id
+            && chunk.territory_id.as_deref() != Some(tid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref uf) = self.uf
+            && !chunk.uf.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uf))
+        {
+            return false;
+        }
+        if let Some(ref dom) = self.policy_domain_code
+            && chunk.policy_domain_code.as_deref() != Some(dom.as_str())
+        {
+            return false;
+        }
+        if let Some(yr) = self.valid_year
+            && chunk.valid_year != Some(yr)
+        {
+            return false;
+        }
+        if let Some(min_p) = self.min_provenance
+            && chunk.provenance.trust_rank() < min_p.trust_rank()
+        {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,10 +590,18 @@ struct CollectionManifest {
 }
 
 #[derive(Clone, Debug)]
+struct CachedLocalCollection {
+    dataset_version: u64,
+    records: Vec<StoredVectorRecord>,
+    bm25_index: InvertedBm25Index,
+}
+
+#[derive(Clone, Debug)]
 pub struct LocalHybridVectorStore {
     root_dir: PathBuf,
     min_cosine_threshold: f32,
     write_lock: Arc<Mutex<()>>,
+    cache: Arc<RwLock<HashMap<VectorCollection, Arc<CachedLocalCollection>>>>,
 }
 
 impl LocalHybridVectorStore {
@@ -572,6 +611,7 @@ impl LocalHybridVectorStore {
             root_dir,
             min_cosine_threshold: 0.30,
             write_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -601,6 +641,39 @@ impl LocalHybridVectorStore {
             }
         }
         Ok(out)
+    }
+
+    fn load_or_build_cached(
+        &self,
+        collection: VectorCollection,
+        dataset_version: u64,
+    ) -> LakehouseResult<Arc<CachedLocalCollection>> {
+        {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get(&collection)
+                && entry.dataset_version == dataset_version
+            {
+                return Ok(Arc::clone(entry));
+            }
+        }
+
+        let records = self.load_records(collection)?;
+        let bm25_index = InvertedBm25Index::build(records.iter().map(|r| &r.chunk));
+        let built = Arc::new(CachedLocalCollection {
+            dataset_version,
+            records,
+            bm25_index,
+        });
+
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(collection, Arc::clone(&built));
+        Ok(built)
     }
 
     pub fn upsert_chunks_sync(
@@ -683,6 +756,18 @@ impl LocalHybridVectorStore {
             dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest)?,
         )?;
+
+        let bm25_index = InvertedBm25Index::build(final_records.iter().map(|r| &r.chunk));
+        let cached = Arc::new(CachedLocalCollection {
+            dataset_version: next_ver,
+            records: final_records,
+            bm25_index,
+        });
+        let mut cache_guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache_guard.insert(collection, cached);
         Ok(next_ver)
     }
 
@@ -722,55 +807,23 @@ impl LocalHybridVectorStore {
             l2_normalize(&mut qv);
         }
 
-        let all_records = self.load_records(collection)?;
-        let filtered: Vec<&StoredVectorRecord> = all_records
+        let cached = self.load_or_build_cached(collection, manifest.dataset_version)?;
+        let filtered_indices: Vec<usize> = cached
+            .records
             .iter()
-            .filter(|rec| {
-                let c = &rec.chunk;
-                if let Some(ref tid) = filter.territory_id
-                    && c.territory_id.as_deref() != Some(tid.as_str())
-                {
-                    return false;
-                }
-                if let Some(ref uf) = filter.uf
-                    && !c.uf.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uf))
-                {
-                    return false;
-                }
-                if let Some(ref dom) = filter.policy_domain_code
-                    && c.policy_domain_code.as_deref() != Some(dom.as_str())
-                {
-                    return false;
-                }
-                if let Some(yr) = filter.valid_year
-                    && c.valid_year != Some(yr)
-                {
-                    return false;
-                }
-                if let Some(min_p) = filter.min_provenance
-                    && c.provenance.trust_rank() < min_p.trust_rank()
-                {
-                    return false;
-                }
-                true
-            })
+            .enumerate()
+            .filter_map(|(idx, rec)| filter.matches(&rec.chunk).then_some(idx))
             .collect();
 
-        if filtered.is_empty() {
+        if filtered_indices.is_empty() {
             return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
                 dataset_version: manifest.dataset_version,
                 codd_status: CoddStatusTag::ApplicableUnknown as u8,
             });
         }
 
-        let all_items: Vec<HybridSearchItem<'_>> = all_records
-            .iter()
-            .map(|r| HybridSearchItem {
-                chunk: &r.chunk,
-                vector: &r.vector,
-            })
-            .collect();
-        let filtered_items: Vec<HybridSearchItem<'_>> = filtered
+        let all_items: Vec<HybridSearchItem<'_>> = cached
+            .records
             .iter()
             .map(|r| HybridSearchItem {
                 chunk: &r.chunk,
@@ -778,9 +831,10 @@ impl LocalHybridVectorStore {
             })
             .collect();
 
-        Ok(score_hybrid_hits(
+        Ok(score_hybrid_hits_indexed(
             &all_items,
-            &filtered_items,
+            &filtered_indices,
+            &cached.bm25_index,
             query_text,
             &qv,
             self.min_cosine_threshold,
@@ -881,10 +935,45 @@ fn is_generic_civic_token(tok: &str) -> bool {
     ) || tok.len() < 3
 }
 
+/// Pre-built inverted BM25 index over all sanitized chunks of a collection version.
+#[derive(Clone, Debug)]
+pub(crate) struct InvertedBm25Index {
+    corpus_count: usize,
+    doc_lengths: Vec<u32>,
+    postings: HashMap<String, Vec<(usize, u32)>>,
+}
+
+impl InvertedBm25Index {
+    pub(crate) fn build<'a>(chunks: impl IntoIterator<Item = &'a SanitizedVectorChunk>) -> Self {
+        let mut doc_lengths = Vec::new();
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut tf_map: HashMap<String, u32> = HashMap::new();
+
+        for (doc_idx, chunk) in chunks.into_iter().enumerate() {
+            let tokens = tokenize_pt_ascii(chunk.text());
+            doc_lengths.push(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+            tf_map.clear();
+            for tok in tokens {
+                *tf_map.entry(tok).or_insert(0) += 1;
+            }
+            for (tok, tf) in tf_map.drain() {
+                postings.entry(tok).or_default().push((doc_idx, tf));
+            }
+        }
+
+        Self {
+            corpus_count: doc_lengths.len(),
+            doc_lengths,
+            postings,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_hybrid_hits(
+pub(crate) fn score_hybrid_hits_indexed(
     all_items: &[HybridSearchItem<'_>],
-    filtered_items: &[HybridSearchItem<'_>],
+    filtered_indices: &[usize],
+    bm25_index: &InvertedBm25Index,
     query_text: &str,
     query_vector: &[f32],
     min_cosine_threshold: f32,
@@ -892,7 +981,7 @@ pub(crate) fn score_hybrid_hits(
     spec_sha256_hex: &str,
     top_k: u16,
 ) -> HybridRetrievalOutcome {
-    if filtered_items.is_empty() {
+    if filtered_indices.is_empty() {
         return HybridRetrievalOutcome::NoGroundedEvidence {
             dataset_version,
             codd_status: CoddStatusTag::ApplicableUnknown as u8,
@@ -908,62 +997,60 @@ pub(crate) fn score_hybrid_hits(
         }
     }
 
-    let all_doc_tokens: Vec<Vec<String>> = all_items
+    let corpus_count = (bm25_index.corpus_count as f32).max(1.0);
+    let doc_count = filtered_indices.len() as f32;
+    let total_dl: usize = filtered_indices
         .iter()
-        .map(|r| tokenize_pt_ascii(r.chunk.text()))
-        .collect();
-    let corpus_count = (all_doc_tokens.len() as f32).max(1.0);
-    let doc_count = filtered_items.len() as f32;
-    let doc_tokens: Vec<Vec<String>> = filtered_items
-        .iter()
-        .map(|r| tokenize_pt_ascii(r.chunk.text()))
-        .collect();
-    let avg_dl = (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for qt in &query_tokens {
-        let count = all_doc_tokens
-            .iter()
-            .filter(|dt| dt.iter().any(|t| t == qt))
-            .count();
-        df.insert(qt.as_str(), count);
-    }
+        .map(|&idx| usize::try_from(bm25_index.doc_lengths[idx]).unwrap_or(usize::MAX))
+        .sum();
+    let avg_dl = (total_dl as f32 / doc_count).max(1.0);
 
-    let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
-    let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
-    let mut specific_match: Vec<bool> = vec![false; filtered_items.len()];
-
-    for (i, rec) in filtered_items.iter().enumerate() {
-        let cos: f32 = rec
+    let mut filtered_pos: HashMap<usize, usize> = HashMap::with_capacity(filtered_indices.len());
+    let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_indices.len());
+    for (local_i, &global_idx) in filtered_indices.iter().enumerate() {
+        filtered_pos.insert(global_idx, local_i);
+        let cos: f32 = all_items[global_idx]
             .vector
             .iter()
             .zip(query_vector.iter())
             .map(|(a, b)| a * b)
             .sum();
-        vec_scores.push((i, cos));
-
-        let dl = doc_tokens[i].len() as f32;
-        let mut bm25 = 0.0_f32;
-        for qt in &query_tokens {
-            let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
-            if tf > 0.0 {
-                if !is_generic_civic_token(qt) {
-                    specific_match[i] = true;
-                }
-                let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
-                let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
-                let k1 = 1.5_f32;
-                let b = 0.75_f32;
-                bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
-            }
-        }
-        bm25_scores.push((i, bm25));
+        vec_scores.push((local_i, cos));
     }
 
+    let mut bm25_totals: Vec<f32> = vec![0.0_f32; filtered_indices.len()];
+    let mut specific_match: Vec<bool> = vec![false; filtered_indices.len()];
+    let k1 = 1.5_f32;
+    let b = 0.75_f32;
+
+    for qt in &query_tokens {
+        let Some(posting) = bm25_index.postings.get(qt.as_str()) else {
+            continue;
+        };
+        let df_q = posting.len() as f32;
+        let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
+        let specific = !is_generic_civic_token(qt);
+
+        for &(doc_idx, tf_u32) in posting {
+            let Some(&local_i) = filtered_pos.get(&doc_idx) else {
+                continue;
+            };
+            if specific {
+                specific_match[local_i] = true;
+            }
+            let tf = tf_u32 as f32;
+            let dl = bm25_index.doc_lengths[doc_idx] as f32;
+            bm25_totals[local_i] +=
+                idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+        }
+    }
+
+    let mut bm25_scores: Vec<(usize, f32)> = bm25_totals.into_iter().enumerate().collect();
     vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut rrf_scores: Vec<(usize, f32)> = (0..filtered_items.len()).map(|i| (i, 0.0)).collect();
-    let mut qualified = vec![false; filtered_items.len()];
+    let mut rrf_scores: Vec<(usize, f32)> = (0..filtered_indices.len()).map(|i| (i, 0.0)).collect();
+    let mut qualified = vec![false; filtered_indices.len()];
     for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
         if cos >= min_cosine_threshold {
             qualified[idx] = true;
@@ -987,10 +1074,10 @@ pub(crate) fn score_hybrid_hits(
     // keeping only the highest RRF-scoring chunk (`DEC-119`, `L25`).
     let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
     let mut deduped: Vec<(usize, f32)> = Vec::with_capacity(ranked.len());
-    for (idx, score) in ranked {
-        let c = filtered_items[idx].chunk;
+    for (local_idx, score) in ranked {
+        let c = all_items[filtered_indices[local_idx]].chunk;
         if seen_docs.insert((c.source_ref_id.as_str(), c.source_sha256_hex.as_str())) {
-            deduped.push((idx, score));
+            deduped.push((local_idx, score));
         }
     }
     deduped.truncate(usize::from(top_k.max(1)));
@@ -1005,8 +1092,8 @@ pub(crate) fn score_hybrid_hits(
     let hits: Vec<RetrievedEvidenceHit> = deduped
         .into_iter()
         .enumerate()
-        .map(|(i, (idx, _))| {
-            let c = filtered_items[idx].chunk;
+        .map(|(i, (local_idx, _))| {
+            let c = all_items[filtered_indices[local_idx]].chunk;
             let excerpt: String = c.text().chars().take(280).collect();
             RetrievedEvidenceHit {
                 ref_id: c.source_ref_id.clone(),
@@ -1341,6 +1428,346 @@ mod tests {
                 assert_eq!(tce_count, 1, "chunks from the same document must deduplicate before cutoff");
             }
             other => panic!("expected Hits for 'tce lai uti', got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_hybrid_hits_reference(
+        all_items: &[HybridSearchItem<'_>],
+        filtered_items: &[HybridSearchItem<'_>],
+        query_text: &str,
+        query_vector: &[f32],
+        min_cosine_threshold: f32,
+        dataset_version: u64,
+        spec_sha256_hex: &str,
+        top_k: u16,
+    ) -> HybridRetrievalOutcome {
+        if filtered_items.is_empty() {
+            return HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            };
+        }
+        let raw_query_tokens = tokenize_pt_ascii(query_text);
+        let mut query_tokens: Vec<String> = Vec::with_capacity(raw_query_tokens.len());
+        let mut seen_q: HashSet<String> = HashSet::new();
+        for t in raw_query_tokens {
+            if seen_q.insert(t.clone()) {
+                query_tokens.push(t);
+            }
+        }
+        let all_doc_tokens: Vec<Vec<String>> = all_items
+            .iter()
+            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .collect();
+        let corpus_count = (all_doc_tokens.len() as f32).max(1.0);
+        let doc_count = filtered_items.len() as f32;
+        let doc_tokens: Vec<Vec<String>> = filtered_items
+            .iter()
+            .map(|r| tokenize_pt_ascii(r.chunk.text()))
+            .collect();
+        let avg_dl =
+            (doc_tokens.iter().map(|d| d.len()).sum::<usize>() as f32 / doc_count).max(1.0);
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        for qt in &query_tokens {
+            let count = all_doc_tokens
+                .iter()
+                .filter(|dt| dt.iter().any(|t| t == qt))
+                .count();
+            df.insert(qt.as_str(), count);
+        }
+
+        let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
+        let mut bm25_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_items.len());
+        let mut specific_match: Vec<bool> = vec![false; filtered_items.len()];
+
+        for (i, rec) in filtered_items.iter().enumerate() {
+            let cos: f32 = rec
+                .vector
+                .iter()
+                .zip(query_vector.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            vec_scores.push((i, cos));
+
+            let dl = doc_tokens[i].len() as f32;
+            let mut bm25 = 0.0_f32;
+            for qt in &query_tokens {
+                let tf = doc_tokens[i].iter().filter(|t| *t == qt).count() as f32;
+                if tf > 0.0 {
+                    if !is_generic_civic_token(qt) {
+                        specific_match[i] = true;
+                    }
+                    let df_q = *df.get(qt.as_str()).unwrap_or(&0) as f32;
+                    let idf = ((corpus_count - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
+                    let k1 = 1.5_f32;
+                    let b = 0.75_f32;
+                    bm25 +=
+                        idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+                }
+            }
+            bm25_scores.push((i, bm25));
+        }
+
+        vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut rrf_scores: Vec<(usize, f32)> =
+            (0..filtered_items.len()).map(|i| (i, 0.0)).collect();
+        let mut qualified = vec![false; filtered_items.len()];
+        for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
+            if cos >= min_cosine_threshold {
+                qualified[idx] = true;
+                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+            }
+        }
+        for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
+            if bm25 > 0.0 && specific_match[idx] {
+                qualified[idx] = true;
+                rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+            }
+        }
+
+        let mut ranked: Vec<(usize, f32)> = rrf_scores
+            .into_iter()
+            .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
+        let mut deduped: Vec<(usize, f32)> = Vec::with_capacity(ranked.len());
+        for (idx, score) in ranked {
+            let c = filtered_items[idx].chunk;
+            if seen_docs.insert((c.source_ref_id.as_str(), c.source_sha256_hex.as_str())) {
+                deduped.push((idx, score));
+            }
+        }
+        deduped.truncate(usize::from(top_k.max(1)));
+        if deduped.is_empty() {
+            return HybridRetrievalOutcome::NoGroundedEvidence {
+                dataset_version,
+                codd_status: CoddStatusTag::ApplicableUnknown as u8,
+            };
+        }
+        let hits: Vec<RetrievedEvidenceHit> = deduped
+            .into_iter()
+            .enumerate()
+            .map(|(i, (idx, _))| {
+                let c = filtered_items[idx].chunk;
+                RetrievedEvidenceHit {
+                    ref_id: c.source_ref_id.clone(),
+                    source_sha256_hex: c.source_sha256_hex.clone(),
+                    dataset_version,
+                    rank_ordinal: u16::try_from(i + 1).unwrap_or(u16::MAX),
+                    provenance: c.provenance,
+                    territory_id: c.territory_id.clone(),
+                    excerpt: c.text().chars().take(280).collect(),
+                }
+            })
+            .collect();
+        HybridRetrievalOutcome::Hits {
+            dataset_version,
+            embedding_spec_sha256: String::from(spec_sha256_hex),
+            hits,
+        }
+    }
+
+    #[tokio::test]
+    async fn inverted_bm25_index_matches_reference_and_invalidates_cache_on_upsert() {
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_bm25_idx_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let embedder = DeterministicHashEmbedder::default();
+        let chunks = [
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("c1"),
+                String::from("REF:1"),
+                sha256_hex(b"r1"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2026),
+                "Contrato prefeitura fornecimento insulina farmacia basica ubs",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("c2"),
+                String::from("REF:2"),
+                sha256_hex(b"r2"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("educacao")),
+                Some(2026),
+                "Contrato prefeitura merenda escolar creches municipais",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("c3"),
+                String::from("REF:3"),
+                sha256_hex(b"r3"),
+                Some(String::from("br-pe-olinda")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2026),
+                "Compra de dipirona e insulina para upa regional",
+                EvidenceProvenanceClass::CorroboratedField,
+            )
+            .unwrap(),
+        ];
+        let refs: Vec<&str> = chunks.iter().map(SanitizedVectorChunk::text).collect();
+        let vecs = embedder.embed_batch(&refs).await.unwrap();
+        let all_items: Vec<HybridSearchItem<'_>> = chunks
+            .iter()
+            .zip(vecs.iter())
+            .map(|(chunk, vector)| HybridSearchItem { chunk, vector })
+            .collect();
+        let filtered_indices = vec![0_usize, 1_usize];
+        let filtered_items = vec![
+            HybridSearchItem {
+                chunk: &chunks[0],
+                vector: &vecs[0],
+            },
+            HybridSearchItem {
+                chunk: &chunks[1],
+                vector: &vecs[1],
+            },
+        ];
+        let index = InvertedBm25Index::build(chunks.iter());
+        let q_text = "insulina farmacia basica contrato";
+        let qv = embedder.embed_batch(&[q_text]).await.unwrap();
+
+        let indexed_out = score_hybrid_hits_indexed(
+            &all_items,
+            &filtered_indices,
+            &index,
+            q_text,
+            &qv[0],
+            0.30,
+            1,
+            &embedder.spec().spec_sha256_hex,
+            5,
+        );
+        let reference_out = score_hybrid_hits_reference(
+            &all_items,
+            &filtered_items,
+            q_text,
+            &qv[0],
+            0.30,
+            1,
+            &embedder.spec().spec_sha256_hex,
+            5,
+        );
+        assert_eq!(indexed_out, reference_out);
+
+        // Generic-only query still yields NoGroundedEvidence on both
+        let gen_q = "contrato prefeitura";
+        let gen_qv = embedder.embed_batch(&[gen_q]).await.unwrap();
+        let gen_idx = score_hybrid_hits_indexed(
+            &all_items,
+            &filtered_indices,
+            &index,
+            gen_q,
+            &gen_qv[0],
+            0.99,
+            1,
+            &embedder.spec().spec_sha256_hex,
+            5,
+        );
+        let gen_ref = score_hybrid_hits_reference(
+            &all_items,
+            &filtered_items,
+            gen_q,
+            &gen_qv[0],
+            0.99,
+            1,
+            &embedder.spec().spec_sha256_hex,
+            5,
+        );
+        assert_eq!(gen_idx, gen_ref);
+
+        // Store cache hit + invalidation on upsert
+        let store = LocalHybridVectorStore::new(dir.clone());
+        let ver1 = store
+            .upsert_chunks(VectorCollection::PublicDocuments, embedder.spec(), &chunks[..2], &vecs[..2])
+            .await
+            .unwrap();
+        assert_eq!(ver1, 1);
+
+        let filter_recife = VectorScopeFilter {
+            territory_id: Some(String::from("br-pe-recife")),
+            ..VectorScopeFilter::default()
+        };
+        let first_hit = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                embedder.spec(),
+                "insulina farmacia",
+                &qv[0],
+                &filter_recife,
+                5,
+            )
+            .await
+            .unwrap();
+        let second_hit = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                embedder.spec(),
+                "insulina farmacia",
+                &qv[0],
+                &filter_recife,
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_hit, second_hit);
+
+        let c4 = SanitizedVectorChunk::from_official_public_text(
+            String::from("c4"),
+            String::from("REF:4"),
+            sha256_hex(b"r4"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Tomografia computadorizada e ressonancia magnetica hospital",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let v4 = embedder.embed_batch(&[c4.text()]).await.unwrap();
+        let ver2 = store
+            .upsert_chunks(VectorCollection::PublicDocuments, embedder.spec(), &[c4], &v4)
+            .await
+            .unwrap();
+        assert_eq!(ver2, 2);
+
+        let q_tomo = embedder.embed_batch(&["tomografia ressonancia"]).await.unwrap();
+        let after_upsert = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                embedder.spec(),
+                "tomografia ressonancia",
+                &q_tomo[0],
+                &filter_recife,
+                5,
+            )
+            .await
+            .unwrap();
+        match after_upsert {
+            HybridRetrievalOutcome::Hits { dataset_version, hits, .. } => {
+                assert_eq!(dataset_version, 2);
+                assert!(hits.iter().any(|h| h.ref_id == "REF:4"));
+            }
+            other => panic!("expected Hits at dataset_version=2, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);

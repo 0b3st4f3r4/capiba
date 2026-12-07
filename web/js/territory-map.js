@@ -130,46 +130,101 @@ export function isRuralTerritory(terr) {
   );
 }
 
+const rpaLookupCache = new WeakMap();
+const granularByIdCache = new WeakMap();
+
+function getRpaLookup(rpasList) {
+  let cached = rpaLookupCache.get(rpasList);
+  if (cached && cached.len === rpasList.length) {
+    return cached;
+  }
+  const rpaById = new Map();
+  const rpaByCode = new Map();
+  const rpaByNormName = new Map();
+  for (let i = 0; i < rpasList.length; i += 1) {
+    const r = rpasList[i];
+    if (!r) continue;
+    rpaById.set(r.id, r);
+    if (r.ibge_code) {
+      rpaByCode.set(String(r.ibge_code).trim(), r.id);
+    }
+    if (r.name) {
+      rpaByNormName.set(normalizeTerrName(r.name), r.id);
+    }
+  }
+  cached = { len: rpasList.length, rpaById, rpaByCode, rpaByNormName };
+  rpaLookupCache.set(rpasList, cached);
+  return cached;
+}
+
+function getGranularById(granularList) {
+  let cached = granularByIdCache.get(granularList);
+  if (cached && cached.len === granularList.length) {
+    return cached.byId;
+  }
+  const byId = new Map();
+  for (let i = 0; i < granularList.length; i += 1) {
+    const d = granularList[i];
+    if (d && d.id) byId.set(d.id, d);
+  }
+  granularByIdCache.set(granularList, { len: granularList.length, byId });
+  return byId;
+}
+
 function isRuralFeature(feature) {
   const props = feature?.properties || {};
   if (props.zone_kind === "rural" || props.layer_kind === "rural") return true;
   const tid = extractFeatureTerritoryId(feature);
-  const terr = getGranularDivisions().find((d) => d.id === tid);
+  const terr = getGranularById(getGranularDivisions()).get(tid);
   if (terr) return isRuralTerritory(terr);
   return isRuralTerritory({ name: props.name || props.short_name || "", metadata: props });
 }
+
+let lastGranularCache = null;
 
 export function getGranularDivisions(
   neighborhoods = state.neighborhoods,
   censusTracts = state.censusTracts
 ) {
+  const nb = Array.isArray(neighborhoods) ? neighborhoods : null;
+  const ct = Array.isArray(censusTracts) ? censusTracts : null;
+  const nbLen = nb ? nb.length : 0;
+  const ctLen = ct ? ct.length : 0;
+  if (
+    lastGranularCache &&
+    lastGranularCache.nb === nb &&
+    lastGranularCache.ct === ct &&
+    lastGranularCache.nbLen === nbLen &&
+    lastGranularCache.ctLen === ctLen
+  ) {
+    return lastGranularCache.result;
+  }
   const map = new Map();
-  for (const item of [...(neighborhoods || []), ...(censusTracts || [])]) {
-    if (item && item.id && !map.has(item.id)) {
-      map.set(item.id, item);
+  if (nb) {
+    for (let i = 0; i < nb.length; i += 1) {
+      const item = nb[i];
+      if (item && item.id && !map.has(item.id)) map.set(item.id, item);
     }
   }
-  return Array.from(map.values()).sort((a, b) => {
+  if (ct) {
+    for (let i = 0; i < ct.length; i += 1) {
+      const item = ct[i];
+      if (item && item.id && !map.has(item.id)) map.set(item.id, item);
+    }
+  }
+  const result = Array.from(map.values()).sort((a, b) => {
     const ra = isRuralTerritory(a) ? 1 : 0;
     const rb = isRuralTerritory(b) ? 1 : 0;
     if (ra !== rb) return ra - rb;
     return String(a.name || "").localeCompare(String(b.name || ""), "pt-BR");
   });
+  lastGranularCache = { nb, ct, nbLen, ctLen, result };
+  return result;
 }
 
 export function resolveParentRpaId(item, rpasList = state.rpas, granularList = null) {
   if (!item || !Array.isArray(rpasList) || rpasList.length === 0) return null;
-  const rpaById = new Map(rpasList.map((r) => [r.id, r]));
-  const rpaByCode = new Map(
-    rpasList
-      .filter((r) => r.ibge_code)
-      .map((r) => [String(r.ibge_code).trim(), r.id])
-  );
-  const rpaByNormName = new Map(
-    rpasList
-      .filter((r) => r.name)
-      .map((r) => [normalizeTerrName(r.name), r.id])
-  );
+  const { rpaById, rpaByCode, rpaByNormName } = getRpaLookup(rpasList);
 
   const props = item.properties || null;
   const tid = props ? extractFeatureTerritoryId(item) : String(item.id || "");
@@ -178,7 +233,7 @@ export function resolveParentRpaId(item, rpasList = state.rpas, granularList = n
   }
 
   const allGranular = granularList || getGranularDivisions();
-  const terrObj = props ? allGranular.find((d) => d.id === tid) || null : item;
+  const terrObj = props ? getGranularById(allGranular).get(tid) || null : item;
   const meta = terrObj?.metadata || {};
 
   const directParentCandidates = [
