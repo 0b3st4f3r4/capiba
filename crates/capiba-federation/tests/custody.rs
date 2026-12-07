@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use capiba_core::sha256::sha256_hex;
-use capiba_federation::custody::{
-    CEREMONY_ATTEMPTS, CONTROL_TAPE, CustodyError, CustodyLedger, ceremony_attempt_key,
+use capiba_federation::{
+    AllostaticCareLedger,
+    custody::{
+        CEREMONY_ATTEMPTS, CONTROL_TAPE, CustodyError, CustodyLedger, ceremony_attempt_key,
+    },
 };
 use redb::{Database, Durability, ReadableTable};
 
@@ -411,4 +414,96 @@ fn snapshot_verified_to_produces_atomic_sha256_receipt_and_rejects_corrupt_db() 
         Err(CustodyError::IntegrityCorruption(_))
     ));
     assert!(!refused_backup.exists());
+}
+
+#[test]
+fn reopen_rejects_empty_rationale_causal_reversal_and_escalates_per_seal_escrow() {
+    let tmp = TempDb::new("reopen_guards");
+    let ledger = CustodyLedger::open_with_key(&tmp.db_path, [0x5B_u8; 32]).expect("open");
+    let c1 = ledger.append_control(100, 120, b"seal-1").expect("c1");
+    let c2 = ledger.append_control(150, 160, b"seal-2").expect("c2");
+
+    assert_eq!(
+        ledger.append_counter_inductive_reopen(130, 140, 1, c1.seq, b""),
+        Err(CustodyError::EmptyRationale)
+    );
+    assert_eq!(
+        ledger.append_counter_inductive_reopen(130, 140, 1, c1.seq, b"  \t\n "),
+        Err(CustodyError::EmptyRationale)
+    );
+
+    assert_eq!(
+        ledger.append_counter_inductive_reopen(99, 140, 1, c1.seq, b"valid-too-early"),
+        Err(CustodyError::ReopenPrecedesPriorSeal {
+            valid_ts: 99,
+            tx_ts: 140,
+            prior_valid_ts: c1.valid_ts,
+            prior_tx_ts: c1.tx_ts,
+        })
+    );
+    assert_eq!(
+        ledger.append_counter_inductive_reopen(105, 119, 1, c1.seq, b"tx-too-early"),
+        Err(CustodyError::ReopenPrecedesPriorSeal {
+            valid_ts: 105,
+            tx_ts: 119,
+            prior_valid_ts: c1.valid_ts,
+            prior_tx_ts: c1.tx_ts,
+        })
+    );
+
+    assert_eq!(ledger.next_min_escrow_for_control_seq(c1.seq).expect("min"), 1);
+    let r1 = ledger
+        .append_counter_inductive_reopen(120, 125, 1, c1.seq, b"first-reopen")
+        .expect("r1");
+    assert_eq!(ledger.next_min_escrow_for_control_seq(c1.seq).expect("min"), 2);
+    assert_eq!(
+        ledger.append_counter_inductive_reopen(125, 130, 1, c1.seq, b"second-underpaid"),
+        Err(CustodyError::InsufficientReopenEscrow {
+            required: 2,
+            provided: 1,
+        })
+    );
+    let r2 = ledger
+        .append_counter_inductive_reopen(125, 130, 2, c1.seq, b"second-paid")
+        .expect("r2");
+    assert_eq!(ledger.next_min_escrow_for_control_seq(c1.seq).expect("min"), 4);
+
+    // Distinct seal c2 still starts at escrow floor 1.
+    assert_eq!(ledger.next_min_escrow_for_control_seq(c2.seq).expect("min c2"), 1);
+    let r3 = ledger
+        .append_counter_inductive_reopen(155, 165, 1, c2.seq, b"other-seal")
+        .expect("r3 on c2");
+
+    assert_eq!(
+        ledger.reopen_seqs_for_control_seq(c1.seq).expect("seqs c1"),
+        vec![r1.seq, r2.seq]
+    );
+    assert_eq!(
+        ledger.reopen_seqs_for_control_seq(c2.seq).expect("seqs c2"),
+        vec![r3.seq]
+    );
+}
+
+#[test]
+fn care_ledger_bulk_load_roundtrips_all_persisted_keys() {
+    let tmp = TempDb::new("care_bulk");
+    let ledger = CustodyLedger::open_with_key(&tmp.db_path, [0x5C_u8; 32]).expect("open");
+
+    let mut l_default = AllostaticCareLedger::new(1_000_000);
+    l_default
+        .record_shift_wear_and_persist(&ledger, "default", 300_000, 200_000)
+        .expect("persist default");
+
+    let mut l_team_b = AllostaticCareLedger::new(1_000_000);
+    l_team_b
+        .record_shift_wear_and_persist(&ledger, "team-b", 900_000, 200_000)
+        .expect("persist team-b");
+
+    let raw = ledger.list_all_care_ledger_bytes().expect("list raw");
+    assert_eq!(raw.len(), 2);
+
+    let loaded = AllostaticCareLedger::load_all_from_custody(&ledger).expect("load all");
+    assert_eq!(loaded.len(), 2);
+    assert!(!loaded["default"].vital_floor_breached(200_000));
+    assert!(loaded["team-b"].vital_floor_breached(200_000));
 }

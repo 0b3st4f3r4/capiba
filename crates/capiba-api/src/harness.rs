@@ -2361,6 +2361,10 @@ mod tests {
             spot_check_low_sample_warning: false,
             spot_check_zero_event_upper_ppm: None,
             spot_check_reconstructed_ex_post: true,
+            excluded_share_ppm: 0,
+            brier_manski_lower_ppm: 100_000,
+            brier_manski_upper_ppm: 100_000,
+            support_censoring_warning: false,
         });
         enrich_bundle_with_gold_diagnostics(&mut s1_bundle, &diag_ex_post);
         assert!(

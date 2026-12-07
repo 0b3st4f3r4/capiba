@@ -104,6 +104,8 @@ pub struct GraphRiskReport {
     pub linked_sanction_stock_cents: i64,
     pub total_linked_cents: i64,
     pub graph_sha256_hex: String,
+    #[serde(default)]
+    pub shared_cnpj_root_branches: Vec<String>,
 }
 
 pub trait CivicGraphPort: Send + Sync {
@@ -127,11 +129,29 @@ pub trait CivicGraphPort: Send + Sync {
 struct CsrInner {
     nodes: Vec<GraphNode>,
     node_index: BTreeMap<(GraphEntityKind, String), u32>,
+    root8_to_contractors: BTreeMap<String, Vec<u32>>,
     offsets: Vec<u32>,
     neighbors: Vec<u32>,
     edge_kinds: Vec<GraphEdgeKind>,
     edge_weights_cents: Vec<i64>,
     graph_sha256_hex: String,
+}
+
+fn extract_cnpj_root8_from_contractor(node: &GraphNode) -> Option<String> {
+    if let Some(open) = node.label.rfind('(')
+        && let Some(rel_close) = node.label[open + 1..].find(')')
+    {
+        let inside = &node.label[open + 1..open + 1 + rel_close];
+        let digits: String = inside.chars().filter(char::is_ascii_digit).collect();
+        if digits.len() == 14 {
+            return Some(digits[..8].to_owned());
+        }
+    }
+    let digits: String = node.id.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 14 {
+        return Some(digits[..8].to_owned());
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -915,11 +935,18 @@ impl CivicGraphPort for CsrCivicGraph {
 
         let mut nodes = Vec::with_capacity(nodes_map.len());
         let mut node_index = BTreeMap::new();
+        let mut root8_to_contractors: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for (idx, ((kind, id), label)) in nodes_map.into_iter().enumerate() {
             let idx_u32 = u32::try_from(idx)
                 .map_err(|_| LakehouseError::BadRequest(String::from("Limite u32 de nós CSR")))?;
             node_index.insert((kind, id.clone()), idx_u32);
-            nodes.push(GraphNode { kind, id, label });
+            let node = GraphNode { kind, id, label };
+            if kind == GraphEntityKind::Contractor
+                && let Some(root8) = extract_cnpj_root8_from_contractor(&node)
+            {
+                root8_to_contractors.entry(root8).or_default().push(idx_u32);
+            }
+            nodes.push(node);
         }
 
         // Constrói lista de adjacência bidirecional para BFS e ordena deterministicamente
@@ -974,6 +1001,7 @@ impl CivicGraphPort for CsrCivicGraph {
         *guard = CsrInner {
             nodes,
             node_index,
+            root8_to_contractors,
             offsets,
             neighbors,
             edge_kinds,
@@ -1026,9 +1054,13 @@ impl CivicGraphPort for CsrCivicGraph {
         let mut linked_amendment_flow_cents: i64 = 0;
         let mut linked_sanction_stock_cents: i64 = 0;
         let mut visited_count = 0usize;
+        let mut visited_contractors: BTreeSet<u32> = BTreeSet::new();
 
         while let Some(u) = queue.pop_front() {
             visited_count += 1;
+            if g.nodes[u as usize].kind == GraphEntityKind::Contractor {
+                visited_contractors.insert(u);
+            }
             let d_u = dist[u as usize].unwrap_or(0);
             if d_u >= hops {
                 continue;
@@ -1154,6 +1186,58 @@ impl CivicGraphPort for CsrCivicGraph {
         let total_linked_cents =
             linked_contract_flow_cents.saturating_add(linked_amendment_flow_cents);
 
+        let mut seen_root8: BTreeSet<String> = BTreeSet::new();
+        let mut seen_siblings: BTreeSet<u32> = BTreeSet::new();
+        let mut candidates: Vec<(bool, String, String)> = Vec::new();
+        for ctr_idx in visited_contractors {
+            let Some(root8) = extract_cnpj_root8_from_contractor(&g.nodes[ctr_idx as usize]) else {
+                continue;
+            };
+            if !seen_root8.insert(root8.clone()) {
+                continue;
+            }
+            let Some(group) = g.root8_to_contractors.get(&root8) else {
+                continue;
+            };
+            if group.len() < 2 {
+                continue;
+            }
+            for &sib_idx in group {
+                if sib_idx == ctr_idx || !seen_siblings.insert(sib_idx) {
+                    continue;
+                }
+                let sib_start = g.offsets[sib_idx as usize] as usize;
+                let sib_end = g.offsets[sib_idx as usize + 1] as usize;
+                let has_sanction = g.edge_kinds[sib_start..sib_end]
+                    .iter()
+                    .any(|&ek| ek == GraphEdgeKind::SanctionedBy);
+                candidates.push((
+                    has_sanction,
+                    root8.clone(),
+                    g.nodes[sib_idx as usize].label.clone(),
+                ));
+            }
+        }
+        candidates.sort_by(|a, b| (!a.0).cmp(&(!b.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let total_candidates = candidates.len();
+        let mut shared_cnpj_root_branches: Vec<String> = candidates
+            .into_iter()
+            .take(32)
+            .map(|(has_sanction, root8, label)| {
+                if has_sanction {
+                    format!("Raiz CNPJ {root8}: {label} [filial com sanção ativa — verificar grupo econômico]")
+                } else {
+                    format!("Raiz CNPJ {root8}: {label} [mesma raiz CNPJ]")
+                }
+            })
+            .collect();
+        if total_candidates > 32 {
+            shared_cnpj_root_branches.push(format!(
+                "... (+{} outras filiais com mesma raiz CNPJ omitidas)",
+                total_candidates - 32
+            ));
+        }
+
         Ok(GraphRiskReport {
             root: g.nodes[root_idx as usize].clone(),
             hops_explored: hops,
@@ -1168,6 +1252,7 @@ impl CivicGraphPort for CsrCivicGraph {
             linked_sanction_stock_cents,
             total_linked_cents,
             graph_sha256_hex: g.graph_sha256_hex.clone(),
+            shared_cnpj_root_branches,
         })
     }
 }
@@ -1946,5 +2031,57 @@ mod tests {
             }
         });
         assert!(!has_active_sanction_as_of(&coobligated_non_principal, "2026-09-01"));
+    }
+
+    #[test]
+    fn shared_cnpj_root8_index_surfaces_sanctioned_branch_first_without_clique_edges() {
+        let graph = CsrCivicGraph::new();
+        let nodes = vec![
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("ctr-matriz"),
+                label: String::from("Grupo Alfa Matriz (12345678000195)"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("ctr-filial-sanc"),
+                label: String::from("Grupo Alfa Filial 02 (12.345.678/0002-76)"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Contractor,
+                id: String::from("ctr-filial-limpa"),
+                label: String::from("Grupo Alfa Filial 03 (12345678000357)"),
+            },
+            GraphNode {
+                kind: GraphEntityKind::Sanction,
+                id: String::from("cgu:ceis:99"),
+                label: String::from("CEIS Inidônea"),
+            },
+        ];
+        let edges = vec![GraphEdgeInput {
+            from_kind: GraphEntityKind::Contractor,
+            from_id: String::from("ctr-filial-sanc"),
+            to_kind: GraphEntityKind::Sanction,
+            to_id: String::from("cgu:ceis:99"),
+            edge_kind: GraphEdgeKind::SanctionedBy,
+            weight_cents: 500_000,
+        }];
+        let stats = graph.rebuild_from_edges(&nodes, &edges).expect("rebuild");
+        assert_eq!(stats.directed_edge_count, 2, "O(N) root8 index must not synthesize clique edges");
+
+        let report = graph
+            .analyze_entity_neighborhood(GraphEntityKind::Contractor, "ctr-matriz", 2)
+            .expect("neighborhood");
+        assert!(report.sanctioned_entities.is_empty(), "P1-3B2: filial sanction must not pollute root sanctioned_entities");
+        assert_eq!(report.linked_sanction_stock_cents, 0);
+        assert_eq!(report.shared_cnpj_root_branches.len(), 2);
+        assert!(
+            report.shared_cnpj_root_branches[0].contains("ctr-filial-sanc")
+                || report.shared_cnpj_root_branches[0].contains("12.345.678/0002-76"),
+            "sanctioned branch must rank first: {:?}",
+            report.shared_cnpj_root_branches
+        );
+        assert!(report.shared_cnpj_root_branches[0].contains("filial com sanção ativa"));
+        assert!(report.shared_cnpj_root_branches[1].contains("mesma raiz CNPJ"));
     }
 }

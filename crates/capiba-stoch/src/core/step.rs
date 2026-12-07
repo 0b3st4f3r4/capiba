@@ -86,8 +86,9 @@ pub fn probe_fraction(bounds: Bounds, c: i64) -> Result<i64, Error> {
 /// Survival latency (`tts < ttr_eff`) is tested first so missing instrumentation
 /// cannot trap an expiring vessel inside a compliance-DoS quarantine (`41` §5), and
 /// concurrent governance corruption is reported jointly rather than hidden. Once
-/// survival headroom holds, incomplete instrumentation quarantines, followed by channel
-/// integrity, step floors, and identification geometry (`Q3`).
+/// survival headroom holds, channel integrity (`gov_corrupt`) is checked ahead of
+/// incomplete instrumentation and attested reopen quarantine, followed by step floors
+/// and identification geometry (`Q3`).
 ///
 /// ```
 /// use capiba_stoch::core::{step, Bounds, Capacity, Constraint, ControlTape, Guards, HaltCause,

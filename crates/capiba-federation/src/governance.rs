@@ -3,6 +3,8 @@
 //! allostatic load (`W_allostatic_t`) feeding online `Params.vital_floor_breached`, and
 //! contestatory peaceful lineage branching (`ForkLocalLineage`).
 
+use std::collections::BTreeMap;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -571,6 +573,20 @@ impl AllostaticCareLedger {
             }
             None => Ok(None),
         }
+    }
+
+    /// Loads, HMAC-verifies, and deserializes all [`AllostaticCareLedger`] entries from `ledger::CARE_LEDGER_STATE`.
+    pub fn load_all_from_custody(
+        ledger: &CustodyLedger,
+    ) -> Result<BTreeMap<String, Self>, FederationError> {
+        let raw_entries = ledger.list_all_care_ledger_bytes()?;
+        let mut out = BTreeMap::new();
+        for (key, bytes) in raw_entries {
+            let state: Self = serde_json::from_slice(&bytes)
+                .map_err(|e| FederationError::Serialization(e.to_string()))?;
+            out.insert(key, state);
+        }
+        Ok(out)
     }
 
     /// Loads an existing [`AllostaticCareLedger`] for `ledger_key` or initializes and persists

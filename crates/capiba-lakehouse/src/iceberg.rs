@@ -355,6 +355,8 @@ pub struct TrajectoryPoint {
     pub s_vital_ppm: Option<i64>,
     pub s_gov_ppm: Option<i64>,
     pub theta_basin_ppm: Option<i64>,
+    #[serde(default)]
+    pub theta_basin_source: Option<String>,
     pub absorbed: bool,
     pub reserve_i64: i64,
     #[serde(default)]
@@ -378,6 +380,8 @@ pub struct TerritoryTrajectoryReport {
     pub ruin_step: Option<u32>,
     pub binding_axis: Option<String>,
     pub theta_basin_ppm: Option<i64>,
+    #[serde(default)]
+    pub theta_basin_source: Option<String>,
     pub terminal_reserve_i64: Option<i64>,
 }
 
@@ -1313,6 +1317,7 @@ impl FileIcebergCatalog {
                 s_vital_ppm,
                 s_gov_ppm,
                 theta_basin_ppm,
+                theta_basin_source,
                 reserve_i64,
                 reserve_known,
                 absorbed,
@@ -1330,6 +1335,7 @@ impl FileIcebergCatalog {
                         s_vital_ppm: s_vital_ppm.value_i64,
                         s_gov_ppm: s_gov_ppm.value_i64,
                         theta_basin_ppm: theta_basin_ppm.value_i64,
+                        theta_basin_source,
                         absorbed,
                         reserve_i64,
                         reserve_known,
@@ -1464,6 +1470,7 @@ impl FileIcebergCatalog {
                 ruin_step: None,
                 binding_axis: None,
                 theta_basin_ppm: None,
+                theta_basin_source: None,
                 terminal_reserve_i64: None,
             });
         }
@@ -1474,6 +1481,16 @@ impl FileIcebergCatalog {
                 StochScore::Present(v) => Some(v),
                 StochScore::Missing => None,
             }
+        };
+        let theta_sources: BTreeSet<&str> = points
+            .iter()
+            .filter(|p| p.theta_basin_ppm.is_some())
+            .filter_map(|p| p.theta_basin_source.as_deref())
+            .collect();
+        let report_theta_source = match theta_sources.len() {
+            0 => None,
+            1 => theta_sources.into_iter().next().map(String::from),
+            _ => Some(String::from("mixed")),
         };
         let terminal_reserve_known = points.last().is_some_and(|p| p.reserve_known);
         Ok(TerritoryTrajectoryReport {
@@ -1487,6 +1504,7 @@ impl FileIcebergCatalog {
                 StochAxis::Governance => String::from("governance"),
             }),
             theta_basin_ppm: score_opt(view.theta_basin),
+            theta_basin_source: report_theta_source,
             terminal_reserve_i64: if terminal_reserve_known {
                 score_opt(view.terminal_reserve)
             } else {
@@ -2560,6 +2578,121 @@ mod tests {
             "replay anterior a todas as linhas Silver (`recorded_at >= 2021-02-01`) deve ficar vazio"
         );
 
+        let dir_src = std::env::temp_dir().join(format!(
+            "capiba_iceberg_theta_src_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_src);
+        let cat_src = FileIcebergCatalog::new(dir_src.clone());
+        cat_src
+            .overwrite_silver_partitions_sync(
+                SilverTable::OfficialIndicators,
+                &[
+                    (
+                        (String::from("PE"), 2023),
+                        vec![
+                            SilverRow::OfficialIndicator {
+                                territory_id: String::from("br-pe-homog"),
+                                uf: String::from("PE"),
+                                valid_year: 2023,
+                                recorded_at: String::from("2024-01-01T00:00:00Z"),
+                                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(700_000)),
+                                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(750_000)),
+                                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(720_000)),
+                                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(650_000)),
+                                reserve_i64: 1_000,
+                                reserve_known: true,
+                                is_provisional: false,
+                                reference_period: None,
+                                population_n: None,
+                                n_obs: 3,
+                                absorbed: false,
+                                theta_basin_source: Some(String::from("direct_environmental")),
+                                source_payload_sha256: String::from("aa"),
+                            },
+                            SilverRow::OfficialIndicator {
+                                territory_id: String::from("br-pe-mixed"),
+                                uf: String::from("PE"),
+                                valid_year: 2023,
+                                recorded_at: String::from("2024-01-01T00:00:00Z"),
+                                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(700_000)),
+                                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(750_000)),
+                                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(720_000)),
+                                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(600_000)),
+                                reserve_i64: 1_000,
+                                reserve_known: true,
+                                is_provisional: false,
+                                reference_period: None,
+                                population_n: None,
+                                n_obs: 3,
+                                absorbed: false,
+                                theta_basin_source: Some(String::from("uf_sanitation_proxy_as_of_2022")),
+                                source_payload_sha256: String::from("cc"),
+                            },
+                        ],
+                    ),
+                    (
+                        (String::from("PE"), 2024),
+                        vec![
+                            SilverRow::OfficialIndicator {
+                                territory_id: String::from("br-pe-homog"),
+                                uf: String::from("PE"),
+                                valid_year: 2024,
+                                recorded_at: String::from("2025-01-01T00:00:00Z"),
+                                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(710_000)),
+                                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(760_000)),
+                                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(730_000)),
+                                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(640_000)),
+                                reserve_i64: 1_100,
+                                reserve_known: true,
+                                is_provisional: false,
+                                reference_period: None,
+                                population_n: None,
+                                n_obs: 3,
+                                absorbed: false,
+                                theta_basin_source: Some(String::from("direct_environmental")),
+                                source_payload_sha256: String::from("bb"),
+                            },
+                            SilverRow::OfficialIndicator {
+                                territory_id: String::from("br-pe-mixed"),
+                                uf: String::from("PE"),
+                                valid_year: 2024,
+                                recorded_at: String::from("2025-01-01T00:00:00Z"),
+                                s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(710_000)),
+                                s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(760_000)),
+                                s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(730_000)),
+                                theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(500_000)),
+                                reserve_i64: 1_100,
+                                reserve_known: true,
+                                is_provisional: false,
+                                reference_period: None,
+                                population_n: None,
+                                n_obs: 3,
+                                absorbed: false,
+                                theta_basin_source: Some(String::from("direct_environmental")),
+                                source_payload_sha256: String::from("dd"),
+                            },
+                        ],
+                    ),
+                ],
+                "prov-theta-src",
+            )
+            .unwrap();
+
+        let homog_traj = cat_src
+            .load_territory_trajectory_sync("br-pe-homog", 2020, 2030)
+            .unwrap();
+        assert_eq!(homog_traj.theta_basin_source.as_deref(), Some("direct_environmental"));
+        assert_eq!(homog_traj.points[0].theta_basin_source.as_deref(), Some("direct_environmental"));
+
+        let mixed_traj = cat_src
+            .load_territory_trajectory_sync("br-pe-mixed", 2020, 2030)
+            .unwrap();
+        assert_eq!(mixed_traj.theta_basin_source.as_deref(), Some("mixed"));
+        assert_eq!(mixed_traj.points[0].theta_basin_source.as_deref(), Some("uf_sanitation_proxy_as_of_2022"));
+        assert_eq!(mixed_traj.points[1].theta_basin_source.as_deref(), Some("direct_environmental"));
+
+        let _ = std::fs::remove_dir_all(&dir_src);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

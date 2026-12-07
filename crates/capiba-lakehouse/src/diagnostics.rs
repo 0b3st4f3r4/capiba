@@ -144,6 +144,14 @@ pub struct MurphyBrierReport {
     pub spot_check_zero_event_upper_ppm: Option<i64>,
     #[serde(default)]
     pub spot_check_reconstructed_ex_post: bool,
+    #[serde(default)]
+    pub excluded_share_ppm: i64,
+    #[serde(default)]
+    pub brier_manski_lower_ppm: i64,
+    #[serde(default)]
+    pub brier_manski_upper_ppm: i64,
+    #[serde(default)]
+    pub support_censoring_warning: bool,
 }
 
 impl MurphyBrierReport {
@@ -181,6 +189,8 @@ pub struct GoldDiagnosticsReport {
     pub s3star_brier: Option<MurphyBrierReport>,
     #[serde(default)]
     pub cross_unit_domain_watches: Vec<CrossUnitDomainWatch>,
+    #[serde(default)]
+    pub unattributed_authority_unit_contracts_n: usize,
 }
 
 /// Cota superior exata de zero-eventos com 95% de confiança: `round((1 - 0.05^(1/n)) * 1_000_000)` para `n = 1..=30`,
@@ -297,8 +307,10 @@ pub fn detect_contract_splitting(
     }
     let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
     for c in contracts {
+        let authority_unit = c.authority_unit_id.trim();
         let cnpj_key = normalize_cnpj_splitting_key(&c.contractor_cnpj);
-        if cnpj_key.is_empty()
+        if authority_unit.is_empty()
+            || cnpj_key.is_empty()
             || c.total_value_cents <= 0
             || c.silence_threshold_cents <= 0
             || c.total_value_cents >= c.silence_threshold_cents
@@ -308,7 +320,7 @@ pub fn detect_contract_splitting(
         let key = (
             c.territory_id.clone(),
             cnpj_key,
-            c.authority_unit_id.clone(),
+            authority_unit.to_owned(),
             c.policy_domain_code.clone(),
             c.fiscal_year,
         );
@@ -629,6 +641,16 @@ pub fn compute_murphy_brier_with_excluded(
         None
     };
 
+    let excl = i128::try_from(lookahead_excluded_n).ok()?;
+    let total_n = n.saturating_add(excl);
+    let excluded_share_ppm = div_round_nonneg(excl.saturating_mul(scale), total_n);
+    let brier_manski_lower_ppm = div_round_nonneg(brier_sum, total_n.saturating_mul(scale));
+    let brier_manski_upper_ppm = div_round_nonneg(
+        brier_sum.saturating_add(excl.saturating_mul(scale).saturating_mul(scale)),
+        total_n.saturating_mul(scale),
+    );
+    let support_censoring_warning = lookahead_excluded_n > 0 && excluded_share_ppm >= 200_000;
+
     Some(MurphyBrierReport {
         sample_n: samples.len(),
         bins_n: bins.len(),
@@ -651,6 +673,10 @@ pub fn compute_murphy_brier_with_excluded(
         spot_check_low_sample_warning,
         spot_check_zero_event_upper_ppm,
         spot_check_reconstructed_ex_post: false,
+        excluded_share_ppm,
+        brier_manski_lower_ppm,
+        brier_manski_upper_ppm,
+        support_censoring_warning,
     })
 }
 
@@ -678,6 +704,10 @@ pub fn build_gold_diagnostics_report_with_excluded(
     calibration_samples: &[BinaryCalibrationSample],
     lookahead_excluded_n: usize,
 ) -> GoldDiagnosticsReport {
+    let unattributed_authority_unit_contracts_n = contracts
+        .iter()
+        .filter(|c| c.authority_unit_id.trim().is_empty())
+        .count();
     GoldDiagnosticsReport {
         generated_at: utc_now_iso(),
         epoch_key: String::from(epoch_key),
@@ -687,6 +717,7 @@ pub fn build_gold_diagnostics_report_with_excluded(
         threshold_bunching: compute_threshold_bunching(contracts),
         s3star_brier: compute_murphy_brier_with_excluded(calibration_samples, lookahead_excluded_n),
         cross_unit_domain_watches: detect_cross_unit_domain_watches(contracts),
+        unattributed_authority_unit_contracts_n,
     }
 }
 
@@ -1183,5 +1214,57 @@ mod tests {
         assert_eq!(watches.len(), 1);
         assert_eq!(watches[0].policy_domain_code, "saude");
         assert_eq!(watches[0].distinct_authority_units_n, 2);
+    }
+
+    #[test]
+    fn manski_support_censoring_bounds_and_unattributed_splitting_skip_work_together() {
+        let cal_ok: Vec<BinaryCalibrationSample> = (0..8)
+            .map(|i| BinaryCalibrationSample {
+                forecast_ppm: if i < 4 { 100_000 } else { 900_000 },
+                observed_positive: i >= 4,
+                is_spot_check: i % 2 == 0,
+            })
+            .collect();
+        let no_excl = compute_murphy_brier_with_excluded(&cal_ok, 0).expect("no excl");
+        assert_eq!(no_excl.excluded_share_ppm, 0);
+        assert_eq!(no_excl.brier_manski_lower_ppm, no_excl.brier_ppm);
+        assert_eq!(no_excl.brier_manski_upper_ppm, no_excl.brier_ppm);
+        assert!(!no_excl.support_censoring_warning);
+        assert!(no_excl.beats_climatology);
+
+        let high_excl = compute_murphy_brier_with_excluded(&cal_ok, 2).expect("20% excl");
+        assert_eq!(high_excl.excluded_share_ppm, 200_000);
+        assert!(high_excl.support_censoring_warning);
+        assert!(high_excl.brier_manski_lower_ppm <= high_excl.brier_ppm);
+        assert!(high_excl.brier_ppm <= high_excl.brier_manski_upper_ppm);
+        assert!(high_excl.beats_climatology);
+
+        let mixed_contracts = vec![
+            ContractDiagnosticInput {
+                contract_id: String::from("unattr-1"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("55555555000100"),
+                authority_unit_id: String::from("   "),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+            ContractDiagnosticInput {
+                contract_id: String::from("unattr-2"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("55555555000200"),
+                authority_unit_id: String::new(),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: 30_000_000,
+                silence_threshold_cents: 50_000_000,
+            },
+        ];
+        let rep = build_gold_diagnostics_report(&mixed_contracts, "2026-12", 50_000, &cal_ok);
+        assert!(rep.splitting_clusters.is_empty());
+        assert_eq!(rep.unattributed_authority_unit_contracts_n, 2);
     }
 }

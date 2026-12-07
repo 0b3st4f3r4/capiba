@@ -441,9 +441,10 @@ pub struct TriadBandDiagnosis {
     pub binding_axis_inconclusive: bool,
     pub tied_or_overlapping_axes: Vec<&'static str>,
     pub independently_breached_axes: Vec<&'static str>,
+    pub inverted_axes: Vec<&'static str>,
 }
 
-/// Propaga bandas `[min lo_k, min hi_k]` sem ocultar sobreposição nem rebaixar pisos individuais (`DEC-041`).
+/// Propaga bandas `[min lo_k, min hi_k]` sem ocultar sobreposição, inversão nem rebaixar pisos individuais (`DEC-041`, `DEC-157`).
 #[must_use]
 pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
     if bands.is_empty() {
@@ -453,26 +454,53 @@ pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
             binding_axis_inconclusive: false,
             tied_or_overlapping_axes: Vec::new(),
             independently_breached_axes: Vec::new(),
+            inverted_axes: Vec::new(),
         };
     }
 
-    let mut min_lo = i64::MAX;
-    let mut min_hi = i64::MAX;
+    let mut inverted_axes = Vec::new();
     let mut breached = Vec::new();
     for b in bands {
-        let lo = b.lo_ppm.min(b.hi_ppm);
-        let hi = b.lo_ppm.max(b.hi_ppm);
-        min_lo = min_lo.min(lo);
-        min_hi = min_hi.min(hi);
+        if b.lo_ppm > b.hi_ppm {
+            inverted_axes.push(b.axis);
+        }
         if b.floor_breached {
             breached.push(b.axis);
         }
     }
 
+    if !inverted_axes.is_empty() {
+        let valid_min_hi = bands
+            .iter()
+            .filter(|b| b.lo_ppm <= b.hi_ppm)
+            .map(|b| b.hi_ppm)
+            .min();
+        let overlapping: Vec<&'static str> = bands
+            .iter()
+            .filter(|b| b.lo_ppm > b.hi_ppm || valid_min_hi.is_some_and(|mh| b.lo_ppm <= mh))
+            .map(|b| b.axis)
+            .collect();
+        return TriadBandDiagnosis {
+            min_lo_ppm: None,
+            min_hi_ppm: None,
+            binding_axis_inconclusive: true,
+            tied_or_overlapping_axes: overlapping,
+            independently_breached_axes: breached,
+            inverted_axes,
+        };
+    }
+
+    let mut min_lo = i64::MAX;
+    let mut min_hi = i64::MAX;
+    for b in bands {
+        min_lo = min_lo.min(b.lo_ppm);
+        min_hi = min_hi.min(b.hi_ppm);
+    }
+
     // Todos os eixos cuja extremidade inferior entra no intervalo `[min_lo, min_hi]` podem ser o verdadeiro mínimo.
     let overlapping: Vec<&'static str> = bands
         .iter()
-        .filter(|b| b.lo_ppm.min(b.hi_ppm) <= min_hi)
+        .filter(|b| b.lo_ppm <= min_hi)
         .map(|b| b.axis)
         .collect();
     let binding_axis_inconclusive = overlapping.len() >= 2;
@@ -483,6 +511,7 @@ pub fn evaluate_triad_bands(bands: &[AxisBand]) -> TriadBandDiagnosis {
         binding_axis_inconclusive,
         tied_or_overlapping_axes: overlapping,
         independently_breached_axes: breached,
+        inverted_axes,
     }
 }
 
@@ -1390,6 +1419,37 @@ mod tests {
         assert_eq!(diag.min_lo_ppm, Some(200_000));
         assert_eq!(diag.min_hi_ppm, Some(500_000));
         assert!(diag.binding_axis_inconclusive);
+        assert_eq!(diag.tied_or_overlapping_axes, alloc::vec!["epistemic", "vital"]);
+        assert_eq!(diag.independently_breached_axes, alloc::vec!["epistemic", "vital"]);
+        assert!(diag.inverted_axes.is_empty());
+    }
+
+    #[test]
+    fn inverted_triad_band_is_quarantined_without_hiding_floor_breaches() {
+        let diag = evaluate_triad_bands(&[
+            AxisBand {
+                axis: "epistemic",
+                lo_ppm: 700_000,
+                hi_ppm: 400_000,
+                floor_breached: true,
+            },
+            AxisBand {
+                axis: "vital",
+                lo_ppm: 300_000,
+                hi_ppm: 600_000,
+                floor_breached: true,
+            },
+            AxisBand {
+                axis: "governance",
+                lo_ppm: 750_000,
+                hi_ppm: 850_000,
+                floor_breached: false,
+            },
+        ]);
+        assert_eq!(diag.min_lo_ppm, None);
+        assert_eq!(diag.min_hi_ppm, None);
+        assert!(diag.binding_axis_inconclusive);
+        assert_eq!(diag.inverted_axes, alloc::vec!["epistemic"]);
         assert_eq!(diag.tied_or_overlapping_axes, alloc::vec!["epistemic", "vital"]);
         assert_eq!(diag.independently_breached_axes, alloc::vec!["epistemic", "vital"]);
     }

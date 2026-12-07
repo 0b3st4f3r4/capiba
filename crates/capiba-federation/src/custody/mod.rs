@@ -593,7 +593,8 @@ impl CustodyLedger {
     }
 
     /// Appends an attested counter-inductive reopening strictly downstream of sealed history,
-    /// requiring `escrow_deposit > 0`, `valid_ts <= tx_ts`, and an intact prior control seal.
+    /// requiring `escrow_deposit > 0`, non-empty rationale, `valid_ts <= tx_ts`, causal ordering
+    /// after `prior_control`, and exponentially escalating anti-churn escrow per reopened seal.
     pub fn append_counter_inductive_reopen(
         &self,
         valid_ts: u64,
@@ -605,6 +606,9 @@ impl CustodyLedger {
         ensure_bitemporal(valid_ts, tx_ts)?;
         if escrow_deposit == 0 {
             return Err(CustodyError::ZeroEscrow);
+        }
+        if rationale.iter().all(u8::is_ascii_whitespace) {
+            return Err(CustodyError::EmptyRationale);
         }
         let (tx, _gate) = self.begin_durable_write()?;
         let rec = {
@@ -629,8 +633,36 @@ impl CustodyLedger {
                 .ok_or(CustodyError::MissingRecord("prior control seal absent"))?;
             let prior_control =
                 decode_tape_record(&self.mac_key, DOMAIN_CONTROL, prior_control_seq, prior_raw.value())?;
+            if valid_ts < prior_control.valid_ts || tx_ts < prior_control.tx_ts {
+                return Err(CustodyError::ReopenPrecedesPriorSeal {
+                    valid_ts,
+                    tx_ts,
+                    prior_valid_ts: prior_control.valid_ts,
+                    prior_tx_ts: prior_control.tx_ts,
+                });
+            }
 
             let mut reopen_log = tx.open_table(REOPEN_LOG).map_err(map_storage)?;
+            let mut r_same_seal = 0_u64;
+            for seq in 1..=heads.reopen_total {
+                let raw_entry = reopen_log
+                    .get(seq)
+                    .map_err(map_storage)?
+                    .ok_or(CustodyError::IntegrityCorruption("prior reopen entry absent"))?;
+                let existing = decode_reopen_record(&self.mac_key, seq, raw_entry.value())?;
+                if existing.prior_control_seq == prior_control_seq {
+                    r_same_seal = r_same_seal.checked_add(1).ok_or(CustodyError::Overflow)?;
+                }
+            }
+            let shift = u32::try_from(r_same_seal.min(20)).unwrap_or(20);
+            let min_escrow = 1_u64 << shift;
+            if escrow_deposit < min_escrow {
+                return Err(CustodyError::InsufficientReopenEscrow {
+                    required: min_escrow,
+                    provided: escrow_deposit,
+                });
+            }
+
             let prev_seq = heads.reopen_total;
             let prev_hash = if prev_seq == 0 {
                 [0_u8; 32]
@@ -679,6 +711,61 @@ impl CustodyLedger {
             .map_err(map_storage)?
             .ok_or(CustodyError::MissingRecord("reopen entry absent"))?;
         decode_reopen_record(&self.mac_key, seq, guard.value())
+    }
+
+    /// Computes the minimum required anti-churn escrow for the next reopening of `prior_control_seq`.
+    pub fn next_min_escrow_for_control_seq(
+        &self,
+        prior_control_seq: u64,
+    ) -> Result<u64, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let meta = tx.open_table(META).map_err(map_storage)?;
+        let raw_heads = meta
+            .get(META_HEADS_KEY)
+            .map_err(map_storage)?
+            .ok_or(CustodyError::MissingRecord("custody heads missing"))?;
+        let heads = decode_heads(&self.mac_key, raw_heads.value())?;
+        let reopen_log = tx.open_table(REOPEN_LOG).map_err(map_storage)?;
+        let mut r_same_seal = 0_u64;
+        for seq in 1..=heads.reopen_total {
+            let guard = reopen_log
+                .get(seq)
+                .map_err(map_storage)?
+                .ok_or(CustodyError::IntegrityCorruption("prior reopen entry absent"))?;
+            let existing = decode_reopen_record(&self.mac_key, seq, guard.value())?;
+            if existing.prior_control_seq == prior_control_seq {
+                r_same_seal = r_same_seal.checked_add(1).ok_or(CustodyError::Overflow)?;
+            }
+        }
+        let shift = u32::try_from(r_same_seal.min(20)).unwrap_or(20);
+        Ok(1_u64 << shift)
+    }
+
+    /// Returns ascending reopening sequence numbers referencing `prior_control_seq`, HMAC-verifying each record.
+    pub fn reopen_seqs_for_control_seq(
+        &self,
+        prior_control_seq: u64,
+    ) -> Result<Vec<u64>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let meta = tx.open_table(META).map_err(map_storage)?;
+        let raw_heads = meta
+            .get(META_HEADS_KEY)
+            .map_err(map_storage)?
+            .ok_or(CustodyError::MissingRecord("custody heads missing"))?;
+        let heads = decode_heads(&self.mac_key, raw_heads.value())?;
+        let reopen_log = tx.open_table(REOPEN_LOG).map_err(map_storage)?;
+        let mut seqs = Vec::new();
+        for seq in 1..=heads.reopen_total {
+            let guard = reopen_log
+                .get(seq)
+                .map_err(map_storage)?
+                .ok_or(CustodyError::IntegrityCorruption("prior reopen entry absent"))?;
+            let existing = decode_reopen_record(&self.mac_key, seq, guard.value())?;
+            if existing.prior_control_seq == prior_control_seq {
+                seqs.push(seq);
+            }
+        }
+        Ok(seqs)
     }
 
     /// Walks and cryptographically verifies every record across `CONTROL_TAPE`,
@@ -1116,6 +1203,25 @@ impl CustodyLedger {
             }
             None => Ok(None),
         }
+    }
+
+    /// Lists and HMAC-verifies all stored `(ledger_key, payload)` records from [`CARE_LEDGER_STATE`].
+    pub fn list_all_care_ledger_bytes(&self) -> Result<Vec<(String, Vec<u8>)>, CustodyError> {
+        let tx = self.db.begin_read().map_err(map_storage)?;
+        let table = tx.open_table(CARE_LEDGER_STATE).map_err(map_storage)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(map_storage)? {
+            let (k, v) = entry.map_err(map_storage)?;
+            let key_str = k.value().to_owned();
+            let pt = decode_authenticated_blob(
+                &self.mac_key,
+                DOMAIN_CARE_LEDGER,
+                key_str.as_bytes(),
+                v.value(),
+            )?;
+            out.push((key_str, pt));
+        }
+        Ok(out)
     }
 }
 

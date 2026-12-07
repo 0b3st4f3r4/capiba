@@ -952,7 +952,13 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     ) {
                         let anom_ppm = (*v).clamp(0, 1_000_000);
                         Some(1_000_000 - anom_ppm)
-                    } else if k == "queimadas_risco_fogo_medio" {
+                    } else if matches!(
+                        k.as_str(),
+                        "queimadas_risco_fogo_medio"
+                            | "queimadas_risco_fogo_multisat_medio"
+                            | "queimadas_risco_fogo_pico_anual"
+                            | "queimadas_risco_fogo_multisat_pico_anual"
+                    ) {
                         // `ipea_inpe.rs` grava `indice_0_1` em escala `x10000` -> `v * 100` ppm.
                         let risk_ppm = (v.saturating_mul(100)).clamp(0, 1_000_000);
                         Some(1_000_000 - risk_ppm)
@@ -967,21 +973,28 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             if explicit_theta.is_some() {
                 return (explicit_theta, Some(String::from("direct_environmental")));
             }
-            if let Some(peers) = uf_saneamento_by_year.get(&(uf.to_owned(), yr)) {
-                let mut vals: Vec<i64> = peers
-                    .iter()
-                    .filter(|(other_tid, _)| other_tid.as_str() != tid)
-                    .map(|(_, v)| (*v).clamp(0, 1_000_000))
-                    .collect();
-                if vals.len() >= 3 {
-                    vals.sort_unstable();
-                    let mid = vals.len() / 2;
-                    let med = if vals.len() % 2 == 1 {
-                        vals[mid]
-                    } else {
-                        (vals[mid - 1] + vals[mid]) / 2
-                    };
-                    return (Some(med), Some(String::from("uf_sanitation_proxy")));
+            for src_yr in (yr.saturating_sub(3)..=yr).rev() {
+                if let Some(peers) = uf_saneamento_by_year.get(&(uf.to_owned(), src_yr)) {
+                    let mut vals: Vec<i64> = peers
+                        .iter()
+                        .filter(|(other_tid, _)| other_tid.as_str() != tid)
+                        .map(|(_, v)| (*v).clamp(0, 1_000_000))
+                        .collect();
+                    if vals.len() >= 3 {
+                        vals.sort_unstable();
+                        let mid = vals.len() / 2;
+                        let med = if vals.len() % 2 == 1 {
+                            vals[mid]
+                        } else {
+                            (vals[mid - 1] + vals[mid]) / 2
+                        };
+                        let tag = if src_yr == yr {
+                            String::from("uf_sanitation_proxy")
+                        } else {
+                            format!("uf_sanitation_proxy_as_of_{src_yr}")
+                        };
+                        return (Some(med), Some(tag));
+                    }
                 }
             }
             (None, None)
@@ -1264,9 +1277,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 let (reserve_i64, reserve_known) = match dca_reserve_brl {
                     Some(brl) => (brl, true),
                     None => match loa_by_tid_year.get(&(tid.clone(), yr)) {
-                        Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => {
-                            ((loa_auth.saturating_sub(loa_comm)).max(0) / 100, true)
-                        }
+                        Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => (
+                            i64::try_from((i128::from(loa_auth) - i128::from(loa_comm)) / 100)
+                                .unwrap_or(i64::MIN),
+                            true,
+                        ),
                         _ => (0, false),
                     },
                 };
@@ -3614,6 +3629,79 @@ mod tests {
             .load_territory_trajectory_sync("br-pe-crossyr", 2020, 2030)
             .expect("traj crossyr");
         assert_eq!(traj_cross.terminal_reserve_i64, Some(10_000));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wave7a_signed_loa_overcommit_multisat_theta_and_proxy_carry_forward_work() {
+        let tmp = std::env::temp_dir().join(format!("capiba_sync_7a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("capiba_sync_7a.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-over', 'Overcommit', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-p1', 'Peer 1', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-p2', 'Peer 2', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-p3', 'Peer 3', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Peers em 2023 -> mediana 700_000 para br-pe-over em 2025 via carry-forward (`uf_sanitation_proxy_as_of_2023`).
+            // Em 2026, br-pe-over recebe multisat_medio (0.60 -> theta 400k) e pico_anual (0.85 -> theta 150k, mínimo vence!).
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-p1', 'saneamento_adequado_pct', 600000, '%', 2023, 'SNIS', '2024-01-01T00:00:00Z'),
+                        ('br-pe-p2', 'saneamento_adequado_pct', 700000, '%', 2023, 'SNIS', '2024-01-01T00:00:00Z'),
+                        ('br-pe-p3', 'saneamento_adequado_pct', 800000, '%', 2023, 'SNIS', '2024-01-01T00:00:00Z'),
+                        ('br-pe-over', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-over', 'taxa_alfabetizacao_pct', 900000, '%', 2026, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-over', 'queimadas_risco_fogo_multisat_medio', 6000, 'indice_0_1', 2026, 'INPE', '2026-02-01T00:00:00Z'),
+                        ('br-pe-over', 'queimadas_risco_fogo_pico_anual', 8500, 'indice_0_1', 2026, 'INPE', '2026-02-01T00:00:00Z')",
+                &[],
+            )?;
+            // Em 2025, `committed_cents` > `authorized_cents` -> deficit assinado negativo (`-50_000`) sem `.max(0)`.
+            tx.execute(
+                "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, is_provisional, budget_basis, updated_at)
+                 VALUES ('br-pe-over', 'educacao', 2025, '12', 10000000, 15000000, 8000000, 8000000, 'SICONFI', 0, 'loa_authorized', '2026-01-01T00:00:00Z'),
+                        ('br-pe-over', 'educacao', 2026, '12', 10000000, 9000000, 8500000, 8500000, 'SICONFI', 0, 'loa_authorized', '2026-06-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed 7a");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync 7a");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let gold = lk
+            .iceberg
+            .compute_gold_snapshots_sync(None, Some("PE"))
+            .expect("gold 7a");
+        let row = gold
+            .iter()
+            .find(|r| r.territory_id == "br-pe-over")
+            .expect("over row");
+        assert_eq!(row.theta_basin_ppm, Some(150_000), "worst risk (pico_anual 85% -> 150k slack) must win via min");
+        assert_eq!(row.theta_basin_source.as_deref(), Some("direct_environmental"));
+
+        let traj = lk
+            .iceberg
+            .load_territory_trajectory_sync("br-pe-over", 2025, 2026)
+            .expect("traj 7a");
+        assert_eq!(traj.points.len(), 2);
+        let p2025 = traj.points.iter().find(|p| p.valid_year == 2025).expect("2025");
+        assert_eq!(p2025.reserve_i64, -50_000, "LOA overcommit must surface negative signed reserve");
+        assert_eq!(p2025.theta_basin_ppm, Some(700_000));
+        assert_eq!(p2025.theta_basin_source.as_deref(), Some("uf_sanitation_proxy_as_of_2023"));
+        assert_eq!(traj.theta_basin_source.as_deref(), Some("mixed"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
